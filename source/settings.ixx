@@ -2179,7 +2179,7 @@ public:
 
         // DirectX 12 (D3D9on12) is only enabled with API=2 in d3d9.cfg. The menu shows it while the game runs on
         // it, but only switches between DirectX 9 and Vulkan.
-        FusionFixSettings.SetAvailability("PREF_GRAPHICSAPI", [](int32_t value) -> bool
+        SetAvailability("PREF_GRAPHICSAPI", [](int32_t value) -> bool
         {
             return value != 2;
         });
@@ -2395,10 +2395,10 @@ public:
         }
 
         // Upscaling and frame generation work with DLAA and FSR only: their rows are shown with those
-        auto upscalerAntialiasing = []() -> bool
+        auto upscalerAntialiasing = [this]() -> bool
         {
-            static auto aa = FusionFixSettings.GetRef("PREF_ANTIALIASING");
-            return aa && (aa->get() == FusionFixSettings.AntialiasingText.eDLAA || aa->get() == FusionFixSettings.AntialiasingText.eFSR);
+            static auto aa = GetRef("PREF_ANTIALIASING");
+            return aa && (aa->get() == AntialiasingText.eDLAA || aa->get() == AntialiasingText.eFSR);
         };
         SetRowCondition("PREF_UPSCALER_QUALITY", upscalerAntialiasing);
         SetRowCondition("PREF_FRAME_GENERATION", upscalerAntialiasing);
@@ -2486,10 +2486,8 @@ public:
     }
 
     // Sets the value the menu shows without the availability check, which keeps DirectX 12 out of the menu's choices
-    static void ShowGraphicsAPI(int32_t api)
-    {
-        FusionFixSettings.GetRef("PREF_GRAPHICSAPI")->get() = api;
-    }
+    // Defined after FusionFixSettings, which a static member can't name inside the class
+    static void ShowGraphicsAPI(int32_t api);
 public:
     // The cfg the menu's preferences are saved in
     static const std::filesystem::path& GetConfigPath() { return cfgPath; }
@@ -3033,7 +3031,7 @@ public:
             return mPrefs[prefID];
         }
     }
-    auto Set(int32_t prefID, int32_t value)
+    void Set(int32_t prefID, int32_t value)
     {
         if (prefID >= firstCustomID)
         {
@@ -3053,7 +3051,7 @@ public:
         if (prefID) { return Get(*prefID); }
         return 0;
     }
-    auto Set(std::string_view name, int32_t value)
+    void Set(std::string_view name, int32_t value)
     {
         auto prefID = GetPrefIDByName(name);
         if (prefID) return Set(*prefID, value);
@@ -3216,6 +3214,11 @@ public:
     } ExtraNightShadowsText;
 
 } FusionFixSettings;
+
+void CSettings::ShowGraphicsAPI(int32_t api)
+{
+    FusionFixSettings.GetRef("PREF_GRAPHICSAPI")->get() = api;
+}
 
 export bool shouldModifyMapMenuBackground(int curMenuTab = *pMenuTab)
 {
