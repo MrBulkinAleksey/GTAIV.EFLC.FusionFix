@@ -327,8 +327,12 @@ namespace DeviceReset
         return hr;
     }
 
+    void (*PreviousOnDeviceStored)(IDirect3DDevice9*) = nullptr;
+
     void Install(IDirect3DDevice9* device)
     {
+        if (PreviousOnDeviceStored)
+            PreviousOnDeviceStored(device);
         static void** hooked = nullptr;
         auto vtable = *reinterpret_cast<void***>(device);
         if (vtable == hooked)
@@ -363,6 +367,8 @@ class DeviceResetFeature
 public:
     DeviceResetFeature()
     {
+        // Chained: other features take this callback too, in whatever order the modules are made
+        DeviceReset::PreviousOnDeviceStored = RageDirect3DDevice9::OnDeviceStored;
         RageDirect3DDevice9::OnDeviceStored = &DeviceReset::Install;
     }
 } DeviceResetFeature;
