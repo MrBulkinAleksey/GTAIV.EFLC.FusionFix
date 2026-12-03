@@ -38,6 +38,7 @@
 #include <dx12/ffx_api_framegeneration_dx12.h>
 
 #include "upscaler_protocol.hpp"
+#include "dxrscene.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace Protocol = UpscalerProtocol;
@@ -1864,6 +1865,7 @@ namespace
     {
         Connection connection;
         Device device;
+        DxrScene::Scene rayTracingScene;
         DLSS dlss;
         FSR fsr;
         Display display;
@@ -2095,6 +2097,9 @@ namespace
             auto& shared = *connection.shared;
             if (backend == Protocol::Backend::None || (!device.cpuSync && (!device.inputFence || !device.outputFence)))
                 return false;
+
+            if (flags & Protocol::ConfigureFlags::RayTracingScene)
+                rayTracingScene.Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log);
 
             FrameParams frame;
             frame.width = width;

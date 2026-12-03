@@ -1,0 +1,305 @@
+#pragma once
+
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "raytracing_scene_protocol.hpp"
+
+// The ray scene is built in the helper's direct queue, before Evaluate. Like the FEAR renderer, new meshes get a
+// BLAS once, and the TLAS is rebuilt when the list of instances changes. Scene-only work is opt-in.
+namespace DxrScene
+{
+    namespace Protocol = RayTracingSceneProtocol;
+    using Microsoft::WRL::ComPtr;
+    using LogFunction = void (*)(const char*, ...);
+
+    class Scene
+    {
+    public:
+        ~Scene()
+        {
+            if (event)
+            {
+                if (fenceValue && fence->GetCompletedValue() < fenceValue && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)))
+                    WaitForSingleObject(event, 2000);
+                CloseHandle(event);
+            }
+            if (shared)
+                UnmapViewOfFile(shared);
+            if (mapping)
+                CloseHandle(mapping);
+        }
+
+        void Update(uint32_t process, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log)
+        {
+            if (!shared)
+            {
+                wchar_t name[96];
+                Protocol::MappingName(name, process);
+                mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+                if (!mapping)
+                    return;
+                shared = static_cast<Protocol::Shared*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Protocol::Shared)));
+                if (!shared)
+                {
+                    CloseHandle(mapping);
+                    mapping = nullptr;
+                    return;
+                }
+            }
+            if (shared->Signature != Protocol::Magic || shared->Serial == shared->SeenSerial ||
+                shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed)
+                return;
+            try
+            {
+                if (!device && !Init(adapter, direct))
+                {
+                    shared->Result = Protocol::Status::Unsupported;
+                    log("DXR scene: adapter does not provide DXR 1.1");
+                    return;
+                }
+                const auto built = Build();
+                shared->SeenSerial = shared->Serial;
+                shared->Result = Protocol::Status::Ready;
+                if (GetTickCount64() >= nextLog)
+                {
+                    nextLog = GetTickCount64() + 3000;
+                    log("DXR scene: %u/%u placed instances, %u resident meshes (%u new), %.1f MiB of BLAS",
+                        shared->BuiltInstances, shared->InstanceCount, shared->ResidentMeshes, built, residentBytes / 1048576.0);
+                }
+            }
+            catch (const std::exception& failure)
+            {
+                shared->Result = Protocol::Status::Failed;
+                log("DXR scene: %s", failure.what());
+            }
+        }
+
+    private:
+        struct Bottom
+        {
+            ComPtr<ID3D12Resource> result;
+            uint64_t bytes;
+        };
+        constexpr static uint64_t MaxBottomBytes = 256ull << 20;
+        HANDLE mapping = nullptr;
+        Protocol::Shared* shared = nullptr;
+        ComPtr<ID3D12Device5> device;
+        ID3D12CommandQueue* queue = nullptr;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList4> list;
+        ComPtr<ID3D12Fence> fence;
+        HANDLE event = nullptr;
+        uint64_t fenceValue = 0;
+        uint64_t nextLog = 0;
+        uint64_t residentBytes = 0;
+        std::unordered_map<uint64_t, Bottom> bottoms;
+        std::vector<ComPtr<ID3D12Resource>> staging;
+        ComPtr<ID3D12Resource> top, topScratch, instances;
+
+        static void Check(HRESULT hr, const char* message)
+        {
+            if (FAILED(hr))
+                throw std::runtime_error(message);
+        }
+
+        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state)
+        {
+            const D3D12_HEAP_PROPERTIES heap{ upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = (std::max)(bytes, UINT64(256));
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = upload ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            ComPtr<ID3D12Resource> result;
+            Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result)), "could not create scene buffer");
+            return result;
+        }
+
+        bool Init(ID3D12Device* adapter, ID3D12CommandQueue* direct)
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+            if (FAILED(adapter->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) ||
+                options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || FAILED(adapter->QueryInterface(IID_PPV_ARGS(&device))))
+                return false;
+            queue = direct;
+            Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "could not create scene allocator");
+            Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "could not create scene list");
+            Check(list->Close(), "could not close scene list");
+            Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "could not create scene fence");
+            event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!event)
+                throw std::runtime_error("could not create scene fence event");
+
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            inputs.NumDescs = static_cast<UINT>(Protocol::MaxInstances);
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);
+            if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
+                throw std::runtime_error("could not size the top-level acceleration structure");
+            top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            topScratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            return true;
+        }
+
+        void Barrier(ID3D12Resource* resource)
+        {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.UAV.pResource = resource;
+            list->ResourceBarrier(1, &barrier);
+        }
+
+        bool BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data)
+        {
+            constexpr UINT PositionSize = 3 * sizeof(float);
+            const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
+            const auto indexBytes = uint64_t(mesh.Indices) * sizeof(uint32_t);
+            D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+            geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            geometry.Triangles.VertexCount = mesh.Vertices;
+            geometry.Triangles.VertexBuffer.StrideInBytes = PositionSize;
+            geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+            geometry.Triangles.IndexCount = mesh.Indices;
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+            build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            build.Inputs.NumDescs = 1;
+            build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            build.Inputs.pGeometryDescs = &geometry;
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
+            if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
+                return false;
+            const auto bytes = (sizes.ResultDataMaxSizeInBytes + 65535) & ~uint64_t(65535);
+            if (bytes > MaxBottomBytes - residentBytes)
+                return false;
+
+            auto upload = Buffer(vertexBytes + indexBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(upload->Map(0, &noRead, &mapped), "could not map geometry upload");
+            std::memcpy(mapped, data, vertexBytes + indexBytes);
+            upload->Unmap(0, nullptr);
+            geometry.Triangles.VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
+            geometry.Triangles.IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
+
+            auto scratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
+            build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+            list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+            staging.push_back(std::move(upload));
+            staging.push_back(std::move(scratch));
+            bottoms.emplace(mesh.Id, Bottom{ std::move(result), bytes });
+            residentBytes += bytes;
+            return true;
+        }
+
+        uint32_t Build()
+        {
+            if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
+                throw std::runtime_error("invalid scene payload size");
+            auto completed = fence->GetCompletedValue();
+            if (completed == UINT64_MAX)
+                throw std::runtime_error("device removed during scene build");
+            if (completed < fenceValue)
+            {
+                Check(fence->SetEventOnCompletion(fenceValue, event), "could not wait for scene build");
+                if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0)
+                    throw std::runtime_error("scene build timed out");
+            }
+            staging.clear();
+            std::unordered_set<uint64_t> used;
+            for (uint32_t i = 0; i < shared->InstanceCount; ++i)
+                used.insert(shared->Instances[i].Id);
+            std::erase_if(bottoms, [&](const auto& entry)
+            {
+                if (used.contains(entry.first))
+                    return false;
+                residentBytes -= entry.second.bytes;
+                return true;
+            });
+            Check(allocator->Reset(), "could not reset scene allocator");
+            Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
+
+            size_t offset = 0;
+            uint32_t newBottoms = 0;
+            while (offset < shared->GeometryBytes)
+            {
+                Protocol::Geometry mesh;
+                const auto* data = shared->GeometryData + offset;
+                if (shared->GeometryBytes - offset < sizeof(mesh))
+                    throw std::runtime_error("truncated scene mesh header");
+                std::memcpy(&mesh, data, sizeof(mesh));
+                const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + uint64_t(mesh.Indices) * sizeof(uint32_t);
+                if (!mesh.Vertices || !mesh.Indices || mesh.Indices % 3 || bytes > shared->GeometryBytes - offset)
+                    throw std::runtime_error("invalid scene mesh counts");
+                if (used.contains(mesh.Id) && !bottoms.contains(mesh.Id) && BuildBottom(mesh, data + sizeof(mesh)))
+                    ++newBottoms;
+                offset += bytes;
+            }
+            if (newBottoms)
+                Barrier(nullptr);
+
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
+            auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
+            uint32_t placed = 0;
+            for (uint32_t i = 0; i < shared->InstanceCount; ++i)
+            {
+                const auto& instance = shared->Instances[i];
+                const auto found = bottoms.find(instance.Id);
+                if (found == bottoms.end())
+                    continue;
+                D3D12_RAYTRACING_INSTANCE_DESC desc{};
+                std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
+                desc.InstanceMask = 0xff;
+                desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+                desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
+                descs[placed++] = desc;
+            }
+            instances->Unmap(0, nullptr);
+            if (placed)
+            {
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+                build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                build.Inputs.NumDescs = placed;
+                build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();
+                build.DestAccelerationStructureData = top->GetGPUVirtualAddress();
+                build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
+                list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                Barrier(top.Get());
+            }
+            Check(list->Close(), "could not close scene build");
+            if (placed || newBottoms)
+            {
+                ID3D12CommandList* lists[] = { list.Get() };
+                queue->ExecuteCommandLists(1, lists);
+                Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
+            }
+            shared->BuiltInstances = placed;
+            shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
+            return newBottoms;
+        }
+    };
+}

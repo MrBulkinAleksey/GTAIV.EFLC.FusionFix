@@ -712,19 +712,20 @@ export template <typename T>
 using CPool = rage::fwPool<T>;
 
 CPool<void*>** pObjectsPool;
+CPool<void*>** pBuildingsPool;
 CPool<void*>** pTaskPool;
 CPool<void*>** pPedPool;
 CPool<void*>** pCamPool;
 CPool<void*>** pVehiclePool;
 
 // The pool where its storage, flags, size and stride look sane, nullptr otherwise.
-CPool<void*>* CheckedPool(CPool<void*>** global, int32_t minStride)
+CPool<void*>* CheckedPool(CPool<void*>** global, int32_t minStride, int32_t maxSlots = 4096)
 {
     const auto pool = global ? *global : nullptr;
-    if (!pool || !pool->m_aStorage || !pool->m_aFlags || pool->m_nSize <= 0 || pool->m_nSize > 4096 ||
+    if (!pool || !pool->m_aStorage || !pool->m_aFlags || pool->m_nSize <= 0 || pool->m_nSize > maxSlots ||
         pool->m_nStorageSize < minStride || pool->m_nStorageSize > 0x10000 ||
-        reinterpret_cast<uintptr_t>(pool->m_aStorage) >
-            UINTPTR_MAX - static_cast<uintptr_t>(pool->m_nSize) * pool->m_nStorageSize)
+        uint64_t(pool->m_nSize) * uint64_t(pool->m_nStorageSize) >
+            UINTPTR_MAX - reinterpret_cast<uintptr_t>(pool->m_aStorage))
         return nullptr;
     return pool;
 }
@@ -752,6 +753,15 @@ namespace CObject
     bool ForEachObject(Visit&& visit)
     {
         return ForEachInPool(CheckedPool(pObjectsPool, 0x24), visit);
+    }
+}
+
+namespace CBuilding
+{
+    export template <typename Visit>
+    bool ForEachBuilding(Visit&& visit)
+    {
+        return ForEachInPool(CheckedPool(pBuildingsPool, 0x50, 200000), visit);
     }
 }
 
@@ -3552,6 +3562,11 @@ public:
 
         pattern = find_pattern("8B 0D ? ? ? ? 83 C4 ? 50 E8 ? ? ? ? 85 C0 74", "8B 3D ? ? ? ? 8B CE FF D2 6A ? 6A ? 6A ? 2B 07");
         pObjectsPool = *pattern.get_first<decltype(pObjectsPool)>(2);
+
+        // The procedural generator checks the number of free building slots before it adds a prop.
+        pattern = hook::pattern("8B 0D ? ? ? ? E8 ? ? ? ? 3D ? ? ? ? 0F 8C ? ? ? ? 8B 0D ? ? ? ? E8 ? ? ? ? 85 C0 74");
+        if (pattern.size() == 1)
+            pBuildingsPool = *pattern.get_first<decltype(pBuildingsPool)>(2);
 
         pattern = find_pattern("8B 0D ? ? ? ? C6 46");
         pTaskPool = *pattern.get_first<decltype(pTaskPool)>(2);

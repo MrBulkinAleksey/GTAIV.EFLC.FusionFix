@@ -14,6 +14,7 @@ export module upscaler;
 
 import common;
 import comvars;
+import raytracingscene;
 
 namespace Protocol = UpscalerProtocol;
 
@@ -1761,6 +1762,8 @@ export namespace Upscaler
 
         auto backendId = static_cast<uint32_t>(backend);
         auto flags = frame.Reactive ? Protocol::ConfigureFlags::ReactiveMask : 0u;
+        if (RayTracingScene::Enabled())
+            flags |= Protocol::ConfigureFlags::RayTracingScene;
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move
@@ -1892,6 +1895,7 @@ export namespace Upscaler
         }
         shared.FrameId = ++frameId;
         shared.HudLess = frame.HudLess ? 1 : 0;
+        RayTracingScene::Publish(Generation());
 
         // The helper prepares the frame generation with this frame
         bool prepared = bridge->frameGeneration && !generationFailed;

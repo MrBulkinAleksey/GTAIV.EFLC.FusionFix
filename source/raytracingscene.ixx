@@ -1,0 +1,592 @@
+module;
+
+#include <common.hxx>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <raytracing_scene_protocol.hpp>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "FusionLog.hpp"
+
+export module raytracingscene;
+
+import common;
+import comvars;
+import entityclass;
+
+export namespace RayTracingScene
+{
+    bool Enabled();
+    void Publish(uint32_t helperGeneration);
+}
+
+namespace
+{
+    struct Mesh
+    {
+        uint64_t id = 0;
+        std::vector<std::array<float, 3>> positions;
+        std::vector<uint32_t> indices;
+    };
+
+    struct Instance
+    {
+        std::shared_ptr<const Mesh> mesh;
+        float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
+
+        bool operator==(const Instance& other) const
+        {
+            return mesh == other.mesh && std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
+        }
+    };
+
+    struct Snapshot
+    {
+        std::vector<Instance> instances;
+    };
+
+    // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
+    // resetting the device. Taking geometry from building and object pools makes the result independent of draw calls.
+    namespace Protocol = RayTracingSceneProtocol;
+    constexpr size_t CopyBudget = Protocol::GeometryCapacity - sizeof(Protocol::Geometry);
+    constexpr size_t CacheBudget = 96u << 20;
+    constexpr uint32_t NewMeshesPerPayload = 32;
+    constexpr uint16_t ModelCount = 31000;
+    constexpr uint64_t CollectionInterval = 125;
+    constexpr uint64_t UnusedLifetime = 5000;
+
+    // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
+    std::atomic<std::shared_ptr<const Snapshot>> published;
+    std::atomic<bool> enabled = false;
+    float radius = 300.0f;
+    uint64_t nextCollection = 0;
+    uint64_t nextLog = 0;
+    uint64_t nextMeshId = 0;
+    size_t cachedBytes = 0;
+
+    struct Connection
+    {
+        HANDLE mapping = nullptr;
+        Protocol::Shared* shared = nullptr;
+        uint32_t generation = 0;
+        std::shared_ptr<const Snapshot> sent;
+        std::unordered_set<uint64_t> resident;
+        bool moreToSend = false;
+        bool reported = false;
+        bool tried = false;
+
+        ~Connection()
+        {
+            if (shared)
+                UnmapViewOfFile(shared);
+            if (mapping)
+                CloseHandle(mapping);
+        }
+
+        bool Open()
+        {
+            if (tried)
+                return shared != nullptr;
+            tried = true;
+            wchar_t name[96];
+            Protocol::MappingName(name, GetCurrentProcessId());
+            mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(sizeof(Protocol::Shared)), name);
+            if (mapping)
+                shared = static_cast<Protocol::Shared*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Protocol::Shared)));
+            if (!shared)
+                FusionLog::Write("RayTracing", "Link", "Could not map the scene for the helper (error %lu)\n", GetLastError());
+            return shared != nullptr;
+        }
+    } link;
+
+    bool Copy(void* out, uintptr_t address, size_t bytes)
+    {
+        if (address < 0x10000 || bytes > UINTPTR_MAX - address)
+            return false;
+        __try
+        {
+            std::memcpy(out, reinterpret_cast<const void*>(address), bytes);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    template <class T>
+    T Read(uintptr_t address)
+    {
+        T value{};
+        return Copy(&value, address, sizeof(value)) ? value : T{};
+    }
+
+    struct Placement
+    {
+        float rows[3][4]{};
+    };
+
+    // CPlaceable: position +0x10, heading +0x1c, optional matrix pointer +0x20. RAGE stores axes in rows.
+    bool GetPlacement(uintptr_t entity, Placement& placement)
+    {
+        struct { float position[3], heading; uintptr_t matrix; } place{};
+        if (!Copy(&place, entity + 0x10, sizeof(place)))
+            return false;
+        if (place.matrix)
+        {
+            float matrix[4][4];
+            if (!Copy(matrix, place.matrix, sizeof(matrix)))
+                return false;
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 4; ++col)
+                    placement.rows[row][col] = matrix[col][row];
+        }
+        else
+        {
+            const float c = std::cos(place.heading), s = std::sin(place.heading);
+            placement = {{{ c, -s, 0, place.position[0] }, { s, c, 0, place.position[1] }, { 0, 0, 1, place.position[2] }}};
+        }
+        for (const auto& row : placement.rows)
+            for (float value : row)
+                if (!std::isfinite(value))
+                    return false;
+        const auto& a = placement.rows[0];
+        const auto& b = placement.rows[1];
+        const auto& c = placement.rows[2];
+        const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        return std::isfinite(determinant) && std::abs(determinant) > 1e-8f;
+    }
+
+    struct Model
+    {
+        uintptr_t info = 0;
+        float box[2][4]{};
+        bool valid = false;
+    };
+
+    struct Candidate
+    {
+        Placement placement;
+        uintptr_t entity;
+        uintptr_t parent;
+        uint16_t model;
+        float distanceSquared;
+    };
+
+    // Squared distance to a conservative world-space box, including scaled entities and long map sections whose
+    // origin is outside the radius. The result uses the player position alone, so turning the view never selects a model.
+    float DistanceSquared(const Placement& placement, const Model& model, const float centre[3])
+    {
+        float distance = 0.0f;
+        for (int row = 0; row < 3; ++row)
+        {
+            float low = placement.rows[row][3] - centre[row], high = low;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const float a = placement.rows[row][axis] * model.box[0][axis];
+                const float b = placement.rows[row][axis] * model.box[1][axis];
+                low += (std::min)(a, b);
+                high += (std::max)(a, b);
+            }
+            const float outside = (std::max)({ low, -high, 0.0f });
+            distance += outside * outside;
+        }
+        return distance;
+    }
+
+    struct MeshSource
+    {
+        uintptr_t geometry;
+        uintptr_t vertices;
+        uintptr_t indices;
+        uint32_t stride;
+        uint32_t vertexCount;
+        uint32_t indexCount;
+        uint16_t model;
+        uint16_t positionOffset;
+        bool operator==(const MeshSource&) const = default;
+
+        size_t Bytes() const { return size_t(vertexCount) * 12 + size_t(indexCount) * sizeof(uint32_t); }
+    };
+
+    struct MeshSourceHash
+    {
+        size_t operator()(const MeshSource& m) const
+        {
+            return (m.geometry >> 4) ^ (m.vertices * 16777619u) ^ m.indices;
+        }
+    };
+
+    struct CachedMesh
+    {
+        std::shared_ptr<const Mesh> mesh;
+        uint64_t lastUsed;
+    };
+    std::unordered_map<MeshSource, CachedMesh, MeshSourceHash> cache;
+
+    enum class MeshStatus { Ready, Shader, Layout, Buffers, Budget, Invalid };
+
+    MeshStatus GetMeshSource(uintptr_t geometry, MeshSource& mesh)
+    {
+        const auto vb = Read<uintptr_t>(geometry + 0xc), ib = Read<uintptr_t>(geometry + 0x1c);
+        if (!geometry || !vb || !ib || Read<uintptr_t>(geometry + 0x44) || Read<uint32_t>(geometry + 0x48) ||
+            Read<uint16_t>(geometry + 0x36) != 3)
+            return MeshStatus::Layout;
+        mesh.geometry = geometry;
+        mesh.vertices = Read<uintptr_t>(vb + 0x20);
+        mesh.indices = Read<uintptr_t>(ib + 0x10);
+        mesh.stride = Read<uint32_t>(vb + 0xc);
+        mesh.vertexCount = Read<uint16_t>(vb + 4);
+        mesh.indexCount = Read<uint32_t>(geometry + 0x2c);
+        if (!mesh.vertices || !mesh.indices || !mesh.vertexCount || !mesh.indexCount || mesh.indexCount % 3 ||
+            mesh.indexCount > Read<uint32_t>(ib + 4) || mesh.stride > 256)
+            return MeshStatus::Buffers;
+
+        // grmGeometryQB +4 is the first stream's RAGE declaration. CE 0x423610 passes its inline
+        // elements (+0xc) to CreateVertexDeclaration on first use. +0x40 is the two-stream variant.
+        const auto decl = Read<uintptr_t>(geometry + 4);
+        if (!decl)
+            return MeshStatus::Layout;
+        bool position = false;
+        for (unsigned i = 0; i <= MAXD3DDECLLENGTH; ++i)
+        {
+            D3DVERTEXELEMENT9 element;
+            if (!Copy(&element, decl + 0xc + i * sizeof(element), sizeof(element)))
+                return MeshStatus::Layout;
+            if (element.Stream == 0xff)
+                return position ? MeshStatus::Ready : MeshStatus::Layout;
+            if (element.Stream != 0 || element.Usage == D3DDECLUSAGE_BLENDINDICES || element.Usage == D3DDECLUSAGE_BLENDWEIGHT)
+                return MeshStatus::Layout;
+            if (element.Usage == D3DDECLUSAGE_POSITION && !element.UsageIndex &&
+                (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4) && element.Offset + 12u <= mesh.stride)
+            {
+                position = true;
+                mesh.positionOffset = element.Offset;
+            }
+        }
+        return MeshStatus::Layout;
+    }
+
+    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source)
+    {
+        std::vector<uint16_t> indices(source.indexCount);
+        if (!Copy(indices.data(), source.indices, indices.size() * sizeof(uint16_t)))
+            return {};
+        auto mesh = std::make_shared<Mesh>();
+        mesh->indices.assign(indices.begin(), indices.end());
+        if (std::any_of(indices.begin(), indices.end(), [&](uint16_t i) { return i >= source.vertexCount; }))
+            return {};
+        mesh->positions.resize(source.vertexCount);
+        const size_t last = size_t(source.vertexCount - 1) * source.stride + source.positionOffset + 12;
+        if (last > UINTPTR_MAX - source.vertices)
+            return {};
+        for (size_t i = 0; i < mesh->positions.size(); ++i)
+        {
+            auto& position = mesh->positions[i];
+            if (!Copy(position.data(), source.vertices + i * source.stride + source.positionOffset, sizeof(position)) ||
+                !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
+                return {};
+        }
+        mesh->id = ++nextMeshId;
+        return mesh;
+    }
+
+    // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
+    // the highest detail; when it is absent the first resident list is used.
+    std::vector<uintptr_t> OpaqueGeometries(uintptr_t drawable, uint32_t& skipped)
+    {
+        std::vector<uintptr_t> result;
+        const auto group = Read<uintptr_t>(drawable + 8);
+        const auto shaders = Read<uintptr_t>(group + 8);
+        const auto shaderCount = Read<uint16_t>(group + 0xc);
+        if (!shaders || !shaderCount)
+            return result;
+        for (int lod = 0; lod < 4; ++lod)
+        {
+            const auto list = Read<uintptr_t>(drawable + 0x40 + lod * 4);
+            const auto models = Read<uintptr_t>(list);
+            const auto count = Read<uint16_t>(list + 4);
+            if (!models || !count || count > 32)
+                continue;
+            for (uint16_t i = 0; i < count; ++i)
+            {
+                const auto model = Read<uintptr_t>(models + i * sizeof(uintptr_t));
+                const auto geometries = Read<uintptr_t>(model + 4);
+                const auto shaderIds = Read<uintptr_t>(model + 0x10);
+                const auto geometryCount = Read<uint16_t>(model + 0x1a);
+                if (!geometries || !shaderIds || geometryCount > 4096)
+                    continue;
+                for (uint16_t j = 0; j < geometryCount; ++j)
+                {
+                    const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
+                    const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
+                    if (!shader || Read<uint8_t>(shader + 9) != 0)
+                    {
+                        ++skipped;
+                        continue;
+                    }
+                    if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
+                        result.push_back(geometry);
+                }
+            }
+            break;
+        }
+        return result;
+    }
+
+    struct Stats
+    {
+        size_t bytes = 0, triangles = 0;
+        uint32_t buildings = 0, objects = 0, unloaded = 0, lodParents = 0;
+        std::array<uint32_t, 6> meshes{};
+    };
+
+    uintptr_t ReadDrawable(uint16_t model)
+    {
+        __try
+        {
+            return EntityClass::ModelDrawable(model);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return 0;
+        }
+    }
+
+    std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats)
+    {
+        std::vector<std::shared_ptr<const Mesh>> meshes;
+        if (!drawable)
+            return meshes;
+        for (const auto geometry : OpaqueGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)]))
+        {
+            MeshSource source{};
+            source.model = model;
+            auto status = GetMeshSource(geometry, source);
+            if (status == MeshStatus::Ready)
+            {
+                const auto entry = cache.find(source);
+                if (entry != cache.end())
+                {
+                    entry->second.lastUsed = now;
+                    meshes.push_back(entry->second.mesh);
+                }
+                else if (source.Bytes() > CopyBudget - stats.bytes || source.Bytes() > CacheBudget - cachedBytes)
+                    status = MeshStatus::Budget;
+                else
+                {
+                    stats.bytes += source.Bytes();
+                    if (auto mesh = CopyMesh(source))
+                    {
+                        cache.emplace(source, CachedMesh{ mesh, now });
+                        cachedBytes += source.Bytes();
+                        meshes.push_back(std::move(mesh));
+                    }
+                    else
+                        status = MeshStatus::Invalid;
+                }
+            }
+            ++stats.meshes[size_t(status)];
+        }
+        return meshes;
+    }
+
+    void Collect(uint64_t now, const float centre[3])
+    {
+        std::erase_if(cache, [&](const auto& entry)
+        {
+            if (now - entry.second.lastUsed < UnusedLifetime)
+                return false;
+            cachedBytes -= entry.first.Bytes();
+            return true;
+        });
+        Stats stats;
+        std::vector<Candidate> candidates;
+        std::unordered_map<uint16_t, Model> models;
+        const float radiusSquared = radius * radius;
+        auto visit = [&](uintptr_t entity, bool building)
+        {
+            uint16_t index;
+            if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
+                return;
+            auto [entry, added] = models.try_emplace(index);
+            auto& model = entry->second;
+            if (added)
+            {
+                model.info = EntityClass::ModelInfo(index);
+                model.valid = model.info && Copy(model.box, model.info + 0x20, sizeof(model.box));
+                for (int axis = 0; model.valid && axis < 3; ++axis)
+                    model.valid = std::isfinite(model.box[0][axis]) && std::isfinite(model.box[1][axis]) && model.box[0][axis] <= model.box[1][axis];
+            }
+            Placement placement;
+            if (!model.valid || !GetPlacement(entity, placement))
+                return;
+            const float distanceSquared = DistanceSquared(placement, model, centre);
+            if (distanceSquared <= radiusSquared)
+            {
+                candidates.push_back({ placement, entity, Read<uintptr_t>(entity + 0x4c), index, distanceSquared });
+                ++(building ? stats.buildings : stats.objects);
+            }
+        };
+        const bool buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, true); });
+        const bool objects = CObject::ForEachObject([&](uintptr_t entity) { visit(entity, false); });
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
+        {
+            return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
+        });
+
+        auto snapshot = std::make_shared<Snapshot>();
+        std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
+        std::unordered_set<uintptr_t> lodParents;
+        for (const auto& candidate : candidates)
+        {
+            auto [entry, added] = byModel.try_emplace(candidate.model);
+            if (added)
+            {
+                const auto drawable = ReadDrawable(candidate.model);
+                if (!drawable)
+                    ++stats.unloaded;
+                entry->second = ReadMeshes(drawable, candidate.model, now, stats);
+            }
+            if (candidate.parent && !entry->second.empty())
+                lodParents.insert(candidate.parent);
+        }
+        for (const auto& candidate : candidates)
+        {
+            if (lodParents.contains(candidate.entity))
+            {
+                ++stats.lodParents;
+                continue;
+            }
+            for (const auto& mesh : byModel.at(candidate.model))
+            {
+                if (snapshot->instances.size() == Protocol::MaxInstances)
+                    break;
+                auto& instance = snapshot->instances.emplace_back();
+                instance.mesh = mesh;
+                std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                stats.triangles += mesh->indices.size() / 3;
+            }
+        }
+
+        if (now >= nextLog)
+        {
+            nextLog = now + 3000;
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d, buildings %u, objects %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB; meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+                radius, centre[0], centre[1], centre[2], buildings, objects, stats.buildings, stats.objects, stats.unloaded, stats.lodParents,
+                snapshot->instances.size(), stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
+                stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
+        }
+        const auto previous = published.load();
+        if (!previous || previous->instances != snapshot->instances)
+            published.store(std::move(snapshot));
+    }
+
+    struct SceneInit
+    {
+        SceneInit()
+        {
+            FusionFix::onGameInitEvent() += []()
+            {
+                CIniReader ini("");
+                if (!ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0))
+                    return;
+                enabled = true;
+                const float configured = ini.ReadFloat("DEBUG", "RayTracingSceneRadius", radius);
+                if (std::isfinite(configured))
+                    radius = std::clamp(configured, 25.0f, 600.0f);
+                FusionFix::onGameProcessEvent() += []()
+                {
+                    const auto now = GetTickCount64();
+                    if (now < nextCollection)
+                        return;
+                    nextCollection = now + CollectionInterval;
+                    Placement place;
+                    const auto player = FindPlayerPed ? reinterpret_cast<uintptr_t>(FindPlayerPed(0)) : 0;
+                    if (!player || !GetPlacement(player, place))
+                    {
+                        published.store({});
+                        cache.clear();
+                        cachedBytes = 0;
+                        return;
+                    }
+                    const float centre[] = { place.rows[0][3], place.rows[1][3], place.rows[2][3] };
+                    Collect(now, centre);
+                };
+            };
+        }
+    } init;
+}
+
+bool RayTracingScene::Enabled()
+{
+    return enabled.load();
+}
+
+void RayTracingScene::Publish(uint32_t helperGeneration)
+{
+    if (!Enabled() || !link.Open())
+        return;
+    auto& shared = *link.shared;
+    if (link.generation != helperGeneration || shared.Signature != Protocol::Magic)
+    {
+        link.generation = helperGeneration;
+        link.sent.reset();
+        link.resident.clear();
+        link.reported = false;
+        std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
+        shared.Signature = Protocol::Magic;
+    }
+    if (shared.Result == Protocol::Status::Unsupported || shared.Result == Protocol::Status::Failed)
+    {
+        if (!link.reported)
+            FusionLog::Write("RayTracing", "Link", "Helper status %u. See the upscaler helper log.\n", uint32_t(shared.Result));
+        link.reported = true;
+        return;
+    }
+    auto snapshot = published.load();
+    if (snapshot == link.sent && !link.moreToSend)
+        return;
+
+    std::unordered_set<uint64_t> used;
+    size_t bytes = 0;
+    uint32_t instances = 0;
+    uint32_t newMeshes = 0;
+    link.moreToSend = false;
+    if (snapshot)
+        for (const auto& instance : snapshot->instances)
+        {
+            const auto& mesh = *instance.mesh;
+            if (!link.resident.contains(mesh.id) && !used.contains(mesh.id))
+            {
+                const Protocol::Geometry record{ mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()) };
+                const size_t vertices = mesh.positions.size() * sizeof(mesh.positions.front());
+                const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
+                if (newMeshes == NewMeshesPerPayload || sizeof(record) + vertices + indices > Protocol::GeometryCapacity - bytes)
+                {
+                    link.moreToSend = true;
+                    continue;
+                }
+                auto* data = shared.GeometryData + bytes;
+                std::memcpy(data, &record, sizeof(record));
+                std::memcpy(data + sizeof(record), mesh.positions.data(), vertices);
+                std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
+                bytes += sizeof(record) + vertices + indices;
+                ++newMeshes;
+            }
+            used.insert(mesh.id);
+            auto& out = shared.Instances[instances++];
+            out.Id = mesh.id;
+            std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
+        }
+    shared.InstanceCount = instances;
+    shared.GeometryBytes = static_cast<uint32_t>(bytes);
+    ++shared.Serial;
+    link.sent = std::move(snapshot);
+    link.resident = std::move(used);
+}
