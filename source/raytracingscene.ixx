@@ -50,7 +50,6 @@ namespace
     namespace Protocol = RayTracingSceneProtocol;
     constexpr size_t CopyBudget = Protocol::GeometryCapacity - sizeof(Protocol::Geometry);
     constexpr size_t CacheBudget = 96u << 20;
-    constexpr uint32_t NewMeshesPerPayload = 32;
     constexpr uint16_t ModelCount = 31000;
     constexpr uint64_t CollectionInterval = 125;
     constexpr uint64_t UnusedLifetime = 5000;
@@ -65,11 +64,19 @@ namespace
 
     struct Connection
     {
+        struct DeferredMesh
+        {
+            uint32_t requiredBytes;
+            uint32_t lastSeen;
+        };
+
         HANDLE mapping = nullptr;
         Protocol::Shared* shared = nullptr;
         uint32_t generation = 0;
+        uint32_t acknowledged = 0;
         std::shared_ptr<const Snapshot> sent;
         std::unordered_set<uint64_t> resident;
+        std::unordered_map<uint64_t, DeferredMesh> deferred;
         bool moreToSend = false;
         bool reported = false;
         bool tried = false;
@@ -489,8 +496,11 @@ namespace
         if (link.generation != helperGeneration || shared.Signature != Protocol::Magic)
         {
             link.generation = helperGeneration;
+            link.acknowledged = 0;
             link.sent.reset();
             link.resident.clear();
+            link.deferred.clear();
+            link.moreToSend = false;
             link.reported = false;
             std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
             shared.Signature = Protocol::Magic;
@@ -502,10 +512,26 @@ namespace
             link.reported = true;
             return;
         }
+        if (link.acknowledged != shared.SeenSerial)
+        {
+            link.acknowledged = shared.SeenSerial;
+            for (uint32_t i = 0; i < (std::min)(shared.RejectedCount, Protocol::MaxNewMeshes); ++i)
+            {
+                const auto& rejected = shared.Rejected[i];
+                link.resident.erase(rejected.Id);
+                link.deferred[rejected.Id] = { rejected.RequiredBytes, shared.SeenSerial };
+            }
+        }
         auto snapshot = published.load();
-        if (snapshot == link.sent && !link.moreToSend)
+        uint32_t freeBytes = shared.FreeBottomBytes;
+        const bool canRetry = std::any_of(link.deferred.begin(), link.deferred.end(), [freeBytes](const auto& entry)
+        {
+            return entry.second.requiredBytes <= freeBytes;
+        });
+        if (snapshot == link.sent && !link.moreToSend && !canRetry)
             return;
 
+        const auto serial = shared.Serial + 1;
         std::unordered_set<uint64_t> used;
         size_t bytes = 0;
         uint32_t instances = 0;
@@ -517,13 +543,25 @@ namespace
                 const auto& mesh = *instance.mesh;
                 if (!link.resident.contains(mesh.id) && !used.contains(mesh.id))
                 {
+                    const auto deferred = link.deferred.find(mesh.id);
+                    if (deferred != link.deferred.end())
+                    {
+                        deferred->second.lastSeen = serial;
+                        if (deferred->second.requiredBytes > freeBytes)
+                            continue;
+                    }
                     const Protocol::Geometry record{ mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()) };
                     const size_t vertices = mesh.positions.size() * sizeof(mesh.positions.front());
                     const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
-                    if (newMeshes == NewMeshesPerPayload || sizeof(record) + vertices + indices > Protocol::GeometryCapacity - bytes)
+                    if (newMeshes == Protocol::MaxNewMeshes || sizeof(record) + vertices + indices > Protocol::GeometryCapacity - bytes)
                     {
                         link.moreToSend = true;
                         continue;
+                    }
+                    if (deferred != link.deferred.end())
+                    {
+                        freeBytes -= deferred->second.requiredBytes;
+                        link.deferred.erase(deferred);
                     }
                     auto* data = shared.GeometryData + bytes;
                     std::memcpy(data, &record, sizeof(record));
@@ -537,9 +575,10 @@ namespace
                 out.Id = mesh.id;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
+        std::erase_if(link.deferred, [serial](const auto& entry) { return entry.second.lastSeen != serial; });
         shared.InstanceCount = instances;
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
-        ++shared.Serial;
+        shared.Serial = serial;
         link.sent = std::move(snapshot);
         link.resident = std::move(used);
     }

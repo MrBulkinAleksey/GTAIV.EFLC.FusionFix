@@ -69,8 +69,8 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
-                    log("DXR scene: %u/%u placed instances, %u resident meshes (%u new), %.1f MiB of BLAS",
-                        shared->BuiltInstances, shared->InstanceCount, shared->ResidentMeshes, built, residentBytes / 1048576.0);
+                    log("DXR scene: %u/%u placed instances, %u resident meshes (%u new, %u rejected), %.1f MiB of BLAS",
+                        shared->BuiltInstances, shared->InstanceCount, shared->ResidentMeshes, built, shared->RejectedCount, residentBytes / 1048576.0);
                 }
             }
             catch (const std::exception& failure)
@@ -164,7 +164,8 @@ namespace DxrScene
             list->ResourceBarrier(1, &barrier);
         }
 
-        bool BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data)
+        // Zero on success, otherwise how many free bytes a retry needs (UINT32_MAX when a retry cannot work).
+        uint32_t BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
             const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
@@ -186,10 +187,12 @@ namespace DxrScene
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
             device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
             if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
-                return false;
+                return UINT32_MAX;
             const auto bytes = (sizes.ResultDataMaxSizeInBytes + 65535) & ~uint64_t(65535);
+            if (bytes > MaxBottomBytes)
+                return UINT32_MAX;
             if (bytes > MaxBottomBytes - residentBytes)
-                return false;
+                return static_cast<uint32_t>(bytes);
 
             auto upload = Buffer(vertexBytes + indexBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
             void* mapped = nullptr;
@@ -209,7 +212,7 @@ namespace DxrScene
             staging.push_back(std::move(scratch));
             bottoms.emplace(mesh.Id, Bottom{ std::move(result), bytes });
             residentBytes += bytes;
-            return true;
+            return 0;
         }
 
         uint32_t Build()
@@ -241,6 +244,7 @@ namespace DxrScene
 
             size_t offset = 0;
             uint32_t newBottoms = 0;
+            shared->RejectedCount = 0;
             while (offset < shared->GeometryBytes)
             {
                 Protocol::Geometry mesh;
@@ -251,8 +255,17 @@ namespace DxrScene
                 const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + uint64_t(mesh.Indices) * sizeof(uint32_t);
                 if (!mesh.Vertices || !mesh.Indices || mesh.Indices % 3 || bytes > shared->GeometryBytes - offset)
                     throw std::runtime_error("invalid scene mesh counts");
-                if (used.contains(mesh.Id) && !bottoms.contains(mesh.Id) && BuildBottom(mesh, data + sizeof(mesh)))
-                    ++newBottoms;
+                if (used.contains(mesh.Id) && !bottoms.contains(mesh.Id))
+                {
+                    if (const auto needed = BuildBottom(mesh, data + sizeof(mesh)))
+                    {
+                        if (shared->RejectedCount == Protocol::MaxNewMeshes)
+                            throw std::runtime_error("too many rejected scene meshes");
+                        shared->Rejected[shared->RejectedCount++] = { mesh.Id, needed, 0 };
+                    }
+                    else
+                        ++newBottoms;
+                }
                 offset += bytes;
             }
             if (newBottoms)
@@ -299,6 +312,7 @@ namespace DxrScene
             }
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
+            shared->FreeBottomBytes = static_cast<uint32_t>(MaxBottomBytes - residentBytes);
             return newBottoms;
         }
     };
