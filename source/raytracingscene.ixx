@@ -18,12 +18,7 @@ export module raytracingscene;
 import common;
 import comvars;
 import entityclass;
-
-export namespace RayTracingScene
-{
-    bool Enabled();
-    void Publish(uint32_t helperGeneration);
-}
+import upscaler;
 
 namespace
 {
@@ -62,7 +57,6 @@ namespace
 
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
     std::atomic<std::shared_ptr<const Snapshot>> published;
-    std::atomic<bool> enabled = false;
     float radius = 300.0f;
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
@@ -487,6 +481,69 @@ namespace
             published.store(std::move(snapshot));
     }
 
+    void Publish(uint32_t helperGeneration)
+    {
+        if (!link.Open())
+            return;
+        auto& shared = *link.shared;
+        if (link.generation != helperGeneration || shared.Signature != Protocol::Magic)
+        {
+            link.generation = helperGeneration;
+            link.sent.reset();
+            link.resident.clear();
+            link.reported = false;
+            std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
+            shared.Signature = Protocol::Magic;
+        }
+        if (shared.Result == Protocol::Status::Unsupported || shared.Result == Protocol::Status::Failed)
+        {
+            if (!link.reported)
+                FusionLog::Write("RayTracing", "Link", "Helper status %u. See the upscaler helper log.\n", uint32_t(shared.Result));
+            link.reported = true;
+            return;
+        }
+        auto snapshot = published.load();
+        if (snapshot == link.sent && !link.moreToSend)
+            return;
+
+        std::unordered_set<uint64_t> used;
+        size_t bytes = 0;
+        uint32_t instances = 0;
+        uint32_t newMeshes = 0;
+        link.moreToSend = false;
+        if (snapshot)
+            for (const auto& instance : snapshot->instances)
+            {
+                const auto& mesh = *instance.mesh;
+                if (!link.resident.contains(mesh.id) && !used.contains(mesh.id))
+                {
+                    const Protocol::Geometry record{ mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()) };
+                    const size_t vertices = mesh.positions.size() * sizeof(mesh.positions.front());
+                    const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
+                    if (newMeshes == NewMeshesPerPayload || sizeof(record) + vertices + indices > Protocol::GeometryCapacity - bytes)
+                    {
+                        link.moreToSend = true;
+                        continue;
+                    }
+                    auto* data = shared.GeometryData + bytes;
+                    std::memcpy(data, &record, sizeof(record));
+                    std::memcpy(data + sizeof(record), mesh.positions.data(), vertices);
+                    std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
+                    bytes += sizeof(record) + vertices + indices;
+                    ++newMeshes;
+                }
+                used.insert(mesh.id);
+                auto& out = shared.Instances[instances++];
+                out.Id = mesh.id;
+                std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
+            }
+        shared.InstanceCount = instances;
+        shared.GeometryBytes = static_cast<uint32_t>(bytes);
+        ++shared.Serial;
+        link.sent = std::move(snapshot);
+        link.resident = std::move(used);
+    }
+
     struct SceneInit
     {
         SceneInit()
@@ -496,7 +553,6 @@ namespace
                 CIniReader ini("");
                 if (!ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0))
                     return;
-                enabled = true;
                 const float configured = ini.ReadFloat("DEBUG", "RayTracingSceneRadius", radius);
                 if (std::isfinite(configured))
                     radius = std::clamp(configured, 25.0f, 600.0f);
@@ -518,75 +574,8 @@ namespace
                     const float centre[] = { place.rows[0][3], place.rows[1][3], place.rows[2][3] };
                     Collect(now, centre);
                 };
+                Upscaler::SetRayTracingScenePublisher(Publish);
             };
         }
     } init;
-}
-
-bool RayTracingScene::Enabled()
-{
-    return enabled.load();
-}
-
-void RayTracingScene::Publish(uint32_t helperGeneration)
-{
-    if (!Enabled() || !link.Open())
-        return;
-    auto& shared = *link.shared;
-    if (link.generation != helperGeneration || shared.Signature != Protocol::Magic)
-    {
-        link.generation = helperGeneration;
-        link.sent.reset();
-        link.resident.clear();
-        link.reported = false;
-        std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
-        shared.Signature = Protocol::Magic;
-    }
-    if (shared.Result == Protocol::Status::Unsupported || shared.Result == Protocol::Status::Failed)
-    {
-        if (!link.reported)
-            FusionLog::Write("RayTracing", "Link", "Helper status %u. See the upscaler helper log.\n", uint32_t(shared.Result));
-        link.reported = true;
-        return;
-    }
-    auto snapshot = published.load();
-    if (snapshot == link.sent && !link.moreToSend)
-        return;
-
-    std::unordered_set<uint64_t> used;
-    size_t bytes = 0;
-    uint32_t instances = 0;
-    uint32_t newMeshes = 0;
-    link.moreToSend = false;
-    if (snapshot)
-        for (const auto& instance : snapshot->instances)
-        {
-            const auto& mesh = *instance.mesh;
-            if (!link.resident.contains(mesh.id) && !used.contains(mesh.id))
-            {
-                const Protocol::Geometry record{ mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()) };
-                const size_t vertices = mesh.positions.size() * sizeof(mesh.positions.front());
-                const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
-                if (newMeshes == NewMeshesPerPayload || sizeof(record) + vertices + indices > Protocol::GeometryCapacity - bytes)
-                {
-                    link.moreToSend = true;
-                    continue;
-                }
-                auto* data = shared.GeometryData + bytes;
-                std::memcpy(data, &record, sizeof(record));
-                std::memcpy(data + sizeof(record), mesh.positions.data(), vertices);
-                std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
-                bytes += sizeof(record) + vertices + indices;
-                ++newMeshes;
-            }
-            used.insert(mesh.id);
-            auto& out = shared.Instances[instances++];
-            out.Id = mesh.id;
-            std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
-        }
-    shared.InstanceCount = instances;
-    shared.GeometryBytes = static_cast<uint32_t>(bytes);
-    ++shared.Serial;
-    link.sent = std::move(snapshot);
-    link.resident = std::move(used);
 }

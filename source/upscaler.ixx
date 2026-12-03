@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <d3d12.h>
@@ -14,7 +15,6 @@ export module upscaler;
 
 import common;
 import comvars;
-import raytracingscene;
 
 namespace Protocol = UpscalerProtocol;
 
@@ -48,6 +48,9 @@ export namespace Upscaler
         FrameGenerationPresent, // a frame presented inside the next frame, the generated one taken from the helper first
     };
     inline void (*Profile)(IDirect3DDevice9* device, ProfilePart part, bool begin) = nullptr;
+
+    // Publishes the optional DXR scene on the render thread after the previous helper request completes.
+    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration));
 }
 
 namespace
@@ -1457,6 +1460,7 @@ namespace
     std::atomic<bool> fsrAvailable = false;
     std::atomic<bool> frameGenerationAvailable = false;
     std::atomic<uint32_t> generation = 0;
+    std::atomic<void (*)(uint32_t)> publishRayTracingScene = nullptr;
 
     uint32_t configuredBackend = 0;
     uint32_t configuredWidth = 0;
@@ -1622,6 +1626,11 @@ namespace
 
 export namespace Upscaler
 {
+    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration))
+    {
+        publishRayTracingScene.store(publish);
+    }
+
     enum class Backend : uint32_t
     {
         DLSS = static_cast<uint32_t>(Protocol::Backend::DLSS),
@@ -1762,7 +1771,8 @@ export namespace Upscaler
 
         auto backendId = static_cast<uint32_t>(backend);
         auto flags = frame.Reactive ? Protocol::ConfigureFlags::ReactiveMask : 0u;
-        if (RayTracingScene::Enabled())
+        const auto publishScene = publishRayTracingScene.load();
+        if (publishScene)
             flags |= Protocol::ConfigureFlags::RayTracingScene;
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
@@ -1895,7 +1905,8 @@ export namespace Upscaler
         }
         shared.FrameId = ++frameId;
         shared.HudLess = frame.HudLess ? 1 : 0;
-        RayTracingScene::Publish(Generation());
+        if (publishScene)
+            publishScene(Generation());
 
         // The helper prepares the frame generation with this frame
         bool prepared = bridge->frameGeneration && !generationFailed;
