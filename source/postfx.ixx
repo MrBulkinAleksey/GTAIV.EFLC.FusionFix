@@ -751,25 +751,26 @@ private:
                         out.SunDirection[2] = sz / len;
                     }
                 }
+                const float elev = std::clamp(out.SunDirection[2] * 4.0f, 0.0f, 1.0f);
                 if (sunCol.size() >= 3)
                 {
                     out.SunColor[0] = (std::max)(0.0f, sunCol[0]);
                     out.SunColor[1] = (std::max)(0.0f, sunCol[1]);
                     out.SunColor[2] = (std::max)(0.0f, sunCol[2]);
-                    const float elev = std::clamp(out.SunDirection[2] * 4.0f, 0.0f, 1.0f);
-                    out.SunIntensity = elev * 1.5f;
+                    // Match GTA IV's linear HDR scale (sunlit surfaces ~2.5-4.0 linear)
+                    out.SunIntensity = elev * 4.5f;
                 }
                 if (skyCol.size() >= 3)
                 {
-                    out.SkyZenithColor[0] = (std::max)(0.01f, skyCol[0]);
-                    out.SkyZenithColor[1] = (std::max)(0.01f, skyCol[1]);
-                    out.SkyZenithColor[2] = (std::max)(0.015f, skyCol[2]);
+                    out.SkyZenithColor[0] = (std::max)(0.02f, skyCol[0] * 1.8f);
+                    out.SkyZenithColor[1] = (std::max)(0.02f, skyCol[1] * 1.8f);
+                    out.SkyZenithColor[2] = (std::max)(0.03f, skyCol[2] * 1.8f);
                 }
                 if (sunsetCol.size() >= 3)
                 {
-                    out.SkyHorizonColor[0] = (std::max)(out.SkyZenithColor[0] * 0.8f, sunsetCol[0]);
-                    out.SkyHorizonColor[1] = (std::max)(out.SkyZenithColor[1] * 0.8f, sunsetCol[1]);
-                    out.SkyHorizonColor[2] = (std::max)(out.SkyZenithColor[2] * 0.8f, sunsetCol[2]);
+                    out.SkyHorizonColor[0] = (std::max)(out.SkyZenithColor[0] * 0.85f, sunsetCol[0] * 1.8f);
+                    out.SkyHorizonColor[1] = (std::max)(out.SkyZenithColor[1] * 0.85f, sunsetCol[1] * 1.8f);
+                    out.SkyHorizonColor[2] = (std::max)(out.SkyZenithColor[2] * 0.85f, sunsetCol[2] * 1.8f);
                 }
                 else
                 {
@@ -777,10 +778,11 @@ private:
                     out.SkyHorizonColor[1] = out.SkyZenithColor[1] * 1.35f;
                     out.SkyHorizonColor[2] = out.SkyZenithColor[2] * 1.35f;
                 }
-                // Ambient proportional to sky brightness, with a night floor so interiors/alleys don't crush to black
-                out.AmbientColor[0] = (std::max)(0.04f, out.SkyZenithColor[0] * 0.45f);
-                out.AmbientColor[1] = (std::max)(0.045f, out.SkyZenithColor[1] * 0.45f);
-                out.AmbientColor[2] = (std::max)(0.055f, out.SkyZenithColor[2] * 0.45f);
+                // Match GTA IV's HDR shaded-wall luminance (~0.35-0.75 in daylight, ~0.05 at night)
+                const float dayFloor = 0.05f + 0.25f * elev;
+                out.AmbientColor[0] = (std::max)(dayFloor, out.SkyZenithColor[0] * 0.75f);
+                out.AmbientColor[1] = (std::max)(dayFloor * 1.05f, out.SkyZenithColor[1] * 0.75f);
+                out.AmbientColor[2] = (std::max)(dayFloor * 1.15f, out.SkyZenithColor[2] * 0.75f);
                 return true;
             };
         Upscaler::NotifyRayTracingEvaluated = [](bool valid, uint32_t frame)

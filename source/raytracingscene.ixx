@@ -40,8 +40,8 @@ namespace
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
-        uint32_t albedoRgb8 = 0;
-        std::shared_ptr<const DecodedTexture> diffuseTexture;
+        uint32_t albedoRgb8 = 0x00787878u;
+        uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
     };
 
     struct Instance
@@ -84,6 +84,8 @@ namespace
     uint32_t nextTextureId = 0;
     size_t cachedBytes = 0;
     size_t cachedTextureBytes = 0;
+    std::atomic<size_t> reportedTextureCount{ 0 };
+    std::atomic<size_t> reportedTextureBytes{ 0 };
 
     // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
     Protocol::FrameData currentFrame{};
@@ -206,7 +208,42 @@ namespace
         std::shared_ptr<const DecodedTexture> decoded;
         uint64_t lastUsed;
     };
+    // Render-thread-only texture cache (populated via D3D9 LockRect in Publish()).
     std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textureCache;
+
+    constexpr uint32_t FmtDxt1 = 0x31545844u; // 'DXT1'
+    constexpr uint32_t FmtDxt3 = 0x33545844u; // 'DXT3'
+    constexpr uint32_t FmtDxt5 = 0x35545844u; // 'DXT5'
+    constexpr uint32_t FmtA8R8G8B8 = 21u;
+    constexpr uint32_t FmtX8R8G8B8 = 22u;
+
+    bool IsSupportedTexFormat(uint32_t format)
+    {
+        return format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5 ||
+            format == FmtA8R8G8B8 || format == FmtX8R8G8B8;
+    }
+
+    bool LooksLikeGrcTexturePC(uintptr_t texPtr)
+    {
+        if (texPtr < 0x10000)
+            return false;
+        const auto width = Read<uint16_t>(texPtr + 0x1c);
+        const auto height = Read<uint16_t>(texPtr + 0x1e);
+        const auto format = Read<uint32_t>(texPtr + 0x20);
+        return width >= 4 && height >= 4 && width <= 4096 && height <= 4096 && IsSupportedTexFormat(format);
+    }
+
+    // grmShaderFx texture parameters usually point to grcTextureReference (whose +0x18 is grcTexturePC* m_pTexture),
+    // or directly to grcTexturePC. Resolve both.
+    uintptr_t ResolveGrcTexture(uintptr_t texPtr)
+    {
+        if (LooksLikeGrcTexturePC(texPtr))
+            return texPtr;
+        const auto ref = Read<uintptr_t>(texPtr + 0x18);
+        if (LooksLikeGrcTexturePC(ref))
+            return ref;
+        return 0;
+    }
 
     void DecodeRgb565(uint16_t c, uint8_t out[3])
     {
@@ -251,50 +288,13 @@ namespace
         }
     }
 
-    std::shared_ptr<const DecodedTexture> DecodeGrcTexture(uintptr_t texPtr, uint64_t now)
+    bool DecodeRawPixels(const uint8_t* src, uint32_t pitch, uint32_t width, uint32_t height, uint32_t format,
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba)
     {
-        if (!texPtr)
-            return {};
-        const auto pixels = Read<uintptr_t>(texPtr + 0x48);
-        const auto width = Read<uint16_t>(texPtr + 0x1c);
-        const auto height = Read<uint16_t>(texPtr + 0x1e);
-        const auto format = Read<uint32_t>(texPtr + 0x20);
-        if (!pixels || !width || !height || width > 4096 || height > 4096)
-            return {};
-
-        const TextureKey key{ texPtr, pixels };
-        if (const auto it = textureCache.find(key); it != textureCache.end())
-        {
-            it->second.lastUsed = now;
-            return it->second.decoded;
-        }
-
-        constexpr uint32_t FmtDxt1 = 0x31545844u; // 'DXT1'
-        constexpr uint32_t FmtDxt3 = 0x33545844u; // 'DXT3'
-        constexpr uint32_t FmtDxt5 = 0x35545844u; // 'DXT5'
-        constexpr uint32_t FmtA8R8G8B8 = 21u;
-        constexpr uint32_t FmtX8R8G8B8 = 22u;
         const bool isDxt1 = format == FmtDxt1;
         const bool isDxt35 = format == FmtDxt3 || format == FmtDxt5;
-        const bool isBgra = format == FmtA8R8G8B8 || format == FmtX8R8G8B8;
-        if (!isDxt1 && !isDxt35 && !isBgra)
-            return {};
-
-        const uint32_t outW = (std::min)(uint32_t(width), Protocol::MaxTextureSide);
-        const uint32_t outH = (std::min)(uint32_t(height), Protocol::MaxTextureSide);
-        const size_t outBytes = size_t(outW) * outH * 4;
-        if (cachedTextureBytes + outBytes > TextureCacheBudget)
-            return {};
-
-        auto decoded = std::make_shared<DecodedTexture>();
-        decoded->width = outW;
-        decoded->height = outH;
-        decoded->rgba.resize(outBytes);
-
         if (isDxt1 || isDxt35)
         {
-            const uint32_t blocksX = (width + 3u) / 4u;
-            const uint32_t blocksY = (height + 3u) / 4u;
             const uint32_t blockBytes = isDxt1 ? 8u : 16u;
             const uint32_t colorOffset = isDxt1 ? 0u : 8u;
             for (uint32_t y = 0; y < outH; ++y)
@@ -308,38 +308,136 @@ namespace
                     const uint32_t bx = sx / 4u;
                     const uint32_t lx = sx & 3u;
                     uint8_t block[8];
-                    const uintptr_t addr = pixels + (size_t(by) * blocksX + bx) * blockBytes + colorOffset;
+                    const uintptr_t addr = reinterpret_cast<uintptr_t>(src) + size_t(by) * pitch + size_t(bx) * blockBytes + colorOffset;
                     if (!Copy(block, addr, sizeof(block)))
-                        return {};
+                        return false;
                     uint8_t texels[16][4];
                     DecodeDxtColorBlock(block, texels, isDxt1);
-                    std::memcpy(&decoded->rgba[(size_t(y) * outW + x) * 4], texels[ly * 4 + lx], 4);
+                    std::memcpy(&dstRgba[(size_t(y) * outW + x) * 4], texels[ly * 4 + lx], 4);
                 }
+            }
+            return true;
+        }
+        for (uint32_t y = 0; y < outH; ++y)
+        {
+            const uint32_t sy = (y * height) / outH;
+            for (uint32_t x = 0; x < outW; ++x)
+            {
+                const uint32_t sx = (x * width) / outW;
+                uint8_t bgra[4];
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(src) + size_t(sy) * pitch + size_t(sx) * 4;
+                if (!Copy(bgra, addr, 4))
+                    return false;
+                auto* dst = &dstRgba[(size_t(y) * outW + x) * 4];
+                dst[0] = bgra[2];
+                dst[1] = bgra[1];
+                dst[2] = bgra[0];
+                dst[3] = format == FmtA8R8G8B8 ? bgra[3] : 255;
             }
         }
-        else
+        return true;
+    }
+
+    bool TryDecodeD3DTexture(IDirect3DTexture9* d3dTex, uint32_t width, uint32_t height, uint32_t format,
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba)
+    {
+        if (!d3dTex)
+            return false;
+        __try
         {
-            for (uint32_t y = 0; y < outH; ++y)
+            D3DSURFACE_DESC desc{};
+            if (FAILED(d3dTex->GetLevelDesc(0, &desc)))
+                return false;
+            if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM)
+                return false;
+            if (desc.Width != width || desc.Height != height)
+                return false;
+            D3DLOCKED_RECT lr{};
+            if (FAILED(d3dTex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY)) || !lr.pBits || lr.Pitch <= 0)
+                return false;
+            const bool ok = DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits), static_cast<uint32_t>(lr.Pitch),
+                width, height, format, outW, outH, dstRgba);
+            d3dTex->UnlockRect(0);
+            return ok;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    // Must be called on the render thread (from Publish()).
+    std::shared_ptr<const DecodedTexture> DecodeGrcTextureRenderThread(uintptr_t texPtr, uint64_t now, uint32_t& budget)
+    {
+        if (!LooksLikeGrcTexturePC(texPtr))
+            return {};
+        const auto d3dTexPtr = Read<uintptr_t>(texPtr + 0x18);
+        const auto pixels = Read<uintptr_t>(texPtr + 0x48);
+        const auto width = Read<uint16_t>(texPtr + 0x1c);
+        const auto height = Read<uint16_t>(texPtr + 0x1e);
+        const auto format = Read<uint32_t>(texPtr + 0x20);
+        const uintptr_t dataKey = d3dTexPtr ? d3dTexPtr : pixels;
+        if (!dataKey)
+            return {};
+
+        const TextureKey key{ texPtr, dataKey };
+        if (const auto it = textureCache.find(key); it != textureCache.end())
+        {
+            it->second.lastUsed = now;
+            return it->second.decoded;
+        }
+        if (budget == 0)
+            return {};
+        --budget;
+
+        const uint32_t outW = (std::min)(uint32_t(width), Protocol::MaxTextureSide);
+        const uint32_t outH = (std::min)(uint32_t(height), Protocol::MaxTextureSide);
+        const size_t outBytes = size_t(outW) * outH * 4;
+        if (cachedTextureBytes + outBytes > TextureCacheBudget)
+        {
+            // Evict textures unused for > 10 s before giving up
+            std::erase_if(textureCache, [&](const auto& entry)
             {
-                const uint32_t sy = (y * height) / outH;
-                for (uint32_t x = 0; x < outW; ++x)
-                {
-                    const uint32_t sx = (x * width) / outW;
-                    uint8_t bgra[4];
-                    if (!Copy(bgra, pixels + (size_t(sy) * width + sx) * 4, 4))
-                        return {};
-                    auto* dst = &decoded->rgba[(size_t(y) * outW + x) * 4];
-                    dst[0] = bgra[2];
-                    dst[1] = bgra[1];
-                    dst[2] = bgra[0];
-                    dst[3] = format == FmtA8R8G8B8 ? bgra[3] : 255;
-                }
-            }
+                if (now - entry.second.lastUsed <= 10000)
+                    return false;
+                cachedTextureBytes -= entry.second.decoded ? entry.second.decoded->rgba.size() : 0;
+                return true;
+            });
+            if (cachedTextureBytes + outBytes > TextureCacheBudget)
+                return {};
+        }
+
+        auto decoded = std::make_shared<DecodedTexture>();
+        decoded->width = outW;
+        decoded->height = outH;
+        decoded->rgba.resize(outBytes);
+
+        bool ok = false;
+        if (pixels)
+        {
+            const bool isDxt1 = format == FmtDxt1;
+            const bool isDxt35 = format == FmtDxt3 || format == FmtDxt5;
+            const uint32_t pitch = (isDxt1 || isDxt35)
+                ? ((width + 3u) / 4u) * (isDxt1 ? 8u : 16u)
+                : uint32_t(width) * 4u;
+            ok = DecodeRawPixels(reinterpret_cast<const uint8_t*>(pixels), pitch, width, height, format, outW, outH, decoded->rgba.data());
+        }
+        else if (d3dTexPtr)
+        {
+            ok = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(d3dTexPtr), width, height, format, outW, outH, decoded->rgba.data());
+        }
+
+        if (!ok)
+        {
+            textureCache.emplace(key, CachedTexture{ {}, now });
+            return {};
         }
 
         decoded->id = ++nextTextureId;
         cachedTextureBytes += outBytes;
         textureCache.emplace(key, CachedTexture{ decoded, now });
+        reportedTextureCount.store(textureCache.size(), std::memory_order_relaxed);
+        reportedTextureBytes.store(cachedTextureBytes, std::memory_order_relaxed);
         return decoded;
     }
 
@@ -585,8 +683,6 @@ namespace
         const size_t last = size_t(source.vertexCount - 1) * source.stride + source.positionOffset + 12;
         if (last > UINTPTR_MAX - source.vertices)
             return {};
-        uint64_t sumR = 0, sumG = 0, sumB = 0;
-        uint32_t colorSamples = 0;
         for (size_t i = 0; i < mesh->positions.size(); ++i)
         {
             const uintptr_t vAddr = source.vertices + i * source.stride;
@@ -606,30 +702,14 @@ namespace
                 if (Copy(&half2, vAddr + source.uvOffset, sizeof(half2)))
                     mesh->uvs[i] = half2;
             }
-            if (source.hasColor && (i & 7u) == 0)
-            {
-                uint32_t argb = 0;
-                if (Copy(&argb, vAddr + source.colorOffset, sizeof(argb)))
-                {
-                    sumR += (argb >> 16) & 0xffu;
-                    sumG += (argb >> 8) & 0xffu;
-                    sumB += argb & 0xffu;
-                    ++colorSamples;
-                }
-            }
         }
-        if (colorSamples > 0)
-        {
-            const uint32_t r = static_cast<uint32_t>(sumR / colorSamples);
-            const uint32_t g = static_cast<uint32_t>(sumG / colorSamples);
-            const uint32_t b = static_cast<uint32_t>(sumB / colorSamples);
-            if (r + g + b > 24)
-                mesh->albedoRgb8 = (b << 16) | (g << 8) | r;
-        }
+        // GTA IV stores lighting/AO (artificial, natural, AO) in vertex color rather than RGB albedo,
+        // so keep a neutral diffuse fallback when a mesh has no diffuse texture.
+        mesh->albedoRgb8 = 0x00787878u;
         if (source.uvType && source.shader)
         {
             if (const auto diffuseTex = FindDiffuseTexture(source.shader))
-                mesh->diffuseTexture = DecodeGrcTexture(diffuseTex, now);
+                mesh->grcTexture = ResolveGrcTexture(diffuseTex);
         }
         mesh->id = ++nextMeshId;
         return mesh;
@@ -744,13 +824,6 @@ namespace
             cachedBytes -= entry.first.Bytes();
             return true;
         });
-        std::erase_if(textureCache, [&](const auto& entry)
-        {
-            if (now - entry.second.lastUsed < UnusedLifetime)
-                return false;
-            cachedTextureBytes -= entry.second.decoded ? entry.second.decoded->rgba.size() : 0;
-            return true;
-        });
         Stats stats;
         std::vector<Candidate> candidates;
         std::unordered_map<uint16_t, Model> models;
@@ -835,7 +908,7 @@ namespace
             FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d, buildings %u, objects %u, vehicles %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], buildings, objects, vehicles, stats.buildings, stats.objects, stats.vehicles,
                 stats.unloaded, stats.lodParents, snapshot->instances.size(), stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
-                textureCache.size(), cachedTextureBytes / 1048576.0,
+                reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
         const auto previous = published.load();
@@ -908,6 +981,8 @@ namespace
             return;
 
         const auto serial = shared.Serial + 1;
+        const auto now = GetTickCount64();
+        uint32_t decodeBudget = 32;
         std::unordered_set<uint64_t> used;
         size_t bytes = 0;
         size_t texBytes = 0;
@@ -955,30 +1030,38 @@ namespace
                     ++newMeshes;
                 }
                 uint32_t diffuseTexId = 0;
-                if (mesh.diffuseTexture && mesh.diffuseTexture->id != 0)
+                if (mesh.grcTexture)
                 {
-                    const auto& tex = *mesh.diffuseTexture;
-                    if (link.sentTextures.contains(tex.id))
+                    const uint32_t beforeBudget = decodeBudget;
+                    const auto decoded = DecodeGrcTextureRenderThread(mesh.grcTexture, now, decodeBudget);
+                    if (decoded && decoded->id != 0)
                     {
-                        diffuseTexId = tex.id;
-                    }
-                    else
-                    {
-                        const size_t needed = sizeof(Protocol::TextureRecord) + tex.rgba.size();
-                        if (needed <= Protocol::TextureCapacity - texBytes)
+                        if (link.sentTextures.contains(decoded->id))
                         {
-                            const Protocol::TextureRecord rec{ tex.id, tex.width, tex.height, 1u };
-                            auto* dst = shared.TextureData + texBytes;
-                            std::memcpy(dst, &rec, sizeof(rec));
-                            std::memcpy(dst + sizeof(rec), tex.rgba.data(), tex.rgba.size());
-                            texBytes += needed;
-                            link.sentTextures.insert(tex.id);
-                            diffuseTexId = tex.id;
+                            diffuseTexId = decoded->id;
                         }
                         else
                         {
-                            link.moreToSend = true;
+                            const size_t needed = sizeof(Protocol::TextureRecord) + decoded->rgba.size();
+                            if (needed <= Protocol::TextureCapacity - texBytes)
+                            {
+                                const Protocol::TextureRecord rec{ decoded->id, decoded->width, decoded->height, 1u };
+                                auto* dst = shared.TextureData + texBytes;
+                                std::memcpy(dst, &rec, sizeof(rec));
+                                std::memcpy(dst + sizeof(rec), decoded->rgba.data(), decoded->rgba.size());
+                                texBytes += needed;
+                                link.sentTextures.insert(decoded->id);
+                                diffuseTexId = decoded->id;
+                            }
+                            else
+                            {
+                                link.moreToSend = true;
+                            }
                         }
+                    }
+                    else if (beforeBudget == 0)
+                    {
+                        link.moreToSend = true;
                     }
                 }
                 used.insert(mesh.id);
@@ -1096,8 +1179,6 @@ namespace
                         published.store({});
                         cache.clear();
                         cachedBytes = 0;
-                        textureCache.clear();
-                        cachedTextureBytes = 0;
                         return;
                     }
                     const float centre[] = { place.rows[0][3], place.rows[1][3], place.rows[2][3] };
