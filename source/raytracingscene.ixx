@@ -779,6 +779,182 @@ namespace
         }
     }
 
+    struct WheelBone
+    {
+        uint16_t boneIndex = 0;
+        bool front = true;
+    };
+    struct ModelWheelInfo
+    {
+        bool resolved = false;
+        float radiusFront = 0.36f;
+        float radiusRear = 0.36f;
+        float widthFront = 0.25f;
+        float widthRear = 0.25f;
+        std::vector<WheelBone> bones;
+    };
+    std::unordered_map<uint16_t, ModelWheelInfo> wheelCache;
+    std::shared_ptr<const Mesh> sharedWheelMesh;
+
+    // Shared 16-segment unit wheel cylinder (axle along X in [-0.5, 0.5], radius 1 in YZ)
+    // instanced at every vehicle's live wheel bone matrices so off-screen cars have real wheels.
+    std::shared_ptr<const Mesh> GetWheelMesh()
+    {
+        if (sharedWheelMesh)
+            return sharedWheelMesh;
+        auto mesh = std::make_shared<Mesh>();
+        constexpr uint32_t kSegs = 16;
+        constexpr float kPi2 = 6.28318530718f;
+        mesh->positions.reserve(kSegs * 2 + 2);
+        // 0..kSegs-1: left rim (-0.5), kSegs..2*kSegs-1: right rim (+0.5), 2*kSegs: left center, 2*kSegs+1: right center
+        for (uint32_t i = 0; i < kSegs; ++i)
+        {
+            const float a = kPi2 * float(i) / float(kSegs);
+            const float c = std::cos(a), s = std::sin(a);
+            mesh->positions.push_back({ -0.5f, c, s });
+        }
+        for (uint32_t i = 0; i < kSegs; ++i)
+        {
+            const float a = kPi2 * float(i) / float(kSegs);
+            const float c = std::cos(a), s = std::sin(a);
+            mesh->positions.push_back({ 0.5f, c, s });
+        }
+        const uint32_t leftCenter = kSegs * 2;
+        const uint32_t rightCenter = kSegs * 2 + 1;
+        mesh->positions.push_back({ -0.5f, 0.0f, 0.0f });
+        mesh->positions.push_back({ 0.5f, 0.0f, 0.0f });
+        mesh->indices.reserve(kSegs * 12);
+        for (uint32_t i = 0; i < kSegs; ++i)
+        {
+            const uint32_t n = (i + 1) % kSegs;
+            // Tread quad (2 triangles)
+            mesh->indices.push_back(i);
+            mesh->indices.push_back(kSegs + i);
+            mesh->indices.push_back(kSegs + n);
+            mesh->indices.push_back(i);
+            mesh->indices.push_back(kSegs + n);
+            mesh->indices.push_back(n);
+            // Left cap (-X)
+            mesh->indices.push_back(leftCenter);
+            mesh->indices.push_back(n);
+            mesh->indices.push_back(i);
+            // Right cap (+X)
+            mesh->indices.push_back(rightCenter);
+            mesh->indices.push_back(kSegs + i);
+            mesh->indices.push_back(kSegs + n);
+        }
+        mesh->albedoRgb8 = 0x00262626u; // dark tire rubber
+        mesh->id = ++nextMeshId;
+        sharedWheelMesh = std::move(mesh);
+        return sharedWheelMesh;
+    }
+
+    const ModelWheelInfo& ResolveVehicleWheels(uint16_t modelIndex, uintptr_t modelInfo, uintptr_t skeleton)
+    {
+        auto& info = wheelCache[modelIndex];
+        if (info.resolved)
+            return info;
+        info.resolved = true;
+        if (!modelInfo || !skeleton)
+            return info;
+        auto clampDim = [](float v, float lo, float hi, float def) {
+            return (std::isfinite(v) && v >= lo && v <= hi) ? v : def;
+        };
+        info.radiusFront = clampDim(Read<float>(modelInfo + 0x74), 0.16f, 1.25f, 0.36f);
+        info.radiusRear = clampDim(Read<float>(modelInfo + 0x78), 0.16f, 1.25f, info.radiusFront);
+        info.widthFront = clampDim(Read<float>(modelInfo + 0x7C), 0.08f, 0.70f, 0.25f);
+        info.widthRear = clampDim(Read<float>(modelInfo + 0x80), 0.08f, 0.70f, info.widthFront);
+        const auto skelData = Read<uintptr_t>(skeleton + 0x04);
+        if (!skelData)
+            return info;
+        const auto boneData = Read<uintptr_t>(skelData + 0x00);
+        const auto boneCount = Read<uint16_t>(skelData + 0x14);
+        if (!boneData || !boneCount || boneCount > 192)
+            return info;
+        for (uint16_t b = 0; b < boneCount; ++b)
+        {
+            const auto namePtr = Read<uintptr_t>(boneData + size_t(b) * 0xE0);
+            if (!namePtr)
+                continue;
+            char name[16]{};
+            if (!Copy(name, namePtr, sizeof(name) - 1))
+                continue;
+            if (std::strncmp(name, "wheel_", 6) == 0)
+            {
+                const bool isFront = (name[6] == 'f' || name[7] == 'f');
+                info.bones.push_back({ b, isFront });
+            }
+        }
+        return info;
+    }
+
+    void AddVehicleWheels(uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
+        Snapshot& snapshot, Stats& stats)
+    {
+        // CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton
+        const auto fragInst = Read<uintptr_t>(vehicle + 0xDC4);
+        if (!fragInst)
+            return;
+        const auto cacheEntry = Read<uintptr_t>(fragInst + 0x64);
+        if (!cacheEntry)
+            return;
+        const auto skeleton = Read<uintptr_t>(cacheEntry + 0x160);
+        if (!skeleton)
+            return;
+        const auto objectMatrices = Read<uintptr_t>(skeleton + 0x0C);
+        const auto boneCount = Read<uint32_t>(skeleton + 0x10);
+        if (!objectMatrices || !boneCount || boneCount > 256)
+            return;
+        const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
+        if (wheelInfo.bones.empty())
+            return;
+        const auto wheelMesh = GetWheelMesh();
+        for (const auto& wb : wheelInfo.bones)
+        {
+            if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
+                continue;
+            // crSkeleton::m_pObjectMatrices has 0x50-byte stride (Matrix34 + 16-byte tail)
+            float bm[4][4]{};
+            if (!Copy(bm, objectMatrices + size_t(wb.boneIndex) * 0x50, sizeof(bm)))
+                continue;
+            const float w = wb.front ? wheelInfo.widthFront : wheelInfo.widthRear;
+            const float r = wb.front ? wheelInfo.radiusFront : wheelInfo.radiusRear;
+            float b34[3][4];
+            bool ok = true;
+            for (int row = 0; row < 3 && ok; ++row)
+            {
+                b34[row][0] = bm[0][row] * w;
+                b34[row][1] = bm[1][row] * r;
+                b34[row][2] = bm[2][row] * r;
+                b34[row][3] = bm[3][row];
+                for (int col = 0; col < 4; ++col)
+                    if (!std::isfinite(b34[row][col]))
+                        ok = false;
+            }
+            if (!ok)
+                continue;
+            // Reject collapsed/uninitialized wheel bones at origin
+            if (bm[3][0] * bm[3][0] + bm[3][1] * bm[3][1] + bm[3][2] * bm[3][2] < 0.04f)
+                continue;
+            auto& inst = snapshot.instances.emplace_back();
+            inst.mesh = wheelMesh;
+            inst.flags = Protocol::InstanceFlags::Vehicle;
+            for (int row = 0; row < 3; ++row)
+            {
+                for (int col = 0; col < 4; ++col)
+                {
+                    float sum = vehPlacement.rows[row][0] * b34[0][col] +
+                                vehPlacement.rows[row][1] * b34[1][col] +
+                                vehPlacement.rows[row][2] * b34[2][col];
+                    if (col == 3)
+                        sum += vehPlacement.rows[row][3];
+                    inst.objectToWorld[row][col] = sum;
+                }
+            }
+            stats.triangles += wheelMesh->indices.size() / 3;
+        }
+    }
+
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats, bool allowSkinned)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
@@ -928,6 +1104,11 @@ namespace
                 instance.flags = candidate.flags;
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 stats.triangles += mesh->indices.size() / 3;
+            }
+            if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
+            {
+                if (auto it = models.find(candidate.model); it != models.end())
+                    AddVehicleWheels(candidate.entity, candidate.model, it->second.info, candidate.placement, *snapshot, stats);
             }
         }
 
