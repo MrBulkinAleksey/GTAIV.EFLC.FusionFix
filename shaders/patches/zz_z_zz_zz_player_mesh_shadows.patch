@@ -19,13 +19,14 @@ index a9fc0c3..25c5336 100644
      add r0.xy, c0.x, vPos
      mul r0.xy, r0, c77.zwzw
      texld r1, r0, s2
-@@ -553,6 +556,62 @@
+@@ -553,6 +556,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -38,10 +39,11 @@ index a9fc0c3..25c5336 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
@@ -103,13 +105,14 @@ index 30403a6..2549ce1 100644
      add r0.zw, c0.x, vPos.xyxy
      mul r0.zw, r0, c84
      texld r2, r0.zwzw, s1
-@@ -848,6 +851,62 @@
+@@ -848,6 +851,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -122,10 +125,11 @@ index 30403a6..2549ce1 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
@@ -187,13 +191,14 @@ index 6b21771..deed774 100644
      mul r0.xyz, c78.w, c78
      add r1.xy, c0.x, vPos
      mul r1.xy, r1, c79.zwzw
-@@ -630,6 +633,62 @@
+@@ -630,6 +633,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -206,10 +211,11 @@ index 6b21771..deed774 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
@@ -271,13 +277,14 @@ index 41df1cc..4e1f5c6 100644
      mul r0.xyz, c85.w, c85
      add r1.xy, c0.x, vPos
      mul r1.xy, r1, c86.zwzw
-@@ -853,6 +856,62 @@
+@@ -853,6 +856,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -290,10 +297,11 @@ index 41df1cc..4e1f5c6 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
@@ -355,13 +363,14 @@ index 5b7484c..fcbc4cb 100644
      add r0.xy, c0.x, vPos
      mul r0.xy, r0, c77.zwzw
      texld r1, r0, s1
-@@ -596,6 +599,62 @@
+@@ -596,6 +599,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -374,10 +383,11 @@ index 5b7484c..fcbc4cb 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
@@ -439,13 +449,14 @@ index 3c6ce4f..15fe9bc 100644
      add r0.xy, c0.x, vPos
      mul r0.xy, r0, c77.zwzw
      texld r1, r0, s1
-@@ -605,6 +608,62 @@
+@@ -605,6 +608,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -458,10 +469,11 @@ index 3c6ce4f..15fe9bc 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
@@ -523,13 +535,14 @@ index 71e6466..1dab6e3 100644
      add r0.xy, c1.x, vPos
      mul r0.xy, r0, c77.zwzw
      texld r1, r0, s1
-@@ -607,6 +610,62 @@
+@@ -607,6 +610,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -542,10 +555,11 @@ index 71e6466..1dab6e3 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
@@ -607,13 +621,14 @@ index b166522..c9769fa 100644
      add r0.xy, c0.x, vPos
      mul r0.xy, r0, c77.zwzw
      texld r1, r0, s1
-@@ -610,6 +613,62 @@
+@@ -610,6 +613,64 @@
          endrep
        endif
        mov r13.x, c115.x
 +      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
 +      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
-+      if_gt c213.w, c215.z
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
 +        mov r18.xyz, r15
 +        mov r18.w, c215.w
 +        dp4 r19.z, r18, c212
@@ -626,10 +641,11 @@ index b166522..c9769fa 100644
 +          abs r21.xy, r21
 +          max r21.x, r21.x, r21.y
 +          if_lt r21.x, c214.w
-+            mad r20.xy, r19, c214, c213
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
 +            mov r20.zw, c215.z
 +            mov r21.x, c213.z
-+            mul r21.y, c213.z, c215.y
++            mul r21.y, r21.x, c215.y
 +            mov r21.zw, c215.z
 +            mov r22.w, c215.z
 +            add r23, r20, r21.xzzz
