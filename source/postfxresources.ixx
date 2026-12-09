@@ -993,6 +993,10 @@ public:
     bool bFillerBodyShadows = true;
     // FillerBodyShadowsMax: how many of a room's filler lights take the bones, those giving the player the most light
     int32_t nFillerBodyShadowsMax = 4;
+    // PlayerMeshShadows: render the player's actual skinned mesh silhouette into a 1024x512 R32F shadow atlas (8 tiles
+    // of 256x256) for local/filler lights instead of the 25 bone capsules, with tighter filter softness.
+    bool bPlayerMeshShadows = true;
+    float fPlayerMeshShadowSoftness = 1.5f;
     // ShapeGroups: the light shaders read a light's shapes in four groups, each only near the way to the light from the
     // pixels it may shadow (zz_shape_groups.patch); 0 reads them all everywhere
     bool bShapeGroups = true;
@@ -2084,6 +2088,8 @@ public:
             IniFlag("NIGHTSHADOWS", "PedBoneShadowsFollowDraw", &PostFxResource::bPedBoneShadowsFollowDraw, 1),
             IniFlag("NIGHTSHADOWS", "FillerBodyShadows", &PostFxResource::bFillerBodyShadows, 1),
             IniInt("NIGHTSHADOWS", "FillerBodyShadowsMax", &PostFxResource::nFillerBodyShadowsMax, 4, 1, 64),
+            IniFlag("NIGHTSHADOWS", "PlayerMeshShadows", &PostFxResource::bPlayerMeshShadows, 1),
+            IniFloat("NIGHTSHADOWS", "PlayerMeshShadowSoftness", &PostFxResource::fPlayerMeshShadowSoftness, 1.5f, 0.25f, 8.0f),
             IniFlag("NIGHTSHADOWS", "ShapeGroups", &PostFxResource::bShapeGroups, 1),
             IniFlag("PERFORMANCE", "FusedLightingPasses", &PostFxResource::bFusedLightingPasses, 1),
             IniFlag("PERFORMANCE", "DepthBoundsLights", &PostFxResource::bDepthBoundsLights, 1),

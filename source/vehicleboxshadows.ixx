@@ -103,7 +103,7 @@ export struct VehicleBoxShadows
         // PedBoneShadows: the player's capsules along the bones (BodyShapes), a sphere round them to pick them by
         int bodyCount = 0;
         Shape body[kBodyShapes];
-        float bodyCentre[3] = {}, bodyReach = 0.0f;
+        float bodyCentre[3] = {}, bodyHead[3] = {}, bodyReach = 0.0f;
         float bodyAt[3] = {};   // where the player stood when they were posed; render thread: where drawn, once moved there
         uintptr_t player = 0;
     };
@@ -642,6 +642,7 @@ export struct VehicleBoxShadows
             }
         }
         std::copy_n(at[Pelvis], 3, list.bodyCentre);
+        std::copy_n(at[Head], 3, list.bodyHead);
         list.bodyReach = 1.6f;
     }
 
@@ -1157,6 +1158,7 @@ export struct VehicleBoxShadows
             lastFound.bodyCount = found->bodyCount;
             std::copy_n(found->body, found->bodyCount, lastFound.body);
             std::copy_n(found->bodyCentre, 3, lastFound.bodyCentre);
+            std::copy_n(found->bodyHead, 3, lastFound.bodyHead);
             lastFound.bodyReach = found->bodyReach;
             std::copy_n(found->bodyAt, 3, lastFound.bodyAt);
             lastFound.player = found->player;
@@ -1212,6 +1214,7 @@ export struct VehicleBoxShadows
         for (int k = 0; k < 3; ++k)
         {
             lastFound.bodyCentre[k] += d[k];
+            lastFound.bodyHead[k] += d[k];
             lastFound.bodyAt[k] = at[k];
         }
     }
@@ -1307,13 +1310,107 @@ export struct VehicleBoxShadows
     // their shapes up to PropShapesPerLight; those it took last frame held at a quarter of that, so the choice does
     // not flicker between two. Left out: props outside its light or its cone, those whose shadow cannot fall where
     // the camera sees, the arm of the lamp's own post, a shape the light stands in.
+    // Player mesh silhouette shadow atlas: up to 8 lights per frame (local lamps + room fillers) ranked from last frame's
+    // lights that needed a player shadow, rendered once at the start of the frame's local light pass into a 1024x512 R32F atlas.
+    static constexpr int kPlayerAtlasMaxTiles = 8;
+    static constexpr int kPlayerAtlasMaxSeen = 24;
+    struct PlayerAtlasSeen
+    {
+        uint64_t key = 0;
+        float pos[3]{};
+        float weight = 0.0f;
+    };
+    struct PlayerAtlasTile
+    {
+        uint64_t key = 0;
+        TemporalAA::PlayerShadowTileRequest req{};
+    };
+    static inline std::array<PlayerAtlasSeen, kPlayerAtlasMaxSeen> playerAtlasSeen{};
+    static inline int playerAtlasSeenCount = 0;
+    static inline std::array<PlayerAtlasTile, kPlayerAtlasMaxTiles> playerAtlasTiles{};
+    static inline int playerAtlasTileCount = 0;
+    static inline uint32_t playerAtlasFrame = 0;
+    static inline bool playerAtlasBound = false;
+
+    static void RecordPlayerAtlasLight(uint64_t lightKey, const float pos[3], float weight)
+    {
+        for (int i = 0; i < playerAtlasSeenCount; ++i)
+        {
+            if (playerAtlasSeen[i].key == lightKey)
+            {
+                if (weight > playerAtlasSeen[i].weight)
+                    playerAtlasSeen[i].weight = weight;
+                return;
+            }
+        }
+        if (playerAtlasSeenCount < kPlayerAtlasMaxSeen)
+        {
+            auto& s = playerAtlasSeen[playerAtlasSeenCount++];
+            s.key = lightKey;
+            s.pos[0] = pos[0]; s.pos[1] = pos[1]; s.pos[2] = pos[2];
+            s.weight = weight;
+        }
+    }
+
+    static int FindPlayerAtlasTile(uint64_t lightKey)
+    {
+        for (int i = 0; i < playerAtlasTileCount; ++i)
+            if (playerAtlasTiles[i].key == lightKey)
+                return i;
+        return -1;
+    }
+
+    static void PreparePlayerAtlas(IDirect3DDevice9* pDevice)
+    {
+        const auto& R = PostFxResources;
+        const bool want = R.bPlayerMeshShadows && R.bPedCapsuleShadows && R.bPedBoneShadows && R.VehicleBoxShadowsEnabled();
+        TemporalAA::bWantPlayerShadowCaptures.store(want, std::memory_order_relaxed);
+        if (TemporalAA::SceneFrame == playerAtlasFrame)
+            return;
+        playerAtlasFrame = TemporalAA::SceneFrame;
+        playerAtlasTileCount = 0;
+        if (!want || !drawn || !drawn->bodyCount || playerAtlasSeenCount == 0)
+        {
+            playerAtlasSeenCount = 0;
+            return;
+        }
+        std::sort(playerAtlasSeen.begin(), playerAtlasSeen.begin() + playerAtlasSeenCount,
+            [](const PlayerAtlasSeen& a, const PlayerAtlasSeen& b) { return a.weight > b.weight; });
+        const int count = (std::min)(playerAtlasSeenCount, kPlayerAtlasMaxTiles);
+        TemporalAA::PlayerShadowTileRequest reqs[kPlayerAtlasMaxTiles]{};
+        for (int i = 0; i < count; ++i)
+        {
+            reqs[i].LightPos[0] = playerAtlasSeen[i].pos[0];
+            reqs[i].LightPos[1] = playerAtlasSeen[i].pos[1];
+            reqs[i].LightPos[2] = playerAtlasSeen[i].pos[2];
+            reqs[i].PlayerCentre[0] = drawn->bodyCentre[0];
+            reqs[i].PlayerCentre[1] = drawn->bodyCentre[1];
+            reqs[i].PlayerCentre[2] = drawn->bodyCentre[2];
+            reqs[i].PlayerRadius = 1.15f;
+        }
+        // Always include the small head proxy in case first-person hid head components during G-buffer;
+        // in third-person the real head mesh occludes it cleanly via depth test.
+        const bool ok = TemporalAA::RenderPlayerShadowAtlas(pDevice, reqs, static_cast<uint32_t>(count), true, drawn->bodyHead);
+        if (ok && TemporalAA::GetPlayerShadowAtlas())
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                playerAtlasTiles[i].key = playerAtlasSeen[i].key;
+                playerAtlasTiles[i].req = reqs[i];
+            }
+            playerAtlasTileCount = count;
+        }
+        playerAtlasSeenCount = 0;
+    }
+
     static int ShapesForLight(const rage::CLightSource& light, bool hasMap, Shape (&shapes)[kShapesPerLight], int& bodyShapes,
-                              float& bodyStrength)
+                              float& bodyStrength, int& playerTile)
     {
         static const CpuScopes::Id kCpuScope("Shadows.ShapesForLight");
         CpuScopes::Scope cpuScope(kCpuScope);
         bodyShapes = 0;
         bodyStrength = 1.0f;
+        playerTile = -1;
         const auto& R = PostFxResources;
         if (!drawn || (!drawn->propCount && !drawn->bodyCount))
             return 0;
@@ -1401,25 +1498,36 @@ export struct VehicleBoxShadows
             }
             if (allowed)
             {
+                const float brightness = light.mIntensity * (light.mColor.x + light.mColor.y + light.mColor.z) / 3.0f;
+                if (R.bPlayerMeshShadows)
+                    RecordPlayerAtlasLight(lightKey, at, brightness * falloff * falloff);
                 float nearest = 1.0e6f;
                 for (int j = 0; j < drawn->bodyCount; ++j)
-                {
-                    const float distance = ShapeDistance(drawn->body[j], at);
-                    nearest = (std::min)(nearest, distance);
-                    if (distance > 0.2f)
-                        shapes[used++] = drawn->body[j];
-                }
-                // PedBoneLightNear: the bones' shadow fades as its light comes near them, from full at that far from the
-                // nearest bone to none at a third of it (c142.z, zz_z_zz_z_bone_fade.patch). A light the body walked
-                // through threw the bones' shadow over half the room, and a bone going in and out of 0.2 m of it, left
-                // out there, made it blink
+                    nearest = (std::min)(nearest, ShapeDistance(drawn->body[j], at));
+                // PedBoneLightNear: the player's shadow fades as its light comes near them, from full at that far from the
+                // nearest bone to none at a third of it.
                 const float fadeEnd = (std::max)(R.fPedBoneLightNear, 0.01f), fadeStart = fadeEnd / 3.0f;
                 const float x = std::clamp((nearest - fadeStart) / (fadeEnd - fadeStart), 0.0f, 1.0f);
                 bodyStrength = x * x * (3.0f - 2.0f * x);
-                if (bodyStrength <= 0.0f)
-                    used = 0;
+                if (bodyStrength > 0.0f)
+                {
+                    const int tile = R.bPlayerMeshShadows ? FindPlayerAtlasTile(lightKey) : -1;
+                    if (tile >= 0)
+                    {
+                        // Real player mesh silhouette shadow map replaces the 25 bone capsules for this light.
+                        playerTile = tile;
+                    }
+                    else
+                    {
+                        for (int j = 0; j < drawn->bodyCount; ++j)
+                        {
+                            if (ShapeDistance(drawn->body[j], at) > 0.2f)
+                                shapes[used++] = drawn->body[j];
+                        }
+                    }
+                }
             }
-            bodiesWithShadows.fetch_add(used ? 1u : 0u, std::memory_order_relaxed);
+            bodiesWithShadows.fetch_add((used || playerTile >= 0) ? 1u : 0u, std::memory_order_relaxed);
         }
         const int most = (std::min)(std::clamp(R.nPropShapesPerLight, 1, kShapesPerLight), kShapesPerLight - used);
         // (left as it is until filled: a std::pair's array was cleared for every light)
@@ -1679,12 +1787,18 @@ export struct VehicleBoxShadows
         if (shapesBound)
             if (auto pDevice = rage::grcDevice::GetD3DDevice())
                 RageDirect3DDevice9::SetTextureBoth(pDevice, 7, nullptr);
+        if (playerAtlasBound)
+            if (auto pDevice = rage::grcDevice::GetD3DDevice())
+                RageDirect3DDevice9::SetTextureBoth(pDevice, 12, nullptr);
         if (shapesTexture)
         {
             shapesTexture->Release();
             shapesTexture = nullptr;
         }
         shapesBound = false;
+        playerAtlasBound = false;
+        playerAtlasTileCount = 0;
+        playerAtlasSeenCount = 0;
     }
 
     static float SetForLight(IDirect3DDevice9* pDevice, const rage::CLightSource& light, bool& mapHasCars)
@@ -1709,6 +1823,7 @@ export struct VehicleBoxShadows
         int pedsUsed = 0;
         float pedLightSize = 0.0f;
         float bodyStrength = 1.0f; // c142.z, the player's bones' shadow by their light's nearness (ShapesForLight)
+        int playerTile = -1;       // tile index in PlayerShadowTex (s12) when using real player mesh shadows
         // VehicleBoxShadowsMaxDistance: a light ending that far from the camera has no boxes, people nor props, so none
         // of them is worked out for it (its boxes faded to nothing over the last 20 m, the props left out at once); each
         // of some 640 lights a frame at night still took its cars and their fades
@@ -2083,8 +2198,9 @@ export struct VehicleBoxShadows
             (light.mType == rage::LT_POINT || light.mType == rage::LT_SPOT || light.mType == rage::LT_CLAMPED))
         {
             FindDrawn();
+            PreparePlayerAtlas(pDevice);
             int bodyShapes = 0;
-            propsUsed = ShapesForLight(light, hasMap, shapes, bodyShapes, bodyStrength);
+            propsUsed = ShapesForLight(light, hasMap, shapes, bodyShapes, bodyStrength, playerTile);
             if (propsUsed)
             {
                 const float at[3] = { light.mPosition.x, light.mPosition.y, light.mPosition.z };
@@ -2102,13 +2218,13 @@ export struct VehicleBoxShadows
                 pedLightSize = R.fPedCapsuleLightSize + R.fPedCapsuleSoftening *
                     (std::max)(light.mPosition.z - (drawn->bodyCentre[2] - 1.0f) - 2.0f, 0.0f);
         }
-        if (!used && !pedsUsed && !propsUsed)
+        if (!used && !pedsUsed && !propsUsed && playerTile < 0)
         {
             if (constantsOn)
                 Off(pDevice);
             return 0.0f;
         }
-        // The shader works the shapes only where c149.w is above 0, and the props take none of it: a light whose boxes
+        // The shader works the shapes only where c149.w is above 0, and the props/player mesh take none of it: a light whose boxes
         // have faded out or never came in still lets them through
         if (!used && !pedsUsed)
             strength = 0.001f;
@@ -2147,6 +2263,35 @@ export struct VehicleBoxShadows
         pDevice->SetPixelShaderConstantF(125, &shapeSpheres[0][0], 4);
         pDevice->SetPixelShaderConstantF(116, &shapeSpheres[4][0], 2);
         pDevice->SetPixelShaderConstantF(119, &shapeSpheres[6][0], 2);
+        // Player mesh silhouette shadow map (c210-c213 + s12, zz_z_zz_zz_player_mesh_shadows.patch)
+        if (playerTile >= 0 && bodyStrength > 0.0f && TemporalAA::GetPlayerShadowAtlas())
+        {
+            const auto& req = playerAtlasTiles[playerTile].req;
+            if (!playerAtlasBound)
+            {
+                RageDirect3DDevice9::SetTextureBoth(pDevice, 12, TemporalAA::GetPlayerShadowAtlas());
+                pDevice->SetSamplerState(12, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+                pDevice->SetSamplerState(12, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+                pDevice->SetSamplerState(12, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+                pDevice->SetSamplerState(12, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+                pDevice->SetSamplerState(12, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+                pDevice->SetSamplerState(12, D3DSAMP_SRGBTEXTURE, FALSE);
+                playerAtlasBound = true;
+            }
+            const float tileParams[4] = {
+                req.OutTileOrigin[0], req.OutTileOrigin[1],
+                R.fPlayerMeshShadowSoftness / 1024.0f, bodyStrength
+            };
+            pDevice->SetPixelShaderConstantF(210, req.OutRow0, 1);
+            pDevice->SetPixelShaderConstantF(211, req.OutRow1, 1);
+            pDevice->SetPixelShaderConstantF(212, req.OutRow2, 1);
+            pDevice->SetPixelShaderConstantF(213, tileParams, 1);
+        }
+        else
+        {
+            const float off[4] = {};
+            pDevice->SetPixelShaderConstantF(213, off, 1);
+        }
         constantsOn = true;
         float strongest = 0.0f;
         for (int i = 0; i < used; ++i)
@@ -2171,10 +2316,16 @@ export struct VehicleBoxShadows
         const float off[4] = {};
         pDevice->SetPixelShaderConstantF(149, off, 1);
         pDevice->SetPixelShaderConstantF(115, off, 1);
+        pDevice->SetPixelShaderConstantF(213, off, 1);
         if (shapesBound)
         {
             RageDirect3DDevice9::SetTextureBoth(pDevice, 7, nullptr);
             shapesBound = false;
+        }
+        if (playerAtlasBound)
+        {
+            RageDirect3DDevice9::SetTextureBoth(pDevice, 12, nullptr);
+            playerAtlasBound = false;
         }
         constantsOn = false;
     }
