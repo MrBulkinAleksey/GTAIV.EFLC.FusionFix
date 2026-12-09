@@ -189,11 +189,12 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fThickness, R.fSSRThickness);
     effect->SetFloat(h.fEdgeFade, R.fSSREdgeFade);
     effect->SetFloat(h.fIntensity, R.fSSRIntensity);
-    effect->SetFloat(h.fPassThinObjects, R.bSSRPassThinObjects ? 1.0f : 0.0f);
+    // With DXR active, treat thick occluders as SSR misses so DXR fills their hidden side instead of SSR punching through
+    effect->SetFloat(h.fPassThinObjects, (R.bSSRPassThinObjects && !rtOn) ? 1.0f : 0.0f);
     effect->SetFloat(h.fStepJitter, R.bSSRStepJitter ? 1.0f : 0.0f);
     effect->SetFloat(h.fStepsPerPixel, 1.0f / R.fSSRStepPixels);
     effect->SetFloat(h.fMarchFullDepth, R.SSRMarchFullDepth() ? 1.0f : 0.0f);
-    const bool temporal = R.fSSRTemporalBlend > 0.0f && h.techSSRTemporal && R.SSRAccumSurf[half][0] && R.SSRAccumSurf[half][1] &&
+    const bool temporal = ssrOn && R.fSSRTemporalBlend > 0.0f && h.techSSRTemporal && R.SSRAccumSurf[half][0] && R.SSRAccumSurf[half][1] &&
                           R.SSRHitDistSurf[half];
     SetNoiseOffset(effect, temporal && R.bSSRTemporalJitter);
     effect->SetFloat(h.fTowardCamera, R.fSSRTowardCamera);
@@ -340,9 +341,9 @@ export void RenderScreenSpaceReflections()
     effect->End();
 
     // Debug view, while the G-buffer still holds this frame. Changes nothing the game sees.
-    // Smooth the result into the texture deferred_lighting reads.
+    // Smooth the result into the texture deferred_lighting reads (skipped in DXR-only mode: helper already denoised & resolved).
     R.bSSRDenoised = false;
-    if (R.fSSRDenoiseRadius > 0.0f && denoisedSurf && denoisedTex && h.techSSRDenoise)
+    if (ssrOn && R.fSSRDenoiseRadius > 0.0f && denoisedSurf && denoisedTex && h.techSSRDenoise)
     {
         effect->SetTexture(h.SSRResultTex2D, ssrTex);
         // The radius is in full size pixels, so the blur covers the same part of the screen.

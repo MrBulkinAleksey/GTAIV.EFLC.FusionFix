@@ -724,19 +724,31 @@ private:
                 out.GlossCutoff = R.fSSRGlossCutoff * 0.1f;
                 out.Wetness = R.fWetness;
 
-                // Sun direction and sky colours from the game's cloud/sky shader parameters
+                // Sun direction (Z-up world space) and sky colours from the game's cloud/sky shader parameters
                 const auto& sunDir = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
                 const auto& sunCol = rage::grmShaderInfo::getShaderParamData(R.CloudSunColorIdx);
                 const auto& skyCol = rage::grmShaderInfo::getShaderParamData(R.CloudSkyColorIdx);
                 const auto& sunsetCol = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
-                if (sunDir.size() >= 3)
+                const float usedLen = std::sqrt(R.CloudLastUsedSun[0] * R.CloudLastUsedSun[0] +
+                    R.CloudLastUsedSun[1] * R.CloudLastUsedSun[1] + R.CloudLastUsedSun[2] * R.CloudLastUsedSun[2]);
+                if (usedLen > 1e-4f)
                 {
-                    const float len = std::sqrt(sunDir[0] * sunDir[0] + sunDir[1] * sunDir[1] + sunDir[2] * sunDir[2]);
+                    out.SunDirection[0] = R.CloudLastUsedSun[0] / usedLen;
+                    out.SunDirection[1] = R.CloudLastUsedSun[1] / usedLen;
+                    out.SunDirection[2] = R.CloudLastUsedSun[2] / usedLen;
+                }
+                else if (sunDir.size() >= 3)
+                {
+                    // Sky SunDirection is Y-up; remap to GTA IV's Z-up world space (matching volumetricclouds.ixx)
+                    const float sx = sunDir[0] * R.CloudSkyAxisSign[0];
+                    const float sy = -sunDir[2] * R.CloudSkyAxisSign[1];
+                    const float sz = sunDir[1];
+                    const float len = std::sqrt(sx * sx + sy * sy + sz * sz);
                     if (len > 1e-4f)
                     {
-                        out.SunDirection[0] = sunDir[0] / len;
-                        out.SunDirection[1] = sunDir[1] / len;
-                        out.SunDirection[2] = sunDir[2] / len;
+                        out.SunDirection[0] = sx / len;
+                        out.SunDirection[1] = sy / len;
+                        out.SunDirection[2] = sz / len;
                     }
                 }
                 if (sunCol.size() >= 3)
