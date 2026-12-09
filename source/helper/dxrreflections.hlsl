@@ -408,9 +408,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
     const float3 f0 = float3(0.04, 0.04, 0.04);
     const float hitRoughness = 0.45;
 
-    // Ambient hemisphere matching GTA IV's deferred_lighting (c37 gLightAmbient0 * ~0.78 average material AO)
+    // Ambient hemisphere matching GTA IV's deferred_lighting (c37 gLightAmbient0)
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
-    float3 diffuse = albedo * ambientColor * lerp(0.84, 0.66, hemiDown) * ambientScale;
+    float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
     float3 highlight = 0.0;
 
     // Sun / moon directional light matching deferred_lighting (albedo * c18.xyz * c18.w * nl, no / PI)
@@ -533,7 +533,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     highlight *= 0.15;
     highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
-    return max(diffuse + highlight, 0.0);
+    // Slight diffuse lift (+15%) to match on-screen SSR brightness (which also includes surface env/spec energy)
+    return max(diffuse * 1.15 + highlight, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, out float3 light)

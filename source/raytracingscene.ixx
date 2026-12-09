@@ -69,7 +69,7 @@ namespace
     constexpr size_t CacheBudget = 96u << 20;
     constexpr size_t TextureCacheBudget = 24u << 20;
     constexpr uint16_t ModelCount = 31000;
-    constexpr uint64_t CollectionInterval = 50;
+    constexpr uint64_t CollectionInterval = 16;
     constexpr uint64_t UnusedLifetime = 5000;
 
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
