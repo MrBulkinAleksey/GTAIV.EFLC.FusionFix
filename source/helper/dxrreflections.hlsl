@@ -62,6 +62,8 @@ Texture2D<float4> gbufferNormal : register(t3);
 Texture2D<float4> gbufferSpecular : register(t4);
 ByteAddressBuffer surfaceNormals : register(t5);
 ByteAddressBuffer instanceMeta : register(t6);
+ByteAddressBuffer surfaceUvs : register(t7);
+ByteAddressBuffer texturePool : register(t8);
 
 RWTexture2D<float4> reflectionRaw : register(u0);
 RWTexture2D<float4> reflectionGuide : register(u1);
@@ -232,6 +234,42 @@ struct HitInfo
     bool frontFace;
 };
 
+float3 DecodeSrgb(float3 value)
+{
+    const float3 decoded = pow((value + 0.055) / 1.055, 2.4);
+    return lerp(decoded, value / 12.92, step(value, 0.04045));
+}
+
+float2 UnpackHalf2(uint packed)
+{
+    return float2(f16tof32(packed & 0xffffu), f16tof32(packed >> 16));
+}
+
+float3 SampleTexturePool(uint slot, float2 uv)
+{
+    const uint4 info = texturePool.Load4((slot - 1u) * 16u);
+    if (info.y == 0u || info.z == 0u)
+        return float3(0.24, 0.24, 0.25);
+    const int2 extent = int2(info.yz);
+    const float2 texel = frac(uv) * float2(extent) - 0.5;
+    const int2 corner = int2(floor(texel));
+    const float2 weight = frac(texel);
+    const int2 a = int2(corner.x < 0 ? extent.x - 1 : corner.x, corner.y < 0 ? extent.y - 1 : corner.y);
+    const int2 b = int2(a.x + 1 == extent.x ? 0 : a.x + 1, a.y + 1 == extent.y ? 0 : a.y + 1);
+    const int2 coords[4] = { a, int2(b.x, a.y), int2(a.x, b.y), b };
+    float3 c[4];
+    [unroll]
+    for (uint k = 0; k < 4; ++k)
+    {
+        const uint packed = texturePool.Load(info.x + 4u * (uint(coords[k].x) + info.y * uint(coords[k].y)));
+        float3 rgb = float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) * (1.0 / 255.0);
+        if ((info.w & 1u) != 0u)
+            rgb = DecodeSrgb(rgb);
+        c[k] = rgb;
+    }
+    return lerp(lerp(c[0], c[1], weight.x), lerp(c[2], c[3], weight.x), weight.y);
+}
+
 bool TraceNearest(RayDesc ray, out HitInfo info)
 {
     info = (HitInfo)0;
@@ -247,7 +285,8 @@ bool TraceNearest(RayDesc ray, out HitInfo info)
     const uint instanceId = query.CommittedInstanceID();
     const uint primitiveId = query.CommittedPrimitiveIndex();
     const uint4 meta = instanceMeta.Load4(instanceId * 16u);
-    const uint packedN = surfaceNormals.Load((meta.x + primitiveId) * 4u);
+    const uint triIndex = meta.x + primitiveId;
+    const uint packedN = surfaceNormals.Load(triIndex * 4u);
     const float3 objN = UnpackOctUint(packedN);
     const float3x4 o2w = query.CommittedObjectToWorld3x4();
     float3 worldN = float3(dot(o2w[0].xyz, objN), dot(o2w[1].xyz, objN), dot(o2w[2].xyz, objN));
@@ -256,9 +295,20 @@ bool TraceNearest(RayDesc ray, out HitInfo info)
     if (dot(worldN, ray.Direction) > 0.0)
         worldN = -worldN;
     info.worldNormal = worldN;
-    if (meta.y != 0u)
+
+    const uint diffuseSlot = meta.z;
+    const uint albedoRgb = meta.y & 0x00ffffffu;
+    if (diffuseSlot != 0u)
     {
-        const float3 srgb = float3(meta.y & 255u, (meta.y >> 8) & 255u, (meta.y >> 16) & 255u) * (1.0 / 255.0);
+        const uint3 packedUv = surfaceUvs.Load3(triIndex * 12u);
+        const float2 bary = query.CommittedTriangleBarycentrics();
+        const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
+            UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
+        info.albedo = clamp(SampleTexturePool(diffuseSlot, uv), 0.02, 0.92);
+    }
+    else if (albedoRgb != 0u)
+    {
+        const float3 srgb = float3(albedoRgb & 255u, (albedoRgb >> 8) & 255u, (albedoRgb >> 16) & 255u) * (1.0 / 255.0);
         info.albedo = clamp(srgb * srgb, 0.04, 0.85);
     }
     else

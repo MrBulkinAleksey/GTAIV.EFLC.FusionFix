@@ -4,11 +4,14 @@ module;
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <raytracing_scene_protocol.hpp>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -23,12 +26,22 @@ import upscaler;
 
 namespace
 {
+    struct DecodedTexture
+    {
+        uint32_t id = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<uint8_t> rgba; // width * height * 4
+    };
+
     struct Mesh
     {
         uint64_t id = 0;
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
+        std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
         uint32_t albedoRgb8 = 0;
+        std::shared_ptr<const DecodedTexture> diffuseTexture;
     };
 
     struct Instance
@@ -54,6 +67,7 @@ namespace
     namespace Protocol = RayTracingSceneProtocol;
     constexpr size_t CopyBudget = Protocol::GeometryCapacity - sizeof(Protocol::Geometry);
     constexpr size_t CacheBudget = 96u << 20;
+    constexpr size_t TextureCacheBudget = 24u << 20;
     constexpr uint16_t ModelCount = 31000;
     constexpr uint64_t CollectionInterval = 125;
     constexpr uint64_t UnusedLifetime = 5000;
@@ -67,7 +81,9 @@ namespace
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
     uint64_t nextMeshId = 0;
+    uint32_t nextTextureId = 0;
     size_t cachedBytes = 0;
+    size_t cachedTextureBytes = 0;
 
     // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
     Protocol::FrameData currentFrame{};
@@ -92,6 +108,7 @@ namespace
         uint32_t acknowledged = 0;
         std::shared_ptr<const Snapshot> sent;
         std::unordered_set<uint64_t> resident;
+        std::unordered_set<uint32_t> sentTextures;
         std::unordered_map<uint64_t, DeferredMesh> deferred;
         bool moreToSend = false;
         bool reported = false;
@@ -141,6 +158,237 @@ namespace
     {
         T value{};
         return Copy(&value, address, sizeof(value)) ? value : T{};
+    }
+
+    uint16_t FloatToHalf(float value)
+    {
+        if (!std::isfinite(value))
+            return 0;
+        const uint32_t bits = std::bit_cast<uint32_t>(value);
+        const uint32_t sign = (bits >> 16) & 0x8000u;
+        int32_t exp = int32_t((bits >> 23) & 0xffu) - 127 + 15;
+        uint32_t mant = bits & 0x7fffffu;
+        if (exp <= 0)
+        {
+            if (exp < -10)
+                return static_cast<uint16_t>(sign);
+            mant |= 0x800000u;
+            const uint32_t shift = static_cast<uint32_t>(14 - exp);
+            return static_cast<uint16_t>(sign | (mant >> shift));
+        }
+        if (exp >= 31)
+            return static_cast<uint16_t>(sign | 0x7bffu);
+        return static_cast<uint16_t>(sign | (uint32_t(exp) << 10) | (mant >> 13));
+    }
+
+    uint32_t PackHalf2(float u, float v)
+    {
+        return uint32_t(FloatToHalf(u)) | (uint32_t(FloatToHalf(v)) << 16);
+    }
+
+    struct TextureKey
+    {
+        uintptr_t texture;
+        uintptr_t pixels;
+        bool operator==(const TextureKey&) const = default;
+    };
+
+    struct TextureKeyHash
+    {
+        size_t operator()(const TextureKey& k) const
+        {
+            return (k.texture >> 4) ^ (k.pixels * 16777619u);
+        }
+    };
+
+    struct CachedTexture
+    {
+        std::shared_ptr<const DecodedTexture> decoded;
+        uint64_t lastUsed;
+    };
+    std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textureCache;
+
+    void DecodeRgb565(uint16_t c, uint8_t out[3])
+    {
+        const uint32_t r = (c >> 11) & 31u;
+        const uint32_t g = (c >> 5) & 63u;
+        const uint32_t b = c & 31u;
+        out[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
+        out[1] = static_cast<uint8_t>((g << 2) | (g >> 4));
+        out[2] = static_cast<uint8_t>((b << 3) | (b >> 2));
+    }
+
+    void DecodeDxtColorBlock(const uint8_t* block, uint8_t rgba[16][4], bool allowTransparent)
+    {
+        const uint16_t c0 = uint16_t(block[0]) | (uint16_t(block[1]) << 8);
+        const uint16_t c1 = uint16_t(block[2]) | (uint16_t(block[3]) << 8);
+        uint8_t pal[4][4]{};
+        DecodeRgb565(c0, pal[0]); pal[0][3] = 255;
+        DecodeRgb565(c1, pal[1]); pal[1][3] = 255;
+        if (!allowTransparent || c0 > c1)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                pal[2][c] = static_cast<uint8_t>((2 * int(pal[0][c]) + int(pal[1][c]) + 1) / 3);
+                pal[3][c] = static_cast<uint8_t>((int(pal[0][c]) + 2 * int(pal[1][c]) + 1) / 3);
+            }
+            pal[2][3] = 255;
+            pal[3][3] = 255;
+        }
+        else
+        {
+            for (int c = 0; c < 3; ++c)
+                pal[2][c] = static_cast<uint8_t>((int(pal[0][c]) + int(pal[1][c])) / 2);
+            pal[2][3] = 255;
+            pal[3][3] = 0;
+        }
+        const uint32_t bits = uint32_t(block[4]) | (uint32_t(block[5]) << 8) |
+            (uint32_t(block[6]) << 16) | (uint32_t(block[7]) << 24);
+        for (int i = 0; i < 16; ++i)
+        {
+            const uint32_t idx = (bits >> (i * 2)) & 3u;
+            std::memcpy(rgba[i], pal[idx], 4);
+        }
+    }
+
+    std::shared_ptr<const DecodedTexture> DecodeGrcTexture(uintptr_t texPtr, uint64_t now)
+    {
+        if (!texPtr)
+            return {};
+        const auto pixels = Read<uintptr_t>(texPtr + 0x48);
+        const auto width = Read<uint16_t>(texPtr + 0x1c);
+        const auto height = Read<uint16_t>(texPtr + 0x1e);
+        const auto format = Read<uint32_t>(texPtr + 0x20);
+        if (!pixels || !width || !height || width > 4096 || height > 4096)
+            return {};
+
+        const TextureKey key{ texPtr, pixels };
+        if (const auto it = textureCache.find(key); it != textureCache.end())
+        {
+            it->second.lastUsed = now;
+            return it->second.decoded;
+        }
+
+        constexpr uint32_t FmtDxt1 = 0x31545844u; // 'DXT1'
+        constexpr uint32_t FmtDxt3 = 0x33545844u; // 'DXT3'
+        constexpr uint32_t FmtDxt5 = 0x35545844u; // 'DXT5'
+        constexpr uint32_t FmtA8R8G8B8 = 21u;
+        constexpr uint32_t FmtX8R8G8B8 = 22u;
+        const bool isDxt1 = format == FmtDxt1;
+        const bool isDxt35 = format == FmtDxt3 || format == FmtDxt5;
+        const bool isBgra = format == FmtA8R8G8B8 || format == FmtX8R8G8B8;
+        if (!isDxt1 && !isDxt35 && !isBgra)
+            return {};
+
+        const uint32_t outW = (std::min)(uint32_t(width), Protocol::MaxTextureSide);
+        const uint32_t outH = (std::min)(uint32_t(height), Protocol::MaxTextureSide);
+        const size_t outBytes = size_t(outW) * outH * 4;
+        if (cachedTextureBytes + outBytes > TextureCacheBudget)
+            return {};
+
+        auto decoded = std::make_shared<DecodedTexture>();
+        decoded->width = outW;
+        decoded->height = outH;
+        decoded->rgba.resize(outBytes);
+
+        if (isDxt1 || isDxt35)
+        {
+            const uint32_t blocksX = (width + 3u) / 4u;
+            const uint32_t blocksY = (height + 3u) / 4u;
+            const uint32_t blockBytes = isDxt1 ? 8u : 16u;
+            const uint32_t colorOffset = isDxt1 ? 0u : 8u;
+            for (uint32_t y = 0; y < outH; ++y)
+            {
+                const uint32_t sy = (y * height) / outH;
+                const uint32_t by = sy / 4u;
+                const uint32_t ly = sy & 3u;
+                for (uint32_t x = 0; x < outW; ++x)
+                {
+                    const uint32_t sx = (x * width) / outW;
+                    const uint32_t bx = sx / 4u;
+                    const uint32_t lx = sx & 3u;
+                    uint8_t block[8];
+                    const uintptr_t addr = pixels + (size_t(by) * blocksX + bx) * blockBytes + colorOffset;
+                    if (!Copy(block, addr, sizeof(block)))
+                        return {};
+                    uint8_t texels[16][4];
+                    DecodeDxtColorBlock(block, texels, isDxt1);
+                    std::memcpy(&decoded->rgba[(size_t(y) * outW + x) * 4], texels[ly * 4 + lx], 4);
+                }
+            }
+        }
+        else
+        {
+            for (uint32_t y = 0; y < outH; ++y)
+            {
+                const uint32_t sy = (y * height) / outH;
+                for (uint32_t x = 0; x < outW; ++x)
+                {
+                    const uint32_t sx = (x * width) / outW;
+                    uint8_t bgra[4];
+                    if (!Copy(bgra, pixels + (size_t(sy) * width + sx) * 4, 4))
+                        return {};
+                    auto* dst = &decoded->rgba[(size_t(y) * outW + x) * 4];
+                    dst[0] = bgra[2];
+                    dst[1] = bgra[1];
+                    dst[2] = bgra[0];
+                    dst[3] = format == FmtA8R8G8B8 ? bgra[3] : 255;
+                }
+            }
+        }
+
+        decoded->id = ++nextTextureId;
+        cachedTextureBytes += outBytes;
+        textureCache.emplace(key, CachedTexture{ decoded, now });
+        return decoded;
+    }
+
+    bool LooksNonDiffuseName(const char* name)
+    {
+        if (!name || !name[0])
+            return false;
+        std::string lower;
+        lower.reserve(64);
+        for (size_t i = 0; i < 64 && name[i]; ++i)
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(name[i]))));
+        return lower.find("_n.") != std::string::npos || lower.find("_s.") != std::string::npos ||
+            lower.find("_norm") != std::string::npos || lower.find("normal") != std::string::npos ||
+            lower.find("_spec") != std::string::npos || lower.find("bump") != std::string::npos ||
+            lower.find("envmap") != std::string::npos || lower.find("reflect") != std::string::npos;
+    }
+
+    uintptr_t FindDiffuseTexture(uintptr_t shader)
+    {
+        if (!shader)
+            return 0;
+        const auto params = Read<uintptr_t>(shader + 0x14);
+        const auto count = Read<uint8_t>(shader + 0x1c);
+        const auto types = Read<uintptr_t>(shader + 0x24);
+        if (!params || !types || !count || count > 32)
+            return 0;
+        uintptr_t fallback = 0;
+        for (uint8_t i = 0; i < count; ++i)
+        {
+            if (Read<uint8_t>(types + i) != 0)
+                continue;
+            const auto tex = Read<uintptr_t>(params + i * sizeof(uintptr_t));
+            if (!tex)
+                continue;
+            if (!fallback)
+                fallback = tex;
+            char name[64]{};
+            const auto namePtr = Read<uintptr_t>(tex + 0x14);
+            if (namePtr && Copy(name, namePtr, sizeof(name) - 1))
+            {
+                if (!LooksNonDiffuseName(name))
+                    return tex;
+            }
+            else
+            {
+                return tex;
+            }
+        }
+        return fallback;
     }
 
     struct Placement
@@ -220,6 +468,7 @@ namespace
     struct MeshSource
     {
         uintptr_t geometry;
+        uintptr_t shader;
         uintptr_t vertices;
         uintptr_t indices;
         uint32_t stride;
@@ -228,17 +477,22 @@ namespace
         uint16_t model;
         uint16_t positionOffset;
         uint16_t colorOffset;
+        uint16_t uvOffset;
+        uint8_t uvType; // 0: none, 1: float2, 2: float16_2
         bool hasColor;
         bool operator==(const MeshSource&) const = default;
 
-        size_t Bytes() const { return size_t(vertexCount) * 12 + size_t(indexCount) * sizeof(uint32_t); }
+        size_t Bytes() const
+        {
+            return size_t(vertexCount) * (12 + (uvType ? 4 : 0)) + size_t(indexCount) * sizeof(uint32_t);
+        }
     };
 
     struct MeshSourceHash
     {
         size_t operator()(const MeshSource& m) const
         {
-            return (m.geometry >> 4) ^ (m.vertices * 16777619u) ^ m.indices;
+            return (m.geometry >> 4) ^ (m.shader * 2654435761u) ^ (m.vertices * 16777619u) ^ m.indices;
         }
     };
 
@@ -251,13 +505,14 @@ namespace
 
     enum class MeshStatus { Ready, Shader, Layout, Buffers, Budget, Invalid };
 
-    MeshStatus GetMeshSource(uintptr_t geometry, MeshSource& mesh)
+    MeshStatus GetMeshSource(uintptr_t geometry, uintptr_t shader, MeshSource& mesh)
     {
         const auto vb = Read<uintptr_t>(geometry + 0xc), ib = Read<uintptr_t>(geometry + 0x1c);
         if (!geometry || !vb || !ib || Read<uintptr_t>(geometry + 0x44) || Read<uint32_t>(geometry + 0x48) ||
             Read<uint16_t>(geometry + 0x36) != 3)
             return MeshStatus::Layout;
         mesh.geometry = geometry;
+        mesh.shader = shader;
         mesh.vertices = Read<uintptr_t>(vb + 0x20);
         mesh.indices = Read<uintptr_t>(ib + 0x10);
         mesh.stride = Read<uint32_t>(vb + 0xc);
@@ -265,6 +520,8 @@ namespace
         mesh.indexCount = Read<uint32_t>(geometry + 0x2c);
         mesh.hasColor = false;
         mesh.colorOffset = 0;
+        mesh.uvType = 0;
+        mesh.uvOffset = 0;
         if (!mesh.vertices || !mesh.indices || !mesh.vertexCount || !mesh.indexCount || mesh.indexCount % 3 ||
             mesh.indexCount > Read<uint32_t>(ib + 4) || mesh.stride > 256)
             return MeshStatus::Buffers;
@@ -296,11 +553,24 @@ namespace
                 mesh.hasColor = true;
                 mesh.colorOffset = element.Offset;
             }
+            else if (element.Usage == D3DDECLUSAGE_TEXCOORD && !element.UsageIndex)
+            {
+                if (element.Type == D3DDECLTYPE_FLOAT2 && element.Offset + 8u <= mesh.stride)
+                {
+                    mesh.uvType = 1;
+                    mesh.uvOffset = element.Offset;
+                }
+                else if (element.Type == D3DDECLTYPE_FLOAT16_2 && element.Offset + 4u <= mesh.stride)
+                {
+                    mesh.uvType = 2;
+                    mesh.uvOffset = element.Offset;
+                }
+            }
         }
         return MeshStatus::Layout;
     }
 
-    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source)
+    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, uint64_t now)
     {
         std::vector<uint16_t> indices(source.indexCount);
         if (!Copy(indices.data(), source.indices, indices.size() * sizeof(uint16_t)))
@@ -310,6 +580,8 @@ namespace
         if (std::any_of(indices.begin(), indices.end(), [&](uint16_t i) { return i >= source.vertexCount; }))
             return {};
         mesh->positions.resize(source.vertexCount);
+        if (source.uvType)
+            mesh->uvs.resize(source.vertexCount);
         const size_t last = size_t(source.vertexCount - 1) * source.stride + source.positionOffset + 12;
         if (last > UINTPTR_MAX - source.vertices)
             return {};
@@ -317,14 +589,27 @@ namespace
         uint32_t colorSamples = 0;
         for (size_t i = 0; i < mesh->positions.size(); ++i)
         {
+            const uintptr_t vAddr = source.vertices + i * source.stride;
             auto& position = mesh->positions[i];
-            if (!Copy(position.data(), source.vertices + i * source.stride + source.positionOffset, sizeof(position)) ||
+            if (!Copy(position.data(), vAddr + source.positionOffset, sizeof(position)) ||
                 !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
                 return {};
+            if (source.uvType == 1)
+            {
+                float uv[2]{};
+                if (Copy(uv, vAddr + source.uvOffset, sizeof(uv)))
+                    mesh->uvs[i] = PackHalf2(uv[0], uv[1]);
+            }
+            else if (source.uvType == 2)
+            {
+                uint32_t half2 = 0;
+                if (Copy(&half2, vAddr + source.uvOffset, sizeof(half2)))
+                    mesh->uvs[i] = half2;
+            }
             if (source.hasColor && (i & 7u) == 0)
             {
                 uint32_t argb = 0;
-                if (Copy(&argb, source.vertices + i * source.stride + source.colorOffset, sizeof(argb)))
+                if (Copy(&argb, vAddr + source.colorOffset, sizeof(argb)))
                 {
                     sumR += (argb >> 16) & 0xffu;
                     sumG += (argb >> 8) & 0xffu;
@@ -341,15 +626,20 @@ namespace
             if (r + g + b > 24)
                 mesh->albedoRgb8 = (b << 16) | (g << 8) | r;
         }
+        if (source.uvType && source.shader)
+        {
+            if (const auto diffuseTex = FindDiffuseTexture(source.shader))
+                mesh->diffuseTexture = DecodeGrcTexture(diffuseTex, now);
+        }
         mesh->id = ++nextMeshId;
         return mesh;
     }
 
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
-    std::vector<uintptr_t> OpaqueGeometries(uintptr_t drawable, uint32_t& skipped)
+    std::vector<std::pair<uintptr_t, uintptr_t>> OpaqueGeometries(uintptr_t drawable, uint32_t& skipped)
     {
-        std::vector<uintptr_t> result;
+        std::vector<std::pair<uintptr_t, uintptr_t>> result;
         const auto group = Read<uintptr_t>(drawable + 8);
         const auto shaders = Read<uintptr_t>(group + 8);
         const auto shaderCount = Read<uint16_t>(group + 0xc);
@@ -380,7 +670,7 @@ namespace
                         continue;
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
-                        result.push_back(geometry);
+                        result.emplace_back(geometry, shader);
                 }
             }
             break;
@@ -412,11 +702,11 @@ namespace
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto geometry : OpaqueGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)]))
+        for (const auto [geometry, shader] : OpaqueGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)]))
         {
             MeshSource source{};
             source.model = model;
-            auto status = GetMeshSource(geometry, source);
+            auto status = GetMeshSource(geometry, shader, source);
             if (status == MeshStatus::Ready)
             {
                 const auto entry = cache.find(source);
@@ -430,7 +720,7 @@ namespace
                 else
                 {
                     stats.bytes += source.Bytes();
-                    if (auto mesh = CopyMesh(source))
+                    if (auto mesh = CopyMesh(source, now))
                     {
                         cache.emplace(source, CachedMesh{ mesh, now });
                         cachedBytes += source.Bytes();
@@ -452,6 +742,13 @@ namespace
             if (now - entry.second.lastUsed < UnusedLifetime)
                 return false;
             cachedBytes -= entry.first.Bytes();
+            return true;
+        });
+        std::erase_if(textureCache, [&](const auto& entry)
+        {
+            if (now - entry.second.lastUsed < UnusedLifetime)
+                return false;
+            cachedTextureBytes -= entry.second.decoded ? entry.second.decoded->rgba.size() : 0;
             return true;
         });
         Stats stats;
@@ -535,9 +832,10 @@ namespace
         if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d, buildings %u, objects %u, vehicles %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB; meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d, buildings %u, objects %u, vehicles %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], buildings, objects, vehicles, stats.buildings, stats.objects, stats.vehicles,
                 stats.unloaded, stats.lodParents, snapshot->instances.size(), stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
+                textureCache.size(), cachedTextureBytes / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
         const auto previous = published.load();
@@ -568,6 +866,7 @@ namespace
             link.acknowledged = 0;
             link.sent.reset();
             link.resident.clear();
+            link.sentTextures.clear();
             link.deferred.clear();
             link.moreToSend = false;
             link.reported = false;
@@ -611,6 +910,7 @@ namespace
         const auto serial = shared.Serial + 1;
         std::unordered_set<uint64_t> used;
         size_t bytes = 0;
+        size_t texBytes = 0;
         uint32_t instances = 0;
         uint32_t newMeshes = 0;
         link.moreToSend = false;
@@ -627,10 +927,15 @@ namespace
                         if (deferred->second.requiredBytes > freeBytes)
                             continue;
                     }
-                    const Protocol::Geometry record{ mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()) };
+                    const bool hasUvs = mesh.uvs.size() == mesh.positions.size() && !mesh.uvs.empty();
+                    const Protocol::Geometry record{
+                        mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()),
+                        hasUvs ? Protocol::GeometryFlags::HasUvs : 0u, 0u
+                    };
                     const size_t vertices = mesh.positions.size() * sizeof(mesh.positions.front());
                     const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
-                    if (newMeshes == Protocol::MaxNewMeshes || sizeof(record) + vertices + indices > Protocol::GeometryCapacity - bytes)
+                    const size_t uvBytes = hasUvs ? mesh.uvs.size() * sizeof(uint32_t) : 0;
+                    if (newMeshes == Protocol::MaxNewMeshes || sizeof(record) + vertices + indices + uvBytes > Protocol::GeometryCapacity - bytes)
                     {
                         link.moreToSend = true;
                         continue;
@@ -644,19 +949,51 @@ namespace
                     std::memcpy(data, &record, sizeof(record));
                     std::memcpy(data + sizeof(record), mesh.positions.data(), vertices);
                     std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
-                    bytes += sizeof(record) + vertices + indices;
+                    if (hasUvs)
+                        std::memcpy(data + sizeof(record) + vertices + indices, mesh.uvs.data(), uvBytes);
+                    bytes += sizeof(record) + vertices + indices + uvBytes;
                     ++newMeshes;
+                }
+                uint32_t diffuseTexId = 0;
+                if (mesh.diffuseTexture && mesh.diffuseTexture->id != 0)
+                {
+                    const auto& tex = *mesh.diffuseTexture;
+                    if (link.sentTextures.contains(tex.id))
+                    {
+                        diffuseTexId = tex.id;
+                    }
+                    else
+                    {
+                        const size_t needed = sizeof(Protocol::TextureRecord) + tex.rgba.size();
+                        if (needed <= Protocol::TextureCapacity - texBytes)
+                        {
+                            const Protocol::TextureRecord rec{ tex.id, tex.width, tex.height, 1u };
+                            auto* dst = shared.TextureData + texBytes;
+                            std::memcpy(dst, &rec, sizeof(rec));
+                            std::memcpy(dst + sizeof(rec), tex.rgba.data(), tex.rgba.size());
+                            texBytes += needed;
+                            link.sentTextures.insert(tex.id);
+                            diffuseTexId = tex.id;
+                        }
+                        else
+                        {
+                            link.moreToSend = true;
+                        }
+                    }
                 }
                 used.insert(mesh.id);
                 auto& out = shared.Instances[instances++];
                 out.Id = mesh.id;
                 out.Flags = instance.flags;
                 out.AlbedoRgb8 = mesh.albedoRgb8;
+                out.DiffuseTextureId = diffuseTexId;
+                out.Reserved = 0;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
         std::erase_if(link.deferred, [serial](const auto& entry) { return entry.second.lastSeen != serial; });
         shared.InstanceCount = instances;
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
+        shared.TextureBytes = static_cast<uint32_t>(texBytes);
         shared.Serial = serial;
         link.sent = std::move(snapshot);
         link.resident = std::move(used);
@@ -759,6 +1096,8 @@ namespace
                         published.store({});
                         cache.clear();
                         cachedBytes = 0;
+                        textureCache.clear();
+                        cachedTextureBytes = 0;
                         return;
                     }
                     const float centre[] = { place.rows[0][3], place.rows[1][3], place.rows[2][3] };

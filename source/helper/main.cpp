@@ -2151,7 +2151,7 @@ namespace
             if (runRtReflections)
             {
                 device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection });
-                rayTracingReflections.Execute(cmd, rayTracingScene, device.Texture(T::Color), device.Texture(T::Depth),
+                rayTracingReflections.Execute(cmd, device.queue.Get(), rayTracingScene, device.Texture(T::Color), device.Texture(T::Depth),
                     device.Texture(T::RtNormal), device.Texture(T::RtSpecular), device.Texture(T::RtReflection), width, height, Log);
                 device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection });
             }

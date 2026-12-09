@@ -1619,6 +1619,11 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 current = TemporalPremultiply(tex2Dlod(SSRResultTex, float4(uv, 0, 0)));
     if (fTemporalBlend <= 0.0)
         return GIHistoryDebug() ? float4(1.0, 0.0, 1.0, 1.0) : TemporalResult(current);
+    // Where SSR missed (hitDist <= 0) while DXR reflections are active, the pixel was filled by DXR, which
+    // already ran mirror-image temporal reprojection and filtering in the helper: pass it straight through
+    // instead of smearing it with surface-reprojected history.
+    if (fTemporalAnySurface <= 0.0 && fUseRayReflections > 0.5 && tex2Dlod(SSRHitDistTex, float4(uv, 0, 0)).r <= 0.0)
+        return TemporalResult(current);
 
     float4 m1 = current, m2 = current * current;
     [unroll]

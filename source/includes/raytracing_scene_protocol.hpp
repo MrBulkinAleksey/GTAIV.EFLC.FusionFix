@@ -6,24 +6,42 @@
 
 namespace RayTracingSceneProtocol
 {
-    constexpr uint32_t Magic = 0x46525433; // FRT3
-    constexpr uint32_t Version = 2;
+    constexpr uint32_t Magic = 0x46525434; // FRT4
+    constexpr uint32_t Version = 3;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
+    constexpr size_t TextureCapacity = 2u << 20;
     constexpr uint32_t MaxNewMeshes = 32;
     constexpr uint32_t MaxLights = 256;
+    constexpr uint32_t MaxTextureSide = 64;
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)
     {
         std::swprintf(name, 96, L"Local\\GTAIV.EFLC.FusionFix.DXR.%u", process);
     }
 
-    // Geometry is model-space float3 positions followed by uint32 indices. Instances use D3D12's 3x4 transform.
+    namespace GeometryFlags
+    {
+        constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
+    }
+
+    // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
     struct Geometry
     {
         uint64_t Id;
         uint32_t Vertices;
         uint32_t Indices;
+        uint32_t Flags;
+        uint32_t Reserved;
+    };
+
+    struct TextureRecord
+    {
+        uint32_t Id;
+        uint32_t Width;
+        uint32_t Height;
+        uint32_t Flags; // bit 0: sRGB
+        // Followed by Width * Height * 4 RGBA8 bytes
     };
 
     namespace InstanceFlags
@@ -38,7 +56,9 @@ namespace RayTracingSceneProtocol
         uint64_t Id;
         float Transform[3][4];
         uint32_t Flags;
-        uint32_t AlbedoRgb8; // 0x00BBGGRR linear-ish average albedo tint, 0 = default neutral
+        uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
+        uint32_t DiffuseTextureId; // 0 = none
+        uint32_t Reserved;
     };
 
     namespace LightFlags
@@ -76,7 +96,7 @@ namespace RayTracingSceneProtocol
         float PreviousWorldToClip[4][4];
         float Jitter[2];
         float PreviousJitter[2];
-        float SunDirection[3];    // unit vector pointing TOWARDS the sun
+        float SunDirection[3];    // unit vector pointing TOWARDS the sun (world Z-up)
         float SunIntensity;
         float SunColor[3];
         float AmbientScale;
@@ -111,6 +131,7 @@ namespace RayTracingSceneProtocol
         uint32_t Signature;
         uint32_t Serial;
         uint32_t GeometryBytes;
+        uint32_t TextureBytes;
         uint32_t InstanceCount;
         Status Result;
         uint32_t SeenSerial;
@@ -118,15 +139,16 @@ namespace RayTracingSceneProtocol
         uint32_t ResidentMeshes;
         uint32_t FreeBottomBytes;
         uint32_t RejectedCount;
-        RejectedMesh Rejected[MaxNewMeshes];
         uint32_t FrameSerial;
-        uint32_t ReservedHeader;
+        RejectedMesh Rejected[MaxNewMeshes];
         FrameData Frame;
         Instance Instances[MaxInstances];
         uint8_t GeometryData[GeometryCapacity];
+        uint8_t TextureData[TextureCapacity];
     };
-    static_assert(sizeof(Geometry) == 16);
-    static_assert(sizeof(Instance) == 64);
+    static_assert(sizeof(Geometry) == 24);
+    static_assert(sizeof(TextureRecord) == 16);
+    static_assert(sizeof(Instance) == 72);
     static_assert(sizeof(Light) == 64);
     static_assert(sizeof(RejectedMesh) == 16);
     static_assert(offsetof(Shared, Frame) % 8 == 0);
