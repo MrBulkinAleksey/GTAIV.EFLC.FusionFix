@@ -300,13 +300,25 @@ bool TraceNearest(RayDesc ray, out HitInfo info)
 
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
+    const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     if (diffuseSlot != 0u)
     {
         const uint3 packedUv = surfaceUvs.Load3(triIndex * 12u);
         const float2 bary = query.CommittedTriangleBarycentrics();
         const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
             UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
-        info.albedo = clamp(SampleTexturePool(diffuseSlot, uv), 0.02, 0.92);
+        float3 tex = SampleTexturePool(diffuseSlot, uv);
+        if (isVehicle && albedoRgb != 0u)
+        {
+            // GTA IV car paint uses a bright neutral/white diffuse texture tinted by CCustomShaderEffectVehicle primary RGB;
+            // apply paint tint to bright neutral texels while preserving colored decals, lights, and dark grilles/interior.
+            const float3 paint = float3(albedoRgb & 255u, (albedoRgb >> 8) & 255u, (albedoRgb >> 16) & 255u) * (1.0 / 255.0);
+            const float texMin = min(tex.r, min(tex.g, tex.b));
+            const float texMax = max(tex.r, max(tex.g, tex.b));
+            const float neutral = saturate(1.0 - (texMax - texMin) * 4.0) * smoothstep(0.45, 0.85, texMin);
+            tex = lerp(tex, tex * paint, neutral);
+        }
+        info.albedo = clamp(tex, 0.02, 0.92);
     }
     else if (albedoRgb != 0u)
     {

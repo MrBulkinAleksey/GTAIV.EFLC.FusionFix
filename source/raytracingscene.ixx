@@ -49,10 +49,11 @@ namespace
         std::shared_ptr<const Mesh> mesh;
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
         uint32_t flags = 0;
+        uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
 
         bool operator==(const Instance& other) const
         {
-            return mesh == other.mesh && flags == other.flags &&
+            return mesh == other.mesh && flags == other.flags && colorRgb8 == other.colorRgb8 &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
     };
@@ -888,6 +889,28 @@ namespace
         return info;
     }
 
+    // Read CVehicle's primary paint color from CCustomShaderEffectVehicle:
+    // entity +0x34 -> drawHandler, +0x04 -> CCustomShaderEffectVehicle, +0x10 -> float[3] RGB in [0..1].
+    uint32_t ReadVehiclePaintRgb8(uintptr_t vehicle)
+    {
+        const auto drawHandler = Read<uintptr_t>(vehicle + 0x34);
+        if (!drawHandler)
+            return 0;
+        const auto shaderEffect = Read<uintptr_t>(drawHandler + 0x04);
+        if (!shaderEffect)
+            return 0;
+        float rgb[3]{};
+        if (!Copy(rgb, shaderEffect + 0x10, sizeof(rgb)))
+            return 0;
+        for (float c : rgb)
+            if (!std::isfinite(c) || c < -0.05f || c > 2.0f)
+                return 0;
+        const uint32_t r = static_cast<uint32_t>(std::clamp(rgb[0], 0.03f, 1.0f) * 255.0f + 0.5f);
+        const uint32_t g = static_cast<uint32_t>(std::clamp(rgb[1], 0.03f, 1.0f) * 255.0f + 0.5f);
+        const uint32_t b = static_cast<uint32_t>(std::clamp(rgb[2], 0.03f, 1.0f) * 255.0f + 0.5f);
+        return (b << 16) | (g << 8) | r;
+    }
+
     void AddVehicleWheels(uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
         Snapshot& snapshot, Stats& stats)
     {
@@ -1095,6 +1118,8 @@ namespace
                 ++stats.lodParents;
                 continue;
             }
+            const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
+                ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
             for (const auto& mesh : byModel.at(candidate.model))
             {
                 if (snapshot->instances.size() == Protocol::MaxInstances)
@@ -1102,6 +1127,7 @@ namespace
                 auto& instance = snapshot->instances.emplace_back();
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
+                instance.colorRgb8 = vehiclePaint;
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 stats.triangles += mesh->indices.size() / 3;
             }
@@ -1279,7 +1305,7 @@ namespace
                 auto& out = shared.Instances[instances++];
                 out.Id = mesh.id;
                 out.Flags = instance.flags;
-                out.AlbedoRgb8 = mesh.albedoRgb8;
+                out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureId = diffuseTexId;
                 out.Reserved = 0;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
