@@ -731,7 +731,22 @@ private:
                 const auto& sunsetCol = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
                 const float usedLen = std::sqrt(R.CloudLastUsedSun[0] * R.CloudLastUsedSun[0] +
                     R.CloudLastUsedSun[1] * R.CloudLastUsedSun[1] + R.CloudLastUsedSun[2] * R.CloudLastUsedSun[2]);
-                if (usedLen > 1e-4f)
+                // Prefer the game's own deferred_lighting globals (c17/c18/c37) captured in BindLightingInputs:
+                // they are already in RAGE's exact linear HDR units for both daytime sun and nighttime moon/ambient,
+                // so off-screen DXR hits match on-screen SSR brightness seamlessly.
+                const bool hasGameLights = R.nGameLightsFrame != 0;
+                if (hasGameLights)
+                {
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        out.SunDirection[i] = R.CloudLightDir[i];
+                        out.SunColor[i] = R.GameDirLightColor[i];
+                        // Blend slight downward hemisphere delta (c38) into base ambient (c37)
+                        out.AmbientColor[i] = (std::max)(0.02f, R.GameAmbient0[i] + R.GameAmbient1[i] * 0.15f);
+                    }
+                    out.SunIntensity = R.GameDirLightIntensity;
+                }
+                else if (usedLen > 1e-4f)
                 {
                     out.SunDirection[0] = R.CloudLastUsedSun[0] / usedLen;
                     out.SunDirection[1] = R.CloudLastUsedSun[1] / usedLen;
@@ -752,12 +767,11 @@ private:
                     }
                 }
                 const float elev = std::clamp(out.SunDirection[2] * 4.0f, 0.0f, 1.0f);
-                if (sunCol.size() >= 3)
+                if (!hasGameLights && sunCol.size() >= 3)
                 {
                     out.SunColor[0] = (std::max)(0.0f, sunCol[0]);
                     out.SunColor[1] = (std::max)(0.0f, sunCol[1]);
                     out.SunColor[2] = (std::max)(0.0f, sunCol[2]);
-                    // Match GTA IV's linear HDR scale (sunlit surfaces ~2.5-4.0 linear)
                     out.SunIntensity = elev * 4.5f;
                 }
                 if (skyCol.size() >= 3)
@@ -778,11 +792,13 @@ private:
                     out.SkyHorizonColor[1] = out.SkyZenithColor[1] * 1.35f;
                     out.SkyHorizonColor[2] = out.SkyZenithColor[2] * 1.35f;
                 }
-                // Match GTA IV's HDR shaded-wall luminance (~0.35-0.75 in daylight, ~0.05 at night)
-                const float dayFloor = 0.05f + 0.25f * elev;
-                out.AmbientColor[0] = (std::max)(dayFloor, out.SkyZenithColor[0] * 0.75f);
-                out.AmbientColor[1] = (std::max)(dayFloor * 1.05f, out.SkyZenithColor[1] * 0.75f);
-                out.AmbientColor[2] = (std::max)(dayFloor * 1.15f, out.SkyZenithColor[2] * 0.75f);
+                if (!hasGameLights)
+                {
+                    const float dayFloor = 0.05f + 0.25f * elev;
+                    out.AmbientColor[0] = (std::max)(dayFloor, out.SkyZenithColor[0] * 0.75f);
+                    out.AmbientColor[1] = (std::max)(dayFloor * 1.05f, out.SkyZenithColor[1] * 0.75f);
+                    out.AmbientColor[2] = (std::max)(dayFloor * 1.15f, out.SkyZenithColor[2] * 0.75f);
+                }
                 return true;
             };
         Upscaler::NotifyRayTracingEvaluated = [](bool valid, uint32_t frame)
@@ -2926,8 +2942,8 @@ public:
     static void BindLightingInputs(IDirect3DDevice9* pDevice)
     {
         auto& R = PostFxResources;
-        // gDirectionalLight is a RAGE global, the same register in every shader: the direction the
-        // sun's (or moon's) light travels. The clouds take the reverse of it.
+        // gDirectionalLight (c17), gDirectionalColour (c18), gLightAmbient0 (c37), gLightAmbient1 (c38)
+        // are RAGE globals in the same registers for every lighting shader.
         {
             float light[4] = {};
             if (SUCCEEDED(pDevice->GetPixelShaderConstantF(17, light, 1)))
@@ -2939,6 +2955,22 @@ public:
                         R.CloudLightDir[i] = -light[i] / len;
                     R.nCloudLightFrame = FrameHistory::Frame();
                 }
+            }
+            float dirCol[4] = {}, amb0[4] = {}, amb1[4] = {};
+            if (SUCCEEDED(pDevice->GetPixelShaderConstantF(18, dirCol, 1)) &&
+                SUCCEEDED(pDevice->GetPixelShaderConstantF(37, amb0, 1)) &&
+                SUCCEEDED(pDevice->GetPixelShaderConstantF(38, amb1, 1)) &&
+                std::isfinite(dirCol[3]) && dirCol[3] >= 0.0f && dirCol[3] < 64.0f &&
+                std::isfinite(amb0[0]) && amb0[0] >= 0.0f && amb0[0] < 64.0f)
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    R.GameDirLightColor[i] = (std::max)(0.0f, dirCol[i]);
+                    R.GameAmbient0[i] = (std::max)(0.0f, amb0[i]);
+                    R.GameAmbient1[i] = std::isfinite(amb1[i]) ? std::clamp(amb1[i], -32.0f, 32.0f) : 0.0f;
+                }
+                R.GameDirLightIntensity = dirCol[3];
+                R.nGameLightsFrame = FrameHistory::Frame();
             }
         }
         // globalScalars.w, the game's scale of its reflections (set from 0xaf3af6 each frame), for SSR on car bodies.

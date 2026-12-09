@@ -32,9 +32,9 @@ namespace DxrScene
     class Scene
     {
     public:
-        static constexpr uint32_t MaxTextureSlots = 2048;
+        static constexpr uint32_t MaxTextureSlots = 4096;
         static constexpr uint64_t TextureTableBytes = uint64_t(MaxTextureSlots) * 16;
-        static constexpr uint64_t MaxTexturePoolBytes = 32ull << 20;
+        static constexpr uint64_t MaxTexturePoolBytes = 64ull << 20;
 
         ~Scene()
         {

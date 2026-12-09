@@ -848,6 +848,13 @@ public:
     // lit by came out mirrored across the sky. And the directions the clouds were last lit from.
     float CloudLightDir[3] = {};
     uint32_t nCloudLightFrame = 0;
+    // The game's own deferred_lighting globals (c18 gDirectionalColour, c37 gLightAmbient0, c38 gLightAmbient1)
+    // captured in BindLightingInputs so DXR reflections match the HDR brightness of SSR day and night.
+    float GameDirLightColor[3] = {};
+    float GameDirLightIntensity = 0.0f;
+    float GameAmbient0[3] = {};
+    float GameAmbient1[3] = {};
+    uint32_t nGameLightsFrame = 0;
     float CloudLastSkySun[3] = {}, CloudLastUsedSun[3] = {};
     // Which horizontal axes of the sky's directions run opposite to the world's, learnt by day from
     // the sun against the game's light, and put on the moon at night: the sky's MoonPosition goes

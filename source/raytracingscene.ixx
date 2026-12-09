@@ -1074,7 +1074,8 @@ namespace
                             const size_t needed = sizeof(Protocol::TextureRecord) + decoded->rgba.size();
                             if (needed <= Protocol::TextureCapacity - texBytes)
                             {
-                                const Protocol::TextureRecord rec{ decoded->id, decoded->width, decoded->height, 1u };
+                                // GTA IV's G-buffer albedo (s0) is used directly in deferred_lighting without sRGB-to-linear decode
+                                const Protocol::TextureRecord rec{ decoded->id, decoded->width, decoded->height, 0u };
                                 auto* dst = shared.TextureData + texBytes;
                                 std::memcpy(dst, &rec, sizeof(rec));
                                 std::memcpy(dst + sizeof(rec), decoded->rgba.data(), decoded->rgba.size());

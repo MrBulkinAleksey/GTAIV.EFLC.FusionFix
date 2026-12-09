@@ -310,12 +310,12 @@ bool TraceNearest(RayDesc ray, out HitInfo info)
     }
     else if (albedoRgb != 0u)
     {
-        const float3 srgb = float3(albedoRgb & 255u, (albedoRgb >> 8) & 255u, (albedoRgb >> 16) & 255u) * (1.0 / 255.0);
-        info.albedo = clamp(srgb * srgb, 0.04, 0.85);
+        const float3 rgb = float3(albedoRgb & 255u, (albedoRgb >> 8) & 255u, (albedoRgb >> 16) & 255u) * (1.0 / 255.0);
+        info.albedo = clamp(rgb, 0.06, 0.90);
     }
     else
     {
-        info.albedo = float3(0.24, 0.24, 0.25);
+        info.albedo = float3(0.45, 0.45, 0.46);
     }
     info.slot = meta.w;
     info.hasTexture = diffuseSlot != 0u;
@@ -408,19 +408,19 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
     const float3 f0 = float3(0.04, 0.04, 0.04);
     const float hitRoughness = 0.45;
 
-    // Ambient hemisphere (sky zenith above, darker bounce below)
-    const float hemi = normal.z * 0.5 + 0.5;
-    float3 diffuse = albedo * lerp(ambientColor * 0.6, ambientColor + skyHorizonColor * 0.18, hemi) * ambientScale;
+    // Ambient hemisphere matching GTA IV's deferred_lighting (c37 gLightAmbient0 * ~0.78 average material AO)
+    const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
+    float3 diffuse = albedo * ambientColor * lerp(0.84, 0.66, hemiDown) * ambientScale;
     float3 highlight = 0.0;
 
-    // Sun / moon directional light with 1 DXR shadow ray
+    // Sun / moon directional light matching deferred_lighting (albedo * c18.xyz * c18.w * nl, no / PI)
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
         if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, maxRayDistance))
         {
             const float3 sunLight = sunColor * sunIntensity;
-            diffuse += (albedo * (1.0 / 3.14159265)) * sunLight * nl;
+            diffuse += albedo * sunLight * nl;
             highlight += sunLight * GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness);
         }
     }
@@ -447,12 +447,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
         const float invDist = rsqrt(distSq);
         const float3 dir = toLight * invDist;
         const float falloff = 1.0 - x;
-        const float attenDist = falloff * falloff / (1.0 + distSq * 0.04);
+        const float attenDist = falloff * falloff;
 
         if (light.flags & LightFlagFill)
         {
             const float wrap = saturate(dot(normal, dir) * 0.5 + 0.5);
-            diffuse += albedo * light.color * (attenDist * wrap * wrap * 0.45);
+            diffuse += albedo * light.color * (attenDist * wrap * wrap * 0.5);
             continue;
         }
 
@@ -513,7 +513,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
         if (!TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35)))
         {
             const float3 rad = light.color * bestAtten[s];
-            diffuse += (albedo * (1.0 / 3.14159265)) * rad;
+            diffuse += albedo * rad;
             highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
         }
     }
@@ -525,7 +525,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
         if (!TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35)))
         {
             const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
-            diffuse += (albedo * (1.0 / 3.14159265)) * rad;
+            diffuse += albedo * rad;
             highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
         }
     }
@@ -699,9 +699,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
     if (dot(reflDir, shading) > 0.0)
     {
         RayDesc ray;
-        ray.Origin = position + normal * max(0.04, 0.002 * dist);
+        ray.Origin = position + normal * max(0.06, 0.003 * dist);
         ray.Direction = reflDir;
-        ray.TMin = 0.04;
+        ray.TMin = 0.06;
         ray.TMax = maxRayDistance;
         HitInfo hit;
         if (TraceNearest(ray, hit))
