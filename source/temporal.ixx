@@ -1518,12 +1518,14 @@ public:
         D3DVIEWPORT9 savedVP{};
         DWORD savedZEnable = 0, savedZWrite = 0, savedZFunc = 0, savedAlpha = 0, savedATest = 0;
         DWORD savedCull = 0, savedScissor = 0, savedColorWrite = 0, savedStencil = 0, savedFVF = 0;
+        float savedVSConsts[22 * 4]{};
 
         device->GetRenderTarget(0, &savedRT);
         device->GetDepthStencilSurface(&savedDS);
         device->GetViewport(&savedVP);
         device->GetVertexShader(&savedVS);
         device->GetPixelShader(&savedPS);
+        device->GetVertexShaderConstantF(0, savedVSConsts, 22);
         device->GetVertexDeclaration(&savedDecl);
         device->GetIndices(&savedIB);
         device->GetStreamSource(0, &savedVB0, &savedOff0, &savedStride0);
@@ -1691,6 +1693,7 @@ public:
         device->SetViewport(&savedVP);
         device->SetVertexShader(savedVS);
         device->SetPixelShader(savedPS);
+        device->SetVertexShaderConstantF(0, savedVSConsts, 22);
         if (savedDecl)
             device->SetVertexDeclaration(savedDecl);
         else
