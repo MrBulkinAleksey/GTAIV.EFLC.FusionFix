@@ -1331,6 +1331,8 @@ export struct VehicleBoxShadows
     static inline int playerAtlasTileCount = 0;
     static inline uint32_t playerAtlasFrame = 0;
     static inline bool playerAtlasBound = false;
+    static inline float savedPlayerConsts[16]{};
+    static inline bool playerConstsSaved = false;
 
     static void RecordPlayerAtlasLight(uint64_t lightKey, const float pos[3], float weight)
     {
@@ -1797,6 +1799,7 @@ export struct VehicleBoxShadows
         }
         shapesBound = false;
         playerAtlasBound = false;
+        playerConstsSaved = false;
         playerAtlasTileCount = 0;
         playerAtlasSeenCount = 0;
     }
@@ -2263,7 +2266,13 @@ export struct VehicleBoxShadows
         pDevice->SetPixelShaderConstantF(125, &shapeSpheres[0][0], 4);
         pDevice->SetPixelShaderConstantF(116, &shapeSpheres[4][0], 2);
         pDevice->SetPixelShaderConstantF(119, &shapeSpheres[6][0], 2);
-        // Player mesh silhouette shadow map (c210-c213 + s12, zz_z_zz_zz_player_mesh_shadows.patch)
+        // Player mesh silhouette shadow map (c210-c213 + s12, zz_z_zz_zz_player_mesh_shadows.patch).
+        // Save c210-c213 before overwriting: shaders.ixx sets global sky/fog constants there for later passes (ps 337).
+        if (!playerConstsSaved)
+        {
+            pDevice->GetPixelShaderConstantF(210, savedPlayerConsts, 4);
+            playerConstsSaved = true;
+        }
         if (playerTile >= 0 && bodyStrength > 0.0f && TemporalAA::GetPlayerShadowAtlas())
         {
             const auto& req = playerAtlasTiles[playerTile].req;
@@ -2316,7 +2325,11 @@ export struct VehicleBoxShadows
         const float off[4] = {};
         pDevice->SetPixelShaderConstantF(149, off, 1);
         pDevice->SetPixelShaderConstantF(115, off, 1);
-        pDevice->SetPixelShaderConstantF(213, off, 1);
+        if (playerConstsSaved)
+        {
+            pDevice->SetPixelShaderConstantF(210, savedPlayerConsts, 4);
+            playerConstsSaved = false;
+        }
         if (shapesBound)
         {
             RageDirect3DDevice9::SetTextureBoth(pDevice, 7, nullptr);
