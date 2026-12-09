@@ -79,8 +79,9 @@ namespace FirstPerson
     static bool reachByMotion = true;
     static float motionSpeed = 0.0f;            // across, from the ped's position frame to frame (m/s)
     static float nearClipOnFoot = 0.05f;
-    static constexpr float LookDownForward = 0.2f;  // m the eye moves out over the chest looking straight down
+    static constexpr float LookDownForward = 0.22f; // m the eye moves out over the chest looking straight down
     static constexpr float LookDownUp = 0.03f;
+    static constexpr float MaxLookDownSin = 0.927f; // ~68 degrees down so the hollow neck collar stays behind the eye
     static float lookDownWeight = 0.0f;              // eases to 0 while the phone is in the hand
     static constexpr float LearnBelowSpeed = 1.5f;  // m/s: below it the head bone's lag is a few cm
     static constexpr uintptr_t LookPitchOffset = 0x1B0, LookYawOffset = 0x1B4;
@@ -207,21 +208,22 @@ namespace FirstPerson
 
     // The eye kept within eyeReach of the ped's position across: moved back along `along` (the aim ray, so the eye
     // stays on it) as far as that takes it, else straight in towards the position.
-    static void KeepWithinReach(uintptr_t ped, float (&p)[3], const float* along)
+    static void KeepWithinReach(uintptr_t ped, float (&p)[3], const float* along, float reach = -1.0f)
     {
+        const float limit = reach > 0.0f ? reach : eyeReach;
         float root[3]{};
         if (!CEntity::GetPosition(ped, root))
             return;
         const float d[2] = { p[0] - root[0], p[1] - root[1] };
         const float out = d[0] * d[0] + d[1] * d[1];
-        if (out <= eyeReach * eyeReach)
+        if (out <= limit * limit)
             return;
         if (along)
         {
-            // |d - t a| = eyeReach across, the nearest t >= 0
+            // |d - t a| = limit across, the nearest t >= 0
             const float aa = along[0] * along[0] + along[1] * along[1];
             const float da = d[0] * along[0] + d[1] * along[1];
-            const float disc = da * da - aa * (out - eyeReach * eyeReach);
+            const float disc = da * da - aa * (out - limit * limit);
             if (aa > 1e-4f && disc >= 0.0f)
             {
                 const float t = (da - std::sqrt(disc)) / aa;
@@ -233,7 +235,7 @@ namespace FirstPerson
                 }
             }
         }
-        const float scale = eyeReach / std::sqrt(out);
+        const float scale = limit / std::sqrt(out);
         p[0] = root[0] + d[0] * scale;
         p[1] = root[1] + d[1] * scale;
     }
@@ -296,7 +298,24 @@ namespace FirstPerson
         lookDownWeight += ((phone ? 0.0f : 1.0f) - lookDownWeight) * 0.1f;
 
         auto frame = reinterpret_cast<float*>(camera + 0x10);
-        const float* front = frame + 4;
+        float* right = frame;
+        float* front = frame + 4;
+        float* up = frame + 8;
+        // Clamp extreme downward pitch so the camera stays in front of the chest instead of peering into the neck hole.
+        if (front[2] < -MaxLookDownSin)
+        {
+            const float level = std::sqrt(front[0] * front[0] + front[1] * front[1]);
+            const float targetLevel = std::sqrt(1.0f - MaxLookDownSin * MaxLookDownSin);
+            if (level > 1e-4f)
+            {
+                front[0] = front[0] / level * targetLevel;
+                front[1] = front[1] / level * targetLevel;
+            }
+            front[2] = -MaxLookDownSin;
+            up[0] = right[1] * front[2] - right[2] * front[1];
+            up[1] = right[2] * front[0] - right[0] * front[2];
+            up[2] = right[0] * front[1] - right[1] * front[0];
+        }
         TurnToView(handle, front);
         const float level = std::sqrt(front[0] * front[0] + front[1] * front[1]);
         const float down = std::max(-front[2], 0.0f) * lookDownWeight;
@@ -312,7 +331,8 @@ namespace FirstPerson
             eye[1] = head[1];
         }
         eye[2] = head[2] + upOffset + down * LookDownUp;
-        KeepWithinReach(ped, eye, nullptr);
+        // Allow the look-down chest offset to extend past the standing horizontal reach so the collar stays behind the eye.
+        KeepWithinReach(ped, eye, nullptr, std::max(eyeReach, reachStill + down * LookDownForward));
         // the follow camera lowers its pivot and target by its duck offset (+0x2C8, eased to -0.55 m, CE 0xA1D990)
         static uint32_t logFrame = 0;
         static bool wasDucking = false;
