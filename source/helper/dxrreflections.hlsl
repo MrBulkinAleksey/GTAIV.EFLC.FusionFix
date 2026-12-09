@@ -232,6 +232,8 @@ struct HitInfo
     float3 albedo;
     uint slot;
     bool frontFace;
+    bool hasTexture;
+    bool dynamic;
 };
 
 float3 DecodeSrgb(float3 value)
@@ -316,6 +318,8 @@ bool TraceNearest(RayDesc ray, out HitInfo info)
         info.albedo = float3(0.24, 0.24, 0.25);
     }
     info.slot = meta.w;
+    info.hasTexture = diffuseSlot != 0u;
+    info.dynamic = ((meta.y >> 24) & (4u | 8u)) != 0u;
     return true;
 }
 
@@ -576,39 +580,46 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, out float3 light)
 
 float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread)
 {
-    const int3 cell = int3(round(hitPos * 2.0)); // 0.5 m cells
-    const uint key = RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace);
-
     float3 screenLight;
     if (ScreenLightAt(hitPos, eye, spread, screenLight))
     {
-        StoreRadiance(key, screenLight);
+        // Only cache static untextured geometry so moving cars/peds never bake onto walls
+        // and textured hits stay crisp at full texture resolution instead of 0.5 m blocks.
+        if (!hit.dynamic && !hit.hasTexture)
+        {
+            const int3 cell = int3(round(hitPos * 2.0));
+            StoreRadiance(RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace), screenLight);
+        }
         return screenLight;
     }
 
-    // Off-screen hit: check radiance cache (cell + 3 axis neighbours, FEAR 26afd05)
-    float3 cachedSum = 0.0;
-    float cachedWeight = 0.0;
-    float3 cached;
-    if (ReadRadiance(key, cached))
+    if (!hit.dynamic && !hit.hasTexture)
     {
-        cachedSum += cached * 2.0;
-        cachedWeight += 2.0;
-    }
-    const float3 fracCell = hitPos * 2.0 - float3(cell);
-    const int3 stepDir = int3(fracCell.x >= 0.0 ? 1 : -1, fracCell.y >= 0.0 ? 1 : -1, fracCell.z >= 0.0 ? 1 : -1);
-    const int3 offsets[3] = { int3(stepDir.x, 0, 0), int3(0, stepDir.y, 0), int3(0, 0, stepDir.z) };
-    [unroll]
-    for (int i = 0; i < 3; ++i)
-    {
-        if (ReadRadiance(RadianceKey(cell + offsets[i], hit.slot, hit.worldNormal, hit.frontFace), cached))
+        const int3 cell = int3(round(hitPos * 2.0));
+        const uint key = RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace);
+        float3 cachedSum = 0.0;
+        float cachedWeight = 0.0;
+        float3 cached;
+        if (ReadRadiance(key, cached))
         {
-            cachedSum += cached;
-            cachedWeight += 1.0;
+            cachedSum += cached * 2.0;
+            cachedWeight += 2.0;
         }
+        const float3 fracCell = hitPos * 2.0 - float3(cell);
+        const int3 stepDir = int3(fracCell.x >= 0.0 ? 1 : -1, fracCell.y >= 0.0 ? 1 : -1, fracCell.z >= 0.0 ? 1 : -1);
+        const int3 offsets[3] = { int3(stepDir.x, 0, 0), int3(0, stepDir.y, 0), int3(0, 0, stepDir.z) };
+        [unroll]
+        for (int i = 0; i < 3; ++i)
+        {
+            if (ReadRadiance(RadianceKey(cell + offsets[i], hit.slot, hit.worldNormal, hit.frontFace), cached))
+            {
+                cachedSum += cached;
+                cachedWeight += 1.0;
+            }
+        }
+        if (cachedWeight > 0.0)
+            return cachedSum / cachedWeight;
     }
-    if (cachedWeight > 0.0)
-        return cachedSum / cachedWeight;
 
     return RebuiltLight(hit, hitPos, viewDir);
 }

@@ -69,7 +69,7 @@ namespace
     constexpr size_t CacheBudget = 96u << 20;
     constexpr size_t TextureCacheBudget = 24u << 20;
     constexpr uint16_t ModelCount = 31000;
-    constexpr uint64_t CollectionInterval = 125;
+    constexpr uint64_t CollectionInterval = 50;
     constexpr uint64_t UnusedLifetime = 5000;
 
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
@@ -603,10 +603,10 @@ namespace
 
     enum class MeshStatus { Ready, Shader, Layout, Buffers, Budget, Invalid };
 
-    MeshStatus GetMeshSource(uintptr_t geometry, uintptr_t shader, MeshSource& mesh)
+    MeshStatus GetMeshSource(uintptr_t geometry, uintptr_t shader, MeshSource& mesh, bool allowSkinned)
     {
         const auto vb = Read<uintptr_t>(geometry + 0xc), ib = Read<uintptr_t>(geometry + 0x1c);
-        if (!geometry || !vb || !ib || Read<uintptr_t>(geometry + 0x44) || Read<uint32_t>(geometry + 0x48) ||
+        if (!geometry || !vb || !ib || (!allowSkinned && (Read<uintptr_t>(geometry + 0x44) || Read<uint32_t>(geometry + 0x48))) ||
             Read<uint16_t>(geometry + 0x36) != 3)
             return MeshStatus::Layout;
         mesh.geometry = geometry;
@@ -637,7 +637,9 @@ namespace
                 return MeshStatus::Layout;
             if (element.Stream == 0xff)
                 return position ? MeshStatus::Ready : MeshStatus::Layout;
-            if (element.Stream != 0 || element.Usage == D3DDECLUSAGE_BLENDINDICES || element.Usage == D3DDECLUSAGE_BLENDWEIGHT)
+            if (element.Stream != 0)
+                return MeshStatus::Layout;
+            if (!allowSkinned && (element.Usage == D3DDECLUSAGE_BLENDINDICES || element.Usage == D3DDECLUSAGE_BLENDWEIGHT))
                 return MeshStatus::Layout;
             if (element.Usage == D3DDECLUSAGE_POSITION && !element.UsageIndex &&
                 (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4) && element.Offset + 12u <= mesh.stride)
@@ -777,7 +779,7 @@ namespace
         }
     }
 
-    std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats)
+    std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats, bool allowSkinned)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
@@ -786,7 +788,7 @@ namespace
         {
             MeshSource source{};
             source.model = model;
-            auto status = GetMeshSource(geometry, shader, source);
+            auto status = GetMeshSource(geometry, shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
             {
                 const auto entry = cache.find(source);
@@ -829,6 +831,12 @@ namespace
         std::unordered_map<uint16_t, Model> models;
         const float radius = activeRadius.load();
         const float radiusSquared = radius * radius;
+        struct VehicleBounds
+        {
+            float pos[3];
+            float radiusSq;
+        };
+        std::vector<VehicleBounds> vehicleBounds;
         auto visit = [&](uintptr_t entity, uint32_t flags)
         {
             uint16_t index;
@@ -846,15 +854,34 @@ namespace
             Placement placement;
             if (!model.valid || !GetPlacement(entity, placement))
                 return;
+            if (flags & Protocol::InstanceFlags::Ped)
+            {
+                // Skip peds seated inside a vehicle so bind-pose geometry doesn't poke through roofs.
+                const float px = placement.rows[0][3], py = placement.rows[1][3], pz = placement.rows[2][3];
+                for (const auto& vb : vehicleBounds)
+                {
+                    const float dx = px - vb.pos[0], dy = py - vb.pos[1], dz = pz - vb.pos[2];
+                    if (dx * dx + dy * dy + dz * dz < vb.radiusSq)
+                        return;
+                }
+            }
             const float distanceSquared = DistanceSquared(placement, model, centre);
             if (distanceSquared <= radiusSquared)
             {
-                const uintptr_t parent = (flags & Protocol::InstanceFlags::Vehicle) ? 0 : Read<uintptr_t>(entity + 0x4c);
+                const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
+                const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
                 candidates.push_back({ placement, entity, parent, index, flags, distanceSquared });
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
                 else if (flags & Protocol::InstanceFlags::Vehicle)
+                {
                     ++stats.vehicles;
+                    const float hx = 0.5f * (model.box[1][0] - model.box[0][0]);
+                    const float hy = 0.5f * (model.box[1][1] - model.box[0][1]);
+                    const float hz = 0.5f * (model.box[1][2] - model.box[0][2]);
+                    vehicleBounds.push_back({ { placement.rows[0][3], placement.rows[1][3], placement.rows[2][3] },
+                        hx * hx + hy * hy + hz * hz });
+                }
                 else
                     ++stats.objects;
             }
@@ -862,6 +889,7 @@ namespace
         const bool buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building); });
         const bool objects = CObject::ForEachObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object); });
         const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
+        CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped); });
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
         {
             return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
@@ -878,7 +906,8 @@ namespace
                 const auto drawable = ReadDrawable(candidate.model);
                 if (!drawable)
                     ++stats.unloaded;
-                entry->second = ReadMeshes(drawable, candidate.model, now, stats);
+                const bool allowSkinned = (candidate.flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
+                entry->second = ReadMeshes(drawable, candidate.model, now, stats, allowSkinned);
             }
             if (candidate.parent && !entry->second.empty())
                 lodParents.insert(candidate.parent);

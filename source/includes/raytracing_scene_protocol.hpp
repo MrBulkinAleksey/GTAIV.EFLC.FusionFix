@@ -49,6 +49,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Building = 1u << 0;
         constexpr uint32_t Object = 1u << 1;
         constexpr uint32_t Vehicle = 1u << 2;
+        constexpr uint32_t Ped = 1u << 3;
     }
 
     struct Instance
