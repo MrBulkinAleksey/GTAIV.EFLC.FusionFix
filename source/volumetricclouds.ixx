@@ -301,10 +301,16 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         sun = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 0.0f);
     effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SunDir"), &sun.x, 3);
     float litColour[3], shadeColour[3], sunsetLit[3];
+    static constexpr float kNightCloudFloor[3] = { 0.008f, 0.010f, 0.014f };
     for (int i = 0; i < 3; ++i)
     {
         litColour[i] = cloudColour[i] * R.kCloudLitGain * exposure;
         shadeColour[i] = cloudColour[i] * R.fVolumetricCloudsShade * exposure;
+        if (moonlit)
+        {
+            litColour[i] = (std::max)(litColour[i], kNightCloudFloor[i]);
+            shadeColour[i] = (std::max)(shadeColour[i], kNightCloudFloor[i] * 0.55f);
+        }
         sunsetLit[i] = sunsetColour[i] * exposure;
     }
     // Matched to the sky in the scene behind them, while the march has targets of its own to draw
