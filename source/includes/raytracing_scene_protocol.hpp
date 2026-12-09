@@ -6,10 +6,12 @@
 
 namespace RayTracingSceneProtocol
 {
-    constexpr uint32_t Magic = 0x46525432;
+    constexpr uint32_t Magic = 0x46525433; // FRT3
+    constexpr uint32_t Version = 2;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr uint32_t MaxNewMeshes = 32;
+    constexpr uint32_t MaxLights = 256;
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)
     {
@@ -23,11 +25,77 @@ namespace RayTracingSceneProtocol
         uint32_t Vertices;
         uint32_t Indices;
     };
+
+    namespace InstanceFlags
+    {
+        constexpr uint32_t Building = 1u << 0;
+        constexpr uint32_t Object = 1u << 1;
+        constexpr uint32_t Vehicle = 1u << 2;
+    }
+
     struct Instance
     {
         uint64_t Id;
         float Transform[3][4];
+        uint32_t Flags;
+        uint32_t AlbedoRgb8; // 0x00BBGGRR linear-ish average albedo tint, 0 = default neutral
     };
+
+    namespace LightFlags
+    {
+        constexpr uint32_t Spot = 1u << 0;
+        constexpr uint32_t Fill = 1u << 1;
+        constexpr uint32_t Vehicle = 1u << 2;
+    }
+
+    struct Light
+    {
+        float Position[3];
+        float InverseRadius;
+        float Color[3];      // linear RGB * intensity
+        uint32_t Flags;      // LightFlags
+        float Direction[3];  // unit direction for spot lights
+        float OuterCos;      // cos(outerCone)
+        float InnerCos;      // cos(innerCone)
+        float Pad[3];
+    };
+
+    namespace ReflectionFlags
+    {
+        constexpr uint32_t Enabled = 1u << 0;
+        constexpr uint32_t FastChecker = 1u << 1;
+        constexpr uint32_t HistoryValid = 1u << 2;
+        constexpr uint32_t ResetCache = 1u << 3;
+    }
+
+    struct FrameData
+    {
+        // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
+        float ClipToWorld[4][4];
+        float WorldToClip[4][4];
+        float PreviousWorldToClip[4][4];
+        float Jitter[2];
+        float PreviousJitter[2];
+        float SunDirection[3];    // unit vector pointing TOWARDS the sun
+        float SunIntensity;
+        float SunColor[3];
+        float AmbientScale;
+        float SkyZenithColor[3];
+        float MaxRayDistance;
+        float SkyHorizonColor[3];
+        float FullRoughness;      // roughness below which receivers trace at full grid
+        float AmbientColor[3];
+        float GlossCutoff;
+        float Wetness;
+        float NearClip;
+        float FarClip;
+        uint32_t FrameIndex;
+        uint32_t Flags;           // ReflectionFlags
+        uint32_t LightCount;
+        uint32_t Reserved[2];
+        Light Lights[MaxLights];
+    };
+
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
     struct RejectedMesh
     {
@@ -51,9 +119,16 @@ namespace RayTracingSceneProtocol
         uint32_t FreeBottomBytes;
         uint32_t RejectedCount;
         RejectedMesh Rejected[MaxNewMeshes];
+        uint32_t FrameSerial;
+        uint32_t ReservedHeader;
+        FrameData Frame;
         Instance Instances[MaxInstances];
         uint8_t GeometryData[GeometryCapacity];
     };
-    static_assert(sizeof(Geometry) == 16 && sizeof(Instance) == 56 && sizeof(RejectedMesh) == 16);
-    static_assert(offsetof(Shared, Instances) == 552 && offsetof(Shared, GeometryData) == 552 + MaxInstances * sizeof(Instance));
+    static_assert(sizeof(Geometry) == 16);
+    static_assert(sizeof(Instance) == 64);
+    static_assert(sizeof(Light) == 64);
+    static_assert(sizeof(RejectedMesh) == 16);
+    static_assert(offsetof(Shared, Frame) % 8 == 0);
+    static_assert(offsetof(Shared, Instances) % 8 == 0);
 }

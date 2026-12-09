@@ -2164,6 +2164,8 @@ public:
             { 0, "PREF_GRASS_WIND_DEBUG",       "DEBUG",      "GrassWindDebug",                     "",                           0, nullptr, 0, 1 },
             // Real reflections in the player car's mirrors in first person (carmirrors.ixx)
             { 0, "PREF_CAR_MIRRORS",            "MISC",       "CarMirrors",                         "",                           1, nullptr, 0, 1 },
+            // Hardware ray-traced reflections in the upscaler helper (raytracingscene.ixx)
+            { 0, "PREF_RT_REFLECTIONS",         "REFLECTIONS", "RayTracedReflections",              "",                           0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2410,6 +2412,7 @@ public:
             if (category == MenuScreen::Invalid)
                 continue;
             AddRow(category, "SSR", "PREF_SSR", 3, "MENU_DISPLAY_SSR_QUALITY");
+            AddRow(category, "RTReflections", "PREF_RT_REFLECTIONS", 2, toggle);
             AddRow(category, "SSGI", "PREF_SSGI", 2, toggle);
             AddRow(category, "Contact Shadows", "PREF_CONTACTSHADOWS", 2, toggle);
             AddRow(category, "SkinSSS", "PREF_SKIN_SSS", 2, toggle);

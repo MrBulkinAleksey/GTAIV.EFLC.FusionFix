@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
@@ -11,12 +12,22 @@
 #include "raytracing_scene_protocol.hpp"
 
 // The ray scene is built in the helper's direct queue, before Evaluate. Like the FEAR renderer, new meshes get a
-// BLAS once, and the TLAS is rebuilt when the list of instances changes. Scene-only work is opt-in.
+// BLAS once, and the TLAS is rebuilt when the list of instances changes. Per-triangle octahedral normals and
+// per-instance metadata are uploaded alongside the TLAS for DXR reflection shading.
 namespace DxrScene
 {
     namespace Protocol = RayTracingSceneProtocol;
     using Microsoft::WRL::ComPtr;
     using LogFunction = void (*)(const char*, ...);
+
+    struct InstanceMeta
+    {
+        uint32_t normalOffset; // index into surfaceNormals (in uint32 elements)
+        uint32_t albedoRgb8;   // 0x00BBGGRR average albedo tint, 0 = default neutral
+        uint32_t flags;        // Protocol::InstanceFlags
+        uint32_t meshSlot;     // stable 32-bit mesh hash for radiance cache keys
+    };
+    static_assert(sizeof(InstanceMeta) == 16);
 
     class Scene
     {
@@ -80,11 +91,25 @@ namespace DxrScene
             }
         }
 
+        bool HasTop() const { return top != nullptr && placedInstances > 0 && normalBuffer != nullptr && metaBuffer != nullptr; }
+        ID3D12Device5* Device5() const { return device.Get(); }
+        ID3D12Resource* Top() const { return top.Get(); }
+        ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
+        uint32_t SurfaceNormalWords() const { return normalWords; }
+        ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
+        uint32_t PlacedInstances() const { return placedInstances; }
+        const Protocol::FrameData* Frame() const
+        {
+            return shared && shared->Signature == Protocol::Magic ? &shared->Frame : nullptr;
+        }
+
     private:
         struct Bottom
         {
             ComPtr<ID3D12Resource> result;
             uint64_t bytes;
+            std::vector<uint32_t> normals; // octahedral packed object-space face normals, 1 per triangle
+            uint32_t normalOffset = 0;
         };
         constexpr static uint64_t MaxBottomBytes = 256ull << 20;
         HANDLE mapping = nullptr;
@@ -98,9 +123,13 @@ namespace DxrScene
         uint64_t fenceValue = 0;
         uint64_t nextLog = 0;
         uint64_t residentBytes = 0;
+        uint32_t placedInstances = 0;
+        uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
         std::vector<ComPtr<ID3D12Resource>> staging;
         ComPtr<ID3D12Resource> top, topScratch, instances;
+        ComPtr<ID3D12Resource> normalBuffer, metaBuffer;
+        uint64_t normalCapacityBytes = 0;
 
         static void Check(HRESULT hr, const char* message)
         {
@@ -108,7 +137,33 @@ namespace DxrScene
                 throw std::runtime_error(message);
         }
 
-        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state)
+        static uint32_t PackOctNormal(float x, float y, float z)
+        {
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (len <= 1e-8f)
+                return 0x7fff7fffu; // (0, 0, 1) fallback
+            x /= len;
+            y /= len;
+            z /= len;
+            const float inv = 1.0f / (std::abs(x) + std::abs(y) + std::abs(z));
+            float ox = x * inv;
+            float oy = y * inv;
+            if (z < 0.0f)
+            {
+                const float nx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+                const float ny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+                ox = nx;
+                oy = ny;
+            }
+            const auto enc = [](float v) -> uint32_t
+            {
+                const float u = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
+                return static_cast<uint32_t>(std::lround(u * 65535.0f)) & 0xffffu;
+            };
+            return enc(ox) | (enc(oy) << 16);
+        }
+
+        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state, bool allowUav = true)
         {
             const D3D12_HEAP_PROPERTIES heap{ upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
@@ -120,7 +175,7 @@ namespace DxrScene
             desc.MipLevels = 1;
             desc.SampleDesc.Count = 1;
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            desc.Flags = upload ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            desc.Flags = (!upload && allowUav) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
             ComPtr<ID3D12Resource> result;
             Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result)), "could not create scene buffer");
             return result;
@@ -153,6 +208,7 @@ namespace DxrScene
             top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
             topScratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             return true;
         }
 
@@ -161,6 +217,17 @@ namespace DxrScene
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             barrier.UAV.pResource = resource;
+            list->ResourceBarrier(1, &barrier);
+        }
+
+        void Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+        {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = resource;
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = before;
+            barrier.Transition.StateAfter = after;
             list->ResourceBarrier(1, &barrier);
         }
 
@@ -194,6 +261,31 @@ namespace DxrScene
             if (bytes > MaxBottomBytes - residentBytes)
                 return static_cast<uint32_t>(bytes);
 
+            // Compute packed object-space geometric normals for every triangle
+            const auto* verts = reinterpret_cast<const float*>(data);
+            const auto* idx = reinterpret_cast<const uint32_t*>(data + vertexBytes);
+            const uint32_t triCount = mesh.Indices / 3;
+            std::vector<uint32_t> normals(triCount);
+            for (uint32_t t = 0; t < triCount; ++t)
+            {
+                const uint32_t i0 = idx[t * 3 + 0];
+                const uint32_t i1 = idx[t * 3 + 1];
+                const uint32_t i2 = idx[t * 3 + 2];
+                if (i0 < mesh.Vertices && i1 < mesh.Vertices && i2 < mesh.Vertices)
+                {
+                    const float* p0 = verts + i0 * 3;
+                    const float* p1 = verts + i1 * 3;
+                    const float* p2 = verts + i2 * 3;
+                    const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                    const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                    normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                }
+                else
+                {
+                    normals[t] = 0x7fff7fffu;
+                }
+            }
+
             auto upload = Buffer(vertexBytes + indexBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
             void* mapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
@@ -210,7 +302,7 @@ namespace DxrScene
             list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
             staging.push_back(std::move(upload));
             staging.push_back(std::move(scratch));
-            bottoms.emplace(mesh.Id, Bottom{ std::move(result), bytes });
+            bottoms.emplace(mesh.Id, Bottom{ std::move(result), bytes, std::move(normals), 0 });
             residentBytes += bytes;
             return 0;
         }
@@ -232,6 +324,7 @@ namespace DxrScene
             std::unordered_set<uint64_t> used;
             for (uint32_t i = 0; i < shared->InstanceCount; ++i)
                 used.insert(shared->Instances[i].Id);
+            const size_t beforeEvict = bottoms.size();
             std::erase_if(bottoms, [&](const auto& entry)
             {
                 if (used.contains(entry.first))
@@ -239,6 +332,7 @@ namespace DxrScene
                 residentBytes -= entry.second.bytes;
                 return true;
             });
+            const bool evicted = bottoms.size() != beforeEvict;
             Check(allocator->Reset(), "could not reset scene allocator");
             Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
 
@@ -271,10 +365,51 @@ namespace DxrScene
             if (newBottoms)
                 Barrier(nullptr);
 
+            // Rebuild the compacted triangle-normal buffer whenever the set of resident meshes changed
+            if (newBottoms || evicted || !normalBuffer)
+            {
+                uint64_t totalWords = 0;
+                for (auto& [id, bottom] : bottoms)
+                {
+                    bottom.normalOffset = static_cast<uint32_t>(totalWords);
+                    totalWords += bottom.normals.size();
+                }
+                const uint64_t neededBytes = (std::max)(totalWords * sizeof(uint32_t), UINT64(256));
+                if (!normalBuffer || neededBytes > normalCapacityBytes)
+                {
+                    if (normalBuffer)
+                        staging.push_back(std::move(normalBuffer));
+                    normalCapacityBytes = (std::max)(neededBytes, normalCapacityBytes * 2);
+                    normalCapacityBytes = (normalCapacityBytes + 65535) & ~uint64_t(65535);
+                    normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                }
+                if (totalWords > 0)
+                {
+                    auto uploadNormals = Buffer(neededBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    void* nMapped = nullptr;
+                    const D3D12_RANGE noRead{ 0, 0 };
+                    Check(uploadNormals->Map(0, &noRead, &nMapped), "could not map normal upload");
+                    auto* dst = static_cast<uint32_t*>(nMapped);
+                    for (const auto& [id, bottom] : bottoms)
+                    {
+                        if (!bottom.normals.empty())
+                            std::memcpy(dst + bottom.normalOffset, bottom.normals.data(), bottom.normals.size() * sizeof(uint32_t));
+                    }
+                    uploadNormals->Unmap(0, nullptr);
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyBufferRegion(normalBuffer.Get(), 0, uploadNormals.Get(), 0, totalWords * sizeof(uint32_t));
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    staging.push_back(std::move(uploadNormals));
+                }
+                normalWords = static_cast<uint32_t>(totalWords);
+            }
+
             void* mapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
             auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
+            std::vector<InstanceMeta> metas;
+            metas.reserve(shared->InstanceCount);
             uint32_t placed = 0;
             for (uint32_t i = 0; i < shared->InstanceCount; ++i)
             {
@@ -284,14 +419,31 @@ namespace DxrScene
                     continue;
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
+                desc.InstanceID = placed;
                 desc.InstanceMask = 0xff;
                 desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
                 descs[placed++] = desc;
+                InstanceMeta meta{};
+                meta.normalOffset = found->second.normalOffset;
+                meta.albedoRgb8 = instance.AlbedoRgb8;
+                meta.flags = instance.Flags;
+                meta.meshSlot = static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
+                metas.push_back(meta);
             }
             instances->Unmap(0, nullptr);
             if (placed)
             {
+                auto uploadMeta = Buffer(uint64_t(placed) * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                void* mMapped = nullptr;
+                Check(uploadMeta->Map(0, &noRead, &mMapped), "could not map instance metadata upload");
+                std::memcpy(mMapped, metas.data(), metas.size() * sizeof(InstanceMeta));
+                uploadMeta->Unmap(0, nullptr);
+                Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                list->CopyBufferRegion(metaBuffer.Get(), 0, uploadMeta.Get(), 0, uint64_t(placed) * sizeof(InstanceMeta));
+                Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                staging.push_back(std::move(uploadMeta));
+
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -304,12 +456,13 @@ namespace DxrScene
                 Barrier(top.Get());
             }
             Check(list->Close(), "could not close scene build");
-            if (placed || newBottoms)
+            if (placed || newBottoms || evicted)
             {
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
             }
+            placedInstances = placed;
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
             shared->FreeBottomBytes = static_cast<uint32_t>(MaxBottomBytes - residentBytes);

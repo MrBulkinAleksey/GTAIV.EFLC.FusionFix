@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 17;
+    constexpr uint32_t Version = 18;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -81,18 +81,28 @@ namespace UpscalerProtocol
     // Present   DXGI_FORMAT_R16G16B16A16_FLOAT  the finished frame, sRGB encoded or scRGB with HDR output
     // Generated DXGI_FORMAT_R16G16B16A16_FLOAT  written by the frame generation
     // HudLess   DXGI_FORMAT_R16G16B16A16_FLOAT  Present before the HUD was drawn, which tells the HUD apart
+    // Optional ray-traced reflection textures at render size (ConfigureFlags::RayTracingReflections):
+    // RtNormal     DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_1_ packed world normals
+    // RtSpecular   DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_2_ specular intensity, gloss, AO
+    // RtReflection DXGI_FORMAT_R16G16B16A16_FLOAT written by the helper (HDR radiance, linear view depth)
     enum class Texture : uint32_t
     {
-        Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, Count
+        Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular, RtReflection, Count
     };
 
     // The inputs the game copies every frame
     constexpr uint32_t InputCount = static_cast<uint32_t>(Texture::Output);
 
-    // The textures of the frame generation, the last ones
+    // The textures of the frame generation, the last ones before ray tracing
     constexpr bool IsFrameGenerationTexture(Texture texture)
     {
         return texture == Texture::Present || texture == Texture::Generated || texture == Texture::HudLess;
+    }
+
+    // Optional ray-tracing textures, at render size
+    constexpr bool IsRayTracingTexture(Texture texture)
+    {
+        return texture == Texture::RtNormal || texture == Texture::RtSpecular || texture == Texture::RtReflection;
     }
 
     // At the output size, the others at the render size
@@ -113,6 +123,7 @@ namespace UpscalerProtocol
         constexpr uint32_t HelperPresent = 1 << 7;    // the helper presents the frames, with the frame generation too; cleared if it can't
         constexpr uint32_t AmdPacing = 1 << 8;        // with HelperPresent and the frame generation, AMD's swap chain generates and paces the frames; cleared if it can't
         constexpr uint32_t RayTracingScene = 1 << 9; // optional scene mapping, consumed alongside Evaluate
+        constexpr uint32_t RayTracingReflections = 1 << 10; // DXR reflections traced during Evaluate into RtReflection
     }
 
 #pragma pack(push, 8)
@@ -202,7 +213,7 @@ namespace UpscalerProtocol
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(sizeof(Shared) == 4024, "The layout must be identical in the x86 and x64 builds");
+    static_assert(sizeof(Shared) == 4024 + 3 * 16, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

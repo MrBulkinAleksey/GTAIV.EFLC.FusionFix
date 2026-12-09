@@ -7,6 +7,7 @@ module;
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <raytracing_scene_protocol.hpp>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +21,62 @@ import comvars;
 import entityclass;
 import upscaler;
 
+export namespace RayTracingScene
+{
+    struct FrameInput
+    {
+        float ClipToWorld[4][4]{};
+        float WorldToClip[4][4]{};
+        float PreviousWorldToClip[4][4]{};
+        float Jitter[2]{};
+        float PreviousJitter[2]{};
+        float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
+        float SunIntensity = 0.0f;
+        float SunColor[3]{ 1.0f, 0.96f, 0.9f };
+        float AmbientScale = 1.0f;
+        float SkyZenithColor[3]{ 0.12f, 0.24f, 0.48f };
+        float MaxRayDistance = 250.0f;
+        float SkyHorizonColor[3]{ 0.35f, 0.48f, 0.65f };
+        float FullRoughness = 0.45f;
+        float AmbientColor[3]{ 0.14f, 0.15f, 0.17f };
+        float GlossCutoff = 0.05f;
+        float Wetness = 0.0f;
+        float NearClip = 0.1f;
+        float FarClip = 1000.0f;
+        uint32_t FrameIndex = 0;
+        bool Enabled = false;
+        bool FastChecker = true;
+        bool HistoryValid = false;
+        bool ResetCache = false;
+        float SceneRadius = 300.0f;
+    };
+
+    struct ReflectionTargets
+    {
+        IDirect3DTexture9* Normal = nullptr;
+        IDirect3DTexture9* Specular = nullptr;
+        IDirect3DTexture9* Reflection = nullptr;
+        float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
+        float SunIntensity = 0.0f;
+        float SunColor[3]{ 1.0f, 0.96f, 0.9f };
+        float SkyZenithColor[3]{ 0.12f, 0.24f, 0.48f };
+        float SkyHorizonColor[3]{ 0.35f, 0.48f, 0.65f };
+        float AmbientColor[3]{ 0.14f, 0.15f, 0.17f };
+        float GlossCutoff = 0.05f;
+        float Wetness = 0.0f;
+        float FullRoughness = 0.45f;
+        float SceneRadius = 300.0f;
+        bool Enabled = false;
+        bool FastChecker = true;
+    };
+
+    void SetReflectionCallbacks(bool (*queryTargets)(ReflectionTargets& out), void (*onEvaluated)(bool valid, uint32_t frame));
+    bool QueryReflectionTargets(ReflectionTargets& out);
+    void NotifyEvaluated(bool valid, uint32_t frame);
+    void SetFrameInput(const FrameInput& input);
+    bool IsReady();
+}
+
 namespace
 {
     struct Mesh
@@ -27,16 +84,19 @@ namespace
         uint64_t id = 0;
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
+        uint32_t albedoRgb8 = 0;
     };
 
     struct Instance
     {
         std::shared_ptr<const Mesh> mesh;
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
+        uint32_t flags = 0;
 
         bool operator==(const Instance& other) const
         {
-            return mesh == other.mesh && std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
+            return mesh == other.mesh && flags == other.flags &&
+                std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
     };
 
@@ -46,7 +106,7 @@ namespace
     };
 
     // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
-    // resetting the device. Taking geometry from building and object pools makes the result independent of draw calls.
+    // resetting the device. Taking geometry from building, object and vehicle pools makes the result independent of draw calls.
     namespace Protocol = RayTracingSceneProtocol;
     constexpr size_t CopyBudget = Protocol::GeometryCapacity - sizeof(Protocol::Geometry);
     constexpr size_t CacheBudget = 96u << 20;
@@ -56,11 +116,25 @@ namespace
 
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
     std::atomic<std::shared_ptr<const Snapshot>> published;
-    float radius = 300.0f;
+    std::atomic<bool> reflectionsEnabled{ false };
+    std::atomic<bool> helperReady{ false };
+    std::atomic<float> activeRadius{ 300.0f };
+    bool debugSceneLog = false;
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
     uint64_t nextMeshId = 0;
     size_t cachedBytes = 0;
+
+    // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
+    RayTracingScene::FrameInput currentFrame{};
+    std::atomic<bool (*)(RayTracingScene::ReflectionTargets&)> queryReflectionTargets{ nullptr };
+    std::atomic<void (*)(bool, uint32_t)> notifyReflectionEvaluated{ nullptr };
+
+    // Active local lights collected from CRenderPhaseDeferredLighting_LightsToScreen each frame.
+    std::mutex lightMutex;
+    std::vector<Protocol::Light> stagingLights;
+    std::vector<Protocol::Light> readyLights;
+    float lastCameraPos[3]{};
 
     struct Connection
     {
@@ -176,6 +250,7 @@ namespace
         uintptr_t entity;
         uintptr_t parent;
         uint16_t model;
+        uint32_t flags;
         float distanceSquared;
     };
 
@@ -210,6 +285,8 @@ namespace
         uint32_t indexCount;
         uint16_t model;
         uint16_t positionOffset;
+        uint16_t colorOffset;
+        bool hasColor;
         bool operator==(const MeshSource&) const = default;
 
         size_t Bytes() const { return size_t(vertexCount) * 12 + size_t(indexCount) * sizeof(uint32_t); }
@@ -244,6 +321,8 @@ namespace
         mesh.stride = Read<uint32_t>(vb + 0xc);
         mesh.vertexCount = Read<uint16_t>(vb + 4);
         mesh.indexCount = Read<uint32_t>(geometry + 0x2c);
+        mesh.hasColor = false;
+        mesh.colorOffset = 0;
         if (!mesh.vertices || !mesh.indices || !mesh.vertexCount || !mesh.indexCount || mesh.indexCount % 3 ||
             mesh.indexCount > Read<uint32_t>(ib + 4) || mesh.stride > 256)
             return MeshStatus::Buffers;
@@ -269,6 +348,12 @@ namespace
                 position = true;
                 mesh.positionOffset = element.Offset;
             }
+            else if (element.Usage == D3DDECLUSAGE_COLOR && !element.UsageIndex &&
+                element.Type == D3DDECLTYPE_D3DCOLOR && element.Offset + 4u <= mesh.stride)
+            {
+                mesh.hasColor = true;
+                mesh.colorOffset = element.Offset;
+            }
         }
         return MeshStatus::Layout;
     }
@@ -286,12 +371,33 @@ namespace
         const size_t last = size_t(source.vertexCount - 1) * source.stride + source.positionOffset + 12;
         if (last > UINTPTR_MAX - source.vertices)
             return {};
+        uint64_t sumR = 0, sumG = 0, sumB = 0;
+        uint32_t colorSamples = 0;
         for (size_t i = 0; i < mesh->positions.size(); ++i)
         {
             auto& position = mesh->positions[i];
             if (!Copy(position.data(), source.vertices + i * source.stride + source.positionOffset, sizeof(position)) ||
                 !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
                 return {};
+            if (source.hasColor && (i & 7u) == 0)
+            {
+                uint32_t argb = 0;
+                if (Copy(&argb, source.vertices + i * source.stride + source.colorOffset, sizeof(argb)))
+                {
+                    sumR += (argb >> 16) & 0xffu;
+                    sumG += (argb >> 8) & 0xffu;
+                    sumB += argb & 0xffu;
+                    ++colorSamples;
+                }
+            }
+        }
+        if (colorSamples > 0)
+        {
+            const uint32_t r = static_cast<uint32_t>(sumR / colorSamples);
+            const uint32_t g = static_cast<uint32_t>(sumG / colorSamples);
+            const uint32_t b = static_cast<uint32_t>(sumB / colorSamples);
+            if (r + g + b > 24)
+                mesh->albedoRgb8 = (b << 16) | (g << 8) | r;
         }
         mesh->id = ++nextMeshId;
         return mesh;
@@ -343,7 +449,7 @@ namespace
     struct Stats
     {
         size_t bytes = 0, triangles = 0;
-        uint32_t buildings = 0, objects = 0, unloaded = 0, lodParents = 0;
+        uint32_t buildings = 0, objects = 0, vehicles = 0, unloaded = 0, lodParents = 0;
         std::array<uint32_t, 6> meshes{};
     };
 
@@ -409,8 +515,9 @@ namespace
         Stats stats;
         std::vector<Candidate> candidates;
         std::unordered_map<uint16_t, Model> models;
+        const float radius = activeRadius.load();
         const float radiusSquared = radius * radius;
-        auto visit = [&](uintptr_t entity, bool building)
+        auto visit = [&](uintptr_t entity, uint32_t flags)
         {
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
@@ -430,12 +537,19 @@ namespace
             const float distanceSquared = DistanceSquared(placement, model, centre);
             if (distanceSquared <= radiusSquared)
             {
-                candidates.push_back({ placement, entity, Read<uintptr_t>(entity + 0x4c), index, distanceSquared });
-                ++(building ? stats.buildings : stats.objects);
+                const uintptr_t parent = (flags & Protocol::InstanceFlags::Vehicle) ? 0 : Read<uintptr_t>(entity + 0x4c);
+                candidates.push_back({ placement, entity, parent, index, flags, distanceSquared });
+                if (flags & Protocol::InstanceFlags::Building)
+                    ++stats.buildings;
+                else if (flags & Protocol::InstanceFlags::Vehicle)
+                    ++stats.vehicles;
+                else
+                    ++stats.objects;
             }
         };
-        const bool buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, true); });
-        const bool objects = CObject::ForEachObject([&](uintptr_t entity) { visit(entity, false); });
+        const bool buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building); });
+        const bool objects = CObject::ForEachObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object); });
+        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
         {
             return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
@@ -470,17 +584,18 @@ namespace
                     break;
                 auto& instance = snapshot->instances.emplace_back();
                 instance.mesh = mesh;
+                instance.flags = candidate.flags;
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 stats.triangles += mesh->indices.size() / 3;
             }
         }
 
-        if (now >= nextLog)
+        if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d, buildings %u, objects %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB; meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
-                radius, centre[0], centre[1], centre[2], buildings, objects, stats.buildings, stats.objects, stats.unloaded, stats.lodParents,
-                snapshot->instances.size(), stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d, buildings %u, objects %u, vehicles %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB; meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+                radius, centre[0], centre[1], centre[2], buildings, objects, vehicles, stats.buildings, stats.objects, stats.vehicles,
+                stats.unloaded, stats.lodParents, snapshot->instances.size(), stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
         const auto previous = published.load();
@@ -488,8 +603,53 @@ namespace
             published.store(std::move(snapshot));
     }
 
+    void FillFrameData(Protocol::FrameData& out)
+    {
+        std::memcpy(out.ClipToWorld, currentFrame.ClipToWorld, sizeof(out.ClipToWorld));
+        std::memcpy(out.WorldToClip, currentFrame.WorldToClip, sizeof(out.WorldToClip));
+        std::memcpy(out.PreviousWorldToClip, currentFrame.PreviousWorldToClip, sizeof(out.PreviousWorldToClip));
+        out.Jitter[0] = currentFrame.Jitter[0];
+        out.Jitter[1] = currentFrame.Jitter[1];
+        out.PreviousJitter[0] = currentFrame.PreviousJitter[0];
+        out.PreviousJitter[1] = currentFrame.PreviousJitter[1];
+        for (int i = 0; i < 3; ++i)
+        {
+            out.SunDirection[i] = currentFrame.SunDirection[i];
+            out.SunColor[i] = currentFrame.SunColor[i];
+            out.SkyZenithColor[i] = currentFrame.SkyZenithColor[i];
+            out.SkyHorizonColor[i] = currentFrame.SkyHorizonColor[i];
+            out.AmbientColor[i] = currentFrame.AmbientColor[i];
+        }
+        out.SunIntensity = currentFrame.SunIntensity;
+        out.AmbientScale = currentFrame.AmbientScale;
+        out.MaxRayDistance = currentFrame.MaxRayDistance;
+        out.FullRoughness = currentFrame.FullRoughness;
+        out.GlossCutoff = currentFrame.GlossCutoff;
+        out.Wetness = currentFrame.Wetness;
+        out.NearClip = currentFrame.NearClip;
+        out.FarClip = currentFrame.FarClip;
+        out.FrameIndex = currentFrame.FrameIndex;
+        out.Flags = 0;
+        if (currentFrame.Enabled)
+            out.Flags |= Protocol::ReflectionFlags::Enabled;
+        if (currentFrame.FastChecker)
+            out.Flags |= Protocol::ReflectionFlags::FastChecker;
+        if (currentFrame.HistoryValid)
+            out.Flags |= Protocol::ReflectionFlags::HistoryValid;
+        if (currentFrame.ResetCache)
+            out.Flags |= Protocol::ReflectionFlags::ResetCache;
+
+        std::lock_guard lock(lightMutex);
+        const uint32_t count = static_cast<uint32_t>((std::min)(readyLights.size(), size_t(Protocol::MaxLights)));
+        out.LightCount = count;
+        if (count)
+            std::memcpy(out.Lights, readyLights.data(), count * sizeof(Protocol::Light));
+    }
+
     void Publish(uint32_t helperGeneration)
     {
+        if (!debugSceneLog && !reflectionsEnabled.load())
+            return;
         if (!link.Open())
             return;
         auto& shared = *link.shared;
@@ -502,16 +662,24 @@ namespace
             link.deferred.clear();
             link.moreToSend = false;
             link.reported = false;
+            helperReady.store(false);
             std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
             shared.Signature = Protocol::Magic;
         }
         if (shared.Result == Protocol::Status::Unsupported || shared.Result == Protocol::Status::Failed)
         {
+            helperReady.store(false);
             if (!link.reported)
                 FusionLog::Write("RayTracing", "Link", "Helper status %u. See the upscaler helper log.\n", uint32_t(shared.Result));
             link.reported = true;
             return;
         }
+        helperReady.store(shared.Result == Protocol::Status::Ready);
+
+        // Always update per-frame camera, sky, sun and light parameters when reflections are active.
+        FillFrameData(shared.Frame);
+        ++shared.FrameSerial;
+
         if (link.acknowledged != shared.SeenSerial)
         {
             link.acknowledged = shared.SeenSerial;
@@ -573,6 +741,8 @@ namespace
                 used.insert(mesh.id);
                 auto& out = shared.Instances[instances++];
                 out.Id = mesh.id;
+                out.Flags = instance.flags;
+                out.AlbedoRgb8 = mesh.albedoRgb8;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
         std::erase_if(link.deferred, [serial](const auto& entry) { return entry.second.lastSeen != serial; });
@@ -590,13 +760,85 @@ namespace
             FusionFix::onGameInitEvent() += []()
             {
                 CIniReader ini("");
-                if (!ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0))
-                    return;
-                const float configured = ini.ReadFloat("DEBUG", "RayTracingSceneRadius", radius);
+                debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
+                const float configured = ini.ReadFloat("REFLECTIONS", "RayTracedReflectionsRadius",
+                    ini.ReadFloat("DEBUG", "RayTracingSceneRadius", 300.0f));
                 if (std::isfinite(configured))
-                    radius = std::clamp(configured, 25.0f, 600.0f);
+                    activeRadius.store(std::clamp(configured, 25.0f, 600.0f));
+
+                CRenderPhaseDeferredLighting_LightsToScreen::OnBuildRenderList() += []()
+                {
+                    if (!reflectionsEnabled.load())
+                        return;
+                    std::lock_guard lock(lightMutex);
+                    stagingLights.clear();
+                };
+                CRenderPhaseDeferredLighting_LightsToScreen::OnAfterCopyLight() += [](rage::CLightSource* light)
+                {
+                    if (!reflectionsEnabled.load() || !light)
+                        return;
+                    if (light->mType != rage::LT_POINT && light->mType != rage::LT_SPOT)
+                        return;
+                    if (!std::isfinite(light->mRadius) || light->mRadius <= 0.25f ||
+                        !std::isfinite(light->mIntensity) || light->mIntensity <= 0.001f)
+                        return;
+                    Protocol::Light entry{};
+                    entry.Position[0] = light->mPosition.x;
+                    entry.Position[1] = light->mPosition.y;
+                    entry.Position[2] = light->mPosition.z;
+                    entry.InverseRadius = 1.0f / light->mRadius;
+                    const float intensity = (std::min)(light->mIntensity, 32.0f);
+                    entry.Color[0] = (std::max)(0.0f, light->mColor.x) * intensity;
+                    entry.Color[1] = (std::max)(0.0f, light->mColor.y) * intensity;
+                    entry.Color[2] = (std::max)(0.0f, light->mColor.z) * intensity;
+                    if (entry.Color[0] + entry.Color[1] + entry.Color[2] <= 0.001f)
+                        return;
+                    if (light->mType == rage::LT_SPOT)
+                    {
+                        entry.Flags |= Protocol::LightFlags::Spot;
+                        const float dx = light->mDirection.x, dy = light->mDirection.y, dz = light->mDirection.z;
+                        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (len > 1e-4f)
+                        {
+                            entry.Direction[0] = dx / len;
+                            entry.Direction[1] = dy / len;
+                            entry.Direction[2] = dz / len;
+                        }
+                        entry.OuterCos = std::clamp(std::cos(light->mOuterConeAngle), -1.0f, 1.0f);
+                        entry.InnerCos = std::clamp(std::cos(light->mInnerConeAngle), entry.OuterCos, 1.0f);
+                    }
+                    if (light->mFlags & rage::LF_FILLER)
+                        entry.Flags |= Protocol::LightFlags::Fill;
+                    if (light->mFlags & rage::LF_VEHICLE)
+                        entry.Flags |= Protocol::LightFlags::Vehicle;
+                    std::lock_guard lock(lightMutex);
+                    if (stagingLights.size() < 1024)
+                        stagingLights.push_back(entry);
+                };
+                CRenderPhaseDeferredLighting_LightsToScreen::OnAfterBuildRenderList() += []()
+                {
+                    if (!reflectionsEnabled.load())
+                        return;
+                    std::lock_guard lock(lightMutex);
+                    const float cx = lastCameraPos[0], cy = lastCameraPos[1], cz = lastCameraPos[2];
+                    if (stagingLights.size() > Protocol::MaxLights)
+                    {
+                        std::partial_sort(stagingLights.begin(), stagingLights.begin() + Protocol::MaxLights, stagingLights.end(),
+                            [cx, cy, cz](const Protocol::Light& a, const Protocol::Light& b)
+                            {
+                                const float da = (a.Position[0] - cx) * (a.Position[0] - cx) + (a.Position[1] - cy) * (a.Position[1] - cy) + (a.Position[2] - cz) * (a.Position[2] - cz);
+                                const float db = (b.Position[0] - cx) * (b.Position[0] - cx) + (b.Position[1] - cy) * (b.Position[1] - cy) + (b.Position[2] - cz) * (b.Position[2] - cz);
+                                return da < db;
+                            });
+                        stagingLights.resize(Protocol::MaxLights);
+                    }
+                    readyLights.swap(stagingLights);
+                };
+
                 FusionFix::onGameProcessEvent() += []()
                 {
+                    if (!debugSceneLog && !reflectionsEnabled.load())
+                        return;
                     const auto now = GetTickCount64();
                     if (now < nextCollection)
                         return;
@@ -611,10 +853,47 @@ namespace
                         return;
                     }
                     const float centre[] = { place.rows[0][3], place.rows[1][3], place.rows[2][3] };
+                    lastCameraPos[0] = centre[0];
+                    lastCameraPos[1] = centre[1];
+                    lastCameraPos[2] = centre[2];
                     Collect(now, centre);
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish);
             };
         }
     } init;
+}
+
+namespace RayTracingScene
+{
+    void SetReflectionCallbacks(bool (*queryTargets)(ReflectionTargets& out), void (*onEvaluated)(bool valid, uint32_t frame))
+    {
+        queryReflectionTargets.store(queryTargets);
+        notifyReflectionEvaluated.store(onEvaluated);
+    }
+
+    bool QueryReflectionTargets(ReflectionTargets& out)
+    {
+        const auto fn = queryReflectionTargets.load();
+        return fn && fn(out);
+    }
+
+    void NotifyEvaluated(bool valid, uint32_t frame)
+    {
+        if (const auto fn = notifyReflectionEvaluated.load())
+            fn(valid, frame);
+    }
+
+    void SetFrameInput(const FrameInput& input)
+    {
+        currentFrame = input;
+        reflectionsEnabled.store(input.Enabled);
+        if (input.SceneRadius >= 25.0f && input.SceneRadius <= 600.0f)
+            activeRadius.store(input.SceneRadius);
+    }
+
+    bool IsReady()
+    {
+        return reflectionsEnabled.load() && helperReady.load();
+    }
 }

@@ -39,6 +39,7 @@
 
 #include "upscaler_protocol.hpp"
 #include "dxrscene.hpp"
+#include "dxrreflections.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace Protocol = UpscalerProtocol;
@@ -612,7 +613,7 @@ namespace
                 auto resource = Texture(index);
                 if (!resource)
                     continue;
-                auto written = index == Protocol::Texture::Output || index == Protocol::Texture::Generated;
+                auto written = index == Protocol::Texture::Output || index == Protocol::Texture::Generated || index == Protocol::Texture::RtReflection;
                 auto use = written ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 auto& barrier = barriers[count++];
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1866,6 +1867,7 @@ namespace
         Connection connection;
         Device device;
         DxrScene::Scene rayTracingScene;
+        DxrReflections::Pass rayTracingReflections;
         DLSS dlss;
         FSR fsr;
         Display display;
@@ -1960,6 +1962,20 @@ namespace
             {
                 connection.Message("Shared textures could not be created");
                 return false;
+            }
+            if (flags & Protocol::ConfigureFlags::RayTracingReflections)
+            {
+                if (!device.CreateTexture(T::RtNormal, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
+                    !device.CreateTexture(T::RtSpecular, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
+                    !device.CreateTexture(T::RtReflection, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
+                {
+                    Log("DXR reflection shared textures could not be created at %ux%u", width, height);
+                    device.ReleaseTexture(T::RtNormal);
+                    device.ReleaseTexture(T::RtSpecular);
+                    device.ReleaseTexture(T::RtReflection);
+                    flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
+                    shared.Flags = flags;
+                }
             }
 
             bool created = false;
@@ -2128,8 +2144,17 @@ namespace
             frame.hudLess = shared.HudLess != 0;
 
             using T = Protocol::Texture;
+            const bool runRtReflections = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
+                rayTracingScene.HasTop() && device.Texture(T::RtNormal) && device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
+            if (runRtReflections)
+            {
+                device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection });
+                rayTracingReflections.Execute(cmd, rayTracingScene, device.Texture(T::Color), device.Texture(T::Depth),
+                    device.Texture(T::RtNormal), device.Texture(T::RtSpecular), device.Texture(T::RtReflection), width, height, Log);
+                device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection });
+            }
             device.Stamp(cmd);
             bool evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);
             device.Stamp(cmd);
@@ -2151,7 +2176,11 @@ namespace
             device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
 
             if (device.wine)
+            {
                 device.CopyFromUav(cmd, T::Output);
+                if (runRtReflections)
+                    device.CopyFromUav(cmd, T::RtReflection);
+            }
 
             // Answered once the output is in the shared texture
             if (device.cpuSync)

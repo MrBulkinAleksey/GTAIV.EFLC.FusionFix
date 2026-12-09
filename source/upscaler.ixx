@@ -461,7 +461,8 @@ namespace
         static constexpr VkFormat Formats[TextureCount] =
         {
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -703,8 +704,9 @@ namespace
             for (size_t i = 0; i < images.size(); ++i)
             {
                 auto handle = reinterpret_cast<HANDLE>(shared.TextureHandles[i]);
-                // Without frame generation its textures don't exist
-                if (!handle && Protocol::IsFrameGenerationTexture(static_cast<Protocol::Texture>(i)))
+                // Without frame generation or ray tracing their optional textures don't exist
+                const auto tex = static_cast<Protocol::Texture>(i);
+                if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
                     continue;
                 auto iw = Protocol::IsOutputSize(static_cast<Protocol::Texture>(i)) ? ow : w;
                 auto ih = Protocol::IsOutputSize(static_cast<Protocol::Texture>(i)) ? oh : h;
@@ -1135,8 +1137,9 @@ namespace
             for (size_t i = 0; i < images.size(); ++i)
             {
                 auto handle = reinterpret_cast<HANDLE>(shared.TextureHandles[i]);
-                // Without frame generation its textures don't exist
-                if (!handle && Protocol::IsFrameGenerationTexture(static_cast<Protocol::Texture>(i)))
+                // Without frame generation or ray tracing their optional textures don't exist
+                const auto tex = static_cast<Protocol::Texture>(i);
+                if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
                     continue;
                 ok = ok && handle && SUCCEEDED(device->OpenSharedHandle(handle, IID_PPV_ARGS(&images[i])));
             }
@@ -1644,6 +1647,9 @@ export namespace Upscaler
         IDirect3DTexture9* Motion = nullptr;  // G16R16F, previous - current in texture coordinates
         IDirect3DTexture9* Reactive = nullptr; // R16F, optional
         IDirect3DTexture9* Output = nullptr;  // A16B16G16R16F
+        IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
+        IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
+        IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         uint32_t Width = 0;           // render size of the inputs
         uint32_t Height = 0;
         uint32_t OutputWidth = 0;     // size of Output, 0 for the render size
@@ -1772,8 +1778,11 @@ export namespace Upscaler
         auto backendId = static_cast<uint32_t>(backend);
         auto flags = frame.Reactive ? Protocol::ConfigureFlags::ReactiveMask : 0u;
         const auto publishScene = publishRayTracingScene.load();
+        const bool wantRtReflections = publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
         if (publishScene)
             flags |= Protocol::ConfigureFlags::RayTracingScene;
+        if (wantRtReflections)
+            flags |= Protocol::ConfigureFlags::RayTracingReflections;
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move
@@ -1872,7 +1881,16 @@ export namespace Upscaler
         auto inputValue = ++fenceValue;
         auto outputValue = ++fenceValue;
 
-        Textures inputs{ frame.Color, frame.Depth, frame.Motion, frame.Reactive };
+        Textures inputs{};
+        inputs[static_cast<size_t>(Protocol::Texture::Color)] = frame.Color;
+        inputs[static_cast<size_t>(Protocol::Texture::Depth)] = frame.Depth;
+        inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
+        inputs[static_cast<size_t>(Protocol::Texture::Reactive)] = frame.Reactive;
+        if (wantRtReflections)
+        {
+            inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
+            inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
+        }
         if (!bridge->SubmitInputs(inputs, inputValue))
         {
             // Nothing was submitted, the helper was not asked for this frame. Retried when the mode or size changes.
@@ -1925,6 +1943,8 @@ export namespace Upscaler
         {
             Post(Protocol::Command::Evaluate, outputValue);
             prepare();
+            if (wantRtReflections)
+                bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
             return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
         }
 
@@ -1947,6 +1967,8 @@ export namespace Upscaler
         }
 
         prepare();
+        if (wantRtReflections)
+            bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
         return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
     }
 

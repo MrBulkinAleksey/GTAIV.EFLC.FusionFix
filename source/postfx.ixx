@@ -36,6 +36,7 @@ import renderscale;
 import renderskip;
 import temporal;
 import upscaler;
+import raytracingscene;
 import postfxprofiler;
 import postfxresources;
 import screenquad;
@@ -156,6 +157,14 @@ private:
             PostFxResources.SSRHistoryTex->Destroy();
             PostFxResources.SSRHistoryTex = nullptr;
         }
+        SAFE_RELEASE(PostFxResources.RTReflectionSurf);
+        if (PostFxResources.RTReflectionTex)
+        {
+            PostFxResources.RTReflectionTex->Destroy();
+            PostFxResources.RTReflectionTex = nullptr;
+        }
+        PostFxResources.bRTReflectionValid = false;
+        PostFxResources.nRTReflectionFrame = 0;
         SAFE_RELEASE(PostFxResources.SSRDenoisedSurf);
         if (PostFxResources.SSRDenoisedTex)
         {
@@ -537,6 +546,12 @@ private:
 
             PostFxResources.SSRHistoryTex = rage::CreateEmptyRenderTarget("SSRHistoryTex", width, height, 64, aoDesc, PostFxResources.SSRHistorySurf);
 
+            PostFxResources.RTReflectionTex = rage::CreateEmptyRenderTarget("RTReflectionTex", width, height, 64, aoDesc, PostFxResources.RTReflectionSurf);
+            if (PostFxResources.RTReflectionSurf && pDevice)
+                pDevice->ColorFill(PostFxResources.RTReflectionSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+            PostFxResources.bRTReflectionValid = false;
+            PostFxResources.nRTReflectionFrame = 0;
+
             PostFxResources.SSRDenoisedTex = rage::CreateEmptyRenderTarget("SSRDenoisedTex", width, height, 64, aoDesc, PostFxResources.SSRDenoisedSurf);
 
             PostFxResources.SSRHalfTex = rage::CreateEmptyRenderTarget("SSRHalfTex", width / 2, height / 2, 64, aoDesc, PostFxResources.SSRHalfSurf);
@@ -694,6 +709,76 @@ private:
             if (i < std::size(kSections))
                 ProfilerMark(device, kSections[i], begin);
         };
+        RayTracingScene::SetReflectionCallbacks(
+            [](RayTracingScene::ReflectionTargets& out) -> bool
+            {
+                auto& R = PostFxResources;
+                if (!R.RTReflectionsEnabled() || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
+                    !R.mSpecularRT || !R.mSpecularRT->mD3DTexture || !R.RTReflectionTex || !R.RTReflectionTex->mD3DTexture)
+                    return false;
+                out.Enabled = true;
+                out.Normal = R.mNormalRT->mD3DTexture;
+                out.Specular = R.mSpecularRT->mD3DTexture;
+                out.Reflection = R.RTReflectionTex->mD3DTexture;
+                out.FastChecker = R.bRTReflectionsFast;
+                out.FullRoughness = R.fRTReflectionsFullRoughness;
+                out.SceneRadius = R.fRTReflectionsRadius;
+                out.GlossCutoff = R.fSSRGlossCutoff * 0.1f;
+                out.Wetness = R.fWetness;
+
+                // Sun direction and sky colours from the game's cloud/sky shader parameters
+                const auto& sunDir = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
+                const auto& sunCol = rage::grmShaderInfo::getShaderParamData(R.CloudSunColorIdx);
+                const auto& skyCol = rage::grmShaderInfo::getShaderParamData(R.CloudSkyColorIdx);
+                const auto& sunsetCol = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
+                if (sunDir.size() >= 3)
+                {
+                    const float len = std::sqrt(sunDir[0] * sunDir[0] + sunDir[1] * sunDir[1] + sunDir[2] * sunDir[2]);
+                    if (len > 1e-4f)
+                    {
+                        out.SunDirection[0] = sunDir[0] / len;
+                        out.SunDirection[1] = sunDir[1] / len;
+                        out.SunDirection[2] = sunDir[2] / len;
+                    }
+                }
+                if (sunCol.size() >= 3)
+                {
+                    out.SunColor[0] = (std::max)(0.0f, sunCol[0]);
+                    out.SunColor[1] = (std::max)(0.0f, sunCol[1]);
+                    out.SunColor[2] = (std::max)(0.0f, sunCol[2]);
+                    const float elev = std::clamp(out.SunDirection[2] * 4.0f, 0.0f, 1.0f);
+                    out.SunIntensity = elev * 1.5f;
+                }
+                if (skyCol.size() >= 3)
+                {
+                    out.SkyZenithColor[0] = (std::max)(0.01f, skyCol[0]);
+                    out.SkyZenithColor[1] = (std::max)(0.01f, skyCol[1]);
+                    out.SkyZenithColor[2] = (std::max)(0.015f, skyCol[2]);
+                }
+                if (sunsetCol.size() >= 3)
+                {
+                    out.SkyHorizonColor[0] = (std::max)(out.SkyZenithColor[0] * 0.8f, sunsetCol[0]);
+                    out.SkyHorizonColor[1] = (std::max)(out.SkyZenithColor[1] * 0.8f, sunsetCol[1]);
+                    out.SkyHorizonColor[2] = (std::max)(out.SkyZenithColor[2] * 0.8f, sunsetCol[2]);
+                }
+                else
+                {
+                    out.SkyHorizonColor[0] = out.SkyZenithColor[0] * 1.35f;
+                    out.SkyHorizonColor[1] = out.SkyZenithColor[1] * 1.35f;
+                    out.SkyHorizonColor[2] = out.SkyZenithColor[2] * 1.35f;
+                }
+                // Ambient proportional to sky brightness, with a night floor so interiors/alleys don't crush to black
+                out.AmbientColor[0] = (std::max)(0.04f, out.SkyZenithColor[0] * 0.45f);
+                out.AmbientColor[1] = (std::max)(0.045f, out.SkyZenithColor[1] * 0.45f);
+                out.AmbientColor[2] = (std::max)(0.055f, out.SkyZenithColor[2] * 0.45f);
+                return true;
+            },
+            [](bool valid, uint32_t frame)
+            {
+                PostFxResources.bRTReflectionValid = valid;
+                if (valid)
+                    PostFxResources.nRTReflectionFrame = frame;
+            });
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
             GpuGrass::Render(device);
@@ -1165,7 +1250,7 @@ private:
                     pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV[0]);
                     SetTextureBoth(pDevice, 0, prevTex[0]);
 
-                    if ((PostFxResources.SSREnabled() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
+                    if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
                     {
                         D3DVIEWPORT9 vpBeforeCapture;
                         pDevice->GetViewport(&vpBeforeCapture);
