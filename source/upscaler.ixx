@@ -8,6 +8,7 @@ module;
 #include <d3d9on12.h>
 #include <dxvk_interop.hpp>
 #include <upscaler_protocol.hpp>
+#include <raytracing_scene_protocol.hpp>
 
 #include "FusionLog.hpp"
 
@@ -51,6 +52,30 @@ export namespace Upscaler
 
     // Publishes the optional DXR scene on the render thread after the previous helper request completes.
     void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration));
+
+    // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
+    struct RayTracingTargets
+    {
+        IDirect3DTexture9* Normal = nullptr;
+        IDirect3DTexture9* Specular = nullptr;
+        IDirect3DTexture9* Reflection = nullptr;
+        float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
+        float SunIntensity = 0.0f;
+        float SunColor[3]{ 1.0f, 0.96f, 0.9f };
+        float SkyZenithColor[3]{ 0.12f, 0.24f, 0.48f };
+        float SkyHorizonColor[3]{ 0.35f, 0.48f, 0.65f };
+        float AmbientColor[3]{ 0.14f, 0.15f, 0.17f };
+        float GlossCutoff = 0.05f;
+        float Wetness = 0.0f;
+        float FullRoughness = 0.45f;
+        float SceneRadius = 300.0f;
+        bool Enabled = false;
+        bool FastChecker = true;
+    };
+    inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
+    inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius) = nullptr;
+    inline bool (*IsRayTracingReady)() = nullptr;
+    inline void (*NotifyRayTracingEvaluated)(bool valid, uint32_t frame) = nullptr;
 }
 
 namespace

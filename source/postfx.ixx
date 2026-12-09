@@ -36,7 +36,6 @@ import renderscale;
 import renderskip;
 import temporal;
 import upscaler;
-import raytracingscene;
 import postfxprofiler;
 import postfxresources;
 import screenquad;
@@ -709,8 +708,7 @@ private:
             if (i < std::size(kSections))
                 ProfilerMark(device, kSections[i], begin);
         };
-        RayTracingScene::SetReflectionCallbacks(
-            [](RayTracingScene::ReflectionTargets& out) -> bool
+        Upscaler::QueryRayTracingTargets = [](Upscaler::RayTracingTargets& out) -> bool
             {
                 auto& R = PostFxResources;
                 if (!R.RTReflectionsEnabled() || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
@@ -772,13 +770,13 @@ private:
                 out.AmbientColor[1] = (std::max)(0.045f, out.SkyZenithColor[1] * 0.45f);
                 out.AmbientColor[2] = (std::max)(0.055f, out.SkyZenithColor[2] * 0.45f);
                 return true;
-            },
-            [](bool valid, uint32_t frame)
+            };
+        Upscaler::NotifyRayTracingEvaluated = [](bool valid, uint32_t frame)
             {
                 PostFxResources.bRTReflectionValid = valid;
                 if (valid)
                     PostFxResources.nRTReflectionFrame = frame;
-            });
+            };
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
             GpuGrass::Render(device);

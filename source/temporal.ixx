@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <raytracing_scene_protocol.hpp>
 #include "FusionLog.hpp"
 
 export module temporal;
@@ -15,7 +16,6 @@ import hdr;
 import renderscale;
 import settings;
 import upscaler;
-import raytracingscene;
 import vtablepatch;
 import inireload;
 
@@ -1974,12 +1974,12 @@ public:
             frame.CameraPosition[i] = static_cast<float>(world.m[3][i]);
 
         // Feed DXR reflections into the upscaler helper when enabled
-        RayTracingScene::ReflectionTargets rtTargets{};
-        const bool wantRt = RayTracingScene::QueryReflectionTargets(rtTargets) && rtTargets.Enabled &&
-            rtTargets.Normal && rtTargets.Specular && rtTargets.Reflection;
+        Upscaler::RayTracingTargets rtTargets{};
+        const bool wantRt = Upscaler::QueryRayTracingTargets && Upscaler::QueryRayTracingTargets(rtTargets) &&
+            rtTargets.Enabled && rtTargets.Normal && rtTargets.Specular && rtTargets.Reflection;
         if (wantRt)
         {
-            RayTracingScene::FrameInput rtInput{};
+            RayTracingSceneProtocol::FrameData rtInput{};
             const auto invVp = CurrentCamera.ViewProjectionNoJitter.Inverse();
             const auto& prevVp = PreviousCamera.Valid ? PreviousCamera.ViewProjectionNoJitter : CurrentCamera.ViewProjectionNoJitter;
             for (int row = 0; row < 4; ++row)
@@ -2005,27 +2005,32 @@ public:
                 rtInput.AmbientColor[i] = rtTargets.AmbientColor[i];
             }
             rtInput.SunIntensity = rtTargets.SunIntensity;
+            rtInput.AmbientScale = 1.0f;
             rtInput.GlossCutoff = rtTargets.GlossCutoff;
             rtInput.Wetness = rtTargets.Wetness;
             rtInput.FullRoughness = rtTargets.FullRoughness;
-            rtInput.SceneRadius = rtTargets.SceneRadius;
             rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, 300.0f);
             rtInput.NearClip = CurrentCamera.Near;
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
-            rtInput.Enabled = true;
-            rtInput.FastChecker = rtTargets.FastChecker;
-            rtInput.HistoryValid = !frame.Reset;
-            rtInput.ResetCache = frame.Reset;
-            RayTracingScene::SetFrameInput(rtInput);
+            rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled;
+            if (rtTargets.FastChecker)
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::FastChecker;
+            if (!frame.Reset)
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HistoryValid;
+            else
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::ResetCache;
+            if (Upscaler::SetRayTracingFrame)
+                Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius);
 
             frame.RtNormal = rtTargets.Normal;
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
         }
-        else
+        else if (Upscaler::SetRayTracingFrame)
         {
-            RayTracingScene::SetFrameInput({});
+            RayTracingSceneProtocol::FrameData empty{};
+            Upscaler::SetRayTracingFrame(empty, 0.0f);
         }
 
         if (Upscaler::Profile)
@@ -2033,8 +2038,8 @@ public:
         bool evaluated = Upscaler::Evaluate(backend, frame);
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, false);
-        if (wantRt)
-            RayTracingScene::NotifyEvaluated(evaluated && RayTracingScene::IsReady(), SceneFrame);
+        if (wantRt && Upscaler::NotifyRayTracingEvaluated)
+            Upscaler::NotifyRayTracingEvaluated(evaluated && Upscaler::IsRayTracingReady && Upscaler::IsRayTracingReady(), SceneFrame);
         if (!evaluated)
             return false;
 

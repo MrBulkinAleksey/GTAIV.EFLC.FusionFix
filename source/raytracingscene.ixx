@@ -21,62 +21,6 @@ import comvars;
 import entityclass;
 import upscaler;
 
-export namespace RayTracingScene
-{
-    struct FrameInput
-    {
-        float ClipToWorld[4][4]{};
-        float WorldToClip[4][4]{};
-        float PreviousWorldToClip[4][4]{};
-        float Jitter[2]{};
-        float PreviousJitter[2]{};
-        float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
-        float SunIntensity = 0.0f;
-        float SunColor[3]{ 1.0f, 0.96f, 0.9f };
-        float AmbientScale = 1.0f;
-        float SkyZenithColor[3]{ 0.12f, 0.24f, 0.48f };
-        float MaxRayDistance = 250.0f;
-        float SkyHorizonColor[3]{ 0.35f, 0.48f, 0.65f };
-        float FullRoughness = 0.45f;
-        float AmbientColor[3]{ 0.14f, 0.15f, 0.17f };
-        float GlossCutoff = 0.05f;
-        float Wetness = 0.0f;
-        float NearClip = 0.1f;
-        float FarClip = 1000.0f;
-        uint32_t FrameIndex = 0;
-        bool Enabled = false;
-        bool FastChecker = true;
-        bool HistoryValid = false;
-        bool ResetCache = false;
-        float SceneRadius = 300.0f;
-    };
-
-    struct ReflectionTargets
-    {
-        IDirect3DTexture9* Normal = nullptr;
-        IDirect3DTexture9* Specular = nullptr;
-        IDirect3DTexture9* Reflection = nullptr;
-        float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
-        float SunIntensity = 0.0f;
-        float SunColor[3]{ 1.0f, 0.96f, 0.9f };
-        float SkyZenithColor[3]{ 0.12f, 0.24f, 0.48f };
-        float SkyHorizonColor[3]{ 0.35f, 0.48f, 0.65f };
-        float AmbientColor[3]{ 0.14f, 0.15f, 0.17f };
-        float GlossCutoff = 0.05f;
-        float Wetness = 0.0f;
-        float FullRoughness = 0.45f;
-        float SceneRadius = 300.0f;
-        bool Enabled = false;
-        bool FastChecker = true;
-    };
-
-    void SetReflectionCallbacks(bool (*queryTargets)(ReflectionTargets& out), void (*onEvaluated)(bool valid, uint32_t frame));
-    bool QueryReflectionTargets(ReflectionTargets& out);
-    void NotifyEvaluated(bool valid, uint32_t frame);
-    void SetFrameInput(const FrameInput& input);
-    bool IsReady();
-}
-
 namespace
 {
     struct Mesh
@@ -126,9 +70,7 @@ namespace
     size_t cachedBytes = 0;
 
     // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
-    RayTracingScene::FrameInput currentFrame{};
-    std::atomic<bool (*)(RayTracingScene::ReflectionTargets&)> queryReflectionTargets{ nullptr };
-    std::atomic<void (*)(bool, uint32_t)> notifyReflectionEvaluated{ nullptr };
+    Protocol::FrameData currentFrame{};
 
     // Active local lights collected from CRenderPhaseDeferredLighting_LightsToScreen each frame.
     std::mutex lightMutex;
@@ -605,40 +547,7 @@ namespace
 
     void FillFrameData(Protocol::FrameData& out)
     {
-        std::memcpy(out.ClipToWorld, currentFrame.ClipToWorld, sizeof(out.ClipToWorld));
-        std::memcpy(out.WorldToClip, currentFrame.WorldToClip, sizeof(out.WorldToClip));
-        std::memcpy(out.PreviousWorldToClip, currentFrame.PreviousWorldToClip, sizeof(out.PreviousWorldToClip));
-        out.Jitter[0] = currentFrame.Jitter[0];
-        out.Jitter[1] = currentFrame.Jitter[1];
-        out.PreviousJitter[0] = currentFrame.PreviousJitter[0];
-        out.PreviousJitter[1] = currentFrame.PreviousJitter[1];
-        for (int i = 0; i < 3; ++i)
-        {
-            out.SunDirection[i] = currentFrame.SunDirection[i];
-            out.SunColor[i] = currentFrame.SunColor[i];
-            out.SkyZenithColor[i] = currentFrame.SkyZenithColor[i];
-            out.SkyHorizonColor[i] = currentFrame.SkyHorizonColor[i];
-            out.AmbientColor[i] = currentFrame.AmbientColor[i];
-        }
-        out.SunIntensity = currentFrame.SunIntensity;
-        out.AmbientScale = currentFrame.AmbientScale;
-        out.MaxRayDistance = currentFrame.MaxRayDistance;
-        out.FullRoughness = currentFrame.FullRoughness;
-        out.GlossCutoff = currentFrame.GlossCutoff;
-        out.Wetness = currentFrame.Wetness;
-        out.NearClip = currentFrame.NearClip;
-        out.FarClip = currentFrame.FarClip;
-        out.FrameIndex = currentFrame.FrameIndex;
-        out.Flags = 0;
-        if (currentFrame.Enabled)
-            out.Flags |= Protocol::ReflectionFlags::Enabled;
-        if (currentFrame.FastChecker)
-            out.Flags |= Protocol::ReflectionFlags::FastChecker;
-        if (currentFrame.HistoryValid)
-            out.Flags |= Protocol::ReflectionFlags::HistoryValid;
-        if (currentFrame.ResetCache)
-            out.Flags |= Protocol::ReflectionFlags::ResetCache;
-
+        out = currentFrame;
         std::lock_guard lock(lightMutex);
         const uint32_t count = static_cast<uint32_t>((std::min)(readyLights.size(), size_t(Protocol::MaxLights)));
         out.LightCount = count;
@@ -859,41 +768,18 @@ namespace
                     Collect(now, centre);
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish);
+                Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
+                {
+                    currentFrame = frame;
+                    reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0);
+                    if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
+                        activeRadius.store(sceneRadius);
+                };
+                Upscaler::IsRayTracingReady = []() -> bool
+                {
+                    return reflectionsEnabled.load() && helperReady.load();
+                };
             };
         }
     } init;
-}
-
-namespace RayTracingScene
-{
-    void SetReflectionCallbacks(bool (*queryTargets)(ReflectionTargets& out), void (*onEvaluated)(bool valid, uint32_t frame))
-    {
-        queryReflectionTargets.store(queryTargets);
-        notifyReflectionEvaluated.store(onEvaluated);
-    }
-
-    bool QueryReflectionTargets(ReflectionTargets& out)
-    {
-        const auto fn = queryReflectionTargets.load();
-        return fn && fn(out);
-    }
-
-    void NotifyEvaluated(bool valid, uint32_t frame)
-    {
-        if (const auto fn = notifyReflectionEvaluated.load())
-            fn(valid, frame);
-    }
-
-    void SetFrameInput(const FrameInput& input)
-    {
-        currentFrame = input;
-        reflectionsEnabled.store(input.Enabled);
-        if (input.SceneRadius >= 25.0f && input.SceneRadius <= 600.0f)
-            activeRadius.store(input.SceneRadius);
-    }
-
-    bool IsReady()
-    {
-        return reflectionsEnabled.load() && helperReady.load();
-    }
 }
