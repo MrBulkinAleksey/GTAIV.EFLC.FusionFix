@@ -209,6 +209,17 @@ export struct VehicleBoxShadows
     };
     static inline std::unordered_map<uintptr_t, CarLamps> carLamps;
     static inline uint32_t carLampsFrame = 0; // TemporalAA::SceneFrame of the last ranking
+    // FillerBodyShadows: the room's filler lights that reached the player's bones this frame, with the light each gave
+    // them (its brightness by the falloff squared), and the FillerBodyShadowsMax brightest of last frame's, the only ones
+    // given the bones this frame: in a kitchen every filler round the player took them, and the lamps went from 0.68 to
+    // 1.21 GPU ms on an RX 7900 XT
+    struct FillerSeen { uint64_t key; float light; };
+    static constexpr int kFillersSeen = 64;
+    static inline std::array<FillerSeen, kFillersSeen> fillersSeen{};
+    static inline int fillersSeenCount = 0;
+    static inline std::array<uint64_t, kFillersSeen> fillersAllowed{};
+    static inline int fillersAllowedCount = 0;
+    static inline uint32_t fillersFrame = 0; // TemporalAA::SceneFrame of the last ranking
 
     static bool LampAllowed(const CarLamps& car, uint64_t lamp)
     {
@@ -1082,6 +1093,23 @@ export struct VehicleBoxShadows
     // Returns how much of a shadow its boxes give: the strongest box times the lamp's strength, 0 for none.
     // mapHasCars comes back false where the light's map left its boxed cars out (BoxedCars).
     // The boxes handed over with the light list the render thread draws now, into drawn
+    // The player as the bones see it in the frame being lit: the centre of the sphere round them and its radius squared
+    // in w, or w -1 with no bones; the filler lights' contact shadows pass over people inside it
+    // (LocalContactShadowsFillerPlayer, c195 in zz_z_zz_filler_body_shadows.patch)
+    static void PlayerSphere(float (&sphere)[4])
+    {
+        // (drawn is looked up only with the boxes on: without them it may be an old frame's)
+        if (drawn && drawn->bodyCount && PostFxResources.VehicleBoxShadowsEnabled())
+        {
+            sphere[0] = drawn->bodyCentre[0];
+            sphere[1] = drawn->bodyCentre[1];
+            sphere[2] = drawn->bodyCentre[2];
+            sphere[3] = drawn->bodyReach * drawn->bodyReach;
+        }
+        else
+            sphere[0] = sphere[1] = sphere[2] = 0.0f, sphere[3] = -1.0f;
+    }
+
     static void FindDrawn()
     {
         auto& R = PostFxResources;
@@ -1279,13 +1307,20 @@ export struct VehicleBoxShadows
     // their shapes up to PropShapesPerLight; those it took last frame held at a quarter of that, so the choice does
     // not flicker between two. Left out: props outside its light or its cone, those whose shadow cannot fall where
     // the camera sees, the arm of the lamp's own post, a shape the light stands in.
-    static int ShapesForLight(const rage::CLightSource& light, bool hasMap, Shape (&shapes)[kShapesPerLight], int& bodyShapes)
+    static int ShapesForLight(const rage::CLightSource& light, bool hasMap, Shape (&shapes)[kShapesPerLight], int& bodyShapes,
+                              float& bodyStrength)
     {
         static const CpuScopes::Id kCpuScope("Shadows.ShapesForLight");
         CpuScopes::Scope cpuScope(kCpuScope);
         bodyShapes = 0;
+        bodyStrength = 1.0f;
         const auto& R = PostFxResources;
         if (!drawn || (!drawn->propCount && !drawn->bodyCount))
+            return 0;
+        // A filler light inside a room (zz_z_zz_filler_body_shadows.patch): shapes only with FillerBodyShadows
+        constexpr uint32_t kRoomFillerMask = rage::LF_FILLER | rage::LF_INTERIOR | rage::LF_EXTERIOR;
+        const bool roomFiller = (light.mFlags & kRoomFillerMask) == (rage::LF_FILLER | rage::LF_INTERIOR);
+        if (roomFiller && !R.bFillerBodyShadows)
             return 0;
         // Its light far from the camera: none, as the boxes
         if (R.fVehicleBoxShadowsMaxDistance > 0.0f)
@@ -1326,23 +1361,64 @@ export struct VehicleBoxShadows
         // player) that reaches them, nor one of ours on a facade unless PedCapsuleAddedLights; the props take the room
         // left
         int used = 0;
+        // FillerBodyShadows: last frame's fillers ranked, at the first of this frame's
+        if (roomFiller && TemporalAA::SceneFrame != fillersFrame)
+        {
+            fillersFrame = TemporalAA::SceneFrame;
+            std::sort(fillersSeen.begin(), fillersSeen.begin() + fillersSeenCount,
+                      [](const FillerSeen& a, const FillerSeen& b) { return a.light > b.light; });
+            fillersAllowedCount = (std::min)(fillersSeenCount, std::clamp(R.nFillerBodyShadowsMax, 1, kFillersSeen));
+            for (int i = 0; i < fillersAllowedCount; ++i)
+                fillersAllowed[i] = fillersSeen[i].key;
+            fillersSeenCount = 0;
+        }
         if (drawn->bodyCount && !hasMap && (R.bPedCapsuleAddedLights || !VehicleBoxShadowsBridge::AddedLight ||
             !VehicleBoxShadowsBridge::AddedLight(key, light.mFlags)))
         {
             const float* c = drawn->bodyCentre;
             const float dx = c[0] - at[0], dy = c[1] - at[1], dz = c[2] - at[2];
             const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-            bool reached = d - drawn->bodyReach < light.mRadius && dz < -0.3f;
+            // above the body, or any light inside a room (0x20 without 0x40) at any height: rooms' lamps and fillers
+            // stand low round the player and light the walls beside them. Lamps at 0.29 m over the body's middle
+            // took the bones only while the player ran, as the body bobbed down past the 0.3 m: the shadow on the
+            // wall came with each step and went as the player stopped
+            const bool roomLight = (light.mFlags & (rage::LF_INTERIOR | rage::LF_EXTERIOR)) == rage::LF_INTERIOR;
+            bool reached = d - drawn->bodyReach < light.mRadius && (dz < -0.3f || roomLight);
             if (reached && spot && dirLength > 0.5f && d > drawn->bodyReach)
             {
                 const float off = std::acos(std::clamp((dx * dir[0] + dy * dir[1] + dz * dir[2]) / (dirLength * d), -1.0f, 1.0f));
                 reached = off <= cone + std::asin((std::min)(drawn->bodyReach / d, 1.0f)) + 0.1f;
             }
             const float falloff = std::clamp(1.0f - (std::max)(d - drawn->bodyReach, 0.0f) / (std::max)(light.mRadius, 0.1f), 0.0f, 1.0f);
-            if (reached && falloff * falloff >= R.fVehicleBoxShadowsMinLight)
+            bool allowed = reached && falloff * falloff >= R.fVehicleBoxShadowsMinLight;
+            if (allowed && roomFiller)
+            {
+                const float brightness = light.mIntensity * (light.mColor.x + light.mColor.y + light.mColor.z) / 3.0f;
+                if (fillersSeenCount < kFillersSeen)
+                    fillersSeen[fillersSeenCount++] = { lightKey, brightness * falloff * falloff };
+                const auto end = fillersAllowed.begin() + fillersAllowedCount;
+                allowed = std::find(fillersAllowed.begin(), end, lightKey) != end;
+            }
+            if (allowed)
+            {
+                float nearest = 1.0e6f;
                 for (int j = 0; j < drawn->bodyCount; ++j)
-                    if (ShapeDistance(drawn->body[j], at) > 0.2f)
+                {
+                    const float distance = ShapeDistance(drawn->body[j], at);
+                    nearest = (std::min)(nearest, distance);
+                    if (distance > 0.2f)
                         shapes[used++] = drawn->body[j];
+                }
+                // PedBoneLightNear: the bones' shadow fades as its light comes near them, from full at that far from the
+                // nearest bone to none at a third of it (c142.z, zz_z_zz_z_bone_fade.patch). A light the body walked
+                // through threw the bones' shadow over half the room, and a bone going in and out of 0.2 m of it, left
+                // out there, made it blink
+                const float fadeEnd = (std::max)(R.fPedBoneLightNear, 0.01f), fadeStart = fadeEnd / 3.0f;
+                const float x = std::clamp((nearest - fadeStart) / (fadeEnd - fadeStart), 0.0f, 1.0f);
+                bodyStrength = x * x * (3.0f - 2.0f * x);
+                if (bodyStrength <= 0.0f)
+                    used = 0;
+            }
             bodiesWithShadows.fetch_add(used ? 1u : 0u, std::memory_order_relaxed);
         }
         const int most = (std::min)(std::clamp(R.nPropShapesPerLight, 1, kShapesPerLight), kShapesPerLight - used);
@@ -1632,6 +1708,7 @@ export struct VehicleBoxShadows
         float peds[kPedsPerLight][4] = {};
         int pedsUsed = 0;
         float pedLightSize = 0.0f;
+        float bodyStrength = 1.0f; // c142.z, the player's bones' shadow by their light's nearness (ShapesForLight)
         // VehicleBoxShadowsMaxDistance: a light ending that far from the camera has no boxes, people nor props, so none
         // of them is worked out for it (its boxes faded to nothing over the last 20 m, the props left out at once); each
         // of some 640 lights a frame at night still took its cars and their fades
@@ -2007,7 +2084,7 @@ export struct VehicleBoxShadows
         {
             FindDrawn();
             int bodyShapes = 0;
-            propsUsed = ShapesForLight(light, hasMap, shapes, bodyShapes);
+            propsUsed = ShapesForLight(light, hasMap, shapes, bodyShapes, bodyStrength);
             if (propsUsed)
             {
                 const float at[3] = { light.mPosition.x, light.mPosition.y, light.mPosition.z };
@@ -2058,7 +2135,7 @@ export struct VehicleBoxShadows
         pDevice->SetPixelShaderConstantF(154, capsule, 1);
         // c142.y the props' shapes' light size: the lamp's own, without the pair's half spacing the boxes take in c149.x
         // (zz_zz_shape_light_size.patch); a post's thin shadow from a lamp of a pair was lost in a 1.45 m penumbra
-        const float capsuleFromDistance[4] = { R.fPedCapsuleDistanceSoftness, R.fVehicleBoxShadowLightSize, 0.0f, 0.0f };
+        const float capsuleFromDistance[4] = { R.fPedCapsuleDistanceSoftness, R.fVehicleBoxShadowLightSize, bodyStrength, 0.0f };
         pDevice->SetPixelShaderConstantF(142, capsuleFromDistance, 1);
         // The shapes' groups (zz_shape_groups.patch): c115 their count and where groups 0-2 end, c129 where groups 3-6
         // end; the groups' spheres in c125-c128, c116, c117, c119 and c120
