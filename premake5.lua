@@ -313,10 +313,10 @@ project "GTAIV.EFLC.FusionFix.Helper"
    links { "d3d12", "dxgi", "shell32", "nvsdk_ngx_s" }
 
    prebuildcommands {
-      "\"$(WindowsSdkDir)bin\\$(WindowsTargetPlatformVersion)\\x64\\dxc.exe\" -nologo -T cs_6_5 -E Trace -O3 -WX -Vn DxrTraceShader -Fh \"../build/dxr_Trace.h\" \"../source/helper/dxrreflections.hlsl\"",
-      "\"$(WindowsSdkDir)bin\\$(WindowsTargetPlatformVersion)\\x64\\dxc.exe\" -nologo -T cs_6_5 -E FillReflection -O3 -WX -Vn DxrFillReflectionShader -Fh \"../build/dxr_FillReflection.h\" \"../source/helper/dxrreflections.hlsl\"",
-      "\"$(WindowsSdkDir)bin\\$(WindowsTargetPlatformVersion)\\x64\\dxc.exe\" -nologo -T cs_6_5 -E Temporal -O3 -WX -Vn DxrTemporalShader -Fh \"../build/dxr_Temporal.h\" \"../source/helper/dxrreflections.hlsl\"",
-      "\"$(WindowsSdkDir)bin\\$(WindowsTargetPlatformVersion)\\x64\\dxc.exe\" -nologo -T cs_6_5 -E Filter -O3 -WX -Vn DxrFilterShader -Fh \"../build/dxr_Filter.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"$(WindowsSdkVerBinPath)x64\\dxc.exe\" -nologo -T cs_6_5 -E Trace -O3 -WX -Vn DxrTraceShader -Fh \"../build/dxr_Trace.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"$(WindowsSdkVerBinPath)x64\\dxc.exe\" -nologo -T cs_6_5 -E FillReflection -O3 -WX -Vn DxrFillReflectionShader -Fh \"../build/dxr_FillReflection.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"$(WindowsSdkVerBinPath)x64\\dxc.exe\" -nologo -T cs_6_5 -E Temporal -O3 -WX -Vn DxrTemporalShader -Fh \"../build/dxr_Temporal.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"$(WindowsSdkVerBinPath)x64\\dxc.exe\" -nologo -T cs_6_5 -E Filter -O3 -WX -Vn DxrFilterShader -Fh \"../build/dxr_Filter.h\" \"../source/helper/dxrreflections.hlsl\"",
    }
 
    local gamedir = envdir("GTAIV_DIR")
