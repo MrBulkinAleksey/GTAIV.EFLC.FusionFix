@@ -97,6 +97,11 @@ namespace
     std::vector<Protocol::Light> readyLights;
     float lastCameraPos[3]{};
 
+    // Component rmcDrawable* lists (head, hair, uppr, lowr, hand, feet, ...) learned from CDrawPedDC / CDrawPlayerDC.
+    // Streamed peds and the player only have a 1-tri placeholder in ModelDrawable(model); their real meshes live here.
+    std::mutex pedDrawableMutex;
+    std::unordered_map<uint16_t, std::array<uintptr_t, 11>> pedComponentDrawables;
+
     struct Connection
     {
         struct DeferredMesh
@@ -1102,11 +1107,39 @@ namespace
             auto [entry, added] = byModel.try_emplace(candidate.model);
             if (added)
             {
-                const auto drawable = ReadDrawable(candidate.model);
-                if (!drawable)
-                    ++stats.unloaded;
-                const bool allowSkinned = (candidate.flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
-                entry->second = ReadMeshes(drawable, candidate.model, now, stats, allowSkinned);
+                const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
+                const bool allowSkinned = isPed || (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
+                if (isPed)
+                {
+                    std::array<uintptr_t, 11> comps{};
+                    bool hasComps = false;
+                    {
+                        std::lock_guard lock(pedDrawableMutex);
+                        if (auto it = pedComponentDrawables.find(candidate.model); it != pedComponentDrawables.end())
+                        {
+                            comps = it->second;
+                            hasComps = true;
+                        }
+                    }
+                    if (hasComps)
+                    {
+                        for (uintptr_t compDrawable : comps)
+                        {
+                            if (!compDrawable)
+                                continue;
+                            auto part = ReadMeshes(compDrawable, candidate.model, now, stats, true);
+                            for (auto& m : part)
+                                entry->second.push_back(std::move(m));
+                        }
+                    }
+                }
+                if (entry->second.empty())
+                {
+                    const auto drawable = ReadDrawable(candidate.model);
+                    if (!drawable)
+                        ++stats.unloaded;
+                    entry->second = ReadMeshes(drawable, candidate.model, now, stats, allowSkinned);
+                }
             }
             if (candidate.parent && !entry->second.empty())
                 lodParents.insert(candidate.parent);
@@ -1415,6 +1448,11 @@ namespace
                     {
                         published.store({});
                         cache.clear();
+                        wheelCache.clear();
+                        {
+                            std::lock_guard lock(pedDrawableMutex);
+                            pedComponentDrawables.clear();
+                        }
                         cachedBytes = 0;
                         return;
                     }
@@ -1425,6 +1463,32 @@ namespace
                     Collect(now, centre);
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish);
+                EntityClass::OnPedDrawCommand = [](uint16_t model, const uintptr_t* drawables, uint32_t count)
+                {
+                    if (!reflectionsEnabled.load() || model >= ModelCount || !drawables)
+                        return;
+                    std::array<uintptr_t, 11> list{};
+                    const uint32_t n = (std::min)(count, 11u);
+                    bool any = false;
+                    for (uint32_t i = 0; i < n; ++i)
+                    {
+                        if (drawables[i] > 0x10000u)
+                        {
+                            list[i] = drawables[i];
+                            any = true;
+                        }
+                    }
+                    if (!any)
+                        return;
+                    std::lock_guard lock(pedDrawableMutex);
+                    auto& dst = pedComponentDrawables[model];
+                    for (uint32_t i = 0; i < n; ++i)
+                    {
+                        // Keep previously seen non-null components (e.g. head hidden in FP G-buffer but present in shadows)
+                        if (list[i])
+                            dst[i] = list[i];
+                    }
+                };
                 Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
                 {
                     currentFrame = frame;
