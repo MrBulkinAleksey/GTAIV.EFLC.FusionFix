@@ -50,6 +50,7 @@ namespace
         uint32_t albedoRgb8 = 0x00787878u;
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
         bool cutout = false;
+        bool decal = false;
     };
 
     struct Instance
@@ -90,7 +91,7 @@ namespace
     std::atomic<std::shared_ptr<const Snapshot>> published;
     std::atomic<bool> reflectionsEnabled{ false };
     std::atomic<bool> helperReady{ false };
-    std::atomic<float> activeRadius{ 300.0f };
+    std::atomic<float> activeRadius{ 200.0f };
     bool debugSceneLog = false;
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
@@ -663,6 +664,7 @@ namespace
         bool hasColor;
         bool hasSkinning;
         bool cutout;
+        bool decal;
         bool operator==(const MeshSource&) const = default;
 
         size_t Bytes() const
@@ -850,6 +852,7 @@ namespace
                 mesh->grcTexture = ResolveGrcTexture(diffuseTex);
         }
         mesh->cutout = source.cutout;
+        mesh->decal = source.decal;
         mesh->id = ++nextMeshId;
         return mesh;
     }
@@ -859,6 +862,7 @@ namespace
         uintptr_t geometry;
         uintptr_t shader;
         bool cutout;
+        bool decal;
     };
 
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
@@ -898,7 +902,7 @@ namespace
                         continue;
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
-                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3 });
+                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3, bucket == 2 });
                 }
             }
             break;
@@ -1178,6 +1182,7 @@ namespace
             MeshSource source{};
             source.model = model;
             source.cutout = dg.cutout;
+            source.decal = dg.decal;
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
             {
@@ -1392,7 +1397,11 @@ namespace
         std::vector<Candidate> candidates;
         std::unordered_map<uint16_t, Model> models;
         const float radius = activeRadius.load();
+        const float propPedRadius = (std::min)(radius, 100.0f);
+        const float decalRadius = (std::min)(radius, 50.0f);
         const float radiusSquared = radius * radius;
+        const float propPedRadiusSquared = propPedRadius * propPedRadius;
+        const float decalRadiusSquared = decalRadius * decalRadius;
         struct VehicleBounds
         {
             Placement placement;
@@ -1437,7 +1446,9 @@ namespace
                 }
             }
             const float distanceSquared = DistanceSquared(placement, model, centre);
-            if (distanceSquared <= radiusSquared)
+            const float limitSquared = (flags & (Protocol::InstanceFlags::Object | Protocol::InstanceFlags::Ped)) != 0
+                ? propPedRadiusSquared : radiusSquared;
+            if (distanceSquared <= limitSquared)
             {
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
                 const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
@@ -1608,6 +1619,8 @@ namespace
             }
             for (const auto& mesh : byModel.at(candidate.model))
             {
+                if (mesh->decal && candidate.distanceSquared > decalRadiusSquared)
+                    continue;
                 if (snapshot->instances.size() == Protocol::MaxInstances)
                     break;
                 auto& instance = snapshot->instances.emplace_back();
@@ -1837,7 +1850,7 @@ namespace
                 CIniReader ini("");
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
                 const float configured = ini.ReadFloat("REFLECTIONS", "RayTracedReflectionsRadius",
-                    ini.ReadFloat("DEBUG", "RayTracingSceneRadius", 300.0f));
+                    ini.ReadFloat("DEBUG", "RayTracingSceneRadius", 200.0f));
                 if (std::isfinite(configured))
                     activeRadius.store(std::clamp(configured, 25.0f, 600.0f));
 
