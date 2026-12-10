@@ -1437,9 +1437,19 @@ namespace
                     ++stats.objects;
             }
         };
+        std::unordered_set<uintptr_t> activeDummyObjects;
         const bool buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building); });
-        const bool objects = CObject::ForEachObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object); });
-        const bool dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object); });
+        const bool objects = CObject::ForEachObject([&](uintptr_t entity)
+        {
+            if (const auto dummy = Read<uintptr_t>(entity + 0x27C); dummy > 0x10000)
+                activeDummyObjects.insert(dummy);
+            visit(entity, Protocol::InstanceFlags::Object);
+        });
+        const bool dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity)
+        {
+            if (!activeDummyObjects.contains(entity))
+                visit(entity, Protocol::InstanceFlags::Object);
+        });
         const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
         CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped); });
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
