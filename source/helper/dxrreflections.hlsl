@@ -172,10 +172,20 @@ float3 WorldAt(int2 pixel, out bool valid)
 float ReceiverRoughness(int2 pixel, float3 worldNormal, out bool reflective)
 {
     const float4 spec = gbufferSpecular[pixel];
+    // Match SSR.fx::SSRSurfaceWeight exactly: SSR_PS multiplies the final reflection (SSR + DXR) by surfaceWeight,
+    // which is 0 when min(spec.r, spec.b) == 0, when dry and gloss <= glossCutoff (0.50), or when wet and
+    // (worldNormal.z <= 0.75 || gloss <= 0.20). Skipping those pixels avoids tracing rays that are discarded anyway.
+    if (min(spec.r, spec.b) < (0.5 / 255.0))
+    {
+        reflective = false;
+        return 0.95;
+    }
     float gloss = spec.g;
-    if (wetness > 0.0 && worldNormal.z > 0.7)
-        gloss = max(gloss, wetness * 0.75 * saturate((worldNormal.z - 0.7) * 3.333));
-    reflective = gloss > max(glossCutoff, 0.04);
+    const bool dryReflective = gloss > glossCutoff;
+    const bool wetReflective = wetness > 0.0 && worldNormal.z > 0.75 && gloss > 0.20;
+    reflective = dryReflective || wetReflective;
+    if (wetReflective)
+        gloss = max(gloss, wetness * 0.75 * saturate((worldNormal.z - 0.75) * 4.0));
     return clamp(1.0 - gloss, 0.04, 0.95);
 }
 
@@ -279,21 +289,10 @@ float SampleTextureAlpha(uint slot, float2 uv)
     const uint4 info = texturePool.Load4((slot - 1u) * 16u);
     if (info.y == 0u || info.z == 0u)
         return 1.0;
-    const int2 extent = int2(info.yz);
-    const float2 texel = frac(uv) * float2(extent) - 0.5;
-    const int2 corner = int2(floor(texel));
-    const float2 weight = frac(texel);
-    const int2 a = int2(corner.x < 0 ? extent.x - 1 : corner.x, corner.y < 0 ? extent.y - 1 : corner.y);
-    const int2 b = int2(a.x + 1 == extent.x ? 0 : a.x + 1, a.y + 1 == extent.y ? 0 : a.y + 1);
-    const int2 coords[4] = { a, int2(b.x, a.y), int2(a.x, b.y), b };
-    float al[4];
-    [unroll]
-    for (uint k = 0; k < 4; ++k)
-    {
-        const uint packed = texturePool.Load(info.x + 4u * (uint(coords[k].x) + info.y * uint(coords[k].y)));
-        al[k] = float((packed >> 24) & 255u) * (1.0 / 255.0);
-    }
-    return lerp(lerp(al[0], al[1], weight.x), lerp(al[2], al[3], weight.x), weight.y);
+    const uint2 extent = info.yz;
+    const uint2 coord = min(uint2(frac(uv) * float2(extent)), extent - 1u);
+    const uint packed = texturePool.Load(info.x + 4u * (coord.x + extent.x * coord.y));
+    return float((packed >> 24) & 255u) * (1.0 / 255.0);
 }
 
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
@@ -698,15 +697,15 @@ bool IsSsrSkipped(uint2 coord)
     const int2 maxP = int2(int(ssrW) - 1, int(ssrH) - 1);
     const int2 p = min(int2(coord >> 1), maxP);
     // Raw SSRTrace_PS alpha: -1 = no surface, 0 = miss, 0..1 = SSR hit confidence.
-    // Skip DXR only where SSR has a solid hit (>= 0.90) both here and across the 4 half-res
+    // Skip DXR only where SSR has a solid hit (>= 0.85) both here and across the 4 half-res
     // cardinal neighbours (~2 full-res px margin) so SSR/DXR boundaries and small camera motion
     // stay seamless without 1-frame holes.
-    if (ssrTrace[p].a < 0.90)
+    if (ssrTrace[p].a < 0.85)
         return false;
     const float minNeighbor = min(
         min(ssrTrace[max(p - int2(1, 0), int2(0, 0))].a, ssrTrace[min(p + int2(1, 0), maxP)].a),
         min(ssrTrace[max(p - int2(0, 1), int2(0, 0))].a, ssrTrace[min(p + int2(0, 1), maxP)].a));
-    return minNeighbor >= 0.90;
+    return minNeighbor >= 0.85;
 }
 
 [numthreads(8, 8, 1)]

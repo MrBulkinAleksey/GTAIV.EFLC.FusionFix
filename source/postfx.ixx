@@ -723,7 +723,7 @@ private:
                 out.FastChecker = R.bRTReflectionsFast;
                 out.FullRoughness = R.fRTReflectionsFullRoughness;
                 out.SceneRadius = R.fRTReflectionsRadius;
-                out.GlossCutoff = R.fSSRGlossCutoff * 0.1f;
+                out.GlossCutoff = R.fSSRGlossCutoff;
                 out.Wetness = R.fWetness;
 
                 // Sun direction (Z-up world space) and sky colours from the game's cloud/sky shader parameters
