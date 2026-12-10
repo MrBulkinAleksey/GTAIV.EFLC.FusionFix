@@ -34,7 +34,9 @@ namespace DxrScene
     {
     public:
         static constexpr uint64_t TextureTableBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
-        static constexpr uint64_t MaxTexturePoolBytes = uint64_t(Protocol::MaxTextureSlots) * Protocol::TextureSlotBytes;
+        static constexpr uint32_t StandardTexturePoolBytes = Protocol::StandardTextureSlots * Protocol::StandardTextureSlotBytes;
+        static constexpr uint32_t MaxTexturePoolBytes = StandardTexturePoolBytes +
+            Protocol::DetailedTextureSlots * Protocol::DetailedTextureSlotBytes;
 
         ~Scene()
         {
@@ -287,15 +289,20 @@ namespace DxrScene
                 Protocol::TextureRecord record{};
                 std::memcpy(&record, shared->TextureData + offset, sizeof(record));
                 const size_t pixelsOffset = offset + sizeof(record);
-                if (!record.Slot || record.Slot > Protocol::MaxTextureSlots ||
-                    !record.Width || !record.Height || record.Width > Protocol::MaxTextureSide || record.Height > Protocol::MaxTextureSide)
+                if (!record.Slot || record.Slot > Protocol::MaxTextureSlots)
+                    break;
+                const bool detailed = record.Slot > Protocol::StandardTextureSlots;
+                const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
+                if (!record.Width || !record.Height || record.Width > maxSide || record.Height > maxSide)
                     break;
                 const uint32_t pixelBytes = record.Width * record.Height * 4;
                 if (pixelBytes > shared->TextureBytes - pixelsOffset)
                     break;
 
                 const uint32_t index = record.Slot - 1;
-                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) + index * Protocol::TextureSlotBytes;
+                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) + (detailed
+                    ? StandardTexturePoolBytes + (index - Protocol::StandardTextureSlots) * Protocol::DetailedTextureSlotBytes
+                    : index * Protocol::StandardTextureSlotBytes);
                 if (!textureSizes[index])
                     ++residentTextures;
                 residentTextureBytes -= textureSizes[index];
@@ -789,7 +796,20 @@ namespace DxrScene
                 const bool storefront = (instance.Flags & Protocol::InstanceFlags::Storefront) != 0;
                 desc.InstanceMask = storefront ? 0x02 : 0x01;
                 storefronts += storefront;
-                desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+                if (storefront || found->second.cutout ||
+                    (instance.Flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) == 0)
+                    desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+                else
+                {
+                    // DXR evaluates triangle facing in object space, even with a mirrored instance transform.
+                    const auto& a = instance.Transform[0];
+                    const auto& b = instance.Transform[1];
+                    const auto& c = instance.Transform[2];
+                    const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) -
+                        a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+                    if (determinant < 0.0f)
+                        desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
+                }
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
                 const uint32_t slot = instance.DiffuseTextureSlot;

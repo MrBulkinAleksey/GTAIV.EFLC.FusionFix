@@ -327,12 +327,12 @@ float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 directi
     return dot(normal, direction) > 0.0 ? -normal : normal;
 }
 
-bool TraceNearest(RayDesc ray, out HitInfo info)
+bool TraceNearest(RayDesc ray, uint rayFlags, out HitInfo info)
 {
     info = (HitInfo)0;
     info.t = -1.0;
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+    query.TraceRayInline(scene, rayFlags, WorldMask, ray);
     while (query.Proceed())
     {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -389,7 +389,7 @@ bool TraceNearest(RayDesc ray, out HitInfo info)
     return true;
 }
 
-bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
+bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest)
 {
     if (maxDist <= 0.05) return false;
     RayDesc ray;
@@ -397,7 +397,19 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
     ray.Direction = dir;
     ray.TMin = 0.04;
     ray.TMax = maxDist;
-    // Shadow rays in reflections stay hardware-opaque for fast RT-core early-out.
+    if (alphaTest)
+    {
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
+        masked.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+        while (masked.Proceed())
+        {
+            if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics()))
+                masked.CommitNonOpaqueTriangleHit();
+        }
+        return masked.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    }
+
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
     query.Proceed();
@@ -468,7 +480,7 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     return min(d * vis, 32.0) * fresnel * nl;
 }
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -484,7 +496,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
-        if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0)))
+        if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0), storefront))
         {
             const float3 sunLight = sunColor * sunIntensity;
             diffuse += albedo * sunLight * nl;
@@ -577,7 +589,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
         const bool shadowed = hit.t < 50.0 &&
-            TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35));
+            TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35), storefront);
         if (!shadowed)
         {
             const float3 rad = light.color * bestAtten[0];
@@ -628,6 +640,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, out float3 light)
     if (mismatch > max(0.15, 0.025 * expected)) return false;
 
     light = max(sceneColor[pixel].rgb, 0.0);
+    if (spread <= 0.0) return true;
     const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, 1.0, 8.0);
     [branch]
     if (radius >= 0.75)
@@ -651,14 +664,14 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, out float3 light)
     return true;
 }
 
-float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread)
+float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront)
 {
     float3 screenLight;
     if (ScreenLightAt(hitPos, eye, spread, screenLight))
     {
         // Only cache static untextured geometry so moving cars/peds never bake onto walls
         // and textured hits stay crisp at full texture resolution instead of 0.5 m blocks.
-        if (!hit.dynamic && !hit.hasTexture)
+        if (!storefront && !hit.dynamic && !hit.hasTexture)
         {
             const int3 cell = int3(round(hitPos * 2.0));
             StoreRadiance(RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace), screenLight);
@@ -666,7 +679,7 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
         return screenLight;
     }
 
-    if (!hit.dynamic && !hit.hasTexture)
+    if (!storefront && !hit.dynamic && !hit.hasTexture)
     {
         const int3 cell = int3(round(hitPos * 2.0));
         const uint key = RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace);
@@ -694,7 +707,7 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
             return cachedSum / cachedWeight;
     }
 
-    return RebuiltLight(hit, hitPos, viewDir);
+    return RebuiltLight(hit, hitPos, viewDir, storefront);
 }
 
 float4 TraceStorefrontPixel(float2 samplePosition)
@@ -737,9 +750,9 @@ float4 TraceStorefrontPixel(float2 samplePosition)
     reflected.TMax = maxRayDistance;
 
     HitInfo hit;
-    if (!TraceNearest(reflected, hit)) return 0.0;
+    if (!TraceNearest(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, hit)) return 0.0;
     const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
-    return float4(ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0), depthGlass);
+    return float4(ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0, true), depthGlass);
 }
 
 [numthreads(8, 8, 1)]
@@ -841,11 +854,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.TMin = 0.06;
         ray.TMax = maxRayDistance;
         HitInfo hit;
-        if (TraceNearest(ray, hit))
+        if (TraceNearest(ray, RAY_FLAG_NONE, hit))
         {
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t;
-            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3);
+            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false);
         }
         else
         {

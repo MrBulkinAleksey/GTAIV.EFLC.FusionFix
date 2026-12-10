@@ -6,8 +6,8 @@
 
 namespace RayTracingSceneProtocol
 {
-    constexpr uint32_t Magic = 0x46525437; // FRT7
-    constexpr uint32_t Version = 6;
+    constexpr uint32_t Magic = 0x46525438; // FRT8
+    constexpr uint32_t Version = 7;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -17,9 +17,13 @@ namespace RayTracingSceneProtocol
     constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
     constexpr uint32_t WorldBlasBudgetBytes = BlasBudgetBytes - StorefrontBlasBudgetBytes;
     constexpr uint32_t MaxLights = 256;
-    constexpr uint32_t MaxTextureSide = 64;
-    constexpr uint32_t MaxTextureSlots = 4096;
-    constexpr uint32_t TextureSlotBytes = MaxTextureSide * MaxTextureSide * 4;
+    constexpr uint32_t StandardTextureSide = 64;
+    constexpr uint32_t StandardTextureSlots = 4096;
+    constexpr uint32_t StandardTextureSlotBytes = StandardTextureSide * StandardTextureSide * 4;
+    constexpr uint32_t DetailedTextureSide = 128;
+    constexpr uint32_t DetailedTextureSlots = 512;
+    constexpr uint32_t DetailedTextureSlotBytes = DetailedTextureSide * DetailedTextureSide * 4;
+    constexpr uint32_t MaxTextureSlots = StandardTextureSlots + DetailedTextureSlots;
     constexpr float StorefrontRange = 80.0f;
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)

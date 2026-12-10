@@ -70,12 +70,13 @@ namespace
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
         uint32_t flags = 0;
         uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
+        bool detailedTexture = false;
 
         bool operator==(const Instance& other) const
         {
             return mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 posedPositions == other.posedPositions && overrideTexture == other.overrideTexture &&
-                flags == other.flags && colorRgb8 == other.colorRgb8 &&
+                flags == other.flags && colorRgb8 == other.colorRgb8 && detailedTexture == other.detailedTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
     };
@@ -93,6 +94,7 @@ namespace
     constexpr uint16_t ModelCount = 31000;
     constexpr uint64_t CollectionInterval = 0;
     constexpr uint64_t UnusedLifetime = 5000;
+    constexpr float DetailedTextureRadiusSquared = 30.0f * 30.0f;
 
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
     std::atomic<std::shared_ptr<const Snapshot>> published;
@@ -207,6 +209,11 @@ namespace
             size_t bytes;
             std::list<TextureKey>::iterator age;
         };
+        struct TextureTier
+        {
+            std::list<TextureKey> age;
+            std::unordered_map<TextureKey, TextureSlot, TextureKeyHash> slots;
+        };
 
         HANDLE mapping = nullptr;
         Protocol::Shared* shared = nullptr;
@@ -214,8 +221,8 @@ namespace
         uint32_t acknowledged = 0;
         std::shared_ptr<const Snapshot> sent;
         std::unordered_set<uint64_t> resident;
-        std::list<TextureKey> textureAge;
-        std::unordered_map<TextureKey, TextureSlot, TextureKeyHash> textureSlots;
+        TextureTier standardTextures;
+        TextureTier detailedTextures;
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
         size_t textureBytes = 0;
         uint64_t nextTextureRetry = 0;
@@ -494,29 +501,28 @@ namespace
         }
     }
 
-    uint32_t PublishTexture(uintptr_t texture, uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
+    uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, bool detailed,
+        uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
     {
-        if (!LooksLikeGrcTexturePC(texture))
-            return 0;
-        const TextureKey key{ texture, Read<uintptr_t>(texture + 0x18), Read<uintptr_t>(texture + 0x48) };
-        if (!key.d3d && !key.pixels)
-            return 0;
+        auto& tier = detailed ? link.detailedTextures : link.standardTextures;
+        const uint32_t maxSlots = detailed ? Protocol::DetailedTextureSlots : Protocol::StandardTextureSlots;
+        const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
 
-        if (const auto found = link.textureSlots.find(key); found != link.textureSlots.end())
+        if (const auto found = tier.slots.find(key); found != tier.slots.end())
         {
             auto& slot = found->second;
             if (slot.lastUsedSerial != serial)
             {
                 slot.lastUsedSerial = serial;
-                link.textureAge.splice(link.textureAge.end(), link.textureAge, slot.age);
+                tier.age.splice(tier.age.end(), tier.age, slot.age);
             }
             return slot.index;
         }
 
-        auto recycle = link.textureSlots.end();
-        if (link.textureSlots.size() == Protocol::MaxTextureSlots)
+        auto recycle = tier.slots.end();
+        if (tier.slots.size() == maxSlots)
         {
-            recycle = link.textureSlots.find(link.textureAge.front());
+            recycle = tier.slots.find(tier.age.front());
             // Every slot is already referenced by an earlier instance in this snapshot.
             if (recycle->second.lastUsedSerial == serial)
                 return 0;
@@ -537,19 +543,19 @@ namespace
             link.failedTextures.erase(failed);
         }
 
-        const auto width = Read<uint16_t>(texture + 0x1c);
-        const auto height = Read<uint16_t>(texture + 0x1e);
-        const auto format = Read<uint32_t>(texture + 0x20);
-        const uint32_t outW = (std::min)(uint32_t(width), Protocol::MaxTextureSide);
-        const uint32_t outH = (std::min)(uint32_t(height), Protocol::MaxTextureSide);
+        const auto format = Read<uint32_t>(key.texture + 0x20);
+        const uint32_t outW = (std::min)(width, maxSide);
+        const uint32_t outH = (std::min)(height, maxSide);
         const size_t pixelBytes = size_t(outW) * outH * 4;
         const size_t needed = sizeof(Protocol::TextureRecord) + pixelBytes;
-        if (!budget || needed > Protocol::TextureCapacity - bytes)
+        const uint32_t decodeCost = static_cast<uint32_t>((pixelBytes + Protocol::StandardTextureSlotBytes - 1) /
+            Protocol::StandardTextureSlotBytes);
+        if (decodeCost > budget || needed > Protocol::TextureCapacity - bytes)
         {
             link.moreToSend = true;
             return 0;
         }
-        --budget;
+        budget -= decodeCost;
 
         auto* dst = link.shared->TextureData + bytes;
         auto* rgba = dst + sizeof(Protocol::TextureRecord);
@@ -571,16 +577,16 @@ namespace
             return 0;
         }
 
-        uint32_t slot = static_cast<uint32_t>(link.textureSlots.size()) + 1;
-        if (recycle != link.textureSlots.end())
+        uint32_t slot = (detailed ? Protocol::StandardTextureSlots : 0u) + static_cast<uint32_t>(tier.slots.size()) + 1u;
+        if (recycle != tier.slots.end())
         {
             slot = recycle->second.index;
             link.textureBytes -= recycle->second.bytes;
-            link.textureAge.pop_front();
-            link.textureSlots.erase(recycle);
+            tier.age.pop_front();
+            tier.slots.erase(recycle);
         }
-        const auto age = link.textureAge.insert(link.textureAge.end(), key);
-        link.textureSlots.emplace(key, Connection::TextureSlot{ slot, serial, pixelBytes, age });
+        const auto age = tier.age.insert(tier.age.end(), key);
+        tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, pixelBytes, age });
         link.textureBytes += pixelBytes;
 
         // The game's G-buffer albedo is used directly by deferred_lighting, so no sRGB decode here.
@@ -588,6 +594,23 @@ namespace
         std::memcpy(dst, &record, sizeof(record));
         bytes += needed;
         return slot;
+    }
+
+    uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
+    {
+        if (!LooksLikeGrcTexturePC(texture))
+            return 0;
+        const TextureKey key{ texture, Read<uintptr_t>(texture + 0x18), Read<uintptr_t>(texture + 0x48) };
+        if (!key.d3d && !key.pixels)
+            return 0;
+        const auto width = Read<uint16_t>(texture + 0x1c);
+        const auto height = Read<uint16_t>(texture + 0x1e);
+        if (!width || !height)
+            return 0;
+        if (preferredDetail && (width > Protocol::StandardTextureSide || height > Protocol::StandardTextureSide))
+            if (const uint32_t slot = PublishTextureTier(key, width, height, true, serial, now, budget, bytes))
+                return slot;
+        return PublishTextureTier(key, width, height, false, serial, now, budget, bytes);
     }
 
     bool LooksNonDiffuseName(const char* name)
@@ -1533,7 +1556,9 @@ namespace
         out.clear();
         const auto fragInst = Read<uintptr_t>(ped + 0x7B4);
         const auto cacheEntry = fragInst > 0x10000 ? Read<uintptr_t>(fragInst + 0x64) : 0;
-        const auto skeleton = cacheEntry > 0x10000 ? Read<uintptr_t>(cacheEntry + 0x160) : Read<uintptr_t>(ped + 0x100);
+        auto skeleton = cacheEntry > 0x10000 ? Read<uintptr_t>(cacheEntry + 0x160) : 0;
+        if (skeleton <= 0x10000)
+            skeleton = Read<uintptr_t>(ped + 0x100);
         if (skeleton <= 0x10000)
             return false;
         const auto skelData = Read<uintptr_t>(skeleton + 0x04);
@@ -1545,6 +1570,18 @@ namespace
         const auto invRot = Read<uintptr_t>(skelData + 0x0C);
         if (boneData <= 0x10000 || invRot <= 0x10000)
             return false;
+
+        float root[3];
+        if (!Copy(root, worldMats + 0x30, sizeof(root)))
+            return false;
+        const Vector rootOffset{ root[0] - pedWorldPos[0], root[1] - pedWorldPos[1], root[2] - pedWorldPos[2] };
+        const float rootDistanceSquared = Dot(rootOffset, rootOffset);
+        if (!std::isfinite(rootDistanceSquared))
+            return false;
+        // The game can keep old world matrices for culled peds. Keep the last shape attached to
+        // the current entity if its skeleton root is still anchored to an older world position.
+        constexpr float maxRootOffsetSquared = 4.0f * 4.0f;
+        const auto* poseOrigin = rootDistanceSquared > maxRootOffsetSquared ? root : pedWorldPos;
 
         out.resize(boneCount);
         for (uint32_t b = 0; b < boneCount; ++b)
@@ -1564,7 +1601,7 @@ namespace
                     dst[r][c] = ir[r][0] * wm[0][c] + ir[r][1] * wm[1][c] + ir[r][2] * wm[2][c];
             }
             for (int c = 0; c < 3; ++c)
-                dst[3][c] = -(bt[0] * dst[0][c] + bt[1] * dst[1][c] + bt[2] * dst[2][c]) + (wm[3][c] - pedWorldPos[c]);
+                dst[3][c] = -(bt[0] * dst[0][c] + bt[1] * dst[1][c] + bt[2] * dst[2][c]) + (wm[3][c] - poseOrigin[c]);
             for (int r = 0; r < 4; ++r)
                 for (int c = 0; c < 3; ++c)
                     if (!std::isfinite(dst[r][c]))
@@ -1727,8 +1764,31 @@ namespace
         });
         const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle, candidates); });
         CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped, candidates); });
+        PriorityCamera camera;
+        {
+            std::lock_guard lock(priorityCameraMutex);
+            camera = priorityCamera;
+        }
+        const auto reflections = ReflectedPriorityFrusta(camera);
+        const auto visibleInGlass = [&](const WorldBox& bounds)
+        {
+            return std::ranges::any_of(reflections, [&](const auto& frustum) { return bounds.Intersects(frustum); });
+        };
+        const float reflectedPedDistance = (std::min)(propPedRadius, Protocol::StorefrontRange);
+        for (auto& candidate : candidates)
+        {
+            candidate.priorityDistanceSquared = candidate.distanceSquared;
+            if ((candidate.flags & Protocol::InstanceFlags::Ped) == 0)
+                continue;
+            if (candidate.entity == playerPed)
+                candidate.priorityDistanceSquared = -2.0f;
+            else if (candidate.distanceSquared <= reflectedPedDistance * reflectedPedDistance && visibleInGlass(candidate.bounds))
+                candidate.priorityDistanceSquared = -1.0f;
+        }
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
         {
+            if (a.priorityDistanceSquared != b.priorityDistanceSquared)
+                return a.priorityDistanceSquared < b.priorityDistanceSquared;
             return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
         });
 
@@ -1785,12 +1845,6 @@ namespace
 
         if (refreshStatic)
         {
-            PriorityCamera camera;
-            {
-                std::lock_guard lock(priorityCameraMutex);
-                camera = priorityCamera;
-            }
-            const auto reflections = ReflectedPriorityFrusta(camera);
             buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, staticCandidates); });
             const uint32_t objBeforeDummy = stats.objects;
             dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, staticCandidates); });
@@ -1802,8 +1856,7 @@ namespace
                 candidate.priorityDistanceSquared = candidate.distanceSquared;
                 if (candidate.distanceSquared <= nearDistanceSquared)
                     continue;
-                const bool visible = candidate.bounds.Intersects(camera.frustum) ||
-                    std::ranges::any_of(reflections, [&](const auto& frustum) { return candidate.bounds.Intersects(frustum); });
+                const bool visible = candidate.bounds.Intersects(camera.frustum) || visibleInGlass(candidate.bounds);
                 if (visible)
                     staticCache.visibleUntil[candidate.entity] = now + visibilityGraceMs;
                 const float weight = visible ? 0.5f : staticCache.visibleUntil.contains(candidate.entity) ? 0.7f : 1.0f;
@@ -1847,6 +1900,7 @@ namespace
                     instance.sourceEntity = isDummy ? candidate.entity : 0;
                     instance.flags = candidate.flags;
                     instance.colorRgb8 = 0;
+                    instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
                     std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 }
             }
@@ -1910,8 +1964,9 @@ namespace
                     candidate.placement.rows[2][3]
                 };
                 bool skinThisPed = false;
-                if (!pedMeshes.empty() &&
-                    (candidate.entity == playerPed || (animatedPeds < MaxAnimatedPeds && candidate.distanceSquared <= MaxAnimatedDistSq)))
+                if (animatedPeds < MaxAnimatedPeds &&
+                    (candidate.priorityDistanceSquared < 0.0f || candidate.distanceSquared <= MaxAnimatedDistSq) &&
+                    std::ranges::any_of(pedMeshes, [](const PedMesh& part) { return !part.mesh->skin.empty(); }))
                 {
                     if (ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
                     {
@@ -1928,6 +1983,7 @@ namespace
                     instance.overrideTexture = pm.diffuseTexture;
                     instance.flags = candidate.flags;
                     instance.colorRgb8 = 0;
+                    instance.detailedTexture = true;
                     bool skinnedInstance = false;
                     if (skinThisPed && !pm.mesh->skin.empty())
                     {
@@ -1970,6 +2026,7 @@ namespace
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
                 instance.colorRgb8 = vehiclePaint;
+                instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 stats.triangles += mesh->indices.size() / 3;
             }
@@ -1997,6 +2054,9 @@ namespace
                 snapshot->instances.push_back(inst);
             }
         };
+        // Send time-sensitive poses before using the shared geometry packet to stream other BLAS.
+        std::stable_partition(snapshot->instances.begin(), snapshot->instances.end(),
+            [](const Instance& instance) { return instance.dynamicMeshId != 0; });
         // Nearby storefronts must survive the instance and upload limits in dense areas.
         appendInstances(storefronts, false);
         appendInstances(staticCache.storefronts, true);
@@ -2041,8 +2101,8 @@ namespace
             link.acknowledged = 0;
             link.sent.reset();
             link.resident.clear();
-            link.textureSlots.clear();
-            link.textureAge.clear();
+            link.standardTextures = {};
+            link.detailedTextures = {};
             link.failedTextures.clear();
             link.textureBytes = 0;
             link.nextTextureRetry = 0;
@@ -2177,11 +2237,12 @@ namespace
                     }
                 }
                 uint32_t diffuseSlot = 0;
-                if (!mesh.uvs.empty())
+                if (!mesh.storefront && !mesh.uvs.empty())
                 {
-                    diffuseSlot = PublishTexture(instance.overrideTexture, serial, now, decodeBudget, texBytes);
+                    const bool detailed = instance.detailedTexture || (mesh.cutout && !mesh.decal);
+                    diffuseSlot = PublishTexture(instance.overrideTexture, detailed, serial, now, decodeBudget, texBytes);
                     if (!diffuseSlot && mesh.grcTexture != instance.overrideTexture)
-                        diffuseSlot = PublishTexture(mesh.grcTexture, serial, now, decodeBudget, texBytes);
+                        diffuseSlot = PublishTexture(mesh.grcTexture, detailed, serial, now, decodeBudget, texBytes);
                 }
                 if (firstInstance)
                 {
@@ -2209,7 +2270,7 @@ namespace
         shared.Serial = serial;
         link.sent = std::move(snapshot);
         link.resident = std::move(used);
-        reportedTextureCount.store(link.textureSlots.size(), std::memory_order_relaxed);
+        reportedTextureCount.store(link.standardTextures.slots.size() + link.detailedTextures.slots.size(), std::memory_order_relaxed);
         reportedTextureBytes.store(link.textureBytes, std::memory_order_relaxed);
     }
 
