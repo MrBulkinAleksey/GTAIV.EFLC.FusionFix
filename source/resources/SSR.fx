@@ -1051,7 +1051,8 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
     if (old.w <= 0.01)
         return 0.0;
 
-    float2 source = (old.xy / old.w) * float2(0.5, -0.5) + 0.5;
+    bool checkDepth = true;
+    float2 source = TemporalHistoryUV(uv, C, checkDepth);
     float3 raySum = 0.0;
     float rayWeight = 0.0;
     float2 invSize = vec2RayReflectionInvSize;
@@ -1074,7 +1075,7 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
             float2 tap = min(oldBase + corner, maxTexel);
             float4 s = tex2Dlod(RayReflectionsTex, float4((tap + 0.5) * invSize, 0, 0));
             float2 w = lerp(1.0 - oldF, oldF, corner);
-            float dw = saturate(1.0 - abs(s.a - old.w) / tol);
+            float dw = checkDepth ? saturate(1.0 - abs(s.a - old.w) / tol) : 1.0;
             float weight = s.a > 0.0 ? w.x * w.y * dw : 0.0;
             raySum += s.rgb * weight;
             rayWeight += weight;

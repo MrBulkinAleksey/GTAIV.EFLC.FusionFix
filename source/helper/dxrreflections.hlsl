@@ -903,6 +903,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         const float3 position = WorldAt(int2(coord), valid);
         float3 previousColor = 0.0;
         float blend = 1.0;
+        float motionFactor = 0.0;
         color.a = guide.z > 0.0 ? 1.0 : 0.0;
         geometry = float4(guide.xy, current.a, guide.z);
 
@@ -954,9 +955,12 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 }
                 if (total > 0.2)
                 {
-                    blend = lerp(0.6, 0.35, saturate(guide.w * 2.0));
+                    const float motionPx = length(pixel - (float2(coord) - 0.5));
+                    motionFactor = saturate((motionPx - 1.0) / 8.0);
+                    blend = lerp(0.65, 0.40, saturate(guide.w * 2.0));
+                    blend = lerp(blend, 0.92, motionFactor);
                     if (IsCheckerSkipped(coord, guide.w))
-                        blend *= 0.5;
+                        blend *= lerp(0.5, 0.85, motionFactor);
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);
@@ -997,7 +1001,8 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         const float3 sigma = sqrt(max(0.0, m2 / count - mean * mean));
         if (!fresh && count >= 3.0)
         {
-            const float3 reach = sigma * lerp(1.25, 2.0, saturate(guide.w * 2.0)) + 0.005;
+            const float sigmaScale = lerp(lerp(1.25, 2.0, saturate(guide.w * 2.0)), 0.75, motionFactor);
+            const float3 reach = sigma * sigmaScale + 0.005;
             previousColor = clamp(previousColor, max(0.0, mean - reach), mean + reach);
         }
         const float limit = guide.w < 0.16 && !fresh ? 32.0 : max(maxNeighbor * 2.0, 2.0);
