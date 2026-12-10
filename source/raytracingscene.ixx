@@ -57,6 +57,7 @@ namespace
         std::shared_ptr<const Mesh> mesh;
         std::shared_ptr<const std::vector<std::array<float, 3>>> posedPositions; // non-null for live-skinned peds
         uint64_t dynamicMeshId = 0;
+        uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
         uint32_t flags = 0;
         uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
@@ -64,7 +65,8 @@ namespace
         bool operator==(const Instance& other) const
         {
             return mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
-                posedPositions == other.posedPositions && flags == other.flags && colorRgb8 == other.colorRgb8 &&
+                posedPositions == other.posedPositions && overrideTexture == other.overrideTexture &&
+                flags == other.flags && colorRgb8 == other.colorRgb8 &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
     };
@@ -499,7 +501,7 @@ namespace
                 : uint32_t(width) * 4u;
             ok = DecodeRawPixels(reinterpret_cast<const uint8_t*>(pixels), pitch, width, height, format, outW, outH, decoded->rgba.data());
         }
-        else if (d3dTexPtr)
+        if (!ok && d3dTexPtr)
         {
             ok = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(d3dTexPtr), width, height, format, outW, outH, decoded->rgba.data());
         }
@@ -1205,16 +1207,24 @@ namespace
         return meshes;
     }
 
-    std::vector<std::shared_ptr<const Mesh>> ReadPedMeshes(uintptr_t ped, bool isPlayer, uint16_t model, uintptr_t modelInfo,
+    struct PedMesh
+    {
+        std::shared_ptr<const Mesh> mesh;
+        uintptr_t diffuseTexture = 0; // resolved grcTexturePC* from CCustomShaderEffectPed +0x318[comp]
+    };
+
+    std::vector<PedMesh> ReadPedMeshes(uintptr_t ped, bool isPlayer, uint16_t model, uintptr_t modelInfo,
         uint64_t now, Stats& stats)
     {
-        std::vector<std::shared_ptr<const Mesh>> meshes;
-        // CPlayerPed +0xE98 -> CPedStreamRenderGfx*, whose +0x00..+0x28 holds rmcDrawable*[11] (RenderPlayer CE 0xab7ea0).
+        std::vector<PedMesh> meshes;
+        // CPlayerPed +0xE98 -> CPedStreamRenderGfx*, whose +0x00..+0x28 holds rmcDrawable*[11] (RenderPlayer CE 0xab7ea0)
+        // and +0x58 holds CCustomShaderEffectPed* (+0x318 = grcTexture*[11] per-component diffuse textures, CE 0xac61c4).
         if (isPlayer)
         {
             const auto gfx = Read<uintptr_t>(ped + 0xE98);
             if (gfx > 0x10000 && gfx != 0xCDCDCDCDu)
             {
+                const auto cse = Read<uintptr_t>(gfx + 0x58);
                 for (uint32_t c = 0; c < 11; ++c)
                 {
                     if (c == 3) // skipped in RenderPlayer (CE 0xab7eb6)
@@ -1222,19 +1232,24 @@ namespace
                     const auto compDrawable = Read<uintptr_t>(gfx + c * sizeof(uintptr_t));
                     if (compDrawable <= 0x10000)
                         continue;
+                    const auto compTex = cse > 0x10000
+                        ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
                     auto part = ReadMeshes(compDrawable, model, now, stats, true);
                     for (auto& m : part)
-                        meshes.push_back(std::move(m));
+                        meshes.push_back({ std::move(m), compTex });
                 }
             }
         }
         // Regular CPed: CPedModelInfo +0x78 -> dwdIndex (GetDwdIndex CE 0x9dc7f0) -> g_DwdStore -> pgDictionary<rmcDrawable>;
         // CPed +0x21C -> CPedDrawData*, whose +0x04..+0x2F holds uint32_t component drawable hashes[11] (RenderPed CE 0xab7be0).
+        // Per-ped variation diffuse textures live in drawHandler (+0x34) -> CCustomShaderEffectPed (+0x04) -> +0x318[comp].
         if (meshes.empty() && modelInfo)
         {
             const auto dwdIndex = Read<int32_t>(modelInfo + 0x78);
             const auto dict = LookupDwd(dwdIndex);
             const auto drawData = Read<uintptr_t>(ped + 0x21C);
+            const auto drawHandler = Read<uintptr_t>(ped + 0x34);
+            const auto cse = drawHandler > 0x10000 ? Read<uintptr_t>(drawHandler + 0x04) : 0;
             if (dict > 0x10000 && drawData > 0x10000)
             {
                 for (uint32_t c = 0; c < 11; ++c)
@@ -1245,9 +1260,11 @@ namespace
                     const auto compDrawable = LookupInDictionary(dict, hash);
                     if (compDrawable <= 0x10000)
                         continue;
+                    const auto compTex = cse > 0x10000
+                        ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
                     auto part = ReadMeshes(compDrawable, model, now, stats, true);
                     for (auto& m : part)
-                        meshes.push_back(std::move(m));
+                        meshes.push_back({ std::move(m), compTex });
                 }
             }
         }
@@ -1256,7 +1273,9 @@ namespace
             const auto drawable = ReadDrawable(model);
             if (!drawable)
                 ++stats.unloaded;
-            meshes = ReadMeshes(drawable, model, now, stats, true);
+            auto fallback = ReadMeshes(drawable, model, now, stats, true);
+            for (auto& m : fallback)
+                meshes.push_back({ std::move(m), 0 });
         }
         return meshes;
     }
@@ -1462,7 +1481,7 @@ namespace
 
         auto snapshot = std::make_shared<Snapshot>();
         std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
-        std::unordered_map<uintptr_t, std::vector<std::shared_ptr<const Mesh>>> byPed;
+        std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
         std::unordered_set<uintptr_t> lodParents;
         for (const auto& candidate : candidates)
         {
@@ -1528,25 +1547,66 @@ namespace
                 continue;
             }
             const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
-            const auto& meshes = isPed ? byPed.at(candidate.entity) : byModel.at(candidate.model);
             const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
                 ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
-            const float pedPos[3] = {
-                candidate.placement.rows[0][3],
-                candidate.placement.rows[1][3],
-                candidate.placement.rows[2][3]
-            };
-            bool skinThisPed = false;
-            if (isPed && !meshes.empty() &&
-                (candidate.entity == playerPed || (animatedPeds < MaxAnimatedPeds && candidate.distanceSquared <= MaxAnimatedDistSq)))
+            if (isPed)
             {
-                if (ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
+                const auto& pedMeshes = byPed.at(candidate.entity);
+                const float pedPos[3] = {
+                    candidate.placement.rows[0][3],
+                    candidate.placement.rows[1][3],
+                    candidate.placement.rows[2][3]
+                };
+                bool skinThisPed = false;
+                if (!pedMeshes.empty() &&
+                    (candidate.entity == playerPed || (animatedPeds < MaxAnimatedPeds && candidate.distanceSquared <= MaxAnimatedDistSq)))
                 {
-                    skinThisPed = true;
-                    ++animatedPeds;
+                    if (ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
+                    {
+                        skinThisPed = true;
+                        ++animatedPeds;
+                    }
                 }
+                for (const auto& pm : pedMeshes)
+                {
+                    if (snapshot->instances.size() == Protocol::MaxInstances)
+                        break;
+                    auto& instance = snapshot->instances.emplace_back();
+                    instance.mesh = pm.mesh;
+                    instance.overrideTexture = pm.diffuseTexture;
+                    instance.flags = candidate.flags;
+                    instance.colorRgb8 = 0;
+                    bool skinnedInstance = false;
+                    if (skinThisPed && !pm.mesh->skin.empty())
+                    {
+                        if (auto posed = SkinMeshPositions(*pm.mesh, skinMats))
+                        {
+                            const DynamicMeshKey key{ candidate.entity, pm.mesh->id };
+                            auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
+                            if (inserted)
+                                it->second.id = ++nextMeshId;
+                            it->second.lastUsed = now;
+                            instance.dynamicMeshId = it->second.id;
+                            instance.posedPositions = std::move(posed);
+                            skinnedInstance = true;
+                        }
+                    }
+                    if (skinnedInstance)
+                    {
+                        // Posed vertices are already in world orientation relative to pedPos.
+                        instance.objectToWorld[0][0] = 1.0f; instance.objectToWorld[0][1] = 0.0f; instance.objectToWorld[0][2] = 0.0f; instance.objectToWorld[0][3] = pedPos[0];
+                        instance.objectToWorld[1][0] = 0.0f; instance.objectToWorld[1][1] = 1.0f; instance.objectToWorld[1][2] = 0.0f; instance.objectToWorld[1][3] = pedPos[1];
+                        instance.objectToWorld[2][0] = 0.0f; instance.objectToWorld[2][1] = 0.0f; instance.objectToWorld[2][2] = 1.0f; instance.objectToWorld[2][3] = pedPos[2];
+                    }
+                    else
+                    {
+                        std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                    }
+                    stats.triangles += pm.mesh->indices.size() / 3;
+                }
+                continue;
             }
-            for (const auto& mesh : meshes)
+            for (const auto& mesh : byModel.at(candidate.model))
             {
                 if (snapshot->instances.size() == Protocol::MaxInstances)
                     break;
@@ -1554,32 +1614,7 @@ namespace
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
                 instance.colorRgb8 = vehiclePaint;
-                bool skinnedInstance = false;
-                if (skinThisPed && !mesh->skin.empty())
-                {
-                    if (auto posed = SkinMeshPositions(*mesh, skinMats))
-                    {
-                        const DynamicMeshKey key{ candidate.entity, mesh->id };
-                        auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
-                        if (inserted)
-                            it->second.id = ++nextMeshId;
-                        it->second.lastUsed = now;
-                        instance.dynamicMeshId = it->second.id;
-                        instance.posedPositions = std::move(posed);
-                        skinnedInstance = true;
-                    }
-                }
-                if (skinnedInstance)
-                {
-                    // Posed vertices are already in world orientation relative to pedPos.
-                    instance.objectToWorld[0][0] = 1.0f; instance.objectToWorld[0][1] = 0.0f; instance.objectToWorld[0][2] = 0.0f; instance.objectToWorld[0][3] = pedPos[0];
-                    instance.objectToWorld[1][0] = 0.0f; instance.objectToWorld[1][1] = 1.0f; instance.objectToWorld[1][2] = 0.0f; instance.objectToWorld[1][3] = pedPos[1];
-                    instance.objectToWorld[2][0] = 0.0f; instance.objectToWorld[2][1] = 0.0f; instance.objectToWorld[2][2] = 1.0f; instance.objectToWorld[2][3] = pedPos[2];
-                }
-                else
-                {
-                    std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
-                }
+                std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 stats.triangles += mesh->indices.size() / 3;
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
@@ -1739,10 +1774,11 @@ namespace
                     }
                 }
                 uint32_t diffuseTexId = 0;
-                if (mesh.grcTexture)
+                const uintptr_t grcTex = instance.overrideTexture ? instance.overrideTexture : mesh.grcTexture;
+                if (grcTex)
                 {
                     const uint32_t beforeBudget = decodeBudget;
-                    const auto decoded = DecodeGrcTextureRenderThread(mesh.grcTexture, now, decodeBudget);
+                    const auto decoded = DecodeGrcTextureRenderThread(grcTex, now, decodeBudget);
                     if (decoded && decoded->id != 0)
                     {
                         if (link.sentTextures.contains(decoded->id))
