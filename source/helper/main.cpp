@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -613,7 +614,8 @@ namespace
                 auto resource = Texture(index);
                 if (!resource)
                     continue;
-                auto written = index == Protocol::Texture::Output || index == Protocol::Texture::Generated || index == Protocol::Texture::RtReflection;
+                auto written = index == Protocol::Texture::Output || index == Protocol::Texture::Generated ||
+                    index == Protocol::Texture::RtReflection || index == Protocol::Texture::RtGlassReflection;
                 auto use = written ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 auto& barrier = barriers[count++];
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1867,7 +1869,7 @@ namespace
         Connection connection;
         Device device;
         DxrScene::Scene rayTracingScene;
-        DxrReflections::Pass rayTracingReflections;
+        DxrReflections::Pass<Device::Frames> rayTracingReflections;
         DLSS dlss;
         FSR fsr;
         Display display;
@@ -1979,6 +1981,11 @@ namespace
                     device.ReleaseTexture(T::RtSsr);
                     flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
                     shared.Flags = flags;
+                }
+                else if (!device.CreateTexture(T::RtGlassReflection, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
+                {
+                    device.ReleaseTexture(T::RtGlassReflection);
+                    Log("DXR storefront reflection texture could not be created at %ux%u", ssrW, ssrH);
                 }
             }
 
@@ -2150,13 +2157,20 @@ namespace
             using T = Protocol::Texture;
             const bool runRtReflections = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
                 rayTracingScene.HasTop() && device.Texture(T::RtNormal) && device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
+            bool wroteGlass = false;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
                 device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
-                rayTracingReflections.Execute(cmd, device.queue.Get(), rayTracingScene, device.Texture(T::Color), device.Texture(T::Depth),
-                    device.Texture(T::RtNormal), device.Texture(T::RtSpecular), device.Texture(T::RtSsr), device.Texture(T::RtReflection), width, height, Log);
+                auto glass = rayTracingScene.HasStorefronts() ? device.Texture(T::RtGlassReflection) : nullptr;
+                if (glass)
+                    device.Transition(cmd, true, { T::RtGlassReflection });
+                wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, rayTracingScene,
+                    device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, width, height, Log);
+                if (glass)
+                    device.Transition(cmd, false, { T::RtGlassReflection });
                 device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
             }
             device.Stamp(cmd);
@@ -2184,14 +2198,18 @@ namespace
                 device.CopyFromUav(cmd, T::Output);
                 if (runRtReflections)
                     device.CopyFromUav(cmd, T::RtReflection);
+                if (wroteGlass)
+                    device.CopyFromUav(cmd, T::RtGlassReflection);
             }
 
             // Answered once the output is in the shared texture
             if (device.cpuSync)
-                return device.SubmitFrameAndWait() && evaluated;
-
-            // The fence always advances, so the game can rely on the values it waits for
-            device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
+                evaluated = device.SubmitFrameAndWait() && evaluated;
+            else
+                // The fence always advances, so the game can rely on the values it waits for
+                device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
+            if (evaluated && wroteGlass)
+                std::atomic_ref(shared.RtGlassReadySerial).store(shared.RequestSerial, std::memory_order_release);
             return evaluated;
         }
 

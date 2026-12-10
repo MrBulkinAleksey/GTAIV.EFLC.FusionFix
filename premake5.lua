@@ -321,6 +321,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_5 -E FillReflection -O3 -WX -Vn DxrFillReflectionShader -Fh \"../build/dxr_FillReflection.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E Temporal -O3 -WX -Vn DxrTemporalShader -Fh \"../build/dxr_Temporal.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E Filter -O3 -WX -Vn DxrFilterShader -Fh \"../build/dxr_Filter.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E TraceGlass -O3 -WX -Vn DxrTraceGlassShader -Fh \"../build/dxr_TraceGlass.h\" \"../source/helper/dxrreflections.hlsl\"",
    }
 
    local gamedir = envdir("GTAIV_DIR")

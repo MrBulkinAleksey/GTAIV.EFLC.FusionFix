@@ -84,8 +84,8 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
-                    log("DXR scene: %u/%u placed instances, %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS",
-                        shared->BuiltInstances, shared->InstanceCount, shared->ResidentMeshes, built, shared->RejectedCount,
+                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS",
+                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, shared->RejectedCount,
                         static_cast<uint32_t>(textureSlots.size()), textureCursor / 1048576.0, residentBytes / 1048576.0);
                 }
             }
@@ -109,6 +109,7 @@ namespace DxrScene
         uint32_t SurfaceUvWords() const { return normalWords * 3; }
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
         uint32_t PlacedInstances() const { return placedInstances; }
+        bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + MaxTexturePoolBytes) / 4); }
         const Protocol::FrameData* Frame() const
@@ -154,6 +155,7 @@ namespace DxrScene
         uint64_t nextLog = 0;
         uint64_t residentBytes = 0;
         uint32_t placedInstances = 0;
+        uint32_t placedStorefronts = 0;
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
         std::unordered_map<uint32_t, TextureEntry> textureSlots;
@@ -750,6 +752,7 @@ namespace DxrScene
             auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
             auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
             uint32_t placed = 0;
+            uint32_t storefronts = 0;
             for (uint32_t i = 0; i < shared->InstanceCount; ++i)
             {
                 const auto& instance = shared->Instances[i];
@@ -759,7 +762,9 @@ namespace DxrScene
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
                 desc.InstanceID = placed;
-                desc.InstanceMask = 0xff;
+                const bool storefront = (instance.Flags & Protocol::InstanceFlags::Storefront) != 0;
+                desc.InstanceMask = storefront ? 0x02 : 0x01;
+                storefronts += storefront;
                 desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
@@ -805,6 +810,7 @@ namespace DxrScene
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
             }
             placedInstances = placed;
+            placedStorefronts = storefronts;
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
             shared->FreeBottomBytes = static_cast<uint32_t>(MaxBottomBytes - residentBytes);

@@ -46,7 +46,8 @@ cbuffer Constants : register(b0)
     float farClip;
     uint flags;          // 1: enabled, 2: fastChecker, 4: historyValid, 8: resetCache
     uint lightCount;
-    uint3 reserved;
+    float storefrontRange;
+    uint2 reserved;
     LocalLight lights[256];
 };
 
@@ -55,6 +56,8 @@ static const uint FlagHistoryValid = 4u;
 static const uint FlagHasSsrMask = 16u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
+static const uint WorldMask = 0x01u;
+static const uint StorefrontMask = 0x02u;
 
 RaytracingAccelerationStructure scene : register(t0);
 Texture2D<float> depthTex : register(t1);
@@ -75,6 +78,7 @@ RWTexture2D<float4> reflectionGeometryA : register(u4);
 RWTexture2D<float4> reflectionGeometryB : register(u5);
 RWTexture2D<uint> radianceCache : register(u6);
 RWTexture2D<float4> outputReflection : register(u7);
+RWTexture2D<float4> outputGlassReflection : register(u8);
 
 uint Hash(uint value)
 {
@@ -156,17 +160,22 @@ float3 EyePosition()
     return abs(eye.w) > 1e-8 ? eye.xyz / eye.w : 0.0;
 }
 
+float3 Unproject(float2 samplePosition, float z, out bool valid)
+{
+    const float2 shifted = samplePosition - jitter;
+    const float2 ndc = float2(shifted.x * (2.0 / float(renderSize.x)) - 1.0, 1.0 - shifted.y * (2.0 / float(renderSize.y)));
+    const float4 world = mul(clipToWorld, float4(ndc, z, 1.0));
+    valid = abs(world.w) > 1e-8 && all(isfinite(world));
+    return valid ? world.xyz / world.w : 0.0;
+}
+
 float3 WorldAt(int2 pixel, out bool valid)
 {
     pixel = clamp(pixel, int2(0, 0), int2(renderSize) - 1);
     const float z = depthTex[pixel];
     valid = z > 0.0 && z < 0.99999;
     if (!valid) return 0.0;
-    const float2 shifted = (float2(pixel) + 0.5) - jitter;
-    const float2 ndc = float2(shifted.x * (2.0 / float(renderSize.x)) - 1.0, 1.0 - shifted.y * (2.0 / float(renderSize.y)));
-    const float4 world = mul(clipToWorld, float4(ndc, z, 1.0));
-    valid = abs(world.w) > 1e-8 && all(isfinite(world));
-    return valid ? world.xyz / world.w : 0.0;
+    return Unproject(float2(pixel) + 0.5, z, valid);
 }
 
 float ReceiverRoughness(int2 pixel, float3 worldNormal, out bool reflective)
@@ -308,12 +317,22 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
     return SampleTextureAlpha(diffuseSlot, uv) >= 0.45;
 }
 
+float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction)
+{
+    const float3 objectNormal = UnpackOctUint(surfaceNormals.Load(triangleIndex * 4u));
+    float3 normal = float3(dot(objectToWorld[0].xyz, objectNormal), dot(objectToWorld[1].xyz, objectNormal),
+        dot(objectToWorld[2].xyz, objectNormal));
+    const float lenSq = dot(normal, normal);
+    normal = lenSq > 1e-8 ? normal * rsqrt(lenSq) : -direction;
+    return dot(normal, direction) > 0.0 ? -normal : normal;
+}
+
 bool TraceNearest(RayDesc ray, out HitInfo info)
 {
     info = (HitInfo)0;
     info.t = -1.0;
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xffu, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
     while (query.Proceed())
     {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -331,15 +350,7 @@ bool TraceNearest(RayDesc ray, out HitInfo info)
     const uint primitiveId = query.CommittedPrimitiveIndex();
     const uint4 meta = instanceMeta.Load4(instanceId * 16u);
     const uint triIndex = meta.x + primitiveId;
-    const uint packedN = surfaceNormals.Load(triIndex * 4u);
-    const float3 objN = UnpackOctUint(packedN);
-    const float3x4 o2w = query.CommittedObjectToWorld3x4();
-    float3 worldN = float3(dot(o2w[0].xyz, objN), dot(o2w[1].xyz, objN), dot(o2w[2].xyz, objN));
-    const float lenSq = dot(worldN, worldN);
-    worldN = lenSq > 1e-8 ? worldN * rsqrt(lenSq) : -ray.Direction;
-    if (dot(worldN, ray.Direction) > 0.0)
-        worldN = -worldN;
-    info.worldNormal = worldN;
+    info.worldNormal = TriangleNormal(triIndex, query.CommittedObjectToWorld3x4(), ray.Direction);
 
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
@@ -388,7 +399,7 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
     ray.TMax = maxDist;
     // Shadow rays in reflections stay hardware-opaque for fast RT-core early-out.
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xffu, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
     query.Proceed();
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
@@ -684,6 +695,60 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
     }
 
     return RebuiltLight(hit, hitPos, viewDir);
+}
+
+float4 TraceStorefrontPixel(float2 samplePosition)
+{
+    bool valid;
+    const float3 nearPosition = Unproject(samplePosition, 0.0, valid);
+    if (!valid) return 0.0;
+
+    const float3 eye = EyePosition();
+    const float3 towardNear = nearPosition - eye;
+    RayDesc viewRay;
+    viewRay.Origin = eye;
+    viewRay.TMin = length(towardNear);
+    if (viewRay.TMin <= 1e-5) return 0.0;
+    viewRay.Direction = towardNear / viewRay.TMin;
+    viewRay.TMax = storefrontRange;
+
+    const float depth = depthTex[int2(samplePosition)];
+    if (depth > 0.0 && depth < 0.99999)
+    {
+        const float3 opaque = Unproject(samplePosition, depth, valid);
+        if (valid)
+            viewRay.TMax = min(viewRay.TMax, length(opaque - eye) + 0.03);
+    }
+    if (viewRay.TMax <= viewRay.TMin) return 0.0;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> receiver;
+    receiver.TraceRayInline(scene, RAY_FLAG_NONE, StorefrontMask, viewRay);
+    receiver.Proceed();
+    if (receiver.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 0.0;
+
+    const float3 position = eye + viewRay.Direction * receiver.CommittedRayT();
+    const float depthGlass = dot(worldToClip[3], float4(position, 1.0));
+    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * 16u) + receiver.CommittedPrimitiveIndex();
+    const float3 normal = TriangleNormal(triangleIndex, receiver.CommittedObjectToWorld3x4(), viewRay.Direction);
+    RayDesc reflected;
+    reflected.Origin = position + normal * 0.03;
+    reflected.Direction = reflect(viewRay.Direction, normal);
+    reflected.TMin = 0.03;
+    reflected.TMax = maxRayDistance;
+
+    HitInfo hit;
+    if (!TraceNearest(reflected, hit)) return 0.0;
+    const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
+    return float4(ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0), depthGlass);
+}
+
+[numthreads(8, 8, 1)]
+void TraceGlass(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 size = max(renderSize / 2u, uint2(1u, 1u));
+    if (any(id.xy >= size)) return;
+    const float2 samplePosition = (float2(id.xy) + 0.5) * float2(renderSize) / float2(size);
+    outputGlassReflection[id.xy] = TraceStorefrontPixel(samplePosition);
 }
 
 bool IsSsrSkipped(uint2 coord)

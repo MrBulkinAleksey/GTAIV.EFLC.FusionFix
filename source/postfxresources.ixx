@@ -304,6 +304,9 @@ public:
     IDirect3DSurface9* RTReflectionSurf = nullptr;
     bool bRTReflectionValid = false;
     uint32_t nRTReflectionFrame = 0;
+    rage::grcRenderTargetPC* RTGlassReflectionTex = nullptr;
+    uint32_t nRTGlassReflectionFrame = 0;
+    bool bRTGlassBound = false;
     bool bSSRValidThisFrame = false;
     D3DXVECTOR4 SSRReprojRows[4] = {};
     bool bSSRReprojValid = false;

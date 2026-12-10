@@ -2369,6 +2369,7 @@ public:
             frame.RtNormal = rtTargets.Normal;
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
+            frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
         }
         else if (Upscaler::SetRayTracingFrame)
@@ -2383,7 +2384,7 @@ public:
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, false);
         if (wantRt && Upscaler::NotifyRayTracingEvaluated)
-            Upscaler::NotifyRayTracingEvaluated(evaluated && Upscaler::IsRayTracingReady && Upscaler::IsRayTracingReady(), SceneFrame);
+            Upscaler::NotifyRayTracingEvaluated(evaluated, SceneFrame);
         if (!evaluated)
             return false;
 

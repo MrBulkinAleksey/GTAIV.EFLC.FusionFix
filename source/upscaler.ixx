@@ -59,6 +59,7 @@ export namespace Upscaler
         IDirect3DTexture9* Normal = nullptr;
         IDirect3DTexture9* Specular = nullptr;
         IDirect3DTexture9* Reflection = nullptr;
+        IDirect3DTexture9* GlassReflection = nullptr;
         IDirect3DTexture9* Ssr = nullptr;
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
@@ -504,7 +505,8 @@ namespace
         {
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R16G16B16A16_SFLOAT // RtGlassReflection
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -1514,6 +1516,7 @@ namespace
     uint32_t configuredOutputHeight = 0;
     uint32_t configuredPreset = 0;
     uint32_t configuredFlags = 0;
+    uint32_t rtGlassCopySerial = 0;
     bool configureFailed = false;
     // A request the helper did not answer in time, the helper still running: configured again once this tick count is
     // reached, a few times, rather than left to temporal AA until the mode or the size changes. The new configuration
@@ -1692,6 +1695,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
+        IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
         IDirect3DTexture9* RtSsr = nullptr;        // A16B16G16R16F half-res raw SSR trace, optional
         uint32_t Width = 0;           // render size of the inputs
         uint32_t Height = 0;
@@ -1812,6 +1816,7 @@ export namespace Upscaler
         Timing::NextFrame();
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
+        rtGlassCopySerial = 0;
         if (state != State::Ready || !IsAvailable(backend) || !frame.Color || !frame.Depth || !frame.Motion || !frame.Output)
             return false;
 
@@ -1980,6 +1985,17 @@ export namespace Upscaler
             preparedReset = frame.Reset;
             preparedHudLess = frame.HudLess;
         };
+        const auto copyOutputs = [&]()
+        {
+            if (wantRtReflections)
+            {
+                bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
+                if (frame.RtGlassReflection && shared.TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassReflection)] &&
+                    bridge->SubmitOutput(frame.RtGlassReflection, Protocol::Texture::RtGlassReflection, outputValue, true))
+                    rtGlassCopySerial = shared.RequestSerial;
+            }
+            return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+        };
 
         // Synchronized on the GPU: the copy of the output waits there for outputValue, and the answer is collected
         // next time
@@ -1987,9 +2003,7 @@ export namespace Upscaler
         {
             Post(Protocol::Command::Evaluate, outputValue);
             prepare();
-            if (wantRtReflections)
-                bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
-            return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+            return copyOutputs();
         }
 
         // On the CPU: the helper answers once its GPU work, which signals outputValue, has finished; it waits up to
@@ -2011,9 +2025,14 @@ export namespace Upscaler
         }
 
         prepare();
-        if (wantRtReflections)
-            bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
-        return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+        return copyOutputs();
+    }
+
+    // The forward pass needs the last Evaluate's result. Check the helper's acknowledgement without waiting on the CPU.
+    bool HasGlassReflections()
+    {
+        return state == State::Ready && !configureFailed && helper.shared && rtGlassCopySerial &&
+            std::atomic_ref(helper.shared->RtGlassReadySerial).load(std::memory_order_acquire) == rtGlassCopySerial;
     }
 
     // The frame generation is set up and prepared with this frame's Evaluate

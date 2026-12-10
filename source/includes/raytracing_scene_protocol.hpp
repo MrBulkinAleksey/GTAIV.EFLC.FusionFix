@@ -14,6 +14,7 @@ namespace RayTracingSceneProtocol
     constexpr uint32_t MaxNewMeshes = 96;
     constexpr uint32_t MaxLights = 256;
     constexpr uint32_t MaxTextureSide = 64;
+    constexpr float StorefrontRange = 80.0f;
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)
     {
@@ -53,6 +54,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Object = 1u << 1;
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Ped = 1u << 3;
+        constexpr uint32_t Storefront = 1u << 4;
     }
 
     struct Instance

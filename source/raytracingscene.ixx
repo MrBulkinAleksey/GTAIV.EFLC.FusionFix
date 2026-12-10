@@ -51,6 +51,7 @@ namespace
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
         bool cutout = false;
         bool decal = false;
+        bool storefront = false;
     };
 
     struct Instance
@@ -120,6 +121,7 @@ namespace
     struct StaticCache
     {
         std::vector<Instance> instances;
+        std::vector<Instance> storefronts;
         float centre[3]{};
         float radius = 0.0f;
         uint64_t lastRefresh = 0;
@@ -681,6 +683,7 @@ namespace
         bool hasSkinning;
         bool cutout;
         bool decal;
+        bool storefront;
         bool operator==(const MeshSource&) const = default;
 
         size_t Bytes() const
@@ -869,6 +872,7 @@ namespace
         }
         mesh->cutout = source.cutout;
         mesh->decal = source.decal;
+        mesh->storefront = source.storefront;
         mesh->id = ++nextMeshId;
         return mesh;
     }
@@ -879,12 +883,28 @@ namespace
         uintptr_t shader;
         bool cutout;
         bool decal;
+        bool storefront;
     };
+
+    bool IsStorefrontShader(uintptr_t shader)
+    {
+        // grmShaderFx holds the effect name and preset name at +0x44 and +0x48.
+        for (const uintptr_t offset : { 0x44u, 0x48u })
+        {
+            char name[32]{};
+            const auto address = Read<uintptr_t>(shader + offset);
+            if (Copy(name, address, sizeof(name) - 1) &&
+                (_stricmp(name, "gta_glass_reflect") == 0 || _stricmp(name, "gta_glass_reflect.sps") == 0 ||
+                    _stricmp(name, "gta_glass_reflect.fxc") == 0))
+                return true;
+        }
+        return false;
+    }
 
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
-    // Includes bucket 0 (opaque), bucket 2 (decals: drains, road markings, manholes), and bucket 3 (alpha-cutout: trees, fences).
-    std::vector<DrawableGeometry> OpaqueGeometries(uintptr_t drawable, uint32_t& skipped)
+    // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
+    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint32_t& skipped, bool includeStorefronts)
     {
         std::vector<DrawableGeometry> result;
         const auto group = Read<uintptr_t>(drawable + 8);
@@ -912,13 +932,14 @@ namespace
                     const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
                     const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
-                    if (!shader || (bucket != 0 && bucket != 2 && bucket != 3))
+                    const bool storefront = includeStorefronts && bucket == 1 && IsStorefrontShader(shader);
+                    if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront)
                     {
                         ++skipped;
                         continue;
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
-                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3, bucket == 2 });
+                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3, bucket == 2, storefront });
                 }
             }
             break;
@@ -1188,20 +1209,24 @@ namespace
         }
     }
 
-    std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats, bool allowSkinned)
+    std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
+        bool allowSkinned, bool includeStorefronts = false)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto& dg : OpaqueGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)]))
+        for (const auto& dg : ReadDrawableGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)], includeStorefronts))
         {
             MeshSource source{};
             source.model = model;
             source.cutout = dg.cutout;
             source.decal = dg.decal;
+            source.storefront = dg.storefront;
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
             {
+                if (source.storefront)
+                    source.uvType = 0;
                 const auto entry = cache.find(source);
                 if (entry != cache.end())
                 {
@@ -1427,9 +1452,12 @@ namespace
         std::unordered_map<uint16_t, Model> models;
         const float propPedRadius = (std::min)(radius, 100.0f);
         const float decalRadius = (std::min)(radius, 50.0f);
+        // Collection is centred on the player and cached while the camera can move around them.
+        const float storefrontRadius = (std::min)(radius, Protocol::StorefrontRange + 20.0f);
         const float radiusSquared = radius * radius;
         const float propPedRadiusSquared = propPedRadius * propPedRadius;
         const float decalRadiusSquared = decalRadius * decalRadius;
+        const float storefrontRadiusSquared = storefrontRadius * storefrontRadius;
         struct VehicleBounds
         {
             Placement placement;
@@ -1515,6 +1543,10 @@ namespace
         bool buildings = true;
         bool dummyObjects = true;
         std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
+        auto hasWorldGeometry = [](const auto& meshes)
+        {
+            return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront; });
+        };
         auto resolveModelMeshes = [&](uint16_t modelIndex, uint32_t flags) -> const std::vector<std::shared_ptr<const Mesh>>&
         {
             auto [entry, added] = byModel.try_emplace(modelIndex);
@@ -1524,11 +1556,11 @@ namespace
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable)
                     ++stats.unloaded;
-                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned);
+                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, !allowSkinned);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).
-                if (entry->second.empty())
+                if (!hasWorldGeometry(entry->second))
                 {
                     if (const auto miIt = models.find(modelIndex); miIt != models.end() && miIt->second.info)
                     {
@@ -1547,7 +1579,7 @@ namespace
                                     const auto childDrw = Read<uintptr_t>(child + 0x90);
                                     if (childDrw <= 0x10000)
                                         continue;
-                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned);
+                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, !allowSkinned);
                                     for (auto& m : part)
                                         entry->second.push_back(std::move(m));
                                 }
@@ -1572,10 +1604,11 @@ namespace
             for (const auto& candidate : staticCandidates)
             {
                 const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
-                if (candidate.parent && !meshes.empty())
+                if (candidate.parent && hasWorldGeometry(meshes))
                     staticLodParents.insert(candidate.parent);
             }
             staticCache.instances.clear();
+            staticCache.storefronts.clear();
             staticCache.instances.reserve(staticCandidates.size() * 2);
             uint32_t omittedLod = 0;
             for (const auto& candidate : staticCandidates)
@@ -1588,11 +1621,13 @@ namespace
                 const bool isDummy = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
                 for (const auto& mesh : byModel.at(candidate.model))
                 {
-                    if (mesh->decal && candidate.distanceSquared > decalRadiusSquared)
+                    if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
+                        (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
                         continue;
-                    if (staticCache.instances.size() == Protocol::MaxInstances)
-                        break;
-                    auto& instance = staticCache.instances.emplace_back();
+                    auto& instances = mesh->storefront ? staticCache.storefronts : staticCache.instances;
+                    if (instances.size() == Protocol::MaxInstances)
+                        continue;
+                    auto& instance = instances.emplace_back();
                     instance.mesh = mesh;
                     instance.sourceEntity = isDummy ? candidate.entity : 0;
                     instance.flags = candidate.flags;
@@ -1618,7 +1653,9 @@ namespace
         }
 
         auto snapshot = std::make_shared<Snapshot>();
-        snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.instances.size(), size_t(Protocol::MaxInstances)));
+        snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.instances.size() + staticCache.storefronts.size(),
+            size_t(Protocol::MaxInstances)));
+        std::vector<Instance> storefronts;
         std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
         std::unordered_set<uintptr_t> lodParents;
         for (const auto& candidate : candidates)
@@ -1632,7 +1669,7 @@ namespace
                 continue;
             }
             const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
-            if (candidate.parent && !meshes.empty())
+            if (candidate.parent && hasWorldGeometry(meshes))
                 lodParents.insert(candidate.parent);
         }
         constexpr uint32_t MaxAnimatedPeds = 16;
@@ -1708,11 +1745,13 @@ namespace
             }
             for (const auto& mesh : byModel.at(candidate.model))
             {
-                if (mesh->decal && candidate.distanceSquared > decalRadiusSquared)
+                if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
+                    (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
                     continue;
-                if (snapshot->instances.size() == Protocol::MaxInstances)
-                    break;
-                auto& instance = snapshot->instances.emplace_back();
+                auto& instances = mesh->storefront ? storefronts : snapshot->instances;
+                if (instances.size() == Protocol::MaxInstances)
+                    continue;
+                auto& instance = instances.emplace_back();
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
                 instance.colorRgb8 = vehiclePaint;
@@ -1725,16 +1764,16 @@ namespace
                     AddVehicleWheels(candidate.entity, candidate.model, it->second.info, candidate.placement, *snapshot, stats);
             }
         }
-        // Append cached static buildings and CDummyObjects (skipping any dummy replaced by an active CObject)
-        if (activeDummyObjects.empty())
+        auto appendInstances = [&](const std::vector<Instance>& instances, bool skipReplacedDummies)
         {
-            const size_t avail = Protocol::MaxInstances - snapshot->instances.size();
-            const size_t count = (std::min)(avail, staticCache.instances.size());
-            snapshot->instances.insert(snapshot->instances.end(), staticCache.instances.begin(), staticCache.instances.begin() + count);
-        }
-        else
-        {
-            for (const auto& inst : staticCache.instances)
+            if (!skipReplacedDummies || activeDummyObjects.empty())
+            {
+                const size_t available = Protocol::MaxInstances - snapshot->instances.size();
+                const size_t count = (std::min)(available, instances.size());
+                snapshot->instances.insert(snapshot->instances.end(), instances.begin(), instances.begin() + count);
+                return;
+            }
+            for (const auto& inst : instances)
             {
                 if (snapshot->instances.size() == Protocol::MaxInstances)
                     break;
@@ -1742,7 +1781,11 @@ namespace
                     continue;
                 snapshot->instances.push_back(inst);
             }
-        }
+        };
+        // World geometry has priority for the TLAS and for the per-frame BLAS upload budget.
+        appendInstances(staticCache.instances, true);
+        appendInstances(storefronts, false);
+        appendInstances(staticCache.storefronts, true);
 
         if (debugSceneLog && now >= nextLog)
         {
@@ -1934,7 +1977,7 @@ namespace
                 used.insert(meshId);
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
-                out.Flags = instance.flags;
+                out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureId = diffuseTexId;
                 out.Reserved = 0;

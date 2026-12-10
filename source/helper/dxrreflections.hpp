@@ -12,6 +12,7 @@
 #include "dxr_FillReflection.h"
 #include "dxr_Temporal.h"
 #include "dxr_Filter.h"
+#include "dxr_TraceGlass.h"
 
 namespace DxrReflections
 {
@@ -44,12 +45,14 @@ namespace DxrReflections
         float farClip;
         uint32_t flags;
         uint32_t lightCount;
-        uint32_t reserved[3];
+        float storefrontRange;
+        uint32_t reserved[2];
         Protocol::Light lights[Protocol::MaxLights];
     };
     static_assert(offsetof(Constants, lights) == 336);
     static_assert(sizeof(Constants) == 336 + Protocol::MaxLights * 64);
 
+    template <UINT FrameSlots>
     class Pass
     {
     public:
@@ -59,6 +62,7 @@ namespace DxrReflections
             psoFill.Reset();
             psoTemporal.Reset();
             psoFilter.Reset();
+            psoGlass.Reset();
             rootSig.Reset();
             srvUavHeap.Reset();
             clearCpuHeap.Reset();
@@ -73,21 +77,25 @@ namespace DxrReflections
             failed = false;
             hasHistory = false;
             cacheCleared = false;
+            glassFailed = false;
+            std::fill_n(timingWritten, FrameSlots, false);
         }
 
-        void Execute(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, const DxrScene::Scene& scene,
+        // True when this list wrote the optional storefront texture.
+        bool Execute(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
-            ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
+            ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output, ID3D12Resource* glass,
             uint32_t width, uint32_t height, LogFunction log)
         {
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
-                return;
+                return false;
             const auto* frame = scene.Frame();
             if (!frame || (frame->Flags & Protocol::ReflectionFlags::Enabled) == 0)
-                return;
+                return false;
 
             try
             {
+                slot = frameSlot;
                 if (!initialized)
                     Init(scene.Device5(), queue);
                 if (width != texWidth || height != texHeight)
@@ -95,6 +103,22 @@ namespace DxrReflections
 
                 ReadTimings(log);
 
+                if (glass && !psoGlass && !glassFailed)
+                {
+                    try
+                    {
+                        psoGlass = CreateComputePso(DxrTraceGlassShader, sizeof(DxrTraceGlassShader));
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        glassFailed = true;
+                        log("DXR storefront reflections disabled: %s", ex.what());
+                    }
+                }
+                const bool traceGlass = glass && psoGlass;
+
+                ID3D12DescriptorHeap* heaps[] = { srvUavHeap.Get() };
+                cmd->SetDescriptorHeaps(1, heaps);
                 const bool resetCache = !cacheCleared || (frame->Flags & Protocol::ReflectionFlags::ResetCache) != 0;
                 if (resetCache)
                 {
@@ -141,24 +165,22 @@ namespace DxrReflections
                 if (!ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
+                cb.storefrontRange = Protocol::StorefrontRange;
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
-                std::memcpy(mappedConstants, &cb, sizeof(cb));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
 
-                // Write SRVs (slots 0..9) and UAVs (slots 10..17)
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output);
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr);
 
-                ID3D12DescriptorHeap* heaps[] = { srvUavHeap.Get() };
-                cmd->SetDescriptorHeaps(1, heaps);
                 cmd->SetComputeRootSignature(rootSig.Get());
-                cmd->SetComputeRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress());
+                cmd->SetComputeRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride);
                 cmd->SetComputeRootDescriptorTable(1, GpuHandle(0));
                 cmd->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
 
                 const UINT gx = (width + 7) / 8;
                 const UINT gy = (height + 7) / 8;
 
-                const UINT qBase = timingSlot * TimestampsPerFrame;
+                const UINT qBase = slot * TimestampsPerFrame;
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 0);
 
@@ -184,21 +206,32 @@ namespace DxrReflections
                 cmd->Dispatch(gx, gy, 1);
                 UavBarrier(cmd, output);
                 if (queryHeap)
-                {
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 4);
+
+                if (traceGlass)
+                {
+                    cmd->SetPipelineState(psoGlass.Get());
+                    cmd->Dispatch(((std::max)(width / 2, 1u) + 7) / 8, ((std::max)(height / 2, 1u) + 7) / 8, 1);
+                    UavBarrier(cmd, nullptr);
+                }
+                if (queryHeap)
+                {
+                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 5);
                     cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, TimestampsPerFrame,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
-                    timingWritten[timingSlot] = true;
-                    timingSlot = (timingSlot + 1) % TimingSlots;
+                    timingWritten[slot] = true;
+                    timingGlass[slot] = traceGlass;
                 }
 
                 parity ^= 1u;
                 hasHistory = true;
+                return traceGlass;
             }
             catch (const std::exception& ex)
             {
                 failed = true;
                 log("DXR reflections disabled: %s", ex.what());
+                return false;
             }
         }
 
@@ -207,23 +240,25 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 10;
         static constexpr UINT UavBase = SrvCount;
+        static constexpr UINT UavCount = 9;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
-        static constexpr UINT DescriptorCount = 20;
-        static constexpr UINT TimestampsPerFrame = 5;
-        static constexpr UINT TimingSlots = 4;
+        static constexpr UINT DescriptorCount = SrvCount + UavCount;
+        static constexpr UINT TimestampsPerFrame = 6;
+        static constexpr UINT64 ConstantStride = (sizeof(Constants) + 255) & ~UINT64(255);
 
         ID3D12Device5* device = nullptr;
         ComPtr<ID3D12RootSignature> rootSig;
-        ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter;
+        ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass;
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
         ComPtr<ID3D12Resource> constantBuffer;
         void* mappedConstants = nullptr;
         uint64_t timestampFreq = 0;
-        UINT timingSlot = 0;
-        bool timingWritten[TimingSlots]{};
-        double timingSumsMs[4]{};
+        UINT slot = 0;
+        bool timingWritten[FrameSlots]{};
+        bool timingGlass[FrameSlots]{};
+        double timingSumsMs[TimestampsPerFrame - 1]{};
         uint32_t timingSamples = 0;
 
         ComPtr<ID3D12Resource> reflectionRaw, reflectionGuide;
@@ -237,6 +272,7 @@ namespace DxrReflections
         bool failed = false;
         bool hasHistory = false;
         bool cacheCleared = false;
+        bool glassFailed = false;
 
         static void Check(HRESULT hr, const char* msg)
         {
@@ -247,14 +283,14 @@ namespace DxrReflections
         D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(UINT index) const
         {
             auto h = srvUavHeap->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += SIZE_T(index) * descriptorSize;
+            h.ptr += SIZE_T(slot * DescriptorCount + index) * descriptorSize;
             return h;
         }
 
         D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(UINT index) const
         {
             auto h = srvUavHeap->GetGPUDescriptorHandleForHeapStart();
-            h.ptr += UINT64(index) * descriptorSize;
+            h.ptr += UINT64(slot * DescriptorCount + index) * descriptorSize;
             return h;
         }
 
@@ -296,16 +332,18 @@ namespace DxrReflections
 
         void ReadTimings(LogFunction log)
         {
-            if (!queryReadback || !timestampFreq || !timingWritten[timingSlot])
+            if (!queryReadback || !timestampFreq || !timingWritten[slot])
                 return;
-            const UINT qBase = timingSlot * TimestampsPerFrame;
+            timingWritten[slot] = false;
+            const UINT qBase = slot * TimestampsPerFrame;
             const D3D12_RANGE range{ SIZE_T(qBase) * sizeof(uint64_t), SIZE_T(qBase + TimestampsPerFrame) * sizeof(uint64_t) };
             void* mapped = nullptr;
             if (FAILED(queryReadback->Map(0, &range, &mapped)) || !mapped)
                 return;
             const auto* ticks = static_cast<const uint64_t*>(mapped) + qBase;
             const double toMs = 1000.0 / double(timestampFreq);
-            for (int i = 0; i < 4; ++i)
+            const UINT measured = timingGlass[slot] ? 5 : 4;
+            for (UINT i = 0; i < measured; ++i)
             {
                 if (ticks[i + 1] >= ticks[i])
                     timingSumsMs[i] += double(ticks[i + 1] - ticks[i]) * toMs;
@@ -320,8 +358,9 @@ namespace DxrReflections
                 const double tFill = timingSumsMs[1] * inv;
                 const double tTemp = timingSumsMs[2] * inv;
                 const double tFilter = timingSumsMs[3] * inv;
-                log("DXR reflections GPU (%u frames avg): total %.2f ms (trace %.2f, fill %.2f, temporal %.2f, filter %.2f)",
-                    timingSamples, tTrace + tFill + tTemp + tFilter, tTrace, tFill, tTemp, tFilter);
+                const double tGlass = timingSumsMs[4] * inv;
+                log("DXR reflections GPU (%u frames avg): total %.2f ms (trace %.2f, fill %.2f, temporal %.2f, filter %.2f, glass %.2f)",
+                    timingSamples, tTrace + tFill + tTemp + tFilter + tGlass, tTrace, tFill, tTemp, tFilter, tGlass);
                 for (auto& s : timingSumsMs)
                     s = 0.0;
                 timingSamples = 0;
@@ -341,7 +380,7 @@ namespace DxrReflections
 
             D3D12_DESCRIPTOR_RANGE uavRange{};
             uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            uavRange.NumDescriptors = 8;
+            uavRange.NumDescriptors = UavCount;
             uavRange.BaseShaderRegister = 0;
 
             D3D12_ROOT_PARAMETER params[3]{};
@@ -369,7 +408,7 @@ namespace DxrReflections
 
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            heapDesc.NumDescriptors = DescriptorCount;
+            heapDesc.NumDescriptors = DescriptorCount * FrameSlots;
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&srvUavHeap)), "could not create DXR descriptor heap");
 
@@ -378,11 +417,10 @@ namespace DxrReflections
             Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&clearCpuHeap)), "could not create DXR clear heap");
 
             // Constant buffer (256-byte aligned)
-            const UINT64 cbSize = (sizeof(Constants) + 255) & ~UINT64(255);
             const D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
             D3D12_RESOURCE_DESC cbDesc{};
             cbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            cbDesc.Width = cbSize;
+            cbDesc.Width = ConstantStride * FrameSlots;
             cbDesc.Height = 1;
             cbDesc.DepthOrArraySize = 1;
             cbDesc.MipLevels = 1;
@@ -398,14 +436,20 @@ namespace DxrReflections
             cacheUav.Format = DXGI_FORMAT_R32_UINT;
             cacheUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             device->CreateUnorderedAccessView(radianceCache.Get(), nullptr, &cacheUav, clearCpuHeap->GetCPUDescriptorHandleForHeapStart());
-            device->CreateUnorderedAccessView(radianceCache.Get(), nullptr, &cacheUav, CpuHandle(RadianceCacheSlot));
+            auto cacheDescriptor = srvUavHeap->GetCPUDescriptorHandleForHeapStart();
+            cacheDescriptor.ptr += SIZE_T(RadianceCacheSlot) * descriptorSize;
+            for (UINT i = 0; i < FrameSlots; ++i)
+            {
+                device->CreateUnorderedAccessView(radianceCache.Get(), nullptr, &cacheUav, cacheDescriptor);
+                cacheDescriptor.ptr += SIZE_T(DescriptorCount) * descriptorSize;
+            }
 
             // Optional GPU timestamp queries for per-pass timing telemetry
             if (queue && SUCCEEDED(queue->GetTimestampFrequency(&timestampFreq)) && timestampFreq > 0)
             {
                 D3D12_QUERY_HEAP_DESC qhDesc{};
                 qhDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-                qhDesc.Count = TimestampsPerFrame * TimingSlots;
+                qhDesc.Count = TimestampsPerFrame * FrameSlots;
                 if (SUCCEEDED(device->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(&queryHeap))))
                 {
                     const D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
@@ -452,7 +496,7 @@ namespace DxrReflections
         }
 
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
-            ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output)
+            ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output, ID3D12Resource* glass)
         {
             // t0: TLAS
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv{};
@@ -504,8 +548,8 @@ namespace DxrReflections
             makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(RadianceCacheSlot, radianceCache.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 7, output, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 8, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);
         }
     };
 }

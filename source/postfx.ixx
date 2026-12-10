@@ -120,6 +120,8 @@ private:
     // this runs on device loss, before Reset, and again ahead of recreating them.
     static void ReleaseScreenSpaceTargets()
     {
+        if (PostFxResources.bRTGlassBound)
+            UnbindGlassReflections();
         if (auto effect = PostFxResources.SSREffect)
         {
             D3DXEFFECT_DESC effectDesc = {};
@@ -164,6 +166,12 @@ private:
         }
         PostFxResources.bRTReflectionValid = false;
         PostFxResources.nRTReflectionFrame = 0;
+        if (PostFxResources.RTGlassReflectionTex)
+        {
+            PostFxResources.RTGlassReflectionTex->Destroy();
+            PostFxResources.RTGlassReflectionTex = nullptr;
+        }
+        PostFxResources.nRTGlassReflectionFrame = 0;
         SAFE_RELEASE(PostFxResources.SSRDenoisedSurf);
         if (PostFxResources.SSRDenoisedTex)
         {
@@ -551,6 +559,8 @@ private:
                 pDevice->ColorFill(PostFxResources.RTReflectionSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
             PostFxResources.bRTReflectionValid = false;
             PostFxResources.nRTReflectionFrame = 0;
+            PostFxResources.RTGlassReflectionTex = rage::CreateEmptyRenderTarget("RTGlassReflectionTex",
+                (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, aoDesc);
 
             PostFxResources.SSRDenoisedTex = rage::CreateEmptyRenderTarget("SSRDenoisedTex", width, height, 64, aoDesc, PostFxResources.SSRDenoisedSurf);
 
@@ -719,6 +729,7 @@ private:
                 out.Normal = R.mNormalRT->mD3DTexture;
                 out.Specular = R.mSpecularRT->mD3DTexture;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
+                out.GlassReflection = R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
                 out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.FastChecker = R.bRTReflectionsFast;
                 out.FullRoughness = R.fRTReflectionsFullRoughness;
@@ -803,11 +814,13 @@ private:
                 }
                 return true;
             };
-        Upscaler::NotifyRayTracingEvaluated = [](bool valid, uint32_t frame)
+        Upscaler::NotifyRayTracingEvaluated = [](bool evaluated, uint32_t frame)
             {
+                const bool valid = evaluated && Upscaler::IsRayTracingReady && Upscaler::IsRayTracingReady();
                 PostFxResources.bRTReflectionValid = valid;
                 if (valid)
                     PostFxResources.nRTReflectionFrame = frame;
+                PostFxResources.nRTGlassReflectionFrame = evaluated ? frame : 0;
             };
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
@@ -3231,6 +3244,47 @@ public:
             real->SetPixelShaderConstantF(204, tint, 1);
     }
 
+    static void SetStorefrontReflectionConstants(IDirect3DDevice9* device, DWORD reg, const float* data, UINT count)
+    {
+        device->SetPixelShaderConstantF(reg, data, count);
+        if (auto real = RealDevice(device); real != device)
+            real->SetPixelShaderConstantF(reg, data, count);
+    }
+
+    static void BindStorefrontReflections(IDirect3DDevice9* device)
+    {
+        auto& R = PostFxResources;
+        UnbindStorefrontReflections(device);
+        const auto& previous = FrameHistory::Previous();
+        if (!R.RTReflectionsEnabled() || !R.RTGlassReflectionTex || !R.RTGlassReflectionTex->mD3DTexture ||
+            !FrameHistory::CanReproject(R.nRTGlassReflectionFrame) || !Upscaler::HasGlassReflections() ||
+            previous.Width != FrameHistory::Current().Width || previous.Height != FrameHistory::Current().Height)
+            return;
+
+        // The helper runs after translucent draws. Project the glass world position into the last reflection texture.
+        const auto& vp = previous.ViewProjectionNoJitter;
+        const float constants[4][4] = {
+            { vp._11, vp._21, vp._31, vp._41 },
+            { vp._12, vp._22, vp._32, vp._42 },
+            { vp._14, vp._24, vp._34, vp._44 },
+            { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, 1.0f, previous.Near }
+        };
+        SetStorefrontReflectionConstants(device, 231, &constants[0][0], 4);
+        BindSampler(device, 12, R.RTGlassReflectionTex->mD3DTexture, D3DTEXF_POINT);
+        R.bRTGlassBound = true;
+    }
+
+    static void UnbindStorefrontReflections(IDirect3DDevice9* device)
+    {
+        auto& R = PostFxResources;
+        if (!R.bRTGlassBound)
+            return;
+        const float disabled[4] = {};
+        SetStorefrontReflectionConstants(device, 234, disabled, 1);
+        SetTextureBoth(device, 12, nullptr);
+        R.bRTGlassBound = false;
+    }
+
     // Right after deferred lighting: binds this frame's camera, and the textures the fog pass
     // copies the depth and the lit opaque scene into, for the patched car glass shaders. Anything missing
     // leaves s9 empty, and the glass keeps the game's environment map.
@@ -3307,16 +3361,16 @@ public:
             }
         }
 
-        if (!ok)
+        if (ok)
         {
-            UnbindGlassReflections();
-            return;
+            BindSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
+            BindSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT);
+            BindSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR);
+            R.bGlassBound = true;
         }
-
-        BindSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
-        BindSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT);
-        BindSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR);
-        R.bGlassBound = true;
+        else
+            UnbindGlassReflections();
+        BindStorefrontReflections(pDevice);
     }
 
     // Once the main scene is done, so car glass drawn by other render phases (reflections,
@@ -3325,12 +3379,16 @@ public:
     {
         auto& R = PostFxResources;
         auto pDevice = rage::grcDevice::GetD3DDevice();
-        if (!pDevice || !R.bGlassBound)
+        if (!pDevice)
             return;
-        SetTextureBoth(pDevice, 9, nullptr);
-        SetTextureBoth(pDevice, 11, nullptr);
-        SetTextureBoth(pDevice, 13, nullptr);
-        R.bGlassBound = false;
+        if (R.bGlassBound)
+        {
+            SetTextureBoth(pDevice, 9, nullptr);
+            SetTextureBoth(pDevice, 11, nullptr);
+            SetTextureBoth(pDevice, 13, nullptr);
+            R.bGlassBound = false;
+        }
+        UnbindStorefrontReflections(pDevice);
     }
 
     PostFX()
