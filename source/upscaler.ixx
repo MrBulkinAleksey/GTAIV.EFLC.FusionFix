@@ -1930,6 +1930,8 @@ export namespace Upscaler
             return false;
         }
 
+        const bool logDxrEvaluate = reconfigure && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
+        const auto prepareInputsStart = logDxrEvaluate ? GetTickCount64() : 0;
         auto inputValue = ++fenceValue;
         auto outputValue = ++fenceValue;
 
@@ -1978,8 +1980,12 @@ export namespace Upscaler
         }
         shared.FrameId = ++frameId;
         shared.HudLess = frame.HudLess ? 1 : 0;
+        const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
         if (publishScene)
             publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0);
+        if (logDxrEvaluate)
+            Log("DXR first Evaluate requested for frame %llu: prepare and submit inputs %llu ms, publish scene %llu ms",
+                frameId, publishStart - prepareInputsStart, GetTickCount64() - publishStart);
 
         // The helper prepares the frame generation with this frame
         bool prepared = bridge->frameGeneration && !generationFailed;
@@ -1993,6 +1999,7 @@ export namespace Upscaler
         };
         const auto copyOutputs = [&]()
         {
+            const auto start = logDxrEvaluate ? GetTickCount64() : 0;
             if (wantRtReflections)
             {
                 bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
@@ -2000,7 +2007,11 @@ export namespace Upscaler
                     bridge->SubmitOutput(frame.RtGlassReflection, Protocol::Texture::RtGlassReflection, outputValue, true))
                     rtGlassCopySubmitted = true;
             }
-            return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+            const bool submitted = bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+            if (logDxrEvaluate)
+                Log("DXR first Evaluate frame %llu: submit output copies %llu ms%s", frameId, GetTickCount64() - start,
+                    submitted ? "" : " (failed)");
+            return submitted;
         };
 
         // Synchronized on the GPU: the copy of the output waits there for outputValue, and the answer is collected

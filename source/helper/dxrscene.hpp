@@ -71,7 +71,9 @@ namespace DxrScene
                 return;
             try
             {
-                if (!device)
+                const bool firstBuild = !device;
+                const auto initStart = firstBuild ? GetTickCount64() : 0;
+                if (firstBuild)
                 {
                     if (!Init(adapter, direct))
                     {
@@ -83,7 +85,11 @@ namespace DxrScene
                 else if (sceneEpoch != shared->Frame.SceneEpoch)
                     ResetSceneContents(log);
                 sceneEpoch = shared->Frame.SceneEpoch;
+                const auto buildStart = firstBuild ? GetTickCount64() : 0;
                 const auto built = Build();
+                if (firstBuild)
+                    log("DXR scene startup CPU: allocate scene resources %llu ms, prepare and submit first build %llu ms (%u new meshes, %u KiB geometry, %u KiB textures)",
+                        buildStart - initStart, GetTickCount64() - buildStart, built, shared->GeometryBytes / 1024, shared->TextureBytes / 1024);
                 shared->SeenSerial = shared->Serial;
                 shared->Result = Protocol::Status::Ready;
                 if (GetTickCount64() >= nextLog)

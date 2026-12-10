@@ -100,9 +100,13 @@ namespace DxrReflections
             {
                 slot = frameSlot;
                 if (!initialized)
-                    Init(scene.Device5(), queue);
+                    Init(scene.Device5(), queue, log);
                 if (width != texWidth || height != texHeight)
+                {
+                    const auto start = GetTickCount64();
                     CreateSizeDependent(width, height);
+                    log("DXR reflection targets %ux%u allocated in %llu ms", width, height, GetTickCount64() - start);
+                }
 
                 ReadTimings(log);
 
@@ -110,7 +114,9 @@ namespace DxrReflections
                 {
                     try
                     {
+                        const auto start = GetTickCount64();
                         psoGlass = CreateComputePso(DxrTraceGlassShader, sizeof(DxrTraceGlassShader));
+                        log("DXR storefront pipeline created in %llu ms", GetTickCount64() - start);
                     }
                     catch (const std::exception& ex)
                     {
@@ -377,7 +383,7 @@ namespace DxrReflections
             }
         }
 
-        void Init(ID3D12Device5* dev, ID3D12CommandQueue* queue)
+        void Init(ID3D12Device5* dev, ID3D12CommandQueue* queue, LogFunction log)
         {
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -411,10 +417,12 @@ namespace DxrReflections
             Check(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "could not serialize DXR root signature");
             Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rootSig)), "could not create DXR root signature");
 
+            const auto pipelineStart = GetTickCount64();
             psoTrace = CreateComputePso(DxrTraceShader, sizeof(DxrTraceShader));
             psoFill = CreateComputePso(DxrFillReflectionShader, sizeof(DxrFillReflectionShader));
             psoTemporal = CreateComputePso(DxrTemporalShader, sizeof(DxrTemporalShader));
             psoFilter = CreateComputePso(DxrFilterShader, sizeof(DxrFilterShader));
+            log("DXR reflection pipelines created in %llu ms", GetTickCount64() - pipelineStart);
 
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;

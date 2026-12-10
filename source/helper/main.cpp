@@ -1880,6 +1880,7 @@ namespace
         uint32_t outputWidth = 0;
         uint32_t outputHeight = 0;
         uint32_t flags = 0;
+        bool logFirstDxrEvaluate = false;
 
         bool Duplicate(HANDLE source, uint64_t& target)
         {
@@ -2129,6 +2130,7 @@ namespace
                 return false;
 
             backend = shared.ConfigureBackend;
+            logFirstDxrEvaluate = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
             device.asyncGeneration = fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
             connection.Message("%s ready at %ux%u -> %ux%u%s%s", backend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height, outputWidth, outputHeight,
                 !fsr.HasFrameGeneration() ? "" : (flags & Protocol::ConfigureFlags::EightBitFrames) ? ", with frame generation (8-bit frames" : ", with frame generation (16-bit frames",
@@ -2152,6 +2154,7 @@ namespace
             if (backend == Protocol::Backend::None || (!device.cpuSync && (!device.inputFence || !device.outputFence)))
                 return false;
 
+            const auto evaluateStart = logFirstDxrEvaluate ? GetTickCount64() : 0;
             if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
             {
                 if (!rayTracingScene)
@@ -2191,8 +2194,11 @@ namespace
             const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
                 rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
                 device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
+            const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections;
+            const auto beginFrameStart = logDxrEvaluate ? GetTickCount64() : 0;
             bool wroteGlass = false;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
+            const auto reflectionsStart = logDxrEvaluate ? GetTickCount64() : 0;
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
@@ -2217,6 +2223,7 @@ namespace
                 device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
             }
             device.Stamp(cmd);
+            const auto upscalerStart = logDxrEvaluate ? GetTickCount64() : 0;
             bool evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
@@ -2245,12 +2252,21 @@ namespace
                     device.CopyFromUav(cmd, T::RtGlassReflection);
             }
 
+            const auto submitStart = logDxrEvaluate ? GetTickCount64() : 0;
             // Answered once the output is in the shared texture
             if (device.cpuSync)
                 evaluated = device.SubmitFrameAndWait() && evaluated;
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
+            if (logDxrEvaluate)
+            {
+                logFirstDxrEvaluate = false;
+                const auto end = GetTickCount64();
+                Log("DXR first Evaluate frame %llu: %llu ms total (scene %llu, begin frame %llu, reflections %llu, upscaler %llu, submit%s %llu)",
+                    frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
+                    upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
+            }
             if (runRtReflections && rayTracingReflections.Failed())
             {
                 rayTracingScene->MarkFailed();
