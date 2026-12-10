@@ -42,6 +42,7 @@ namespace
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
         uint32_t albedoRgb8 = 0x00787878u;
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
+        bool cutout = false;
     };
 
     struct Instance
@@ -292,6 +293,38 @@ namespace
         }
     }
 
+    uint8_t DecodeDxt3Alpha(const uint8_t* alphaBlock, uint32_t pixelIndex)
+    {
+        const uint8_t a4 = (alphaBlock[pixelIndex >> 1] >> ((pixelIndex & 1u) * 4u)) & 0xFu;
+        return static_cast<uint8_t>((a4 << 4) | a4);
+    }
+
+    uint8_t DecodeDxt5Alpha(const uint8_t* alphaBlock, uint32_t pixelIndex)
+    {
+        const uint32_t a0 = alphaBlock[0];
+        const uint32_t a1 = alphaBlock[1];
+        uint8_t pal[8];
+        pal[0] = static_cast<uint8_t>(a0);
+        pal[1] = static_cast<uint8_t>(a1);
+        if (a0 > a1)
+        {
+            for (uint32_t i = 1; i <= 6; ++i)
+                pal[1 + i] = static_cast<uint8_t>(((7u - i) * a0 + i * a1 + 3u) / 7u);
+        }
+        else
+        {
+            for (uint32_t i = 1; i <= 4; ++i)
+                pal[1 + i] = static_cast<uint8_t>(((5u - i) * a0 + i * a1 + 2u) / 5u);
+            pal[6] = 0;
+            pal[7] = 255;
+        }
+        uint64_t bits = 0;
+        for (int i = 0; i < 6; ++i)
+            bits |= uint64_t(alphaBlock[2 + i]) << (i * 8);
+        const uint32_t code = static_cast<uint32_t>((bits >> (pixelIndex * 3u)) & 7u);
+        return pal[code];
+    }
+
     bool DecodeRawPixels(const uint8_t* src, uint32_t pitch, uint32_t width, uint32_t height, uint32_t format,
         uint32_t outW, uint32_t outH, uint8_t* dstRgba)
     {
@@ -311,13 +344,23 @@ namespace
                     const uint32_t sx = (x * width) / outW;
                     const uint32_t bx = sx / 4u;
                     const uint32_t lx = sx & 3u;
-                    uint8_t block[8];
-                    const uintptr_t addr = reinterpret_cast<uintptr_t>(src) + size_t(by) * pitch + size_t(bx) * blockBytes + colorOffset;
-                    if (!Copy(block, addr, sizeof(block)))
+                    const uintptr_t blockAddr = reinterpret_cast<uintptr_t>(src) + size_t(by) * pitch + size_t(bx) * blockBytes;
+                    uint8_t colorBlock[8];
+                    if (!Copy(colorBlock, blockAddr + colorOffset, sizeof(colorBlock)))
                         return false;
                     uint8_t texels[16][4];
-                    DecodeDxtColorBlock(block, texels, isDxt1);
-                    std::memcpy(&dstRgba[(size_t(y) * outW + x) * 4], texels[ly * 4 + lx], 4);
+                    DecodeDxtColorBlock(colorBlock, texels, isDxt1);
+                    const uint32_t pixelIndex = ly * 4u + lx;
+                    if (isDxt35)
+                    {
+                        uint8_t alphaBlock[8];
+                        if (!Copy(alphaBlock, blockAddr, sizeof(alphaBlock)))
+                            return false;
+                        texels[pixelIndex][3] = (format == FmtDxt3)
+                            ? DecodeDxt3Alpha(alphaBlock, pixelIndex)
+                            : DecodeDxt5Alpha(alphaBlock, pixelIndex);
+                    }
+                    std::memcpy(&dstRgba[(size_t(y) * outW + x) * 4], texels[pixelIndex], 4);
                 }
             }
             return true;
@@ -582,6 +625,7 @@ namespace
         uint16_t uvOffset;
         uint8_t uvType; // 0: none, 1: float2, 2: float16_2
         bool hasColor;
+        bool cutout;
         bool operator==(const MeshSource&) const = default;
 
         size_t Bytes() const
@@ -717,15 +761,24 @@ namespace
             if (const auto diffuseTex = FindDiffuseTexture(source.shader))
                 mesh->grcTexture = ResolveGrcTexture(diffuseTex);
         }
+        mesh->cutout = source.cutout;
         mesh->id = ++nextMeshId;
         return mesh;
     }
 
+    struct DrawableGeometry
+    {
+        uintptr_t geometry;
+        uintptr_t shader;
+        bool cutout;
+    };
+
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
-    std::vector<std::pair<uintptr_t, uintptr_t>> OpaqueGeometries(uintptr_t drawable, uint32_t& skipped)
+    // Includes bucket 0 (opaque) and bucket 3 (alpha-cutout: gta_trees, gta_cutout, gta_cutout_fence).
+    std::vector<DrawableGeometry> OpaqueGeometries(uintptr_t drawable, uint32_t& skipped)
     {
-        std::vector<std::pair<uintptr_t, uintptr_t>> result;
+        std::vector<DrawableGeometry> result;
         const auto group = Read<uintptr_t>(drawable + 8);
         const auto shaders = Read<uintptr_t>(group + 8);
         const auto shaderCount = Read<uint16_t>(group + 0xc);
@@ -750,13 +803,14 @@ namespace
                 {
                     const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
-                    if (!shader || Read<uint8_t>(shader + 9) != 0)
+                    const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
+                    if (!shader || (bucket != 0 && bucket != 3))
                     {
                         ++skipped;
                         continue;
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
-                        result.emplace_back(geometry, shader);
+                        result.push_back({ geometry, shader, bucket == 3 });
                 }
             }
             break;
@@ -1031,11 +1085,12 @@ namespace
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto [geometry, shader] : OpaqueGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)]))
+        for (const auto& dg : OpaqueGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)]))
         {
             MeshSource source{};
             source.model = model;
-            auto status = GetMeshSource(geometry, shader, source, allowSkinned);
+            source.cutout = dg.cutout;
+            auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
             {
                 const auto entry = cache.find(source);
@@ -1366,9 +1421,11 @@ namespace
                             continue;
                     }
                     const bool hasUvs = mesh.uvs.size() == mesh.positions.size() && !mesh.uvs.empty();
+                    const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
+                        (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u);
                     const Protocol::Geometry record{
                         mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()),
-                        hasUvs ? Protocol::GeometryFlags::HasUvs : 0u, 0u
+                        geomFlags, 0u
                     };
                     const size_t vertices = mesh.positions.size() * sizeof(mesh.positions.front());
                     const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());

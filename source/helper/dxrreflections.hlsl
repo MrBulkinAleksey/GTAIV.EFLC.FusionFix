@@ -272,13 +272,55 @@ float3 SampleTexturePool(uint slot, float2 uv)
     return lerp(lerp(c[0], c[1], weight.x), lerp(c[2], c[3], weight.x), weight.y);
 }
 
+float SampleTextureAlpha(uint slot, float2 uv)
+{
+    const uint4 info = texturePool.Load4((slot - 1u) * 16u);
+    if (info.y == 0u || info.z == 0u)
+        return 1.0;
+    const int2 extent = int2(info.yz);
+    const float2 texel = frac(uv) * float2(extent) - 0.5;
+    const int2 corner = int2(floor(texel));
+    const float2 weight = frac(texel);
+    const int2 a = int2(corner.x < 0 ? extent.x - 1 : corner.x, corner.y < 0 ? extent.y - 1 : corner.y);
+    const int2 b = int2(a.x + 1 == extent.x ? 0 : a.x + 1, a.y + 1 == extent.y ? 0 : a.y + 1);
+    const int2 coords[4] = { a, int2(b.x, a.y), int2(a.x, b.y), b };
+    float al[4];
+    [unroll]
+    for (uint k = 0; k < 4; ++k)
+    {
+        const uint packed = texturePool.Load(info.x + 4u * (uint(coords[k].x) + info.y * uint(coords[k].y)));
+        al[k] = float((packed >> 24) & 255u) * (1.0 / 255.0);
+    }
+    return lerp(lerp(al[0], al[1], weight.x), lerp(al[2], al[3], weight.x), weight.y);
+}
+
+bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
+{
+    const uint4 meta = instanceMeta.Load4(instanceId * 16u);
+    const uint diffuseSlot = meta.z;
+    if (diffuseSlot == 0u)
+        return true;
+    const uint triIndex = meta.x + primitiveId;
+    const uint3 packedUv = surfaceUvs.Load3(triIndex * 12u);
+    const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
+        UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
+    return SampleTextureAlpha(diffuseSlot, uv) >= 0.45;
+}
+
 bool TraceNearest(RayDesc ray, out HitInfo info)
 {
     info = (HitInfo)0;
     info.t = -1.0;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xffu, ray);
-    query.Proceed();
+    while (query.Proceed())
+    {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+                query.CommitNonOpaqueTriangleHit();
+        }
+    }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         return false;
 
@@ -343,9 +385,16 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
     ray.Direction = dir;
     ray.TMin = 0.04;
     ray.TMax = maxDist;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xffu, ray);
-    query.Proceed();
+    while (query.Proceed())
+    {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+                query.CommitNonOpaqueTriangleHit();
+        }
+    }
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 

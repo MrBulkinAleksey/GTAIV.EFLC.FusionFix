@@ -316,9 +316,10 @@ namespace DxrScene
             const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
             const auto indexBytes = uint64_t(mesh.Indices) * sizeof(uint32_t);
             const bool hasUvs = (mesh.Flags & Protocol::GeometryFlags::HasUvs) != 0;
+            const bool cutout = (mesh.Flags & Protocol::GeometryFlags::Cutout) != 0;
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
             geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-            geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            geometry.Flags = cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
             geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
             geometry.Triangles.VertexCount = mesh.Vertices;
             geometry.Triangles.VertexBuffer.StrideInBytes = PositionSize;

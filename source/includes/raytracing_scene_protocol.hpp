@@ -23,6 +23,7 @@ namespace RayTracingSceneProtocol
     namespace GeometryFlags
     {
         constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
+        constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
     }
 
     // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
