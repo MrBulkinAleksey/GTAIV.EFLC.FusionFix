@@ -1214,7 +1214,7 @@ public:
     float fSSRGlossBoost = 2.0f;
     float fSSRGlossCutoff = 0.5f;
     bool bRTReflectionsFast = true;
-    float fRTReflectionsFullRoughness = 0.45f;
+    float fRTReflectionsFullRoughness = 0.28f;
     float fRTReflectionsRadius = 300.0f;
     // SSRWetGround: while it rains, SSR on ground facing up that is under the
     // gloss cutoff, drawn this many times brighter (fWetGroundBoost in SSR.fx); 0 turns it off. The
@@ -2196,7 +2196,7 @@ public:
             IniFloat("REFLECTIONS", "SSRGlossBoost", &PostFxResource::fSSRGlossBoost, 2.0f, 0.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRGlossCutoff", &PostFxResource::fSSRGlossCutoff, 0.5f, 0.0f, 1.0f),
             IniFlag("REFLECTIONS", "RayTracedReflectionsFast", &PostFxResource::bRTReflectionsFast, 1),
-            IniFloat("REFLECTIONS", "RayTracedReflectionsFullRoughness", &PostFxResource::fRTReflectionsFullRoughness, 0.45f, 0.05f, 1.0f),
+            IniFloat("REFLECTIONS", "RayTracedReflectionsFullRoughness", &PostFxResource::fRTReflectionsFullRoughness, 0.28f, 0.05f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedReflectionsRadius", &PostFxResource::fRTReflectionsRadius, 200.0f, 25.0f, 600.0f),
             IniFloat("REFLECTIONS", "SSRWaterIntensity", &PostFxResource::fSSRWaterIntensity, 1.0f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterBlur", &PostFxResource::fSSRWaterBlur, 3.0f, 0.0f, 32.0f),

@@ -385,16 +385,10 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
     ray.Direction = dir;
     ray.TMin = 0.04;
     ray.TMax = maxDist;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    // Shadow rays in reflections stay hardware-opaque for fast RT-core early-out.
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xffu, ray);
-    while (query.Proceed())
-    {
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-        {
-            if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
-                query.CommitNonOpaqueTriangleHit();
-        }
-    }
+    query.Proceed();
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
@@ -478,7 +472,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
-        if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, maxRayDistance))
+        if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0)))
         {
             const float3 sunLight = sunColor * sunIntensity;
             diffuse += albedo * sunLight * nl;
@@ -564,31 +558,36 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir)
         }
     }
 
-    [unroll]
-    for (uint s = 0; s < 2; ++s)
+    // Shadow only the single brightest local light (when close enough to matter); add secondary/RIS lights unshadowed.
+    if (best[0] != 0xffffffffu && bestScore[0] > 0.002)
     {
-        if (best[s] == 0xffffffffu || bestScore[s] <= 0.0005) continue;
-        const LocalLight light = lights[best[s]];
+        const LocalLight light = lights[best[0]];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
-        if (!TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35)))
+        const bool shadowed = hit.t < 50.0 &&
+            TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35));
+        if (!shadowed)
         {
-            const float3 rad = light.color * bestAtten[s];
+            const float3 rad = light.color * bestAtten[0];
             diffuse += albedo * rad;
             highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
         }
     }
-    if (chosen != 0xffffffffu && chosenScore > 0.0005)
+    if (best[1] != 0xffffffffu && bestScore[1] > 0.002)
+    {
+        const LocalLight light = lights[best[1]];
+        const float3 toLight = light.position - worldPos;
+        const float3 rad = light.color * bestAtten[1];
+        diffuse += albedo * rad;
+        highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
+    }
+    if (chosen != 0xffffffffu && chosenScore > 0.002)
     {
         const LocalLight light = lights[chosen];
         const float3 toLight = light.position - worldPos;
-        const float dist = length(toLight);
-        if (!TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35)))
-        {
-            const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
-            diffuse += albedo * rad;
-            highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
-        }
+        const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
+        diffuse += albedo * rad;
+        highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
     }
 
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
@@ -720,24 +719,6 @@ void Trace(uint3 id : SV_DispatchThreadID)
 
     bool reflective;
     const float rough = ReceiverRoughness(pixel, normal, reflective);
-
-    // Radiance cache observation at anchors (even on non-reflective surfaces so walls/roads populate the cache)
-    if (IsAnchor(id.xy) && dist < maxRayDistance)
-    {
-        const float window = max(0.35, 0.04 * dist);
-        RayDesc viewRay;
-        viewRay.Origin = eye;
-        viewRay.Direction = forward;
-        viewRay.TMin = max(0.05, dist - window);
-        viewRay.TMax = dist + window;
-        HitInfo primary;
-        if (TraceNearest(viewRay, primary))
-        {
-            const float3 hitPos = eye + forward * primary.t;
-            const int3 cell = int3(round(hitPos * 2.0));
-            StoreRadiance(RadianceKey(cell, primary.slot, primary.worldNormal, primary.frontFace), max(sceneColor[pixel].rgb, 0.0));
-        }
-    }
 
     if (!reflective)
     {

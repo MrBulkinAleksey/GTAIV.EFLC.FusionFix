@@ -2350,7 +2350,7 @@ public:
             rtInput.GlossCutoff = rtTargets.GlossCutoff;
             rtInput.Wetness = rtTargets.Wetness;
             rtInput.FullRoughness = rtTargets.FullRoughness;
-            rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, 300.0f);
+            rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, 200.0f);
             rtInput.NearClip = CurrentCamera.Near;
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
