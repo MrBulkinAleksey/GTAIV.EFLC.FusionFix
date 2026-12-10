@@ -5,8 +5,8 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
      def c10, 0.962339997, -0.194983006, 0.473434001, -0.480026007
      def c11, -0.69591397, 0.457136989, -0.203345001, 0.620715976
      def c12, -0.326211989, -0.405809999, -0.840143979, -0.0735799968
-+    def c235, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
-+    def c236, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
++    def c174, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
++    def c175, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
      dcl_texcoord3 v2.xyz
@@ -18,34 +18,36 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -172,6 +175,34 @@
+@@ -172,6 +175,36 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
-+    if_gt c234.z, c235.x
++    mov r29.x, c173.z
++    if_gt r29.x, c174.x
 +      mov r28.xyz, v4
-+      mov r28.w, c235.z
-+      dp4 r29.z, r28, c233
-+      if_gt r29.z, c234.w
-+        dp4 r29.x, r28, c231
-+        dp4 r29.y, r28, c232
++      mov r28.w, c174.z
++      dp4 r29.z, r28, c172
++      if_gt r29.z, c173.w
++        dp4 r29.x, r28, c170
++        dp4 r29.y, r28, c171
 +        rcp r29.w, r29.z
 +        mul r28.xy, r29, r29.w
-+        mad r28.xy, r28, c235.xy, c235.x
-+        add r28.xy, r28, c234
-+        add r29.xy, r28, -c235.x
++        mad r28.xy, r28, c174.xy, c174.x
++        add r28.xy, r28, c173
++        add r29.xy, r28, -c174.x
 +        max r29.x, r29_abs.x, r29_abs.y
-+        if_lt r29.x, c235.x
-+          mov r28.zw, c235.w
++        if_lt r29.x, c174.x
++          mov r28.zw, c174.w
 +          texldl r28, r28, s12
-+          if_gt r28.w, c235.w
++          if_gt r28.w, c174.w
 +            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c236.y
-+            max r29.y, r29.y, c236.x
++            mul r29.y, r29.z, c175.y
++            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c235.z
-+            lrp r3.xyz, r29.x, r28, r3
++            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            add r28.xyz, r28, -r3
++            mad r3.xyz, r29.x, r28, r3
 +          endif
 +        endif
 +      endif
@@ -60,8 +62,8 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
      def c9, 0.962339997, -0.194983006, 0.473434001, -0.480026007
      def c10, -0.69591397, 0.457136989, -0.203345001, 0.620715976
      def c11, -0.326211989, -0.405809999, -0.840143979, -0.0735799968
-+    def c235, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
-+    def c236, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
++    def c174, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
++    def c175, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
      dcl_texcoord3 v2.xyz
@@ -73,34 +75,36 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -123,6 +126,34 @@
+@@ -123,6 +126,36 @@
      mad r3.xy, r3.xzzw, r1.w, -c0.y
      mul r3.xy, r3, c1.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
-+    if_gt c234.z, c235.x
++    mov r29.x, c173.z
++    if_gt r29.x, c174.x
 +      mov r28.xyz, v4
-+      mov r28.w, c235.z
-+      dp4 r29.z, r28, c233
-+      if_gt r29.z, c234.w
-+        dp4 r29.x, r28, c231
-+        dp4 r29.y, r28, c232
++      mov r28.w, c174.z
++      dp4 r29.z, r28, c172
++      if_gt r29.z, c173.w
++        dp4 r29.x, r28, c170
++        dp4 r29.y, r28, c171
 +        rcp r29.w, r29.z
 +        mul r28.xy, r29, r29.w
-+        mad r28.xy, r28, c235.xy, c235.x
-+        add r28.xy, r28, c234
-+        add r29.xy, r28, -c235.x
++        mad r28.xy, r28, c174.xy, c174.x
++        add r28.xy, r28, c173
++        add r29.xy, r28, -c174.x
 +        max r29.x, r29_abs.x, r29_abs.y
-+        if_lt r29.x, c235.x
-+          mov r28.zw, c235.w
++        if_lt r29.x, c174.x
++          mov r28.zw, c174.w
 +          texldl r28, r28, s12
-+          if_gt r28.w, c235.w
++          if_gt r28.w, c174.w
 +            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c236.y
-+            max r29.y, r29.y, c236.x
++            mul r29.y, r29.z, c175.y
++            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c235.z
-+            lrp r3.xyz, r29.x, r28, r3
++            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            add r28.xyz, r28, -r3
++            mad r3.xyz, r29.x, r28, r3
 +          endif
 +        endif
 +      endif
@@ -115,8 +119,8 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
      def c10, 0.962339997, -0.194983006, 0.473434001, -0.480026007
      def c11, -0.69591397, 0.457136989, -0.203345001, 0.620715976
      def c12, -0.326211989, -0.405809999, -0.840143979, -0.0735799968
-+    def c235, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
-+    def c236, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
++    def c174, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
++    def c175, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
      dcl_texcoord3 v2.xyz
@@ -128,34 +132,36 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -148,6 +151,34 @@
+@@ -148,6 +151,36 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
-+    if_gt c234.z, c235.x
++    mov r29.x, c173.z
++    if_gt r29.x, c174.x
 +      mov r28.xyz, v4
-+      mov r28.w, c235.z
-+      dp4 r29.z, r28, c233
-+      if_gt r29.z, c234.w
-+        dp4 r29.x, r28, c231
-+        dp4 r29.y, r28, c232
++      mov r28.w, c174.z
++      dp4 r29.z, r28, c172
++      if_gt r29.z, c173.w
++        dp4 r29.x, r28, c170
++        dp4 r29.y, r28, c171
 +        rcp r29.w, r29.z
 +        mul r28.xy, r29, r29.w
-+        mad r28.xy, r28, c235.xy, c235.x
-+        add r28.xy, r28, c234
-+        add r29.xy, r28, -c235.x
++        mad r28.xy, r28, c174.xy, c174.x
++        add r28.xy, r28, c173
++        add r29.xy, r28, -c174.x
 +        max r29.x, r29_abs.x, r29_abs.y
-+        if_lt r29.x, c235.x
-+          mov r28.zw, c235.w
++        if_lt r29.x, c174.x
++          mov r28.zw, c174.w
 +          texldl r28, r28, s12
-+          if_gt r28.w, c235.w
++          if_gt r28.w, c174.w
 +            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c236.y
-+            max r29.y, r29.y, c236.x
++            mul r29.y, r29.z, c175.y
++            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c235.z
-+            lrp r3.xyz, r29.x, r28, r3
++            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            add r28.xyz, r28, -r3
++            mad r3.xyz, r29.x, r28, r3
 +          endif
 +        endif
 +      endif
@@ -170,8 +176,8 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
      def c9, 0.962339997, -0.194983006, 0.473434001, -0.480026007
      def c10, -0.69591397, 0.457136989, -0.203345001, 0.620715976
      def c11, -0.326211989, -0.405809999, -0.840143979, -0.0735799968
-+    def c235, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
-+    def c236, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
++    def c174, 0.5, -0.5, 1, 0 // screen UV scale, one, zero
++    def c175, 0.05, 0.015, 0, 0 // depth tolerance in metres and as a fraction of distance
      dcl_texcoord v0.xy
      dcl_texcoord1 v1.xyz
      dcl_texcoord3 v2.xyz
@@ -183,34 +189,36 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -160,6 +163,34 @@
+@@ -160,6 +163,36 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
-+    if_gt c234.z, c235.x
++    mov r29.x, c173.z
++    if_gt r29.x, c174.x
 +      mov r28.xyz, v4
-+      mov r28.w, c235.z
-+      dp4 r29.z, r28, c233
-+      if_gt r29.z, c234.w
-+        dp4 r29.x, r28, c231
-+        dp4 r29.y, r28, c232
++      mov r28.w, c174.z
++      dp4 r29.z, r28, c172
++      if_gt r29.z, c173.w
++        dp4 r29.x, r28, c170
++        dp4 r29.y, r28, c171
 +        rcp r29.w, r29.z
 +        mul r28.xy, r29, r29.w
-+        mad r28.xy, r28, c235.xy, c235.x
-+        add r28.xy, r28, c234
-+        add r29.xy, r28, -c235.x
++        mad r28.xy, r28, c174.xy, c174.x
++        add r28.xy, r28, c173
++        add r29.xy, r28, -c174.x
 +        max r29.x, r29_abs.x, r29_abs.y
-+        if_lt r29.x, c235.x
-+          mov r28.zw, c235.w
++        if_lt r29.x, c174.x
++          mov r28.zw, c174.w
 +          texldl r28, r28, s12
-+          if_gt r28.w, c235.w
++          if_gt r28.w, c174.w
 +            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c236.y
-+            max r29.y, r29.y, c236.x
++            mul r29.y, r29.z, c175.y
++            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c235.z
-+            lrp r3.xyz, r29.x, r28, r3
++            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            add r28.xyz, r28, -r3
++            mad r3.xyz, r29.x, r28, r3
 +          endif
 +        endif
 +      endif

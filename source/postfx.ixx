@@ -3244,6 +3244,9 @@ public:
             real->SetPixelShaderConstantF(204, tint, 1);
     }
 
+    // c170-c173 in zzz_dxr_storefronts.patch: previous clip X/Y/W and jitter/validity/near plane.
+    static constexpr DWORD kStorefrontReflectionRegister = 170;
+
     static void SetStorefrontReflectionConstants(IDirect3DDevice9* device, DWORD reg, const float* data, UINT count)
     {
         device->SetPixelShaderConstantF(reg, data, count);
@@ -3269,7 +3272,7 @@ public:
             { vp._14, vp._24, vp._34, vp._44 },
             { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, 1.0f, previous.Near }
         };
-        SetStorefrontReflectionConstants(device, 231, &constants[0][0], 4);
+        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 4);
         BindSampler(device, 12, R.RTGlassReflectionTex->mD3DTexture, D3DTEXF_POINT);
         R.bRTGlassBound = true;
     }
@@ -3280,7 +3283,7 @@ public:
         if (!R.bRTGlassBound)
             return;
         const float disabled[4] = {};
-        SetStorefrontReflectionConstants(device, 234, disabled, 1);
+        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister + 3, disabled, 1);
         SetTextureBoth(device, 12, nullptr);
         R.bRTGlassBound = false;
     }
