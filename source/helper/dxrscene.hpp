@@ -108,6 +108,14 @@ namespace DxrScene
                 top != nullptr && placedInstances > 0 && normalBuffer != nullptr &&
                 uvBuffer != nullptr && metaBuffer != nullptr && texturePool != nullptr;
         }
+        bool Unavailable() const
+        {
+            return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
+        }
+        void MarkFailed()
+        {
+            shared->Result = Protocol::Status::Failed;
+        }
         ID3D12Device5* Device5() const { return device.Get(); }
         ID3D12Resource* Top() const { return top.Get(); }
         ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }

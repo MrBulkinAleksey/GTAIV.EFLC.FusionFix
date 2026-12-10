@@ -101,6 +101,7 @@ namespace
     std::atomic<std::shared_ptr<const Snapshot>> published;
     std::atomic<bool> reflectionsEnabled{ false };
     std::atomic<bool> helperReady{ false };
+    std::atomic<bool> helperUnavailable{ false };
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
@@ -633,9 +634,20 @@ namespace
         const auto height = Read<uint16_t>(texture + 0x1e);
         if (!width || !height)
             return 0;
-        if (preferredDetail && (width > Protocol::StandardTextureSide || height > Protocol::StandardTextureSide))
-            if (const uint32_t slot = PublishTextureTier(key, width, height, true, serial, now, budget, bytes))
-                return slot;
+        if (width > Protocol::StandardTextureSide || height > Protocol::StandardTextureSide)
+        {
+            if (preferredDetail)
+            {
+                if (const uint32_t slot = PublishTextureTier(key, width, height, true, serial, now, budget, bytes))
+                    return slot;
+            }
+            else if (const auto detail = link.detailedTextures.slots.find(key);
+                detail != link.detailedTextures.slots.end() && detail->second.lastUsedSerial == serial)
+            {
+                // A higher-priority instance has already reserved this copy for the current snapshot.
+                return detail->second.index;
+            }
+        }
         return PublishTextureTier(key, width, height, false, serial, now, budget, bytes);
     }
 
@@ -2142,6 +2154,7 @@ namespace
         {
             reflectionsEnabled.store(false);
             helperReady.store(false);
+            helperUnavailable.store(false);
             if (link.tried)
             {
                 link.Close();
@@ -2162,14 +2175,22 @@ namespace
             link.ResetTransfers();
             link.reported = false;
             helperReady.store(false);
+            helperUnavailable.store(false);
             std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
             shared.Signature = Protocol::Magic;
         }
         if (shared.Result == Protocol::Status::Unsupported || shared.Result == Protocol::Status::Failed)
         {
             helperReady.store(false);
+            helperUnavailable.store(true);
+            reflectionsEnabled.store(false);
             if (!link.reported)
+            {
+                link.ResetTransfers();
+                reportedTextureCount.store(0, std::memory_order_relaxed);
+                reportedTextureBytes.store(0, std::memory_order_relaxed);
                 FusionLog::Write("RayTracing", "Link", "Helper status %u. See the upscaler helper log.\n", uint32_t(shared.Result));
+            }
             link.reported = true;
             return;
         }
@@ -2483,7 +2504,7 @@ namespace
                         std::lock_guard lock(priorityCameraMutex);
                         priorityCamera = camera;
                     }
-                    reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0);
+                    reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
                     if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
                         activeRadius.store(sceneRadius);
                 };

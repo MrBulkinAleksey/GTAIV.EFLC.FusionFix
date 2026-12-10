@@ -583,18 +583,17 @@ namespace
 
         // Both queues done with everything submitted so far: before what their work uses goes, the upscaler's and the
         // frame generation's contexts among it (a Generate the game dropped is waited for by nobody else)
-        void Flush()
+        bool Flush()
         {
             if (!localFence)
-                return;
+                return true;
+            bool done = true;
             for (auto& q : { direct.queue, compute.queue })
             {
-                if (q)
-                {
-                    q->Signal(localFence.Get(), ++localValue);
-                    WaitFence(localFence.Get(), localValue, 2000);
-                }
+                if (q && (FAILED(q->Signal(localFence.Get(), ++localValue)) || !WaitFence(localFence.Get(), localValue, 2000)))
+                    done = false;
             }
+            return done;
         }
 
         // What the upscaler and the frame generation read and write
@@ -1871,6 +1870,7 @@ namespace
         Device device;
         std::unique_ptr<DxrScene::Scene> rayTracingScene;
         DxrReflections::Pass<Device::Frames> rayTracingReflections;
+        bool rayTracingFailed = false;
         DLSS dlss;
         FSR fsr;
         Display display;
@@ -1950,7 +1950,10 @@ namespace
                 if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
                     rayTracingReflections.Release();
                 if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
+                {
                     rayTracingScene.reset();
+                    rayTracingFailed = false;
+                }
             };
             releaseUnusedRayTracing();
             outputWidth = shared.OutputWidth ? shared.OutputWidth : width;
@@ -2133,17 +2136,29 @@ namespace
             return true;
         }
 
+        void ReleaseFailedRayTracing()
+        {
+            rayTracingFailed = true;
+            if (device.Flush())
+            {
+                rayTracingReflections.Release();
+                rayTracingScene.reset();
+            }
+        }
+
         bool Evaluate()
         {
             auto& shared = *connection.shared;
             if (backend == Protocol::Backend::None || (!device.cpuSync && (!device.inputFence || !device.outputFence)))
                 return false;
 
-            if (flags & Protocol::ConfigureFlags::RayTracingScene)
+            if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
             {
                 if (!rayTracingScene)
                     rayTracingScene = std::make_unique<DxrScene::Scene>();
                 rayTracingScene->Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log);
+                if (rayTracingScene->Unavailable())
+                    ReleaseFailedRayTracing();
             }
 
             FrameParams frame;
@@ -2173,7 +2188,7 @@ namespace
             frame.hudLess = shared.HudLess != 0;
 
             using T = Protocol::Texture;
-            const bool runRtReflections = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
+            const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
                 rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
                 device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
             bool wroteGlass = false;
@@ -2236,6 +2251,11 @@ namespace
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
+            if (runRtReflections && rayTracingReflections.Failed())
+            {
+                rayTracingScene->MarkFailed();
+                ReleaseFailedRayTracing();
+            }
             return evaluated;
         }
 

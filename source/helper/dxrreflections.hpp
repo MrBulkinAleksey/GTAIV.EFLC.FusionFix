@@ -56,6 +56,8 @@ namespace DxrReflections
     class Pass
     {
     public:
+        bool Failed() const { return failed; }
+
         void Release()
         {
             psoTrace.Reset();
@@ -247,7 +249,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 11;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 9;
+        static constexpr UINT UavCount = 8;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 6;
@@ -268,7 +270,7 @@ namespace DxrReflections
         double timingSumsMs[TimestampsPerFrame - 1]{};
         uint32_t timingSamples = 0;
 
-        ComPtr<ID3D12Resource> reflectionRaw, reflectionGuide;
+        ComPtr<ID3D12Resource> reflectionGuide;
         ComPtr<ID3D12Resource> historyA, historyB, geometryA, geometryB;
         ComPtr<ID3D12Resource> radianceCache;
 
@@ -479,7 +481,6 @@ namespace DxrReflections
 
         void ReleaseSizeDependent()
         {
-            reflectionRaw.Reset();
             reflectionGuide.Reset();
             historyA.Reset();
             historyB.Reset();
@@ -492,7 +493,6 @@ namespace DxrReflections
         void CreateSizeDependent(uint32_t w, uint32_t h)
         {
             ReleaseSizeDependent();
-            reflectionRaw = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             reflectionGuide = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             historyA = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             historyB = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -552,14 +552,13 @@ namespace DxrReflections
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(res, nullptr, &desc, CpuHandle(slot));
             };
-            makeTexUav(UavBase + 0, reflectionRaw.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 0, output, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 1, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 2, historyA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 7, output, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 8, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 7, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);
         }
     };
 }

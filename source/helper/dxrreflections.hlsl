@@ -72,15 +72,15 @@ ByteAddressBuffer texturePool : register(t8);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
 
-RWTexture2D<float4> reflectionRaw : register(u0);
+// Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
+RWTexture2D<float4> outputReflection : register(u0);
 RWTexture2D<float4> reflectionGuide : register(u1);
 RWTexture2D<float4> reflectionHistoryA : register(u2);
 RWTexture2D<float4> reflectionHistoryB : register(u3);
 RWTexture2D<float4> reflectionGeometryA : register(u4);
 RWTexture2D<float4> reflectionGeometryB : register(u5);
 RWTexture2D<uint> radianceCache : register(u6);
-RWTexture2D<float4> outputReflection : register(u7);
-RWTexture2D<float4> outputGlassReflection : register(u8);
+RWTexture2D<float4> outputGlassReflection : register(u7);
 
 uint Hash(uint value)
 {
@@ -822,7 +822,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= renderSize)) return;
     if (IsSsrSkipped(id.xy))
     {
-        reflectionRaw[id.xy] = 0.0;
+        outputReflection[id.xy] = 0.0;
         reflectionGuide[id.xy] = 0.0;
         return;
     }
@@ -832,7 +832,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 position = WorldAt(pixel, valid);
     if (!valid)
     {
-        reflectionRaw[id.xy] = 0.0;
+        outputReflection[id.xy] = 0.0;
         reflectionGuide[id.xy] = 0.0;
         return;
     }
@@ -840,7 +840,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float viewDepth = dot(worldToClip[3], float4(position, 1.0));
     if (viewDepth <= 0.01 || viewDepth > 65000.0)
     {
-        reflectionRaw[id.xy] = 0.0;
+        outputReflection[id.xy] = 0.0;
         reflectionGuide[id.xy] = 0.0;
         return;
     }
@@ -859,14 +859,14 @@ void Trace(uint3 id : SV_DispatchThreadID)
 
     if (!reflective)
     {
-        reflectionRaw[id.xy] = 0.0;
+        outputReflection[id.xy] = 0.0;
         reflectionGuide[id.xy] = 0.0;
         return;
     }
 
     if (IsRoughSkipped(id.xy, rough) || IsCheckerSkipped(id.xy, rough))
     {
-        reflectionRaw[id.xy] = 0.0;
+        outputReflection[id.xy] = 0.0;
         reflectionGuide[id.xy] = 0.0;
         return;
     }
@@ -899,7 +899,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    reflectionRaw[id.xy] = float4(radiance, viewDepth);
+    outputReflection[id.xy] = float4(radiance, viewDepth);
     reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, rough);
 }
 
@@ -921,7 +921,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
         const int2 offset = i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
         const int2 tap = int2(texel) + offset;
         if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
-        const float4 value = reflectionRaw[tap];
+        const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
         if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(guide.w - rough) > 0.12 || !all(isfinite(value))) continue;
         if (total == 0.0) normal = guide.xy;
@@ -935,7 +935,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
     }
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
-    reflectionRaw[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
+    outputReflection[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
     reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0, rough);
 }
 
@@ -977,7 +977,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         const float2 weights = lerp(1.0 - f, f, float2(corner));
         const float weight = weights.x * weights.y;
         if (weight <= 0.0 || any(tap >= int2(renderSize))) continue;
-        const float4 value = reflectionRaw[tap];
+        const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
         if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(guide.w - rough) > 0.12 || !all(isfinite(value))) continue;
         total += weight;
@@ -995,7 +995,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     }
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
-    reflectionRaw[id.xy] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
+    outputReflection[id.xy] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
     reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1.0, rough);
 }
 
@@ -1010,7 +1010,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
     const uint2 coord = id.xy;
-    const float4 current = reflectionRaw[coord];
+    const float4 current = outputReflection[coord];
     const float4 guide = reflectionGuide[coord];
 
     float4 color = 0.0;
@@ -1107,7 +1107,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 if (x == 0 && y == 0) continue;
                 const int2 tap = int2(coord) + int2(x, y);
                 if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
-                const float4 val = reflectionRaw[tap];
+                const float4 val = outputReflection[tap];
                 if (val.a <= 0.0 || abs(val.a - current.a) > tolerance || !all(isfinite(val))) continue;
                 m1 += val.rgb;
                 m2 += val.rgb * val.rgb;
@@ -1146,7 +1146,7 @@ void Filter(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= renderSize)) return;
     const uint2 coord = id.xy;
     const float4 centre = parity == 0u ? reflectionHistoryB[coord] : reflectionHistoryA[coord];
-    const float depthC = reflectionRaw[coord].a;
+    const float depthC = parity == 0u ? reflectionGeometryB[coord].z : reflectionGeometryA[coord].z;
     if (depthC <= 0.0)
     {
         outputReflection[coord] = 0.0;
@@ -1179,7 +1179,7 @@ void Filter(uint3 id : SV_DispatchThreadID)
                 const int2 tap = int2(coord) + int2(x, y);
                 if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
                 const float4 value = parity == 0u ? reflectionHistoryB[tap] : reflectionHistoryA[tap];
-                const float depthT = reflectionRaw[tap].a;
+                const float depthT = parity == 0u ? reflectionGeometryB[tap].z : reflectionGeometryA[tap].z;
                 if (value.a <= 0.08 || depthT <= 0.0 || abs(depthT - depthC) > tolerance) continue;
                 const float4 other = reflectionGuide[tap];
                 if (abs(other.w - guide.w) > 0.12 || dot(normal, UnpackOctNormal(other.xy)) < 0.9) continue;
