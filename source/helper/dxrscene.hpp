@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -32,9 +33,8 @@ namespace DxrScene
     class Scene
     {
     public:
-        static constexpr uint32_t MaxTextureSlots = 4096;
-        static constexpr uint64_t TextureTableBytes = uint64_t(MaxTextureSlots) * 16;
-        static constexpr uint64_t MaxTexturePoolBytes = 64ull << 20;
+        static constexpr uint64_t TextureTableBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
+        static constexpr uint64_t MaxTexturePoolBytes = uint64_t(Protocol::MaxTextureSlots) * Protocol::TextureSlotBytes;
 
         ~Scene()
         {
@@ -86,7 +86,7 @@ namespace DxrScene
                     nextLog = GetTickCount64() + 3000;
                     log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, shared->RejectedCount,
-                        static_cast<uint32_t>(textureSlots.size()), textureCursor / 1048576.0, residentBytes / 1048576.0);
+                        residentTextures, residentTextureBytes / 1048576.0, residentBytes / 1048576.0);
                 }
             }
             catch (const std::exception& failure)
@@ -134,14 +134,6 @@ namespace DxrScene
             ComPtr<ID3D12Resource> indexBuffer;
             uint64_t updateScratchBytes = 0;
         };
-        struct TextureEntry
-        {
-            uint32_t slot = 0; // 1-based
-            uint32_t byteOffset = 0;
-            uint32_t width = 0;
-            uint32_t height = 0;
-            uint32_t flags = 0;
-        };
         constexpr static uint64_t MaxBottomBytes = 256ull << 20;
         HANDLE mapping = nullptr;
         Protocol::Shared* shared = nullptr;
@@ -158,9 +150,9 @@ namespace DxrScene
         uint32_t placedStorefronts = 0;
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
-        std::unordered_map<uint32_t, TextureEntry> textureSlots;
-        uint32_t nextTextureSlot = 1;
-        uint64_t textureCursor = 0;
+        std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
+        uint32_t residentTextures = 0;
+        uint64_t residentTextureBytes = 0;
         std::vector<ComPtr<ID3D12Resource>> staging;
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
         ComPtr<ID3D12Resource> normalBuffer, uvBuffer, metaBuffer, texturePool;
@@ -277,52 +269,53 @@ namespace DxrScene
         {
             if (shared->TextureBytes == 0 || shared->TextureBytes > Protocol::TextureCapacity)
                 return;
+
+            auto upload = Buffer(shared->TextureBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(upload->Map(0, &noRead, &mapped), "could not map texture upload");
+            auto* dst = static_cast<uint8_t*>(mapped);
+            std::memcpy(dst, shared->TextureData, shared->TextureBytes);
+
             size_t offset = 0;
             bool transitioned = false;
-            while (offset < shared->TextureBytes)
+            while (shared->TextureBytes - offset >= sizeof(Protocol::TextureRecord))
             {
-                if (shared->TextureBytes - offset < sizeof(Protocol::TextureRecord))
+                Protocol::TextureRecord record{};
+                std::memcpy(&record, shared->TextureData + offset, sizeof(record));
+                const size_t pixelsOffset = offset + sizeof(record);
+                if (!record.Slot || record.Slot > Protocol::MaxTextureSlots ||
+                    !record.Width || !record.Height || record.Width > Protocol::MaxTextureSide || record.Height > Protocol::MaxTextureSide)
                     break;
-                Protocol::TextureRecord rec{};
-                std::memcpy(&rec, shared->TextureData + offset, sizeof(rec));
-                offset += sizeof(rec);
-                const size_t pixelBytes = size_t(rec.Width) * rec.Height * 4;
-                if (!rec.Id || !rec.Width || !rec.Height || rec.Width > Protocol::MaxTextureSide ||
-                    rec.Height > Protocol::MaxTextureSide || pixelBytes > shared->TextureBytes - offset)
+                const uint32_t pixelBytes = record.Width * record.Height * 4;
+                if (pixelBytes > shared->TextureBytes - pixelsOffset)
                     break;
-                const uint8_t* pixels = shared->TextureData + offset;
-                offset += pixelBytes;
 
-                if (textureSlots.contains(rec.Id))
-                    continue;
-                if (nextTextureSlot > MaxTextureSlots || textureCursor + pixelBytes > MaxTexturePoolBytes)
-                    continue;
+                const uint32_t index = record.Slot - 1;
+                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) + index * Protocol::TextureSlotBytes;
+                if (!textureSizes[index])
+                    ++residentTextures;
+                residentTextureBytes -= textureSizes[index];
+                residentTextureBytes += pixelBytes;
+                textureSizes[index] = pixelBytes;
 
-                const uint32_t slot = nextTextureSlot++;
-                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes + textureCursor);
-                textureCursor += pixelBytes;
-                textureSlots.emplace(rec.Id, TextureEntry{ slot, byteOffset, rec.Width, rec.Height, rec.Flags });
-
-                const uint32_t header[4] = { byteOffset, rec.Width, rec.Height, rec.Flags };
-                auto upload = Buffer(sizeof(header) + pixelBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                void* mapped = nullptr;
-                const D3D12_RANGE noRead{ 0, 0 };
-                Check(upload->Map(0, &noRead, &mapped), "could not map texture upload");
-                std::memcpy(mapped, header, sizeof(header));
-                std::memcpy(static_cast<uint8_t*>(mapped) + sizeof(header), pixels, pixelBytes);
-                upload->Unmap(0, nullptr);
-
+                const uint32_t header[4] = { byteOffset, record.Width, record.Height, record.Flags };
+                std::memcpy(dst + offset, header, sizeof(header));
                 if (!transitioned)
                 {
                     Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                     transitioned = true;
                 }
-                list->CopyBufferRegion(texturePool.Get(), uint64_t(slot - 1) * 16, upload.Get(), 0, sizeof(header));
-                list->CopyBufferRegion(texturePool.Get(), byteOffset, upload.Get(), sizeof(header), pixelBytes);
+                list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), offset, sizeof(header));
+                list->CopyBufferRegion(texturePool.Get(), byteOffset, upload.Get(), pixelsOffset, pixelBytes);
+                offset = pixelsOffset + pixelBytes;
+            }
+            upload->Unmap(0, nullptr);
+            if (transitioned)
+            {
+                Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 staging.push_back(std::move(upload));
             }
-            if (transitioned)
-                Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
         // Zero on success, otherwise how many free bytes a retry needs (UINT32_MAX when a retry cannot work).
@@ -768,12 +761,8 @@ namespace DxrScene
                 desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
-                uint32_t texSlot = 0;
-                if (instance.DiffuseTextureId)
-                {
-                    if (const auto it = textureSlots.find(instance.DiffuseTextureId); it != textureSlots.end())
-                        texSlot = it->second.slot;
-                }
+                const uint32_t slot = instance.DiffuseTextureSlot;
+                const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
                 InstanceMeta meta{};
                 meta.triangleOffset = found->second.triangleOffset;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);

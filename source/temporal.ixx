@@ -2359,6 +2359,8 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::FastChecker;
             if (rtTargets.Ssr)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasSsrMask;
+            if (rtTargets.GlassReflection)
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::Storefronts;
             if (!frame.Reset)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HistoryValid;
             else

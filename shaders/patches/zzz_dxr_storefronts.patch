@@ -18,13 +18,13 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -172,6 +175,36 @@
+@@ -172,6 +175,37 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
 +    mov r29.x, c173.z
-+    if_gt r29.x, c174.x
++    if_gt r29.x, c174.w
 +      mov r28.xyz, v4
 +      mov r28.w, c174.z
 +      dp4 r29.z, r28, c172
@@ -46,6 +46,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
 +            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
 +            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            mul r29.x, r29.x, c173.z
 +            add r28.xyz, r28, -r3
 +            mad r3.xyz, r29.x, r28, r3
 +          endif
@@ -75,13 +76,13 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -123,6 +126,36 @@
+@@ -123,6 +126,37 @@
      mad r3.xy, r3.xzzw, r1.w, -c0.y
      mul r3.xy, r3, c1.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
 +    mov r29.x, c173.z
-+    if_gt r29.x, c174.x
++    if_gt r29.x, c174.w
 +      mov r28.xyz, v4
 +      mov r28.w, c174.z
 +      dp4 r29.z, r28, c172
@@ -103,6 +104,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
 +            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
 +            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            mul r29.x, r29.x, c173.z
 +            add r28.xyz, r28, -r3
 +            mad r3.xyz, r29.x, r28, r3
 +          endif
@@ -132,13 +134,13 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -148,6 +151,36 @@
+@@ -148,6 +151,37 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
 +    mov r29.x, c173.z
-+    if_gt r29.x, c174.x
++    if_gt r29.x, c174.w
 +      mov r28.xyz, v4
 +      mov r28.w, c174.z
 +      dp4 r29.z, r28, c172
@@ -160,6 +162,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
 +            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
 +            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            mul r29.x, r29.x, c173.z
 +            add r28.xyz, r28, -r3
 +            mad r3.xyz, r29.x, r28, r3
 +          endif
@@ -189,13 +192,13 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -160,6 +163,36 @@
+@@ -160,6 +163,37 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
 +    // Reproject this glass fragment into the helper's previous HDR colour and depth.
 +    mov r29.x, c173.z
-+    if_gt r29.x, c174.x
++    if_gt r29.x, c174.w
 +      mov r28.xyz, v4
 +      mov r28.w, c174.z
 +      dp4 r29.z, r28, c172
@@ -217,6 +220,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
 +            max r29.y, r29.y, c175.x
 +            rcp r29.y, r29.y
 +            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++            mul r29.x, r29.x, c173.z
 +            add r28.xyz, r28, -r3
 +            mad r3.xyz, r29.x, r28, r3
 +          endif

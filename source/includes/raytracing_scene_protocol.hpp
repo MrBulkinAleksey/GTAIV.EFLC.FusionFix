@@ -6,14 +6,16 @@
 
 namespace RayTracingSceneProtocol
 {
-    constexpr uint32_t Magic = 0x46525434; // FRT4
-    constexpr uint32_t Version = 3;
+    constexpr uint32_t Magic = 0x46525435; // FRT5
+    constexpr uint32_t Version = 4;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
     constexpr uint32_t MaxNewMeshes = 96;
     constexpr uint32_t MaxLights = 256;
     constexpr uint32_t MaxTextureSide = 64;
+    constexpr uint32_t MaxTextureSlots = 4096;
+    constexpr uint32_t TextureSlotBytes = MaxTextureSide * MaxTextureSide * 4;
     constexpr float StorefrontRange = 80.0f;
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)
@@ -41,7 +43,7 @@ namespace RayTracingSceneProtocol
 
     struct TextureRecord
     {
-        uint32_t Id;
+        uint32_t Slot;  // 1-based, assigned by the game and reused when no instance in this snapshot references its old contents
         uint32_t Width;
         uint32_t Height;
         uint32_t Flags; // bit 0: sRGB
@@ -63,7 +65,7 @@ namespace RayTracingSceneProtocol
         float Transform[3][4];
         uint32_t Flags;
         uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
-        uint32_t DiffuseTextureId; // 0 = none
+        uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved;
     };
 
@@ -93,6 +95,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t HistoryValid = 1u << 2;
         constexpr uint32_t ResetCache = 1u << 3;
         constexpr uint32_t HasSsrMask = 1u << 4;
+        constexpr uint32_t Storefronts = 1u << 5;
     }
 
     struct FrameData

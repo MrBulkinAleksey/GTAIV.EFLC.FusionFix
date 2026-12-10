@@ -8,6 +8,7 @@ module;
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <raytracing_scene_protocol.hpp>
@@ -26,14 +27,6 @@ import upscaler;
 
 namespace
 {
-    struct DecodedTexture
-    {
-        uint32_t id = 0;
-        uint32_t width = 0;
-        uint32_t height = 0;
-        std::vector<uint8_t> rgba; // width * height * 4
-    };
-
     struct SkinVertex
     {
         uint8_t weights[4];
@@ -84,7 +77,6 @@ namespace
     namespace Protocol = RayTracingSceneProtocol;
     constexpr size_t CopyBudget = Protocol::GeometryCapacity - sizeof(Protocol::Geometry);
     constexpr size_t CacheBudget = 96u << 20;
-    constexpr size_t TextureCacheBudget = 24u << 20;
     constexpr uint16_t ModelCount = 31000;
     constexpr uint64_t CollectionInterval = 0;
     constexpr uint64_t UnusedLifetime = 5000;
@@ -98,9 +90,7 @@ namespace
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
     uint64_t nextMeshId = 0;
-    uint32_t nextTextureId = 0;
     size_t cachedBytes = 0;
-    size_t cachedTextureBytes = 0;
     std::atomic<size_t> reportedTextureCount{ 0 };
     std::atomic<size_t> reportedTextureBytes{ 0 };
 
@@ -152,12 +142,35 @@ namespace
     };
     std::unordered_map<DynamicMeshKey, DynamicMeshEntry, DynamicMeshKeyHash> pedDynamicIds;
 
+    struct TextureKey
+    {
+        uintptr_t texture;
+        uintptr_t d3d;
+        uintptr_t pixels;
+        bool operator==(const TextureKey&) const = default;
+    };
+
+    struct TextureKeyHash
+    {
+        size_t operator()(const TextureKey& key) const
+        {
+            return (key.texture >> 4) ^ (key.d3d * 16777619u) ^ (key.pixels >> 4);
+        }
+    };
+
     struct Connection
     {
         struct DeferredMesh
         {
             uint32_t requiredBytes;
             uint32_t lastSeen;
+        };
+        struct TextureSlot
+        {
+            uint32_t index;
+            uint32_t lastUsedSerial;
+            size_t bytes;
+            std::list<TextureKey>::iterator age;
         };
 
         HANDLE mapping = nullptr;
@@ -166,7 +179,11 @@ namespace
         uint32_t acknowledged = 0;
         std::shared_ptr<const Snapshot> sent;
         std::unordered_set<uint64_t> resident;
-        std::unordered_set<uint32_t> sentTextures;
+        std::list<TextureKey> textureAge;
+        std::unordered_map<TextureKey, TextureSlot, TextureKeyHash> textureSlots;
+        std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
+        size_t textureBytes = 0;
+        uint64_t nextTextureRetry = 0;
         std::unordered_map<uint64_t, DeferredMesh> deferred;
         bool moreToSend = false;
         bool reported = false;
@@ -243,29 +260,6 @@ namespace
     {
         return uint32_t(FloatToHalf(u)) | (uint32_t(FloatToHalf(v)) << 16);
     }
-
-    struct TextureKey
-    {
-        uintptr_t texture;
-        uintptr_t pixels;
-        bool operator==(const TextureKey&) const = default;
-    };
-
-    struct TextureKeyHash
-    {
-        size_t operator()(const TextureKey& k) const
-        {
-            return (k.texture >> 4) ^ (k.pixels * 16777619u);
-        }
-    };
-
-    struct CachedTexture
-    {
-        std::shared_ptr<const DecodedTexture> decoded;
-        uint64_t lastUsed;
-    };
-    // Render-thread-only texture cache (populated via D3D9 LockRect in Publish()).
-    std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textureCache;
 
     constexpr uint32_t FmtDxt1 = 0x31545844u; // 'DXT1'
     constexpr uint32_t FmtDxt3 = 0x33545844u; // 'DXT3'
@@ -448,12 +442,12 @@ namespace
                 return false;
             if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM)
                 return false;
-            if (desc.Width != width || desc.Height != height)
+            if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format))
                 return false;
             D3DLOCKED_RECT lr{};
-            if (FAILED(d3dTex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY)) || !lr.pBits || lr.Pitch <= 0)
+            if (FAILED(d3dTex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY)))
                 return false;
-            const bool ok = DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits), static_cast<uint32_t>(lr.Pitch),
+            const bool ok = lr.pBits && lr.Pitch > 0 && DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits), static_cast<uint32_t>(lr.Pitch),
                 width, height, format, outW, outH, dstRgba);
             d3dTex->UnlockRect(0);
             return ok;
@@ -464,79 +458,100 @@ namespace
         }
     }
 
-    // Must be called on the render thread (from Publish()).
-    std::shared_ptr<const DecodedTexture> DecodeGrcTextureRenderThread(uintptr_t texPtr, uint64_t now, uint32_t& budget)
+    uint32_t PublishTexture(uintptr_t texture, uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
     {
-        if (!LooksLikeGrcTexturePC(texPtr))
-            return {};
-        const auto d3dTexPtr = Read<uintptr_t>(texPtr + 0x18);
-        const auto pixels = Read<uintptr_t>(texPtr + 0x48);
-        const auto width = Read<uint16_t>(texPtr + 0x1c);
-        const auto height = Read<uint16_t>(texPtr + 0x1e);
-        const auto format = Read<uint32_t>(texPtr + 0x20);
-        const uintptr_t dataKey = d3dTexPtr ? d3dTexPtr : pixels;
-        if (!dataKey)
-            return {};
+        if (!LooksLikeGrcTexturePC(texture))
+            return 0;
+        const TextureKey key{ texture, Read<uintptr_t>(texture + 0x18), Read<uintptr_t>(texture + 0x48) };
+        if (!key.d3d && !key.pixels)
+            return 0;
 
-        const TextureKey key{ texPtr, dataKey };
-        if (const auto it = textureCache.find(key); it != textureCache.end())
+        if (const auto found = link.textureSlots.find(key); found != link.textureSlots.end())
         {
-            it->second.lastUsed = now;
-            return it->second.decoded;
+            auto& slot = found->second;
+            if (slot.lastUsedSerial != serial)
+            {
+                slot.lastUsedSerial = serial;
+                link.textureAge.splice(link.textureAge.end(), link.textureAge, slot.age);
+            }
+            return slot.index;
         }
-        if (budget == 0)
-            return {};
-        --budget;
 
+        auto recycle = link.textureSlots.end();
+        if (link.textureSlots.size() == Protocol::MaxTextureSlots)
+        {
+            recycle = link.textureSlots.find(link.textureAge.front());
+            // Every slot is already referenced by an earlier instance in this snapshot.
+            if (recycle->second.lastUsedSerial == serial)
+                return 0;
+        }
+
+        const auto scheduleRetry = [](uint64_t at)
+        {
+            if (!link.nextTextureRetry || link.nextTextureRetry > at)
+                link.nextTextureRetry = at;
+        };
+        if (const auto failed = link.failedTextures.find(key); failed != link.failedTextures.end())
+        {
+            if (failed->second > now)
+            {
+                scheduleRetry(failed->second);
+                return 0;
+            }
+            link.failedTextures.erase(failed);
+        }
+
+        const auto width = Read<uint16_t>(texture + 0x1c);
+        const auto height = Read<uint16_t>(texture + 0x1e);
+        const auto format = Read<uint32_t>(texture + 0x20);
         const uint32_t outW = (std::min)(uint32_t(width), Protocol::MaxTextureSide);
         const uint32_t outH = (std::min)(uint32_t(height), Protocol::MaxTextureSide);
-        const size_t outBytes = size_t(outW) * outH * 4;
-        if (cachedTextureBytes + outBytes > TextureCacheBudget)
+        const size_t pixelBytes = size_t(outW) * outH * 4;
+        const size_t needed = sizeof(Protocol::TextureRecord) + pixelBytes;
+        if (!budget || needed > Protocol::TextureCapacity - bytes)
         {
-            // Evict textures unused for > 10 s before giving up
-            std::erase_if(textureCache, [&](const auto& entry)
-            {
-                if (now - entry.second.lastUsed <= 10000)
-                    return false;
-                cachedTextureBytes -= entry.second.decoded ? entry.second.decoded->rgba.size() : 0;
-                return true;
-            });
-            if (cachedTextureBytes + outBytes > TextureCacheBudget)
-                return {};
+            link.moreToSend = true;
+            return 0;
+        }
+        --budget;
+
+        auto* dst = link.shared->TextureData + bytes;
+        auto* rgba = dst + sizeof(Protocol::TextureRecord);
+        bool decoded = false;
+        if (key.pixels)
+        {
+            const bool dxt1 = format == FmtDxt1;
+            const uint32_t pitch = dxt1 || format == FmtDxt3 || format == FmtDxt5
+                ? ((width + 3u) / 4u) * (dxt1 ? 8u : 16u) : uint32_t(width) * 4u;
+            decoded = DecodeRawPixels(reinterpret_cast<const uint8_t*>(key.pixels), pitch, width, height, format, outW, outH, rgba);
+        }
+        if (!decoded && key.d3d)
+            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba);
+        if (!decoded)
+        {
+            const uint64_t retryAt = now + 2000;
+            link.failedTextures.emplace(key, retryAt);
+            scheduleRetry(retryAt);
+            return 0;
         }
 
-        auto decoded = std::make_shared<DecodedTexture>();
-        decoded->width = outW;
-        decoded->height = outH;
-        decoded->rgba.resize(outBytes);
-
-        bool ok = false;
-        if (pixels)
+        uint32_t slot = static_cast<uint32_t>(link.textureSlots.size()) + 1;
+        if (recycle != link.textureSlots.end())
         {
-            const bool isDxt1 = format == FmtDxt1;
-            const bool isDxt35 = format == FmtDxt3 || format == FmtDxt5;
-            const uint32_t pitch = (isDxt1 || isDxt35)
-                ? ((width + 3u) / 4u) * (isDxt1 ? 8u : 16u)
-                : uint32_t(width) * 4u;
-            ok = DecodeRawPixels(reinterpret_cast<const uint8_t*>(pixels), pitch, width, height, format, outW, outH, decoded->rgba.data());
+            slot = recycle->second.index;
+            link.textureBytes -= recycle->second.bytes;
+            link.textureAge.pop_front();
+            link.textureSlots.erase(recycle);
         }
-        if (!ok && d3dTexPtr)
-        {
-            ok = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(d3dTexPtr), width, height, format, outW, outH, decoded->rgba.data());
-        }
+        const auto age = link.textureAge.insert(link.textureAge.end(), key);
+        link.textureSlots.emplace(key, Connection::TextureSlot{ slot, serial, pixelBytes, age });
+        link.textureBytes += pixelBytes;
 
-        if (!ok)
-        {
-            textureCache.emplace(key, CachedTexture{ {}, now });
-            return {};
-        }
-
-        decoded->id = ++nextTextureId;
-        cachedTextureBytes += outBytes;
-        textureCache.emplace(key, CachedTexture{ decoded, now });
-        reportedTextureCount.store(textureCache.size(), std::memory_order_relaxed);
-        reportedTextureBytes.store(cachedTextureBytes, std::memory_order_relaxed);
-        return decoded;
+        // The game's G-buffer albedo is used directly by deferred_lighting, so no sRGB decode here.
+        const Protocol::TextureRecord record{ slot, outW, outH, 0u };
+        std::memcpy(dst, &record, sizeof(record));
+        bytes += needed;
+        return slot;
     }
 
     bool LooksNonDiffuseName(const char* name)
@@ -1824,7 +1839,11 @@ namespace
             link.acknowledged = 0;
             link.sent.reset();
             link.resident.clear();
-            link.sentTextures.clear();
+            link.textureSlots.clear();
+            link.textureAge.clear();
+            link.failedTextures.clear();
+            link.textureBytes = 0;
+            link.nextTextureRetry = 0;
             link.deferred.clear();
             link.moreToSend = false;
             link.reported = false;
@@ -1862,11 +1881,15 @@ namespace
         {
             return entry.second.requiredBytes <= freeBytes;
         });
-        if (snapshot == link.sent && !link.moreToSend && !canRetry)
+        const auto now = GetTickCount64();
+        const bool retryTexture = link.nextTextureRetry && now >= link.nextTextureRetry;
+        if (snapshot == link.sent && !link.moreToSend && !canRetry && !retryTexture)
             return;
 
         const auto serial = shared.Serial + 1;
-        const auto now = GetTickCount64();
+        if (retryTexture)
+            std::erase_if(link.failedTextures, [now](const auto& entry) { return entry.second <= now; });
+        link.nextTextureRetry = 0;
         uint32_t decodeBudget = 32;
         std::unordered_set<uint64_t> used;
         used.reserve(link.resident.size() + 256);
@@ -1937,49 +1960,19 @@ namespace
                         bytes += sizeof(record) + vertices;
                     }
                 }
-                uint32_t diffuseTexId = 0;
-                const uintptr_t grcTex = instance.overrideTexture ? instance.overrideTexture : mesh.grcTexture;
-                if (grcTex)
+                uint32_t diffuseSlot = 0;
+                if (!mesh.uvs.empty())
                 {
-                    const uint32_t beforeBudget = decodeBudget;
-                    const auto decoded = DecodeGrcTextureRenderThread(grcTex, now, decodeBudget);
-                    if (decoded && decoded->id != 0)
-                    {
-                        if (link.sentTextures.contains(decoded->id))
-                        {
-                            diffuseTexId = decoded->id;
-                        }
-                        else
-                        {
-                            const size_t needed = sizeof(Protocol::TextureRecord) + decoded->rgba.size();
-                            if (needed <= Protocol::TextureCapacity - texBytes)
-                            {
-                                // GTA IV's G-buffer albedo (s0) is used directly in deferred_lighting without sRGB-to-linear decode
-                                const Protocol::TextureRecord rec{ decoded->id, decoded->width, decoded->height, 0u };
-                                auto* dst = shared.TextureData + texBytes;
-                                std::memcpy(dst, &rec, sizeof(rec));
-                                std::memcpy(dst + sizeof(rec), decoded->rgba.data(), decoded->rgba.size());
-                                texBytes += needed;
-                                link.sentTextures.insert(decoded->id);
-                                diffuseTexId = decoded->id;
-                            }
-                            else
-                            {
-                                link.moreToSend = true;
-                            }
-                        }
-                    }
-                    else if (beforeBudget == 0)
-                    {
-                        link.moreToSend = true;
-                    }
+                    diffuseSlot = PublishTexture(instance.overrideTexture, serial, now, decodeBudget, texBytes);
+                    if (!diffuseSlot && mesh.grcTexture != instance.overrideTexture)
+                        diffuseSlot = PublishTexture(mesh.grcTexture, serial, now, decodeBudget, texBytes);
                 }
                 used.insert(meshId);
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
                 out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
-                out.DiffuseTextureId = diffuseTexId;
+                out.DiffuseTextureSlot = diffuseSlot;
                 out.Reserved = 0;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
@@ -1990,6 +1983,8 @@ namespace
         shared.Serial = serial;
         link.sent = std::move(snapshot);
         link.resident = std::move(used);
+        reportedTextureCount.store(link.textureSlots.size(), std::memory_order_relaxed);
+        reportedTextureBytes.store(link.textureBytes, std::memory_order_relaxed);
     }
 
     struct SceneInit

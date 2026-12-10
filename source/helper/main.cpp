@@ -2163,7 +2163,10 @@ namespace
             if (runRtReflections)
             {
                 device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
-                auto glass = rayTracingScene.HasStorefronts() ? device.Texture(T::RtGlassReflection) : nullptr;
+                const auto* rtFrame = rayTracingScene.Frame();
+                const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
+                    rayTracingScene.HasStorefronts();
+                auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
                 if (glass)
                     device.Transition(cmd, true, { T::RtGlassReflection });
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, rayTracingScene,
