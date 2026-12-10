@@ -14,7 +14,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
      dcl_texcoord6 v4.xyz
      dcl vPos.xy
      dcl_texcoord9 v9
-+    dcl_2d s12 // FusionFix DXR storefront reflection
++    dcl_2d s8 // FusionFix DXR storefront reflection
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
@@ -39,11 +39,11 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
 +        max r29.x, r29_abs.x, r29_abs.y
 +        if_lt r29.x, c174.x
 +          mov r28.zw, c174.w
-+          texldl r28, r28, s12
++          texldl r28, r28, s8
 +          if_gt r28.w, c174.w
 +            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
 +            mov r30, c174.w
-+            texldl r30, r30, s12
++            texldl r30, r30, s8
 +            add r30, r30, -c169
 +            dp4 r30.x, r30, r30
 +            if_eq r30.x, c174.w
@@ -79,7 +79,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
      dcl_texcoord6 v4.xyz
      dcl vPos.xy
      dcl_texcoord9 v9
-+    dcl_2d s12 // FusionFix DXR storefront reflection
++    dcl_2d s8 // FusionFix DXR storefront reflection
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
@@ -104,11 +104,11 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
 +        max r29.x, r29_abs.x, r29_abs.y
 +        if_lt r29.x, c174.x
 +          mov r28.zw, c174.w
-+          texldl r28, r28, s12
++          texldl r28, r28, s8
 +          if_gt r28.w, c174.w
 +            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
 +            mov r30, c174.w
-+            texldl r30, r30, s12
++            texldl r30, r30, s8
 +            add r30, r30, -c169
 +            dp4 r30.x, r30, r30
 +            if_eq r30.x, c174.w
@@ -144,7 +144,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
      dcl_texcoord6 v4.xyz
      dcl vPos.xy
      dcl_texcoord9 v9
-+    dcl_2d s12 // FusionFix DXR storefront reflection
++    dcl_2d s8 // FusionFix DXR storefront reflection
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
@@ -169,11 +169,11 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
 +        max r29.x, r29_abs.x, r29_abs.y
 +        if_lt r29.x, c174.x
 +          mov r28.zw, c174.w
-+          texldl r28, r28, s12
++          texldl r28, r28, s8
 +          if_gt r28.w, c174.w
 +            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
 +            mov r30, c174.w
-+            texldl r30, r30, s12
++            texldl r30, r30, s8
 +            add r30, r30, -c169
 +            dp4 r30.x, r30, r30
 +            if_eq r30.x, c174.w
@@ -209,7 +209,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
      dcl_texcoord6 v4.xyz
      dcl vPos.xy
      dcl_texcoord9 v9
-+    dcl_2d s12 // FusionFix DXR storefront reflection
++    dcl_2d s8 // FusionFix DXR storefront reflection
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
@@ -234,11 +234,11 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
 +        max r29.x, r29_abs.x, r29_abs.y
 +        if_lt r29.x, c174.x
 +          mov r28.zw, c174.w
-+          texldl r28, r28, s12
++          texldl r28, r28, s8
 +          if_gt r28.w, c174.w
 +            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
 +            mov r30, c174.w
-+            texldl r30, r30, s12
++            texldl r30, r30, s8
 +            add r30, r30, -c169
 +            dp4 r30.x, r30, r30
 +            if_eq r30.x, c174.w

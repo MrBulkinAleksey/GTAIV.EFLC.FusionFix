@@ -3248,6 +3248,8 @@ public:
 
     // c169-c173 in zzz_dxr_storefronts.patch: frame stamp, previous clip X/Y/W, jitter/blend/near plane.
     static constexpr DWORD kStorefrontReflectionRegister = 169;
+    // Lighting releases s8 before glass, while forward draws can bind their depth texture to s12.
+    static constexpr DWORD kStorefrontReflectionSampler = 8;
 
     static void SetStorefrontReflectionConstants(IDirect3DDevice9* device, DWORD reg, const float* data, UINT count)
     {
@@ -3277,7 +3279,7 @@ public:
             { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, R.fRTGlassBlend, previous.Near }
         };
         SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 5);
-        BindSampler(device, 12, R.RTGlassReflectionTex->mD3DTexture, D3DTEXF_POINT);
+        BindSampler(device, kStorefrontReflectionSampler, R.RTGlassReflectionTex->mD3DTexture, D3DTEXF_POINT);
         R.bRTGlassBound = true;
     }
 
@@ -3288,7 +3290,7 @@ public:
             return;
         const float disabled[4] = {};
         SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister + 4, disabled, 1);
-        SetTextureBoth(device, 12, nullptr);
+        SetTextureBoth(device, kStorefrontReflectionSampler, nullptr);
         R.bRTGlassBound = false;
     }
 
