@@ -774,9 +774,10 @@ void Trace(uint3 id : SV_DispatchThreadID)
         }
         else
         {
-            // Sky miss
-            radiance = SkyRadiance(reflDir);
-            hitDist = maxRayDistance;
+            // Sky miss: leave hitDist = -1 so Filter encodes a signed sky-miss (-depth) and deferred_lighting
+            // reveals the game's real REFLECTION_MAP_COLOUR (Physical Sky + Volumetric Clouds + sun/moon/stars).
+            hitDist = -1.0;
+            radiance = 0.0;
         }
     }
 
@@ -1028,9 +1029,15 @@ void Filter(uint3 id : SV_DispatchThreadID)
     const uint2 coord = id.xy;
     const float4 centre = parity == 0u ? reflectionHistoryB[coord] : reflectionHistoryA[coord];
     const float depthC = reflectionRaw[coord].a;
-    if (depthC <= 0.0 || centre.a <= 0.08)
+    if (depthC <= 0.0)
     {
         outputReflection[coord] = 0.0;
+        return;
+    }
+    if (centre.a <= 0.08)
+    {
+        // Negative alpha encodes a traced sky miss at depthC (distinct from 0 = untraced/disoccluded).
+        outputReflection[coord] = float4(0.0, 0.0, 0.0, -depthC);
         return;
     }
 

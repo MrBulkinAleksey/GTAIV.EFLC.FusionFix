@@ -1054,7 +1054,8 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
     bool checkDepth = true;
     float2 source = TemporalHistoryUV(uv, C, checkDepth);
     float3 raySum = 0.0;
-    float rayWeight = 0.0;
+    float hitWeight = 0.0;
+    float coveredWeight = 0.0;
     float2 invSize = vec2RayReflectionInvSize;
     float2 maxTexel = (1.0 / invSize) - 1.0;
 
@@ -1074,16 +1075,21 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
             float2 corner = corners[j];
             float2 tap = min(oldBase + corner, maxTexel);
             float4 s = tex2Dlod(RayReflectionsTex, float4((tap + 0.5) * invSize, 0, 0));
+            float sDepth = abs(s.a);
             float2 w = lerp(1.0 - oldF, oldF, corner);
-            float dw = checkDepth ? saturate(1.0 - abs(s.a - old.w) / tol) : 1.0;
-            float weight = s.a > 0.0 ? w.x * w.y * dw : 0.0;
-            raySum += s.rgb * weight;
-            rayWeight += weight;
+            float dw = checkDepth ? saturate(1.0 - abs(sDepth - old.w) / tol) : 1.0;
+            float weight = sDepth > 0.0 ? w.x * w.y * dw : 0.0;
+            if (s.a > 0.0)
+            {
+                raySum += s.rgb * weight;
+                hitWeight += weight;
+            }
+            coveredWeight += weight;
         }
     }
 
     // Disocclusion fallback: search expanding rings for nearest valid DXR texels at matching depth.
-    if (rayWeight <= 0.0)
+    if (coveredWeight <= 0.0)
     {
         float2 centre = clamp(source, invSize, 1.0 - invSize);
         static const float2 dirs[8] =
@@ -1095,7 +1101,7 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
         float anyCount = 0.0;
         float radius = 4.0;
         [loop]
-        for (int ring = 1; ring <= 6 && rayWeight <= 0.0; ++ring)
+        for (int ring = 1; ring <= 6 && coveredWeight <= 0.0; ++ring)
         {
             float tol = max(0.15, old.w * 0.04 * (float)ring);
             [unroll]
@@ -1105,28 +1111,31 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
                 if (any(tapUV <= 0.0) || any(tapUV >= 1.0))
                     continue;
                 float4 s = tex2Dlod(RayReflectionsTex, float4(tapUV, 0, 0));
-                if (s.a <= 0.0)
+                float sDepth = abs(s.a);
+                if (sDepth <= 0.0)
                     continue;
-                float w = saturate(1.0 - abs(s.a - old.w) / tol);
-                raySum += s.rgb * w;
-                rayWeight += w;
-                anySum += s.rgb;
-                anyCount += 1.0;
+                float w = saturate(1.0 - abs(sDepth - old.w) / tol);
+                if (s.a > 0.0)
+                {
+                    raySum += s.rgb * w;
+                    hitWeight += w;
+                    anySum += s.rgb;
+                    anyCount += 1.0;
+                }
+                coveredWeight += w;
             }
             radius *= 2.0;
         }
-        if (rayWeight > 0.0)
-        {
-            raySum /= rayWeight;
-            rayWeight = 1.0;
-        }
-        else if (anyCount > 0.0)
+        if (coveredWeight <= 0.0 && anyCount > 0.0)
         {
             raySum = (anySum / anyCount) * 0.6;
-            rayWeight = 1.0;
+            hitWeight = 1.0;
+            coveredWeight = 1.0;
         }
     }
-    return rayWeight > 0.0 ? float4(raySum / rayWeight, saturate(rayWeight)) : 0.0;
+    return coveredWeight > 0.0 && hitWeight > 0.0
+        ? float4(raySum / hitWeight, saturate(hitWeight / coveredWeight))
+        : 0.0;
 }
 
 // The reflection from SSRTrace_PS's hit in SSRResultTex, DXR reflections in RayReflectionsTex
@@ -1165,7 +1174,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         }
     }
     [branch]
-    if (dxrCovered <= 0.01 && max(fFallback, fNeighbourFill) > 0.0 && r.a < 1.0)
+    if (fUseRayReflections <= 0.5 && dxrCovered <= 0.01 && max(fFallback, fNeighbourFill) > 0.0 && r.a < 1.0)
     {
         float4 fallback = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
         float fill = fallback.a * (1.0 - r.a) * saturate(1.0 - r.a / kFallbackBelow);
