@@ -11,7 +11,7 @@ namespace RayTracingSceneProtocol
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
-    constexpr uint32_t MaxNewMeshes = 32;
+    constexpr uint32_t MaxNewMeshes = 96;
     constexpr uint32_t MaxLights = 256;
     constexpr uint32_t MaxTextureSide = 64;
 
@@ -24,6 +24,8 @@ namespace RayTracingSceneProtocol
     {
         constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
         constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
+        constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
+        constexpr uint32_t VertexUpdate = 1u << 3; // payload has Vertices * float3 positions only (no indices/UVs) to refit existing Dynamic BLAS
     }
 
     // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.

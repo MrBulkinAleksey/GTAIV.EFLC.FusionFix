@@ -124,6 +124,14 @@ namespace DxrScene
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
             std::vector<uint32_t> uvs;     // 3 packed half2 uint32 per triangle
             uint32_t triangleOffset = 0;
+            bool dynamic = false;
+            bool cutout = false;
+            uint32_t vertices = 0;
+            uint32_t indices = 0;
+            std::vector<uint32_t> indexData;
+            ComPtr<ID3D12Resource> vertexBuffer;
+            ComPtr<ID3D12Resource> indexBuffer;
+            uint64_t updateScratchBytes = 0;
         };
         struct TextureEntry
         {
@@ -317,6 +325,7 @@ namespace DxrScene
             const auto indexBytes = uint64_t(mesh.Indices) * sizeof(uint32_t);
             const bool hasUvs = (mesh.Flags & Protocol::GeometryFlags::HasUvs) != 0;
             const bool cutout = (mesh.Flags & Protocol::GeometryFlags::Cutout) != 0;
+            const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
             geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
             geometry.Flags = cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
@@ -327,7 +336,10 @@ namespace DxrScene
             geometry.Triangles.IndexCount = mesh.Indices;
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
             build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-            build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            build.Inputs.Flags = dynamic
+                ? (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
+                : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
             build.Inputs.NumDescs = 1;
             build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             build.Inputs.pGeometryDescs = &geometry;
@@ -380,8 +392,26 @@ namespace DxrScene
             Check(upload->Map(0, &noRead, &mapped), "could not map geometry upload");
             std::memcpy(mapped, data, vertexBytes + indexBytes);
             upload->Unmap(0, nullptr);
-            geometry.Triangles.VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
-            geometry.Triangles.IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
+            ComPtr<ID3D12Resource> persistentVb;
+            ComPtr<ID3D12Resource> persistentIb;
+            std::vector<uint32_t> savedIndices;
+            if (dynamic)
+            {
+                persistentVb = Buffer(vertexBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                persistentIb = Buffer(indexBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                list->CopyBufferRegion(persistentVb.Get(), 0, upload.Get(), 0, vertexBytes);
+                list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), vertexBytes, indexBytes);
+                Transition(persistentVb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                geometry.Triangles.VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
+                geometry.Triangles.IndexBuffer = persistentIb->GetGPUVirtualAddress();
+                savedIndices.assign(idx, idx + mesh.Indices);
+            }
+            else
+            {
+                geometry.Triangles.VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
+                geometry.Triangles.IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
+            }
 
             auto scratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
@@ -390,9 +420,81 @@ namespace DxrScene
             list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
             staging.push_back(std::move(upload));
             staging.push_back(std::move(scratch));
-            bottoms.emplace(mesh.Id, Bottom{ std::move(result), bytes, std::move(normals), std::move(uvs), 0 });
+            Bottom entry{};
+            entry.result = std::move(result);
+            entry.bytes = bytes;
+            entry.normals = std::move(normals);
+            entry.uvs = std::move(uvs);
+            entry.dynamic = dynamic;
+            entry.cutout = cutout;
+            entry.vertices = mesh.Vertices;
+            entry.indices = mesh.Indices;
+            entry.indexData = std::move(savedIndices);
+            entry.vertexBuffer = std::move(persistentVb);
+            entry.indexBuffer = std::move(persistentIb);
+            entry.updateScratchBytes = (std::max)(sizes.UpdateScratchDataSizeInBytes, UINT64(256));
+            bottoms.emplace(mesh.Id, std::move(entry));
             residentBytes += bytes;
             return 0;
+        }
+
+        void UpdateBottom(Bottom& bottom, const float* verts)
+        {
+            constexpr UINT PositionSize = 3 * sizeof(float);
+            const auto vertexBytes = uint64_t(bottom.vertices) * PositionSize;
+            auto upload = Buffer(vertexBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(upload->Map(0, &noRead, &mapped), "could not map dynamic vertex update");
+            std::memcpy(mapped, verts, vertexBytes);
+            upload->Unmap(0, nullptr);
+            Transition(bottom.vertexBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyBufferRegion(bottom.vertexBuffer.Get(), 0, upload.Get(), 0, vertexBytes);
+            Transition(bottom.vertexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            const uint32_t triCount = bottom.indices / 3;
+            for (uint32_t t = 0; t < triCount; ++t)
+            {
+                const uint32_t i0 = bottom.indexData[t * 3 + 0];
+                const uint32_t i1 = bottom.indexData[t * 3 + 1];
+                const uint32_t i2 = bottom.indexData[t * 3 + 2];
+                if (i0 < bottom.vertices && i1 < bottom.vertices && i2 < bottom.vertices)
+                {
+                    const float* p0 = verts + i0 * 3;
+                    const float* p1 = verts + i1 * 3;
+                    const float* p2 = verts + i2 * 3;
+                    const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                    const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                    bottom.normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                }
+            }
+
+            D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+            geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            geometry.Flags = bottom.cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            geometry.Triangles.VertexCount = bottom.vertices;
+            geometry.Triangles.VertexBuffer.StartAddress = bottom.vertexBuffer->GetGPUVirtualAddress();
+            geometry.Triangles.VertexBuffer.StrideInBytes = PositionSize;
+            geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+            geometry.Triangles.IndexCount = bottom.indices;
+            geometry.Triangles.IndexBuffer = bottom.indexBuffer->GetGPUVirtualAddress();
+
+            auto scratch = Buffer(bottom.updateScratchBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+            build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            build.Inputs.NumDescs = 1;
+            build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            build.Inputs.pGeometryDescs = &geometry;
+            build.SourceAccelerationStructureData = bottom.result->GetGPUVirtualAddress();
+            build.DestAccelerationStructureData = bottom.result->GetGPUVirtualAddress();
+            build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+            list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+            staging.push_back(std::move(upload));
+            staging.push_back(std::move(scratch));
         }
 
         uint32_t Build()
@@ -428,6 +530,7 @@ namespace DxrScene
 
             size_t offset = 0;
             uint32_t newBottoms = 0;
+            std::vector<Bottom*> updatedBottoms;
             shared->RejectedCount = 0;
             while (offset < shared->GeometryBytes)
             {
@@ -436,11 +539,23 @@ namespace DxrScene
                 if (shared->GeometryBytes - offset < sizeof(mesh))
                     throw std::runtime_error("truncated scene mesh header");
                 std::memcpy(&mesh, data, sizeof(mesh));
-                const uint64_t uvBytes = (mesh.Flags & Protocol::GeometryFlags::HasUvs) ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
-                const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + uint64_t(mesh.Indices) * sizeof(uint32_t) + uvBytes;
-                if (!mesh.Vertices || !mesh.Indices || mesh.Indices % 3 || bytes > shared->GeometryBytes - offset)
+                const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
+                const uint64_t uvBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasUvs))
+                    ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
+                const uint64_t indexBytes = isVertexUpdate ? 0 : uint64_t(mesh.Indices) * sizeof(uint32_t);
+                const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes;
+                if (!mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - offset)
                     throw std::runtime_error("invalid scene mesh counts");
-                if (used.contains(mesh.Id) && !bottoms.contains(mesh.Id))
+                if (isVertexUpdate)
+                {
+                    if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
+                        it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
+                    {
+                        UpdateBottom(it->second, reinterpret_cast<const float*>(data + sizeof(mesh)));
+                        updatedBottoms.push_back(&it->second);
+                    }
+                }
+                else if (used.contains(mesh.Id) && !bottoms.contains(mesh.Id))
                 {
                     if (const auto needed = BuildBottom(mesh, data + sizeof(mesh)))
                     {
@@ -453,7 +568,7 @@ namespace DxrScene
                 }
                 offset += bytes;
             }
-            if (newBottoms)
+            if (newBottoms || !updatedBottoms.empty())
                 Barrier(nullptr);
 
             // Rebuild the compacted triangle-normal and UV buffers whenever the set of resident meshes changed
@@ -508,6 +623,45 @@ namespace DxrScene
                     staging.push_back(std::move(uploadUvs));
                 }
                 normalWords = static_cast<uint32_t>(totalTris);
+            }
+            else if (!updatedBottoms.empty() && normalBuffer)
+            {
+                uint64_t patchBytes = 0;
+                for (const auto* b : updatedBottoms)
+                    patchBytes += b->normals.size() * sizeof(uint32_t);
+                if (patchBytes > 0)
+                {
+                    auto uploadNormals = Buffer(patchBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    void* nMapped = nullptr;
+                    const D3D12_RANGE noRead{ 0, 0 };
+                    Check(uploadNormals->Map(0, &noRead, &nMapped), "could not map updated normal upload");
+                    auto* dst = static_cast<uint8_t*>(nMapped);
+                    uint64_t cursor = 0;
+                    for (const auto* b : updatedBottoms)
+                    {
+                        const uint64_t bBytes = b->normals.size() * sizeof(uint32_t);
+                        if (bBytes)
+                        {
+                            std::memcpy(dst + cursor, b->normals.data(), bBytes);
+                            cursor += bBytes;
+                        }
+                    }
+                    uploadNormals->Unmap(0, nullptr);
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    cursor = 0;
+                    for (const auto* b : updatedBottoms)
+                    {
+                        const uint64_t bBytes = b->normals.size() * sizeof(uint32_t);
+                        if (bBytes)
+                        {
+                            list->CopyBufferRegion(normalBuffer.Get(), uint64_t(b->triangleOffset) * sizeof(uint32_t),
+                                uploadNormals.Get(), cursor, bBytes);
+                            cursor += bBytes;
+                        }
+                    }
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    staging.push_back(std::move(uploadNormals));
+                }
             }
 
             void* mapped = nullptr;
@@ -569,7 +723,7 @@ namespace DxrScene
                 Barrier(top.Get());
             }
             Check(list->Close(), "could not close scene build");
-            if (placed || newBottoms || evicted || shared->TextureBytes > 0)
+            if (placed || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);

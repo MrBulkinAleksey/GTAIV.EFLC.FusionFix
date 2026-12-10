@@ -34,12 +34,19 @@ namespace
         std::vector<uint8_t> rgba; // width * height * 4
     };
 
+    struct SkinVertex
+    {
+        uint8_t weights[4];
+        uint8_t bones[4]; // resolved crSkeleton bone indices
+    };
+
     struct Mesh
     {
         uint64_t id = 0;
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
+        std::vector<SkinVertex> skin; // empty if unskinned
         uint32_t albedoRgb8 = 0x00787878u;
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
         bool cutout = false;
@@ -48,13 +55,16 @@ namespace
     struct Instance
     {
         std::shared_ptr<const Mesh> mesh;
+        std::shared_ptr<const std::vector<std::array<float, 3>>> posedPositions; // non-null for live-skinned peds
+        uint64_t dynamicMeshId = 0;
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
         uint32_t flags = 0;
         uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
 
         bool operator==(const Instance& other) const
         {
-            return mesh == other.mesh && flags == other.flags && colorRgb8 == other.colorRgb8 &&
+            return mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
+                posedPositions == other.posedPositions && flags == other.flags && colorRgb8 == other.colorRgb8 &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
     };
@@ -100,6 +110,26 @@ namespace
 
     // Pointer to g_DwdStore (CPool<pgDictionary<rmcDrawable>*>**), resolved at init from RenderPed.
     uintptr_t pDwdStoreGlobal = 0;
+
+    struct DynamicMeshKey
+    {
+        uintptr_t entity;
+        uint64_t baseMeshId;
+        bool operator==(const DynamicMeshKey&) const = default;
+    };
+    struct DynamicMeshKeyHash
+    {
+        size_t operator()(const DynamicMeshKey& k) const
+        {
+            return (k.entity * 2654435761u) ^ size_t(k.baseMeshId * 11400714819323198485ull);
+        }
+    };
+    struct DynamicMeshEntry
+    {
+        uint64_t id;
+        uint64_t lastUsed;
+    };
+    std::unordered_map<DynamicMeshKey, DynamicMeshEntry, DynamicMeshKeyHash> pedDynamicIds;
 
     struct Connection
     {
@@ -623,8 +653,13 @@ namespace
         uint16_t positionOffset;
         uint16_t colorOffset;
         uint16_t uvOffset;
+        uint16_t weightOffset;
+        uint16_t indexOffset;
+        uint16_t boneMapCount;
+        uintptr_t boneMap;
         uint8_t uvType; // 0: none, 1: float2, 2: float16_2
         bool hasColor;
+        bool hasSkinning;
         bool cutout;
         bool operator==(const MeshSource&) const = default;
 
@@ -668,6 +703,11 @@ namespace
         mesh.colorOffset = 0;
         mesh.uvType = 0;
         mesh.uvOffset = 0;
+        mesh.hasSkinning = false;
+        mesh.weightOffset = 0;
+        mesh.indexOffset = 0;
+        mesh.boneMap = 0;
+        mesh.boneMapCount = 0;
         if (!mesh.vertices || !mesh.indices || !mesh.vertexCount || !mesh.indexCount || mesh.indexCount % 3 ||
             mesh.indexCount > Read<uint32_t>(ib + 4) || mesh.stride > 256)
             return MeshStatus::Buffers;
@@ -678,13 +718,22 @@ namespace
         if (!decl)
             return MeshStatus::Layout;
         bool position = false;
+        bool hasWeights = false, hasIndices = false;
         for (unsigned i = 0; i <= MAXD3DDECLLENGTH; ++i)
         {
             D3DVERTEXELEMENT9 element;
             if (!Copy(&element, decl + 0xc + i * sizeof(element), sizeof(element)))
                 return MeshStatus::Layout;
             if (element.Stream == 0xff)
+            {
+                if (allowSkinned && hasWeights && hasIndices)
+                {
+                    mesh.hasSkinning = true;
+                    mesh.boneMap = Read<uintptr_t>(geometry + 0x38);
+                    mesh.boneMapCount = Read<uint16_t>(geometry + 0x3e);
+                }
                 return position ? MeshStatus::Ready : MeshStatus::Layout;
+            }
             if (element.Stream != 0)
                 return MeshStatus::Layout;
             if (!allowSkinned && (element.Usage == D3DDECLUSAGE_BLENDINDICES || element.Usage == D3DDECLUSAGE_BLENDWEIGHT))
@@ -694,6 +743,18 @@ namespace
             {
                 position = true;
                 mesh.positionOffset = element.Offset;
+            }
+            else if (element.Usage == D3DDECLUSAGE_BLENDWEIGHT && !element.UsageIndex &&
+                (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4N) && element.Offset + 4u <= mesh.stride)
+            {
+                hasWeights = true;
+                mesh.weightOffset = element.Offset;
+            }
+            else if (element.Usage == D3DDECLUSAGE_BLENDINDICES && !element.UsageIndex &&
+                (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4) && element.Offset + 4u <= mesh.stride)
+            {
+                hasIndices = true;
+                mesh.indexOffset = element.Offset;
             }
             else if (element.Usage == D3DDECLUSAGE_COLOR && !element.UsageIndex &&
                 element.Type == D3DDECLTYPE_D3DCOLOR && element.Offset + 4u <= mesh.stride)
@@ -730,6 +791,17 @@ namespace
         mesh->positions.resize(source.vertexCount);
         if (source.uvType)
             mesh->uvs.resize(source.vertexCount);
+        std::vector<uint16_t> boneMap;
+        if (source.hasSkinning)
+        {
+            mesh->skin.resize(source.vertexCount);
+            if (source.boneMap > 0x10000 && source.boneMapCount > 0 && source.boneMapCount <= 192)
+            {
+                boneMap.resize(source.boneMapCount);
+                if (!Copy(boneMap.data(), source.boneMap, boneMap.size() * sizeof(uint16_t)))
+                    boneMap.clear();
+            }
+        }
         const size_t last = size_t(source.vertexCount - 1) * source.stride + source.positionOffset + 12;
         if (last > UINTPTR_MAX - source.vertices)
             return {};
@@ -751,6 +823,20 @@ namespace
                 uint32_t half2 = 0;
                 if (Copy(&half2, vAddr + source.uvOffset, sizeof(half2)))
                     mesh->uvs[i] = half2;
+            }
+            if (source.hasSkinning)
+            {
+                uint8_t bw[4]{}, bi[4]{};
+                if (Copy(bw, vAddr + source.weightOffset, 4) && Copy(bi, vAddr + source.indexOffset, 4))
+                {
+                    auto& sv = mesh->skin[i];
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        sv.weights[j] = bw[j];
+                        const uint16_t mapped = (!boneMap.empty() && bi[j] < boneMap.size()) ? boneMap[bi[j]] : bi[j];
+                        sv.bones[j] = static_cast<uint8_t>(mapped < 255 ? mapped : 0);
+                    }
+                }
             }
         }
         // GTA IV stores lighting/AO (artificial, natural, AO) in vertex color rather than RGB albedo,
@@ -1175,6 +1261,98 @@ namespace
         return meshes;
     }
 
+    // Row-vector 4x3 affine skinning matrix (rows 0..2 = linear 3x3, row 3 = translation).
+    struct SkinMatrix
+    {
+        float m[4][3]{};
+    };
+
+    // Read live skinning matrices skin[b] = invBind[b] * objectMatrix[b] (row-vector convention) from CPed's crSkeleton:
+    // CPed +0x7B4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
+    // crSkeleton +0x04 -> crSkeletonData (+0x0C = m_pCumulativeInverseJoints, stride 0x40),
+    // crSkeleton +0x0C -> m_pObjectMatrices (stride 0x50), +0x10 -> boneCount.
+    bool ReadPedSkinMatrices(uintptr_t ped, std::vector<SkinMatrix>& out)
+    {
+        out.clear();
+        const auto fragInst = Read<uintptr_t>(ped + 0x7B4);
+        const auto cacheEntry = fragInst > 0x10000 ? Read<uintptr_t>(fragInst + 0x64) : 0;
+        const auto skeleton = cacheEntry > 0x10000 ? Read<uintptr_t>(cacheEntry + 0x160) : Read<uintptr_t>(ped + 0x100);
+        if (skeleton <= 0x10000)
+            return false;
+        const auto skelData = Read<uintptr_t>(skeleton + 0x04);
+        const auto objMats = Read<uintptr_t>(skeleton + 0x0C);
+        const auto boneCount = Read<uint32_t>(skeleton + 0x10);
+        if (skelData <= 0x10000 || objMats <= 0x10000 || !boneCount || boneCount > 192)
+            return false;
+        const auto invBind = Read<uintptr_t>(skelData + 0x0C);
+        if (invBind <= 0x10000)
+            return false;
+
+        out.resize(boneCount);
+        for (uint32_t b = 0; b < boneCount; ++b)
+        {
+            float a[4][4]{}, bm[4][4]{};
+            if (!Copy(a, invBind + size_t(b) * 0x40, sizeof(a)) ||
+                !Copy(bm, objMats + size_t(b) * 0x50, sizeof(bm)))
+            {
+                out.clear();
+                return false;
+            }
+            auto& dst = out[b].m;
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int c = 0; c < 3; ++c)
+                    dst[r][c] = a[r][0] * bm[0][c] + a[r][1] * bm[1][c] + a[r][2] * bm[2][c];
+            }
+            for (int c = 0; c < 3; ++c)
+                dst[3][c] = a[3][0] * bm[0][c] + a[3][1] * bm[1][c] + a[3][2] * bm[2][c] + bm[3][c];
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 3; ++c)
+                    if (!std::isfinite(dst[r][c]))
+                    {
+                        out.clear();
+                        return false;
+                    }
+        }
+        return true;
+    }
+
+    std::shared_ptr<const std::vector<std::array<float, 3>>> SkinMeshPositions(
+        const Mesh& mesh, const std::vector<SkinMatrix>& skinMats)
+    {
+        const size_t n = mesh.positions.size();
+        if (n == 0 || mesh.skin.size() != n || skinMats.empty())
+            return {};
+        auto posed = std::make_shared<std::vector<std::array<float, 3>>>(n);
+        const size_t boneCount = skinMats.size();
+        constexpr float kInv255 = 1.0f / 255.0f;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto& p = mesh.positions[i];
+            const auto& sv = mesh.skin[i];
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f, wSum = 0.0f;
+            for (int j = 0; j < 4; ++j)
+            {
+                if (!sv.weights[j])
+                    continue;
+                const size_t b = sv.bones[j];
+                if (b >= boneCount)
+                    continue;
+                const float w = float(sv.weights[j]) * kInv255;
+                const auto& m = skinMats[b].m;
+                sx += w * (p[0] * m[0][0] + p[1] * m[1][0] + p[2] * m[2][0] + m[3][0]);
+                sy += w * (p[0] * m[0][1] + p[1] * m[1][1] + p[2] * m[2][1] + m[3][1]);
+                sz += w * (p[0] * m[0][2] + p[1] * m[1][2] + p[2] * m[2][2] + m[3][2]);
+                wSum += w;
+            }
+            if (wSum > 0.01f && std::isfinite(sx) && std::isfinite(sy) && std::isfinite(sz))
+                (*posed)[i] = { sx / wSum, sy / wSum, sz / wSum };
+            else
+                (*posed)[i] = p;
+        }
+        return posed;
+    }
+
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
         std::erase_if(cache, [&](const auto& entry)
@@ -1183,6 +1361,10 @@ namespace
                 return false;
             cachedBytes -= entry.first.Bytes();
             return true;
+        });
+        std::erase_if(pedDynamicIds, [&](const auto& entry)
+        {
+            return now - entry.second.lastUsed >= UnusedLifetime;
         });
         Stats stats;
         std::vector<Candidate> candidates;
@@ -1291,6 +1473,10 @@ namespace
             if (candidate.parent && !entry->second.empty())
                 lodParents.insert(candidate.parent);
         }
+        constexpr uint32_t MaxAnimatedPeds = 16;
+        constexpr float MaxAnimatedDistSq = 60.0f * 60.0f;
+        uint32_t animatedPeds = 0;
+        std::vector<SkinMatrix> skinMats;
         for (const auto& candidate : candidates)
         {
             if (lodParents.contains(candidate.entity))
@@ -1302,6 +1488,16 @@ namespace
             const auto& meshes = isPed ? byPed.at(candidate.entity) : byModel.at(candidate.model);
             const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
                 ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
+            bool skinThisPed = false;
+            if (isPed && !meshes.empty() &&
+                (candidate.entity == playerPed || (animatedPeds < MaxAnimatedPeds && candidate.distanceSquared <= MaxAnimatedDistSq)))
+            {
+                if (ReadPedSkinMatrices(candidate.entity, skinMats))
+                {
+                    skinThisPed = true;
+                    ++animatedPeds;
+                }
+            }
             for (const auto& mesh : meshes)
             {
                 if (snapshot->instances.size() == Protocol::MaxInstances)
@@ -1310,6 +1506,19 @@ namespace
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
                 instance.colorRgb8 = vehiclePaint;
+                if (skinThisPed && !mesh->skin.empty())
+                {
+                    if (auto posed = SkinMeshPositions(*mesh, skinMats))
+                    {
+                        const DynamicMeshKey key{ candidate.entity, mesh->id };
+                        auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
+                        if (inserted)
+                            it->second.id = ++nextMeshId;
+                        it->second.lastUsed = now;
+                        instance.dynamicMeshId = it->second.id;
+                        instance.posedPositions = std::move(posed);
+                    }
+                }
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 stats.triangles += mesh->indices.size() / 3;
             }
@@ -1411,23 +1620,28 @@ namespace
             for (const auto& instance : snapshot->instances)
             {
                 const auto& mesh = *instance.mesh;
-                if (!link.resident.contains(mesh.id) && !used.contains(mesh.id))
+                const bool isDynamic = instance.dynamicMeshId != 0 && instance.posedPositions &&
+                    instance.posedPositions->size() == mesh.positions.size();
+                const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
+                const auto& posVec = isDynamic ? *instance.posedPositions : mesh.positions;
+                if (!link.resident.contains(meshId) && !used.contains(meshId))
                 {
-                    const auto deferred = link.deferred.find(mesh.id);
+                    const auto deferred = link.deferred.find(meshId);
                     if (deferred != link.deferred.end())
                     {
                         deferred->second.lastSeen = serial;
                         if (deferred->second.requiredBytes > freeBytes)
                             continue;
                     }
-                    const bool hasUvs = mesh.uvs.size() == mesh.positions.size() && !mesh.uvs.empty();
+                    const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
-                        (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u);
+                        (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
+                        (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u);
                     const Protocol::Geometry record{
-                        mesh.id, uint32_t(mesh.positions.size()), uint32_t(mesh.indices.size()),
+                        meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
                         geomFlags, 0u
                     };
-                    const size_t vertices = mesh.positions.size() * sizeof(mesh.positions.front());
+                    const size_t vertices = posVec.size() * sizeof(posVec.front());
                     const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
                     const size_t uvBytes = hasUvs ? mesh.uvs.size() * sizeof(uint32_t) : 0;
                     if (newMeshes == Protocol::MaxNewMeshes || sizeof(record) + vertices + indices + uvBytes > Protocol::GeometryCapacity - bytes)
@@ -1442,12 +1656,27 @@ namespace
                     }
                     auto* data = shared.GeometryData + bytes;
                     std::memcpy(data, &record, sizeof(record));
-                    std::memcpy(data + sizeof(record), mesh.positions.data(), vertices);
+                    std::memcpy(data + sizeof(record), posVec.data(), vertices);
                     std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
                     if (hasUvs)
                         std::memcpy(data + sizeof(record) + vertices + indices, mesh.uvs.data(), uvBytes);
                     bytes += sizeof(record) + vertices + indices + uvBytes;
                     ++newMeshes;
+                }
+                else if (isDynamic && !used.contains(meshId))
+                {
+                    const Protocol::Geometry record{
+                        meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
+                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate, 0u
+                    };
+                    const size_t vertices = posVec.size() * sizeof(posVec.front());
+                    if (sizeof(record) + vertices <= Protocol::GeometryCapacity - bytes)
+                    {
+                        auto* data = shared.GeometryData + bytes;
+                        std::memcpy(data, &record, sizeof(record));
+                        std::memcpy(data + sizeof(record), posVec.data(), vertices);
+                        bytes += sizeof(record) + vertices;
+                    }
                 }
                 uint32_t diffuseTexId = 0;
                 if (mesh.grcTexture)
@@ -1485,9 +1714,9 @@ namespace
                         link.moreToSend = true;
                     }
                 }
-                used.insert(mesh.id);
+                used.insert(meshId);
                 auto& out = shared.Instances[instances++];
-                out.Id = mesh.id;
+                out.Id = meshId;
                 out.Flags = instance.flags;
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureId = diffuseTexId;
@@ -1609,6 +1838,7 @@ namespace
                         published.store({});
                         cache.clear();
                         wheelCache.clear();
+                        pedDynamicIds.clear();
                         cachedBytes = 0;
                         return;
                     }
