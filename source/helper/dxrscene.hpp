@@ -34,9 +34,6 @@ namespace DxrScene
     {
     public:
         static constexpr uint64_t TextureTableBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
-        static constexpr uint32_t StandardTexturePoolBytes = Protocol::StandardTextureSlots * Protocol::StandardTextureSlotBytes;
-        static constexpr uint32_t MaxTexturePoolBytes = StandardTexturePoolBytes +
-            Protocol::DetailedTextureSlots * Protocol::DetailedTextureSlotBytes;
 
         ~Scene()
         {
@@ -86,10 +83,10 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
-                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS (%.1f MiB storefronts), %u instances skipped by budget",
+                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, rejectedMeshes,
-                        residentTextures, residentTextureBytes / 1048576.0, residentBytes / 1048576.0, residentStorefrontBytes / 1048576.0,
-                        shared->SkippedByBudget);
+                        residentTextures, residentTextureBytes / 1048576.0, texturePoolBytes / 1048576.0,
+                        residentBytes / 1048576.0, blasBudgetMiB, residentStorefrontBytes / 1048576.0, shared->SkippedByBudget);
                 }
             }
             catch (const std::exception& failure)
@@ -114,7 +111,7 @@ namespace DxrScene
         uint32_t PlacedInstances() const { return placedInstances; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
-        uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + MaxTexturePoolBytes) / 4); }
+        uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
         const Protocol::FrameData* Frame() const
         {
             return shared && shared->Signature == Protocol::Magic ? &shared->Frame : nullptr;
@@ -150,6 +147,7 @@ namespace DxrScene
         uint64_t nextLog = 0;
         uint64_t residentBytes = 0;
         uint64_t residentStorefrontBytes = 0;
+        uint32_t blasBudgetMiB = Protocol::DefaultBlasBudgetMiB;
         uint32_t placedInstances = 0;
         uint32_t placedStorefronts = 0;
         uint32_t rejectedMeshes = 0;
@@ -158,10 +156,12 @@ namespace DxrScene
         std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
         uint32_t residentTextures = 0;
         uint64_t residentTextureBytes = 0;
+        uint32_t standardTexturePoolBytes = 0;
+        uint32_t texturePoolBytes = 0;
         std::vector<ComPtr<ID3D12Resource>> staging;
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
         ComPtr<ID3D12Resource> normalBuffer, uvBuffer, metaBuffer, texturePool;
-        ComPtr<ID3D12Resource> dynamicUpload, dynamicScratch, normalPatchUpload;
+        ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
         uint64_t normalCapacityBytes = 0;
         uint64_t dynamicUploadCapacity = 0;
         uint64_t dynamicScratchCapacity = 0;
@@ -247,7 +247,10 @@ namespace DxrScene
             instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-            texturePool = Buffer(TextureTableBytes + MaxTexturePoolBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+            blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
+            standardTexturePoolBytes = Protocol::TextureSlots(blasBudgetMiB, false) * Protocol::StandardTextureSlotBytes;
+            texturePoolBytes = standardTexturePoolBytes + Protocol::TextureSlots(blasBudgetMiB, true) * Protocol::DetailedTextureSlotBytes;
+            texturePool = Buffer(TextureTableBytes + texturePoolBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             return true;
         }
 
@@ -292,17 +295,19 @@ namespace DxrScene
                 if (!record.Slot || record.Slot > Protocol::MaxTextureSlots)
                     break;
                 const bool detailed = record.Slot > Protocol::StandardTextureSlots;
+                const uint32_t index = record.Slot - 1;
+                const uint32_t tierIndex = detailed ? index - Protocol::StandardTextureSlots : index;
                 const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
-                if (!record.Width || !record.Height || record.Width > maxSide || record.Height > maxSide)
+                if (tierIndex >= Protocol::TextureSlots(blasBudgetMiB, detailed) ||
+                    !record.Width || !record.Height || record.Width > maxSide || record.Height > maxSide)
                     break;
                 const uint32_t pixelBytes = record.Width * record.Height * 4;
                 if (pixelBytes > shared->TextureBytes - pixelsOffset)
                     break;
 
-                const uint32_t index = record.Slot - 1;
                 const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) + (detailed
-                    ? StandardTexturePoolBytes + (index - Protocol::StandardTextureSlots) * Protocol::DetailedTextureSlotBytes
-                    : index * Protocol::StandardTextureSlotBytes);
+                    ? standardTexturePoolBytes + tierIndex * Protocol::DetailedTextureSlotBytes
+                    : tierIndex * Protocol::StandardTextureSlotBytes);
                 if (!textureSizes[index])
                     ++residentTextures;
                 residentTextureBytes -= textureSizes[index];
@@ -359,14 +364,20 @@ namespace DxrScene
             requiredBytes = UINT32_MAX;
             if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
                 return false;
-            constexpr uint64_t alignMask = Protocol::BlasAlignment - 1;
-            const auto bytes = (sizes.ResultDataMaxSizeInBytes + alignMask) & ~alignMask;
-            const uint64_t limit = storefront ? Protocol::StorefrontBlasBudgetBytes : Protocol::WorldBlasBudgetBytes;
+            const auto allocationBytes = [](uint64_t size)
+            {
+                constexpr uint64_t alignMask = Protocol::BlasAlignment - 1;
+                return (size + alignMask) & ~alignMask;
+            };
+            const auto bytes = allocationBytes(sizes.ResultDataMaxSizeInBytes) +
+                (dynamic ? allocationBytes(vertexBytes) + allocationBytes(indexBytes) : 0u);
+            const uint32_t worldBudget = (blasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
+            const uint64_t limit = storefront ? Protocol::StorefrontBlasBudgetBytes : worldBudget;
             const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
             if (bytes > limit)
                 return false;
             requiredBytes = static_cast<uint32_t>(bytes);
-            if (bytes > limit - taken)
+            if (taken > limit - bytes)
                 return false;
 
             // Compute packed object-space geometric normals and per-triangle half2 UVs
@@ -429,13 +440,20 @@ namespace DxrScene
                 geometry.Triangles.IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
             }
 
-            auto scratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const uint64_t scratchCapacity = bottomScratch ? bottomScratch->GetDesc().Width : 0;
+            if (sizes.ScratchDataSizeInBytes > scratchCapacity)
+            {
+                if (bottomScratch)
+                    staging.push_back(std::move(bottomScratch));
+                bottomScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, scratchCapacity * 2),
+                    false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
             auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
             build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
-            build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+            build.ScratchAccelerationStructureData = bottomScratch->GetGPUVirtualAddress();
             list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+            Barrier(bottomScratch.Get());
             staging.push_back(std::move(upload));
-            staging.push_back(std::move(scratch));
             Bottom entry{};
             entry.result = std::move(result);
             entry.bytes = bytes;
@@ -566,7 +584,9 @@ namespace DxrScene
             // Only scan all instances for BLAS eviction when new meshes arrived, memory is high, or periodically.
             std::unordered_set<uint64_t> used;
             bool evicted = false;
-            const bool runEviction = hasNewMeshes || residentBytes > (Protocol::BlasBudgetBytes * 3) / 4 ||
+            uint64_t retiredBytes = 0;
+            uint64_t retiredStorefrontBytes = 0;
+            const bool runEviction = hasNewMeshes || residentBytes > ((blasBudgetMiB << 20) * 3) / 4 ||
                 residentStorefrontBytes > (Protocol::StorefrontBlasBudgetBytes * 3) / 4 || (++evictCounter >= 120);
             if (runEviction)
             {
@@ -583,10 +603,11 @@ namespace DxrScene
                         continue;
                     }
                     auto& bottom = it->second;
-                    residentBytes -= bottom.bytes;
+                    retiredBytes += bottom.bytes;
                     if (bottom.storefront)
-                        residentStorefrontBytes -= bottom.bytes;
-                    // This build's fence follows earlier Evaluate calls on the direct queue.
+                        retiredStorefrontBytes += bottom.bytes;
+                    // This build's fence follows earlier Evaluate calls on the direct queue. Count
+                    // these allocations against admission for this batch while they are still alive.
                     staging.push_back(std::move(bottom.result));
                     if (bottom.dynamic)
                     {
@@ -672,6 +693,8 @@ namespace DxrScene
                 }
                 offset += bytes;
             }
+            residentBytes -= retiredBytes;
+            residentStorefrontBytes -= retiredStorefrontBytes;
             if (dynMapped)
                 dynamicUpload->Unmap(0, nullptr);
             if (newBottoms || !updatedBottoms.empty())

@@ -101,6 +101,7 @@ namespace
     std::atomic<bool> reflectionsEnabled{ false };
     std::atomic<bool> helperReady{ false };
     std::atomic<float> activeRadius{ 200.0f };
+    std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
@@ -505,7 +506,7 @@ namespace
         uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
     {
         auto& tier = detailed ? link.detailedTextures : link.standardTextures;
-        const uint32_t maxSlots = detailed ? Protocol::DetailedTextureSlots : Protocol::StandardTextureSlots;
+        const uint32_t maxSlots = Protocol::TextureSlots(blasBudgetMiB.load(std::memory_order_relaxed), detailed);
         const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
 
         if (const auto found = tier.slots.find(key); found != tier.slots.end())
@@ -2128,6 +2129,7 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
+        shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         ++shared.FrameSerial;
 
         const auto now = GetTickCount64();
@@ -2143,7 +2145,11 @@ namespace
                 costsChanged |= oldCost != result.RequiredBytes;
                 link.meshCosts.insert_or_assign(result.Id, Connection::MeshCost{ result.RequiredBytes, now });
                 if (!result.Resident)
+                {
                     link.resident.erase(result.Id);
+                    // The preceding build can defer allocations while retired BLAS still use its budget.
+                    link.moreToSend |= result.RequiredBytes != UINT32_MAX;
+                }
             }
         }
         auto snapshot = published.load();
@@ -2162,7 +2168,7 @@ namespace
         size_t texBytes = 0;
         uint32_t instances = 0;
         uint32_t newMeshes = 0;
-        uint32_t freeWorldBytes = Protocol::WorldBlasBudgetBytes;
+        uint32_t freeWorldBytes = (shared.Frame.BlasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
         uint32_t freeStorefrontBytes = Protocol::StorefrontBlasBudgetBytes;
         uint32_t skippedByBudget = 0;
         link.moreToSend = false;
@@ -2284,6 +2290,9 @@ namespace
             {
                 CIniReader ini("");
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
+                const int configuredBudget = ini.ReadInteger("REFLECTIONS", "RayTracedReflectionsBlasBudget", Protocol::DefaultBlasBudgetMiB);
+                blasBudgetMiB.store(static_cast<uint32_t>(std::clamp(configuredBudget, int(Protocol::MinBlasBudgetMiB),
+                    int(Protocol::DefaultBlasBudgetMiB))), std::memory_order_relaxed);
                 const float configured = ini.ReadFloat("REFLECTIONS", "RayTracedReflectionsRadius",
                     ini.ReadFloat("DEBUG", "RayTracingSceneRadius", 200.0f));
                 if (std::isfinite(configured))

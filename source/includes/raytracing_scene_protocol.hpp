@@ -6,16 +6,16 @@
 
 namespace RayTracingSceneProtocol
 {
-    constexpr uint32_t Magic = 0x46525438; // FRT8
-    constexpr uint32_t Version = 7;
+    constexpr uint32_t Magic = 0x46525439; // FRT9
+    constexpr uint32_t Version = 8;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
     constexpr uint32_t MaxNewMeshes = 96;
     constexpr uint32_t BlasAlignment = 64u << 10;
-    constexpr uint32_t BlasBudgetBytes = 384u << 20;
+    constexpr uint32_t MinBlasBudgetMiB = 64;
+    constexpr uint32_t DefaultBlasBudgetMiB = 384;
     constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
-    constexpr uint32_t WorldBlasBudgetBytes = BlasBudgetBytes - StorefrontBlasBudgetBytes;
     constexpr uint32_t MaxLights = 256;
     constexpr uint32_t StandardTextureSide = 64;
     constexpr uint32_t StandardTextureSlots = 4096;
@@ -25,6 +25,11 @@ namespace RayTracingSceneProtocol
     constexpr uint32_t DetailedTextureSlotBytes = DetailedTextureSide * DetailedTextureSide * 4;
     constexpr uint32_t MaxTextureSlots = StandardTextureSlots + DetailedTextureSlots;
     constexpr float StorefrontRange = 80.0f;
+
+    constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, bool detailed)
+    {
+        return (detailed ? DetailedTextureSlots : StandardTextureSlots) * blasBudgetMiB / DefaultBlasBudgetMiB;
+    }
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)
     {
@@ -132,7 +137,8 @@ namespace RayTracingSceneProtocol
         uint32_t FrameIndex;
         uint32_t Flags;           // ReflectionFlags
         uint32_t LightCount;
-        uint32_t Reserved[2];
+        uint32_t BlasBudgetMiB;   // fixed for the session, includes persistent buffers for dynamic BLAS
+        uint32_t Reserved;
         Light Lights[MaxLights];
     };
 
