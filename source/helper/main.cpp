@@ -25,6 +25,7 @@
 #include <vector>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -1868,7 +1869,7 @@ namespace
     {
         Connection connection;
         Device device;
-        DxrScene::Scene rayTracingScene;
+        std::unique_ptr<DxrScene::Scene> rayTracingScene;
         DxrReflections::Pass<Device::Frames> rayTracingReflections;
         DLSS dlss;
         FSR fsr;
@@ -1944,6 +1945,14 @@ namespace
             width = shared.Width;
             height = shared.Height;
             flags = shared.Flags;
+            const auto releaseUnusedRayTracing = [&]
+            {
+                if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
+                    rayTracingReflections.Release();
+                if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
+                    rayTracingScene.reset();
+            };
+            releaseUnusedRayTracing();
             outputWidth = shared.OutputWidth ? shared.OutputWidth : width;
             outputHeight = shared.OutputHeight ? shared.OutputHeight : height;
             Log("Configure %s at %ux%u -> %ux%u%s", shared.ConfigureBackend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height,
@@ -1981,6 +1990,7 @@ namespace
                     device.ReleaseTexture(T::RtSsr);
                     flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
                     shared.Flags = flags;
+                    releaseUnusedRayTracing();
                 }
                 else if (!device.CreateTexture(T::RtGlassReflection, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
                 {
@@ -1993,7 +2003,6 @@ namespace
                     Log("DXR storefront scene colour texture could not be created at %ux%u", width, height);
                 }
             }
-
             bool created = false;
             if (shared.ConfigureBackend == Protocol::Backend::DLSS && dlss.available)
             {
@@ -2131,7 +2140,11 @@ namespace
                 return false;
 
             if (flags & Protocol::ConfigureFlags::RayTracingScene)
-                rayTracingScene.Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log);
+            {
+                if (!rayTracingScene)
+                    rayTracingScene = std::make_unique<DxrScene::Scene>();
+                rayTracingScene->Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log);
+            }
 
             FrameParams frame;
             frame.width = width;
@@ -2161,16 +2174,17 @@ namespace
 
             using T = Protocol::Texture;
             const bool runRtReflections = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
-                rayTracingScene.HasTop() && device.Texture(T::RtNormal) && device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
+                rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
+                device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
             bool wroteGlass = false;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
                 device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
-                const auto* rtFrame = rayTracingScene.Frame();
+                const auto* rtFrame = rayTracingScene->Frame();
                 const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
-                    rayTracingScene.HasStorefronts();
+                    rayTracingScene->HasStorefronts();
                 auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
                 auto glassColor = glass && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor)
                     ? device.Texture(T::RtGlassSceneColor) : nullptr;
@@ -2178,7 +2192,7 @@ namespace
                     device.Transition(cmd, true, { T::RtGlassReflection });
                 if (glassColor)
                     device.Transition(cmd, true, { T::RtGlassSceneColor });
-                wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, rayTracingScene,
+                wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
                     device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, width, height, Log);
                 if (glassColor)

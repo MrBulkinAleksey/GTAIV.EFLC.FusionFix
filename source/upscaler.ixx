@@ -51,7 +51,7 @@ export namespace Upscaler
     inline void (*Profile)(IDirect3DDevice9* device, ProfilePart part, bool begin) = nullptr;
 
     // Publishes the optional DXR scene on the render thread after the previous helper request completes.
-    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration));
+    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
     struct RayTracingTargets
@@ -1508,7 +1508,8 @@ namespace
     std::atomic<bool> fsrAvailable = false;
     std::atomic<bool> frameGenerationAvailable = false;
     std::atomic<uint32_t> generation = 0;
-    std::atomic<void (*)(uint32_t)> publishRayTracingScene = nullptr;
+    std::atomic<void (*)(uint32_t, bool)> publishRayTracingScene = nullptr;
+    std::atomic<bool> debugRayTracingScene = false;
 
     uint32_t configuredBackend = 0;
     uint32_t configuredWidth = 0;
@@ -1675,8 +1676,9 @@ namespace
 
 export namespace Upscaler
 {
-    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration))
+    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog)
     {
+        debugRayTracingScene.store(debugSceneLog);
         publishRayTracingScene.store(publish);
     }
 
@@ -1829,8 +1831,8 @@ export namespace Upscaler
         auto flags = frame.Reactive ? Protocol::ConfigureFlags::ReactiveMask : 0u;
         const auto publishScene = publishRayTracingScene.load();
         const bool wantRtReflections = publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
-        if (publishScene)
-            flags |= Protocol::ConfigureFlags::RayTracingScene;
+        if (publishScene && debugRayTracingScene.load())
+            flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
         if (wantRtReflections)
             flags |= Protocol::ConfigureFlags::RayTracingReflections;
         if (bridge->wine)
@@ -1977,7 +1979,7 @@ export namespace Upscaler
         shared.FrameId = ++frameId;
         shared.HudLess = frame.HudLess ? 1 : 0;
         if (publishScene)
-            publishScene(Generation());
+            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0);
 
         // The helper prepares the frame generation with this frame
         bool prepared = bridge->frameGeneration && !generationFailed;

@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 26;
+    constexpr uint32_t Version = 27;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -133,8 +133,9 @@ namespace UpscalerProtocol
         constexpr uint32_t AsyncGeneration = 1 << 6;  // Generate runs on a compute queue of the helper; cleared if it has none
         constexpr uint32_t HelperPresent = 1 << 7;    // the helper presents the frames, with the frame generation too; cleared if it can't
         constexpr uint32_t AmdPacing = 1 << 8;        // with HelperPresent and the frame generation, AMD's swap chain generates and paces the frames; cleared if it can't
-        constexpr uint32_t RayTracingScene = 1 << 9; // optional scene mapping, consumed alongside Evaluate
+        constexpr uint32_t RayTracingSceneDebug = 1 << 9; // keep the scene active for logging without DXR reflections
         constexpr uint32_t RayTracingReflections = 1 << 10; // DXR reflections traced during Evaluate into RtReflection
+        constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
     }
 
 #pragma pack(push, 8)

@@ -71,12 +71,18 @@ namespace DxrScene
                 return;
             try
             {
-                if (!device && !Init(adapter, direct))
+                if (!device)
                 {
-                    shared->Result = Protocol::Status::Unsupported;
-                    log("DXR scene: adapter does not provide DXR 1.1");
-                    return;
+                    if (!Init(adapter, direct))
+                    {
+                        shared->Result = Protocol::Status::Unsupported;
+                        log("DXR scene: adapter does not provide DXR 1.1");
+                        return;
+                    }
                 }
+                else if (sceneEpoch != shared->Frame.SceneEpoch)
+                    ResetSceneContents(log);
+                sceneEpoch = shared->Frame.SceneEpoch;
                 const auto built = Build();
                 shared->SeenSerial = shared->Serial;
                 shared->Result = Protocol::Status::Ready;
@@ -98,7 +104,8 @@ namespace DxrScene
 
         bool HasTop() const
         {
-            return top != nullptr && placedInstances > 0 && normalBuffer != nullptr &&
+            return shared && shared->Result == Protocol::Status::Ready &&
+                top != nullptr && placedInstances > 0 && normalBuffer != nullptr &&
                 uvBuffer != nullptr && metaBuffer != nullptr && texturePool != nullptr;
         }
         ID3D12Device5* Device5() const { return device.Get(); }
@@ -148,6 +155,7 @@ namespace DxrScene
         uint64_t residentBytes = 0;
         uint64_t residentStorefrontBytes = 0;
         uint32_t blasBudgetMiB = Protocol::DefaultBlasBudgetMiB;
+        uint32_t sceneEpoch = 0;
         uint32_t placedInstances = 0;
         uint32_t placedStorefronts = 0;
         uint32_t rejectedMeshes = 0;
@@ -530,10 +538,8 @@ namespace DxrScene
             list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
         }
 
-        uint32_t Build()
+        void WaitForSceneFence()
         {
-            if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
-                throw std::runtime_error("invalid scene payload size");
             auto completed = fence->GetCompletedValue();
             if (completed == UINT64_MAX)
                 throw std::runtime_error("device removed during scene build");
@@ -543,6 +549,39 @@ namespace DxrScene
                 if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0)
                     throw std::runtime_error("scene build timed out");
             }
+        }
+
+        void ResetSceneContents(LogFunction log)
+        {
+            // The previous Evaluate may still be tracing the old scene after its build fence.
+            Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
+            WaitForSceneFence();
+            log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
+                bottoms.size(), residentBytes / 1048576.0, residentTextures);
+            bottoms.clear();
+            staging.clear();
+            residentBytes = residentStorefrontBytes = 0;
+            placedInstances = placedStorefronts = 0;
+            textureSizes.fill(0);
+            residentTextures = 0;
+            residentTextureBytes = 0;
+            normalBuffer.Reset();
+            uvBuffer.Reset();
+            normalWords = 0;
+            normalCapacityBytes = 0;
+            bottomScratch.Reset();
+            dynamicUpload.Reset();
+            dynamicScratch.Reset();
+            normalPatchUpload.Reset();
+            dynamicUploadCapacity = dynamicScratchCapacity = normalPatchCapacity = 0;
+            evictCounter = 0;
+        }
+
+        uint32_t Build()
+        {
+            if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
+                throw std::runtime_error("invalid scene payload size");
+            WaitForSceneFence();
             staging.clear();
 
             // Pre-scan GeometryData to size persistent dynamic buffers and check whether new meshes arrived.

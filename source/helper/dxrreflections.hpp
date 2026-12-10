@@ -78,6 +78,7 @@ namespace DxrReflections
             hasHistory = false;
             cacheCleared = false;
             glassFailed = false;
+            sceneEpoch = 0;
             std::fill_n(timingWritten, FrameSlots, false);
         }
 
@@ -119,7 +120,10 @@ namespace DxrReflections
 
                 ID3D12DescriptorHeap* heaps[] = { srvUavHeap.Get() };
                 cmd->SetDescriptorHeaps(1, heaps);
-                const bool resetCache = !cacheCleared || (frame->Flags & Protocol::ReflectionFlags::ResetCache) != 0;
+                const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
+                if (sceneChanged)
+                    hasHistory = false;
+                const bool resetCache = sceneChanged || !cacheCleared || (frame->Flags & Protocol::ReflectionFlags::ResetCache) != 0;
                 if (resetCache)
                 {
                     const UINT zeros[4] = { 0, 0, 0, 0 };
@@ -227,6 +231,7 @@ namespace DxrReflections
 
                 parity ^= 1u;
                 hasHistory = true;
+                sceneEpoch = frame->SceneEpoch;
                 return traceGlass;
             }
             catch (const std::exception& ex)
@@ -270,6 +275,7 @@ namespace DxrReflections
         UINT descriptorSize = 0;
         uint32_t texWidth = 0, texHeight = 0;
         uint32_t parity = 0;
+        uint32_t sceneEpoch = 0;
         bool initialized = false;
         bool failed = false;
         bool hasHistory = false;

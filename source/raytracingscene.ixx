@@ -84,6 +84,7 @@ namespace
     struct Snapshot
     {
         std::vector<Instance> instances;
+        uint32_t sceneEpoch = 0;
     };
 
     // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
@@ -106,6 +107,7 @@ namespace
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
     uint64_t nextMeshId = 0;
+    uint32_t sceneEpoch = 1;
     size_t cachedBytes = 0;
     std::atomic<size_t> reportedTextureCount{ 0 };
     std::atomic<size_t> reportedTextureBytes{ 0 };
@@ -220,6 +222,7 @@ namespace
         Protocol::Shared* shared = nullptr;
         uint32_t generation = 0;
         uint32_t acknowledged = 0;
+        uint32_t sceneEpoch = 0;
         std::shared_ptr<const Snapshot> sent;
         std::unordered_set<uint64_t> resident;
         TextureTier standardTextures;
@@ -228,17 +231,39 @@ namespace
         size_t textureBytes = 0;
         uint64_t nextTextureRetry = 0;
         std::unordered_map<uint64_t, MeshCost> meshCosts;
-        uint64_t nextMeshCostSweep = 0;
+        uint64_t nextCacheSweep = 0;
         bool moreToSend = false;
         bool reported = false;
         bool tried = false;
 
+        void ResetTransfers()
+        {
+            sent.reset();
+            resident.clear();
+            standardTextures = {};
+            detailedTextures = {};
+            failedTextures.clear();
+            textureBytes = 0;
+            nextTextureRetry = 0;
+            meshCosts.clear();
+            nextCacheSweep = 0;
+            moreToSend = false;
+        }
+
         ~Connection()
+        {
+            Close();
+        }
+
+        void Close()
         {
             if (shared)
                 UnmapViewOfFile(shared);
             if (mapping)
                 CloseHandle(mapping);
+            shared = nullptr;
+            mapping = nullptr;
+            tried = false;
         }
 
         bool Open()
@@ -883,7 +908,9 @@ namespace
 
         size_t Bytes() const
         {
-            return size_t(vertexCount) * (12 + (uvType ? 4 : 0)) + size_t(indexCount) * sizeof(uint32_t);
+            const size_t vertexBytes = 3 * sizeof(float) + (uvType ? sizeof(uint32_t) : 0) +
+                (hasSkinning ? sizeof(SkinVertex) : 0);
+            return size_t(vertexCount) * vertexBytes + size_t(indexCount) * sizeof(uint32_t);
         }
     };
 
@@ -1650,6 +1677,23 @@ namespace
         return posed;
     }
 
+    void ResetCollectedScene()
+    {
+        cache.clear();
+        wheelCache.clear();
+        pedDynamicIds.clear();
+        staticCache = {};
+        cachedBytes = 0;
+        {
+            std::lock_guard lock(lightMutex);
+            stagingLights.clear();
+            readyLights.clear();
+        }
+        auto empty = std::make_shared<Snapshot>();
+        empty->sceneEpoch = ++sceneEpoch;
+        published.store(std::move(empty));
+    }
+
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
         const float radius = activeRadius.load();
@@ -1923,6 +1967,7 @@ namespace
         }
 
         auto snapshot = std::make_shared<Snapshot>();
+        snapshot->sceneEpoch = sceneEpoch;
         snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.instances.size() + staticCache.storefronts.size(),
             size_t(Protocol::MaxInstances)));
         std::vector<Instance> storefronts;
@@ -2077,7 +2122,7 @@ namespace
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
         const auto previous = published.load();
-        if (!previous || previous->instances != snapshot->instances)
+        if (!previous || previous->sceneEpoch != snapshot->sceneEpoch || previous->instances != snapshot->instances)
             published.store(std::move(snapshot));
     }
 
@@ -2091,10 +2136,21 @@ namespace
             std::memcpy(out.Lights, readyLights.data(), count * sizeof(Protocol::Light));
     }
 
-    void Publish(uint32_t helperGeneration)
+    void Publish(uint32_t helperGeneration, bool sceneActive)
     {
-        if (!debugSceneLog && !reflectionsEnabled.load())
+        if (!sceneActive)
+        {
+            reflectionsEnabled.store(false);
+            helperReady.store(false);
+            if (link.tried)
+            {
+                link.Close();
+                link.ResetTransfers();
+                reportedTextureCount.store(0, std::memory_order_relaxed);
+                reportedTextureBytes.store(0, std::memory_order_relaxed);
+            }
             return;
+        }
         if (!link.Open())
             return;
         auto& shared = *link.shared;
@@ -2102,16 +2158,8 @@ namespace
         {
             link.generation = helperGeneration;
             link.acknowledged = 0;
-            link.sent.reset();
-            link.resident.clear();
-            link.standardTextures = {};
-            link.detailedTextures = {};
-            link.failedTextures.clear();
-            link.textureBytes = 0;
-            link.nextTextureRetry = 0;
-            link.meshCosts.clear();
-            link.nextMeshCostSweep = 0;
-            link.moreToSend = false;
+            link.sceneEpoch = 0;
+            link.ResetTransfers();
             link.reported = false;
             helperReady.store(false);
             std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
@@ -2127,9 +2175,20 @@ namespace
         }
         helperReady.store(shared.Result == Protocol::Status::Ready);
 
+        auto snapshot = published.load();
+        const uint32_t epoch = snapshot ? snapshot->sceneEpoch : 0;
+        const bool sceneChanged = epoch != link.sceneEpoch;
+        if (sceneChanged)
+        {
+            link.ResetTransfers();
+            link.acknowledged = shared.SeenSerial;
+            link.sceneEpoch = epoch;
+        }
+
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
+        shared.Frame.SceneEpoch = epoch;
         ++shared.FrameSerial;
 
         const auto now = GetTickCount64();
@@ -2152,14 +2211,17 @@ namespace
                 }
             }
         }
-        auto snapshot = published.load();
+        constexpr uint64_t cacheSweepInterval = 10000;
+        const bool sweepCaches = now >= link.nextCacheSweep;
         const bool retryTexture = link.nextTextureRetry && now >= link.nextTextureRetry;
-        if (snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
+        if (sweepCaches || retryTexture)
+            std::erase_if(link.failedTextures, [now](const auto& entry) { return entry.second <= now; });
+        if (sweepCaches)
+            link.nextCacheSweep = now + cacheSweepInterval;
+        if (!sceneChanged && snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
             return;
 
         const auto serial = shared.Serial + 1;
-        if (retryTexture)
-            std::erase_if(link.failedTextures, [now](const auto& entry) { return entry.second <= now; });
         link.nextTextureRetry = 0;
         uint32_t decodeBudget = 32;
         std::unordered_set<uint64_t> used;
@@ -2265,12 +2327,8 @@ namespace
                 out.Reserved = 0;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
-        if (now >= link.nextMeshCostSweep)
-        {
-            constexpr uint64_t meshCostLifetime = 10000;
-            std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > meshCostLifetime; });
-            link.nextMeshCostSweep = now + meshCostLifetime;
-        }
+        if (sweepCaches)
+            std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
         shared.InstanceCount = instances;
         shared.SkippedByBudget = skippedByBudget;
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
@@ -2378,8 +2436,15 @@ namespace
 
                 FusionFix::onGameProcessEvent() += []()
                 {
+                    static uintptr_t lastPlayer = 0;
+                    static uint32_t lastGameTime = 0;
                     if (!debugSceneLog && !reflectionsEnabled.load())
+                    {
+                        if (lastPlayer)
+                            ResetCollectedScene();
+                        lastPlayer = 0;
                         return;
+                    }
                     const auto now = GetTickCount64();
                     if (now < nextCollection)
                         return;
@@ -2388,21 +2453,28 @@ namespace
                     const auto player = FindPlayerPed ? reinterpret_cast<uintptr_t>(FindPlayerPed(0)) : 0;
                     if (!player || !GetPlacement(player, place))
                     {
-                        published.store({});
-                        cache.clear();
-                        wheelCache.clear();
-                        pedDynamicIds.clear();
-                        staticCache = {};
-                        cachedBytes = 0;
+                        if (lastPlayer)
+                            ResetCollectedScene();
+                        lastPlayer = 0;
                         return;
                     }
                     const float centre[] = { place.rows[0][3], place.rows[1][3], place.rows[2][3] };
-                    lastCameraPos[0] = centre[0];
-                    lastCameraPos[1] = centre[1];
-                    lastCameraPos[2] = centre[2];
+                    const uint32_t gameTime = CTimer::m_snTimeInMilliseconds
+                        ? static_cast<uint32_t>(*CTimer::m_snTimeInMilliseconds) : 0;
+                    const Vector displacement{ centre[0] - lastCameraPos[0], centre[1] - lastCameraPos[1], centre[2] - lastCameraPos[2] };
+                    constexpr float sceneJumpDistance = 100.0f;
+                    if (lastPlayer && (lastPlayer != player || gameTime < lastGameTime ||
+                        Dot(displacement, displacement) > sceneJumpDistance * sceneJumpDistance))
+                        ResetCollectedScene();
+                    lastPlayer = player;
+                    lastGameTime = gameTime;
+                    {
+                        std::lock_guard lock(lightMutex);
+                        std::memcpy(lastCameraPos, centre, sizeof(centre));
+                    }
                     Collect(now, centre, player);
                 };
-                Upscaler::SetRayTracingScenePublisher(Publish);
+                Upscaler::SetRayTracingScenePublisher(Publish, debugSceneLog);
                 Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
                 {
                     currentFrame = frame;
