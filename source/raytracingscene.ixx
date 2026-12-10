@@ -97,10 +97,8 @@ namespace
     std::vector<Protocol::Light> readyLights;
     float lastCameraPos[3]{};
 
-    // Component rmcDrawable* lists (head, hair, uppr, lowr, hand, feet, ...) learned from CDrawPedDC / CDrawPlayerDC.
-    // Streamed peds and the player only have a 1-tri placeholder in ModelDrawable(model); their real meshes live here.
-    std::mutex pedDrawableMutex;
-    std::unordered_map<uint16_t, std::array<uintptr_t, 11>> pedComponentDrawables;
+    // Pointer to g_DwdStore (CPool<pgDictionary<rmcDrawable>*>**), resolved at init from RenderPed.
+    uintptr_t pDwdStoreGlobal = 0;
 
     struct Connection
     {
@@ -769,9 +767,54 @@ namespace
     struct Stats
     {
         size_t bytes = 0, triangles = 0;
-        uint32_t buildings = 0, objects = 0, vehicles = 0, unloaded = 0, lodParents = 0;
+        uint32_t buildings = 0, objects = 0, vehicles = 0, peds = 0, unloaded = 0, lodParents = 0;
         std::array<uint32_t, 6> meshes{};
     };
+
+    uintptr_t LookupDwd(int32_t dwdIndex)
+    {
+        if (!pDwdStoreGlobal || dwdIndex < 0)
+            return 0;
+        const auto pool = Read<uintptr_t>(pDwdStoreGlobal);
+        if (!pool)
+            return 0;
+        struct { uintptr_t storage, flags; int32_t size, stride; } hdr{};
+        if (!Copy(&hdr, pool, sizeof(hdr)) || !hdr.storage || !hdr.flags ||
+            dwdIndex >= hdr.size || hdr.stride < 4 || hdr.stride > 0x1000)
+            return 0;
+        if (Read<uint8_t>(hdr.flags + dwdIndex) & 0x80u)
+            return 0;
+        return Read<uintptr_t>(hdr.storage + size_t(dwdIndex) * size_t(hdr.stride));
+    }
+
+    // pgDictionary<rmcDrawable>::Lookup (CE 0x451c20): binary search sorted hashes at +0x10 (count uint16 at +0x14),
+    // return parallel entry from +0x18, walking parent dictionary chain at +0x08.
+    uintptr_t LookupInDictionary(uintptr_t dict, uint32_t hash)
+    {
+        for (int depth = 0; depth < 8 && dict > 0x10000; ++depth)
+        {
+            const auto count = Read<uint16_t>(dict + 0x14);
+            const auto hashes = Read<uintptr_t>(dict + 0x10);
+            const auto entries = Read<uintptr_t>(dict + 0x18);
+            if (count && hashes > 0x10000 && entries > 0x10000)
+            {
+                int32_t lo = 0, hi = int32_t(count) - 1;
+                while (lo <= hi)
+                {
+                    const int32_t mid = (lo + hi) >> 1;
+                    const uint32_t v = Read<uint32_t>(hashes + size_t(mid) * 4);
+                    if (v == hash)
+                        return Read<uintptr_t>(entries + size_t(mid) * sizeof(uintptr_t));
+                    if (hash < v)
+                        hi = mid - 1;
+                    else
+                        lo = mid + 1;
+                }
+            }
+            dict = Read<uintptr_t>(dict + 8);
+        }
+        return 0;
+    }
 
     uintptr_t ReadDrawable(uint16_t model)
     {
@@ -1021,7 +1064,63 @@ namespace
         return meshes;
     }
 
-    void Collect(uint64_t now, const float centre[3])
+    std::vector<std::shared_ptr<const Mesh>> ReadPedMeshes(uintptr_t ped, bool isPlayer, uint16_t model, uintptr_t modelInfo,
+        uint64_t now, Stats& stats)
+    {
+        std::vector<std::shared_ptr<const Mesh>> meshes;
+        // CPlayerPed +0xE98 -> CPedStreamRenderGfx*, whose +0x00..+0x28 holds rmcDrawable*[11] (RenderPlayer CE 0xab7ea0).
+        if (isPlayer)
+        {
+            const auto gfx = Read<uintptr_t>(ped + 0xE98);
+            if (gfx > 0x10000 && gfx != 0xCDCDCDCDu)
+            {
+                for (uint32_t c = 0; c < 11; ++c)
+                {
+                    if (c == 3) // skipped in RenderPlayer (CE 0xab7eb6)
+                        continue;
+                    const auto compDrawable = Read<uintptr_t>(gfx + c * sizeof(uintptr_t));
+                    if (compDrawable <= 0x10000)
+                        continue;
+                    auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    for (auto& m : part)
+                        meshes.push_back(std::move(m));
+                }
+            }
+        }
+        // Regular CPed: CPedModelInfo +0x78 -> dwdIndex (GetDwdIndex CE 0x9dc7f0) -> g_DwdStore -> pgDictionary<rmcDrawable>;
+        // CPed +0x21C -> CPedDrawData*, whose +0x04..+0x2F holds uint32_t component drawable hashes[11] (RenderPed CE 0xab7be0).
+        if (meshes.empty() && modelInfo)
+        {
+            const auto dwdIndex = Read<int32_t>(modelInfo + 0x78);
+            const auto dict = LookupDwd(dwdIndex);
+            const auto drawData = Read<uintptr_t>(ped + 0x21C);
+            if (dict > 0x10000 && drawData > 0x10000)
+            {
+                for (uint32_t c = 0; c < 11; ++c)
+                {
+                    const auto hash = Read<uint32_t>(drawData + 4 + c * 4);
+                    if (!hash)
+                        continue;
+                    const auto compDrawable = LookupInDictionary(dict, hash);
+                    if (compDrawable <= 0x10000)
+                        continue;
+                    auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    for (auto& m : part)
+                        meshes.push_back(std::move(m));
+                }
+            }
+        }
+        if (meshes.empty())
+        {
+            const auto drawable = ReadDrawable(model);
+            if (!drawable)
+                ++stats.unloaded;
+            meshes = ReadMeshes(drawable, model, now, stats, true);
+        }
+        return meshes;
+    }
+
+    void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
         std::erase_if(cache, [&](const auto& entry)
         {
@@ -1037,8 +1136,9 @@ namespace
         const float radiusSquared = radius * radius;
         struct VehicleBounds
         {
-            float pos[3];
-            float radiusSq;
+            Placement placement;
+            float minBox[3];
+            float maxBox[3];
         };
         std::vector<VehicleBounds> vehicleBounds;
         auto visit = [&](uintptr_t entity, uint32_t flags)
@@ -1060,12 +1160,20 @@ namespace
                 return;
             if (flags & Protocol::InstanceFlags::Ped)
             {
-                // Skip peds seated inside a vehicle so bind-pose geometry doesn't poke through roofs.
+                // Skip peds seated inside a vehicle's oriented bounding box so bind-pose geometry doesn't poke
+                // through roofs, without culling peds standing right next to a car door.
                 const float px = placement.rows[0][3], py = placement.rows[1][3], pz = placement.rows[2][3];
                 for (const auto& vb : vehicleBounds)
                 {
-                    const float dx = px - vb.pos[0], dy = py - vb.pos[1], dz = pz - vb.pos[2];
-                    if (dx * dx + dy * dy + dz * dz < vb.radiusSq)
+                    const float dx = px - vb.placement.rows[0][3];
+                    const float dy = py - vb.placement.rows[1][3];
+                    const float dz = pz - vb.placement.rows[2][3];
+                    const float lx = vb.placement.rows[0][0] * dx + vb.placement.rows[1][0] * dy + vb.placement.rows[2][0] * dz;
+                    const float ly = vb.placement.rows[0][1] * dx + vb.placement.rows[1][1] * dy + vb.placement.rows[2][1] * dz;
+                    const float lz = vb.placement.rows[0][2] * dx + vb.placement.rows[1][2] * dy + vb.placement.rows[2][2] * dz;
+                    if (lx > vb.minBox[0] + 0.05f && lx < vb.maxBox[0] - 0.05f &&
+                        ly > vb.minBox[1] + 0.05f && ly < vb.maxBox[1] - 0.05f &&
+                        lz > vb.minBox[2] && lz < vb.maxBox[2] + 0.15f)
                         return;
                 }
             }
@@ -1080,18 +1188,21 @@ namespace
                 else if (flags & Protocol::InstanceFlags::Vehicle)
                 {
                     ++stats.vehicles;
-                    const float hx = 0.5f * (model.box[1][0] - model.box[0][0]);
-                    const float hy = 0.5f * (model.box[1][1] - model.box[0][1]);
-                    const float hz = 0.5f * (model.box[1][2] - model.box[0][2]);
-                    vehicleBounds.push_back({ { placement.rows[0][3], placement.rows[1][3], placement.rows[2][3] },
-                        hx * hx + hy * hy + hz * hz });
+                    vehicleBounds.push_back({
+                        placement,
+                        { model.box[0][0], model.box[0][1], model.box[0][2] },
+                        { model.box[1][0], model.box[1][1], model.box[1][2] }
+                    });
                 }
+                else if (flags & Protocol::InstanceFlags::Ped)
+                    ++stats.peds;
                 else
                     ++stats.objects;
             }
         };
         const bool buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building); });
         const bool objects = CObject::ForEachObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object); });
+        const bool dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object); });
         const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
         CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped); });
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
@@ -1101,45 +1212,26 @@ namespace
 
         auto snapshot = std::make_shared<Snapshot>();
         std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
+        std::unordered_map<uintptr_t, std::vector<std::shared_ptr<const Mesh>>> byPed;
         std::unordered_set<uintptr_t> lodParents;
         for (const auto& candidate : candidates)
         {
+            if (candidate.flags & Protocol::InstanceFlags::Ped)
+            {
+                const auto miIt = models.find(candidate.model);
+                const uintptr_t modelInfo = miIt != models.end() ? miIt->second.info : 0;
+                byPed.emplace(candidate.entity, ReadPedMeshes(candidate.entity, candidate.entity == playerPed,
+                    candidate.model, modelInfo, now, stats));
+                continue;
+            }
             auto [entry, added] = byModel.try_emplace(candidate.model);
             if (added)
             {
-                const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
-                const bool allowSkinned = isPed || (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
-                if (isPed)
-                {
-                    std::array<uintptr_t, 11> comps{};
-                    bool hasComps = false;
-                    {
-                        std::lock_guard lock(pedDrawableMutex);
-                        if (auto it = pedComponentDrawables.find(candidate.model); it != pedComponentDrawables.end())
-                        {
-                            comps = it->second;
-                            hasComps = true;
-                        }
-                    }
-                    if (hasComps)
-                    {
-                        for (uintptr_t compDrawable : comps)
-                        {
-                            if (!compDrawable)
-                                continue;
-                            auto part = ReadMeshes(compDrawable, candidate.model, now, stats, true);
-                            for (auto& m : part)
-                                entry->second.push_back(std::move(m));
-                        }
-                    }
-                }
-                if (entry->second.empty())
-                {
-                    const auto drawable = ReadDrawable(candidate.model);
-                    if (!drawable)
-                        ++stats.unloaded;
-                    entry->second = ReadMeshes(drawable, candidate.model, now, stats, allowSkinned);
-                }
+                const bool allowSkinned = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
+                const auto drawable = ReadDrawable(candidate.model);
+                if (!drawable)
+                    ++stats.unloaded;
+                entry->second = ReadMeshes(drawable, candidate.model, now, stats, allowSkinned);
             }
             if (candidate.parent && !entry->second.empty())
                 lodParents.insert(candidate.parent);
@@ -1151,9 +1243,11 @@ namespace
                 ++stats.lodParents;
                 continue;
             }
+            const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
+            const auto& meshes = isPed ? byPed.at(candidate.entity) : byModel.at(candidate.model);
             const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
                 ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
-            for (const auto& mesh : byModel.at(candidate.model))
+            for (const auto& mesh : meshes)
             {
                 if (snapshot->instances.size() == Protocol::MaxInstances)
                     break;
@@ -1174,8 +1268,8 @@ namespace
         if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d, buildings %u, objects %u, vehicles %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
-                radius, centre[0], centre[1], centre[2], buildings, objects, vehicles, stats.buildings, stats.objects, stats.vehicles,
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+                radius, centre[0], centre[1], centre[2], buildings, objects, dummyObjects, vehicles, stats.buildings, stats.objects, stats.vehicles, stats.peds,
                 stats.unloaded, stats.lodParents, snapshot->instances.size(), stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
@@ -1365,6 +1459,15 @@ namespace
                 if (std::isfinite(configured))
                     activeRadius.store(std::clamp(configured, 25.0f, 600.0f));
 
+                // RenderPed (CE 0xab7cb9): mov eax, [esi]; mov ecx, esi; call [eax+0x34]; push eax; call DwdStore::Get
+                if (auto dwdCall = hook::pattern("8B 06 8B CE FF 50 34 50 E8 ? ? ? ? 8B 4C 24 28 8D 0C A9 83 C1 04"); dwdCall.size() == 1)
+                {
+                    const auto* site = dwdCall.get_first<uint8_t>(8);
+                    const auto target = reinterpret_cast<uintptr_t>(site) + 5 + *reinterpret_cast<const int32_t*>(site + 1);
+                    if (Read<uint8_t>(target) == 0x8B && Read<uint8_t>(target + 1) == 0x0D)
+                        pDwdStoreGlobal = Read<uintptr_t>(target + 2);
+                }
+
                 CRenderPhaseDeferredLighting_LightsToScreen::OnBuildRenderList() += []()
                 {
                     if (!reflectionsEnabled.load())
@@ -1449,10 +1552,6 @@ namespace
                         published.store({});
                         cache.clear();
                         wheelCache.clear();
-                        {
-                            std::lock_guard lock(pedDrawableMutex);
-                            pedComponentDrawables.clear();
-                        }
                         cachedBytes = 0;
                         return;
                     }
@@ -1460,35 +1559,9 @@ namespace
                     lastCameraPos[0] = centre[0];
                     lastCameraPos[1] = centre[1];
                     lastCameraPos[2] = centre[2];
-                    Collect(now, centre);
+                    Collect(now, centre, player);
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish);
-                EntityClass::OnPedDrawCommand = [](uint16_t model, const uintptr_t* drawables, uint32_t count)
-                {
-                    if (!reflectionsEnabled.load() || model >= ModelCount || !drawables)
-                        return;
-                    std::array<uintptr_t, 11> list{};
-                    const uint32_t n = (std::min)(count, 11u);
-                    bool any = false;
-                    for (uint32_t i = 0; i < n; ++i)
-                    {
-                        if (drawables[i] > 0x10000u)
-                        {
-                            list[i] = drawables[i];
-                            any = true;
-                        }
-                    }
-                    if (!any)
-                        return;
-                    std::lock_guard lock(pedDrawableMutex);
-                    auto& dst = pedComponentDrawables[model];
-                    for (uint32_t i = 0; i < n; ++i)
-                    {
-                        // Keep previously seen non-null components (e.g. head hidden in FP G-buffer but present in shadows)
-                        if (list[i])
-                            dst[i] = list[i];
-                    }
-                };
                 Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
                 {
                     currentFrame = frame;

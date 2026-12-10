@@ -712,6 +712,7 @@ export template <typename T>
 using CPool = rage::fwPool<T>;
 
 CPool<void*>** pObjectsPool;
+CPool<void*>** pDummyObjectsPool;
 CPool<void*>** pBuildingsPool;
 CPool<void*>** pTaskPool;
 CPool<void*>** pPedPool;
@@ -753,6 +754,15 @@ namespace CObject
     bool ForEachObject(Visit&& visit)
     {
         return ForEachInPool(CheckedPool(pObjectsPool, 0x24), visit);
+    }
+}
+
+namespace CDummyObject
+{
+    export template <typename Visit>
+    bool ForEachDummyObject(Visit&& visit)
+    {
+        return ForEachInPool(CheckedPool(pDummyObjectsPool, 0x50, 200000), visit);
     }
 }
 
@@ -3562,6 +3572,11 @@ public:
 
         pattern = find_pattern("8B 0D ? ? ? ? 83 C4 ? 50 E8 ? ? ? ? 85 C0 74", "8B 3D ? ? ? ? 8B CE FF D2 6A ? 6A ? 6A ? 2B 07");
         pObjectsPool = *pattern.get_first<decltype(pObjectsPool)>(2);
+
+        if (auto dummyPat = hook::pattern("8B 1D ? ? ? ? B8 D3 4D 62 10 F7 E5 C1 EA 05 69 D2 F4 01 00 00"); dummyPat.size() == 1)
+            pDummyObjectsPool = *dummyPat.get_first<decltype(pDummyObjectsPool)>(2);
+        else if (auto dummyPat2 = hook::pattern("8B 0D ? ? ? ? E8 ? ? ? ? 8B 0D ? ? ? ? E8 ? ? ? ? 5F 5E 5D B9 ? ? ? ? 5B E9"); dummyPat2.size() == 1)
+            pDummyObjectsPool = *dummyPat2.get_first<decltype(pDummyObjectsPool)>(13);
 
         // The procedural generator checks the number of free building slots before it adds a prop.
         pattern = hook::pattern("8B 0D ? ? ? ? E8 ? ? ? ? 3D ? ? ? ? 0F 8C ? ? ? ? 8B 0D ? ? ? ? E8 ? ? ? ? 85 C0 74");

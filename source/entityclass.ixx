@@ -142,10 +142,6 @@ export namespace EntityClass
     // The model's rmcDrawable as CDrawEntityDC's execute (CE 0x8dcbf0) takes it: a fragment type's (+8) at +0xb4, else
     // the one +0xc points to; 0 while it is not loaded. Its grmShaderGroup is at +8 (shaders +8, their count +0xc).
     uintptr_t ModelDrawable(uint16_t model);
-
-    // Notified on the render thread when CDrawPedDC / CDrawPlayerDC executes with its 11 component rmcDrawable*s
-    // (dc + 0x08) and model index (dc + 0x94), so DXR can collect streamed ped/player component meshes.
-    inline void (*OnPedDrawCommand)(uint16_t model, const uintptr_t* drawables, uint32_t count) = nullptr;
 }
 
 namespace
@@ -1080,16 +1076,6 @@ namespace
     template <size_t command>
     void __fastcall DrawPedExecute(void* dc, void*)
     {
-        if constexpr (command == 0 || command == 1)
-        {
-            if (EntityClass::OnPedDrawCommand && dc)
-            {
-                const auto* bytes = reinterpret_cast<const uint8_t*>(dc);
-                const uint16_t model = *reinterpret_cast<const uint16_t*>(bytes + 0x94);
-                const auto* drawables = reinterpret_cast<const uintptr_t*>(bytes + 0x08);
-                EntityClass::OnPedDrawCommand(model, drawables, 11);
-            }
-        }
         Execute(drawPedExecute[command], dc, Kind::Ped, FromPed);
     }
 
