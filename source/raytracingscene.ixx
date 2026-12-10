@@ -863,7 +863,7 @@ namespace
 
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
-    // Includes bucket 0 (opaque) and bucket 3 (alpha-cutout: gta_trees, gta_cutout, gta_cutout_fence).
+    // Includes bucket 0 (opaque), bucket 2 (decals: drains, road markings, manholes), and bucket 3 (alpha-cutout: trees, fences).
     std::vector<DrawableGeometry> OpaqueGeometries(uintptr_t drawable, uint32_t& skipped)
     {
         std::vector<DrawableGeometry> result;
@@ -892,13 +892,13 @@ namespace
                     const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
                     const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
-                    if (!shader || (bucket != 0 && bucket != 3))
+                    if (!shader || (bucket != 0 && bucket != 2 && bucket != 3))
                     {
                         ++skipped;
                         continue;
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
-                        result.push_back({ geometry, shader, bucket == 3 });
+                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3 });
                 }
             }
             break;
