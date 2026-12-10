@@ -84,9 +84,10 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
-                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS (%.1f MiB storefronts)",
-                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, shared->RejectedCount,
-                        residentTextures, residentTextureBytes / 1048576.0, residentBytes / 1048576.0, residentStorefrontBytes / 1048576.0);
+                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS (%.1f MiB storefronts), %u instances skipped by budget",
+                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, rejectedMeshes,
+                        residentTextures, residentTextureBytes / 1048576.0, residentBytes / 1048576.0, residentStorefrontBytes / 1048576.0,
+                        shared->SkippedByBudget);
                 }
             }
             catch (const std::exception& failure)
@@ -135,9 +136,6 @@ namespace DxrScene
             ComPtr<ID3D12Resource> indexBuffer;
             uint64_t updateScratchBytes = 0;
         };
-        constexpr static uint64_t MaxBottomBytes = 256ull << 20;
-        constexpr static uint64_t MaxStorefrontBottomBytes = 8ull << 20;
-        constexpr static uint64_t MaxWorldBottomBytes = MaxBottomBytes - MaxStorefrontBottomBytes;
         HANDLE mapping = nullptr;
         Protocol::Shared* shared = nullptr;
         ComPtr<ID3D12Device5> device;
@@ -152,6 +150,7 @@ namespace DxrScene
         uint64_t residentStorefrontBytes = 0;
         uint32_t placedInstances = 0;
         uint32_t placedStorefronts = 0;
+        uint32_t rejectedMeshes = 0;
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
         std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
@@ -322,8 +321,7 @@ namespace DxrScene
             }
         }
 
-        // Zero on success, otherwise how many free bytes a retry needs (UINT32_MAX when a retry cannot work).
-        uint32_t BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data)
+        bool BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data, uint32_t& requiredBytes)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
             const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
@@ -351,15 +349,18 @@ namespace DxrScene
             build.Inputs.pGeometryDescs = &geometry;
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
             device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
+            requiredBytes = UINT32_MAX;
             if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
-                return UINT32_MAX;
-            const auto bytes = (sizes.ResultDataMaxSizeInBytes + 65535) & ~uint64_t(65535);
-            const uint64_t limit = storefront ? MaxStorefrontBottomBytes : MaxWorldBottomBytes;
+                return false;
+            constexpr uint64_t alignMask = Protocol::BlasAlignment - 1;
+            const auto bytes = (sizes.ResultDataMaxSizeInBytes + alignMask) & ~alignMask;
+            const uint64_t limit = storefront ? Protocol::StorefrontBlasBudgetBytes : Protocol::WorldBlasBudgetBytes;
             const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
             if (bytes > limit)
-                return UINT32_MAX;
+                return false;
+            requiredBytes = static_cast<uint32_t>(bytes);
             if (bytes > limit - taken)
-                return static_cast<uint32_t>(bytes);
+                return false;
 
             // Compute packed object-space geometric normals and per-triangle half2 UVs
             const auto* verts = reinterpret_cast<const float*>(data);
@@ -446,7 +447,7 @@ namespace DxrScene
             residentBytes += bytes;
             if (storefront)
                 residentStorefrontBytes += bytes;
-            return 0;
+            return true;
         }
 
         void UpdateBottom(Bottom& bottom, const float* verts, uint8_t* dynMapped, uint64_t& dynUploadCursor, uint64_t& dynScratchCursor)
@@ -558,8 +559,8 @@ namespace DxrScene
             // Only scan all instances for BLAS eviction when new meshes arrived, memory is high, or periodically.
             std::unordered_set<uint64_t> used;
             bool evicted = false;
-            const bool runEviction = hasNewMeshes || residentBytes > (MaxBottomBytes * 3) / 4 ||
-                residentStorefrontBytes > (MaxStorefrontBottomBytes * 3) / 4 || (++evictCounter >= 120);
+            const bool runEviction = hasNewMeshes || residentBytes > (Protocol::BlasBudgetBytes * 3) / 4 ||
+                residentStorefrontBytes > (Protocol::StorefrontBlasBudgetBytes * 3) / 4 || (++evictCounter >= 120);
             if (runEviction)
             {
                 evictCounter = 0;
@@ -567,15 +568,26 @@ namespace DxrScene
                 for (uint32_t i = 0; i < shared->InstanceCount; ++i)
                     used.insert(shared->Instances[i].Id);
                 const size_t beforeEvict = bottoms.size();
-                std::erase_if(bottoms, [&](const auto& entry)
+                for (auto it = bottoms.begin(); it != bottoms.end();)
                 {
-                    if (used.contains(entry.first))
-                        return false;
-                    residentBytes -= entry.second.bytes;
-                    if (entry.second.storefront)
-                        residentStorefrontBytes -= entry.second.bytes;
-                    return true;
-                });
+                    if (used.contains(it->first))
+                    {
+                        ++it;
+                        continue;
+                    }
+                    auto& bottom = it->second;
+                    residentBytes -= bottom.bytes;
+                    if (bottom.storefront)
+                        residentStorefrontBytes -= bottom.bytes;
+                    // This build's fence follows earlier Evaluate calls on the direct queue.
+                    staging.push_back(std::move(bottom.result));
+                    if (bottom.dynamic)
+                    {
+                        staging.push_back(std::move(bottom.vertexBuffer));
+                        staging.push_back(std::move(bottom.indexBuffer));
+                    }
+                    it = bottoms.erase(it);
+                }
                 evicted = bottoms.size() != beforeEvict;
             }
             Check(allocator->Reset(), "could not reset scene allocator");
@@ -611,7 +623,8 @@ namespace DxrScene
             size_t offset = 0;
             uint32_t newBottoms = 0;
             std::vector<Bottom*> updatedBottoms;
-            shared->RejectedCount = 0;
+            shared->MeshResultCount = 0;
+            rejectedMeshes = 0;
             while (offset < shared->GeometryBytes)
             {
                 Protocol::Geometry mesh;
@@ -634,16 +647,21 @@ namespace DxrScene
                         }
                     }
                 }
-                else if (used.contains(mesh.Id) && !bottoms.contains(mesh.Id))
+                else if (used.contains(mesh.Id))
                 {
-                    if (const auto needed = BuildBottom(mesh, data + sizeof(mesh)))
-                    {
-                        if (shared->RejectedCount == Protocol::MaxNewMeshes)
-                            throw std::runtime_error("too many rejected scene meshes");
-                        shared->Rejected[shared->RejectedCount++] = { mesh.Id, needed, mesh.Flags };
-                    }
+                    if (shared->MeshResultCount == Protocol::MaxNewMeshes)
+                        throw std::runtime_error("too many new scene meshes");
+                    uint32_t requiredBytes;
+                    bool resident = true;
+                    if (auto present = bottoms.find(mesh.Id); present != bottoms.end())
+                        requiredBytes = static_cast<uint32_t>(present->second.bytes);
                     else
-                        ++newBottoms;
+                    {
+                        resident = BuildBottom(mesh, data + sizeof(mesh), requiredBytes);
+                        newBottoms += resident;
+                        rejectedMeshes += !resident;
+                    }
+                    shared->MeshResults[shared->MeshResultCount++] = { mesh.Id, requiredBytes, resident ? 1u : 0u };
                 }
                 offset += bytes;
             }
@@ -815,8 +833,6 @@ namespace DxrScene
             placedStorefronts = storefronts;
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
-            shared->FreeWorldBottomBytes = static_cast<uint32_t>(MaxWorldBottomBytes - (residentBytes - residentStorefrontBytes));
-            shared->FreeStorefrontBottomBytes = static_cast<uint32_t>(MaxStorefrontBottomBytes - residentStorefrontBytes);
             return newBottoms;
         }
     };

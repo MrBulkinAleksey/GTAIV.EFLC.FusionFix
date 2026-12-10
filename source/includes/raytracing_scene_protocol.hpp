@@ -6,12 +6,16 @@
 
 namespace RayTracingSceneProtocol
 {
-    constexpr uint32_t Magic = 0x46525436; // FRT6
-    constexpr uint32_t Version = 5;
+    constexpr uint32_t Magic = 0x46525437; // FRT7
+    constexpr uint32_t Version = 6;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
     constexpr uint32_t MaxNewMeshes = 96;
+    constexpr uint32_t BlasAlignment = 64u << 10;
+    constexpr uint32_t BlasBudgetBytes = 384u << 20;
+    constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
+    constexpr uint32_t WorldBlasBudgetBytes = BlasBudgetBytes - StorefrontBlasBudgetBytes;
     constexpr uint32_t MaxLights = 256;
     constexpr uint32_t MaxTextureSide = 64;
     constexpr uint32_t MaxTextureSlots = 4096;
@@ -128,11 +132,11 @@ namespace RayTracingSceneProtocol
     };
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
-    struct RejectedMesh
+    struct MeshResult
     {
         uint64_t Id;
         uint32_t RequiredBytes; // UINT32_MAX if the mesh cannot be built
-        uint32_t Flags; // GeometryFlags
+        uint32_t Resident;      // 1 if the BLAS is ready, otherwise 0
     };
 
     // The existing upscaler request/response events synchronize the entire payload. The game publishes after
@@ -148,12 +152,10 @@ namespace RayTracingSceneProtocol
         uint32_t SeenSerial;
         uint32_t BuiltInstances;
         uint32_t ResidentMeshes;
-        uint32_t FreeWorldBottomBytes;
-        uint32_t RejectedCount;
+        uint32_t MeshResultCount;
         uint32_t FrameSerial;
-        uint32_t FreeStorefrontBottomBytes;
-        uint32_t Reserved;
-        RejectedMesh Rejected[MaxNewMeshes];
+        uint32_t SkippedByBudget;
+        MeshResult MeshResults[MaxNewMeshes];
         FrameData Frame;
         Instance Instances[MaxInstances];
         uint8_t GeometryData[GeometryCapacity];
@@ -163,7 +165,7 @@ namespace RayTracingSceneProtocol
     static_assert(sizeof(TextureRecord) == 16);
     static_assert(sizeof(Instance) == 72);
     static_assert(sizeof(Light) == 64);
-    static_assert(sizeof(RejectedMesh) == 16);
+    static_assert(sizeof(MeshResult) == 16);
     static_assert(offsetof(Shared, Frame) % 8 == 0);
     static_assert(offsetof(Shared, Instances) % 8 == 0);
 }

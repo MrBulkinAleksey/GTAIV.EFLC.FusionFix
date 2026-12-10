@@ -27,6 +27,18 @@ import upscaler;
 
 namespace
 {
+    using Vector = rage::Vector3;
+
+    float Dot(const Vector& a, const Vector& b)
+    {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+
+    Vector Cross(const Vector& a, const Vector& b)
+    {
+        return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+    }
+
     struct SkinVertex
     {
         uint8_t weights[4];
@@ -40,6 +52,7 @@ namespace
         std::vector<uint32_t> indices;
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
         std::vector<SkinVertex> skin; // empty if unskinned
+        std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
         bool cutout = false;
@@ -97,6 +110,27 @@ namespace
     // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
     Protocol::FrameData currentFrame{};
 
+    struct PriorityPlane
+    {
+        Vector normal{};
+        float offset = 0.0f;
+    };
+
+    struct PriorityFrustum
+    {
+        std::array<PriorityPlane, 5> planes{};
+        size_t count = 0;
+    };
+
+    struct PriorityCamera
+    {
+        PriorityFrustum frustum;
+        Vector eye{};
+        bool storefronts = false;
+    };
+    std::mutex priorityCameraMutex;
+    PriorityCamera priorityCamera;
+
     // Active local lights collected from CRenderPhaseDeferredLighting_LightsToScreen each frame.
     std::mutex lightMutex;
     std::vector<Protocol::Light> stagingLights;
@@ -112,6 +146,7 @@ namespace
     {
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
+        std::unordered_map<uintptr_t, uint64_t> visibleUntil;
         float centre[3]{};
         float radius = 0.0f;
         uint64_t lastRefresh = 0;
@@ -160,11 +195,10 @@ namespace
 
     struct Connection
     {
-        struct DeferredMesh
+        struct MeshCost
         {
-            uint32_t requiredBytes;
-            uint32_t lastSeen;
-            bool storefront;
+            uint32_t bytes;
+            uint64_t lastSeen;
         };
         struct TextureSlot
         {
@@ -185,7 +219,8 @@ namespace
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
         size_t textureBytes = 0;
         uint64_t nextTextureRetry = 0;
-        std::unordered_map<uint64_t, DeferredMesh> deferred;
+        std::unordered_map<uint64_t, MeshCost> meshCosts;
+        uint64_t nextMeshCostSweep = 0;
         bool moreToSend = false;
         bool reported = false;
         bool tried = false;
@@ -646,6 +681,39 @@ namespace
         bool valid = false;
     };
 
+    struct WorldBox
+    {
+        float min[3];
+        float max[3];
+
+        float DistanceSquared(const float centre[3]) const
+        {
+            float distance = 0.0f;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const float outside = (std::max)({ min[axis] - centre[axis], centre[axis] - max[axis], 0.0f });
+                distance += outside * outside;
+            }
+            return distance;
+        }
+
+        bool Intersects(const PriorityFrustum& frustum) const
+        {
+            if (!frustum.count)
+                return false;
+            for (size_t i = 0; i < frustum.count; ++i)
+            {
+                const auto& plane = frustum.planes[i];
+                const float x = plane.normal.x >= 0.0f ? max[0] : min[0];
+                const float y = plane.normal.y >= 0.0f ? max[1] : min[1];
+                const float z = plane.normal.z >= 0.0f ? max[2] : min[2];
+                if (Dot(plane.normal, { x, y, z }) + plane.offset < 0.0f)
+                    return false;
+            }
+            return true;
+        }
+    };
+
     struct Candidate
     {
         Placement placement;
@@ -654,16 +722,17 @@ namespace
         uint16_t model;
         uint32_t flags;
         float distanceSquared;
+        WorldBox bounds;
+        float priorityDistanceSquared = 0.0f;
     };
 
-    // Squared distance to a conservative world-space box, including scaled entities and long map sections whose
-    // origin is outside the radius. The result uses the player position alone, so turning the view never selects a model.
-    float DistanceSquared(const Placement& placement, const Model& model, const float centre[3])
+    // Conservative bounds of scaled entities and long map sections whose origin is outside the collection radius.
+    WorldBox WorldBounds(const Placement& placement, const Model& model)
     {
-        float distance = 0.0f;
+        WorldBox bounds{};
         for (int row = 0; row < 3; ++row)
         {
-            float low = placement.rows[row][3] - centre[row], high = low;
+            float low = placement.rows[row][3], high = low;
             for (int axis = 0; axis < 3; ++axis)
             {
                 const float a = placement.rows[row][axis] * model.box[0][axis];
@@ -671,10 +740,96 @@ namespace
                 low += (std::min)(a, b);
                 high += (std::max)(a, b);
             }
-            const float outside = (std::max)({ low, -high, 0.0f });
-            distance += outside * outside;
+            bounds.min[row] = low;
+            bounds.max[row] = high;
         }
-        return distance;
+        return bounds;
+    }
+
+    PriorityCamera MakePriorityCamera(const Protocol::FrameData& frame)
+    {
+        PriorityCamera camera{};
+        const float eyeW = frame.ClipToWorld[3][2];
+        if (!(frame.Flags & Protocol::ReflectionFlags::Enabled) || !std::isfinite(eyeW) || std::abs(eyeW) <= 1e-8f)
+            return camera;
+        camera.eye = { frame.ClipToWorld[0][2] / eyeW, frame.ClipToWorld[1][2] / eyeW, frame.ClipToWorld[2][2] / eyeW };
+        if (!std::isfinite(Dot(camera.eye, camera.eye)))
+            return {};
+        camera.storefronts = (frame.Flags & Protocol::ReflectionFlags::Storefronts) != 0;
+
+        const auto& clip = frame.WorldToClip;
+        for (int axis = 0; axis < 2; ++axis)
+            for (float sign : { -1.0f, 1.0f })
+            {
+                // A margin keeps nearby objects eligible while they are crossing the edge of the screen.
+                constexpr float padding = 1.15f;
+                const PriorityPlane plane{
+                    { padding * clip[3][0] + sign * clip[axis][0], padding * clip[3][1] + sign * clip[axis][1],
+                        padding * clip[3][2] + sign * clip[axis][2] },
+                    padding * clip[3][3] + sign * clip[axis][3]
+                };
+                const float lengthSquared = Dot(plane.normal, plane.normal);
+                if (!std::isfinite(plane.offset) || !std::isfinite(lengthSquared) || lengthSquared <= 1e-8f)
+                    return {};
+                camera.frustum.planes[camera.frustum.count++] = plane;
+            }
+        return camera;
+    }
+
+    std::array<PriorityFrustum, 2> ReflectedPriorityFrusta(const PriorityCamera& camera)
+    {
+        std::array<PriorityFrustum, 2> reflections{};
+        if (!camera.frustum.count || !camera.storefronts)
+            return reflections;
+        size_t count = 0;
+        for (const auto& inst : staticCache.storefronts)
+        {
+            auto worldVertex = [&](uint32_t index)
+            {
+                const auto& p = inst.mesh->positions[index];
+                const auto& m = inst.objectToWorld;
+                return Vector{
+                    p[0] * m[0][0] + p[1] * m[0][1] + p[2] * m[0][2] + m[0][3],
+                    p[0] * m[1][0] + p[1] * m[1][1] + p[2] * m[1][2] + m[1][3],
+                    p[0] * m[2][0] + p[1] * m[2][1] + p[2] * m[2][2] + m[2][3]
+                };
+            };
+            const auto& indices = inst.mesh->storefrontTriangle;
+            const auto a = worldVertex(indices[0]), b = worldVertex(indices[1]), c = worldVertex(indices[2]);
+            const auto toEye = camera.eye - (a + b + c) * (1.0f / 3.0f);
+            if (Dot(toEye, toEye) > Protocol::StorefrontRange * Protocol::StorefrontRange)
+                continue;
+            const WorldBox triangle{
+                { (std::min)({ a.x, b.x, c.x }), (std::min)({ a.y, b.y, c.y }), (std::min)({ a.z, b.z, c.z }) },
+                { (std::max)({ a.x, b.x, c.x }), (std::max)({ a.y, b.y, c.y }), (std::max)({ a.z, b.z, c.z }) }
+            };
+            if (!triangle.Intersects(camera.frustum))
+                continue;
+            auto normal = Cross(b - a, c - a);
+            const float lengthSquared = Dot(normal, normal);
+            if (!std::isfinite(lengthSquared) || lengthSquared <= 1e-8f)
+                continue;
+            normal = normal * ((Dot(normal, toEye) < 0.0f ? -1.0f : 1.0f) / std::sqrt(lengthSquared));
+            const float depth = Dot(normal, a);
+            if (count && Dot(reflections[0].planes[4].normal, normal) > 0.995f &&
+                std::abs(reflections[0].planes[4].offset + depth) < 0.5f)
+                continue;
+
+            // Reflect the camera's frustum in the glass and retain the side of the pane facing the camera.
+            auto& reflected = reflections[count++];
+            reflected = camera.frustum;
+            for (size_t i = 0; i < reflected.count; ++i)
+            {
+                auto& plane = reflected.planes[i];
+                const float alongNormal = 2.0f * Dot(normal, plane.normal);
+                plane.normal = plane.normal - normal * alongNormal;
+                plane.offset += depth * alongNormal;
+            }
+            reflected.planes[reflected.count++] = { normal, -depth };
+            if (count == reflections.size())
+                break;
+        }
+        return reflections;
     }
 
     struct MeshSource
@@ -889,6 +1044,26 @@ namespace
         mesh->cutout = source.cutout;
         mesh->decal = source.decal;
         mesh->storefront = source.storefront;
+        if (source.storefront)
+        {
+            float largest = 0.0f;
+            const auto vertex = [&](uint32_t i)
+            {
+                const auto& p = mesh->positions[i];
+                return Vector{ p[0], p[1], p[2] };
+            };
+            for (size_t i = 0; i < mesh->indices.size(); i += 3)
+            {
+                const auto a = vertex(mesh->indices[i]);
+                const auto cross = Cross(vertex(mesh->indices[i + 1]) - a, vertex(mesh->indices[i + 2]) - a);
+                const float areaSquared = Dot(cross, cross);
+                if (areaSquared > largest)
+                {
+                    largest = areaSquared;
+                    mesh->storefrontTriangle = { mesh->indices[i], mesh->indices[i + 1], mesh->indices[i + 2] };
+                }
+            }
+        }
         mesh->id = ++nextMeshId;
         return mesh;
     }
@@ -1517,14 +1692,15 @@ namespace
                         return;
                 }
             }
-            const float distanceSquared = DistanceSquared(placement, model, centre);
+            const auto bounds = WorldBounds(placement, model);
+            const float distanceSquared = bounds.DistanceSquared(centre);
             const float limitSquared = (flags & (Protocol::InstanceFlags::Object | Protocol::InstanceFlags::Ped)) != 0
                 ? propPedRadiusSquared : radiusSquared;
             if (distanceSquared <= limitSquared)
             {
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
                 const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
-                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared });
+                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds });
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
                 else if (flags & Protocol::InstanceFlags::Vehicle)
@@ -1609,11 +1785,34 @@ namespace
 
         if (refreshStatic)
         {
+            PriorityCamera camera;
+            {
+                std::lock_guard lock(priorityCameraMutex);
+                camera = priorityCamera;
+            }
+            const auto reflections = ReflectedPriorityFrusta(camera);
             buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, staticCandidates); });
             const uint32_t objBeforeDummy = stats.objects;
             dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, staticCandidates); });
+            constexpr float nearDistanceSquared = 45.0f * 45.0f;
+            constexpr uint64_t visibilityGraceMs = 2000;
+            std::erase_if(staticCache.visibleUntil, [now](const auto& entry) { return entry.second <= now; });
+            for (auto& candidate : staticCandidates)
+            {
+                candidate.priorityDistanceSquared = candidate.distanceSquared;
+                if (candidate.distanceSquared <= nearDistanceSquared)
+                    continue;
+                const bool visible = candidate.bounds.Intersects(camera.frustum) ||
+                    std::ranges::any_of(reflections, [&](const auto& frustum) { return candidate.bounds.Intersects(frustum); });
+                if (visible)
+                    staticCache.visibleUntil[candidate.entity] = now + visibilityGraceMs;
+                const float weight = visible ? 0.5f : staticCache.visibleUntil.contains(candidate.entity) ? 0.7f : 1.0f;
+                candidate.priorityDistanceSquared = (std::max)(nearDistanceSquared, candidate.distanceSquared * weight);
+            }
             std::sort(staticCandidates.begin(), staticCandidates.end(), [](const Candidate& a, const Candidate& b)
             {
+                if (a.priorityDistanceSquared != b.priorityDistanceSquared)
+                    return a.priorityDistanceSquared < b.priorityDistanceSquared;
                 return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
             });
             std::unordered_set<uintptr_t> staticLodParents;
@@ -1847,7 +2046,8 @@ namespace
             link.failedTextures.clear();
             link.textureBytes = 0;
             link.nextTextureRetry = 0;
-            link.deferred.clear();
+            link.meshCosts.clear();
+            link.nextMeshCostSweep = 0;
             link.moreToSend = false;
             link.reported = false;
             helperReady.store(false);
@@ -1868,28 +2068,25 @@ namespace
         FillFrameData(shared.Frame);
         ++shared.FrameSerial;
 
+        const auto now = GetTickCount64();
+        bool costsChanged = false;
         if (link.acknowledged != shared.SeenSerial)
         {
             link.acknowledged = shared.SeenSerial;
-            for (uint32_t i = 0; i < (std::min)(shared.RejectedCount, Protocol::MaxNewMeshes); ++i)
+            for (uint32_t i = 0; i < (std::min)(shared.MeshResultCount, Protocol::MaxNewMeshes); ++i)
             {
-                const auto& rejected = shared.Rejected[i];
-                link.resident.erase(rejected.Id);
-                link.deferred[rejected.Id] = { rejected.RequiredBytes, shared.SeenSerial,
-                    (rejected.Flags & Protocol::GeometryFlags::Storefront) != 0 };
+                const auto& result = shared.MeshResults[i];
+                const auto previous = link.meshCosts.find(result.Id);
+                const uint32_t oldCost = previous == link.meshCosts.end() ? Protocol::BlasAlignment : previous->second.bytes;
+                costsChanged |= oldCost != result.RequiredBytes;
+                link.meshCosts.insert_or_assign(result.Id, Connection::MeshCost{ result.RequiredBytes, now });
+                if (!result.Resident)
+                    link.resident.erase(result.Id);
             }
         }
         auto snapshot = published.load();
-        uint32_t freeWorldBytes = shared.FreeWorldBottomBytes;
-        uint32_t freeStorefrontBytes = shared.FreeStorefrontBottomBytes;
-        const bool canRetry = std::any_of(link.deferred.begin(), link.deferred.end(), [&](const auto& entry)
-        {
-            const auto& mesh = entry.second;
-            return mesh.requiredBytes <= (mesh.storefront ? freeStorefrontBytes : freeWorldBytes);
-        });
-        const auto now = GetTickCount64();
         const bool retryTexture = link.nextTextureRetry && now >= link.nextTextureRetry;
-        if (snapshot == link.sent && !link.moreToSend && !canRetry && !retryTexture)
+        if (snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
             return;
 
         const auto serial = shared.Serial + 1;
@@ -1903,6 +2100,9 @@ namespace
         size_t texBytes = 0;
         uint32_t instances = 0;
         uint32_t newMeshes = 0;
+        uint32_t freeWorldBytes = Protocol::WorldBlasBudgetBytes;
+        uint32_t freeStorefrontBytes = Protocol::StorefrontBlasBudgetBytes;
+        uint32_t skippedByBudget = 0;
         link.moreToSend = false;
         if (snapshot)
             for (const auto& instance : snapshot->instances)
@@ -1912,16 +2112,26 @@ namespace
                     instance.posedPositions->size() == mesh.positions.size();
                 const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
                 const auto& posVec = isDynamic ? *instance.posedPositions : mesh.positions;
-                if (!link.resident.contains(meshId) && !used.contains(meshId))
+                const bool firstInstance = !used.contains(meshId);
+                auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
+                uint32_t requiredBytes = 0;
+                if (firstInstance)
                 {
-                    auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
-                    const auto deferred = link.deferred.find(meshId);
-                    if (deferred != link.deferred.end())
+                    // Charge each unique BLAS once, including residents. Unselected residents can then be evicted.
+                    requiredBytes = Protocol::BlasAlignment;
+                    if (const auto known = link.meshCosts.find(meshId); known != link.meshCosts.end())
                     {
-                        deferred->second.lastSeen = serial;
-                        if (deferred->second.requiredBytes > freeBytes)
-                            continue;
+                        known->second.lastSeen = now;
+                        requiredBytes = known->second.bytes;
                     }
+                    if (requiredBytes > freeBytes)
+                    {
+                        ++skippedByBudget;
+                        continue;
+                    }
+                }
+                if (firstInstance && !link.resident.contains(meshId))
+                {
                     const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
                         (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
@@ -1934,15 +2144,13 @@ namespace
                     const size_t vertices = posVec.size() * sizeof(posVec.front());
                     const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
                     const size_t uvBytes = hasUvs ? mesh.uvs.size() * sizeof(uint32_t) : 0;
-                    if (newMeshes == Protocol::MaxNewMeshes || sizeof(record) + vertices + indices + uvBytes > Protocol::GeometryCapacity - bytes)
+                    const size_t payload = sizeof(record) + vertices + indices + uvBytes;
+                    if (payload > Protocol::GeometryCapacity)
+                        continue;
+                    if (newMeshes == Protocol::MaxNewMeshes || payload > Protocol::GeometryCapacity - bytes)
                     {
                         link.moreToSend = true;
                         continue;
-                    }
-                    if (deferred != link.deferred.end())
-                    {
-                        freeBytes -= deferred->second.requiredBytes;
-                        link.deferred.erase(deferred);
                     }
                     auto* data = shared.GeometryData + bytes;
                     std::memcpy(data, &record, sizeof(record));
@@ -1950,10 +2158,10 @@ namespace
                     std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
                     if (hasUvs)
                         std::memcpy(data + sizeof(record) + vertices + indices, mesh.uvs.data(), uvBytes);
-                    bytes += sizeof(record) + vertices + indices + uvBytes;
+                    bytes += payload;
                     ++newMeshes;
                 }
-                else if (isDynamic && !used.contains(meshId))
+                else if (isDynamic && firstInstance)
                 {
                     const Protocol::Geometry record{
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
@@ -1975,7 +2183,11 @@ namespace
                     if (!diffuseSlot && mesh.grcTexture != instance.overrideTexture)
                         diffuseSlot = PublishTexture(mesh.grcTexture, serial, now, decodeBudget, texBytes);
                 }
-                used.insert(meshId);
+                if (firstInstance)
+                {
+                    freeBytes -= requiredBytes;
+                    used.insert(meshId);
+                }
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
                 out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u);
@@ -1984,8 +2196,14 @@ namespace
                 out.Reserved = 0;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
-        std::erase_if(link.deferred, [serial](const auto& entry) { return entry.second.lastSeen != serial; });
+        if (now >= link.nextMeshCostSweep)
+        {
+            constexpr uint64_t meshCostLifetime = 10000;
+            std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > meshCostLifetime; });
+            link.nextMeshCostSweep = now + meshCostLifetime;
+        }
         shared.InstanceCount = instances;
+        shared.SkippedByBudget = skippedByBudget;
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);
         shared.Serial = serial;
@@ -2116,6 +2334,11 @@ namespace
                 Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
                 {
                     currentFrame = frame;
+                    const auto camera = MakePriorityCamera(frame);
+                    {
+                        std::lock_guard lock(priorityCameraMutex);
+                        priorityCamera = camera;
+                    }
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0);
                     if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
                         activeRadius.store(sceneRadius);
