@@ -1267,11 +1267,12 @@ namespace
         float m[4][3]{};
     };
 
-    // Read live skinning matrices skin[b] = invBind[b] * objectMatrix[b] (row-vector convention) from CPed's crSkeleton:
+    // Read live world-space skinning matrices (relative to pedWorldPos for FP32 precision) from CPed's crSkeleton:
     // CPed +0x7B4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
-    // crSkeleton +0x04 -> crSkeletonData (+0x0C = m_pCumulativeInverseJoints, stride 0x40),
-    // crSkeleton +0x0C -> m_pObjectMatrices (stride 0x50), +0x10 -> boneCount.
-    bool ReadPedSkinMatrices(uintptr_t ped, std::vector<SkinMatrix>& out)
+    // crSkeleton +0x04 -> crSkeletonData (+0x00 = crBoneData stride 0xE0, +0x60 = defaultPos; +0x0C = invBindRot stride 0x40),
+    // crSkeleton +0x14 -> m_pWorldMatrices (stride 0x40, world-space bone matrices), +0x10 -> boneCount.
+    // p_world = ((p_bind - defaultPos[b]) * invBindRot[b]) * worldMat[b]
+    bool ReadPedSkinMatrices(uintptr_t ped, const float pedWorldPos[3], std::vector<SkinMatrix>& out)
     {
         out.clear();
         const auto fragInst = Read<uintptr_t>(ped + 0x7B4);
@@ -1280,20 +1281,22 @@ namespace
         if (skeleton <= 0x10000)
             return false;
         const auto skelData = Read<uintptr_t>(skeleton + 0x04);
-        const auto objMats = Read<uintptr_t>(skeleton + 0x0C);
+        const auto worldMats = Read<uintptr_t>(skeleton + 0x14);
         const auto boneCount = Read<uint32_t>(skeleton + 0x10);
-        if (skelData <= 0x10000 || objMats <= 0x10000 || !boneCount || boneCount > 192)
+        if (skelData <= 0x10000 || worldMats <= 0x10000 || !boneCount || boneCount > 192)
             return false;
-        const auto invBind = Read<uintptr_t>(skelData + 0x0C);
-        if (invBind <= 0x10000)
+        const auto boneData = Read<uintptr_t>(skelData + 0x00);
+        const auto invRot = Read<uintptr_t>(skelData + 0x0C);
+        if (boneData <= 0x10000 || invRot <= 0x10000)
             return false;
 
         out.resize(boneCount);
         for (uint32_t b = 0; b < boneCount; ++b)
         {
-            float a[4][4]{}, bm[4][4]{};
-            if (!Copy(a, invBind + size_t(b) * 0x40, sizeof(a)) ||
-                !Copy(bm, objMats + size_t(b) * 0x50, sizeof(bm)))
+            float bt[3]{}, ir[4][4]{}, wm[4][4]{};
+            if (!Copy(bt, boneData + size_t(b) * 0xE0 + 0x60, sizeof(bt)) ||
+                !Copy(ir, invRot + size_t(b) * 0x40, sizeof(ir)) ||
+                !Copy(wm, worldMats + size_t(b) * 0x40, sizeof(wm)))
             {
                 out.clear();
                 return false;
@@ -1302,10 +1305,10 @@ namespace
             for (int r = 0; r < 3; ++r)
             {
                 for (int c = 0; c < 3; ++c)
-                    dst[r][c] = a[r][0] * bm[0][c] + a[r][1] * bm[1][c] + a[r][2] * bm[2][c];
+                    dst[r][c] = ir[r][0] * wm[0][c] + ir[r][1] * wm[1][c] + ir[r][2] * wm[2][c];
             }
             for (int c = 0; c < 3; ++c)
-                dst[3][c] = a[3][0] * bm[0][c] + a[3][1] * bm[1][c] + a[3][2] * bm[2][c] + bm[3][c];
+                dst[3][c] = -(bt[0] * dst[0][c] + bt[1] * dst[1][c] + bt[2] * dst[2][c]) + (wm[3][c] - pedWorldPos[c]);
             for (int r = 0; r < 4; ++r)
                 for (int c = 0; c < 3; ++c)
                     if (!std::isfinite(dst[r][c]))
@@ -1479,6 +1482,36 @@ namespace
                 if (!drawable)
                     ++stats.unloaded;
                 entry->second = ReadMeshes(drawable, candidate.model, now, stats, allowSkinned);
+                // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
+                // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
+                // child+0x90 = undamaged rmcDrawable*).
+                if (entry->second.empty())
+                {
+                    if (const auto miIt = models.find(candidate.model); miIt != models.end() && miIt->second.info)
+                    {
+                        const auto frag = Read<uintptr_t>(miIt->second.info + 8);
+                        if (frag > 0x10000)
+                        {
+                            const auto children = Read<uintptr_t>(frag + 0xD4);
+                            const auto childCount = Read<uint8_t>(frag + 0x1F2);
+                            if (children > 0x10000 && childCount > 0 && childCount <= 64)
+                            {
+                                for (uint8_t k = 0; k < childCount; ++k)
+                                {
+                                    const auto child = Read<uintptr_t>(children + size_t(k) * sizeof(uintptr_t));
+                                    if (child <= 0x10000)
+                                        continue;
+                                    const auto childDrw = Read<uintptr_t>(child + 0x90);
+                                    if (childDrw <= 0x10000)
+                                        continue;
+                                    auto part = ReadMeshes(childDrw, candidate.model, now, stats, allowSkinned);
+                                    for (auto& m : part)
+                                        entry->second.push_back(std::move(m));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if (candidate.parent && !entry->second.empty())
                 lodParents.insert(candidate.parent);
@@ -1498,11 +1531,16 @@ namespace
             const auto& meshes = isPed ? byPed.at(candidate.entity) : byModel.at(candidate.model);
             const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
                 ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
+            const float pedPos[3] = {
+                candidate.placement.rows[0][3],
+                candidate.placement.rows[1][3],
+                candidate.placement.rows[2][3]
+            };
             bool skinThisPed = false;
             if (isPed && !meshes.empty() &&
                 (candidate.entity == playerPed || (animatedPeds < MaxAnimatedPeds && candidate.distanceSquared <= MaxAnimatedDistSq)))
             {
-                if (ReadPedSkinMatrices(candidate.entity, skinMats))
+                if (ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
                 {
                     skinThisPed = true;
                     ++animatedPeds;
@@ -1516,6 +1554,7 @@ namespace
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
                 instance.colorRgb8 = vehiclePaint;
+                bool skinnedInstance = false;
                 if (skinThisPed && !mesh->skin.empty())
                 {
                     if (auto posed = SkinMeshPositions(*mesh, skinMats))
@@ -1527,9 +1566,20 @@ namespace
                         it->second.lastUsed = now;
                         instance.dynamicMeshId = it->second.id;
                         instance.posedPositions = std::move(posed);
+                        skinnedInstance = true;
                     }
                 }
-                std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                if (skinnedInstance)
+                {
+                    // Posed vertices are already in world orientation relative to pedPos.
+                    instance.objectToWorld[0][0] = 1.0f; instance.objectToWorld[0][1] = 0.0f; instance.objectToWorld[0][2] = 0.0f; instance.objectToWorld[0][3] = pedPos[0];
+                    instance.objectToWorld[1][0] = 0.0f; instance.objectToWorld[1][1] = 1.0f; instance.objectToWorld[1][2] = 0.0f; instance.objectToWorld[1][3] = pedPos[1];
+                    instance.objectToWorld[2][0] = 0.0f; instance.objectToWorld[2][1] = 0.0f; instance.objectToWorld[2][2] = 1.0f; instance.objectToWorld[2][3] = pedPos[2];
+                }
+                else
+                {
+                    std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                }
                 stats.triangles += mesh->indices.size() / 3;
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
