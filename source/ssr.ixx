@@ -60,6 +60,7 @@ export void RenderScreenSpaceReflections()
     R.SSRResult = nullptr;
     R.bSSRValidThisFrame = false;
     R.bSSRDebugValid = false;
+    R.bSSRTraceHalfValid = false;
     R.bGlassFrameValid = false;
     R.bSSRDenoised = false;
 
@@ -302,6 +303,12 @@ export void RenderScreenSpaceReflections()
             {
                 pDevice->SetRenderTarget(1, oldTarget1);
                 SAFE_RELEASE(oldTarget1);
+            }
+            if (rtOn && R.SSRTraceTex[1] && R.SSRTraceTex[1]->mD3DTexture)
+            {
+                if (!half && R.SSRTraceSurf[0] && R.SSRTraceSurf[1])
+                    pDevice->StretchRect(R.SSRTraceSurf[0], nullptr, R.SSRTraceSurf[1], nullptr, D3DTEXF_LINEAR);
+                R.bSSRTraceHalfValid = half || (R.SSRTraceSurf[0] && R.SSRTraceSurf[1]);
             }
         }
         else

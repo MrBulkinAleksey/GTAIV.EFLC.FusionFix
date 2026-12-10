@@ -59,6 +59,7 @@ export namespace Upscaler
         IDirect3DTexture9* Normal = nullptr;
         IDirect3DTexture9* Specular = nullptr;
         IDirect3DTexture9* Reflection = nullptr;
+        IDirect3DTexture9* Ssr = nullptr;
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
         float SunColor[3]{ 1.0f, 0.96f, 0.9f };
@@ -295,8 +296,24 @@ namespace
         virtual bool SubmitOutput(IDirect3DTexture9* target, Protocol::Texture index, uint64_t waitValue, bool afterInputs) = 0;
 
         // Size of a shared texture
-        uint32_t Width(size_t index) const { return Protocol::IsOutputSize(static_cast<Protocol::Texture>(index)) ? outputWidth : width; }
-        uint32_t Height(size_t index) const { return Protocol::IsOutputSize(static_cast<Protocol::Texture>(index)) ? outputHeight : height; }
+        uint32_t Width(size_t index) const
+        {
+            const auto tex = static_cast<Protocol::Texture>(index);
+            if (Protocol::IsOutputSize(tex))
+                return outputWidth;
+            if (Protocol::IsHalfRenderSize(tex))
+                return (std::max)(width / 2, 1u);
+            return width;
+        }
+        uint32_t Height(size_t index) const
+        {
+            const auto tex = static_cast<Protocol::Texture>(index);
+            if (Protocol::IsOutputSize(tex))
+                return outputHeight;
+            if (Protocol::IsHalfRenderSize(tex))
+                return (std::max)(height / 2, 1u);
+            return height;
+        }
         // The helper won't signal value on the output and present fences any more: the GPU work that waits for it is let go
         // from the CPU
         virtual void SignalFromCpu(uint64_t value) = 0;
@@ -487,7 +504,7 @@ namespace
         {
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -733,8 +750,8 @@ namespace
                 const auto tex = static_cast<Protocol::Texture>(i);
                 if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
                     continue;
-                auto iw = Protocol::IsOutputSize(static_cast<Protocol::Texture>(i)) ? ow : w;
-                auto ih = Protocol::IsOutputSize(static_cast<Protocol::Texture>(i)) ? oh : h;
+                auto iw = Protocol::IsOutputSize(tex) ? ow : (Protocol::IsHalfRenderSize(tex) ? (std::max)(w / 2, 1u) : w);
+                auto ih = Protocol::IsOutputSize(tex) ? oh : (Protocol::IsHalfRenderSize(tex) ? (std::max)(h / 2, 1u) : h);
                 ok = handle && ImportImage(images[i], handle, Format(i), iw, ih);
                 if (!ok)
                 {
@@ -1675,6 +1692,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
+        IDirect3DTexture9* RtSsr = nullptr;        // A16B16G16R16F half-res raw SSR trace, optional
         uint32_t Width = 0;           // render size of the inputs
         uint32_t Height = 0;
         uint32_t OutputWidth = 0;     // size of Output, 0 for the render size
@@ -1915,6 +1933,7 @@ export namespace Upscaler
         {
             inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
             inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
+            inputs[static_cast<size_t>(Protocol::Texture::RtSsr)] = frame.RtSsr;
         }
         if (!bridge->SubmitInputs(inputs, inputValue))
         {

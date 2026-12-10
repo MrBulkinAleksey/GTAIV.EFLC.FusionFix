@@ -90,6 +90,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t FastChecker = 1u << 1;
         constexpr uint32_t HistoryValid = 1u << 2;
         constexpr uint32_t ResetCache = 1u << 3;
+        constexpr uint32_t HasSsrMask = 1u << 4;
     }
 
     struct FrameData

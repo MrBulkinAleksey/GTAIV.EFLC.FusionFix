@@ -2357,6 +2357,8 @@ public:
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled;
             if (rtTargets.FastChecker)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::FastChecker;
+            if (rtTargets.Ssr)
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasSsrMask;
             if (!frame.Reset)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HistoryValid;
             else
@@ -2367,6 +2369,7 @@ public:
             frame.RtNormal = rtTargets.Normal;
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
+            frame.RtSsr = rtTargets.Ssr;
         }
         else if (Upscaler::SetRayTracingFrame)
         {

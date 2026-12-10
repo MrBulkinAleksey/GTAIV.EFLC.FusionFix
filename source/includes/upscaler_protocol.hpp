@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 18;
+    constexpr uint32_t Version = 19;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -85,9 +85,10 @@ namespace UpscalerProtocol
     // RtNormal     DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_1_ packed world normals
     // RtSpecular   DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_2_ specular intensity, gloss, AO
     // RtReflection DXGI_FORMAT_R16G16B16A16_FLOAT written by the helper (HDR radiance, linear view depth)
+    // RtSsr        DXGI_FORMAT_R16G16B16A16_FLOAT half render size raw SSR trace (alpha = SSR hit confidence)
     enum class Texture : uint32_t
     {
-        Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular, RtReflection, Count
+        Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular, RtReflection, RtSsr, Count
     };
 
     // The inputs the game copies every frame
@@ -99,10 +100,16 @@ namespace UpscalerProtocol
         return texture == Texture::Present || texture == Texture::Generated || texture == Texture::HudLess;
     }
 
-    // Optional ray-tracing textures, at render size
+    // Optional ray-tracing textures (render size, except RtSsr at half render size)
     constexpr bool IsRayTracingTexture(Texture texture)
     {
-        return texture == Texture::RtNormal || texture == Texture::RtSpecular || texture == Texture::RtReflection;
+        return texture == Texture::RtNormal || texture == Texture::RtSpecular ||
+            texture == Texture::RtReflection || texture == Texture::RtSsr;
+    }
+
+    constexpr bool IsHalfRenderSize(Texture texture)
+    {
+        return texture == Texture::RtSsr;
     }
 
     // At the output size, the others at the render size

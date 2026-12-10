@@ -319,6 +319,7 @@ private:
         }
         PostFxResources.nGIAccumFrame = 0;
         PostFxResources.bSSRDebugValid = false;
+        PostFxResources.bSSRTraceHalfValid = false;
         PostFxResources.bSSRValidThisFrame = false;
         PostFxResources.nSSRHistoryFrame = 0;
         PostFxResources.bSSRReprojValid = false;
@@ -718,6 +719,7 @@ private:
                 out.Normal = R.mNormalRT->mD3DTexture;
                 out.Specular = R.mSpecularRT->mD3DTexture;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
+                out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.FastChecker = R.bRTReflectionsFast;
                 out.FullRoughness = R.fRTReflectionsFullRoughness;
                 out.SceneRadius = R.fRTReflectionsRadius;

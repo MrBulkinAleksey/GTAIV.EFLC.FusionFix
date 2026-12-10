@@ -52,6 +52,7 @@ cbuffer Constants : register(b0)
 
 static const uint FlagFastChecker = 2u;
 static const uint FlagHistoryValid = 4u;
+static const uint FlagHasSsrMask = 16u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 
@@ -64,6 +65,7 @@ ByteAddressBuffer surfaceNormals : register(t5);
 ByteAddressBuffer instanceMeta : register(t6);
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
+Texture2D<float4> ssrTrace : register(t9);
 
 RWTexture2D<float4> reflectionRaw : register(u0);
 RWTexture2D<float4> reflectionGuide : register(u1);
@@ -685,10 +687,38 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
     return RebuiltLight(hit, hitPos, viewDir);
 }
 
+bool IsSsrSkipped(uint2 coord)
+{
+    if ((flags & FlagHasSsrMask) == 0u)
+        return false;
+    uint ssrW, ssrH;
+    ssrTrace.GetDimensions(ssrW, ssrH);
+    if (ssrW == 0u || ssrH == 0u)
+        return false;
+    const int2 maxP = int2(int(ssrW) - 1, int(ssrH) - 1);
+    const int2 p = min(int2(coord >> 1), maxP);
+    // Raw SSRTrace_PS alpha: -1 = no surface, 0 = miss, 0..1 = SSR hit confidence.
+    // Skip DXR only where SSR has a solid hit (>= 0.90) both here and across the 4 half-res
+    // cardinal neighbours (~2 full-res px margin) so SSR/DXR boundaries and small camera motion
+    // stay seamless without 1-frame holes.
+    if (ssrTrace[p].a < 0.90)
+        return false;
+    const float minNeighbor = min(
+        min(ssrTrace[max(p - int2(1, 0), int2(0, 0))].a, ssrTrace[min(p + int2(1, 0), maxP)].a),
+        min(ssrTrace[max(p - int2(0, 1), int2(0, 0))].a, ssrTrace[min(p + int2(0, 1), maxP)].a));
+    return minNeighbor >= 0.90;
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
+    if (IsSsrSkipped(id.xy))
+    {
+        reflectionRaw[id.xy] = 0.0;
+        reflectionGuide[id.xy] = 0.0;
+        return;
+    }
     const int2 pixel = int2(id.xy);
 
     bool valid;
@@ -806,7 +836,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
 void FillReflection(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
-    if (IsAnchor(id.xy)) return;
+    if (IsAnchor(id.xy) || IsSsrSkipped(id.xy)) return;
     const int2 pixel = int2(id.xy);
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     bool reflective;

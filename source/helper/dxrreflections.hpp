@@ -77,7 +77,7 @@ namespace DxrReflections
 
         void Execute(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, const DxrScene::Scene& scene,
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
-            ID3D12Resource* specular, ID3D12Resource* output,
+            ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
             uint32_t width, uint32_t height, LogFunction log)
         {
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
@@ -99,7 +99,7 @@ namespace DxrReflections
                 if (resetCache)
                 {
                     const UINT zeros[4] = { 0, 0, 0, 0 };
-                    const auto gpuHandle = GpuHandle(15); // u6 = radianceCache
+                    const auto gpuHandle = GpuHandle(RadianceCacheSlot); // u6 = radianceCache
                     const auto cpuHandle = clearCpuHeap->GetCPUDescriptorHandleForHeapStart();
                     cmd->ClearUnorderedAccessViewUint(gpuHandle, cpuHandle, radianceCache.Get(), zeros, 0, nullptr);
                     UavBarrier(cmd, radianceCache.Get());
@@ -138,20 +138,22 @@ namespace DxrReflections
                 cb.flags = frame->Flags;
                 if (!hasHistory)
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                if (!ssr)
+                    cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 std::memcpy(mappedConstants, &cb, sizeof(cb));
 
-                // Write SRVs (slots 0..8) and UAVs (slots 9..16)
-                WriteDescriptors(scene, color, depth, normal, specular, output);
+                // Write SRVs (slots 0..9) and UAVs (slots 10..17)
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output);
 
                 ID3D12DescriptorHeap* heaps[] = { srvUavHeap.Get() };
                 cmd->SetDescriptorHeaps(1, heaps);
                 cmd->SetComputeRootSignature(rootSig.Get());
                 cmd->SetComputeRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress());
                 cmd->SetComputeRootDescriptorTable(1, GpuHandle(0));
-                cmd->SetComputeRootDescriptorTable(2, GpuHandle(9));
+                cmd->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
 
                 const UINT gx = (width + 7) / 8;
                 const UINT gy = (height + 7) / 8;
@@ -203,6 +205,9 @@ namespace DxrReflections
     private:
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1024;
+        static constexpr UINT SrvCount = 10;
+        static constexpr UINT UavBase = SrvCount;
+        static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = 20;
         static constexpr UINT TimestampsPerFrame = 5;
         static constexpr UINT TimingSlots = 4;
@@ -328,10 +333,10 @@ namespace DxrReflections
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-            // Root signature: b0 CBV + t0..t8 SRV table + u0..u7 UAV table
+            // Root signature: b0 CBV + t0..t9 SRV table + u0..u7 UAV table
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            srvRange.NumDescriptors = 9;
+            srvRange.NumDescriptors = SrvCount;
             srvRange.BaseShaderRegister = 0;
 
             D3D12_DESCRIPTOR_RANGE uavRange{};
@@ -393,7 +398,7 @@ namespace DxrReflections
             cacheUav.Format = DXGI_FORMAT_R32_UINT;
             cacheUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             device->CreateUnorderedAccessView(radianceCache.Get(), nullptr, &cacheUav, clearCpuHeap->GetCPUDescriptorHandleForHeapStart());
-            device->CreateUnorderedAccessView(radianceCache.Get(), nullptr, &cacheUav, CpuHandle(15));
+            device->CreateUnorderedAccessView(radianceCache.Get(), nullptr, &cacheUav, CpuHandle(RadianceCacheSlot));
 
             // Optional GPU timestamp queries for per-pass timing telemetry
             if (queue && SUCCEEDED(queue->GetTimestampFrequency(&timestampFreq)) && timestampFreq > 0)
@@ -447,7 +452,7 @@ namespace DxrReflections
         }
 
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
-            ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* output)
+            ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output)
         {
             // t0: TLAS
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv{};
@@ -484,6 +489,7 @@ namespace DxrReflections
             makeRawSrv(6, scene.InstanceMetaBuffer(), scene.PlacedInstances() * 4);
             makeRawSrv(7, scene.SurfaceUvs(), scene.SurfaceUvWords());
             makeRawSrv(8, scene.TexturePool(), scene.TexturePoolWords());
+            makeTexSrv(9, ssr, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
             auto makeTexUav = [&](UINT slot, ID3D12Resource* res, DXGI_FORMAT fmt)
             {
@@ -492,14 +498,14 @@ namespace DxrReflections
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(res, nullptr, &desc, CpuHandle(slot));
             };
-            makeTexUav(9, reflectionRaw.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(10, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(11, historyA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(12, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(13, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(14, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(15, radianceCache.Get(), DXGI_FORMAT_R32_UINT);
-            makeTexUav(16, output, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 0, reflectionRaw.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 1, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 2, historyA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(RadianceCacheSlot, radianceCache.Get(), DXGI_FORMAT_R32_UINT);
+            makeTexUav(UavBase + 7, output, DXGI_FORMAT_R16G16B16A16_FLOAT);
         }
     };
 }

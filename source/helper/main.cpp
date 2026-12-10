@@ -1965,14 +1965,18 @@ namespace
             }
             if (flags & Protocol::ConfigureFlags::RayTracingReflections)
             {
+                const uint32_t ssrW = (std::max)(width / 2, 1u);
+                const uint32_t ssrH = (std::max)(height / 2, 1u);
                 if (!device.CreateTexture(T::RtNormal, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
                     !device.CreateTexture(T::RtSpecular, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
-                    !device.CreateTexture(T::RtReflection, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
+                    !device.CreateTexture(T::RtReflection, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
+                    !device.CreateTexture(T::RtSsr, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
                 {
                     Log("DXR reflection shared textures could not be created at %ux%u", width, height);
                     device.ReleaseTexture(T::RtNormal);
                     device.ReleaseTexture(T::RtSpecular);
                     device.ReleaseTexture(T::RtReflection);
+                    device.ReleaseTexture(T::RtSsr);
                     flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
                     shared.Flags = flags;
                 }
@@ -2150,10 +2154,10 @@ namespace
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
-                device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection });
+                device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
                 rayTracingReflections.Execute(cmd, device.queue.Get(), rayTracingScene, device.Texture(T::Color), device.Texture(T::Depth),
-                    device.Texture(T::RtNormal), device.Texture(T::RtSpecular), device.Texture(T::RtReflection), width, height, Log);
-                device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection });
+                    device.Texture(T::RtNormal), device.Texture(T::RtSpecular), device.Texture(T::RtSsr), device.Texture(T::RtReflection), width, height, Log);
+                device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
             }
             device.Stamp(cmd);
             bool evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);

@@ -1150,6 +1150,7 @@ public:
     rage::grcRenderTargetPC* SSRDebugTex = nullptr;
     IDirect3DSurface9* SSRDebugSurf = nullptr;
     bool bSSRDebugValid = false;
+    bool bSSRTraceHalfValid = false; // SSRTraceTex[1] holds this frame's raw half-res SSR trace for DXR ray skipping
 
     // Car glass reflections (shaders/patches/vehicle_glass_reflections.patch). Glass is drawn
     // after lighting and is not in the depth buffer, so the SSR buffer cannot reach it; the
