@@ -105,6 +105,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t ResetCache = 1u << 3;
         constexpr uint32_t HasSsrMask = 1u << 4;
         constexpr uint32_t Storefronts = 1u << 5;
+        constexpr uint32_t HasGlassSceneColor = 1u << 6;
     }
 
     struct FrameData

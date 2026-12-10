@@ -2057,9 +2057,11 @@ namespace
         // Send time-sensitive poses before using the shared geometry packet to stream other BLAS.
         std::stable_partition(snapshot->instances.begin(), snapshot->instances.end(),
             [](const Instance& instance) { return instance.dynamicMeshId != 0; });
-        // Nearby storefronts must survive the instance and upload limits in dense areas.
+        const auto worldInstanceCount = snapshot->instances.size();
         appendInstances(storefronts, false);
         appendInstances(staticCache.storefronts, true);
+        // Storefronts have reserved BLAS memory and need first use of the shared upload packet as well.
+        std::rotate(snapshot->instances.begin(), snapshot->instances.begin() + worldInstanceCount, snapshot->instances.end());
         appendInstances(staticCache.instances, true);
 
         if (debugSceneLog && now >= nextLog)

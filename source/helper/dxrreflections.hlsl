@@ -54,6 +54,7 @@ cbuffer Constants : register(b0)
 static const uint FlagFastChecker = 2u;
 static const uint FlagHistoryValid = 4u;
 static const uint FlagHasSsrMask = 16u;
+static const uint FlagHasGlassSceneColor = 64u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 static const uint WorldMask = 0x01u;
@@ -69,6 +70,7 @@ ByteAddressBuffer instanceMeta : register(t6);
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 Texture2D<float4> ssrTrace : register(t9);
+Texture2D<float4> glassSceneColor : register(t10);
 
 RWTexture2D<float4> reflectionRaw : register(u0);
 RWTexture2D<float4> reflectionGuide : register(u1);
@@ -572,6 +574,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         }
         if (idx != 0xffffffffu && score > 0.0)
         {
+            // Glass has no radiance accumulation. Sum the remaining diffuse light without frame noise.
+            if (storefront)
+            {
+                diffuse += albedo * lights[idx].color * aVal;
+                continue;
+            }
             reservoirTotal += score;
             if (Random(state) * reservoirTotal < score)
             {
@@ -618,12 +626,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     highlight *= 0.15;
     highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
     // Slight diffuse lift (+15%) to match on-screen SSR brightness (which also includes surface env/spec energy)
-    return max(diffuse * 1.15 + highlight, 0.0);
+    return max(diffuse * (storefront ? 1.0 : 1.15) + highlight, 0.0);
 }
 
-bool ScreenLightAt(float3 worldPos, float3 eye, float spread, out float3 light)
+bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, out float3 light, out float confidence)
 {
     light = 0.0;
+    confidence = 0.0;
+    if (storefront && (flags & FlagHasGlassSceneColor) == 0u) return false;
     const float4 clip = mul(worldToClip, float4(worldPos, 1.0));
     if (clip.w <= 0.01) return false;
     const float2 ndc = clip.xy / clip.w;
@@ -637,8 +647,18 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, out float3 light)
     if (!valid) return false;
     const float expected = length(worldPos - eye);
     const float mismatch = abs(length(seen - eye) - expected);
-    if (mismatch > max(0.15, 0.025 * expected)) return false;
+    const float tolerance = max(0.15, 0.025 * expected);
+    if (mismatch > tolerance) return false;
 
+    if (storefront)
+    {
+        const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
+        confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, 0.06, edge);
+        light = max(glassSceneColor[pixel].rgb, 0.0);
+        return true;
+    }
+
+    confidence = 1.0;
     light = max(sceneColor[pixel].rgb, 0.0);
     if (spread <= 0.0) return true;
     const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, 1.0, 8.0);
@@ -667,8 +687,11 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, out float3 light)
 float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront)
 {
     float3 screenLight;
-    if (ScreenLightAt(hitPos, eye, spread, screenLight))
+    float confidence;
+    if (ScreenLightAt(hitPos, eye, spread, storefront, screenLight, confidence))
     {
+        if (storefront && confidence < 1.0)
+            return lerp(RebuiltLight(hit, hitPos, viewDir, true), screenLight, confidence);
         // Only cache static untextured geometry so moving cars/peds never bake onto walls
         // and textured hits stay crisp at full texture resolution instead of 0.5 m blocks.
         if (!storefront && !hit.dynamic && !hit.hasTexture)
@@ -752,7 +775,8 @@ float4 TraceStorefrontPixel(float2 samplePosition)
     HitInfo hit;
     if (!TraceNearest(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, hit)) return 0.0;
     const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
-    return float4(ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0, true), depthGlass);
+    const float3 light = ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0, true);
+    return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
 }
 
 [numthreads(8, 8, 1)]
@@ -760,6 +784,12 @@ void TraceGlass(uint3 id : SV_DispatchThreadID)
 {
     const uint2 size = max(renderSize / 2u, uint2(1u, 1u));
     if (any(id.xy >= size)) return;
+    if (all(id.xy == 0u))
+    {
+        // Pack the producing scene frame into integers that are exact in the shared FP16 texture.
+        outputGlassReflection[id.xy] = float4(frame & 2047u, (frame >> 11) & 2047u, frame >> 22, -1.0);
+        return;
+    }
     const float2 samplePosition = (float2(id.xy) + 0.5) * float2(renderSize) / float2(size);
     outputGlassReflection[id.xy] = TraceStorefrontPixel(samplePosition);
 }

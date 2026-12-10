@@ -2361,6 +2361,14 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasSsrMask;
             if (rtTargets.GlassReflection)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::Storefronts;
+            D3DSURFACE_DESC glassScene{};
+            if (rtTargets.GlassSceneColor && SUCCEEDED(rtTargets.GlassSceneColor->GetLevelDesc(0, &glassScene)) &&
+                glassScene.Width == frame.Width && glassScene.Height == frame.Height &&
+                glassScene.Format == D3DFMT_A16B16G16R16F)
+            {
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor;
+                frame.RtGlassSceneColor = rtTargets.GlassSceneColor;
+            }
             if (!frame.Reset)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HistoryValid;
             else

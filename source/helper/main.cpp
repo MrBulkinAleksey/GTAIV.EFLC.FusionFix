@@ -1987,6 +1987,11 @@ namespace
                     device.ReleaseTexture(T::RtGlassReflection);
                     Log("DXR storefront reflection texture could not be created at %ux%u", ssrW, ssrH);
                 }
+                else if (!device.CreateTexture(T::RtGlassSceneColor, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                {
+                    device.ReleaseTexture(T::RtGlassSceneColor);
+                    Log("DXR storefront scene colour texture could not be created at %ux%u", width, height);
+                }
             }
 
             bool created = false;
@@ -2167,11 +2172,17 @@ namespace
                 const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
                     rayTracingScene.HasStorefronts();
                 auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
+                auto glassColor = glass && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor)
+                    ? device.Texture(T::RtGlassSceneColor) : nullptr;
                 if (glass)
                     device.Transition(cmd, true, { T::RtGlassReflection });
+                if (glassColor)
+                    device.Transition(cmd, true, { T::RtGlassSceneColor });
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
-                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, width, height, Log);
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, width, height, Log);
+                if (glassColor)
+                    device.Transition(cmd, false, { T::RtGlassSceneColor });
                 if (glass)
                     device.Transition(cmd, false, { T::RtGlassReflection });
                 device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
@@ -2211,8 +2222,6 @@ namespace
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
-            if (evaluated && wroteGlass)
-                std::atomic_ref(shared.RtGlassReadySerial).store(shared.RequestSerial, std::memory_order_release);
             return evaluated;
         }
 

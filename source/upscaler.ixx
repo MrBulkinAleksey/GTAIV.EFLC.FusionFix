@@ -60,6 +60,7 @@ export namespace Upscaler
         IDirect3DTexture9* Specular = nullptr;
         IDirect3DTexture9* Reflection = nullptr;
         IDirect3DTexture9* GlassReflection = nullptr;
+        IDirect3DTexture9* GlassSceneColor = nullptr;
         IDirect3DTexture9* Ssr = nullptr;
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
@@ -70,7 +71,7 @@ export namespace Upscaler
         float GlossCutoff = 0.05f;
         float Wetness = 0.0f;
         float FullRoughness = 0.45f;
-        float SceneRadius = 300.0f;
+        float SceneRadius = 200.0f;
         bool Enabled = false;
         bool FastChecker = true;
     };
@@ -506,7 +507,7 @@ namespace
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_FORMAT_R16G16B16A16_SFLOAT // RtGlassReflection
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT // RtGlassReflection, RtGlassSceneColor
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -1516,7 +1517,7 @@ namespace
     uint32_t configuredOutputHeight = 0;
     uint32_t configuredPreset = 0;
     uint32_t configuredFlags = 0;
-    uint32_t rtGlassCopySerial = 0;
+    bool rtGlassCopySubmitted = false;
     bool configureFailed = false;
     // A request the helper did not answer in time, the helper still running: configured again once this tick count is
     // reached, a few times, rather than left to temporal AA until the mode or the size changes. The new configuration
@@ -1696,6 +1697,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
+        IDirect3DTexture9* RtGlassSceneColor = nullptr; // lit opaque HDR scene, optional
         IDirect3DTexture9* RtSsr = nullptr;        // A16B16G16R16F half-res raw SSR trace, optional
         uint32_t Width = 0;           // render size of the inputs
         uint32_t Height = 0;
@@ -1816,7 +1818,7 @@ export namespace Upscaler
         Timing::NextFrame();
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
-        rtGlassCopySerial = 0;
+        rtGlassCopySubmitted = false;
         if (state != State::Ready || !IsAvailable(backend) || !frame.Color || !frame.Depth || !frame.Motion || !frame.Output)
             return false;
 
@@ -1939,6 +1941,8 @@ export namespace Upscaler
             inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
             inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
             inputs[static_cast<size_t>(Protocol::Texture::RtSsr)] = frame.RtSsr;
+            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
         if (!bridge->SubmitInputs(inputs, inputValue))
         {
@@ -1992,7 +1996,7 @@ export namespace Upscaler
                 bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
                 if (frame.RtGlassReflection && shared.TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassReflection)] &&
                     bridge->SubmitOutput(frame.RtGlassReflection, Protocol::Texture::RtGlassReflection, outputValue, true))
-                    rtGlassCopySerial = shared.RequestSerial;
+                    rtGlassCopySubmitted = true;
             }
             return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
         };
@@ -2028,11 +2032,10 @@ export namespace Upscaler
         return copyOutputs();
     }
 
-    // The forward pass needs the last Evaluate's result. Check the helper's acknowledgement without waiting on the CPU.
-    bool HasGlassReflections()
+    // The queued copy and the forward draw are ordered on the GPU. The shader checks the copied frame stamp.
+    bool HasGlassReflectionCopy()
     {
-        return state == State::Ready && !configureFailed && helper.shared && rtGlassCopySerial &&
-            std::atomic_ref(helper.shared->RtGlassReadySerial).load(std::memory_order_acquire) == rtGlassCopySerial;
+        return state == State::Ready && !configureFailed && rtGlassCopySubmitted;
     }
 
     // The frame generation is set up and prepared with this frame's Evaluate

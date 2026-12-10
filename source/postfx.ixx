@@ -730,6 +730,8 @@ private:
                 out.Specular = R.mSpecularRT->mD3DTexture;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
                 out.GlassReflection = R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
+                if (out.GlassReflection && R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
+                    out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.FastChecker = R.bRTReflectionsFast;
                 out.FullRoughness = R.fRTReflectionsFullRoughness;
@@ -3244,8 +3246,8 @@ public:
             real->SetPixelShaderConstantF(204, tint, 1);
     }
 
-    // c170-c173 in zzz_dxr_storefronts.patch: previous clip X/Y/W and jitter/blend/near plane.
-    static constexpr DWORD kStorefrontReflectionRegister = 170;
+    // c169-c173 in zzz_dxr_storefronts.patch: frame stamp, previous clip X/Y/W, jitter/blend/near plane.
+    static constexpr DWORD kStorefrontReflectionRegister = 169;
 
     static void SetStorefrontReflectionConstants(IDirect3DDevice9* device, DWORD reg, const float* data, UINT count)
     {
@@ -3260,19 +3262,21 @@ public:
         UnbindStorefrontReflections(device);
         const auto& previous = FrameHistory::Previous();
         if (!R.RTReflectionsEnabled() || R.fRTGlassBlend <= 0.0f || !R.RTGlassReflectionTex || !R.RTGlassReflectionTex->mD3DTexture ||
-            !FrameHistory::CanReproject(R.nRTGlassReflectionFrame) || !Upscaler::HasGlassReflections() ||
+            !FrameHistory::CanReproject(R.nRTGlassReflectionFrame) || !Upscaler::HasGlassReflectionCopy() ||
             previous.Width != FrameHistory::Current().Width || previous.Height != FrameHistory::Current().Height)
             return;
 
         // The helper runs after translucent draws. Project the glass world position into the last reflection texture.
         const auto& vp = previous.ViewProjectionNoJitter;
-        const float constants[4][4] = {
+        const uint32_t frame = previous.Frame;
+        const float constants[5][4] = {
+            { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22), -1.0f },
             { vp._11, vp._21, vp._31, vp._41 },
             { vp._12, vp._22, vp._32, vp._42 },
             { vp._14, vp._24, vp._34, vp._44 },
             { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, R.fRTGlassBlend, previous.Near }
         };
-        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 4);
+        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 5);
         BindSampler(device, 12, R.RTGlassReflectionTex->mD3DTexture, D3DTEXF_POINT);
         R.bRTGlassBound = true;
     }
@@ -3283,7 +3287,7 @@ public:
         if (!R.bRTGlassBound)
             return;
         const float disabled[4] = {};
-        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister + 3, disabled, 1);
+        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister + 4, disabled, 1);
         SetTextureBoth(device, 12, nullptr);
         R.bRTGlassBound = false;
     }

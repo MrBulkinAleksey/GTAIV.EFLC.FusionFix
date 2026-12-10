@@ -18,7 +18,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -172,6 +175,37 @@
+@@ -172,6 +175,44 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
@@ -41,14 +41,21 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS1.asm b/win32_30_
 +          mov r28.zw, c174.w
 +          texldl r28, r28, s12
 +          if_gt r28.w, c174.w
-+            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c175.y
-+            max r29.y, r29.y, c175.x
-+            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
-+            mul r29.x, r29.x, c173.z
-+            add r28.xyz, r28, -r3
-+            mad r3.xyz, r29.x, r28, r3
++            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
++            mov r30, c174.w
++            texldl r30, r30, s12
++            add r30, r30, -c169
++            dp4 r30.x, r30, r30
++            if_eq r30.x, c174.w
++              add r29.x, r28.w, -r29.z
++              mul r29.y, r29.z, c175.y
++              max r29.y, r29.y, c175.x
++              rcp r29.y, r29.y
++              mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++              mul r29.x, r29.x, c173.z
++              add r28.xyz, r28, -r3
++              mad r3.xyz, r29.x, r28, r3
++            endif
 +          endif
 +        endif
 +      endif
@@ -76,7 +83,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -123,6 +126,37 @@
+@@ -123,6 +126,44 @@
      mad r3.xy, r3.xzzw, r1.w, -c0.y
      mul r3.xy, r3, c1.x
      texld r3, r3, s1
@@ -99,14 +106,21 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS9.asm b/win32_30_
 +          mov r28.zw, c174.w
 +          texldl r28, r28, s12
 +          if_gt r28.w, c174.w
-+            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c175.y
-+            max r29.y, r29.y, c175.x
-+            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
-+            mul r29.x, r29.x, c173.z
-+            add r28.xyz, r28, -r3
-+            mad r3.xyz, r29.x, r28, r3
++            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
++            mov r30, c174.w
++            texldl r30, r30, s12
++            add r30, r30, -c169
++            dp4 r30.x, r30, r30
++            if_eq r30.x, c174.w
++              add r29.x, r28.w, -r29.z
++              mul r29.y, r29.z, c175.y
++              max r29.y, r29.y, c175.x
++              rcp r29.y, r29.y
++              mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++              mul r29.x, r29.x, c173.z
++              add r28.xyz, r28, -r3
++              mad r3.xyz, r29.x, r28, r3
++            endif
 +          endif
 +        endif
 +      endif
@@ -134,7 +148,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -148,6 +151,37 @@
+@@ -148,6 +151,44 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
@@ -157,14 +171,21 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS10.asm b/win32_30
 +          mov r28.zw, c174.w
 +          texldl r28, r28, s12
 +          if_gt r28.w, c174.w
-+            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c175.y
-+            max r29.y, r29.y, c175.x
-+            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
-+            mul r29.x, r29.x, c173.z
-+            add r28.xyz, r28, -r3
-+            mad r3.xyz, r29.x, r28, r3
++            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
++            mov r30, c174.w
++            texldl r30, r30, s12
++            add r30, r30, -c169
++            dp4 r30.x, r30, r30
++            if_eq r30.x, c174.w
++              add r29.x, r28.w, -r29.z
++              mul r29.y, r29.z, c175.y
++              max r29.y, r29.y, c175.x
++              rcp r29.y, r29.y
++              mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++              mul r29.x, r29.x, c173.z
++              add r28.xyz, r28, -r3
++              mad r3.xyz, r29.x, r28, r3
++            endif
 +          endif
 +        endif
 +      endif
@@ -192,7 +213,7 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
      dcl_2d s0
      dcl_2d s1
      dcl_2d s10
-@@ -160,6 +163,37 @@
+@@ -160,6 +163,44 @@
      mad r3.xy, r3.xzzw, r1.w, -c2.y
      mul r3.xy, r3, c0.x
      texld r3, r3, s1
@@ -215,14 +236,21 @@ diff --git a/win32_30_nv8/gta_glass_reflect/gta_glass_reflectPS11.asm b/win32_30
 +          mov r28.zw, c174.w
 +          texldl r28, r28, s12
 +          if_gt r28.w, c174.w
-+            add r29.x, r28.w, -r29.z
-+            mul r29.y, r29.z, c175.y
-+            max r29.y, r29.y, c175.x
-+            rcp r29.y, r29.y
-+            mad_sat r29.x, -r29_abs.x, r29.y, c174.z
-+            mul r29.x, r29.x, c173.z
-+            add r28.xyz, r28, -r3
-+            mad r3.xyz, r29.x, r28, r3
++            // The queue orders the copy with this draw. Reject data left by an Evaluate that did not trace glass.
++            mov r30, c174.w
++            texldl r30, r30, s12
++            add r30, r30, -c169
++            dp4 r30.x, r30, r30
++            if_eq r30.x, c174.w
++              add r29.x, r28.w, -r29.z
++              mul r29.y, r29.z, c175.y
++              max r29.y, r29.y, c175.x
++              rcp r29.y, r29.y
++              mad_sat r29.x, -r29_abs.x, r29.y, c174.z
++              mul r29.x, r29.x, c173.z
++              add r28.xyz, r28, -r3
++              mad r3.xyz, r29.x, r28, r3
++            endif
 +          endif
 +        endif
 +      endif
