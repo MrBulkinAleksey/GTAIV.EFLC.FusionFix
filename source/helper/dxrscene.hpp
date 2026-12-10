@@ -84,9 +84,9 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
-                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS",
+                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB), %.1f MiB of BLAS (%.1f MiB storefronts)",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, shared->RejectedCount,
-                        residentTextures, residentTextureBytes / 1048576.0, residentBytes / 1048576.0);
+                        residentTextures, residentTextureBytes / 1048576.0, residentBytes / 1048576.0, residentStorefrontBytes / 1048576.0);
                 }
             }
             catch (const std::exception& failure)
@@ -127,6 +127,7 @@ namespace DxrScene
             uint32_t triangleOffset = 0;
             bool dynamic = false;
             bool cutout = false;
+            bool storefront = false;
             uint32_t vertices = 0;
             uint32_t indices = 0;
             std::vector<uint32_t> indexData;
@@ -135,6 +136,8 @@ namespace DxrScene
             uint64_t updateScratchBytes = 0;
         };
         constexpr static uint64_t MaxBottomBytes = 256ull << 20;
+        constexpr static uint64_t MaxStorefrontBottomBytes = 8ull << 20;
+        constexpr static uint64_t MaxWorldBottomBytes = MaxBottomBytes - MaxStorefrontBottomBytes;
         HANDLE mapping = nullptr;
         Protocol::Shared* shared = nullptr;
         ComPtr<ID3D12Device5> device;
@@ -146,6 +149,7 @@ namespace DxrScene
         uint64_t fenceValue = 0;
         uint64_t nextLog = 0;
         uint64_t residentBytes = 0;
+        uint64_t residentStorefrontBytes = 0;
         uint32_t placedInstances = 0;
         uint32_t placedStorefronts = 0;
         uint32_t normalWords = 0;
@@ -327,6 +331,7 @@ namespace DxrScene
             const bool hasUvs = (mesh.Flags & Protocol::GeometryFlags::HasUvs) != 0;
             const bool cutout = (mesh.Flags & Protocol::GeometryFlags::Cutout) != 0;
             const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
+            const bool storefront = (mesh.Flags & Protocol::GeometryFlags::Storefront) != 0;
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
             geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
             geometry.Flags = cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
@@ -349,9 +354,11 @@ namespace DxrScene
             if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
                 return UINT32_MAX;
             const auto bytes = (sizes.ResultDataMaxSizeInBytes + 65535) & ~uint64_t(65535);
-            if (bytes > MaxBottomBytes)
+            const uint64_t limit = storefront ? MaxStorefrontBottomBytes : MaxWorldBottomBytes;
+            const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
+            if (bytes > limit)
                 return UINT32_MAX;
-            if (bytes > MaxBottomBytes - residentBytes)
+            if (bytes > limit - taken)
                 return static_cast<uint32_t>(bytes);
 
             // Compute packed object-space geometric normals and per-triangle half2 UVs
@@ -428,6 +435,7 @@ namespace DxrScene
             entry.uvs = std::move(uvs);
             entry.dynamic = dynamic;
             entry.cutout = cutout;
+            entry.storefront = storefront;
             entry.vertices = mesh.Vertices;
             entry.indices = mesh.Indices;
             entry.indexData = std::move(savedIndices);
@@ -436,6 +444,8 @@ namespace DxrScene
             entry.updateScratchBytes = (std::max)(sizes.UpdateScratchDataSizeInBytes, UINT64(256));
             bottoms.emplace(mesh.Id, std::move(entry));
             residentBytes += bytes;
+            if (storefront)
+                residentStorefrontBytes += bytes;
             return 0;
         }
 
@@ -548,7 +558,8 @@ namespace DxrScene
             // Only scan all instances for BLAS eviction when new meshes arrived, memory is high, or periodically.
             std::unordered_set<uint64_t> used;
             bool evicted = false;
-            const bool runEviction = hasNewMeshes || residentBytes > (MaxBottomBytes * 3) / 4 || (++evictCounter >= 120);
+            const bool runEviction = hasNewMeshes || residentBytes > (MaxBottomBytes * 3) / 4 ||
+                residentStorefrontBytes > (MaxStorefrontBottomBytes * 3) / 4 || (++evictCounter >= 120);
             if (runEviction)
             {
                 evictCounter = 0;
@@ -561,6 +572,8 @@ namespace DxrScene
                     if (used.contains(entry.first))
                         return false;
                     residentBytes -= entry.second.bytes;
+                    if (entry.second.storefront)
+                        residentStorefrontBytes -= entry.second.bytes;
                     return true;
                 });
                 evicted = bottoms.size() != beforeEvict;
@@ -627,7 +640,7 @@ namespace DxrScene
                     {
                         if (shared->RejectedCount == Protocol::MaxNewMeshes)
                             throw std::runtime_error("too many rejected scene meshes");
-                        shared->Rejected[shared->RejectedCount++] = { mesh.Id, needed, 0 };
+                        shared->Rejected[shared->RejectedCount++] = { mesh.Id, needed, mesh.Flags };
                     }
                     else
                         ++newBottoms;
@@ -802,7 +815,8 @@ namespace DxrScene
             placedStorefronts = storefronts;
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
-            shared->FreeBottomBytes = static_cast<uint32_t>(MaxBottomBytes - residentBytes);
+            shared->FreeWorldBottomBytes = static_cast<uint32_t>(MaxWorldBottomBytes - (residentBytes - residentStorefrontBytes));
+            shared->FreeStorefrontBottomBytes = static_cast<uint32_t>(MaxStorefrontBottomBytes - residentStorefrontBytes);
             return newBottoms;
         }
     };

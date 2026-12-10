@@ -6,8 +6,8 @@
 
 namespace RayTracingSceneProtocol
 {
-    constexpr uint32_t Magic = 0x46525435; // FRT5
-    constexpr uint32_t Version = 4;
+    constexpr uint32_t Magic = 0x46525436; // FRT6
+    constexpr uint32_t Version = 5;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -29,6 +29,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
         constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
         constexpr uint32_t VertexUpdate = 1u << 3; // payload has Vertices * float3 positions only (no indices/UVs) to refit existing Dynamic BLAS
+        constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
     }
 
     // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
@@ -131,7 +132,7 @@ namespace RayTracingSceneProtocol
     {
         uint64_t Id;
         uint32_t RequiredBytes; // UINT32_MAX if the mesh cannot be built
-        uint32_t Reserved;
+        uint32_t Flags; // GeometryFlags
     };
 
     // The existing upscaler request/response events synchronize the entire payload. The game publishes after
@@ -147,9 +148,11 @@ namespace RayTracingSceneProtocol
         uint32_t SeenSerial;
         uint32_t BuiltInstances;
         uint32_t ResidentMeshes;
-        uint32_t FreeBottomBytes;
+        uint32_t FreeWorldBottomBytes;
         uint32_t RejectedCount;
         uint32_t FrameSerial;
+        uint32_t FreeStorefrontBottomBytes;
+        uint32_t Reserved;
         RejectedMesh Rejected[MaxNewMeshes];
         FrameData Frame;
         Instance Instances[MaxInstances];

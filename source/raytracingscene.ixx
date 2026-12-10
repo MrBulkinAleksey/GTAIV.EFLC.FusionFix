@@ -164,6 +164,7 @@ namespace
         {
             uint32_t requiredBytes;
             uint32_t lastSeen;
+            bool storefront;
         };
         struct TextureSlot
         {
@@ -1797,17 +1798,19 @@ namespace
                 snapshot->instances.push_back(inst);
             }
         };
-        // World geometry has priority for the TLAS and for the per-frame BLAS upload budget.
-        appendInstances(staticCache.instances, true);
+        // Nearby storefronts must survive the instance and upload limits in dense areas.
         appendInstances(storefronts, false);
         appendInstances(staticCache.storefronts, true);
+        appendInstances(staticCache.instances, true);
 
         if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, instances %zu, triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+            const auto glassInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
+                [](const Instance& instance) { return instance.mesh->storefront; }));
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, instances %zu (%zu storefronts), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], buildings, objects, dummyObjects, vehicles, stats.buildings, stats.objects, stats.vehicles, stats.peds,
-                stats.unloaded, stats.lodParents, snapshot->instances.size(), stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
+                stats.unloaded, stats.lodParents, snapshot->instances.size(), glassInstances, stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
@@ -1872,14 +1875,17 @@ namespace
             {
                 const auto& rejected = shared.Rejected[i];
                 link.resident.erase(rejected.Id);
-                link.deferred[rejected.Id] = { rejected.RequiredBytes, shared.SeenSerial };
+                link.deferred[rejected.Id] = { rejected.RequiredBytes, shared.SeenSerial,
+                    (rejected.Flags & Protocol::GeometryFlags::Storefront) != 0 };
             }
         }
         auto snapshot = published.load();
-        uint32_t freeBytes = shared.FreeBottomBytes;
-        const bool canRetry = std::any_of(link.deferred.begin(), link.deferred.end(), [freeBytes](const auto& entry)
+        uint32_t freeWorldBytes = shared.FreeWorldBottomBytes;
+        uint32_t freeStorefrontBytes = shared.FreeStorefrontBottomBytes;
+        const bool canRetry = std::any_of(link.deferred.begin(), link.deferred.end(), [&](const auto& entry)
         {
-            return entry.second.requiredBytes <= freeBytes;
+            const auto& mesh = entry.second;
+            return mesh.requiredBytes <= (mesh.storefront ? freeStorefrontBytes : freeWorldBytes);
         });
         const auto now = GetTickCount64();
         const bool retryTexture = link.nextTextureRetry && now >= link.nextTextureRetry;
@@ -1908,6 +1914,7 @@ namespace
                 const auto& posVec = isDynamic ? *instance.posedPositions : mesh.positions;
                 if (!link.resident.contains(meshId) && !used.contains(meshId))
                 {
+                    auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
                     const auto deferred = link.deferred.find(meshId);
                     if (deferred != link.deferred.end())
                     {
@@ -1918,7 +1925,8 @@ namespace
                     const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
                         (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
-                        (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u);
+                        (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u) |
+                        (mesh.storefront ? Protocol::GeometryFlags::Storefront : 0u);
                     const Protocol::Geometry record{
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
                         geomFlags, 0u
