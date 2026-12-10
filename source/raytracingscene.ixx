@@ -59,6 +59,7 @@ namespace
         std::shared_ptr<const std::vector<std::array<float, 3>>> posedPositions; // non-null for live-skinned peds
         uint64_t dynamicMeshId = 0;
         uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
+        uintptr_t sourceEntity = 0;    // non-zero for cached CDummyObject instances (filtered if an active CObject replaces it)
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
         uint32_t flags = 0;
         uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
@@ -113,6 +114,21 @@ namespace
 
     // Pointer to g_DwdStore (CPool<pgDictionary<rmcDrawable>*>**), resolved at init from RenderPed.
     uintptr_t pDwdStoreGlobal = 0;
+
+    // Cached static world instances (CBuilding + CDummyObject), refreshed periodically or on movement
+    // so the main game thread only traverses dynamic entities (vehicles, CObject, peds) per frame.
+    struct StaticCache
+    {
+        std::vector<Instance> instances;
+        float centre[3]{};
+        float radius = 0.0f;
+        uint64_t lastRefresh = 0;
+        uint32_t buildings = 0;
+        uint32_t dummyObjects = 0;
+        uint32_t lodParents = 0;
+        bool valid = false;
+    };
+    StaticCache staticCache;
 
     struct DynamicMeshKey
     {
@@ -1382,21 +1398,33 @@ namespace
 
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
-        std::erase_if(cache, [&](const auto& entry)
+        const float radius = activeRadius.load();
+        const float dxC = centre[0] - staticCache.centre[0];
+        const float dyC = centre[1] - staticCache.centre[1];
+        const float dzC = centre[2] - staticCache.centre[2];
+        const bool refreshStatic = !staticCache.valid ||
+            (now - staticCache.lastRefresh >= 500) ||
+            (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
+            (std::abs(radius - staticCache.radius) > 0.5f);
+
+        if (refreshStatic)
         {
-            if (now - entry.second.lastUsed < UnusedLifetime)
-                return false;
-            cachedBytes -= entry.first.Bytes();
-            return true;
-        });
+            std::erase_if(cache, [&](const auto& entry)
+            {
+                if (now - entry.second.lastUsed < UnusedLifetime)
+                    return false;
+                cachedBytes -= entry.first.Bytes();
+                return true;
+            });
+        }
         std::erase_if(pedDynamicIds, [&](const auto& entry)
         {
             return now - entry.second.lastUsed >= UnusedLifetime;
         });
         Stats stats;
         std::vector<Candidate> candidates;
+        std::vector<Candidate> staticCandidates;
         std::unordered_map<uint16_t, Model> models;
-        const float radius = activeRadius.load();
         const float propPedRadius = (std::min)(radius, 100.0f);
         const float decalRadius = (std::min)(radius, 50.0f);
         const float radiusSquared = radius * radius;
@@ -1409,7 +1437,7 @@ namespace
             float maxBox[3];
         };
         std::vector<VehicleBounds> vehicleBounds;
-        auto visit = [&](uintptr_t entity, uint32_t flags)
+        auto visit = [&](uintptr_t entity, uint32_t flags, std::vector<Candidate>& outCandidates)
         {
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
@@ -1452,7 +1480,7 @@ namespace
             {
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
                 const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
-                candidates.push_back({ placement, entity, parent, index, flags, distanceSquared });
+                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared });
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
                 else if (flags & Protocol::InstanceFlags::Vehicle)
@@ -1471,53 +1499,38 @@ namespace
             }
         };
         std::unordered_set<uintptr_t> activeDummyObjects;
-        const bool buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building); });
         const bool objects = CObject::ForEachObject([&](uintptr_t entity)
         {
             if (const auto dummy = Read<uintptr_t>(entity + 0x27C); dummy > 0x10000)
                 activeDummyObjects.insert(dummy);
-            visit(entity, Protocol::InstanceFlags::Object);
+            visit(entity, Protocol::InstanceFlags::Object, candidates);
         });
-        const bool dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity)
-        {
-            if (!activeDummyObjects.contains(entity))
-                visit(entity, Protocol::InstanceFlags::Object);
-        });
-        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
-        CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped); });
+        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle, candidates); });
+        CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped, candidates); });
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
         {
             return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
         });
 
-        auto snapshot = std::make_shared<Snapshot>();
+        bool buildings = true;
+        bool dummyObjects = true;
         std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
-        std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
-        std::unordered_set<uintptr_t> lodParents;
-        for (const auto& candidate : candidates)
+        auto resolveModelMeshes = [&](uint16_t modelIndex, uint32_t flags) -> const std::vector<std::shared_ptr<const Mesh>>&
         {
-            if (candidate.flags & Protocol::InstanceFlags::Ped)
-            {
-                const auto miIt = models.find(candidate.model);
-                const uintptr_t modelInfo = miIt != models.end() ? miIt->second.info : 0;
-                byPed.emplace(candidate.entity, ReadPedMeshes(candidate.entity, candidate.entity == playerPed,
-                    candidate.model, modelInfo, now, stats));
-                continue;
-            }
-            auto [entry, added] = byModel.try_emplace(candidate.model);
+            auto [entry, added] = byModel.try_emplace(modelIndex);
             if (added)
             {
-                const bool allowSkinned = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
-                const auto drawable = ReadDrawable(candidate.model);
+                const bool allowSkinned = (flags & Protocol::InstanceFlags::Vehicle) != 0;
+                const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable)
                     ++stats.unloaded;
-                entry->second = ReadMeshes(drawable, candidate.model, now, stats, allowSkinned);
+                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).
                 if (entry->second.empty())
                 {
-                    if (const auto miIt = models.find(candidate.model); miIt != models.end() && miIt->second.info)
+                    if (const auto miIt = models.find(modelIndex); miIt != models.end() && miIt->second.info)
                     {
                         const auto frag = Read<uintptr_t>(miIt->second.info + 8);
                         if (frag > 0x10000)
@@ -1534,7 +1547,7 @@ namespace
                                     const auto childDrw = Read<uintptr_t>(child + 0x90);
                                     if (childDrw <= 0x10000)
                                         continue;
-                                    auto part = ReadMeshes(childDrw, candidate.model, now, stats, allowSkinned);
+                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned);
                                     for (auto& m : part)
                                         entry->second.push_back(std::move(m));
                                 }
@@ -1543,7 +1556,83 @@ namespace
                     }
                 }
             }
-            if (candidate.parent && !entry->second.empty())
+            return entry->second;
+        };
+
+        if (refreshStatic)
+        {
+            buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, staticCandidates); });
+            const uint32_t objBeforeDummy = stats.objects;
+            dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, staticCandidates); });
+            std::sort(staticCandidates.begin(), staticCandidates.end(), [](const Candidate& a, const Candidate& b)
+            {
+                return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
+            });
+            std::unordered_set<uintptr_t> staticLodParents;
+            for (const auto& candidate : staticCandidates)
+            {
+                const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
+                if (candidate.parent && !meshes.empty())
+                    staticLodParents.insert(candidate.parent);
+            }
+            staticCache.instances.clear();
+            staticCache.instances.reserve(staticCandidates.size() * 2);
+            uint32_t omittedLod = 0;
+            for (const auto& candidate : staticCandidates)
+            {
+                if (staticLodParents.contains(candidate.entity))
+                {
+                    ++omittedLod;
+                    continue;
+                }
+                const bool isDummy = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
+                for (const auto& mesh : byModel.at(candidate.model))
+                {
+                    if (mesh->decal && candidate.distanceSquared > decalRadiusSquared)
+                        continue;
+                    if (staticCache.instances.size() == Protocol::MaxInstances)
+                        break;
+                    auto& instance = staticCache.instances.emplace_back();
+                    instance.mesh = mesh;
+                    instance.sourceEntity = isDummy ? candidate.entity : 0;
+                    instance.flags = candidate.flags;
+                    instance.colorRgb8 = 0;
+                    std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                }
+            }
+            staticCache.centre[0] = centre[0];
+            staticCache.centre[1] = centre[1];
+            staticCache.centre[2] = centre[2];
+            staticCache.radius = radius;
+            staticCache.lastRefresh = now;
+            staticCache.buildings = stats.buildings;
+            staticCache.dummyObjects = stats.objects - objBeforeDummy;
+            staticCache.lodParents = omittedLod;
+            staticCache.valid = true;
+        }
+        else
+        {
+            stats.buildings = staticCache.buildings;
+            stats.objects += staticCache.dummyObjects;
+            stats.lodParents = staticCache.lodParents;
+        }
+
+        auto snapshot = std::make_shared<Snapshot>();
+        snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.instances.size(), size_t(Protocol::MaxInstances)));
+        std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
+        std::unordered_set<uintptr_t> lodParents;
+        for (const auto& candidate : candidates)
+        {
+            if (candidate.flags & Protocol::InstanceFlags::Ped)
+            {
+                const auto miIt = models.find(candidate.model);
+                const uintptr_t modelInfo = miIt != models.end() ? miIt->second.info : 0;
+                byPed.emplace(candidate.entity, ReadPedMeshes(candidate.entity, candidate.entity == playerPed,
+                    candidate.model, modelInfo, now, stats));
+                continue;
+            }
+            const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
+            if (candidate.parent && !meshes.empty())
                 lodParents.insert(candidate.parent);
         }
         constexpr uint32_t MaxAnimatedPeds = 16;
@@ -1636,6 +1725,24 @@ namespace
                     AddVehicleWheels(candidate.entity, candidate.model, it->second.info, candidate.placement, *snapshot, stats);
             }
         }
+        // Append cached static buildings and CDummyObjects (skipping any dummy replaced by an active CObject)
+        if (activeDummyObjects.empty())
+        {
+            const size_t avail = Protocol::MaxInstances - snapshot->instances.size();
+            const size_t count = (std::min)(avail, staticCache.instances.size());
+            snapshot->instances.insert(snapshot->instances.end(), staticCache.instances.begin(), staticCache.instances.begin() + count);
+        }
+        else
+        {
+            for (const auto& inst : staticCache.instances)
+            {
+                if (snapshot->instances.size() == Protocol::MaxInstances)
+                    break;
+                if (inst.sourceEntity != 0 && activeDummyObjects.contains(inst.sourceEntity))
+                    continue;
+                snapshot->instances.push_back(inst);
+            }
+        }
 
         if (debugSceneLog && now >= nextLog)
         {
@@ -1719,6 +1826,7 @@ namespace
         const auto now = GetTickCount64();
         uint32_t decodeBudget = 32;
         std::unordered_set<uint64_t> used;
+        used.reserve(link.resident.size() + 256);
         size_t bytes = 0;
         size_t texBytes = 0;
         uint32_t instances = 0;
@@ -1948,6 +2056,7 @@ namespace
                         cache.clear();
                         wheelCache.clear();
                         pedDynamicIds.clear();
+                        staticCache = {};
                         cachedBytes = 0;
                         return;
                     }
