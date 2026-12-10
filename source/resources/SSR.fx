@@ -1186,7 +1186,8 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         if (fmod(id, 8.0) == 2.0)
             r.rgb *= fVehicleScale;
     }
-    return float4(r.rgb, saturate(r.a * surfaceWeight * fIntensity));
+    r.rgb *= max(fIntensity, 1.0);
+    return float4(r.rgb, saturate(r.a * surfaceWeight * min(fIntensity, 1.0)));
 }
 
 // One grid of the rain's rings on open water, as water_rain_rings.patch draws them in the game's
