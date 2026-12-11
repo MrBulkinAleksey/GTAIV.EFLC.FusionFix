@@ -23,6 +23,7 @@ export module raytracingscene;
 import common;
 import comvars;
 import entityclass;
+import inireload;
 import upscaler;
 
 namespace
@@ -85,6 +86,7 @@ namespace
     {
         std::vector<Instance> instances;
         uint32_t sceneEpoch = 0;
+        bool includeBuildings = true;
     };
 
     // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
@@ -104,6 +106,7 @@ namespace
     std::atomic<bool> helperReady{ false };
     std::atomic<bool> helperUnavailable{ false };
     std::atomic<float> activeRadius{ 200.0f };
+    std::atomic<bool> traceBuildings{ true };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
     uint64_t nextCollection = 0;
@@ -161,6 +164,7 @@ namespace
         uint32_t dummyObjects = 0;
         uint32_t lodParents = 0;
         uint32_t buildingsReplacedByLod = 0;
+        bool includeBuildings = true;
         bool valid = false;
     };
     StaticCache staticCache;
@@ -1146,6 +1150,8 @@ namespace
         bool storefront;
     };
 
+    enum class DrawableMeshes { World, WorldAndStorefronts, Storefronts };
+
     bool IsStorefrontShader(uintptr_t shader)
     {
         // grmShaderFx holds the effect name and preset name at +0x44 and +0x48.
@@ -1164,7 +1170,7 @@ namespace
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
     // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
-    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint32_t& skipped, bool includeStorefronts)
+    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint32_t& skipped, DrawableMeshes selection)
     {
         std::vector<DrawableGeometry> result;
         const auto group = Read<uintptr_t>(drawable + 8);
@@ -1192,7 +1198,9 @@ namespace
                     const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
                     const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
-                    const bool storefront = includeStorefronts && bucket == 1 && IsStorefrontShader(shader);
+                    const bool storefront = selection != DrawableMeshes::World && bucket == 1 && IsStorefrontShader(shader);
+                    if (selection == DrawableMeshes::Storefronts && !storefront)
+                        continue;
                     if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront)
                     {
                         ++skipped;
@@ -1471,12 +1479,12 @@ namespace
     }
 
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
-        bool allowSkinned, bool includeStorefronts = false)
+        bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto& dg : ReadDrawableGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)], includeStorefronts))
+        for (const auto& dg : ReadDrawableGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)], selection))
         {
             MeshSource source{};
             source.model = model;
@@ -1716,10 +1724,12 @@ namespace
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
         const float radius = activeRadius.load();
+        const bool includeBuildings = traceBuildings.load(std::memory_order_relaxed);
         const float dxC = centre[0] - staticCache.centre[0];
         const float dyC = centre[1] - staticCache.centre[1];
         const float dzC = centre[2] - staticCache.centre[2];
         const bool refreshStatic = !staticCache.valid ||
+            staticCache.includeBuildings != includeBuildings ||
             (now - staticCache.lastRefresh >= 500) ||
             (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
             (std::abs(radius - staticCache.radius) > 0.5f);
@@ -1750,6 +1760,7 @@ namespace
         const float nonBuildingRadiusSquared = nonBuildingRadius * nonBuildingRadius;
         const float decalRadiusSquared = decalRadius * decalRadius;
         const float storefrontRadiusSquared = storefrontRadius * storefrontRadius;
+        const float buildingRadiusSquared = includeBuildings ? radiusSquared : storefrontRadiusSquared;
         struct VehicleBounds
         {
             Placement placement;
@@ -1796,7 +1807,7 @@ namespace
             const auto bounds = WorldBounds(placement, model);
             const float distanceSquared = bounds.DistanceSquared(centre);
             const float limitSquared = (flags & Protocol::InstanceFlags::Building) != 0
-                ? radiusSquared : nonBuildingRadiusSquared;
+                ? buildingRadiusSquared : nonBuildingRadiusSquared;
             if (distanceSquared <= limitSquared)
             {
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
@@ -1859,24 +1870,29 @@ namespace
         bool buildings = true;
         bool dummyObjects = true;
         std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
+        decltype(byModel) buildingStorefrontsByModel;
         auto hasWorldGeometry = [](const auto& meshes)
         {
             return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront; });
         };
         auto resolveModelMeshes = [&](uint16_t modelIndex, uint32_t flags) -> const std::vector<std::shared_ptr<const Mesh>>&
         {
-            auto [entry, added] = byModel.try_emplace(modelIndex);
+            const bool storefrontsOnly = !includeBuildings && (flags & Protocol::InstanceFlags::Building) != 0;
+            auto& meshesByModel = storefrontsOnly ? buildingStorefrontsByModel : byModel;
+            auto [entry, added] = meshesByModel.try_emplace(modelIndex);
             if (added)
             {
                 const bool allowSkinned = (flags & Protocol::InstanceFlags::Vehicle) != 0;
+                const auto selection = storefrontsOnly ? DrawableMeshes::Storefronts :
+                    allowSkinned ? DrawableMeshes::World : DrawableMeshes::WorldAndStorefronts;
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable)
                     ++stats.unloaded;
-                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, !allowSkinned);
+                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).
-                if (!hasWorldGeometry(entry->second))
+                if (storefrontsOnly ? entry->second.empty() : !hasWorldGeometry(entry->second))
                 {
                     if (const auto miIt = models.find(modelIndex); miIt != models.end() && miIt->second.info)
                     {
@@ -1895,7 +1911,7 @@ namespace
                                     const auto childDrw = Read<uintptr_t>(child + 0x90);
                                     if (childDrw <= 0x10000)
                                         continue;
-                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, !allowSkinned);
+                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, selection);
                                     for (auto& m : part)
                                         entry->second.push_back(std::move(m));
                                 }
@@ -2000,7 +2016,7 @@ namespace
                     continue;
                 }
                 const bool isDummy = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
-                for (const auto& mesh : byModel.at(candidate.model))
+                for (const auto& mesh : resolveModelMeshes(candidate.model, candidate.flags))
                 {
                     if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
                         (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
@@ -2026,6 +2042,7 @@ namespace
             staticCache.dummyObjects = stats.objects - objBeforeDummy;
             staticCache.lodParents = omittedLod;
             staticCache.buildingsReplacedByLod = stats.buildingsReplacedByLod;
+            staticCache.includeBuildings = includeBuildings;
             staticCache.valid = true;
         }
         else
@@ -2038,6 +2055,7 @@ namespace
 
         auto snapshot = std::make_shared<Snapshot>();
         snapshot->sceneEpoch = sceneEpoch;
+        snapshot->includeBuildings = includeBuildings;
         snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.instances.size() + staticCache.storefronts.size(),
             size_t(Protocol::MaxInstances)));
         std::vector<Instance> storefronts;
@@ -2185,15 +2203,17 @@ namespace
             nextLog = now + 3000;
             const auto glassInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
                 [](const Instance& instance) { return instance.mesh->storefront; }));
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
-                radius, centre[0], centre[1], centre[2], buildings, objects, dummyObjects, vehicles, stats.buildings, stats.objects, stats.vehicles, stats.peds,
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+                radius, centre[0], centre[1], centre[2], includeBuildings ? "on" : "off", buildings, objects, dummyObjects, vehicles,
+                stats.buildings, stats.objects, stats.vehicles, stats.peds,
                 stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->instances.size(), glassInstances, stats.triangles,
                 stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
         const auto previous = published.load();
-        if (!previous || previous->sceneEpoch != snapshot->sceneEpoch || previous->instances != snapshot->instances)
+        if (!previous || previous->sceneEpoch != snapshot->sceneEpoch || previous->includeBuildings != snapshot->includeBuildings ||
+            previous->instances != snapshot->instances)
             published.store(std::move(snapshot));
     }
 
@@ -2269,6 +2289,11 @@ namespace
         FillFrameData(shared.Frame);
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
+        if (snapshot && link.sent && snapshot->includeBuildings != link.sent->includeBuildings)
+        {
+            shared.Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
+            shared.Frame.Flags &= ~Protocol::ReflectionFlags::HistoryValid;
+        }
         ++shared.FrameSerial;
 
         const auto now = GetTickCount64();
@@ -2431,6 +2456,13 @@ namespace
             {
                 CIniReader ini("");
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
+                const auto readBuildingSetting = [](CIniReader& reader)
+                {
+                    traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
+                        std::memory_order_relaxed);
+                };
+                readBuildingSetting(ini);
+                IniReload::Add(readBuildingSetting);
                 const int configuredBudget = ini.ReadInteger("REFLECTIONS", "RayTracedReflectionsBlasBudget", Protocol::DefaultBlasBudgetMiB);
                 blasBudgetMiB.store(static_cast<uint32_t>(std::clamp(configuredBudget, int(Protocol::MinBlasBudgetMiB),
                     int(Protocol::DefaultBlasBudgetMiB))), std::memory_order_relaxed);
