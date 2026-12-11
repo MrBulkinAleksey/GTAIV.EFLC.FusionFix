@@ -1196,7 +1196,7 @@ public:
     float fSSRMaxDistance = 24.0f;
     float fSSRThickness = 0.3f;
     float fSSREdgeFade = 0.1f;
-    float fSSRIntensity = 1.35f;
+    float fSSRIntensity = 1.0f;
     float fSSRGlossBoost = 2.0f;
     float fSSRGlossCutoff = 0.5f;
     bool bRTReflectionsFast = true;
@@ -2110,7 +2110,7 @@ public:
             IniFloat("LIGHTING", "GGXSun", &PostFxResource::fLightsGGXSun, 1.0f, 0.0f, 4.0f),
             IniFloat("LIGHTING", "GGXEnvironment", &PostFxResource::fLightsGGXEnvironment, 1.0f, 0.0f, 1.0f),
             IniFloat("LIGHTING", "GGXMax", &PostFxResource::fLightsGGXMax, 2.0f, 0.1f, 16.0f),
-            IniFloat("REFLECTIONS", "SSRIntensity", &PostFxResource::fSSRIntensity, 1.35f, 0.0f, 2.5f),
+            IniFloat("REFLECTIONS", "SSRIntensity", &PostFxResource::fSSRIntensity, 1.0f, 0.0f, 2.5f),
             IniFloat("REFLECTIONS", "SSRWetGround", &PostFxResource::fSSRWetGround, 1.5f, 0.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRStepPixels", &PostFxResource::fSSRStepPixels, 2.0f, 1.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRSmoothing", &PostFxResource::fSSRDenoiseRadius, 2.0f, 0.0f, 8.0f),
