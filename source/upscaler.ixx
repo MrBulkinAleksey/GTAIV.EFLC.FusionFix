@@ -1520,11 +1520,11 @@ namespace
     uint32_t configuredFlags = 0;
     bool rtGlassCopySubmitted = false;
     bool configureFailed = false;
-    // A request the helper did not answer in time, the helper still running: configured again once this tick count is
-    // reached, a few times, rather than left to temporal AA until the mode or the size changes. The new configuration
-    // also brings new fences, which a late signal of the helper can't take back down past the one signalled from the CPU.
+    // A timeout leaves the upscaler on temporal AA until this retry. A new configuration also brings new fences,
+    // which a late signal of the helper can't take back down past the one signalled from the CPU.
     uint64_t retryConfigureAt = 0;
     uint32_t configureRetries = 0;
+    uint32_t successfulEvaluations = 0;
     // Wine without the game's semaphores: the helper answers once its GPU work is done, which it waits up to 2 s for
     constexpr DWORD CpuSyncTimeout = 2500;
     uint64_t fenceValue = 0;
@@ -1591,6 +1591,7 @@ namespace
         configuredBackend = 0;
         configureFailed = false;
         retryConfigureAt = 0;
+        successfulEvaluations = 0;
         generationFailed = false;
         preparedFrameId = 0;
         generatedValue = 0;
@@ -1613,15 +1614,38 @@ namespace
             command == Protocol::Command::Hide ? "Hide" : "Evaluate";
     }
 
-    // No answer in time from a helper that still runs
+    // No answer in time from a helper that still runs. Keep trying at a slower rate after repeated timeouts so
+    // a temporary stall cannot leave both the upscaler and DXR off for the rest of the session.
     void ScheduleRetry()
     {
         configureFailed = true;
+        successfulEvaluations = 0;
+        const auto now = GetTickCount64();
         if (configureRetries < 5)
         {
             ++configureRetries;
-            retryConfigureAt = GetTickCount64() + 2000;
+            retryConfigureAt = now + 2000;
             Log("Configured again in 2 s (%u of 5)", configureRetries);
+        }
+        else
+        {
+            retryConfigureAt = now + 15000;
+            static uint64_t nextReport = 0;
+            if (now >= nextReport)
+            {
+                Log("Helper is still unresponsive; retrying the configuration in 15 s");
+                nextReport = now + 60000;
+            }
+        }
+    }
+
+    void EvaluationSucceeded()
+    {
+        // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
+        if (configureRetries && ++successfulEvaluations >= 60)
+        {
+            configureRetries = 0;
+            successfulEvaluations = 0;
         }
     }
 
@@ -1635,7 +1659,11 @@ namespace
         Timing::Scope timed(Upscaler::TimingPart::Collect);
         auto answer = helper.Collect(500);
         if (answer == HelperProcess::Answer::Ok)
+        {
+            if (pendingCommand == Protocol::Command::Evaluate)
+                EvaluationSucceeded();
             return true;
+        }
 
         static uint32_t reported = 0;
         bool exited = WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0;
@@ -1654,6 +1682,7 @@ namespace
             ScheduleRetry();
             return false;
         }
+        successfulEvaluations = 0;
         // A failed Generate leaves the upscaler working, a failed Hide too
         if (pendingCommand == Protocol::Command::Hide)
             ;
@@ -1890,13 +1919,19 @@ export namespace Upscaler
             if (bridge->PrepareGameFence(shared, helper.process))
                 shared.Flags |= Protocol::ConfigureFlags::GameFence;
             const auto configureStart = GetTickCount64();
-            if (!helper.Request(Protocol::Command::Configure, 15000))
+            // CollectPending above has already drained the previous request, so preserve the answer kind here:
+            // a timeout is recoverable, while an explicit unsupported configuration should not be retried forever.
+            helper.Post(Protocol::Command::Configure);
+            const auto answer = helper.Collect(15000);
+            if (answer != HelperProcess::Answer::Ok)
             {
                 bool exited = WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0;
                 Log("Configure %ux%u -> %ux%u failed after %llu ms%s: %s", frame.Width, frame.Height, outputWidth, outputHeight,
                     GetTickCount64() - configureStart, exited ? ", the helper exited" : "", shared.Message);
                 if (exited)
                     Lost();
+                else if (answer == HelperProcess::Answer::None)
+                    ScheduleRetry();
                 return false;
             }
             bridge->gameFence = (shared.Flags & Protocol::ConfigureFlags::GameFence) != 0;
@@ -2041,6 +2076,7 @@ export namespace Upscaler
             return false;
         }
 
+        EvaluationSucceeded();
         prepare();
         return copyOutputs();
     }
