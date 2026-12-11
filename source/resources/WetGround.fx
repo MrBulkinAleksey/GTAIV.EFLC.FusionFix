@@ -155,8 +155,8 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     float filmGloss = lerp(o.specular.y, max(o.specular.y, 0.46), wet * ground * soak);
     float filmSpec = lerp(o.specular.x, max(o.specular.x, 0.08), wet * ground * soak);
     o.specular.y = lerp(filmGloss, 0.9, puddle);
-    // Keep the wet film unchanged; temper puddle reflections and specular highlights by 15%.
-    o.specular.x = lerp(filmSpec, 0.1275, puddle);
+    // Keep the wet film unchanged while tempering puddle reflections and specular highlights.
+    o.specular.x = lerp(filmSpec, 0.09, puddle);
 
     // The water's surface is level, and the rain rings it.
     float3 Nw = normalize(lerp(N, float3(0.0, 0.0, 1.0), puddle));
