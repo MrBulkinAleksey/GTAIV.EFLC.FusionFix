@@ -926,6 +926,7 @@ namespace
         bool cutout;
         bool decal;
         bool storefront;
+        bool groundOnly;
         bool operator==(const MeshSource&) const = default;
 
         size_t Bytes() const
@@ -946,7 +947,7 @@ namespace
 
     struct CachedMesh
     {
-        std::shared_ptr<const Mesh> mesh;
+        std::shared_ptr<const Mesh> mesh; // null when the ground filter kept no triangles
         uint64_t lastUsed;
     };
     std::unordered_map<MeshSource, CachedMesh, MeshSourceHash> cache;
@@ -1046,7 +1047,7 @@ namespace
         return MeshStatus::Layout;
     }
 
-    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, uint64_t now)
+    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut)
     {
         std::vector<uint16_t> indices(source.indexCount);
         if (!Copy(indices.data(), source.indices, indices.size() * sizeof(uint16_t)))
@@ -1106,6 +1107,56 @@ namespace
                 }
             }
         }
+        if (source.groundOnly)
+        {
+            const auto vertex = [&](uint32_t index)
+            {
+                const auto& p = mesh->positions[index];
+                return Vector{ p[0], p[1], p[2] };
+            };
+            constexpr float minGroundNormalZ = 0.65f;
+            size_t kept = 0;
+            for (size_t i = 0; i < mesh->indices.size(); i += 3)
+            {
+                const auto a = vertex(mesh->indices[i]);
+                const auto normal = Cross(vertex(mesh->indices[i + 1]) - a, vertex(mesh->indices[i + 2]) - a);
+                const float areaSquared = Dot(normal, normal);
+                if (areaSquared > 1e-8f && normal.z * normal.z >= minGroundNormalZ * minGroundNormalZ * areaSquared)
+                {
+                    mesh->indices[kept++] = mesh->indices[i];
+                    mesh->indices[kept++] = mesh->indices[i + 1];
+                    mesh->indices[kept++] = mesh->indices[i + 2];
+                }
+            }
+            if (kept == 0)
+            {
+                groundFilteredOut = true;
+                return {};
+            }
+            if (kept != mesh->indices.size())
+            {
+                mesh->indices.resize(kept);
+                std::vector<uint32_t> remap(mesh->positions.size(), UINT32_MAX);
+                for (const auto index : mesh->indices)
+                    remap[index] = 0;
+                uint32_t vertices = 0;
+                for (uint32_t index = 0; index < remap.size(); ++index)
+                {
+                    if (remap[index] == UINT32_MAX)
+                        continue;
+                    remap[index] = vertices;
+                    mesh->positions[vertices] = mesh->positions[index];
+                    if (source.uvType)
+                        mesh->uvs[vertices] = mesh->uvs[index];
+                    ++vertices;
+                }
+                for (auto& index : mesh->indices)
+                    index = remap[index];
+                mesh->positions.resize(vertices);
+                if (source.uvType)
+                    mesh->uvs.resize(vertices);
+            }
+        }
         // GTA IV stores lighting/AO (artificial, natural, AO) in vertex color rather than RGB albedo,
         // so keep a neutral diffuse fallback when a mesh has no diffuse texture.
         mesh->albedoRgb8 = 0x00787878u;
@@ -1150,7 +1201,7 @@ namespace
         bool storefront;
     };
 
-    enum class DrawableMeshes { World, WorldAndStorefronts, Storefronts };
+    enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts };
 
     bool IsStorefrontShader(uintptr_t shader)
     {
@@ -1491,6 +1542,7 @@ namespace
             source.cutout = dg.cutout;
             source.decal = dg.decal;
             source.storefront = dg.storefront;
+            source.groundOnly = selection == DrawableMeshes::GroundAndStorefronts && !dg.storefront;
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
             {
@@ -1500,6 +1552,8 @@ namespace
                 if (entry != cache.end())
                 {
                     entry->second.lastUsed = now;
+                    if (!entry->second.mesh)
+                        continue;
                     meshes.push_back(entry->second.mesh);
                 }
                 else if (source.Bytes() > CopyBudget - stats.bytes || source.Bytes() > CacheBudget - cachedBytes)
@@ -1507,11 +1561,17 @@ namespace
                 else
                 {
                     stats.bytes += source.Bytes();
-                    if (auto mesh = CopyMesh(source, now))
+                    bool groundFilteredOut = false;
+                    if (auto mesh = CopyMesh(source, groundFilteredOut))
                     {
                         cache.emplace(source, CachedMesh{ mesh, now });
                         cachedBytes += source.Bytes();
                         meshes.push_back(std::move(mesh));
+                    }
+                    else if (groundFilteredOut)
+                    {
+                        cache.emplace(source, CachedMesh{ nullptr, now });
+                        continue;
                     }
                     else
                         status = MeshStatus::Invalid;
@@ -1740,7 +1800,8 @@ namespace
             {
                 if (now - entry.second.lastUsed < UnusedLifetime)
                     return false;
-                cachedBytes -= entry.first.Bytes();
+                if (entry.second.mesh)
+                    cachedBytes -= entry.first.Bytes();
                 return true;
             });
         }
@@ -1869,22 +1930,31 @@ namespace
 
         bool buildings = true;
         bool dummyObjects = true;
-        std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
-        decltype(byModel) buildingStorefrontsByModel;
+        std::unordered_map<uint32_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
         auto hasWorldGeometry = [](const auto& meshes)
         {
             return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront; });
         };
-        auto resolveModelMeshes = [&](uint16_t modelIndex, uint32_t flags) -> const std::vector<std::shared_ptr<const Mesh>>&
+        auto resolveModelMeshes = [&](const Candidate& candidate) -> const std::vector<std::shared_ptr<const Mesh>>&
         {
-            const bool storefrontsOnly = !includeBuildings && (flags & Protocol::InstanceFlags::Building) != 0;
-            auto& meshesByModel = storefrontsOnly ? buildingStorefrontsByModel : byModel;
-            auto [entry, added] = meshesByModel.try_emplace(modelIndex);
+            const auto modelIndex = candidate.model;
+            const bool allowSkinned = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
+            auto selection = allowSkinned ? DrawableMeshes::World : DrawableMeshes::WorldAndStorefronts;
+            if (!includeBuildings && (candidate.flags & Protocol::InstanceFlags::Building) != 0)
+            {
+                // Road and terrain sections share the building pool. Only inspect the solid meshes of broad, shallow
+                // models near street level, then keep their shallow triangles for the reflection rays.
+                const auto& bounds = candidate.bounds;
+                const float width = (std::max)(bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]);
+                const float height = bounds.max[2] - bounds.min[2];
+                const bool groundCandidate = width >= 4.0f && height <= (std::max)(2.0f, width / 3.0f) &&
+                    bounds.min[2] <= centre[2] + 8.0f;
+                selection = groundCandidate ? DrawableMeshes::GroundAndStorefronts : DrawableMeshes::Storefronts;
+            }
+            const uint32_t key = uint32_t(modelIndex) | (uint32_t(selection) << 16);
+            auto [entry, added] = byModel.try_emplace(key);
             if (added)
             {
-                const bool allowSkinned = (flags & Protocol::InstanceFlags::Vehicle) != 0;
-                const auto selection = storefrontsOnly ? DrawableMeshes::Storefronts :
-                    allowSkinned ? DrawableMeshes::World : DrawableMeshes::WorldAndStorefronts;
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable)
                     ++stats.unloaded;
@@ -1892,7 +1962,7 @@ namespace
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).
-                if (storefrontsOnly ? entry->second.empty() : !hasWorldGeometry(entry->second))
+                if (selection == DrawableMeshes::Storefronts ? entry->second.empty() : !hasWorldGeometry(entry->second))
                 {
                     if (const auto miIt = models.find(modelIndex); miIt != models.end() && miIt->second.info)
                     {
@@ -1986,7 +2056,7 @@ namespace
                     if (!group->second.useParent)
                     {
                         const auto& parent = *group->second.parent;
-                        const auto& meshes = resolveModelMeshes(parent.model, parent.flags);
+                        const auto& meshes = resolveModelMeshes(parent);
                         group->second.useParent = std::ranges::any_of(meshes,
                             [](const auto& mesh) { return !mesh->decal && !mesh->storefront; });
                         group->second.keepDetail = !group->second.useParent;
@@ -1994,7 +2064,7 @@ namespace
                     if (group->second.useParent)
                         continue;
                 }
-                const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
+                const auto& meshes = resolveModelMeshes(candidate);
                 if (candidate.parent && hasWorldGeometry(meshes))
                     staticLodParents.insert(candidate.parent);
             }
@@ -2016,7 +2086,7 @@ namespace
                     continue;
                 }
                 const bool isDummy = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
-                for (const auto& mesh : resolveModelMeshes(candidate.model, candidate.flags))
+                for (const auto& mesh : resolveModelMeshes(candidate))
                 {
                     if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
                         (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
@@ -2071,7 +2141,7 @@ namespace
                     candidate.model, modelInfo, now, stats));
                 continue;
             }
-            const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
+            const auto& meshes = resolveModelMeshes(candidate);
             if (candidate.parent && hasWorldGeometry(meshes))
                 lodParents.insert(candidate.parent);
         }
@@ -2148,7 +2218,7 @@ namespace
                 }
                 continue;
             }
-            for (const auto& mesh : byModel.at(candidate.model))
+            for (const auto& mesh : resolveModelMeshes(candidate))
             {
                 if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
                     (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
