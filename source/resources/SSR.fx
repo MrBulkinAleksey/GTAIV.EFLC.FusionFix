@@ -1158,13 +1158,8 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         float4 dxr = SampleRayReflections(uv, vPos);
         if (dxr.a > 0.0)
         {
-            // Rough-surface HDR peak rolloff so bright off-screen highlights stay natural on rough surfaces
-            float gloss = tex2Dlod(SpecularTex, float4(uv, 0, 0)).g;
-            float roughness = saturate(1.0 - gloss);
-            float peak = max(dxr.r, max(dxr.g, dxr.b));
-            float rolled = peak / (1.0 + peak * 0.35);
-            dxr.rgb *= lerp(1.0, rolled / max(peak, 1e-4), smoothstep(0.50, 0.72, roughness));
-            dxr.rgb = min(dxr.rgb, HISTORY_CLAMP);
+            // SSR and DXR are both scene radiance. Apply the same HDR ceiling before blending them.
+            dxr.rgb = clamp(dxr.rgb, 0.0, HISTORY_CLAMP);
 
             float fill = dxr.a * (1.0 - r.a);
             float a = r.a + fill;

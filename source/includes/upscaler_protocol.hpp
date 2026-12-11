@@ -87,7 +87,7 @@ namespace UpscalerProtocol
     // RtReflection DXGI_FORMAT_R16G16B16A16_FLOAT written by the helper (HDR radiance, linear view depth)
     // RtSsr        DXGI_FORMAT_R16G16B16A16_FLOAT half render size raw SSR trace (alpha = SSR hit confidence)
     // RtGlassReflection DXGI_FORMAT_R16G16B16A16_FLOAT half render size (HDR radiance, linear glass depth; frame stamp at 0,0)
-    // RtGlassSceneColor DXGI_FORMAT_R16G16B16A16_FLOAT lit opaque scene used by the forward glass SSR shaders
+    // RtGlassSceneColor DXGI_FORMAT_R16G16B16A16_FLOAT lit pre-fog scene shared by SSR and DXR
     enum class Texture : uint32_t
     {
         Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular,

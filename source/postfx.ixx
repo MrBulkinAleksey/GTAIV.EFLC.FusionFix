@@ -730,7 +730,9 @@ private:
                 out.Specular = R.mSpecularRT->mD3DTexture;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
                 out.GlassReflection = R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
-                if (out.GlassReflection && R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
+                // SSR traces against this lit, pre-fog scene. Share it with all DXR reflection hits so a hit
+                // visible on screen has the same source colour on either side of the SSR/DXR transition.
+                if (R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.FastChecker = R.bRTReflectionsFast;

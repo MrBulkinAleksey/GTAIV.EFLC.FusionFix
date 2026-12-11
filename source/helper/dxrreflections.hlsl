@@ -736,7 +736,10 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
     }
 
     confidence = 1.0;
-    light = max(sceneColor[pixel].rgb, 0.0);
+    // The pre-fog scene is the same colour source SSR stored for this frame. Fall back to the upscaler input only
+    // when the optional pre-fog copy is unavailable.
+    const bool hasPreFog = (flags & FlagHasGlassSceneColor) != 0u;
+    light = clamp(hasPreFog ? glassSceneColor[pixel].rgb : sceneColor[pixel].rgb, 0.0, 8.0);
     if (spread <= 0.0) return true;
     const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, 1.0, 8.0);
     [branch]
@@ -753,7 +756,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
             bool tapValid;
             const float3 tapSeen = WorldAt(tap, tapValid);
             const float w = tapValid ? saturate(1.0 - abs(length(tapSeen - eye) - expected) / max(0.15, 0.02 * expected)) : 0.0;
-            sum += max(sceneColor[tap].rgb, 0.0) * w;
+            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * w;
             weight += w;
         }
         light = sum / weight;
