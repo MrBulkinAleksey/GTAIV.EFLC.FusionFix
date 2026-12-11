@@ -140,11 +140,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         return skip("no scene texture");
     if (reflection && !R.bVolumetricCloudsReflections)
         return skip("VolumetricCloudsReflections 0");
-    // At night the clouds are black against a black sky and their reflections showed nothing, at some 2.6 GPU
-    // milliseconds a frame in a profile: while the sun is low (RenderSkip's SunShadowsMinElevation, or 22:00 to 05:00)
-    // the reflections keep the game's sky
-    if (reflection && !R.bVolumetricCloudsReflectionsAtNight && RenderSkip::SunIsLow())
-        return skip("night, VolumetricCloudsReflectionsAtNight 0");
+    // At night cloud reflections showed nothing for some 2.6 GPU milliseconds. The sun-shadow cutoff
+    // is higher than the horizon, however, and also hid brightly lit clouds at sunrise and sunset.
+    if (reflection && !R.bVolumetricCloudsReflectionsAtNight)
+    {
+        const float elevation = RenderSkip::SunElevation();
+        if (std::isnan(elevation) ? RenderSkip::SunIsLow() : elevation < -6.0f)
+            return skip("night, VolumetricCloudsReflectionsAtNight 0");
+    }
     if (!R.mDepthRT || !R.mDepthRT->mD3DTexture)
         return skip("no depth texture");
     rage::grcViewport* vp = rage::GetCurrentViewport();

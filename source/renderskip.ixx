@@ -63,7 +63,7 @@ export namespace RenderSkip
     float fSunLowBelow = 8.0f;
 
     float SunElevation();   // degrees, NaN while the sky has given none
-    bool SunIsLow();        // the sun's shadows too faint to draw: the cascades and the clouds in reflections go
+    bool SunIsLow();        // the sun's shadows are too faint to draw
     bool SunShadowsDrawn(); // the game drew the sun's cascades in the last few frames, which it does only outside, and they
                             // weren't left out for a low sun
     bool SunShadowsDrawnByDay(); // and the sun is up: not the moon's cascades drawn with SunShadowsAtNight
