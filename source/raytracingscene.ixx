@@ -17,6 +17,7 @@ module;
 #include <unordered_set>
 #include <vector>
 #include "FusionLog.hpp"
+#include "nightshadows/ShadowAllocationCE.hpp"
 
 export module raytracingscene;
 
@@ -927,6 +928,8 @@ namespace
         bool decal;
         bool storefront;
         bool groundOnly;
+        bool hasFragmentTransform;
+        std::array<float, 12> fragmentTransform; // row-vector 4x3, child bind pose in model space
         bool operator==(const MeshSource&) const = default;
 
         size_t Bytes() const
@@ -1080,6 +1083,17 @@ namespace
             if (!Copy(position.data(), vAddr + source.positionOffset, sizeof(position)) ||
                 !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
                 return {};
+            if (source.hasFragmentTransform)
+            {
+                const auto p = position;
+                const auto& m = source.fragmentTransform;
+                for (int c = 0; c < 3; ++c)
+                {
+                    position[c] = p[0] * m[c] + p[1] * m[3 + c] + p[2] * m[6 + c] + m[9 + c];
+                    if (!std::isfinite(position[c]))
+                        return {};
+                }
+            }
             if (source.uvType == 1)
             {
                 float uv[2]{};
@@ -1203,16 +1217,17 @@ namespace
 
     enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts };
 
-    bool IsStorefrontShader(uintptr_t shader)
+    bool EffectNamed(uintptr_t shader, const char* effect)
     {
         // grmShaderFx holds the effect name and preset name at +0x44 and +0x48.
+        const size_t length = std::strlen(effect);
         for (const uintptr_t offset : { 0x44u, 0x48u })
         {
-            char name[32]{};
+            char name[64]{};
             const auto address = Read<uintptr_t>(shader + offset);
-            if (Copy(name, address, sizeof(name) - 1) &&
-                (_stricmp(name, "gta_glass_reflect") == 0 || _stricmp(name, "gta_glass_reflect.sps") == 0 ||
-                    _stricmp(name, "gta_glass_reflect.fxc") == 0))
+            if (length < sizeof(name) && Copy(name, address, sizeof(name) - 1) &&
+                _strnicmp(name, effect, length) == 0 &&
+                (name[length] == '\0' || _stricmp(name + length, ".sps") == 0 || _stricmp(name + length, ".fxc") == 0))
                 return true;
         }
         return false;
@@ -1221,7 +1236,8 @@ namespace
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
     // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
-    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint32_t& skipped, DrawableMeshes selection)
+    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint32_t& skipped, DrawableMeshes selection,
+        bool includeOpaqueFragment)
     {
         std::vector<DrawableGeometry> result;
         const auto group = Read<uintptr_t>(drawable + 8);
@@ -1249,10 +1265,14 @@ namespace
                     const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
                     const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
-                    const bool storefront = selection != DrawableMeshes::World && bucket == 1 && IsStorefrontShader(shader);
+                    const bool storefront = selection != DrawableMeshes::World && bucket == 1 && EffectNamed(shader, "gta_glass_reflect");
+                    // This fragment material is drawn opaque into the G-buffer (depth write, no alpha test), despite
+                    // belonging to bucket 4. Street-light fragments use it for the pole and its fixture.
+                    const bool opaqueFragment = includeOpaqueFragment && bucket == 4 &&
+                        EffectNamed(shader, "gta_normal_spec_reflect_emissive");
                     if (selection == DrawableMeshes::Storefronts && !storefront)
                         continue;
-                    if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront)
+                    if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront && !opaqueFragment)
                     {
                         ++skipped;
                         continue;
@@ -1530,15 +1550,21 @@ namespace
     }
 
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
-        bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World)
+        bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World, bool includeOpaqueFragment = false,
+        const std::array<float, 12>* fragmentTransform = nullptr)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto& dg : ReadDrawableGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)], selection))
+        for (const auto& dg : ReadDrawableGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)], selection, includeOpaqueFragment))
         {
             MeshSource source{};
             source.model = model;
+            if (fragmentTransform)
+            {
+                source.hasFragmentTransform = true;
+                source.fragmentTransform = *fragmentTransform;
+            }
             source.cutout = dg.cutout;
             source.decal = dg.decal;
             source.storefront = dg.storefront;
@@ -1580,6 +1606,43 @@ namespace
             ++stats.meshes[size_t(status)];
         }
         return meshes;
+    }
+
+    // A fragment child's drawable is in its bone's coordinates. The skeleton data holds local bind matrices and
+    // parent pointers; compose those to put the intact child in model space before applying the entity placement.
+    bool FragmentBindTransform(uintptr_t rootDrawable, uintptr_t child, std::array<float, 12>& result)
+    {
+        const auto skeleton = Read<uintptr_t>(rootDrawable + 0x0C);
+        const auto bones = Read<uintptr_t>(skeleton);
+        const auto matrices = Read<uintptr_t>(skeleton + 0x10);
+        const auto count = Read<uint16_t>(skeleton + 0x14);
+        auto index = Read<uint16_t>(child + 0x0C);
+        if (bones <= 0x10000 || matrices <= 0x10000 || !count || count > 192 || index >= count)
+            return false;
+        result = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+        for (unsigned depth = 0; depth < count; ++depth)
+        {
+            float local[4][4]{};
+            if (!Copy(local, matrices + size_t(index) * 0x40, sizeof(local)))
+                return false;
+            std::array<float, 12> composed{};
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 3; ++c)
+                {
+                    composed[r * 3 + c] = result[r * 3] * local[0][c] + result[r * 3 + 1] * local[1][c] +
+                        result[r * 3 + 2] * local[2][c] + (r == 3 ? local[3][c] : 0.0f);
+                    if (!std::isfinite(composed[r * 3 + c]))
+                        return false;
+                }
+            result = composed;
+            const auto parent = Read<uintptr_t>(bones + size_t(index) * 0xE0 + 0x10);
+            if (!parent)
+                return true;
+            if (parent < bones || (parent - bones) % 0xE0 || (parent - bones) / 0xE0 >= count)
+                return false;
+            index = static_cast<uint16_t>((parent - bones) / 0xE0);
+        }
+        return false;
     }
 
     struct PedMesh
@@ -1762,6 +1825,118 @@ namespace
                 (*posed)[i] = p;
         }
         return posed;
+    }
+
+    bool ConvertLight(const rage::CLightSource* light, Protocol::Light& entry)
+    {
+        if (light->mType != rage::LT_POINT && light->mType != rage::LT_SPOT)
+            return false;
+        if (!std::isfinite(light->mRadius) || light->mRadius <= 0.25f ||
+            !std::isfinite(light->mIntensity) || light->mIntensity <= 0.001f ||
+            !std::isfinite(light->mPosition.x) || !std::isfinite(light->mPosition.y) || !std::isfinite(light->mPosition.z) ||
+            !std::isfinite(light->mColor.x) || !std::isfinite(light->mColor.y) || !std::isfinite(light->mColor.z))
+            return false;
+        entry = {};
+        entry.Position[0] = light->mPosition.x;
+        entry.Position[1] = light->mPosition.y;
+        entry.Position[2] = light->mPosition.z;
+        entry.InverseRadius = 1.0f / light->mRadius;
+        const float intensity = (std::min)(light->mIntensity, 32.0f);
+        entry.Color[0] = (std::max)(0.0f, light->mColor.x) * intensity;
+        entry.Color[1] = (std::max)(0.0f, light->mColor.y) * intensity;
+        entry.Color[2] = (std::max)(0.0f, light->mColor.z) * intensity;
+        if (entry.Color[0] + entry.Color[1] + entry.Color[2] <= 0.001f)
+            return false;
+        if (light->mType == rage::LT_SPOT)
+        {
+            entry.Flags |= Protocol::LightFlags::Spot;
+            const float dx = light->mDirection.x, dy = light->mDirection.y, dz = light->mDirection.z;
+            if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+                !std::isfinite(light->mOuterConeAngle) || !std::isfinite(light->mInnerConeAngle))
+                return false;
+            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1e-4f)
+            {
+                entry.Direction[0] = dx / len;
+                entry.Direction[1] = dy / len;
+                entry.Direction[2] = dz / len;
+            }
+            entry.OuterCos = std::clamp(std::cos(light->mOuterConeAngle), -1.0f, 1.0f);
+            entry.InnerCos = std::clamp(std::cos(light->mInnerConeAngle), entry.OuterCos, 1.0f);
+        }
+        if (light->mFlags & rage::LF_FILLER)
+            entry.Flags |= Protocol::LightFlags::Fill;
+        if (light->mFlags & rage::LF_VEHICLE)
+            entry.Flags |= Protocol::LightFlags::Vehicle;
+        return true;
+    }
+
+    // The game's submitted list contains nearby lights outside the camera, before the screen-light pass culls them.
+    // Only use it when the PE is the audited CE build and it shares at least one source with this render list: that
+    // reduces the chance of mixing a stale game buffer with another render frame. Current screen lights take priority.
+    void AppendOffscreenMapLights()
+    {
+        namespace ce = fusionfix::shadows::ce;
+        namespace allocation = fusionfix::shadows::ce::allocation;
+        static const uintptr_t base = []() -> uintptr_t
+        {
+            const auto image = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            IMAGE_DOS_HEADER dos{};
+            IMAGE_NT_HEADERS32 nt{};
+            if (!Copy(&dos, image, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+                dos.e_lfanew > 0x1000 || !Copy(&nt, image + dos.e_lfanew, sizeof(nt)) ||
+                nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.TimeDateStamp != ce::Timestamp ||
+                nt.OptionalHeader.SizeOfImage != ce::ImageSize)
+                return 0;
+            return image;
+        }();
+        if (!base || stagingLights.empty())
+            return;
+        const auto address = Read<uintptr_t>(base + allocation::LightArrayPointerRva);
+        const auto count = Read<uint32_t>(base + allocation::LightCountRva);
+        if (address <= 0x10000 || !count || count > 4096)
+            return;
+        std::vector<rage::CLightSource> submitted(count);
+        if (!Copy(submitted.data(), address, submitted.size() * sizeof(submitted[0])))
+            return;
+        auto sameSource = [](const Protocol::Light& a, const Protocol::Light& b)
+        {
+            if ((a.Flags & Protocol::LightFlags::Spot) != (b.Flags & Protocol::LightFlags::Spot) ||
+                a.Position[0] != b.Position[0] || a.Position[1] != b.Position[1] || a.Position[2] != b.Position[2] ||
+                a.InverseRadius != b.InverseRadius)
+                return false;
+            return !(a.Flags & Protocol::LightFlags::Spot) ||
+                (a.Direction[0] == b.Direction[0] && a.Direction[1] == b.Direction[1] && a.Direction[2] == b.Direction[2]);
+        };
+        std::vector<Protocol::Light> extra;
+        bool sameFrame = false;
+        for (const auto& source : submitted)
+        {
+            Protocol::Light light{};
+            if (!ConvertLight(&source, light))
+                continue;
+            const bool present = std::ranges::any_of(stagingLights, [&](const auto& current) { return sameSource(light, current); });
+            sameFrame |= present;
+            // Exterior map lights have stable owners and do not need a screen-space visibility test. Interior lights,
+            // traffic effects and moving vehicles retain the game's own culling until their ownership is available.
+            if (!present && (source.mFlags & rage::LF_MAP) && (source.mFlags & rage::LF_EXTERIOR) &&
+                !(source.mFlags & (rage::LF_INTERIOR | rage::LF_TRAFFIC | rage::LF_VEHICLE)) && extra.size() < 1024 &&
+                !std::ranges::any_of(extra, [&](const auto& existing) { return sameSource(light, existing); }))
+                extra.push_back(light);
+        }
+        if (debugSceneLog)
+        {
+            static uint64_t nextLightLog = 0;
+            const auto now = GetTickCount64();
+            if (now >= nextLightLog)
+            {
+                FusionLog::Write("RayTracing", "Lights", "screen %zu, submitted %u, extra exterior map lights %zu, matching source %s\n",
+                    stagingLights.size(), count, extra.size(), sameFrame ? "yes" : "no");
+                nextLightLog = now + 10000;
+            }
+        }
+        if (sameFrame)
+            stagingLights.insert(stagingLights.end(), extra.begin(), extra.end());
     }
 
     void ResetCollectedScene()
@@ -1951,7 +2126,8 @@ namespace
                     bounds.min[2] <= centre[2] + 8.0f;
                 selection = groundCandidate ? DrawableMeshes::GroundAndStorefronts : DrawableMeshes::Storefronts;
             }
-            const uint32_t key = uint32_t(modelIndex) | (uint32_t(selection) << 16);
+            const uint32_t key = uint32_t(modelIndex) | (uint32_t(selection) << 16) |
+                (allowSkinned ? (1u << 20) : 0u) | ((candidate.flags & Protocol::InstanceFlags::Object) ? (1u << 21) : 0u);
             auto [entry, added] = byModel.try_emplace(key);
             if (added)
             {
@@ -1981,7 +2157,12 @@ namespace
                                     const auto childDrw = Read<uintptr_t>(child + 0x90);
                                     if (childDrw <= 0x10000)
                                         continue;
-                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, selection);
+                                    std::array<float, 12> bindTransform{};
+                                    const bool haveBindTransform = (candidate.flags & Protocol::InstanceFlags::Object) != 0 &&
+                                        FragmentBindTransform(drawable, child, bindTransform);
+                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, selection,
+                                        haveBindTransform && (candidate.flags & Protocol::InstanceFlags::Object) != 0,
+                                        haveBindTransform ? &bindTransform : nullptr);
                                     for (auto& m : part)
                                         entry->second.push_back(std::move(m));
                                 }
@@ -2561,40 +2742,9 @@ namespace
                 {
                     if (!reflectionsEnabled.load() || !light)
                         return;
-                    if (light->mType != rage::LT_POINT && light->mType != rage::LT_SPOT)
-                        return;
-                    if (!std::isfinite(light->mRadius) || light->mRadius <= 0.25f ||
-                        !std::isfinite(light->mIntensity) || light->mIntensity <= 0.001f)
-                        return;
                     Protocol::Light entry{};
-                    entry.Position[0] = light->mPosition.x;
-                    entry.Position[1] = light->mPosition.y;
-                    entry.Position[2] = light->mPosition.z;
-                    entry.InverseRadius = 1.0f / light->mRadius;
-                    const float intensity = (std::min)(light->mIntensity, 32.0f);
-                    entry.Color[0] = (std::max)(0.0f, light->mColor.x) * intensity;
-                    entry.Color[1] = (std::max)(0.0f, light->mColor.y) * intensity;
-                    entry.Color[2] = (std::max)(0.0f, light->mColor.z) * intensity;
-                    if (entry.Color[0] + entry.Color[1] + entry.Color[2] <= 0.001f)
+                    if (!ConvertLight(light, entry))
                         return;
-                    if (light->mType == rage::LT_SPOT)
-                    {
-                        entry.Flags |= Protocol::LightFlags::Spot;
-                        const float dx = light->mDirection.x, dy = light->mDirection.y, dz = light->mDirection.z;
-                        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
-                        if (len > 1e-4f)
-                        {
-                            entry.Direction[0] = dx / len;
-                            entry.Direction[1] = dy / len;
-                            entry.Direction[2] = dz / len;
-                        }
-                        entry.OuterCos = std::clamp(std::cos(light->mOuterConeAngle), -1.0f, 1.0f);
-                        entry.InnerCos = std::clamp(std::cos(light->mInnerConeAngle), entry.OuterCos, 1.0f);
-                    }
-                    if (light->mFlags & rage::LF_FILLER)
-                        entry.Flags |= Protocol::LightFlags::Fill;
-                    if (light->mFlags & rage::LF_VEHICLE)
-                        entry.Flags |= Protocol::LightFlags::Vehicle;
                     std::lock_guard lock(lightMutex);
                     if (stagingLights.size() < 1024)
                         stagingLights.push_back(entry);
@@ -2604,6 +2754,7 @@ namespace
                     if (!reflectionsEnabled.load())
                         return;
                     std::lock_guard lock(lightMutex);
+                    AppendOffscreenMapLights();
                     const float cx = lastCameraPos[0], cy = lastCameraPos[1], cz = lastCameraPos[2];
                     if (stagingLights.size() > Protocol::MaxLights)
                     {
