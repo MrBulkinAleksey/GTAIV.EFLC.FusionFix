@@ -19,7 +19,9 @@ import drawcapture;
 import entityclass;
 import framehistory;
 import inireload;
+import postfxresources;
 import renderskip;
+import upscaler;
 
 // Frame Capture: one whole scene frame (from the first draw after the scene begins to the next scene) to
 // GTAIV.EFLC.FusionFix.FrameCapture.log, armed from the ini ([DEBUG] FrameCapture = 1, hidden, read again with Ctrl+Shift+F10 or
@@ -47,6 +49,7 @@ import renderskip;
 //                   holds them (.raw next to the pictures, DrawCapture::SaveSurface's layout); "" none (default)
 //  raw_ps           pixel shader numbers (hex) apart by commas: the stretches that drew with any of them are saved
 //                   whole too (the lighting pass, without every other stretch of its target's name)
+//  rtglass          1: save the previous DXR storefront result as a picture and raw RGBA16F (alpha is glass depth)
 export namespace FrameCapture
 {
     struct Options
@@ -56,6 +59,7 @@ export namespace FrameCapture
         std::string target;
         uint32_t lines = 3000, pictures = 128, drawPictures = 24, constants = 4;
         bool stretchPictures = true;
+        bool rtGlass = false;
         std::vector<DrawCapture::Point> probes;
         std::string raw;
         std::vector<uint32_t> rawPixelShaders;
@@ -156,6 +160,8 @@ namespace FrameCapture
             o.constants = ParseNumber(value, false);
         else if (key == "stretch_pictures")
             o.stretchPictures = value != "0" && value != "false";
+        else if (key == "rtglass")
+            o.rtGlass = value != "0" && value != "false";
         else if (key == "raw")
             o.raw = Lower(value);
         else if (key == "raw_ps")
@@ -301,6 +307,35 @@ namespace FrameCapture
             const auto& v = camera.View;
             text += std::format("      camera at {:.2f} {:.2f} {:.2f}\n", -(v._41 * v._11 + v._42 * v._12 + v._43 * v._13),
                 -(v._41 * v._21 + v._42 * v._22 + v._43 * v._23), -(v._41 * v._31 + v._42 * v._32 + v._43 * v._33));
+        }
+        if (options.rtGlass)
+        {
+            const auto& R = PostFxResources;
+            const auto line = std::format("DXR storefront result: scene frame {}, texture frame {}, copy submitted {}, reprojectable {}, blend {:.3f}",
+                frame, R.nRTGlassReflectionFrame, Upscaler::HasGlassReflectionCopy(),
+                FrameHistory::CanReproject(R.nRTGlassReflectionFrame), R.fRTGlassBlend);
+            text += "      " + line + "\n";
+            summary += line + "\n";
+            IDirect3DSurface9* surface = nullptr;
+            if (R.RTGlassReflectionTex && R.RTGlassReflectionTex->mD3DTexture &&
+                SUCCEEDED(R.RTGlassReflectionTex->mD3DTexture->GetSurfaceLevel(0, &surface)) && surface)
+            {
+                const auto prefix = std::format("GTAIV.EFLC.FusionFix.FrameCapture.{}-{}.rt-glass", RunStamp(), captureNumber);
+                const auto bmp = prefix + ".bmp", raw = prefix + ".raw";
+                const auto result = DrawCapture::SaveSurface(real, surface, bmp, options.probes, raw);
+                text += "      " + result + "\n";
+                summary += "DXR storefront readback: " + result + "\n";
+                if (result.find(bmp) != std::string::npos)
+                    pictureNames.push_back(bmp);
+                if (result.find(raw) != std::string::npos)
+                    pictureNames.push_back(raw);
+                surface->Release();
+            }
+            else
+            {
+                text += "      DXR storefront texture is unavailable\n";
+                summary += "DXR storefront texture is unavailable\n";
+            }
         }
     }
 
