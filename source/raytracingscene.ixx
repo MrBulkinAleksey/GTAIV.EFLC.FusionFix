@@ -96,6 +96,7 @@ namespace
     constexpr uint64_t CollectionInterval = 0;
     constexpr uint64_t UnusedLifetime = 5000;
     constexpr float DetailedTextureRadiusSquared = 30.0f * 30.0f;
+    constexpr float DetailedBuildingRadiusSquared = 100.0f * 100.0f;
 
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
     std::atomic<std::shared_ptr<const Snapshot>> published;
@@ -159,6 +160,7 @@ namespace
         uint32_t buildings = 0;
         uint32_t dummyObjects = 0;
         uint32_t lodParents = 0;
+        uint32_t buildingsReplacedByLod = 0;
         bool valid = false;
     };
     StaticCache staticCache;
@@ -1209,6 +1211,7 @@ namespace
     {
         size_t bytes = 0, triangles = 0;
         uint32_t buildings = 0, objects = 0, vehicles = 0, peds = 0, unloaded = 0, lodParents = 0;
+        uint32_t buildingsReplacedByLod = 0;
         std::array<uint32_t, 6> meshes{};
     };
 
@@ -1739,12 +1742,12 @@ namespace
         std::vector<Candidate> candidates;
         std::vector<Candidate> staticCandidates;
         std::unordered_map<uint16_t, Model> models;
-        const float propPedRadius = (std::min)(radius, 100.0f);
+        const float nonBuildingRadius = (std::min)(radius, 100.0f);
         const float decalRadius = (std::min)(radius, 50.0f);
         // Collection is centred on the player and cached while the camera can move around them.
         const float storefrontRadius = (std::min)(radius, Protocol::StorefrontRange + 20.0f);
         const float radiusSquared = radius * radius;
-        const float propPedRadiusSquared = propPedRadius * propPedRadius;
+        const float nonBuildingRadiusSquared = nonBuildingRadius * nonBuildingRadius;
         const float decalRadiusSquared = decalRadius * decalRadius;
         const float storefrontRadiusSquared = storefrontRadius * storefrontRadius;
         struct VehicleBounds
@@ -1792,8 +1795,8 @@ namespace
             }
             const auto bounds = WorldBounds(placement, model);
             const float distanceSquared = bounds.DistanceSquared(centre);
-            const float limitSquared = (flags & (Protocol::InstanceFlags::Object | Protocol::InstanceFlags::Ped)) != 0
-                ? propPedRadiusSquared : radiusSquared;
+            const float limitSquared = (flags & Protocol::InstanceFlags::Building) != 0
+                ? radiusSquared : nonBuildingRadiusSquared;
             if (distanceSquared <= limitSquared)
             {
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
@@ -1835,7 +1838,7 @@ namespace
         {
             return std::ranges::any_of(reflections, [&](const auto& frustum) { return bounds.Intersects(frustum); });
         };
-        const float reflectedPedDistance = (std::min)(propPedRadius, Protocol::StorefrontRange);
+        const float reflectedPedDistance = (std::min)(nonBuildingRadius, Protocol::StorefrontRange);
         for (auto& candidate : candidates)
         {
             candidate.priorityDistanceSquared = candidate.distanceSquared;
@@ -1929,9 +1932,52 @@ namespace
                     return a.priorityDistanceSquared < b.priorityDistanceSquared;
                 return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
             });
+            struct BuildingLodGroup
+            {
+                const Candidate* parent = nullptr;
+                bool keepDetail = false;
+                bool useParent = false;
+            };
+            const auto isDistantBuilding = [](const Candidate& candidate)
+            {
+                return (candidate.flags & Protocol::InstanceFlags::Building) != 0 &&
+                    candidate.distanceSquared > DetailedBuildingRadiusSquared;
+            };
+            std::unordered_map<uintptr_t, BuildingLodGroup> lodGroups;
+            for (const auto& candidate : staticCandidates)
+            {
+                if (candidate.parent)
+                    lodGroups[candidate.parent].keepDetail |= !isDistantBuilding(candidate);
+            }
+            for (const auto& candidate : staticCandidates)
+            {
+                const auto group = lodGroups.find(candidate.entity);
+                if (group == lodGroups.end())
+                    continue;
+                if (isDistantBuilding(candidate))
+                    group->second.parent = &candidate;
+                // A higher LOD may cover several groups. Only replace groups of leaf buildings.
+                if (candidate.parent)
+                    lodGroups.at(candidate.parent).keepDetail = true;
+            }
+
             std::unordered_set<uintptr_t> staticLodParents;
             for (const auto& candidate : staticCandidates)
             {
+                const auto group = lodGroups.find(candidate.parent);
+                if (group != lodGroups.end() && group->second.parent && !group->second.keepDetail)
+                {
+                    if (!group->second.useParent)
+                    {
+                        const auto& parent = *group->second.parent;
+                        const auto& meshes = resolveModelMeshes(parent.model, parent.flags);
+                        group->second.useParent = std::ranges::any_of(meshes,
+                            [](const auto& mesh) { return !mesh->decal && !mesh->storefront; });
+                        group->second.keepDetail = !group->second.useParent;
+                    }
+                    if (group->second.useParent)
+                        continue;
+                }
                 const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
                 if (candidate.parent && hasWorldGeometry(meshes))
                     staticLodParents.insert(candidate.parent);
@@ -1942,6 +1988,12 @@ namespace
             uint32_t omittedLod = 0;
             for (const auto& candidate : staticCandidates)
             {
+                const auto group = lodGroups.find(candidate.parent);
+                if (group != lodGroups.end() && group->second.useParent)
+                {
+                    ++stats.buildingsReplacedByLod;
+                    continue;
+                }
                 if (staticLodParents.contains(candidate.entity))
                 {
                     ++omittedLod;
@@ -1973,6 +2025,7 @@ namespace
             staticCache.buildings = stats.buildings;
             staticCache.dummyObjects = stats.objects - objBeforeDummy;
             staticCache.lodParents = omittedLod;
+            staticCache.buildingsReplacedByLod = stats.buildingsReplacedByLod;
             staticCache.valid = true;
         }
         else
@@ -1980,6 +2033,7 @@ namespace
             stats.buildings = staticCache.buildings;
             stats.objects += staticCache.dummyObjects;
             stats.lodParents = staticCache.lodParents;
+            stats.buildingsReplacedByLod = staticCache.buildingsReplacedByLod;
         }
 
         auto snapshot = std::make_shared<Snapshot>();
@@ -2131,9 +2185,10 @@ namespace
             nextLog = now + 3000;
             const auto glassInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
                 [](const Instance& instance) { return instance.mesh->storefront; }));
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, instances %zu (%zu storefronts), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], buildings, objects, dummyObjects, vehicles, stats.buildings, stats.objects, stats.vehicles, stats.peds,
-                stats.unloaded, stats.lodParents, snapshot->instances.size(), glassInstances, stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
+                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->instances.size(), glassInstances, stats.triangles,
+                stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
