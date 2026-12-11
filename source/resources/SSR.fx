@@ -1197,7 +1197,9 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             r.rgb *= fVehicleScale;
     }
     r.rgb *= max(fIntensity, 1.0);
-    return float4(r.rgb, saturate(r.a * surfaceWeight * min(fIntensity, 1.0)));
+    // Apply strengths below one after the gloss weight is clamped. Gloss boost can make surfaceWeight exceed one;
+    // multiplying before the clamp let bright puddles and paint reach full reflection even at a reduced intensity.
+    return float4(r.rgb, saturate(r.a * surfaceWeight) * min(fIntensity, 1.0));
 }
 
 // One grid of the rain's rings on open water, as water_rain_rings.patch draws them in the game's
