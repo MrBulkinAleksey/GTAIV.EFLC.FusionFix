@@ -1,12 +1,14 @@
 module;
 
 #include <common.hxx>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <d3d12.h>
 #include <d3d9on12.h>
 #include <dxvk_interop.hpp>
 #include <upscaler_protocol.hpp>
+#include <raytracing_scene_protocol.hpp>
 
 #include "FusionLog.hpp"
 
@@ -47,6 +49,36 @@ export namespace Upscaler
         FrameGenerationPresent, // a frame presented inside the next frame, the generated one taken from the helper first
     };
     inline void (*Profile)(IDirect3DDevice9* device, ProfilePart part, bool begin) = nullptr;
+
+    // Publishes the optional DXR scene on the render thread after the previous helper request completes.
+    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog);
+
+    // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
+    struct RayTracingTargets
+    {
+        IDirect3DTexture9* Normal = nullptr;
+        IDirect3DTexture9* Specular = nullptr;
+        IDirect3DTexture9* Reflection = nullptr;
+        IDirect3DTexture9* GlassReflection = nullptr;
+        IDirect3DTexture9* GlassSceneColor = nullptr;
+        IDirect3DTexture9* Ssr = nullptr;
+        float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
+        float SunIntensity = 0.0f;
+        float SunColor[3]{ 1.0f, 0.96f, 0.9f };
+        float SkyZenithColor[3]{ 0.12f, 0.24f, 0.48f };
+        float SkyHorizonColor[3]{ 0.35f, 0.48f, 0.65f };
+        float AmbientColor[3]{ 0.14f, 0.15f, 0.17f };
+        float GlossCutoff = 0.05f;
+        float Wetness = 0.0f;
+        float FullRoughness = 0.45f;
+        float SceneRadius = 200.0f;
+        bool Enabled = false;
+        bool FastChecker = true;
+    };
+    inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
+    inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius) = nullptr;
+    inline bool (*IsRayTracingReady)() = nullptr;
+    inline void (*NotifyRayTracingEvaluated)(bool valid, uint32_t frame) = nullptr;
 }
 
 namespace
@@ -266,8 +298,24 @@ namespace
         virtual bool SubmitOutput(IDirect3DTexture9* target, Protocol::Texture index, uint64_t waitValue, bool afterInputs) = 0;
 
         // Size of a shared texture
-        uint32_t Width(size_t index) const { return Protocol::IsOutputSize(static_cast<Protocol::Texture>(index)) ? outputWidth : width; }
-        uint32_t Height(size_t index) const { return Protocol::IsOutputSize(static_cast<Protocol::Texture>(index)) ? outputHeight : height; }
+        uint32_t Width(size_t index) const
+        {
+            const auto tex = static_cast<Protocol::Texture>(index);
+            if (Protocol::IsOutputSize(tex))
+                return outputWidth;
+            if (Protocol::IsHalfRenderSize(tex))
+                return (std::max)(width / 2, 1u);
+            return width;
+        }
+        uint32_t Height(size_t index) const
+        {
+            const auto tex = static_cast<Protocol::Texture>(index);
+            if (Protocol::IsOutputSize(tex))
+                return outputHeight;
+            if (Protocol::IsHalfRenderSize(tex))
+                return (std::max)(height / 2, 1u);
+            return height;
+        }
         // The helper won't signal value on the output and present fences any more: the GPU work that waits for it is let go
         // from the CPU
         virtual void SignalFromCpu(uint64_t value) = 0;
@@ -457,7 +505,9 @@ namespace
         static constexpr VkFormat Formats[TextureCount] =
         {
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT // RtGlassReflection, RtGlassSceneColor
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -699,11 +749,12 @@ namespace
             for (size_t i = 0; i < images.size(); ++i)
             {
                 auto handle = reinterpret_cast<HANDLE>(shared.TextureHandles[i]);
-                // Without frame generation its textures don't exist
-                if (!handle && Protocol::IsFrameGenerationTexture(static_cast<Protocol::Texture>(i)))
+                // Without frame generation or ray tracing their optional textures don't exist
+                const auto tex = static_cast<Protocol::Texture>(i);
+                if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
                     continue;
-                auto iw = Protocol::IsOutputSize(static_cast<Protocol::Texture>(i)) ? ow : w;
-                auto ih = Protocol::IsOutputSize(static_cast<Protocol::Texture>(i)) ? oh : h;
+                auto iw = Protocol::IsOutputSize(tex) ? ow : (Protocol::IsHalfRenderSize(tex) ? (std::max)(w / 2, 1u) : w);
+                auto ih = Protocol::IsOutputSize(tex) ? oh : (Protocol::IsHalfRenderSize(tex) ? (std::max)(h / 2, 1u) : h);
                 ok = handle && ImportImage(images[i], handle, Format(i), iw, ih);
                 if (!ok)
                 {
@@ -1131,8 +1182,9 @@ namespace
             for (size_t i = 0; i < images.size(); ++i)
             {
                 auto handle = reinterpret_cast<HANDLE>(shared.TextureHandles[i]);
-                // Without frame generation its textures don't exist
-                if (!handle && Protocol::IsFrameGenerationTexture(static_cast<Protocol::Texture>(i)))
+                // Without frame generation or ray tracing their optional textures don't exist
+                const auto tex = static_cast<Protocol::Texture>(i);
+                if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
                     continue;
                 ok = ok && handle && SUCCEEDED(device->OpenSharedHandle(handle, IID_PPV_ARGS(&images[i])));
             }
@@ -1456,6 +1508,8 @@ namespace
     std::atomic<bool> fsrAvailable = false;
     std::atomic<bool> frameGenerationAvailable = false;
     std::atomic<uint32_t> generation = 0;
+    std::atomic<void (*)(uint32_t, bool)> publishRayTracingScene = nullptr;
+    std::atomic<bool> debugRayTracingScene = false;
 
     uint32_t configuredBackend = 0;
     uint32_t configuredWidth = 0;
@@ -1464,6 +1518,7 @@ namespace
     uint32_t configuredOutputHeight = 0;
     uint32_t configuredPreset = 0;
     uint32_t configuredFlags = 0;
+    bool rtGlassCopySubmitted = false;
     bool configureFailed = false;
     // A request the helper did not answer in time, the helper still running: configured again once this tick count is
     // reached, a few times, rather than left to temporal AA until the mode or the size changes. The new configuration
@@ -1621,6 +1676,12 @@ namespace
 
 export namespace Upscaler
 {
+    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog)
+    {
+        debugRayTracingScene.store(debugSceneLog);
+        publishRayTracingScene.store(publish);
+    }
+
     enum class Backend : uint32_t
     {
         DLSS = static_cast<uint32_t>(Protocol::Backend::DLSS),
@@ -1634,6 +1695,12 @@ export namespace Upscaler
         IDirect3DTexture9* Motion = nullptr;  // G16R16F, previous - current in texture coordinates
         IDirect3DTexture9* Reactive = nullptr; // R16F, optional
         IDirect3DTexture9* Output = nullptr;  // A16B16G16R16F
+        IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
+        IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
+        IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
+        IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
+        IDirect3DTexture9* RtGlassSceneColor = nullptr; // lit opaque HDR scene, optional
+        IDirect3DTexture9* RtSsr = nullptr;        // A16B16G16R16F half-res raw SSR trace, optional
         uint32_t Width = 0;           // render size of the inputs
         uint32_t Height = 0;
         uint32_t OutputWidth = 0;     // size of Output, 0 for the render size
@@ -1753,6 +1820,7 @@ export namespace Upscaler
         Timing::NextFrame();
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
+        rtGlassCopySubmitted = false;
         if (state != State::Ready || !IsAvailable(backend) || !frame.Color || !frame.Depth || !frame.Motion || !frame.Output)
             return false;
 
@@ -1761,6 +1829,12 @@ export namespace Upscaler
 
         auto backendId = static_cast<uint32_t>(backend);
         auto flags = frame.Reactive ? Protocol::ConfigureFlags::ReactiveMask : 0u;
+        const auto publishScene = publishRayTracingScene.load();
+        const bool wantRtReflections = publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
+        if (publishScene && debugRayTracingScene.load())
+            flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
+        if (wantRtReflections)
+            flags |= Protocol::ConfigureFlags::RayTracingReflections;
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move
@@ -1856,10 +1930,24 @@ export namespace Upscaler
             return false;
         }
 
+        const bool logDxrEvaluate = reconfigure && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
+        const auto prepareInputsStart = logDxrEvaluate ? GetTickCount64() : 0;
         auto inputValue = ++fenceValue;
         auto outputValue = ++fenceValue;
 
-        Textures inputs{ frame.Color, frame.Depth, frame.Motion, frame.Reactive };
+        Textures inputs{};
+        inputs[static_cast<size_t>(Protocol::Texture::Color)] = frame.Color;
+        inputs[static_cast<size_t>(Protocol::Texture::Depth)] = frame.Depth;
+        inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
+        inputs[static_cast<size_t>(Protocol::Texture::Reactive)] = frame.Reactive;
+        if (wantRtReflections)
+        {
+            inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
+            inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
+            inputs[static_cast<size_t>(Protocol::Texture::RtSsr)] = frame.RtSsr;
+            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
+        }
         if (!bridge->SubmitInputs(inputs, inputValue))
         {
             // Nothing was submitted, the helper was not asked for this frame. Retried when the mode or size changes.
@@ -1892,6 +1980,12 @@ export namespace Upscaler
         }
         shared.FrameId = ++frameId;
         shared.HudLess = frame.HudLess ? 1 : 0;
+        const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
+        if (publishScene)
+            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0);
+        if (logDxrEvaluate)
+            Log("DXR first Evaluate requested for frame %llu: prepare and submit inputs %llu ms, publish scene %llu ms",
+                frameId, publishStart - prepareInputsStart, GetTickCount64() - publishStart);
 
         // The helper prepares the frame generation with this frame
         bool prepared = bridge->frameGeneration && !generationFailed;
@@ -1903,6 +1997,22 @@ export namespace Upscaler
             preparedReset = frame.Reset;
             preparedHudLess = frame.HudLess;
         };
+        const auto copyOutputs = [&]()
+        {
+            const auto start = logDxrEvaluate ? GetTickCount64() : 0;
+            if (wantRtReflections)
+            {
+                bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
+                if (frame.RtGlassReflection && shared.TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassReflection)] &&
+                    bridge->SubmitOutput(frame.RtGlassReflection, Protocol::Texture::RtGlassReflection, outputValue, true))
+                    rtGlassCopySubmitted = true;
+            }
+            const bool submitted = bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+            if (logDxrEvaluate)
+                Log("DXR first Evaluate frame %llu: submit output copies %llu ms%s", frameId, GetTickCount64() - start,
+                    submitted ? "" : " (failed)");
+            return submitted;
+        };
 
         // Synchronized on the GPU: the copy of the output waits there for outputValue, and the answer is collected
         // next time
@@ -1910,7 +2020,7 @@ export namespace Upscaler
         {
             Post(Protocol::Command::Evaluate, outputValue);
             prepare();
-            return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+            return copyOutputs();
         }
 
         // On the CPU: the helper answers once its GPU work, which signals outputValue, has finished; it waits up to
@@ -1932,7 +2042,13 @@ export namespace Upscaler
         }
 
         prepare();
-        return bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+        return copyOutputs();
+    }
+
+    // The queued copy and the forward draw are ordered on the GPU. The shader checks the copied frame stamp.
+    bool HasGlassReflectionCopy()
+    {
+        return state == State::Ready && !configureFailed && rtGlassCopySubmitted;
     }
 
     // The frame generation is set up and prepared with this frame's Evaluate

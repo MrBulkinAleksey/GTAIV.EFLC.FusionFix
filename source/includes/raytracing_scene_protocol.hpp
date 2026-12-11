@@ -1,0 +1,182 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cwchar>
+
+namespace RayTracingSceneProtocol
+{
+    constexpr uint32_t Magic = 0x46525441; // FRTA
+    constexpr uint32_t Version = 9;
+    constexpr size_t MaxInstances = 16384;
+    constexpr size_t GeometryCapacity = 4u << 20;
+    constexpr size_t TextureCapacity = 2u << 20;
+    constexpr uint32_t MaxNewMeshes = 96;
+    constexpr uint32_t BlasAlignment = 64u << 10;
+    constexpr uint32_t MinBlasBudgetMiB = 64;
+    constexpr uint32_t DefaultBlasBudgetMiB = 384;
+    constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
+    constexpr uint32_t MaxLights = 256;
+    constexpr uint32_t StandardTextureSide = 64;
+    constexpr uint32_t StandardTextureSlots = 4096;
+    constexpr uint32_t StandardTextureSlotBytes = StandardTextureSide * StandardTextureSide * 4;
+    constexpr uint32_t DetailedTextureSide = 128;
+    constexpr uint32_t DetailedTextureSlots = 512;
+    constexpr uint32_t DetailedTextureSlotBytes = DetailedTextureSide * DetailedTextureSide * 4;
+    constexpr uint32_t MaxTextureSlots = StandardTextureSlots + DetailedTextureSlots;
+    constexpr float StorefrontRange = 80.0f;
+
+    constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, bool detailed)
+    {
+        return (detailed ? DetailedTextureSlots : StandardTextureSlots) * blasBudgetMiB / DefaultBlasBudgetMiB;
+    }
+
+    inline void MappingName(wchar_t (&name)[96], uint32_t process)
+    {
+        std::swprintf(name, 96, L"Local\\GTAIV.EFLC.FusionFix.DXR.%u", process);
+    }
+
+    namespace GeometryFlags
+    {
+        constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
+        constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
+        constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
+        constexpr uint32_t VertexUpdate = 1u << 3; // payload has Vertices * float3 positions only (no indices/UVs) to refit existing Dynamic BLAS
+        constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
+    }
+
+    // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
+    struct Geometry
+    {
+        uint64_t Id;
+        uint32_t Vertices;
+        uint32_t Indices;
+        uint32_t Flags;
+        uint32_t Reserved;
+    };
+
+    struct TextureRecord
+    {
+        uint32_t Slot;  // 1-based, assigned by the game and reused when no instance in this snapshot references its old contents
+        uint32_t Width;
+        uint32_t Height;
+        uint32_t Flags; // bit 0: sRGB
+        // Followed by Width * Height * 4 RGBA8 bytes
+    };
+
+    namespace InstanceFlags
+    {
+        constexpr uint32_t Building = 1u << 0;
+        constexpr uint32_t Object = 1u << 1;
+        constexpr uint32_t Vehicle = 1u << 2;
+        constexpr uint32_t Ped = 1u << 3;
+        constexpr uint32_t Storefront = 1u << 4;
+    }
+
+    struct Instance
+    {
+        uint64_t Id;
+        float Transform[3][4];
+        uint32_t Flags;
+        uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
+        uint32_t DiffuseTextureSlot; // 0 = none
+        uint32_t Reserved;
+    };
+
+    namespace LightFlags
+    {
+        constexpr uint32_t Spot = 1u << 0;
+        constexpr uint32_t Fill = 1u << 1;
+        constexpr uint32_t Vehicle = 1u << 2;
+    }
+
+    struct Light
+    {
+        float Position[3];
+        float InverseRadius;
+        float Color[3];      // linear RGB * intensity
+        uint32_t Flags;      // LightFlags
+        float Direction[3];  // unit direction for spot lights
+        float OuterCos;      // cos(outerCone)
+        float InnerCos;      // cos(innerCone)
+        float Pad[3];
+    };
+
+    namespace ReflectionFlags
+    {
+        constexpr uint32_t Enabled = 1u << 0;
+        constexpr uint32_t FastChecker = 1u << 1;
+        constexpr uint32_t HistoryValid = 1u << 2;
+        constexpr uint32_t ResetCache = 1u << 3;
+        constexpr uint32_t HasSsrMask = 1u << 4;
+        constexpr uint32_t Storefronts = 1u << 5;
+        constexpr uint32_t HasGlassSceneColor = 1u << 6;
+    }
+
+    struct FrameData
+    {
+        // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
+        float ClipToWorld[4][4];
+        float WorldToClip[4][4];
+        float PreviousWorldToClip[4][4];
+        float Jitter[2];
+        float PreviousJitter[2];
+        float SunDirection[3];    // unit vector pointing TOWARDS the sun (world Z-up)
+        float SunIntensity;
+        float SunColor[3];
+        float AmbientScale;
+        float SkyZenithColor[3];
+        float MaxRayDistance;
+        float SkyHorizonColor[3];
+        float FullRoughness;      // roughness below which receivers trace at full grid
+        float AmbientColor[3];
+        float GlossCutoff;
+        float Wetness;
+        float NearClip;
+        float FarClip;
+        uint32_t FrameIndex;
+        uint32_t Flags;           // ReflectionFlags
+        uint32_t LightCount;
+        uint32_t BlasBudgetMiB;   // fixed for the session, includes persistent buffers for dynamic BLAS
+        uint32_t SceneEpoch;     // changes when the game discards all collected scene data
+        Light Lights[MaxLights];
+    };
+
+    enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
+    struct MeshResult
+    {
+        uint64_t Id;
+        uint32_t RequiredBytes; // UINT32_MAX if the mesh cannot be built
+        uint32_t Resident;      // 1 if the BLAS is ready, otherwise 0
+    };
+
+    // The existing upscaler request/response events synchronize the entire payload. The game publishes after
+    // collecting the previous Evaluate, and the helper reads before answering the next one.
+    struct Shared
+    {
+        uint32_t Signature;
+        uint32_t Serial;
+        uint32_t GeometryBytes;
+        uint32_t TextureBytes;
+        uint32_t InstanceCount;
+        Status Result;
+        uint32_t SeenSerial;
+        uint32_t BuiltInstances;
+        uint32_t ResidentMeshes;
+        uint32_t MeshResultCount;
+        uint32_t FrameSerial;
+        uint32_t SkippedByBudget;
+        MeshResult MeshResults[MaxNewMeshes];
+        FrameData Frame;
+        Instance Instances[MaxInstances];
+        uint8_t GeometryData[GeometryCapacity];
+        uint8_t TextureData[TextureCapacity];
+    };
+    static_assert(sizeof(Geometry) == 24);
+    static_assert(sizeof(TextureRecord) == 16);
+    static_assert(sizeof(Instance) == 72);
+    static_assert(sizeof(Light) == 64);
+    static_assert(sizeof(MeshResult) == 16);
+    static_assert(offsetof(Shared, Frame) % 8 == 0);
+    static_assert(offsetof(Shared, Instances) % 8 == 0);
+}

@@ -544,5 +544,8 @@ Usa ~PAD_LSTICK_ALL~ para moverte en el aire. ~n~Pulsa ~INPUT_MOUSE_LMB~ para ab
 [ESS_PARA1_PC]
 En el aire, usa ~PAD_LSTICK_ALL~ para moverte. En caída libre, pulsa ~INPUT_MOUSE_LMB~ para abrir el paracaídas. ~n~Mantén pulsado ~INPUT_VEH_CIN_CAM~ para ver las distintas cámaras.
 
+[RTReflections]
+Ray-Traced Reflections
+
 [DUMMY_l11]
 Dummy label.

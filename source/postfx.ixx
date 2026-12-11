@@ -120,6 +120,8 @@ private:
     // this runs on device loss, before Reset, and again ahead of recreating them.
     static void ReleaseScreenSpaceTargets()
     {
+        if (PostFxResources.bRTGlassBound)
+            UnbindGlassReflections();
         if (auto effect = PostFxResources.SSREffect)
         {
             D3DXEFFECT_DESC effectDesc = {};
@@ -156,6 +158,20 @@ private:
             PostFxResources.SSRHistoryTex->Destroy();
             PostFxResources.SSRHistoryTex = nullptr;
         }
+        SAFE_RELEASE(PostFxResources.RTReflectionSurf);
+        if (PostFxResources.RTReflectionTex)
+        {
+            PostFxResources.RTReflectionTex->Destroy();
+            PostFxResources.RTReflectionTex = nullptr;
+        }
+        PostFxResources.bRTReflectionValid = false;
+        PostFxResources.nRTReflectionFrame = 0;
+        if (PostFxResources.RTGlassReflectionTex)
+        {
+            PostFxResources.RTGlassReflectionTex->Destroy();
+            PostFxResources.RTGlassReflectionTex = nullptr;
+        }
+        PostFxResources.nRTGlassReflectionFrame = 0;
         SAFE_RELEASE(PostFxResources.SSRDenoisedSurf);
         if (PostFxResources.SSRDenoisedTex)
         {
@@ -311,6 +327,7 @@ private:
         }
         PostFxResources.nGIAccumFrame = 0;
         PostFxResources.bSSRDebugValid = false;
+        PostFxResources.bSSRTraceHalfValid = false;
         PostFxResources.bSSRValidThisFrame = false;
         PostFxResources.nSSRHistoryFrame = 0;
         PostFxResources.bSSRReprojValid = false;
@@ -537,6 +554,14 @@ private:
 
             PostFxResources.SSRHistoryTex = rage::CreateEmptyRenderTarget("SSRHistoryTex", width, height, 64, aoDesc, PostFxResources.SSRHistorySurf);
 
+            PostFxResources.RTReflectionTex = rage::CreateEmptyRenderTarget("RTReflectionTex", width, height, 64, aoDesc, PostFxResources.RTReflectionSurf);
+            if (PostFxResources.RTReflectionSurf && pDevice)
+                pDevice->ColorFill(PostFxResources.RTReflectionSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+            PostFxResources.bRTReflectionValid = false;
+            PostFxResources.nRTReflectionFrame = 0;
+            PostFxResources.RTGlassReflectionTex = rage::CreateEmptyRenderTarget("RTGlassReflectionTex",
+                (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, aoDesc);
+
             PostFxResources.SSRDenoisedTex = rage::CreateEmptyRenderTarget("SSRDenoisedTex", width, height, 64, aoDesc, PostFxResources.SSRDenoisedSurf);
 
             PostFxResources.SSRHalfTex = rage::CreateEmptyRenderTarget("SSRHalfTex", width / 2, height / 2, 64, aoDesc, PostFxResources.SSRHalfSurf);
@@ -694,6 +719,111 @@ private:
             if (i < std::size(kSections))
                 ProfilerMark(device, kSections[i], begin);
         };
+        Upscaler::QueryRayTracingTargets = [](Upscaler::RayTracingTargets& out) -> bool
+            {
+                auto& R = PostFxResources;
+                if (!R.RTReflectionsEnabled() || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
+                    !R.mSpecularRT || !R.mSpecularRT->mD3DTexture || !R.RTReflectionTex || !R.RTReflectionTex->mD3DTexture)
+                    return false;
+                out.Enabled = true;
+                out.Normal = R.mNormalRT->mD3DTexture;
+                out.Specular = R.mSpecularRT->mD3DTexture;
+                out.Reflection = R.RTReflectionTex->mD3DTexture;
+                out.GlassReflection = R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
+                if (out.GlassReflection && R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
+                    out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
+                out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
+                out.FastChecker = R.bRTReflectionsFast;
+                out.FullRoughness = R.fRTReflectionsFullRoughness;
+                out.SceneRadius = R.fRTReflectionsRadius;
+                out.GlossCutoff = R.fSSRGlossCutoff;
+                out.Wetness = R.fWetness;
+
+                // Sun direction (Z-up world space) and sky colours from the game's cloud/sky shader parameters
+                const auto& sunDir = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
+                const auto& sunCol = rage::grmShaderInfo::getShaderParamData(R.CloudSunColorIdx);
+                const auto& skyCol = rage::grmShaderInfo::getShaderParamData(R.CloudSkyColorIdx);
+                const auto& sunsetCol = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
+                const float usedLen = std::sqrt(R.CloudLastUsedSun[0] * R.CloudLastUsedSun[0] +
+                    R.CloudLastUsedSun[1] * R.CloudLastUsedSun[1] + R.CloudLastUsedSun[2] * R.CloudLastUsedSun[2]);
+                // Prefer the game's own deferred_lighting globals (c17/c18/c37) captured in BindLightingInputs:
+                // they are already in RAGE's exact linear HDR units for both daytime sun and nighttime moon/ambient,
+                // so off-screen DXR hits match on-screen SSR brightness seamlessly.
+                const bool hasGameLights = R.nGameLightsFrame != 0;
+                if (hasGameLights)
+                {
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        out.SunDirection[i] = R.CloudLightDir[i];
+                        out.SunColor[i] = R.GameDirLightColor[i];
+                        // Blend slight downward hemisphere delta (c38) into base ambient (c37)
+                        out.AmbientColor[i] = (std::max)(0.02f, R.GameAmbient0[i] + R.GameAmbient1[i] * 0.15f);
+                    }
+                    out.SunIntensity = R.GameDirLightIntensity;
+                }
+                else if (usedLen > 1e-4f)
+                {
+                    out.SunDirection[0] = R.CloudLastUsedSun[0] / usedLen;
+                    out.SunDirection[1] = R.CloudLastUsedSun[1] / usedLen;
+                    out.SunDirection[2] = R.CloudLastUsedSun[2] / usedLen;
+                }
+                else if (sunDir.size() >= 3)
+                {
+                    // Sky SunDirection is Y-up; remap to GTA IV's Z-up world space (matching volumetricclouds.ixx)
+                    const float sx = sunDir[0] * R.CloudSkyAxisSign[0];
+                    const float sy = -sunDir[2] * R.CloudSkyAxisSign[1];
+                    const float sz = sunDir[1];
+                    const float len = std::sqrt(sx * sx + sy * sy + sz * sz);
+                    if (len > 1e-4f)
+                    {
+                        out.SunDirection[0] = sx / len;
+                        out.SunDirection[1] = sy / len;
+                        out.SunDirection[2] = sz / len;
+                    }
+                }
+                const float elev = std::clamp(out.SunDirection[2] * 4.0f, 0.0f, 1.0f);
+                if (!hasGameLights && sunCol.size() >= 3)
+                {
+                    out.SunColor[0] = (std::max)(0.0f, sunCol[0]);
+                    out.SunColor[1] = (std::max)(0.0f, sunCol[1]);
+                    out.SunColor[2] = (std::max)(0.0f, sunCol[2]);
+                    out.SunIntensity = elev * 4.5f;
+                }
+                if (skyCol.size() >= 3)
+                {
+                    out.SkyZenithColor[0] = (std::max)(0.02f, skyCol[0] * 1.8f);
+                    out.SkyZenithColor[1] = (std::max)(0.02f, skyCol[1] * 1.8f);
+                    out.SkyZenithColor[2] = (std::max)(0.03f, skyCol[2] * 1.8f);
+                }
+                if (sunsetCol.size() >= 3)
+                {
+                    out.SkyHorizonColor[0] = (std::max)(out.SkyZenithColor[0] * 0.85f, sunsetCol[0] * 1.8f);
+                    out.SkyHorizonColor[1] = (std::max)(out.SkyZenithColor[1] * 0.85f, sunsetCol[1] * 1.8f);
+                    out.SkyHorizonColor[2] = (std::max)(out.SkyZenithColor[2] * 0.85f, sunsetCol[2] * 1.8f);
+                }
+                else
+                {
+                    out.SkyHorizonColor[0] = out.SkyZenithColor[0] * 1.35f;
+                    out.SkyHorizonColor[1] = out.SkyZenithColor[1] * 1.35f;
+                    out.SkyHorizonColor[2] = out.SkyZenithColor[2] * 1.35f;
+                }
+                if (!hasGameLights)
+                {
+                    const float dayFloor = 0.05f + 0.25f * elev;
+                    out.AmbientColor[0] = (std::max)(dayFloor, out.SkyZenithColor[0] * 0.75f);
+                    out.AmbientColor[1] = (std::max)(dayFloor * 1.05f, out.SkyZenithColor[1] * 0.75f);
+                    out.AmbientColor[2] = (std::max)(dayFloor * 1.15f, out.SkyZenithColor[2] * 0.75f);
+                }
+                return true;
+            };
+        Upscaler::NotifyRayTracingEvaluated = [](bool evaluated, uint32_t frame)
+            {
+                const bool valid = evaluated && Upscaler::IsRayTracingReady && Upscaler::IsRayTracingReady();
+                PostFxResources.bRTReflectionValid = valid;
+                if (valid)
+                    PostFxResources.nRTReflectionFrame = frame;
+                PostFxResources.nRTGlassReflectionFrame = evaluated ? frame : 0;
+            };
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
             GpuGrass::Render(device);
@@ -1165,7 +1295,7 @@ private:
                     pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV[0]);
                     SetTextureBoth(pDevice, 0, prevTex[0]);
 
-                    if ((PostFxResources.SSREnabled() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
+                    if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
                     {
                         D3DVIEWPORT9 vpBeforeCapture;
                         pDevice->GetViewport(&vpBeforeCapture);
@@ -2815,8 +2945,8 @@ public:
     static void BindLightingInputs(IDirect3DDevice9* pDevice)
     {
         auto& R = PostFxResources;
-        // gDirectionalLight is a RAGE global, the same register in every shader: the direction the
-        // sun's (or moon's) light travels. The clouds take the reverse of it.
+        // gDirectionalLight (c17), gDirectionalColour (c18), gLightAmbient0 (c37), gLightAmbient1 (c38)
+        // are RAGE globals in the same registers for every lighting shader.
         {
             float light[4] = {};
             if (SUCCEEDED(pDevice->GetPixelShaderConstantF(17, light, 1)))
@@ -2828,6 +2958,22 @@ public:
                         R.CloudLightDir[i] = -light[i] / len;
                     R.nCloudLightFrame = FrameHistory::Frame();
                 }
+            }
+            float dirCol[4] = {}, amb0[4] = {}, amb1[4] = {};
+            if (SUCCEEDED(pDevice->GetPixelShaderConstantF(18, dirCol, 1)) &&
+                SUCCEEDED(pDevice->GetPixelShaderConstantF(37, amb0, 1)) &&
+                SUCCEEDED(pDevice->GetPixelShaderConstantF(38, amb1, 1)) &&
+                std::isfinite(dirCol[3]) && dirCol[3] >= 0.0f && dirCol[3] < 64.0f &&
+                std::isfinite(amb0[0]) && amb0[0] >= 0.0f && amb0[0] < 64.0f)
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    R.GameDirLightColor[i] = (std::max)(0.0f, dirCol[i]);
+                    R.GameAmbient0[i] = (std::max)(0.0f, amb0[i]);
+                    R.GameAmbient1[i] = std::isfinite(amb1[i]) ? std::clamp(amb1[i], -32.0f, 32.0f) : 0.0f;
+                }
+                R.GameDirLightIntensity = dirCol[3];
+                R.nGameLightsFrame = FrameHistory::Frame();
             }
         }
         // globalScalars.w, the game's scale of its reflections (set from 0xaf3af6 each frame), for SSR on car bodies.
@@ -3086,6 +3232,54 @@ public:
             real->SetPixelShaderConstantF(204, tint, 1);
     }
 
+    // c169-c173 in zzz_dxr_storefronts.patch: frame stamp, previous clip X/Y/W, jitter/blend/near plane.
+    static constexpr DWORD kStorefrontReflectionRegister = 169;
+    // Lighting releases s8 before glass, while forward draws can bind their depth texture to s12.
+    static constexpr DWORD kStorefrontReflectionSampler = 8;
+
+    static void SetStorefrontReflectionConstants(IDirect3DDevice9* device, DWORD reg, const float* data, UINT count)
+    {
+        device->SetPixelShaderConstantF(reg, data, count);
+        if (auto real = RealDevice(device); real != device)
+            real->SetPixelShaderConstantF(reg, data, count);
+    }
+
+    static void BindStorefrontReflections(IDirect3DDevice9* device)
+    {
+        auto& R = PostFxResources;
+        UnbindStorefrontReflections(device);
+        const auto& previous = FrameHistory::Previous();
+        if (!R.RTReflectionsEnabled() || R.fRTGlassBlend <= 0.0f || !R.RTGlassReflectionTex || !R.RTGlassReflectionTex->mD3DTexture ||
+            !FrameHistory::CanReproject(R.nRTGlassReflectionFrame) || !Upscaler::HasGlassReflectionCopy() ||
+            previous.Width != FrameHistory::Current().Width || previous.Height != FrameHistory::Current().Height)
+            return;
+
+        // The helper runs after translucent draws. Project the glass world position into the last reflection texture.
+        const auto& vp = previous.ViewProjectionNoJitter;
+        const uint32_t frame = previous.Frame;
+        const float constants[5][4] = {
+            { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22), -1.0f },
+            { vp._11, vp._21, vp._31, vp._41 },
+            { vp._12, vp._22, vp._32, vp._42 },
+            { vp._14, vp._24, vp._34, vp._44 },
+            { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, R.fRTGlassBlend, previous.Near }
+        };
+        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 5);
+        BindSampler(device, kStorefrontReflectionSampler, R.RTGlassReflectionTex->mD3DTexture, D3DTEXF_POINT);
+        R.bRTGlassBound = true;
+    }
+
+    static void UnbindStorefrontReflections(IDirect3DDevice9* device)
+    {
+        auto& R = PostFxResources;
+        if (!R.bRTGlassBound)
+            return;
+        const float disabled[4] = {};
+        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister + 4, disabled, 1);
+        SetTextureBoth(device, kStorefrontReflectionSampler, nullptr);
+        R.bRTGlassBound = false;
+    }
+
     // Right after deferred lighting: binds this frame's camera, and the textures the fog pass
     // copies the depth and the lit opaque scene into, for the patched car glass shaders. Anything missing
     // leaves s9 empty, and the glass keeps the game's environment map.
@@ -3162,16 +3356,16 @@ public:
             }
         }
 
-        if (!ok)
+        if (ok)
         {
-            UnbindGlassReflections();
-            return;
+            BindSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
+            BindSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT);
+            BindSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR);
+            R.bGlassBound = true;
         }
-
-        BindSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
-        BindSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT);
-        BindSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR);
-        R.bGlassBound = true;
+        else
+            UnbindGlassReflections();
+        BindStorefrontReflections(pDevice);
     }
 
     // Once the main scene is done, so car glass drawn by other render phases (reflections,
@@ -3180,12 +3374,16 @@ public:
     {
         auto& R = PostFxResources;
         auto pDevice = rage::grcDevice::GetD3DDevice();
-        if (!pDevice || !R.bGlassBound)
+        if (!pDevice)
             return;
-        SetTextureBoth(pDevice, 9, nullptr);
-        SetTextureBoth(pDevice, 11, nullptr);
-        SetTextureBoth(pDevice, 13, nullptr);
-        R.bGlassBound = false;
+        if (R.bGlassBound)
+        {
+            SetTextureBoth(pDevice, 9, nullptr);
+            SetTextureBoth(pDevice, 11, nullptr);
+            SetTextureBoth(pDevice, 13, nullptr);
+            R.bGlassBound = false;
+        }
+        UnbindStorefrontReflections(pDevice);
     }
 
     PostFX()

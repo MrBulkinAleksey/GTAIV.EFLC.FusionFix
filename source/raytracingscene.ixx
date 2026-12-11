@@ -1,0 +1,2525 @@
+module;
+
+#include <common.hxx>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <raytracing_scene_protocol.hpp>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "FusionLog.hpp"
+
+export module raytracingscene;
+
+import common;
+import comvars;
+import entityclass;
+import upscaler;
+
+namespace
+{
+    using Vector = rage::Vector3;
+
+    float Dot(const Vector& a, const Vector& b)
+    {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+
+    Vector Cross(const Vector& a, const Vector& b)
+    {
+        return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+    }
+
+    struct SkinVertex
+    {
+        uint8_t weights[4];
+        uint8_t bones[4]; // resolved crSkeleton bone indices
+    };
+
+    struct Mesh
+    {
+        uint64_t id = 0;
+        std::vector<std::array<float, 3>> positions;
+        std::vector<uint32_t> indices;
+        std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
+        std::vector<SkinVertex> skin; // empty if unskinned
+        std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
+        uint32_t albedoRgb8 = 0x00787878u;
+        uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
+        bool cutout = false;
+        bool decal = false;
+        bool storefront = false;
+    };
+
+    struct Instance
+    {
+        std::shared_ptr<const Mesh> mesh;
+        std::shared_ptr<const std::vector<std::array<float, 3>>> posedPositions; // non-null for live-skinned peds
+        uint64_t dynamicMeshId = 0;
+        uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
+        uintptr_t sourceEntity = 0;    // non-zero for cached CDummyObject instances (filtered if an active CObject replaces it)
+        float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
+        uint32_t flags = 0;
+        uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
+        bool detailedTexture = false;
+
+        bool operator==(const Instance& other) const
+        {
+            return mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
+                posedPositions == other.posedPositions && overrideTexture == other.overrideTexture &&
+                flags == other.flags && colorRgb8 == other.colorRgb8 && detailedTexture == other.detailedTexture &&
+                std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
+        }
+    };
+
+    struct Snapshot
+    {
+        std::vector<Instance> instances;
+        uint32_t sceneEpoch = 0;
+    };
+
+    // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
+    // resetting the device. Taking geometry from building, object and vehicle pools makes the result independent of draw calls.
+    namespace Protocol = RayTracingSceneProtocol;
+    constexpr size_t CopyBudget = Protocol::GeometryCapacity - sizeof(Protocol::Geometry);
+    constexpr size_t CacheBudget = 96u << 20;
+    constexpr uint16_t ModelCount = 31000;
+    constexpr uint64_t CollectionInterval = 0;
+    constexpr uint64_t UnusedLifetime = 5000;
+    constexpr float DetailedTextureRadiusSquared = 30.0f * 30.0f;
+
+    // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
+    std::atomic<std::shared_ptr<const Snapshot>> published;
+    std::atomic<bool> reflectionsEnabled{ false };
+    std::atomic<bool> helperReady{ false };
+    std::atomic<bool> helperUnavailable{ false };
+    std::atomic<float> activeRadius{ 200.0f };
+    std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
+    bool debugSceneLog = false;
+    uint64_t nextCollection = 0;
+    uint64_t nextLog = 0;
+    uint64_t nextMeshId = 0;
+    uint32_t sceneEpoch = 1;
+    size_t cachedBytes = 0;
+    std::atomic<size_t> reportedTextureCount{ 0 };
+    std::atomic<size_t> reportedTextureBytes{ 0 };
+
+    // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
+    Protocol::FrameData currentFrame{};
+
+    struct PriorityPlane
+    {
+        Vector normal{};
+        float offset = 0.0f;
+    };
+
+    struct PriorityFrustum
+    {
+        std::array<PriorityPlane, 5> planes{};
+        size_t count = 0;
+    };
+
+    struct PriorityCamera
+    {
+        PriorityFrustum frustum;
+        Vector eye{};
+        bool storefronts = false;
+    };
+    std::mutex priorityCameraMutex;
+    PriorityCamera priorityCamera;
+
+    // Active local lights collected from CRenderPhaseDeferredLighting_LightsToScreen each frame.
+    std::mutex lightMutex;
+    std::vector<Protocol::Light> stagingLights;
+    std::vector<Protocol::Light> readyLights;
+    float lastCameraPos[3]{};
+
+    // Pointer to g_DwdStore (CPool<pgDictionary<rmcDrawable>*>**), resolved at init from RenderPed.
+    uintptr_t pDwdStoreGlobal = 0;
+
+    // Cached static world instances (CBuilding + CDummyObject), refreshed periodically or on movement
+    // so the main game thread only traverses dynamic entities (vehicles, CObject, peds) per frame.
+    struct StaticCache
+    {
+        std::vector<Instance> instances;
+        std::vector<Instance> storefronts;
+        std::unordered_map<uintptr_t, uint64_t> visibleUntil;
+        float centre[3]{};
+        float radius = 0.0f;
+        uint64_t lastRefresh = 0;
+        uint32_t buildings = 0;
+        uint32_t dummyObjects = 0;
+        uint32_t lodParents = 0;
+        bool valid = false;
+    };
+    StaticCache staticCache;
+
+    struct DynamicMeshKey
+    {
+        uintptr_t entity;
+        uint64_t baseMeshId;
+        bool operator==(const DynamicMeshKey&) const = default;
+    };
+    struct DynamicMeshKeyHash
+    {
+        size_t operator()(const DynamicMeshKey& k) const
+        {
+            return (k.entity * 2654435761u) ^ size_t(k.baseMeshId * 11400714819323198485ull);
+        }
+    };
+    struct DynamicMeshEntry
+    {
+        uint64_t id;
+        uint64_t lastUsed;
+    };
+    std::unordered_map<DynamicMeshKey, DynamicMeshEntry, DynamicMeshKeyHash> pedDynamicIds;
+
+    struct TextureKey
+    {
+        uintptr_t texture;
+        uintptr_t d3d;
+        uintptr_t pixels;
+        bool operator==(const TextureKey&) const = default;
+    };
+
+    struct TextureKeyHash
+    {
+        size_t operator()(const TextureKey& key) const
+        {
+            return (key.texture >> 4) ^ (key.d3d * 16777619u) ^ (key.pixels >> 4);
+        }
+    };
+
+    struct Connection
+    {
+        static constexpr uint32_t StartupMeshBatchStep = 16;
+
+        struct MeshCost
+        {
+            uint32_t bytes;
+            uint64_t lastSeen;
+        };
+        struct TextureSlot
+        {
+            uint32_t index;
+            uint32_t lastUsedSerial;
+            size_t bytes;
+            std::list<TextureKey>::iterator age;
+        };
+        struct TextureTier
+        {
+            std::list<TextureKey> age;
+            std::unordered_map<TextureKey, TextureSlot, TextureKeyHash> slots;
+        };
+
+        HANDLE mapping = nullptr;
+        Protocol::Shared* shared = nullptr;
+        uint32_t generation = 0;
+        uint32_t acknowledged = 0;
+        uint32_t sceneEpoch = 0;
+        uint32_t newMeshLimit = StartupMeshBatchStep;
+        std::shared_ptr<const Snapshot> sent;
+        std::unordered_set<uint64_t> resident;
+        TextureTier standardTextures;
+        TextureTier detailedTextures;
+        std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
+        size_t textureBytes = 0;
+        uint64_t nextTextureRetry = 0;
+        std::unordered_map<uint64_t, MeshCost> meshCosts;
+        uint64_t nextCacheSweep = 0;
+        bool moreToSend = false;
+        bool reported = false;
+        bool tried = false;
+
+        void ResetTransfers()
+        {
+            newMeshLimit = StartupMeshBatchStep;
+            sent.reset();
+            resident.clear();
+            standardTextures = {};
+            detailedTextures = {};
+            failedTextures.clear();
+            textureBytes = 0;
+            nextTextureRetry = 0;
+            meshCosts.clear();
+            nextCacheSweep = 0;
+            moreToSend = false;
+        }
+
+        ~Connection()
+        {
+            Close();
+        }
+
+        void Close()
+        {
+            if (shared)
+                UnmapViewOfFile(shared);
+            if (mapping)
+                CloseHandle(mapping);
+            shared = nullptr;
+            mapping = nullptr;
+            tried = false;
+        }
+
+        bool Open()
+        {
+            if (tried)
+                return shared != nullptr;
+            tried = true;
+            wchar_t name[96];
+            Protocol::MappingName(name, GetCurrentProcessId());
+            mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(sizeof(Protocol::Shared)), name);
+            if (mapping)
+                shared = static_cast<Protocol::Shared*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Protocol::Shared)));
+            if (!shared)
+                FusionLog::Write("RayTracing", "Link", "Could not map the scene for the helper (error %lu)\n", GetLastError());
+            return shared != nullptr;
+        }
+    } link;
+
+    bool Copy(void* out, uintptr_t address, size_t bytes)
+    {
+        if (address < 0x10000 || bytes > UINTPTR_MAX - address)
+            return false;
+        __try
+        {
+            std::memcpy(out, reinterpret_cast<const void*>(address), bytes);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    template <class T>
+    T Read(uintptr_t address)
+    {
+        T value{};
+        return Copy(&value, address, sizeof(value)) ? value : T{};
+    }
+
+    uint16_t FloatToHalf(float value)
+    {
+        if (!std::isfinite(value))
+            return 0;
+        const uint32_t bits = std::bit_cast<uint32_t>(value);
+        const uint32_t sign = (bits >> 16) & 0x8000u;
+        int32_t exp = int32_t((bits >> 23) & 0xffu) - 127 + 15;
+        uint32_t mant = bits & 0x7fffffu;
+        if (exp <= 0)
+        {
+            if (exp < -10)
+                return static_cast<uint16_t>(sign);
+            mant |= 0x800000u;
+            const uint32_t shift = static_cast<uint32_t>(14 - exp);
+            return static_cast<uint16_t>(sign | (mant >> shift));
+        }
+        if (exp >= 31)
+            return static_cast<uint16_t>(sign | 0x7bffu);
+        return static_cast<uint16_t>(sign | (uint32_t(exp) << 10) | (mant >> 13));
+    }
+
+    uint32_t PackHalf2(float u, float v)
+    {
+        return uint32_t(FloatToHalf(u)) | (uint32_t(FloatToHalf(v)) << 16);
+    }
+
+    constexpr uint32_t FmtDxt1 = 0x31545844u; // 'DXT1'
+    constexpr uint32_t FmtDxt3 = 0x33545844u; // 'DXT3'
+    constexpr uint32_t FmtDxt5 = 0x35545844u; // 'DXT5'
+    constexpr uint32_t FmtA8R8G8B8 = 21u;
+    constexpr uint32_t FmtX8R8G8B8 = 22u;
+
+    bool IsSupportedTexFormat(uint32_t format)
+    {
+        return format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5 ||
+            format == FmtA8R8G8B8 || format == FmtX8R8G8B8;
+    }
+
+    bool LooksLikeGrcTexturePC(uintptr_t texPtr)
+    {
+        if (texPtr < 0x10000)
+            return false;
+        const auto width = Read<uint16_t>(texPtr + 0x1c);
+        const auto height = Read<uint16_t>(texPtr + 0x1e);
+        const auto format = Read<uint32_t>(texPtr + 0x20);
+        return width >= 4 && height >= 4 && width <= 4096 && height <= 4096 && IsSupportedTexFormat(format);
+    }
+
+    // grmShaderFx texture parameters usually point to grcTextureReference (whose +0x18 is grcTexturePC* m_pTexture),
+    // or directly to grcTexturePC. Resolve both.
+    uintptr_t ResolveGrcTexture(uintptr_t texPtr)
+    {
+        if (LooksLikeGrcTexturePC(texPtr))
+            return texPtr;
+        const auto ref = Read<uintptr_t>(texPtr + 0x18);
+        if (LooksLikeGrcTexturePC(ref))
+            return ref;
+        return 0;
+    }
+
+    void DecodeRgb565(uint16_t c, uint8_t out[3])
+    {
+        const uint32_t r = (c >> 11) & 31u;
+        const uint32_t g = (c >> 5) & 63u;
+        const uint32_t b = c & 31u;
+        out[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
+        out[1] = static_cast<uint8_t>((g << 2) | (g >> 4));
+        out[2] = static_cast<uint8_t>((b << 3) | (b >> 2));
+    }
+
+    void DecodeDxtColorBlock(const uint8_t* block, uint8_t rgba[16][4], bool allowTransparent)
+    {
+        const uint16_t c0 = uint16_t(block[0]) | (uint16_t(block[1]) << 8);
+        const uint16_t c1 = uint16_t(block[2]) | (uint16_t(block[3]) << 8);
+        uint8_t pal[4][4]{};
+        DecodeRgb565(c0, pal[0]); pal[0][3] = 255;
+        DecodeRgb565(c1, pal[1]); pal[1][3] = 255;
+        if (!allowTransparent || c0 > c1)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                pal[2][c] = static_cast<uint8_t>((2 * int(pal[0][c]) + int(pal[1][c]) + 1) / 3);
+                pal[3][c] = static_cast<uint8_t>((int(pal[0][c]) + 2 * int(pal[1][c]) + 1) / 3);
+            }
+            pal[2][3] = 255;
+            pal[3][3] = 255;
+        }
+        else
+        {
+            for (int c = 0; c < 3; ++c)
+                pal[2][c] = static_cast<uint8_t>((int(pal[0][c]) + int(pal[1][c])) / 2);
+            pal[2][3] = 255;
+            pal[3][3] = 0;
+        }
+        const uint32_t bits = uint32_t(block[4]) | (uint32_t(block[5]) << 8) |
+            (uint32_t(block[6]) << 16) | (uint32_t(block[7]) << 24);
+        for (int i = 0; i < 16; ++i)
+        {
+            const uint32_t idx = (bits >> (i * 2)) & 3u;
+            std::memcpy(rgba[i], pal[idx], 4);
+        }
+    }
+
+    uint8_t DecodeDxt3Alpha(const uint8_t* alphaBlock, uint32_t pixelIndex)
+    {
+        const uint8_t a4 = (alphaBlock[pixelIndex >> 1] >> ((pixelIndex & 1u) * 4u)) & 0xFu;
+        return static_cast<uint8_t>((a4 << 4) | a4);
+    }
+
+    uint8_t DecodeDxt5Alpha(const uint8_t* alphaBlock, uint32_t pixelIndex)
+    {
+        const uint32_t a0 = alphaBlock[0];
+        const uint32_t a1 = alphaBlock[1];
+        uint8_t pal[8];
+        pal[0] = static_cast<uint8_t>(a0);
+        pal[1] = static_cast<uint8_t>(a1);
+        if (a0 > a1)
+        {
+            for (uint32_t i = 1; i <= 6; ++i)
+                pal[1 + i] = static_cast<uint8_t>(((7u - i) * a0 + i * a1 + 3u) / 7u);
+        }
+        else
+        {
+            for (uint32_t i = 1; i <= 4; ++i)
+                pal[1 + i] = static_cast<uint8_t>(((5u - i) * a0 + i * a1 + 2u) / 5u);
+            pal[6] = 0;
+            pal[7] = 255;
+        }
+        uint64_t bits = 0;
+        for (int i = 0; i < 6; ++i)
+            bits |= uint64_t(alphaBlock[2 + i]) << (i * 8);
+        const uint32_t code = static_cast<uint32_t>((bits >> (pixelIndex * 3u)) & 7u);
+        return pal[code];
+    }
+
+    bool DecodeRawPixels(const uint8_t* src, uint32_t pitch, uint32_t width, uint32_t height, uint32_t format,
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba)
+    {
+        const bool isDxt1 = format == FmtDxt1;
+        const bool isDxt35 = format == FmtDxt3 || format == FmtDxt5;
+        if (isDxt1 || isDxt35)
+        {
+            const uint32_t blockBytes = isDxt1 ? 8u : 16u;
+            const uint32_t colorOffset = isDxt1 ? 0u : 8u;
+            for (uint32_t y = 0; y < outH; ++y)
+            {
+                const uint32_t sy = (y * height) / outH;
+                const uint32_t by = sy / 4u;
+                const uint32_t ly = sy & 3u;
+                for (uint32_t x = 0; x < outW; ++x)
+                {
+                    const uint32_t sx = (x * width) / outW;
+                    const uint32_t bx = sx / 4u;
+                    const uint32_t lx = sx & 3u;
+                    const uintptr_t blockAddr = reinterpret_cast<uintptr_t>(src) + size_t(by) * pitch + size_t(bx) * blockBytes;
+                    uint8_t colorBlock[8];
+                    if (!Copy(colorBlock, blockAddr + colorOffset, sizeof(colorBlock)))
+                        return false;
+                    uint8_t texels[16][4];
+                    DecodeDxtColorBlock(colorBlock, texels, isDxt1);
+                    const uint32_t pixelIndex = ly * 4u + lx;
+                    if (isDxt35)
+                    {
+                        uint8_t alphaBlock[8];
+                        if (!Copy(alphaBlock, blockAddr, sizeof(alphaBlock)))
+                            return false;
+                        texels[pixelIndex][3] = (format == FmtDxt3)
+                            ? DecodeDxt3Alpha(alphaBlock, pixelIndex)
+                            : DecodeDxt5Alpha(alphaBlock, pixelIndex);
+                    }
+                    std::memcpy(&dstRgba[(size_t(y) * outW + x) * 4], texels[pixelIndex], 4);
+                }
+            }
+            return true;
+        }
+        for (uint32_t y = 0; y < outH; ++y)
+        {
+            const uint32_t sy = (y * height) / outH;
+            for (uint32_t x = 0; x < outW; ++x)
+            {
+                const uint32_t sx = (x * width) / outW;
+                uint8_t bgra[4];
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(src) + size_t(sy) * pitch + size_t(sx) * 4;
+                if (!Copy(bgra, addr, 4))
+                    return false;
+                auto* dst = &dstRgba[(size_t(y) * outW + x) * 4];
+                dst[0] = bgra[2];
+                dst[1] = bgra[1];
+                dst[2] = bgra[0];
+                dst[3] = format == FmtA8R8G8B8 ? bgra[3] : 255;
+            }
+        }
+        return true;
+    }
+
+    bool TryDecodeD3DTexture(IDirect3DTexture9* d3dTex, uint32_t width, uint32_t height, uint32_t format,
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba)
+    {
+        if (!d3dTex)
+            return false;
+        __try
+        {
+            D3DSURFACE_DESC desc{};
+            if (FAILED(d3dTex->GetLevelDesc(0, &desc)))
+                return false;
+            if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM)
+                return false;
+            if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format))
+                return false;
+            D3DLOCKED_RECT lr{};
+            if (FAILED(d3dTex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY)))
+                return false;
+            const bool ok = lr.pBits && lr.Pitch > 0 && DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits), static_cast<uint32_t>(lr.Pitch),
+                width, height, format, outW, outH, dstRgba);
+            d3dTex->UnlockRect(0);
+            return ok;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, bool detailed,
+        uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
+    {
+        auto& tier = detailed ? link.detailedTextures : link.standardTextures;
+        const uint32_t maxSlots = Protocol::TextureSlots(blasBudgetMiB.load(std::memory_order_relaxed), detailed);
+        const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
+
+        if (const auto found = tier.slots.find(key); found != tier.slots.end())
+        {
+            auto& slot = found->second;
+            if (slot.lastUsedSerial != serial)
+            {
+                slot.lastUsedSerial = serial;
+                tier.age.splice(tier.age.end(), tier.age, slot.age);
+            }
+            return slot.index;
+        }
+
+        auto recycle = tier.slots.end();
+        if (tier.slots.size() == maxSlots)
+        {
+            recycle = tier.slots.find(tier.age.front());
+            // Every slot is already referenced by an earlier instance in this snapshot.
+            if (recycle->second.lastUsedSerial == serial)
+                return 0;
+        }
+
+        const auto scheduleRetry = [](uint64_t at)
+        {
+            if (!link.nextTextureRetry || link.nextTextureRetry > at)
+                link.nextTextureRetry = at;
+        };
+        if (const auto failed = link.failedTextures.find(key); failed != link.failedTextures.end())
+        {
+            if (failed->second > now)
+            {
+                scheduleRetry(failed->second);
+                return 0;
+            }
+            link.failedTextures.erase(failed);
+        }
+
+        const auto format = Read<uint32_t>(key.texture + 0x20);
+        const uint32_t outW = (std::min)(width, maxSide);
+        const uint32_t outH = (std::min)(height, maxSide);
+        const size_t pixelBytes = size_t(outW) * outH * 4;
+        const size_t needed = sizeof(Protocol::TextureRecord) + pixelBytes;
+        const uint32_t decodeCost = static_cast<uint32_t>((pixelBytes + Protocol::StandardTextureSlotBytes - 1) /
+            Protocol::StandardTextureSlotBytes);
+        if (decodeCost > budget || needed > Protocol::TextureCapacity - bytes)
+        {
+            link.moreToSend = true;
+            return 0;
+        }
+        budget -= decodeCost;
+
+        auto* dst = link.shared->TextureData + bytes;
+        auto* rgba = dst + sizeof(Protocol::TextureRecord);
+        bool decoded = false;
+        if (key.pixels)
+        {
+            const bool dxt1 = format == FmtDxt1;
+            const uint32_t pitch = dxt1 || format == FmtDxt3 || format == FmtDxt5
+                ? ((width + 3u) / 4u) * (dxt1 ? 8u : 16u) : uint32_t(width) * 4u;
+            decoded = DecodeRawPixels(reinterpret_cast<const uint8_t*>(key.pixels), pitch, width, height, format, outW, outH, rgba);
+        }
+        if (!decoded && key.d3d)
+            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba);
+        if (!decoded)
+        {
+            const uint64_t retryAt = now + 2000;
+            link.failedTextures.emplace(key, retryAt);
+            scheduleRetry(retryAt);
+            return 0;
+        }
+
+        uint32_t slot = (detailed ? Protocol::StandardTextureSlots : 0u) + static_cast<uint32_t>(tier.slots.size()) + 1u;
+        if (recycle != tier.slots.end())
+        {
+            slot = recycle->second.index;
+            link.textureBytes -= recycle->second.bytes;
+            tier.age.pop_front();
+            tier.slots.erase(recycle);
+        }
+        const auto age = tier.age.insert(tier.age.end(), key);
+        tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, pixelBytes, age });
+        link.textureBytes += pixelBytes;
+
+        // The game's G-buffer albedo is used directly by deferred_lighting, so no sRGB decode here.
+        const Protocol::TextureRecord record{ slot, outW, outH, 0u };
+        std::memcpy(dst, &record, sizeof(record));
+        bytes += needed;
+        return slot;
+    }
+
+    uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
+    {
+        if (!LooksLikeGrcTexturePC(texture))
+            return 0;
+        const TextureKey key{ texture, Read<uintptr_t>(texture + 0x18), Read<uintptr_t>(texture + 0x48) };
+        if (!key.d3d && !key.pixels)
+            return 0;
+        const auto width = Read<uint16_t>(texture + 0x1c);
+        const auto height = Read<uint16_t>(texture + 0x1e);
+        if (!width || !height)
+            return 0;
+        if (width > Protocol::StandardTextureSide || height > Protocol::StandardTextureSide)
+        {
+            if (preferredDetail)
+            {
+                if (const uint32_t slot = PublishTextureTier(key, width, height, true, serial, now, budget, bytes))
+                    return slot;
+            }
+            else if (const auto detail = link.detailedTextures.slots.find(key);
+                detail != link.detailedTextures.slots.end() && detail->second.lastUsedSerial == serial)
+            {
+                // A higher-priority instance has already reserved this copy for the current snapshot.
+                return detail->second.index;
+            }
+        }
+        return PublishTextureTier(key, width, height, false, serial, now, budget, bytes);
+    }
+
+    bool LooksNonDiffuseName(const char* name)
+    {
+        if (!name || !name[0])
+            return false;
+        std::string lower;
+        lower.reserve(64);
+        for (size_t i = 0; i < 64 && name[i]; ++i)
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(name[i]))));
+        return lower.find("_n.") != std::string::npos || lower.find("_s.") != std::string::npos ||
+            lower.find("_norm") != std::string::npos || lower.find("normal") != std::string::npos ||
+            lower.find("_spec") != std::string::npos || lower.find("bump") != std::string::npos ||
+            lower.find("envmap") != std::string::npos || lower.find("reflect") != std::string::npos;
+    }
+
+    uintptr_t FindDiffuseTexture(uintptr_t shader)
+    {
+        if (!shader)
+            return 0;
+        const auto params = Read<uintptr_t>(shader + 0x14);
+        const auto count = Read<uint8_t>(shader + 0x1c);
+        const auto types = Read<uintptr_t>(shader + 0x24);
+        if (!params || !types || !count || count > 32)
+            return 0;
+        uintptr_t fallback = 0;
+        for (uint8_t i = 0; i < count; ++i)
+        {
+            if (Read<uint8_t>(types + i) != 0)
+                continue;
+            const auto tex = Read<uintptr_t>(params + i * sizeof(uintptr_t));
+            if (!tex)
+                continue;
+            if (!fallback)
+                fallback = tex;
+            char name[64]{};
+            const auto namePtr = Read<uintptr_t>(tex + 0x14);
+            if (namePtr && Copy(name, namePtr, sizeof(name) - 1))
+            {
+                if (!LooksNonDiffuseName(name))
+                    return tex;
+            }
+            else
+            {
+                return tex;
+            }
+        }
+        return fallback;
+    }
+
+    struct Placement
+    {
+        float rows[3][4]{};
+    };
+
+    // CPlaceable: position +0x10, heading +0x1c, optional matrix pointer +0x20. RAGE stores axes in rows.
+    bool GetPlacement(uintptr_t entity, Placement& placement)
+    {
+        struct { float position[3], heading; uintptr_t matrix; } place{};
+        if (!Copy(&place, entity + 0x10, sizeof(place)))
+            return false;
+        if (place.matrix)
+        {
+            float matrix[4][4];
+            if (!Copy(matrix, place.matrix, sizeof(matrix)))
+                return false;
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 4; ++col)
+                    placement.rows[row][col] = matrix[col][row];
+        }
+        else
+        {
+            const float c = std::cos(place.heading), s = std::sin(place.heading);
+            placement = {{{ c, -s, 0, place.position[0] }, { s, c, 0, place.position[1] }, { 0, 0, 1, place.position[2] }}};
+        }
+        for (const auto& row : placement.rows)
+            for (float value : row)
+                if (!std::isfinite(value))
+                    return false;
+        const auto& a = placement.rows[0];
+        const auto& b = placement.rows[1];
+        const auto& c = placement.rows[2];
+        const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        return std::isfinite(determinant) && std::abs(determinant) > 1e-8f;
+    }
+
+    struct Model
+    {
+        uintptr_t info = 0;
+        float box[2][4]{};
+        bool valid = false;
+    };
+
+    struct WorldBox
+    {
+        float min[3];
+        float max[3];
+
+        float DistanceSquared(const float centre[3]) const
+        {
+            float distance = 0.0f;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const float outside = (std::max)({ min[axis] - centre[axis], centre[axis] - max[axis], 0.0f });
+                distance += outside * outside;
+            }
+            return distance;
+        }
+
+        bool Intersects(const PriorityFrustum& frustum) const
+        {
+            if (!frustum.count)
+                return false;
+            for (size_t i = 0; i < frustum.count; ++i)
+            {
+                const auto& plane = frustum.planes[i];
+                const float x = plane.normal.x >= 0.0f ? max[0] : min[0];
+                const float y = plane.normal.y >= 0.0f ? max[1] : min[1];
+                const float z = plane.normal.z >= 0.0f ? max[2] : min[2];
+                if (Dot(plane.normal, { x, y, z }) + plane.offset < 0.0f)
+                    return false;
+            }
+            return true;
+        }
+    };
+
+    struct Candidate
+    {
+        Placement placement;
+        uintptr_t entity;
+        uintptr_t parent;
+        uint16_t model;
+        uint32_t flags;
+        float distanceSquared;
+        WorldBox bounds;
+        float priorityDistanceSquared = 0.0f;
+    };
+
+    // Conservative bounds of scaled entities and long map sections whose origin is outside the collection radius.
+    WorldBox WorldBounds(const Placement& placement, const Model& model)
+    {
+        WorldBox bounds{};
+        for (int row = 0; row < 3; ++row)
+        {
+            float low = placement.rows[row][3], high = low;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const float a = placement.rows[row][axis] * model.box[0][axis];
+                const float b = placement.rows[row][axis] * model.box[1][axis];
+                low += (std::min)(a, b);
+                high += (std::max)(a, b);
+            }
+            bounds.min[row] = low;
+            bounds.max[row] = high;
+        }
+        return bounds;
+    }
+
+    PriorityCamera MakePriorityCamera(const Protocol::FrameData& frame)
+    {
+        PriorityCamera camera{};
+        const float eyeW = frame.ClipToWorld[3][2];
+        if (!(frame.Flags & Protocol::ReflectionFlags::Enabled) || !std::isfinite(eyeW) || std::abs(eyeW) <= 1e-8f)
+            return camera;
+        camera.eye = { frame.ClipToWorld[0][2] / eyeW, frame.ClipToWorld[1][2] / eyeW, frame.ClipToWorld[2][2] / eyeW };
+        if (!std::isfinite(Dot(camera.eye, camera.eye)))
+            return {};
+        camera.storefronts = (frame.Flags & Protocol::ReflectionFlags::Storefronts) != 0;
+
+        const auto& clip = frame.WorldToClip;
+        for (int axis = 0; axis < 2; ++axis)
+            for (float sign : { -1.0f, 1.0f })
+            {
+                // A margin keeps nearby objects eligible while they are crossing the edge of the screen.
+                constexpr float padding = 1.15f;
+                const PriorityPlane plane{
+                    { padding * clip[3][0] + sign * clip[axis][0], padding * clip[3][1] + sign * clip[axis][1],
+                        padding * clip[3][2] + sign * clip[axis][2] },
+                    padding * clip[3][3] + sign * clip[axis][3]
+                };
+                const float lengthSquared = Dot(plane.normal, plane.normal);
+                if (!std::isfinite(plane.offset) || !std::isfinite(lengthSquared) || lengthSquared <= 1e-8f)
+                    return {};
+                camera.frustum.planes[camera.frustum.count++] = plane;
+            }
+        return camera;
+    }
+
+    std::array<PriorityFrustum, 2> ReflectedPriorityFrusta(const PriorityCamera& camera)
+    {
+        std::array<PriorityFrustum, 2> reflections{};
+        if (!camera.frustum.count || !camera.storefronts)
+            return reflections;
+        size_t count = 0;
+        for (const auto& inst : staticCache.storefronts)
+        {
+            auto worldVertex = [&](uint32_t index)
+            {
+                const auto& p = inst.mesh->positions[index];
+                const auto& m = inst.objectToWorld;
+                return Vector{
+                    p[0] * m[0][0] + p[1] * m[0][1] + p[2] * m[0][2] + m[0][3],
+                    p[0] * m[1][0] + p[1] * m[1][1] + p[2] * m[1][2] + m[1][3],
+                    p[0] * m[2][0] + p[1] * m[2][1] + p[2] * m[2][2] + m[2][3]
+                };
+            };
+            const auto& indices = inst.mesh->storefrontTriangle;
+            const auto a = worldVertex(indices[0]), b = worldVertex(indices[1]), c = worldVertex(indices[2]);
+            const auto toEye = camera.eye - (a + b + c) * (1.0f / 3.0f);
+            if (Dot(toEye, toEye) > Protocol::StorefrontRange * Protocol::StorefrontRange)
+                continue;
+            const WorldBox triangle{
+                { (std::min)({ a.x, b.x, c.x }), (std::min)({ a.y, b.y, c.y }), (std::min)({ a.z, b.z, c.z }) },
+                { (std::max)({ a.x, b.x, c.x }), (std::max)({ a.y, b.y, c.y }), (std::max)({ a.z, b.z, c.z }) }
+            };
+            if (!triangle.Intersects(camera.frustum))
+                continue;
+            auto normal = Cross(b - a, c - a);
+            const float lengthSquared = Dot(normal, normal);
+            if (!std::isfinite(lengthSquared) || lengthSquared <= 1e-8f)
+                continue;
+            normal = normal * ((Dot(normal, toEye) < 0.0f ? -1.0f : 1.0f) / std::sqrt(lengthSquared));
+            const float depth = Dot(normal, a);
+            if (count && Dot(reflections[0].planes[4].normal, normal) > 0.995f &&
+                std::abs(reflections[0].planes[4].offset + depth) < 0.5f)
+                continue;
+
+            // Reflect the camera's frustum in the glass and retain the side of the pane facing the camera.
+            auto& reflected = reflections[count++];
+            reflected = camera.frustum;
+            for (size_t i = 0; i < reflected.count; ++i)
+            {
+                auto& plane = reflected.planes[i];
+                const float alongNormal = 2.0f * Dot(normal, plane.normal);
+                plane.normal = plane.normal - normal * alongNormal;
+                plane.offset += depth * alongNormal;
+            }
+            reflected.planes[reflected.count++] = { normal, -depth };
+            if (count == reflections.size())
+                break;
+        }
+        return reflections;
+    }
+
+    struct MeshSource
+    {
+        uintptr_t geometry;
+        uintptr_t shader;
+        uintptr_t vertices;
+        uintptr_t indices;
+        uint32_t stride;
+        uint32_t vertexCount;
+        uint32_t indexCount;
+        uint16_t model;
+        uint16_t positionOffset;
+        uint16_t colorOffset;
+        uint16_t uvOffset;
+        uint16_t weightOffset;
+        uint16_t indexOffset;
+        uint16_t boneMapCount;
+        uintptr_t boneMap;
+        uint8_t uvType; // 0: none, 1: float2, 2: float16_2
+        bool hasColor;
+        bool hasSkinning;
+        bool cutout;
+        bool decal;
+        bool storefront;
+        bool operator==(const MeshSource&) const = default;
+
+        size_t Bytes() const
+        {
+            const size_t vertexBytes = 3 * sizeof(float) + (uvType ? sizeof(uint32_t) : 0) +
+                (hasSkinning ? sizeof(SkinVertex) : 0);
+            return size_t(vertexCount) * vertexBytes + size_t(indexCount) * sizeof(uint32_t);
+        }
+    };
+
+    struct MeshSourceHash
+    {
+        size_t operator()(const MeshSource& m) const
+        {
+            return (m.geometry >> 4) ^ (m.shader * 2654435761u) ^ (m.vertices * 16777619u) ^ m.indices;
+        }
+    };
+
+    struct CachedMesh
+    {
+        std::shared_ptr<const Mesh> mesh;
+        uint64_t lastUsed;
+    };
+    std::unordered_map<MeshSource, CachedMesh, MeshSourceHash> cache;
+
+    enum class MeshStatus { Ready, Shader, Layout, Buffers, Budget, Invalid };
+
+    MeshStatus GetMeshSource(uintptr_t geometry, uintptr_t shader, MeshSource& mesh, bool allowSkinned)
+    {
+        const auto vb = Read<uintptr_t>(geometry + 0xc), ib = Read<uintptr_t>(geometry + 0x1c);
+        if (!geometry || !vb || !ib || (!allowSkinned && (Read<uintptr_t>(geometry + 0x44) || Read<uint32_t>(geometry + 0x48))) ||
+            Read<uint16_t>(geometry + 0x36) != 3)
+            return MeshStatus::Layout;
+        mesh.geometry = geometry;
+        mesh.shader = shader;
+        mesh.vertices = Read<uintptr_t>(vb + 0x20);
+        mesh.indices = Read<uintptr_t>(ib + 0x10);
+        mesh.stride = Read<uint32_t>(vb + 0xc);
+        mesh.vertexCount = Read<uint16_t>(vb + 4);
+        mesh.indexCount = Read<uint32_t>(geometry + 0x2c);
+        mesh.hasColor = false;
+        mesh.colorOffset = 0;
+        mesh.uvType = 0;
+        mesh.uvOffset = 0;
+        mesh.hasSkinning = false;
+        mesh.weightOffset = 0;
+        mesh.indexOffset = 0;
+        mesh.boneMap = 0;
+        mesh.boneMapCount = 0;
+        if (!mesh.vertices || !mesh.indices || !mesh.vertexCount || !mesh.indexCount || mesh.indexCount % 3 ||
+            mesh.indexCount > Read<uint32_t>(ib + 4) || mesh.stride > 256)
+            return MeshStatus::Buffers;
+
+        // grmGeometryQB +4 is the first stream's RAGE declaration. CE 0x423610 passes its inline
+        // elements (+0xc) to CreateVertexDeclaration on first use. +0x40 is the two-stream variant.
+        const auto decl = Read<uintptr_t>(geometry + 4);
+        if (!decl)
+            return MeshStatus::Layout;
+        bool position = false;
+        bool hasWeights = false, hasIndices = false;
+        for (unsigned i = 0; i <= MAXD3DDECLLENGTH; ++i)
+        {
+            D3DVERTEXELEMENT9 element;
+            if (!Copy(&element, decl + 0xc + i * sizeof(element), sizeof(element)))
+                return MeshStatus::Layout;
+            if (element.Stream == 0xff)
+            {
+                if (allowSkinned && hasWeights && hasIndices)
+                {
+                    mesh.hasSkinning = true;
+                    mesh.boneMap = Read<uintptr_t>(geometry + 0x38);
+                    mesh.boneMapCount = Read<uint16_t>(geometry + 0x3e);
+                }
+                return position ? MeshStatus::Ready : MeshStatus::Layout;
+            }
+            if (element.Stream != 0)
+                return MeshStatus::Layout;
+            if (!allowSkinned && (element.Usage == D3DDECLUSAGE_BLENDINDICES || element.Usage == D3DDECLUSAGE_BLENDWEIGHT))
+                return MeshStatus::Layout;
+            if (element.Usage == D3DDECLUSAGE_POSITION && !element.UsageIndex &&
+                (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4) && element.Offset + 12u <= mesh.stride)
+            {
+                position = true;
+                mesh.positionOffset = element.Offset;
+            }
+            else if (element.Usage == D3DDECLUSAGE_BLENDWEIGHT && !element.UsageIndex &&
+                (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4N) && element.Offset + 4u <= mesh.stride)
+            {
+                hasWeights = true;
+                mesh.weightOffset = element.Offset;
+            }
+            else if (element.Usage == D3DDECLUSAGE_BLENDINDICES && !element.UsageIndex &&
+                (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4) && element.Offset + 4u <= mesh.stride)
+            {
+                hasIndices = true;
+                mesh.indexOffset = element.Offset;
+            }
+            else if (element.Usage == D3DDECLUSAGE_COLOR && !element.UsageIndex &&
+                element.Type == D3DDECLTYPE_D3DCOLOR && element.Offset + 4u <= mesh.stride)
+            {
+                mesh.hasColor = true;
+                mesh.colorOffset = element.Offset;
+            }
+            else if (element.Usage == D3DDECLUSAGE_TEXCOORD && !element.UsageIndex)
+            {
+                if (element.Type == D3DDECLTYPE_FLOAT2 && element.Offset + 8u <= mesh.stride)
+                {
+                    mesh.uvType = 1;
+                    mesh.uvOffset = element.Offset;
+                }
+                else if (element.Type == D3DDECLTYPE_FLOAT16_2 && element.Offset + 4u <= mesh.stride)
+                {
+                    mesh.uvType = 2;
+                    mesh.uvOffset = element.Offset;
+                }
+            }
+        }
+        return MeshStatus::Layout;
+    }
+
+    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, uint64_t now)
+    {
+        std::vector<uint16_t> indices(source.indexCount);
+        if (!Copy(indices.data(), source.indices, indices.size() * sizeof(uint16_t)))
+            return {};
+        auto mesh = std::make_shared<Mesh>();
+        mesh->indices.assign(indices.begin(), indices.end());
+        if (std::any_of(indices.begin(), indices.end(), [&](uint16_t i) { return i >= source.vertexCount; }))
+            return {};
+        mesh->positions.resize(source.vertexCount);
+        if (source.uvType)
+            mesh->uvs.resize(source.vertexCount);
+        std::vector<uint16_t> boneMap;
+        if (source.hasSkinning)
+        {
+            mesh->skin.resize(source.vertexCount);
+            if (source.boneMap > 0x10000 && source.boneMapCount > 0 && source.boneMapCount <= 192)
+            {
+                boneMap.resize(source.boneMapCount);
+                if (!Copy(boneMap.data(), source.boneMap, boneMap.size() * sizeof(uint16_t)))
+                    boneMap.clear();
+            }
+        }
+        const size_t last = size_t(source.vertexCount - 1) * source.stride + source.positionOffset + 12;
+        if (last > UINTPTR_MAX - source.vertices)
+            return {};
+        for (size_t i = 0; i < mesh->positions.size(); ++i)
+        {
+            const uintptr_t vAddr = source.vertices + i * source.stride;
+            auto& position = mesh->positions[i];
+            if (!Copy(position.data(), vAddr + source.positionOffset, sizeof(position)) ||
+                !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
+                return {};
+            if (source.uvType == 1)
+            {
+                float uv[2]{};
+                if (Copy(uv, vAddr + source.uvOffset, sizeof(uv)))
+                    mesh->uvs[i] = PackHalf2(uv[0], uv[1]);
+            }
+            else if (source.uvType == 2)
+            {
+                uint32_t half2 = 0;
+                if (Copy(&half2, vAddr + source.uvOffset, sizeof(half2)))
+                    mesh->uvs[i] = half2;
+            }
+            if (source.hasSkinning)
+            {
+                uint8_t bw[4]{}, bi[4]{};
+                if (Copy(bw, vAddr + source.weightOffset, 4) && Copy(bi, vAddr + source.indexOffset, 4))
+                {
+                    auto& sv = mesh->skin[i];
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        sv.weights[j] = bw[j];
+                        const uint16_t mapped = (!boneMap.empty() && bi[j] < boneMap.size()) ? boneMap[bi[j]] : bi[j];
+                        sv.bones[j] = static_cast<uint8_t>(mapped < 255 ? mapped : 0);
+                    }
+                }
+            }
+        }
+        // GTA IV stores lighting/AO (artificial, natural, AO) in vertex color rather than RGB albedo,
+        // so keep a neutral diffuse fallback when a mesh has no diffuse texture.
+        mesh->albedoRgb8 = 0x00787878u;
+        if (source.uvType && source.shader)
+        {
+            if (const auto diffuseTex = FindDiffuseTexture(source.shader))
+                mesh->grcTexture = ResolveGrcTexture(diffuseTex);
+        }
+        mesh->cutout = source.cutout;
+        mesh->decal = source.decal;
+        mesh->storefront = source.storefront;
+        if (source.storefront)
+        {
+            float largest = 0.0f;
+            const auto vertex = [&](uint32_t i)
+            {
+                const auto& p = mesh->positions[i];
+                return Vector{ p[0], p[1], p[2] };
+            };
+            for (size_t i = 0; i < mesh->indices.size(); i += 3)
+            {
+                const auto a = vertex(mesh->indices[i]);
+                const auto cross = Cross(vertex(mesh->indices[i + 1]) - a, vertex(mesh->indices[i + 2]) - a);
+                const float areaSquared = Dot(cross, cross);
+                if (areaSquared > largest)
+                {
+                    largest = areaSquared;
+                    mesh->storefrontTriangle = { mesh->indices[i], mesh->indices[i + 1], mesh->indices[i + 2] };
+                }
+            }
+        }
+        mesh->id = ++nextMeshId;
+        return mesh;
+    }
+
+    struct DrawableGeometry
+    {
+        uintptr_t geometry;
+        uintptr_t shader;
+        bool cutout;
+        bool decal;
+        bool storefront;
+    };
+
+    bool IsStorefrontShader(uintptr_t shader)
+    {
+        // grmShaderFx holds the effect name and preset name at +0x44 and +0x48.
+        for (const uintptr_t offset : { 0x44u, 0x48u })
+        {
+            char name[32]{};
+            const auto address = Read<uintptr_t>(shader + offset);
+            if (Copy(name, address, sizeof(name) - 1) &&
+                (_stricmp(name, "gta_glass_reflect") == 0 || _stricmp(name, "gta_glass_reflect.sps") == 0 ||
+                    _stricmp(name, "gta_glass_reflect.fxc") == 0))
+                return true;
+        }
+        return false;
+    }
+
+    // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
+    // the highest detail; when it is absent the first resident list is used.
+    // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
+    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint32_t& skipped, bool includeStorefronts)
+    {
+        std::vector<DrawableGeometry> result;
+        const auto group = Read<uintptr_t>(drawable + 8);
+        const auto shaders = Read<uintptr_t>(group + 8);
+        const auto shaderCount = Read<uint16_t>(group + 0xc);
+        if (!shaders || !shaderCount)
+            return result;
+        for (int lod = 0; lod < 4; ++lod)
+        {
+            const auto list = Read<uintptr_t>(drawable + 0x40 + lod * 4);
+            const auto models = Read<uintptr_t>(list);
+            const auto count = Read<uint16_t>(list + 4);
+            if (!models || !count || count > 32)
+                continue;
+            for (uint16_t i = 0; i < count; ++i)
+            {
+                const auto model = Read<uintptr_t>(models + i * sizeof(uintptr_t));
+                const auto geometries = Read<uintptr_t>(model + 4);
+                const auto shaderIds = Read<uintptr_t>(model + 0x10);
+                const auto geometryCount = Read<uint16_t>(model + 0x1a);
+                if (!geometries || !shaderIds || geometryCount > 4096)
+                    continue;
+                for (uint16_t j = 0; j < geometryCount; ++j)
+                {
+                    const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
+                    const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
+                    const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
+                    const bool storefront = includeStorefronts && bucket == 1 && IsStorefrontShader(shader);
+                    if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront)
+                    {
+                        ++skipped;
+                        continue;
+                    }
+                    if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
+                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3, bucket == 2, storefront });
+                }
+            }
+            break;
+        }
+        return result;
+    }
+
+    struct Stats
+    {
+        size_t bytes = 0, triangles = 0;
+        uint32_t buildings = 0, objects = 0, vehicles = 0, peds = 0, unloaded = 0, lodParents = 0;
+        std::array<uint32_t, 6> meshes{};
+    };
+
+    uintptr_t LookupDwd(int32_t dwdIndex)
+    {
+        if (!pDwdStoreGlobal || dwdIndex < 0)
+            return 0;
+        const auto pool = Read<uintptr_t>(pDwdStoreGlobal);
+        if (!pool)
+            return 0;
+        struct { uintptr_t storage, flags; int32_t size, stride; } hdr{};
+        if (!Copy(&hdr, pool, sizeof(hdr)) || !hdr.storage || !hdr.flags ||
+            dwdIndex >= hdr.size || hdr.stride < 4 || hdr.stride > 0x1000)
+            return 0;
+        if (Read<uint8_t>(hdr.flags + dwdIndex) & 0x80u)
+            return 0;
+        return Read<uintptr_t>(hdr.storage + size_t(dwdIndex) * size_t(hdr.stride));
+    }
+
+    // pgDictionary<rmcDrawable>::Lookup (CE 0x451c20): binary search sorted hashes at +0x10 (count uint16 at +0x14),
+    // return parallel entry from +0x18, walking parent dictionary chain at +0x08.
+    uintptr_t LookupInDictionary(uintptr_t dict, uint32_t hash)
+    {
+        for (int depth = 0; depth < 8 && dict > 0x10000; ++depth)
+        {
+            const auto count = Read<uint16_t>(dict + 0x14);
+            const auto hashes = Read<uintptr_t>(dict + 0x10);
+            const auto entries = Read<uintptr_t>(dict + 0x18);
+            if (count && hashes > 0x10000 && entries > 0x10000)
+            {
+                int32_t lo = 0, hi = int32_t(count) - 1;
+                while (lo <= hi)
+                {
+                    const int32_t mid = (lo + hi) >> 1;
+                    const uint32_t v = Read<uint32_t>(hashes + size_t(mid) * 4);
+                    if (v == hash)
+                        return Read<uintptr_t>(entries + size_t(mid) * sizeof(uintptr_t));
+                    if (hash < v)
+                        hi = mid - 1;
+                    else
+                        lo = mid + 1;
+                }
+            }
+            dict = Read<uintptr_t>(dict + 8);
+        }
+        return 0;
+    }
+
+    uintptr_t ReadDrawable(uint16_t model)
+    {
+        __try
+        {
+            return EntityClass::ModelDrawable(model);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return 0;
+        }
+    }
+
+    struct WheelBone
+    {
+        uint16_t boneIndex = 0;
+        bool front = true;
+    };
+    struct ModelWheelInfo
+    {
+        bool resolved = false;
+        float radiusFront = 0.36f;
+        float radiusRear = 0.36f;
+        float widthFront = 0.25f;
+        float widthRear = 0.25f;
+        std::vector<WheelBone> bones;
+    };
+    std::unordered_map<uint16_t, ModelWheelInfo> wheelCache;
+    std::shared_ptr<const Mesh> sharedWheelMesh;
+
+    // Shared 16-segment unit wheel cylinder (axle along X in [-0.5, 0.5], radius 1 in YZ)
+    // instanced at every vehicle's live wheel bone matrices so off-screen cars have real wheels.
+    std::shared_ptr<const Mesh> GetWheelMesh()
+    {
+        if (sharedWheelMesh)
+            return sharedWheelMesh;
+        auto mesh = std::make_shared<Mesh>();
+        constexpr uint32_t kSegs = 16;
+        constexpr float kPi2 = 6.28318530718f;
+        mesh->positions.reserve(kSegs * 2 + 2);
+        // 0..kSegs-1: left rim (-0.5), kSegs..2*kSegs-1: right rim (+0.5), 2*kSegs: left center, 2*kSegs+1: right center
+        for (uint32_t i = 0; i < kSegs; ++i)
+        {
+            const float a = kPi2 * float(i) / float(kSegs);
+            const float c = std::cos(a), s = std::sin(a);
+            mesh->positions.push_back({ -0.5f, c, s });
+        }
+        for (uint32_t i = 0; i < kSegs; ++i)
+        {
+            const float a = kPi2 * float(i) / float(kSegs);
+            const float c = std::cos(a), s = std::sin(a);
+            mesh->positions.push_back({ 0.5f, c, s });
+        }
+        const uint32_t leftCenter = kSegs * 2;
+        const uint32_t rightCenter = kSegs * 2 + 1;
+        mesh->positions.push_back({ -0.5f, 0.0f, 0.0f });
+        mesh->positions.push_back({ 0.5f, 0.0f, 0.0f });
+        mesh->indices.reserve(kSegs * 12);
+        for (uint32_t i = 0; i < kSegs; ++i)
+        {
+            const uint32_t n = (i + 1) % kSegs;
+            // Tread quad (2 triangles)
+            mesh->indices.push_back(i);
+            mesh->indices.push_back(kSegs + i);
+            mesh->indices.push_back(kSegs + n);
+            mesh->indices.push_back(i);
+            mesh->indices.push_back(kSegs + n);
+            mesh->indices.push_back(n);
+            // Left cap (-X)
+            mesh->indices.push_back(leftCenter);
+            mesh->indices.push_back(n);
+            mesh->indices.push_back(i);
+            // Right cap (+X)
+            mesh->indices.push_back(rightCenter);
+            mesh->indices.push_back(kSegs + i);
+            mesh->indices.push_back(kSegs + n);
+        }
+        mesh->albedoRgb8 = 0x00262626u; // dark tire rubber
+        mesh->id = ++nextMeshId;
+        sharedWheelMesh = std::move(mesh);
+        return sharedWheelMesh;
+    }
+
+    const ModelWheelInfo& ResolveVehicleWheels(uint16_t modelIndex, uintptr_t modelInfo, uintptr_t skeleton)
+    {
+        auto& info = wheelCache[modelIndex];
+        if (info.resolved)
+            return info;
+        info.resolved = true;
+        if (!modelInfo || !skeleton)
+            return info;
+        auto clampDim = [](float v, float lo, float hi, float def) {
+            return (std::isfinite(v) && v >= lo && v <= hi) ? v : def;
+        };
+        info.radiusFront = clampDim(Read<float>(modelInfo + 0x74), 0.16f, 1.25f, 0.36f);
+        info.radiusRear = clampDim(Read<float>(modelInfo + 0x78), 0.16f, 1.25f, info.radiusFront);
+        info.widthFront = clampDim(Read<float>(modelInfo + 0x7C), 0.08f, 0.70f, 0.25f);
+        info.widthRear = clampDim(Read<float>(modelInfo + 0x80), 0.08f, 0.70f, info.widthFront);
+        const auto skelData = Read<uintptr_t>(skeleton + 0x04);
+        if (!skelData)
+            return info;
+        const auto boneData = Read<uintptr_t>(skelData + 0x00);
+        const auto boneCount = Read<uint16_t>(skelData + 0x14);
+        if (!boneData || !boneCount || boneCount > 192)
+            return info;
+        for (uint16_t b = 0; b < boneCount; ++b)
+        {
+            const auto namePtr = Read<uintptr_t>(boneData + size_t(b) * 0xE0);
+            if (!namePtr)
+                continue;
+            char name[16]{};
+            if (!Copy(name, namePtr, sizeof(name) - 1))
+                continue;
+            if (std::strncmp(name, "wheel_", 6) == 0)
+            {
+                const bool isFront = (name[6] == 'f' || name[7] == 'f');
+                info.bones.push_back({ b, isFront });
+            }
+        }
+        return info;
+    }
+
+    // Read CVehicle's primary paint color from CCustomShaderEffectVehicle:
+    // entity +0x34 -> drawHandler, +0x04 -> CCustomShaderEffectVehicle, +0x10 -> float[3] RGB in [0..1].
+    uint32_t ReadVehiclePaintRgb8(uintptr_t vehicle)
+    {
+        const auto drawHandler = Read<uintptr_t>(vehicle + 0x34);
+        if (!drawHandler)
+            return 0;
+        const auto shaderEffect = Read<uintptr_t>(drawHandler + 0x04);
+        if (!shaderEffect)
+            return 0;
+        float rgb[3]{};
+        if (!Copy(rgb, shaderEffect + 0x10, sizeof(rgb)))
+            return 0;
+        for (float c : rgb)
+            if (!std::isfinite(c) || c < -0.05f || c > 2.0f)
+                return 0;
+        const uint32_t r = static_cast<uint32_t>(std::clamp(rgb[0], 0.03f, 1.0f) * 255.0f + 0.5f);
+        const uint32_t g = static_cast<uint32_t>(std::clamp(rgb[1], 0.03f, 1.0f) * 255.0f + 0.5f);
+        const uint32_t b = static_cast<uint32_t>(std::clamp(rgb[2], 0.03f, 1.0f) * 255.0f + 0.5f);
+        return (b << 16) | (g << 8) | r;
+    }
+
+    void AddVehicleWheels(uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
+        Snapshot& snapshot, Stats& stats)
+    {
+        // CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton
+        const auto fragInst = Read<uintptr_t>(vehicle + 0xDC4);
+        if (!fragInst)
+            return;
+        const auto cacheEntry = Read<uintptr_t>(fragInst + 0x64);
+        if (!cacheEntry)
+            return;
+        const auto skeleton = Read<uintptr_t>(cacheEntry + 0x160);
+        if (!skeleton)
+            return;
+        const auto objectMatrices = Read<uintptr_t>(skeleton + 0x0C);
+        const auto boneCount = Read<uint32_t>(skeleton + 0x10);
+        if (!objectMatrices || !boneCount || boneCount > 256)
+            return;
+        const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
+        if (wheelInfo.bones.empty())
+            return;
+        const auto wheelMesh = GetWheelMesh();
+        for (const auto& wb : wheelInfo.bones)
+        {
+            if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
+                continue;
+            // crSkeleton::m_pObjectMatrices has 0x50-byte stride (Matrix34 + 16-byte tail)
+            float bm[4][4]{};
+            if (!Copy(bm, objectMatrices + size_t(wb.boneIndex) * 0x50, sizeof(bm)))
+                continue;
+            const float w = wb.front ? wheelInfo.widthFront : wheelInfo.widthRear;
+            const float r = wb.front ? wheelInfo.radiusFront : wheelInfo.radiusRear;
+            float b34[3][4];
+            bool ok = true;
+            for (int row = 0; row < 3 && ok; ++row)
+            {
+                b34[row][0] = bm[0][row] * w;
+                b34[row][1] = bm[1][row] * r;
+                b34[row][2] = bm[2][row] * r;
+                b34[row][3] = bm[3][row];
+                for (int col = 0; col < 4; ++col)
+                    if (!std::isfinite(b34[row][col]))
+                        ok = false;
+            }
+            if (!ok)
+                continue;
+            // Reject collapsed/uninitialized wheel bones at origin
+            if (bm[3][0] * bm[3][0] + bm[3][1] * bm[3][1] + bm[3][2] * bm[3][2] < 0.04f)
+                continue;
+            auto& inst = snapshot.instances.emplace_back();
+            inst.mesh = wheelMesh;
+            inst.flags = Protocol::InstanceFlags::Vehicle;
+            for (int row = 0; row < 3; ++row)
+            {
+                for (int col = 0; col < 4; ++col)
+                {
+                    float sum = vehPlacement.rows[row][0] * b34[0][col] +
+                                vehPlacement.rows[row][1] * b34[1][col] +
+                                vehPlacement.rows[row][2] * b34[2][col];
+                    if (col == 3)
+                        sum += vehPlacement.rows[row][3];
+                    inst.objectToWorld[row][col] = sum;
+                }
+            }
+            stats.triangles += wheelMesh->indices.size() / 3;
+        }
+    }
+
+    std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
+        bool allowSkinned, bool includeStorefronts = false)
+    {
+        std::vector<std::shared_ptr<const Mesh>> meshes;
+        if (!drawable)
+            return meshes;
+        for (const auto& dg : ReadDrawableGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)], includeStorefronts))
+        {
+            MeshSource source{};
+            source.model = model;
+            source.cutout = dg.cutout;
+            source.decal = dg.decal;
+            source.storefront = dg.storefront;
+            auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
+            if (status == MeshStatus::Ready)
+            {
+                if (source.storefront)
+                    source.uvType = 0;
+                const auto entry = cache.find(source);
+                if (entry != cache.end())
+                {
+                    entry->second.lastUsed = now;
+                    meshes.push_back(entry->second.mesh);
+                }
+                else if (source.Bytes() > CopyBudget - stats.bytes || source.Bytes() > CacheBudget - cachedBytes)
+                    status = MeshStatus::Budget;
+                else
+                {
+                    stats.bytes += source.Bytes();
+                    if (auto mesh = CopyMesh(source, now))
+                    {
+                        cache.emplace(source, CachedMesh{ mesh, now });
+                        cachedBytes += source.Bytes();
+                        meshes.push_back(std::move(mesh));
+                    }
+                    else
+                        status = MeshStatus::Invalid;
+                }
+            }
+            ++stats.meshes[size_t(status)];
+        }
+        return meshes;
+    }
+
+    struct PedMesh
+    {
+        std::shared_ptr<const Mesh> mesh;
+        uintptr_t diffuseTexture = 0; // resolved grcTexturePC* from CCustomShaderEffectPed +0x318[comp]
+    };
+
+    std::vector<PedMesh> ReadPedMeshes(uintptr_t ped, bool isPlayer, uint16_t model, uintptr_t modelInfo,
+        uint64_t now, Stats& stats)
+    {
+        std::vector<PedMesh> meshes;
+        // CPlayerPed +0xE98 -> CPedStreamRenderGfx*, whose +0x00..+0x28 holds rmcDrawable*[11] (RenderPlayer CE 0xab7ea0)
+        // and +0x58 holds CCustomShaderEffectPed* (+0x318 = grcTexture*[11] per-component diffuse textures, CE 0xac61c4).
+        if (isPlayer)
+        {
+            const auto gfx = Read<uintptr_t>(ped + 0xE98);
+            if (gfx > 0x10000 && gfx != 0xCDCDCDCDu)
+            {
+                const auto cse = Read<uintptr_t>(gfx + 0x58);
+                for (uint32_t c = 0; c < 11; ++c)
+                {
+                    if (c == 3) // skipped in RenderPlayer (CE 0xab7eb6)
+                        continue;
+                    const auto compDrawable = Read<uintptr_t>(gfx + c * sizeof(uintptr_t));
+                    if (compDrawable <= 0x10000)
+                        continue;
+                    const auto compTex = cse > 0x10000
+                        ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
+                    auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    for (auto& m : part)
+                        meshes.push_back({ std::move(m), compTex });
+                }
+            }
+        }
+        // Regular CPed: CPedModelInfo +0x78 -> dwdIndex (GetDwdIndex CE 0x9dc7f0) -> g_DwdStore -> pgDictionary<rmcDrawable>;
+        // CPed +0x21C -> CPedDrawData*, whose +0x04..+0x2F holds uint32_t component drawable hashes[11] (RenderPed CE 0xab7be0).
+        // Per-ped variation diffuse textures live in drawHandler (+0x34) -> CCustomShaderEffectPed (+0x04) -> +0x318[comp].
+        if (meshes.empty() && modelInfo)
+        {
+            const auto dwdIndex = Read<int32_t>(modelInfo + 0x78);
+            const auto dict = LookupDwd(dwdIndex);
+            const auto drawData = Read<uintptr_t>(ped + 0x21C);
+            const auto drawHandler = Read<uintptr_t>(ped + 0x34);
+            const auto cse = drawHandler > 0x10000 ? Read<uintptr_t>(drawHandler + 0x04) : 0;
+            if (dict > 0x10000 && drawData > 0x10000)
+            {
+                for (uint32_t c = 0; c < 11; ++c)
+                {
+                    const auto hash = Read<uint32_t>(drawData + 4 + c * 4);
+                    if (!hash)
+                        continue;
+                    const auto compDrawable = LookupInDictionary(dict, hash);
+                    if (compDrawable <= 0x10000)
+                        continue;
+                    const auto compTex = cse > 0x10000
+                        ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
+                    auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    for (auto& m : part)
+                        meshes.push_back({ std::move(m), compTex });
+                }
+            }
+        }
+        if (meshes.empty())
+        {
+            const auto drawable = ReadDrawable(model);
+            if (!drawable)
+                ++stats.unloaded;
+            auto fallback = ReadMeshes(drawable, model, now, stats, true);
+            for (auto& m : fallback)
+                meshes.push_back({ std::move(m), 0 });
+        }
+        return meshes;
+    }
+
+    // Row-vector 4x3 affine skinning matrix (rows 0..2 = linear 3x3, row 3 = translation).
+    struct SkinMatrix
+    {
+        float m[4][3]{};
+    };
+
+    // Read live world-space skinning matrices (relative to pedWorldPos for FP32 precision) from CPed's crSkeleton:
+    // CPed +0x7B4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
+    // crSkeleton +0x04 -> crSkeletonData (+0x00 = crBoneData stride 0xE0, +0x60 = defaultPos; +0x0C = invBindRot stride 0x40),
+    // crSkeleton +0x14 -> m_pWorldMatrices (stride 0x40, world-space bone matrices), +0x10 -> boneCount.
+    // p_world = ((p_bind - defaultPos[b]) * invBindRot[b]) * worldMat[b]
+    bool ReadPedSkinMatrices(uintptr_t ped, const float pedWorldPos[3], std::vector<SkinMatrix>& out)
+    {
+        out.clear();
+        const auto fragInst = Read<uintptr_t>(ped + 0x7B4);
+        const auto cacheEntry = fragInst > 0x10000 ? Read<uintptr_t>(fragInst + 0x64) : 0;
+        auto skeleton = cacheEntry > 0x10000 ? Read<uintptr_t>(cacheEntry + 0x160) : 0;
+        if (skeleton <= 0x10000)
+            skeleton = Read<uintptr_t>(ped + 0x100);
+        if (skeleton <= 0x10000)
+            return false;
+        const auto skelData = Read<uintptr_t>(skeleton + 0x04);
+        const auto worldMats = Read<uintptr_t>(skeleton + 0x14);
+        const auto boneCount = Read<uint32_t>(skeleton + 0x10);
+        if (skelData <= 0x10000 || worldMats <= 0x10000 || !boneCount || boneCount > 192)
+            return false;
+        const auto boneData = Read<uintptr_t>(skelData + 0x00);
+        const auto invRot = Read<uintptr_t>(skelData + 0x0C);
+        if (boneData <= 0x10000 || invRot <= 0x10000)
+            return false;
+
+        float root[3];
+        if (!Copy(root, worldMats + 0x30, sizeof(root)))
+            return false;
+        const Vector rootOffset{ root[0] - pedWorldPos[0], root[1] - pedWorldPos[1], root[2] - pedWorldPos[2] };
+        const float rootDistanceSquared = Dot(rootOffset, rootOffset);
+        if (!std::isfinite(rootDistanceSquared))
+            return false;
+        // The game can keep old world matrices for culled peds. Keep the last shape attached to
+        // the current entity if its skeleton root is still anchored to an older world position.
+        constexpr float maxRootOffsetSquared = 4.0f * 4.0f;
+        const auto* poseOrigin = rootDistanceSquared > maxRootOffsetSquared ? root : pedWorldPos;
+
+        out.resize(boneCount);
+        for (uint32_t b = 0; b < boneCount; ++b)
+        {
+            float bt[3]{}, ir[4][4]{}, wm[4][4]{};
+            if (!Copy(bt, boneData + size_t(b) * 0xE0 + 0x60, sizeof(bt)) ||
+                !Copy(ir, invRot + size_t(b) * 0x40, sizeof(ir)) ||
+                !Copy(wm, worldMats + size_t(b) * 0x40, sizeof(wm)))
+            {
+                out.clear();
+                return false;
+            }
+            auto& dst = out[b].m;
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int c = 0; c < 3; ++c)
+                    dst[r][c] = ir[r][0] * wm[0][c] + ir[r][1] * wm[1][c] + ir[r][2] * wm[2][c];
+            }
+            for (int c = 0; c < 3; ++c)
+                dst[3][c] = -(bt[0] * dst[0][c] + bt[1] * dst[1][c] + bt[2] * dst[2][c]) + (wm[3][c] - poseOrigin[c]);
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 3; ++c)
+                    if (!std::isfinite(dst[r][c]))
+                    {
+                        out.clear();
+                        return false;
+                    }
+        }
+        return true;
+    }
+
+    std::shared_ptr<const std::vector<std::array<float, 3>>> SkinMeshPositions(
+        const Mesh& mesh, const std::vector<SkinMatrix>& skinMats)
+    {
+        const size_t n = mesh.positions.size();
+        if (n == 0 || mesh.skin.size() != n || skinMats.empty())
+            return {};
+        auto posed = std::make_shared<std::vector<std::array<float, 3>>>(n);
+        const size_t boneCount = skinMats.size();
+        constexpr float kInv255 = 1.0f / 255.0f;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto& p = mesh.positions[i];
+            const auto& sv = mesh.skin[i];
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f, wSum = 0.0f;
+            for (int j = 0; j < 4; ++j)
+            {
+                if (!sv.weights[j])
+                    continue;
+                const size_t b = sv.bones[j];
+                if (b >= boneCount)
+                    continue;
+                const float w = float(sv.weights[j]) * kInv255;
+                const auto& m = skinMats[b].m;
+                sx += w * (p[0] * m[0][0] + p[1] * m[1][0] + p[2] * m[2][0] + m[3][0]);
+                sy += w * (p[0] * m[0][1] + p[1] * m[1][1] + p[2] * m[2][1] + m[3][1]);
+                sz += w * (p[0] * m[0][2] + p[1] * m[1][2] + p[2] * m[2][2] + m[3][2]);
+                wSum += w;
+            }
+            if (wSum > 0.01f && std::isfinite(sx) && std::isfinite(sy) && std::isfinite(sz))
+                (*posed)[i] = { sx / wSum, sy / wSum, sz / wSum };
+            else
+                (*posed)[i] = p;
+        }
+        return posed;
+    }
+
+    void ResetCollectedScene()
+    {
+        cache.clear();
+        wheelCache.clear();
+        pedDynamicIds.clear();
+        staticCache = {};
+        cachedBytes = 0;
+        {
+            std::lock_guard lock(lightMutex);
+            stagingLights.clear();
+            readyLights.clear();
+        }
+        auto empty = std::make_shared<Snapshot>();
+        empty->sceneEpoch = ++sceneEpoch;
+        published.store(std::move(empty));
+    }
+
+    void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
+    {
+        const float radius = activeRadius.load();
+        const float dxC = centre[0] - staticCache.centre[0];
+        const float dyC = centre[1] - staticCache.centre[1];
+        const float dzC = centre[2] - staticCache.centre[2];
+        const bool refreshStatic = !staticCache.valid ||
+            (now - staticCache.lastRefresh >= 500) ||
+            (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
+            (std::abs(radius - staticCache.radius) > 0.5f);
+
+        if (refreshStatic)
+        {
+            std::erase_if(cache, [&](const auto& entry)
+            {
+                if (now - entry.second.lastUsed < UnusedLifetime)
+                    return false;
+                cachedBytes -= entry.first.Bytes();
+                return true;
+            });
+        }
+        std::erase_if(pedDynamicIds, [&](const auto& entry)
+        {
+            return now - entry.second.lastUsed >= UnusedLifetime;
+        });
+        Stats stats;
+        std::vector<Candidate> candidates;
+        std::vector<Candidate> staticCandidates;
+        std::unordered_map<uint16_t, Model> models;
+        const float propPedRadius = (std::min)(radius, 100.0f);
+        const float decalRadius = (std::min)(radius, 50.0f);
+        // Collection is centred on the player and cached while the camera can move around them.
+        const float storefrontRadius = (std::min)(radius, Protocol::StorefrontRange + 20.0f);
+        const float radiusSquared = radius * radius;
+        const float propPedRadiusSquared = propPedRadius * propPedRadius;
+        const float decalRadiusSquared = decalRadius * decalRadius;
+        const float storefrontRadiusSquared = storefrontRadius * storefrontRadius;
+        struct VehicleBounds
+        {
+            Placement placement;
+            float minBox[3];
+            float maxBox[3];
+        };
+        std::vector<VehicleBounds> vehicleBounds;
+        auto visit = [&](uintptr_t entity, uint32_t flags, std::vector<Candidate>& outCandidates)
+        {
+            uint16_t index;
+            if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
+                return;
+            auto [entry, added] = models.try_emplace(index);
+            auto& model = entry->second;
+            if (added)
+            {
+                model.info = EntityClass::ModelInfo(index);
+                model.valid = model.info && Copy(model.box, model.info + 0x20, sizeof(model.box));
+                for (int axis = 0; model.valid && axis < 3; ++axis)
+                    model.valid = std::isfinite(model.box[0][axis]) && std::isfinite(model.box[1][axis]) && model.box[0][axis] <= model.box[1][axis];
+            }
+            Placement placement;
+            if (!model.valid || !GetPlacement(entity, placement))
+                return;
+            if (flags & Protocol::InstanceFlags::Ped)
+            {
+                // Skip peds seated inside a vehicle's oriented bounding box so bind-pose geometry doesn't poke
+                // through roofs, without culling peds standing right next to a car door.
+                const float px = placement.rows[0][3], py = placement.rows[1][3], pz = placement.rows[2][3];
+                for (const auto& vb : vehicleBounds)
+                {
+                    const float dx = px - vb.placement.rows[0][3];
+                    const float dy = py - vb.placement.rows[1][3];
+                    const float dz = pz - vb.placement.rows[2][3];
+                    const float lx = vb.placement.rows[0][0] * dx + vb.placement.rows[1][0] * dy + vb.placement.rows[2][0] * dz;
+                    const float ly = vb.placement.rows[0][1] * dx + vb.placement.rows[1][1] * dy + vb.placement.rows[2][1] * dz;
+                    const float lz = vb.placement.rows[0][2] * dx + vb.placement.rows[1][2] * dy + vb.placement.rows[2][2] * dz;
+                    if (lx > vb.minBox[0] + 0.05f && lx < vb.maxBox[0] - 0.05f &&
+                        ly > vb.minBox[1] + 0.05f && ly < vb.maxBox[1] - 0.05f &&
+                        lz > vb.minBox[2] && lz < vb.maxBox[2] + 0.15f)
+                        return;
+                }
+            }
+            const auto bounds = WorldBounds(placement, model);
+            const float distanceSquared = bounds.DistanceSquared(centre);
+            const float limitSquared = (flags & (Protocol::InstanceFlags::Object | Protocol::InstanceFlags::Ped)) != 0
+                ? propPedRadiusSquared : radiusSquared;
+            if (distanceSquared <= limitSquared)
+            {
+                const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
+                const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
+                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds });
+                if (flags & Protocol::InstanceFlags::Building)
+                    ++stats.buildings;
+                else if (flags & Protocol::InstanceFlags::Vehicle)
+                {
+                    ++stats.vehicles;
+                    vehicleBounds.push_back({
+                        placement,
+                        { model.box[0][0], model.box[0][1], model.box[0][2] },
+                        { model.box[1][0], model.box[1][1], model.box[1][2] }
+                    });
+                }
+                else if (flags & Protocol::InstanceFlags::Ped)
+                    ++stats.peds;
+                else
+                    ++stats.objects;
+            }
+        };
+        std::unordered_set<uintptr_t> activeDummyObjects;
+        const bool objects = CObject::ForEachObject([&](uintptr_t entity)
+        {
+            if (const auto dummy = Read<uintptr_t>(entity + 0x27C); dummy > 0x10000)
+                activeDummyObjects.insert(dummy);
+            visit(entity, Protocol::InstanceFlags::Object, candidates);
+        });
+        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle, candidates); });
+        CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped, candidates); });
+        PriorityCamera camera;
+        {
+            std::lock_guard lock(priorityCameraMutex);
+            camera = priorityCamera;
+        }
+        const auto reflections = ReflectedPriorityFrusta(camera);
+        const auto visibleInGlass = [&](const WorldBox& bounds)
+        {
+            return std::ranges::any_of(reflections, [&](const auto& frustum) { return bounds.Intersects(frustum); });
+        };
+        const float reflectedPedDistance = (std::min)(propPedRadius, Protocol::StorefrontRange);
+        for (auto& candidate : candidates)
+        {
+            candidate.priorityDistanceSquared = candidate.distanceSquared;
+            if ((candidate.flags & Protocol::InstanceFlags::Ped) == 0)
+                continue;
+            if (candidate.entity == playerPed)
+                candidate.priorityDistanceSquared = -2.0f;
+            else if (candidate.distanceSquared <= reflectedPedDistance * reflectedPedDistance && visibleInGlass(candidate.bounds))
+                candidate.priorityDistanceSquared = -1.0f;
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
+        {
+            if (a.priorityDistanceSquared != b.priorityDistanceSquared)
+                return a.priorityDistanceSquared < b.priorityDistanceSquared;
+            return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
+        });
+
+        bool buildings = true;
+        bool dummyObjects = true;
+        std::unordered_map<uint16_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
+        auto hasWorldGeometry = [](const auto& meshes)
+        {
+            return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront; });
+        };
+        auto resolveModelMeshes = [&](uint16_t modelIndex, uint32_t flags) -> const std::vector<std::shared_ptr<const Mesh>>&
+        {
+            auto [entry, added] = byModel.try_emplace(modelIndex);
+            if (added)
+            {
+                const bool allowSkinned = (flags & Protocol::InstanceFlags::Vehicle) != 0;
+                const auto drawable = ReadDrawable(modelIndex);
+                if (!drawable)
+                    ++stats.unloaded;
+                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, !allowSkinned);
+                // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
+                // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
+                // child+0x90 = undamaged rmcDrawable*).
+                if (!hasWorldGeometry(entry->second))
+                {
+                    if (const auto miIt = models.find(modelIndex); miIt != models.end() && miIt->second.info)
+                    {
+                        const auto frag = Read<uintptr_t>(miIt->second.info + 8);
+                        if (frag > 0x10000)
+                        {
+                            const auto children = Read<uintptr_t>(frag + 0xD4);
+                            const auto childCount = Read<uint8_t>(frag + 0x1F2);
+                            if (children > 0x10000 && childCount > 0 && childCount <= 64)
+                            {
+                                for (uint8_t k = 0; k < childCount; ++k)
+                                {
+                                    const auto child = Read<uintptr_t>(children + size_t(k) * sizeof(uintptr_t));
+                                    if (child <= 0x10000)
+                                        continue;
+                                    const auto childDrw = Read<uintptr_t>(child + 0x90);
+                                    if (childDrw <= 0x10000)
+                                        continue;
+                                    auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, !allowSkinned);
+                                    for (auto& m : part)
+                                        entry->second.push_back(std::move(m));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return entry->second;
+        };
+
+        if (refreshStatic)
+        {
+            buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, staticCandidates); });
+            const uint32_t objBeforeDummy = stats.objects;
+            dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, staticCandidates); });
+            constexpr float nearDistanceSquared = 45.0f * 45.0f;
+            constexpr uint64_t visibilityGraceMs = 2000;
+            std::erase_if(staticCache.visibleUntil, [now](const auto& entry) { return entry.second <= now; });
+            for (auto& candidate : staticCandidates)
+            {
+                candidate.priorityDistanceSquared = candidate.distanceSquared;
+                if (candidate.distanceSquared <= nearDistanceSquared)
+                    continue;
+                const bool visible = candidate.bounds.Intersects(camera.frustum) || visibleInGlass(candidate.bounds);
+                if (visible)
+                    staticCache.visibleUntil[candidate.entity] = now + visibilityGraceMs;
+                const float weight = visible ? 0.5f : staticCache.visibleUntil.contains(candidate.entity) ? 0.7f : 1.0f;
+                candidate.priorityDistanceSquared = (std::max)(nearDistanceSquared, candidate.distanceSquared * weight);
+            }
+            std::sort(staticCandidates.begin(), staticCandidates.end(), [](const Candidate& a, const Candidate& b)
+            {
+                if (a.priorityDistanceSquared != b.priorityDistanceSquared)
+                    return a.priorityDistanceSquared < b.priorityDistanceSquared;
+                return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
+            });
+            std::unordered_set<uintptr_t> staticLodParents;
+            for (const auto& candidate : staticCandidates)
+            {
+                const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
+                if (candidate.parent && hasWorldGeometry(meshes))
+                    staticLodParents.insert(candidate.parent);
+            }
+            staticCache.instances.clear();
+            staticCache.storefronts.clear();
+            staticCache.instances.reserve(staticCandidates.size() * 2);
+            uint32_t omittedLod = 0;
+            for (const auto& candidate : staticCandidates)
+            {
+                if (staticLodParents.contains(candidate.entity))
+                {
+                    ++omittedLod;
+                    continue;
+                }
+                const bool isDummy = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
+                for (const auto& mesh : byModel.at(candidate.model))
+                {
+                    if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
+                        (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
+                        continue;
+                    auto& instances = mesh->storefront ? staticCache.storefronts : staticCache.instances;
+                    if (instances.size() == Protocol::MaxInstances)
+                        continue;
+                    auto& instance = instances.emplace_back();
+                    instance.mesh = mesh;
+                    instance.sourceEntity = isDummy ? candidate.entity : 0;
+                    instance.flags = candidate.flags;
+                    instance.colorRgb8 = 0;
+                    instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
+                    std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                }
+            }
+            staticCache.centre[0] = centre[0];
+            staticCache.centre[1] = centre[1];
+            staticCache.centre[2] = centre[2];
+            staticCache.radius = radius;
+            staticCache.lastRefresh = now;
+            staticCache.buildings = stats.buildings;
+            staticCache.dummyObjects = stats.objects - objBeforeDummy;
+            staticCache.lodParents = omittedLod;
+            staticCache.valid = true;
+        }
+        else
+        {
+            stats.buildings = staticCache.buildings;
+            stats.objects += staticCache.dummyObjects;
+            stats.lodParents = staticCache.lodParents;
+        }
+
+        auto snapshot = std::make_shared<Snapshot>();
+        snapshot->sceneEpoch = sceneEpoch;
+        snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.instances.size() + staticCache.storefronts.size(),
+            size_t(Protocol::MaxInstances)));
+        std::vector<Instance> storefronts;
+        std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
+        std::unordered_set<uintptr_t> lodParents;
+        for (const auto& candidate : candidates)
+        {
+            if (candidate.flags & Protocol::InstanceFlags::Ped)
+            {
+                const auto miIt = models.find(candidate.model);
+                const uintptr_t modelInfo = miIt != models.end() ? miIt->second.info : 0;
+                byPed.emplace(candidate.entity, ReadPedMeshes(candidate.entity, candidate.entity == playerPed,
+                    candidate.model, modelInfo, now, stats));
+                continue;
+            }
+            const auto& meshes = resolveModelMeshes(candidate.model, candidate.flags);
+            if (candidate.parent && hasWorldGeometry(meshes))
+                lodParents.insert(candidate.parent);
+        }
+        constexpr uint32_t MaxAnimatedPeds = 16;
+        constexpr float MaxAnimatedDistSq = 60.0f * 60.0f;
+        uint32_t animatedPeds = 0;
+        std::vector<SkinMatrix> skinMats;
+        for (const auto& candidate : candidates)
+        {
+            if (lodParents.contains(candidate.entity))
+            {
+                ++stats.lodParents;
+                continue;
+            }
+            const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
+            const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
+                ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
+            if (isPed)
+            {
+                const auto& pedMeshes = byPed.at(candidate.entity);
+                const float pedPos[3] = {
+                    candidate.placement.rows[0][3],
+                    candidate.placement.rows[1][3],
+                    candidate.placement.rows[2][3]
+                };
+                bool skinThisPed = false;
+                if (animatedPeds < MaxAnimatedPeds &&
+                    (candidate.priorityDistanceSquared < 0.0f || candidate.distanceSquared <= MaxAnimatedDistSq) &&
+                    std::ranges::any_of(pedMeshes, [](const PedMesh& part) { return !part.mesh->skin.empty(); }))
+                {
+                    if (ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
+                    {
+                        skinThisPed = true;
+                        ++animatedPeds;
+                    }
+                }
+                for (const auto& pm : pedMeshes)
+                {
+                    if (snapshot->instances.size() == Protocol::MaxInstances)
+                        break;
+                    auto& instance = snapshot->instances.emplace_back();
+                    instance.mesh = pm.mesh;
+                    instance.overrideTexture = pm.diffuseTexture;
+                    instance.flags = candidate.flags;
+                    instance.colorRgb8 = 0;
+                    instance.detailedTexture = true;
+                    bool skinnedInstance = false;
+                    if (skinThisPed && !pm.mesh->skin.empty())
+                    {
+                        if (auto posed = SkinMeshPositions(*pm.mesh, skinMats))
+                        {
+                            const DynamicMeshKey key{ candidate.entity, pm.mesh->id };
+                            auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
+                            if (inserted)
+                                it->second.id = ++nextMeshId;
+                            it->second.lastUsed = now;
+                            instance.dynamicMeshId = it->second.id;
+                            instance.posedPositions = std::move(posed);
+                            skinnedInstance = true;
+                        }
+                    }
+                    if (skinnedInstance)
+                    {
+                        // Posed vertices are already in world orientation relative to pedPos.
+                        instance.objectToWorld[0][0] = 1.0f; instance.objectToWorld[0][1] = 0.0f; instance.objectToWorld[0][2] = 0.0f; instance.objectToWorld[0][3] = pedPos[0];
+                        instance.objectToWorld[1][0] = 0.0f; instance.objectToWorld[1][1] = 1.0f; instance.objectToWorld[1][2] = 0.0f; instance.objectToWorld[1][3] = pedPos[1];
+                        instance.objectToWorld[2][0] = 0.0f; instance.objectToWorld[2][1] = 0.0f; instance.objectToWorld[2][2] = 1.0f; instance.objectToWorld[2][3] = pedPos[2];
+                    }
+                    else
+                    {
+                        std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                    }
+                    stats.triangles += pm.mesh->indices.size() / 3;
+                }
+                continue;
+            }
+            for (const auto& mesh : byModel.at(candidate.model))
+            {
+                if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
+                    (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
+                    continue;
+                auto& instances = mesh->storefront ? storefronts : snapshot->instances;
+                if (instances.size() == Protocol::MaxInstances)
+                    continue;
+                auto& instance = instances.emplace_back();
+                instance.mesh = mesh;
+                instance.flags = candidate.flags;
+                instance.colorRgb8 = vehiclePaint;
+                instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
+                std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                stats.triangles += mesh->indices.size() / 3;
+            }
+            if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
+            {
+                if (auto it = models.find(candidate.model); it != models.end())
+                    AddVehicleWheels(candidate.entity, candidate.model, it->second.info, candidate.placement, *snapshot, stats);
+            }
+        }
+        auto appendInstances = [&](const std::vector<Instance>& instances, bool skipReplacedDummies)
+        {
+            if (!skipReplacedDummies || activeDummyObjects.empty())
+            {
+                const size_t available = Protocol::MaxInstances - snapshot->instances.size();
+                const size_t count = (std::min)(available, instances.size());
+                snapshot->instances.insert(snapshot->instances.end(), instances.begin(), instances.begin() + count);
+                return;
+            }
+            for (const auto& inst : instances)
+            {
+                if (snapshot->instances.size() == Protocol::MaxInstances)
+                    break;
+                if (inst.sourceEntity != 0 && activeDummyObjects.contains(inst.sourceEntity))
+                    continue;
+                snapshot->instances.push_back(inst);
+            }
+        };
+        // Send time-sensitive poses before using the shared geometry packet to stream other BLAS.
+        std::stable_partition(snapshot->instances.begin(), snapshot->instances.end(),
+            [](const Instance& instance) { return instance.dynamicMeshId != 0; });
+        const auto worldInstanceCount = snapshot->instances.size();
+        appendInstances(storefronts, false);
+        appendInstances(staticCache.storefronts, true);
+        // Storefronts have reserved BLAS memory and need first use of the shared upload packet as well.
+        std::rotate(snapshot->instances.begin(), snapshot->instances.begin() + worldInstanceCount, snapshot->instances.end());
+        appendInstances(staticCache.instances, true);
+
+        if (debugSceneLog && now >= nextLog)
+        {
+            nextLog = now + 3000;
+            const auto glassInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
+                [](const Instance& instance) { return instance.mesh->storefront; }));
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, instances %zu (%zu storefronts), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+                radius, centre[0], centre[1], centre[2], buildings, objects, dummyObjects, vehicles, stats.buildings, stats.objects, stats.vehicles, stats.peds,
+                stats.unloaded, stats.lodParents, snapshot->instances.size(), glassInstances, stats.triangles, stats.bytes / 1048576.0, cachedBytes / 1048576.0,
+                reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
+                stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
+        }
+        const auto previous = published.load();
+        if (!previous || previous->sceneEpoch != snapshot->sceneEpoch || previous->instances != snapshot->instances)
+            published.store(std::move(snapshot));
+    }
+
+    void FillFrameData(Protocol::FrameData& out)
+    {
+        out = currentFrame;
+        std::lock_guard lock(lightMutex);
+        const uint32_t count = static_cast<uint32_t>((std::min)(readyLights.size(), size_t(Protocol::MaxLights)));
+        out.LightCount = count;
+        if (count)
+            std::memcpy(out.Lights, readyLights.data(), count * sizeof(Protocol::Light));
+    }
+
+    void Publish(uint32_t helperGeneration, bool sceneActive)
+    {
+        if (!sceneActive)
+        {
+            reflectionsEnabled.store(false);
+            helperReady.store(false);
+            helperUnavailable.store(false);
+            if (link.tried)
+            {
+                link.Close();
+                link.ResetTransfers();
+                reportedTextureCount.store(0, std::memory_order_relaxed);
+                reportedTextureBytes.store(0, std::memory_order_relaxed);
+            }
+            return;
+        }
+        if (!link.Open())
+            return;
+        auto& shared = *link.shared;
+        if (link.generation != helperGeneration || shared.Signature != Protocol::Magic)
+        {
+            link.generation = helperGeneration;
+            link.acknowledged = 0;
+            link.sceneEpoch = 0;
+            link.ResetTransfers();
+            link.reported = false;
+            helperReady.store(false);
+            helperUnavailable.store(false);
+            std::memset(&shared, 0, offsetof(Protocol::Shared, Instances));
+            shared.Signature = Protocol::Magic;
+        }
+        if (shared.Result == Protocol::Status::Unsupported || shared.Result == Protocol::Status::Failed)
+        {
+            helperReady.store(false);
+            helperUnavailable.store(true);
+            reflectionsEnabled.store(false);
+            if (!link.reported)
+            {
+                link.ResetTransfers();
+                reportedTextureCount.store(0, std::memory_order_relaxed);
+                reportedTextureBytes.store(0, std::memory_order_relaxed);
+                FusionLog::Write("RayTracing", "Link", "Helper status %u. See the upscaler helper log.\n", uint32_t(shared.Result));
+            }
+            link.reported = true;
+            return;
+        }
+        helperReady.store(shared.Result == Protocol::Status::Ready);
+
+        auto snapshot = published.load();
+        const uint32_t epoch = snapshot ? snapshot->sceneEpoch : 0;
+        const bool sceneChanged = epoch != link.sceneEpoch;
+        if (sceneChanged)
+        {
+            link.ResetTransfers();
+            link.acknowledged = shared.SeenSerial;
+            link.sceneEpoch = epoch;
+        }
+
+        // Always update per-frame camera, sky, sun and light parameters when reflections are active.
+        FillFrameData(shared.Frame);
+        shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
+        shared.Frame.SceneEpoch = epoch;
+        ++shared.FrameSerial;
+
+        const auto now = GetTickCount64();
+        bool costsChanged = false;
+        if (link.acknowledged != shared.SeenSerial)
+        {
+            link.acknowledged = shared.SeenSerial;
+            // Increase the limit only after the helper has processed geometry. Empty startup packets keep the small first batch.
+            if (shared.MeshResultCount != 0)
+                link.newMeshLimit = (std::min)(link.newMeshLimit + Connection::StartupMeshBatchStep, Protocol::MaxNewMeshes);
+            for (uint32_t i = 0; i < (std::min)(shared.MeshResultCount, Protocol::MaxNewMeshes); ++i)
+            {
+                const auto& result = shared.MeshResults[i];
+                const auto previous = link.meshCosts.find(result.Id);
+                const uint32_t oldCost = previous == link.meshCosts.end() ? Protocol::BlasAlignment : previous->second.bytes;
+                costsChanged |= oldCost != result.RequiredBytes;
+                link.meshCosts.insert_or_assign(result.Id, Connection::MeshCost{ result.RequiredBytes, now });
+                if (!result.Resident)
+                {
+                    link.resident.erase(result.Id);
+                    // The preceding build can defer allocations while retired BLAS still use its budget.
+                    link.moreToSend |= result.RequiredBytes != UINT32_MAX;
+                }
+            }
+        }
+        constexpr uint64_t cacheSweepInterval = 10000;
+        const bool sweepCaches = now >= link.nextCacheSweep;
+        const bool retryTexture = link.nextTextureRetry && now >= link.nextTextureRetry;
+        if (sweepCaches || retryTexture)
+            std::erase_if(link.failedTextures, [now](const auto& entry) { return entry.second <= now; });
+        if (sweepCaches)
+            link.nextCacheSweep = now + cacheSweepInterval;
+        if (!sceneChanged && snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
+            return;
+
+        const auto serial = shared.Serial + 1;
+        link.nextTextureRetry = 0;
+        uint32_t decodeBudget = 32;
+        std::unordered_set<uint64_t> used;
+        used.reserve(link.resident.size() + 256);
+        size_t bytes = 0;
+        size_t texBytes = 0;
+        uint32_t instances = 0;
+        uint32_t newMeshes = 0;
+        uint32_t freeWorldBytes = (shared.Frame.BlasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
+        uint32_t freeStorefrontBytes = Protocol::StorefrontBlasBudgetBytes;
+        uint32_t skippedByBudget = 0;
+        link.moreToSend = false;
+        if (snapshot)
+            for (const auto& instance : snapshot->instances)
+            {
+                const auto& mesh = *instance.mesh;
+                const bool isDynamic = instance.dynamicMeshId != 0 && instance.posedPositions &&
+                    instance.posedPositions->size() == mesh.positions.size();
+                const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
+                const auto& posVec = isDynamic ? *instance.posedPositions : mesh.positions;
+                const bool firstInstance = !used.contains(meshId);
+                auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
+                uint32_t requiredBytes = 0;
+                if (firstInstance)
+                {
+                    // Charge each unique BLAS once, including residents. Unselected residents can then be evicted.
+                    requiredBytes = Protocol::BlasAlignment;
+                    if (const auto known = link.meshCosts.find(meshId); known != link.meshCosts.end())
+                    {
+                        known->second.lastSeen = now;
+                        requiredBytes = known->second.bytes;
+                    }
+                    if (requiredBytes > freeBytes)
+                    {
+                        ++skippedByBudget;
+                        continue;
+                    }
+                }
+                if (firstInstance && !link.resident.contains(meshId))
+                {
+                    const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
+                    const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
+                        (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
+                        (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u) |
+                        (mesh.storefront ? Protocol::GeometryFlags::Storefront : 0u);
+                    const Protocol::Geometry record{
+                        meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
+                        geomFlags, 0u
+                    };
+                    const size_t vertices = posVec.size() * sizeof(posVec.front());
+                    const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
+                    const size_t uvBytes = hasUvs ? mesh.uvs.size() * sizeof(uint32_t) : 0;
+                    const size_t payload = sizeof(record) + vertices + indices + uvBytes;
+                    if (payload > Protocol::GeometryCapacity)
+                        continue;
+                    if (newMeshes == link.newMeshLimit || payload > Protocol::GeometryCapacity - bytes)
+                    {
+                        link.moreToSend = true;
+                        continue;
+                    }
+                    auto* data = shared.GeometryData + bytes;
+                    std::memcpy(data, &record, sizeof(record));
+                    std::memcpy(data + sizeof(record), posVec.data(), vertices);
+                    std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
+                    if (hasUvs)
+                        std::memcpy(data + sizeof(record) + vertices + indices, mesh.uvs.data(), uvBytes);
+                    bytes += payload;
+                    ++newMeshes;
+                }
+                else if (isDynamic && firstInstance)
+                {
+                    const Protocol::Geometry record{
+                        meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
+                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate, 0u
+                    };
+                    const size_t vertices = posVec.size() * sizeof(posVec.front());
+                    if (sizeof(record) + vertices <= Protocol::GeometryCapacity - bytes)
+                    {
+                        auto* data = shared.GeometryData + bytes;
+                        std::memcpy(data, &record, sizeof(record));
+                        std::memcpy(data + sizeof(record), posVec.data(), vertices);
+                        bytes += sizeof(record) + vertices;
+                    }
+                }
+                uint32_t diffuseSlot = 0;
+                if (!mesh.storefront && !mesh.uvs.empty())
+                {
+                    const bool detailed = instance.detailedTexture || (mesh.cutout && !mesh.decal);
+                    diffuseSlot = PublishTexture(instance.overrideTexture, detailed, serial, now, decodeBudget, texBytes);
+                    if (!diffuseSlot && mesh.grcTexture != instance.overrideTexture)
+                        diffuseSlot = PublishTexture(mesh.grcTexture, detailed, serial, now, decodeBudget, texBytes);
+                }
+                if (firstInstance)
+                {
+                    freeBytes -= requiredBytes;
+                    used.insert(meshId);
+                }
+                auto& out = shared.Instances[instances++];
+                out.Id = meshId;
+                out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u);
+                out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
+                out.DiffuseTextureSlot = diffuseSlot;
+                out.Reserved = 0;
+                std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
+            }
+        if (sweepCaches)
+            std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
+        shared.InstanceCount = instances;
+        shared.SkippedByBudget = skippedByBudget;
+        shared.GeometryBytes = static_cast<uint32_t>(bytes);
+        shared.TextureBytes = static_cast<uint32_t>(texBytes);
+        shared.Serial = serial;
+        link.sent = std::move(snapshot);
+        link.resident = std::move(used);
+        reportedTextureCount.store(link.standardTextures.slots.size() + link.detailedTextures.slots.size(), std::memory_order_relaxed);
+        reportedTextureBytes.store(link.textureBytes, std::memory_order_relaxed);
+    }
+
+    struct SceneInit
+    {
+        SceneInit()
+        {
+            FusionFix::onGameInitEvent() += []()
+            {
+                CIniReader ini("");
+                debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
+                const int configuredBudget = ini.ReadInteger("REFLECTIONS", "RayTracedReflectionsBlasBudget", Protocol::DefaultBlasBudgetMiB);
+                blasBudgetMiB.store(static_cast<uint32_t>(std::clamp(configuredBudget, int(Protocol::MinBlasBudgetMiB),
+                    int(Protocol::DefaultBlasBudgetMiB))), std::memory_order_relaxed);
+                const float configured = ini.ReadFloat("REFLECTIONS", "RayTracedReflectionsRadius",
+                    ini.ReadFloat("DEBUG", "RayTracingSceneRadius", 200.0f));
+                if (std::isfinite(configured))
+                    activeRadius.store(std::clamp(configured, 25.0f, 600.0f));
+
+                // RenderPed (CE 0xab7cb9): mov eax, [esi]; mov ecx, esi; call [eax+0x34]; push eax; call DwdStore::Get
+                if (auto dwdCall = hook::pattern("8B 06 8B CE FF 50 34 50 E8 ? ? ? ? 8B 4C 24 28 8D 0C A9 83 C1 04"); dwdCall.size() == 1)
+                {
+                    const auto* site = dwdCall.get_first<uint8_t>(8);
+                    const auto target = reinterpret_cast<uintptr_t>(site) + 5 + *reinterpret_cast<const int32_t*>(site + 1);
+                    if (Read<uint8_t>(target) == 0x8B && Read<uint8_t>(target + 1) == 0x0D)
+                        pDwdStoreGlobal = Read<uintptr_t>(target + 2);
+                }
+
+                CRenderPhaseDeferredLighting_LightsToScreen::OnBuildRenderList() += []()
+                {
+                    if (!reflectionsEnabled.load())
+                        return;
+                    std::lock_guard lock(lightMutex);
+                    stagingLights.clear();
+                };
+                CRenderPhaseDeferredLighting_LightsToScreen::OnAfterCopyLight() += [](rage::CLightSource* light)
+                {
+                    if (!reflectionsEnabled.load() || !light)
+                        return;
+                    if (light->mType != rage::LT_POINT && light->mType != rage::LT_SPOT)
+                        return;
+                    if (!std::isfinite(light->mRadius) || light->mRadius <= 0.25f ||
+                        !std::isfinite(light->mIntensity) || light->mIntensity <= 0.001f)
+                        return;
+                    Protocol::Light entry{};
+                    entry.Position[0] = light->mPosition.x;
+                    entry.Position[1] = light->mPosition.y;
+                    entry.Position[2] = light->mPosition.z;
+                    entry.InverseRadius = 1.0f / light->mRadius;
+                    const float intensity = (std::min)(light->mIntensity, 32.0f);
+                    entry.Color[0] = (std::max)(0.0f, light->mColor.x) * intensity;
+                    entry.Color[1] = (std::max)(0.0f, light->mColor.y) * intensity;
+                    entry.Color[2] = (std::max)(0.0f, light->mColor.z) * intensity;
+                    if (entry.Color[0] + entry.Color[1] + entry.Color[2] <= 0.001f)
+                        return;
+                    if (light->mType == rage::LT_SPOT)
+                    {
+                        entry.Flags |= Protocol::LightFlags::Spot;
+                        const float dx = light->mDirection.x, dy = light->mDirection.y, dz = light->mDirection.z;
+                        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (len > 1e-4f)
+                        {
+                            entry.Direction[0] = dx / len;
+                            entry.Direction[1] = dy / len;
+                            entry.Direction[2] = dz / len;
+                        }
+                        entry.OuterCos = std::clamp(std::cos(light->mOuterConeAngle), -1.0f, 1.0f);
+                        entry.InnerCos = std::clamp(std::cos(light->mInnerConeAngle), entry.OuterCos, 1.0f);
+                    }
+                    if (light->mFlags & rage::LF_FILLER)
+                        entry.Flags |= Protocol::LightFlags::Fill;
+                    if (light->mFlags & rage::LF_VEHICLE)
+                        entry.Flags |= Protocol::LightFlags::Vehicle;
+                    std::lock_guard lock(lightMutex);
+                    if (stagingLights.size() < 1024)
+                        stagingLights.push_back(entry);
+                };
+                CRenderPhaseDeferredLighting_LightsToScreen::OnAfterBuildRenderList() += []()
+                {
+                    if (!reflectionsEnabled.load())
+                        return;
+                    std::lock_guard lock(lightMutex);
+                    const float cx = lastCameraPos[0], cy = lastCameraPos[1], cz = lastCameraPos[2];
+                    if (stagingLights.size() > Protocol::MaxLights)
+                    {
+                        std::partial_sort(stagingLights.begin(), stagingLights.begin() + Protocol::MaxLights, stagingLights.end(),
+                            [cx, cy, cz](const Protocol::Light& a, const Protocol::Light& b)
+                            {
+                                const float da = (a.Position[0] - cx) * (a.Position[0] - cx) + (a.Position[1] - cy) * (a.Position[1] - cy) + (a.Position[2] - cz) * (a.Position[2] - cz);
+                                const float db = (b.Position[0] - cx) * (b.Position[0] - cx) + (b.Position[1] - cy) * (b.Position[1] - cy) + (b.Position[2] - cz) * (b.Position[2] - cz);
+                                return da < db;
+                            });
+                        stagingLights.resize(Protocol::MaxLights);
+                    }
+                    readyLights.swap(stagingLights);
+                };
+
+                FusionFix::onGameProcessEvent() += []()
+                {
+                    static uintptr_t lastPlayer = 0;
+                    static uint32_t lastGameTime = 0;
+                    if (!debugSceneLog && !reflectionsEnabled.load())
+                    {
+                        if (lastPlayer)
+                            ResetCollectedScene();
+                        lastPlayer = 0;
+                        return;
+                    }
+                    const auto now = GetTickCount64();
+                    if (now < nextCollection)
+                        return;
+                    nextCollection = now + CollectionInterval;
+                    Placement place;
+                    const auto player = FindPlayerPed ? reinterpret_cast<uintptr_t>(FindPlayerPed(0)) : 0;
+                    if (!player || !GetPlacement(player, place))
+                    {
+                        if (lastPlayer)
+                            ResetCollectedScene();
+                        lastPlayer = 0;
+                        return;
+                    }
+                    const float centre[] = { place.rows[0][3], place.rows[1][3], place.rows[2][3] };
+                    const uint32_t gameTime = CTimer::m_snTimeInMilliseconds
+                        ? static_cast<uint32_t>(*CTimer::m_snTimeInMilliseconds) : 0;
+                    const Vector displacement{ centre[0] - lastCameraPos[0], centre[1] - lastCameraPos[1], centre[2] - lastCameraPos[2] };
+                    constexpr float sceneJumpDistance = 100.0f;
+                    if (lastPlayer && (lastPlayer != player || gameTime < lastGameTime ||
+                        Dot(displacement, displacement) > sceneJumpDistance * sceneJumpDistance))
+                        ResetCollectedScene();
+                    lastPlayer = player;
+                    lastGameTime = gameTime;
+                    {
+                        std::lock_guard lock(lightMutex);
+                        std::memcpy(lastCameraPos, centre, sizeof(centre));
+                    }
+                    Collect(now, centre, player);
+                };
+                Upscaler::SetRayTracingScenePublisher(Publish, debugSceneLog);
+                Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
+                {
+                    currentFrame = frame;
+                    const auto camera = MakePriorityCamera(frame);
+                    {
+                        std::lock_guard lock(priorityCameraMutex);
+                        priorityCamera = camera;
+                    }
+                    reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
+                    if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
+                        activeRadius.store(sceneRadius);
+                };
+                Upscaler::IsRayTracingReady = []() -> bool
+                {
+                    return reflectionsEnabled.load() && helperReady.load();
+                };
+            };
+        }
+    } init;
+}

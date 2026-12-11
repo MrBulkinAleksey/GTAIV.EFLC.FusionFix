@@ -1,0 +1,935 @@
+#pragma once
+
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "raytracing_scene_protocol.hpp"
+
+// The ray scene is built in the helper's direct queue, before Evaluate. Like the FEAR renderer, new meshes get a
+// BLAS once, and the TLAS is rebuilt when the list of instances changes. Per-triangle octahedral normals, packed
+// half2 UVs, diffuse textures, and per-instance metadata are uploaded alongside the TLAS for DXR reflection shading.
+namespace DxrScene
+{
+    namespace Protocol = RayTracingSceneProtocol;
+    using Microsoft::WRL::ComPtr;
+    using LogFunction = void (*)(const char*, ...);
+
+    struct InstanceMeta
+    {
+        uint32_t triangleOffset; // index into surfaceNormals (1 uint32/tri) and surfaceUvs (3 uint32/tri)
+        uint32_t albedoAndFlags; // low 24 bits: 0xBBGGRR average tint, high 8 bits: Protocol::InstanceFlags
+        uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
+        uint32_t meshSlot;       // stable 32-bit mesh hash for radiance cache keys
+    };
+    static_assert(sizeof(InstanceMeta) == 16);
+
+    class Scene
+    {
+    public:
+        static constexpr uint64_t TextureTableBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
+
+        ~Scene()
+        {
+            if (event)
+            {
+                if (fenceValue && fence->GetCompletedValue() < fenceValue && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)))
+                    WaitForSingleObject(event, 2000);
+                CloseHandle(event);
+            }
+            if (shared)
+                UnmapViewOfFile(shared);
+            if (mapping)
+                CloseHandle(mapping);
+        }
+
+        void Update(uint32_t process, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log)
+        {
+            if (!shared)
+            {
+                wchar_t name[96];
+                Protocol::MappingName(name, process);
+                mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+                if (!mapping)
+                    return;
+                shared = static_cast<Protocol::Shared*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Protocol::Shared)));
+                if (!shared)
+                {
+                    CloseHandle(mapping);
+                    mapping = nullptr;
+                    return;
+                }
+            }
+            if (shared->Signature != Protocol::Magic || shared->Serial == shared->SeenSerial ||
+                shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed)
+                return;
+            try
+            {
+                const bool firstBuild = !device;
+                const auto initStart = firstBuild ? GetTickCount64() : 0;
+                if (firstBuild)
+                {
+                    if (!Init(adapter, direct))
+                    {
+                        shared->Result = Protocol::Status::Unsupported;
+                        log("DXR scene: adapter does not provide DXR 1.1");
+                        return;
+                    }
+                }
+                else if (sceneEpoch != shared->Frame.SceneEpoch)
+                    ResetSceneContents(log);
+                sceneEpoch = shared->Frame.SceneEpoch;
+                const auto buildStart = firstBuild ? GetTickCount64() : 0;
+                const auto built = Build();
+                if (firstBuild)
+                    log("DXR scene startup CPU: allocate scene resources %llu ms, prepare and submit first build %llu ms (%u new meshes, %u KiB geometry, %u KiB textures)",
+                        buildStart - initStart, GetTickCount64() - buildStart, built, shared->GeometryBytes / 1024, shared->TextureBytes / 1024);
+                shared->SeenSerial = shared->Serial;
+                shared->Result = Protocol::Status::Ready;
+                if (GetTickCount64() >= nextLog)
+                {
+                    nextLog = GetTickCount64() + 3000;
+                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
+                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, rejectedMeshes,
+                        residentTextures, residentTextureBytes / 1048576.0, texturePoolBytes / 1048576.0,
+                        residentBytes / 1048576.0, blasBudgetMiB, residentStorefrontBytes / 1048576.0, shared->SkippedByBudget);
+                }
+            }
+            catch (const std::exception& failure)
+            {
+                shared->Result = Protocol::Status::Failed;
+                log("DXR scene: %s", failure.what());
+            }
+        }
+
+        bool HasTop() const
+        {
+            return shared && shared->Result == Protocol::Status::Ready &&
+                top != nullptr && placedInstances > 0 && normalBuffer != nullptr &&
+                uvBuffer != nullptr && metaBuffer != nullptr && texturePool != nullptr;
+        }
+        bool Unavailable() const
+        {
+            return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
+        }
+        void MarkFailed()
+        {
+            shared->Result = Protocol::Status::Failed;
+        }
+        ID3D12Device5* Device5() const { return device.Get(); }
+        ID3D12Resource* Top() const { return top.Get(); }
+        ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
+        uint32_t SurfaceNormalWords() const { return normalWords; }
+        ID3D12Resource* SurfaceUvs() const { return uvBuffer.Get(); }
+        uint32_t SurfaceUvWords() const { return normalWords * 3; }
+        ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
+        uint32_t PlacedInstances() const { return placedInstances; }
+        bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
+        ID3D12Resource* TexturePool() const { return texturePool.Get(); }
+        uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
+        const Protocol::FrameData* Frame() const
+        {
+            return shared && shared->Signature == Protocol::Magic ? &shared->Frame : nullptr;
+        }
+
+    private:
+        struct Bottom
+        {
+            ComPtr<ID3D12Resource> result;
+            uint64_t bytes;
+            std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
+            std::vector<uint32_t> uvs;     // 3 packed half2 uint32 per triangle
+            uint32_t triangleOffset = 0;
+            bool dynamic = false;
+            bool cutout = false;
+            bool storefront = false;
+            uint32_t vertices = 0;
+            uint32_t indices = 0;
+            std::vector<uint32_t> indexData;
+            ComPtr<ID3D12Resource> vertexBuffer;
+            ComPtr<ID3D12Resource> indexBuffer;
+            uint64_t updateScratchBytes = 0;
+        };
+        HANDLE mapping = nullptr;
+        Protocol::Shared* shared = nullptr;
+        ComPtr<ID3D12Device5> device;
+        ID3D12CommandQueue* queue = nullptr;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList4> list;
+        ComPtr<ID3D12Fence> fence;
+        HANDLE event = nullptr;
+        uint64_t fenceValue = 0;
+        uint64_t nextLog = 0;
+        uint64_t residentBytes = 0;
+        uint64_t residentStorefrontBytes = 0;
+        uint32_t blasBudgetMiB = Protocol::DefaultBlasBudgetMiB;
+        uint32_t sceneEpoch = 0;
+        uint32_t placedInstances = 0;
+        uint32_t placedStorefronts = 0;
+        uint32_t rejectedMeshes = 0;
+        uint32_t normalWords = 0;
+        std::unordered_map<uint64_t, Bottom> bottoms;
+        std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
+        uint32_t residentTextures = 0;
+        uint64_t residentTextureBytes = 0;
+        uint32_t standardTexturePoolBytes = 0;
+        uint32_t texturePoolBytes = 0;
+        std::vector<ComPtr<ID3D12Resource>> staging;
+        ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
+        ComPtr<ID3D12Resource> normalBuffer, uvBuffer, metaBuffer, texturePool;
+        ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
+        uint64_t normalCapacityBytes = 0;
+        uint64_t dynamicUploadCapacity = 0;
+        uint64_t dynamicScratchCapacity = 0;
+        uint64_t normalPatchCapacity = 0;
+        uint32_t evictCounter = 0;
+
+        static void Check(HRESULT hr, const char* message)
+        {
+            if (FAILED(hr))
+                throw std::runtime_error(message);
+        }
+
+        static uint32_t PackOctNormal(float x, float y, float z)
+        {
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (len <= 1e-8f)
+                return 0x7fff7fffu;
+            x /= len;
+            y /= len;
+            z /= len;
+            const float inv = 1.0f / (std::abs(x) + std::abs(y) + std::abs(z));
+            float ox = x * inv;
+            float oy = y * inv;
+            if (z < 0.0f)
+            {
+                const float nx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+                const float ny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+                ox = nx;
+                oy = ny;
+            }
+            const auto enc = [](float v) -> uint32_t
+            {
+                const float u = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
+                return static_cast<uint32_t>(std::lround(u * 65535.0f)) & 0xffffu;
+            };
+            return enc(ox) | (enc(oy) << 16);
+        }
+
+        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state, bool allowUav = true)
+        {
+            const D3D12_HEAP_PROPERTIES heap{ upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = (std::max)(bytes, UINT64(256));
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = (!upload && allowUav) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+            ComPtr<ID3D12Resource> result;
+            Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result)), "could not create scene buffer");
+            return result;
+        }
+
+        bool Init(ID3D12Device* adapter, ID3D12CommandQueue* direct)
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+            if (FAILED(adapter->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) ||
+                options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || FAILED(adapter->QueryInterface(IID_PPV_ARGS(&device))))
+                return false;
+            queue = direct;
+            Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "could not create scene allocator");
+            Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "could not create scene list");
+            Check(list->Close(), "could not close scene list");
+            Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "could not create scene fence");
+            event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!event)
+                throw std::runtime_error("could not create scene fence event");
+
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            inputs.NumDescs = static_cast<UINT>(Protocol::MaxInstances);
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);
+            if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
+                throw std::runtime_error("could not size the top-level acceleration structure");
+            top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            topScratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+            blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
+            standardTexturePoolBytes = Protocol::TextureSlots(blasBudgetMiB, false) * Protocol::StandardTextureSlotBytes;
+            texturePoolBytes = standardTexturePoolBytes + Protocol::TextureSlots(blasBudgetMiB, true) * Protocol::DetailedTextureSlotBytes;
+            texturePool = Buffer(TextureTableBytes + texturePoolBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+            return true;
+        }
+
+        void Barrier(ID3D12Resource* resource)
+        {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.UAV.pResource = resource;
+            list->ResourceBarrier(1, &barrier);
+        }
+
+        void Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+        {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = resource;
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = before;
+            barrier.Transition.StateAfter = after;
+            list->ResourceBarrier(1, &barrier);
+        }
+
+        void UploadTextures()
+        {
+            if (shared->TextureBytes == 0 || shared->TextureBytes > Protocol::TextureCapacity)
+                return;
+
+            auto upload = Buffer(shared->TextureBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(upload->Map(0, &noRead, &mapped), "could not map texture upload");
+            auto* dst = static_cast<uint8_t*>(mapped);
+            std::memcpy(dst, shared->TextureData, shared->TextureBytes);
+
+            size_t offset = 0;
+            bool transitioned = false;
+            while (shared->TextureBytes - offset >= sizeof(Protocol::TextureRecord))
+            {
+                Protocol::TextureRecord record{};
+                std::memcpy(&record, shared->TextureData + offset, sizeof(record));
+                const size_t pixelsOffset = offset + sizeof(record);
+                if (!record.Slot || record.Slot > Protocol::MaxTextureSlots)
+                    break;
+                const bool detailed = record.Slot > Protocol::StandardTextureSlots;
+                const uint32_t index = record.Slot - 1;
+                const uint32_t tierIndex = detailed ? index - Protocol::StandardTextureSlots : index;
+                const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
+                if (tierIndex >= Protocol::TextureSlots(blasBudgetMiB, detailed) ||
+                    !record.Width || !record.Height || record.Width > maxSide || record.Height > maxSide)
+                    break;
+                const uint32_t pixelBytes = record.Width * record.Height * 4;
+                if (pixelBytes > shared->TextureBytes - pixelsOffset)
+                    break;
+
+                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) + (detailed
+                    ? standardTexturePoolBytes + tierIndex * Protocol::DetailedTextureSlotBytes
+                    : tierIndex * Protocol::StandardTextureSlotBytes);
+                if (!textureSizes[index])
+                    ++residentTextures;
+                residentTextureBytes -= textureSizes[index];
+                residentTextureBytes += pixelBytes;
+                textureSizes[index] = pixelBytes;
+
+                const uint32_t header[4] = { byteOffset, record.Width, record.Height, record.Flags };
+                std::memcpy(dst + offset, header, sizeof(header));
+                if (!transitioned)
+                {
+                    Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    transitioned = true;
+                }
+                list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), offset, sizeof(header));
+                list->CopyBufferRegion(texturePool.Get(), byteOffset, upload.Get(), pixelsOffset, pixelBytes);
+                offset = pixelsOffset + pixelBytes;
+            }
+            upload->Unmap(0, nullptr);
+            if (transitioned)
+            {
+                Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                staging.push_back(std::move(upload));
+            }
+        }
+
+        bool BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data, uint32_t& requiredBytes)
+        {
+            constexpr UINT PositionSize = 3 * sizeof(float);
+            const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
+            const auto indexBytes = uint64_t(mesh.Indices) * sizeof(uint32_t);
+            const bool hasUvs = (mesh.Flags & Protocol::GeometryFlags::HasUvs) != 0;
+            const bool cutout = (mesh.Flags & Protocol::GeometryFlags::Cutout) != 0;
+            const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
+            const bool storefront = (mesh.Flags & Protocol::GeometryFlags::Storefront) != 0;
+            D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+            geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            geometry.Flags = cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            geometry.Triangles.VertexCount = mesh.Vertices;
+            geometry.Triangles.VertexBuffer.StrideInBytes = PositionSize;
+            geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+            geometry.Triangles.IndexCount = mesh.Indices;
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+            build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            build.Inputs.Flags = dynamic
+                ? (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
+                : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            build.Inputs.NumDescs = 1;
+            build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            build.Inputs.pGeometryDescs = &geometry;
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
+            requiredBytes = UINT32_MAX;
+            if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
+                return false;
+            const auto allocationBytes = [](uint64_t size)
+            {
+                constexpr uint64_t alignMask = Protocol::BlasAlignment - 1;
+                return (size + alignMask) & ~alignMask;
+            };
+            const auto bytes = allocationBytes(sizes.ResultDataMaxSizeInBytes) +
+                (dynamic ? allocationBytes(vertexBytes) + allocationBytes(indexBytes) : 0u);
+            const uint32_t worldBudget = (blasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
+            const uint64_t limit = storefront ? Protocol::StorefrontBlasBudgetBytes : worldBudget;
+            const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
+            if (bytes > limit)
+                return false;
+            requiredBytes = static_cast<uint32_t>(bytes);
+            if (taken > limit - bytes)
+                return false;
+
+            // Compute packed object-space geometric normals and per-triangle half2 UVs
+            const auto* verts = reinterpret_cast<const float*>(data);
+            const auto* idx = reinterpret_cast<const uint32_t*>(data + vertexBytes);
+            const auto* vertUvs = hasUvs ? reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes) : nullptr;
+            const uint32_t triCount = mesh.Indices / 3;
+            std::vector<uint32_t> normals(triCount);
+            std::vector<uint32_t> uvs(size_t(triCount) * 3, 0u);
+            for (uint32_t t = 0; t < triCount; ++t)
+            {
+                const uint32_t i0 = idx[t * 3 + 0];
+                const uint32_t i1 = idx[t * 3 + 1];
+                const uint32_t i2 = idx[t * 3 + 2];
+                if (i0 < mesh.Vertices && i1 < mesh.Vertices && i2 < mesh.Vertices)
+                {
+                    const float* p0 = verts + i0 * 3;
+                    const float* p1 = verts + i1 * 3;
+                    const float* p2 = verts + i2 * 3;
+                    const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                    const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                    normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                    if (vertUvs)
+                    {
+                        uvs[t * 3 + 0] = vertUvs[i0];
+                        uvs[t * 3 + 1] = vertUvs[i1];
+                        uvs[t * 3 + 2] = vertUvs[i2];
+                    }
+                }
+                else
+                {
+                    normals[t] = 0x7fff7fffu;
+                }
+            }
+
+            auto upload = Buffer(vertexBytes + indexBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(upload->Map(0, &noRead, &mapped), "could not map geometry upload");
+            std::memcpy(mapped, data, vertexBytes + indexBytes);
+            upload->Unmap(0, nullptr);
+            ComPtr<ID3D12Resource> persistentVb;
+            ComPtr<ID3D12Resource> persistentIb;
+            std::vector<uint32_t> savedIndices;
+            if (dynamic)
+            {
+                persistentVb = Buffer(vertexBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                persistentIb = Buffer(indexBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                list->CopyBufferRegion(persistentVb.Get(), 0, upload.Get(), 0, vertexBytes);
+                list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), vertexBytes, indexBytes);
+                Transition(persistentVb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                geometry.Triangles.VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
+                geometry.Triangles.IndexBuffer = persistentIb->GetGPUVirtualAddress();
+                savedIndices.assign(idx, idx + mesh.Indices);
+            }
+            else
+            {
+                geometry.Triangles.VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
+                geometry.Triangles.IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
+            }
+
+            const uint64_t scratchCapacity = bottomScratch ? bottomScratch->GetDesc().Width : 0;
+            if (sizes.ScratchDataSizeInBytes > scratchCapacity)
+            {
+                if (bottomScratch)
+                    staging.push_back(std::move(bottomScratch));
+                bottomScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, scratchCapacity * 2),
+                    false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
+            build.ScratchAccelerationStructureData = bottomScratch->GetGPUVirtualAddress();
+            list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+            Barrier(bottomScratch.Get());
+            staging.push_back(std::move(upload));
+            Bottom entry{};
+            entry.result = std::move(result);
+            entry.bytes = bytes;
+            entry.normals = std::move(normals);
+            entry.uvs = std::move(uvs);
+            entry.dynamic = dynamic;
+            entry.cutout = cutout;
+            entry.storefront = storefront;
+            entry.vertices = mesh.Vertices;
+            entry.indices = mesh.Indices;
+            entry.indexData = std::move(savedIndices);
+            entry.vertexBuffer = std::move(persistentVb);
+            entry.indexBuffer = std::move(persistentIb);
+            entry.updateScratchBytes = (std::max)(sizes.UpdateScratchDataSizeInBytes, UINT64(256));
+            bottoms.emplace(mesh.Id, std::move(entry));
+            residentBytes += bytes;
+            if (storefront)
+                residentStorefrontBytes += bytes;
+            return true;
+        }
+
+        void UpdateBottom(Bottom& bottom, const float* verts, uint8_t* dynMapped, uint64_t& dynUploadCursor, uint64_t& dynScratchCursor)
+        {
+            constexpr UINT PositionSize = 3 * sizeof(float);
+            const auto vertexBytes = uint64_t(bottom.vertices) * PositionSize;
+            const uint64_t uploadOffset = dynUploadCursor;
+            std::memcpy(dynMapped + uploadOffset, verts, vertexBytes);
+            dynUploadCursor = (uploadOffset + vertexBytes + 15) & ~uint64_t(15);
+            Transition(bottom.vertexBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyBufferRegion(bottom.vertexBuffer.Get(), 0, dynamicUpload.Get(), uploadOffset, vertexBytes);
+            Transition(bottom.vertexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            const uint32_t triCount = bottom.indices / 3;
+            for (uint32_t t = 0; t < triCount; ++t)
+            {
+                const uint32_t i0 = bottom.indexData[t * 3 + 0];
+                const uint32_t i1 = bottom.indexData[t * 3 + 1];
+                const uint32_t i2 = bottom.indexData[t * 3 + 2];
+                if (i0 < bottom.vertices && i1 < bottom.vertices && i2 < bottom.vertices)
+                {
+                    const float* p0 = verts + i0 * 3;
+                    const float* p1 = verts + i1 * 3;
+                    const float* p2 = verts + i2 * 3;
+                    const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                    const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                    bottom.normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                }
+            }
+
+            D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+            geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            geometry.Flags = bottom.cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            geometry.Triangles.VertexCount = bottom.vertices;
+            geometry.Triangles.VertexBuffer.StartAddress = bottom.vertexBuffer->GetGPUVirtualAddress();
+            geometry.Triangles.VertexBuffer.StrideInBytes = PositionSize;
+            geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+            geometry.Triangles.IndexCount = bottom.indices;
+            geometry.Triangles.IndexBuffer = bottom.indexBuffer->GetGPUVirtualAddress();
+
+            const uint64_t scratchOffset = (dynScratchCursor + 255) & ~uint64_t(255);
+            dynScratchCursor = scratchOffset + bottom.updateScratchBytes;
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+            build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            build.Inputs.NumDescs = 1;
+            build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            build.Inputs.pGeometryDescs = &geometry;
+            build.SourceAccelerationStructureData = bottom.result->GetGPUVirtualAddress();
+            build.DestAccelerationStructureData = bottom.result->GetGPUVirtualAddress();
+            build.ScratchAccelerationStructureData = dynamicScratch->GetGPUVirtualAddress() + scratchOffset;
+            list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+        }
+
+        void WaitForSceneFence()
+        {
+            auto completed = fence->GetCompletedValue();
+            if (completed == UINT64_MAX)
+                throw std::runtime_error("device removed during scene build");
+            if (completed < fenceValue)
+            {
+                Check(fence->SetEventOnCompletion(fenceValue, event), "could not wait for scene build");
+                if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0)
+                    throw std::runtime_error("scene build timed out");
+            }
+        }
+
+        void ResetSceneContents(LogFunction log)
+        {
+            // The previous Evaluate may still be tracing the old scene after its build fence.
+            Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
+            WaitForSceneFence();
+            log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
+                bottoms.size(), residentBytes / 1048576.0, residentTextures);
+            bottoms.clear();
+            staging.clear();
+            residentBytes = residentStorefrontBytes = 0;
+            placedInstances = placedStorefronts = 0;
+            textureSizes.fill(0);
+            residentTextures = 0;
+            residentTextureBytes = 0;
+            normalBuffer.Reset();
+            uvBuffer.Reset();
+            normalWords = 0;
+            normalCapacityBytes = 0;
+            bottomScratch.Reset();
+            dynamicUpload.Reset();
+            dynamicScratch.Reset();
+            normalPatchUpload.Reset();
+            dynamicUploadCapacity = dynamicScratchCapacity = normalPatchCapacity = 0;
+            evictCounter = 0;
+        }
+
+        uint32_t Build()
+        {
+            if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
+                throw std::runtime_error("invalid scene payload size");
+            WaitForSceneFence();
+            staging.clear();
+
+            // Pre-scan GeometryData to size persistent dynamic buffers and check whether new meshes arrived.
+            bool hasNewMeshes = false;
+            uint64_t totalDynUploadBytes = 0;
+            uint64_t totalDynScratchBytes = 0;
+            {
+                size_t scan = 0;
+                while (scan < shared->GeometryBytes)
+                {
+                    Protocol::Geometry mesh;
+                    if (shared->GeometryBytes - scan < sizeof(mesh))
+                        throw std::runtime_error("truncated scene mesh header");
+                    std::memcpy(&mesh, shared->GeometryData + scan, sizeof(mesh));
+                    const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
+                    const uint64_t uvBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasUvs))
+                        ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
+                    const uint64_t indexBytes = isVertexUpdate ? 0 : uint64_t(mesh.Indices) * sizeof(uint32_t);
+                    const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes;
+                    if (!mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
+                        throw std::runtime_error("invalid scene mesh counts");
+                    if (isVertexUpdate)
+                    {
+                        if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
+                            it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
+                        {
+                            totalDynUploadBytes = (totalDynUploadBytes + uint64_t(mesh.Vertices) * 12 + 15) & ~uint64_t(15);
+                            totalDynScratchBytes = ((totalDynScratchBytes + 255) & ~uint64_t(255)) + it->second.updateScratchBytes;
+                        }
+                    }
+                    else
+                    {
+                        hasNewMeshes = true;
+                    }
+                    scan += bytes;
+                }
+            }
+
+            // Only scan all instances for BLAS eviction when new meshes arrived, memory is high, or periodically.
+            std::unordered_set<uint64_t> used;
+            bool evicted = false;
+            uint64_t retiredBytes = 0;
+            uint64_t retiredStorefrontBytes = 0;
+            const bool runEviction = hasNewMeshes || residentBytes > ((blasBudgetMiB << 20) * 3) / 4 ||
+                residentStorefrontBytes > (Protocol::StorefrontBlasBudgetBytes * 3) / 4 || (++evictCounter >= 120);
+            if (runEviction)
+            {
+                evictCounter = 0;
+                used.reserve(bottoms.size() + 256);
+                for (uint32_t i = 0; i < shared->InstanceCount; ++i)
+                    used.insert(shared->Instances[i].Id);
+                const size_t beforeEvict = bottoms.size();
+                for (auto it = bottoms.begin(); it != bottoms.end();)
+                {
+                    if (used.contains(it->first))
+                    {
+                        ++it;
+                        continue;
+                    }
+                    auto& bottom = it->second;
+                    retiredBytes += bottom.bytes;
+                    if (bottom.storefront)
+                        retiredStorefrontBytes += bottom.bytes;
+                    // This build's fence follows earlier Evaluate calls on the direct queue. Count
+                    // these allocations against admission for this batch while they are still alive.
+                    staging.push_back(std::move(bottom.result));
+                    if (bottom.dynamic)
+                    {
+                        staging.push_back(std::move(bottom.vertexBuffer));
+                        staging.push_back(std::move(bottom.indexBuffer));
+                    }
+                    it = bottoms.erase(it);
+                }
+                evicted = bottoms.size() != beforeEvict;
+            }
+            Check(allocator->Reset(), "could not reset scene allocator");
+            Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
+
+            UploadTextures();
+
+            uint8_t* dynMapped = nullptr;
+            uint64_t dynUploadCursor = 0;
+            uint64_t dynScratchCursor = 0;
+            if (totalDynUploadBytes > 0)
+            {
+                if (!dynamicUpload || totalDynUploadBytes > dynamicUploadCapacity)
+                {
+                    if (dynamicUpload)
+                        staging.push_back(std::move(dynamicUpload));
+                    dynamicUploadCapacity = ((std::max)(totalDynUploadBytes, dynamicUploadCapacity * 2) + 65535) & ~uint64_t(65535);
+                    dynamicUpload = Buffer(dynamicUploadCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                }
+                if (!dynamicScratch || totalDynScratchBytes > dynamicScratchCapacity)
+                {
+                    if (dynamicScratch)
+                        staging.push_back(std::move(dynamicScratch));
+                    dynamicScratchCapacity = ((std::max)(totalDynScratchBytes, dynamicScratchCapacity * 2) + 65535) & ~uint64_t(65535);
+                    dynamicScratch = Buffer(dynamicScratchCapacity, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+                const D3D12_RANGE noRead{ 0, 0 };
+                void* mapped = nullptr;
+                Check(dynamicUpload->Map(0, &noRead, &mapped), "could not map dynamic vertex upload");
+                dynMapped = static_cast<uint8_t*>(mapped);
+            }
+
+            size_t offset = 0;
+            uint32_t newBottoms = 0;
+            std::vector<Bottom*> updatedBottoms;
+            shared->MeshResultCount = 0;
+            rejectedMeshes = 0;
+            while (offset < shared->GeometryBytes)
+            {
+                Protocol::Geometry mesh;
+                const auto* data = shared->GeometryData + offset;
+                std::memcpy(&mesh, data, sizeof(mesh));
+                const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
+                const uint64_t uvBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasUvs))
+                    ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
+                const uint64_t indexBytes = isVertexUpdate ? 0 : uint64_t(mesh.Indices) * sizeof(uint32_t);
+                const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes;
+                if (isVertexUpdate)
+                {
+                    if (dynMapped)
+                    {
+                        if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
+                            it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
+                        {
+                            UpdateBottom(it->second, reinterpret_cast<const float*>(data + sizeof(mesh)), dynMapped, dynUploadCursor, dynScratchCursor);
+                            updatedBottoms.push_back(&it->second);
+                        }
+                    }
+                }
+                else if (used.contains(mesh.Id))
+                {
+                    if (shared->MeshResultCount == Protocol::MaxNewMeshes)
+                        throw std::runtime_error("too many new scene meshes");
+                    uint32_t requiredBytes;
+                    bool resident = true;
+                    if (auto present = bottoms.find(mesh.Id); present != bottoms.end())
+                        requiredBytes = static_cast<uint32_t>(present->second.bytes);
+                    else
+                    {
+                        resident = BuildBottom(mesh, data + sizeof(mesh), requiredBytes);
+                        newBottoms += resident;
+                        rejectedMeshes += !resident;
+                    }
+                    shared->MeshResults[shared->MeshResultCount++] = { mesh.Id, requiredBytes, resident ? 1u : 0u };
+                }
+                offset += bytes;
+            }
+            residentBytes -= retiredBytes;
+            residentStorefrontBytes -= retiredStorefrontBytes;
+            if (dynMapped)
+                dynamicUpload->Unmap(0, nullptr);
+            if (newBottoms || !updatedBottoms.empty())
+                Barrier(nullptr);
+
+            // Rebuild the compacted triangle-normal and UV buffers whenever the set of resident meshes changed
+            if (newBottoms || evicted || !normalBuffer || !uvBuffer)
+            {
+                uint64_t totalTris = 0;
+                for (auto& [id, bottom] : bottoms)
+                {
+                    bottom.triangleOffset = static_cast<uint32_t>(totalTris);
+                    totalTris += bottom.normals.size();
+                }
+                const uint64_t neededNormBytes = (std::max)(totalTris * sizeof(uint32_t), UINT64(256));
+                if (!normalBuffer || !uvBuffer || neededNormBytes > normalCapacityBytes)
+                {
+                    if (normalBuffer)
+                        staging.push_back(std::move(normalBuffer));
+                    if (uvBuffer)
+                        staging.push_back(std::move(uvBuffer));
+                    normalCapacityBytes = (std::max)(neededNormBytes, normalCapacityBytes * 2);
+                    normalCapacityBytes = (normalCapacityBytes + 65535) & ~uint64_t(65535);
+                    normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                    uvBuffer = Buffer(normalCapacityBytes * 3, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                }
+                if (totalTris > 0)
+                {
+                    auto uploadNormals = Buffer(neededNormBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    auto uploadUvs = Buffer(neededNormBytes * 3, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    void* nMapped = nullptr;
+                    void* uMapped = nullptr;
+                    const D3D12_RANGE noRead{ 0, 0 };
+                    Check(uploadNormals->Map(0, &noRead, &nMapped), "could not map normal upload");
+                    Check(uploadUvs->Map(0, &noRead, &uMapped), "could not map uv upload");
+                    auto* nDst = static_cast<uint32_t*>(nMapped);
+                    auto* uDst = static_cast<uint32_t*>(uMapped);
+                    for (const auto& [id, bottom] : bottoms)
+                    {
+                        if (!bottom.normals.empty())
+                        {
+                            std::memcpy(nDst + bottom.triangleOffset, bottom.normals.data(), bottom.normals.size() * sizeof(uint32_t));
+                            std::memcpy(uDst + size_t(bottom.triangleOffset) * 3, bottom.uvs.data(), bottom.uvs.size() * sizeof(uint32_t));
+                        }
+                    }
+                    uploadNormals->Unmap(0, nullptr);
+                    uploadUvs->Unmap(0, nullptr);
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    Transition(uvBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyBufferRegion(normalBuffer.Get(), 0, uploadNormals.Get(), 0, totalTris * sizeof(uint32_t));
+                    list->CopyBufferRegion(uvBuffer.Get(), 0, uploadUvs.Get(), 0, totalTris * 3 * sizeof(uint32_t));
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    Transition(uvBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    staging.push_back(std::move(uploadNormals));
+                    staging.push_back(std::move(uploadUvs));
+                }
+                normalWords = static_cast<uint32_t>(totalTris);
+            }
+            else if (!updatedBottoms.empty() && normalBuffer)
+            {
+                uint64_t patchBytes = 0;
+                for (const auto* b : updatedBottoms)
+                    patchBytes += b->normals.size() * sizeof(uint32_t);
+                if (patchBytes > 0)
+                {
+                    if (!normalPatchUpload || patchBytes > normalPatchCapacity)
+                    {
+                        if (normalPatchUpload)
+                            staging.push_back(std::move(normalPatchUpload));
+                        normalPatchCapacity = ((std::max)(patchBytes, normalPatchCapacity * 2) + 65535) & ~uint64_t(65535);
+                        normalPatchUpload = Buffer(normalPatchCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    }
+                    void* nMapped = nullptr;
+                    const D3D12_RANGE noRead{ 0, 0 };
+                    Check(normalPatchUpload->Map(0, &noRead, &nMapped), "could not map updated normal upload");
+                    auto* dst = static_cast<uint8_t*>(nMapped);
+                    uint64_t cursor = 0;
+                    for (const auto* b : updatedBottoms)
+                    {
+                        const uint64_t bBytes = b->normals.size() * sizeof(uint32_t);
+                        if (bBytes)
+                        {
+                            std::memcpy(dst + cursor, b->normals.data(), bBytes);
+                            cursor += bBytes;
+                        }
+                    }
+                    normalPatchUpload->Unmap(0, nullptr);
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    cursor = 0;
+                    for (const auto* b : updatedBottoms)
+                    {
+                        const uint64_t bBytes = b->normals.size() * sizeof(uint32_t);
+                        if (bBytes)
+                        {
+                            list->CopyBufferRegion(normalBuffer.Get(), uint64_t(b->triangleOffset) * sizeof(uint32_t),
+                                normalPatchUpload.Get(), cursor, bBytes);
+                            cursor += bBytes;
+                        }
+                    }
+                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                }
+            }
+
+            void* mapped = nullptr;
+            void* metaMapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
+            Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
+            auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
+            auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
+            uint32_t placed = 0;
+            uint32_t storefronts = 0;
+            for (uint32_t i = 0; i < shared->InstanceCount; ++i)
+            {
+                const auto& instance = shared->Instances[i];
+                const auto found = bottoms.find(instance.Id);
+                if (found == bottoms.end())
+                    continue;
+                D3D12_RAYTRACING_INSTANCE_DESC desc{};
+                std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
+                desc.InstanceID = placed;
+                const bool storefront = (instance.Flags & Protocol::InstanceFlags::Storefront) != 0;
+                desc.InstanceMask = storefront ? 0x02 : 0x01;
+                storefronts += storefront;
+                if (storefront || found->second.cutout ||
+                    (instance.Flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) == 0)
+                    desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+                else
+                {
+                    // DXR evaluates triangle facing in object space, even with a mirrored instance transform.
+                    const auto& a = instance.Transform[0];
+                    const auto& b = instance.Transform[1];
+                    const auto& c = instance.Transform[2];
+                    const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) -
+                        a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+                    if (determinant < 0.0f)
+                        desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
+                }
+                desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
+
+                const uint32_t slot = instance.DiffuseTextureSlot;
+                const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
+                InstanceMeta meta{};
+                meta.triangleOffset = found->second.triangleOffset;
+                meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
+                meta.diffuseTexSlot = texSlot;
+                meta.meshSlot = static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
+                descs[placed] = desc;
+                metaDst[placed] = meta;
+                ++placed;
+            }
+            instances->Unmap(0, nullptr);
+            metaUpload->Unmap(0, nullptr);
+            if (placed)
+            {
+                Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                list->CopyBufferRegion(metaBuffer.Get(), 0, metaUpload.Get(), 0, uint64_t(placed) * sizeof(InstanceMeta));
+                Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+                build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+                build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                build.Inputs.NumDescs = placed;
+                build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();
+                build.DestAccelerationStructureData = top->GetGPUVirtualAddress();
+                build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
+                list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                Barrier(top.Get());
+            }
+            Check(list->Close(), "could not close scene build");
+            if (placed || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            {
+                ID3D12CommandList* lists[] = { list.Get() };
+                queue->ExecuteCommandLists(1, lists);
+                Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
+            }
+            placedInstances = placed;
+            placedStorefronts = storefronts;
+            shared->BuiltInstances = placed;
+            shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
+            return newBottoms;
+        }
+    };
+}

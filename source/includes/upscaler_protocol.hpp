@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 17;
+    constexpr uint32_t Version = 27;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -81,18 +81,39 @@ namespace UpscalerProtocol
     // Present   DXGI_FORMAT_R16G16B16A16_FLOAT  the finished frame, sRGB encoded or scRGB with HDR output
     // Generated DXGI_FORMAT_R16G16B16A16_FLOAT  written by the frame generation
     // HudLess   DXGI_FORMAT_R16G16B16A16_FLOAT  Present before the HUD was drawn, which tells the HUD apart
+    // Optional ray-traced reflection textures at render size (ConfigureFlags::RayTracingReflections):
+    // RtNormal     DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_1_ packed world normals
+    // RtSpecular   DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_2_ specular intensity, gloss, AO
+    // RtReflection DXGI_FORMAT_R16G16B16A16_FLOAT written by the helper (HDR radiance, linear view depth)
+    // RtSsr        DXGI_FORMAT_R16G16B16A16_FLOAT half render size raw SSR trace (alpha = SSR hit confidence)
+    // RtGlassReflection DXGI_FORMAT_R16G16B16A16_FLOAT half render size (HDR radiance, linear glass depth; frame stamp at 0,0)
+    // RtGlassSceneColor DXGI_FORMAT_R16G16B16A16_FLOAT lit opaque scene used by the forward glass SSR shaders
     enum class Texture : uint32_t
     {
-        Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, Count
+        Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular,
+        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, Count
     };
 
     // The inputs the game copies every frame
     constexpr uint32_t InputCount = static_cast<uint32_t>(Texture::Output);
 
-    // The textures of the frame generation, the last ones
+    // The textures of the frame generation, the last ones before ray tracing
     constexpr bool IsFrameGenerationTexture(Texture texture)
     {
         return texture == Texture::Present || texture == Texture::Generated || texture == Texture::HudLess;
+    }
+
+    // Optional ray-tracing textures
+    constexpr bool IsRayTracingTexture(Texture texture)
+    {
+        return texture == Texture::RtNormal || texture == Texture::RtSpecular ||
+            texture == Texture::RtReflection || texture == Texture::RtSsr ||
+            texture == Texture::RtGlassReflection || texture == Texture::RtGlassSceneColor;
+    }
+
+    constexpr bool IsHalfRenderSize(Texture texture)
+    {
+        return texture == Texture::RtSsr || texture == Texture::RtGlassReflection;
     }
 
     // At the output size, the others at the render size
@@ -112,6 +133,9 @@ namespace UpscalerProtocol
         constexpr uint32_t AsyncGeneration = 1 << 6;  // Generate runs on a compute queue of the helper; cleared if it has none
         constexpr uint32_t HelperPresent = 1 << 7;    // the helper presents the frames, with the frame generation too; cleared if it can't
         constexpr uint32_t AmdPacing = 1 << 8;        // with HelperPresent and the frame generation, AMD's swap chain generates and paces the frames; cleared if it can't
+        constexpr uint32_t RayTracingSceneDebug = 1 << 9; // keep the scene active for logging without DXR reflections
+        constexpr uint32_t RayTracingReflections = 1 << 10; // DXR reflections traced during Evaluate into RtReflection
+        constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
     }
 
 #pragma pack(push, 8)
@@ -168,7 +192,6 @@ namespace UpscalerProtocol
         float CameraForward[3];
         uint64_t FrameId;             // +1 every frame, anything else resets the frame generation
         uint32_t HudLess;             // Generate of this frame comes with HudLess
-        uint32_t Reserved1;
 
         // Generate (WaitValue and SignalValue as for Evaluate)
         float MaxLuminance;           // nits, HDR output
@@ -201,7 +224,7 @@ namespace UpscalerProtocol
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(sizeof(Shared) == 4024, "The layout must be identical in the x86 and x64 builds");
+    static_assert(sizeof(Shared) == 4120, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

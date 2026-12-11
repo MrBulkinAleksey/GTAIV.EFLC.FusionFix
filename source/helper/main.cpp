@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <vector>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -38,6 +40,8 @@
 #include <dx12/ffx_api_framegeneration_dx12.h>
 
 #include "upscaler_protocol.hpp"
+#include "dxrscene.hpp"
+#include "dxrreflections.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace Protocol = UpscalerProtocol;
@@ -579,18 +583,17 @@ namespace
 
         // Both queues done with everything submitted so far: before what their work uses goes, the upscaler's and the
         // frame generation's contexts among it (a Generate the game dropped is waited for by nobody else)
-        void Flush()
+        bool Flush()
         {
             if (!localFence)
-                return;
+                return true;
+            bool done = true;
             for (auto& q : { direct.queue, compute.queue })
             {
-                if (q)
-                {
-                    q->Signal(localFence.Get(), ++localValue);
-                    WaitFence(localFence.Get(), localValue, 2000);
-                }
+                if (q && (FAILED(q->Signal(localFence.Get(), ++localValue)) || !WaitFence(localFence.Get(), localValue, 2000)))
+                    done = false;
             }
+            return done;
         }
 
         // What the upscaler and the frame generation read and write
@@ -611,7 +614,8 @@ namespace
                 auto resource = Texture(index);
                 if (!resource)
                     continue;
-                auto written = index == Protocol::Texture::Output || index == Protocol::Texture::Generated;
+                auto written = index == Protocol::Texture::Output || index == Protocol::Texture::Generated ||
+                    index == Protocol::Texture::RtReflection || index == Protocol::Texture::RtGlassReflection;
                 auto use = written ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 auto& barrier = barriers[count++];
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1864,6 +1868,9 @@ namespace
     {
         Connection connection;
         Device device;
+        std::unique_ptr<DxrScene::Scene> rayTracingScene;
+        DxrReflections::Pass<Device::Frames> rayTracingReflections;
+        bool rayTracingFailed = false;
         DLSS dlss;
         FSR fsr;
         Display display;
@@ -1873,6 +1880,7 @@ namespace
         uint32_t outputWidth = 0;
         uint32_t outputHeight = 0;
         uint32_t flags = 0;
+        bool logFirstDxrEvaluate = false;
 
         bool Duplicate(HANDLE source, uint64_t& target)
         {
@@ -1938,6 +1946,17 @@ namespace
             width = shared.Width;
             height = shared.Height;
             flags = shared.Flags;
+            const auto releaseUnusedRayTracing = [&]
+            {
+                if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
+                    rayTracingReflections.Release();
+                if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
+                {
+                    rayTracingScene.reset();
+                    rayTracingFailed = false;
+                }
+            };
+            releaseUnusedRayTracing();
             outputWidth = shared.OutputWidth ? shared.OutputWidth : width;
             outputHeight = shared.OutputHeight ? shared.OutputHeight : height;
             Log("Configure %s at %ux%u -> %ux%u%s", shared.ConfigureBackend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height,
@@ -1959,7 +1978,35 @@ namespace
                 connection.Message("Shared textures could not be created");
                 return false;
             }
-
+            if (flags & Protocol::ConfigureFlags::RayTracingReflections)
+            {
+                const uint32_t ssrW = (std::max)(width / 2, 1u);
+                const uint32_t ssrH = (std::max)(height / 2, 1u);
+                if (!device.CreateTexture(T::RtNormal, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
+                    !device.CreateTexture(T::RtSpecular, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
+                    !device.CreateTexture(T::RtReflection, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
+                    !device.CreateTexture(T::RtSsr, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                {
+                    Log("DXR reflection shared textures could not be created at %ux%u", width, height);
+                    device.ReleaseTexture(T::RtNormal);
+                    device.ReleaseTexture(T::RtSpecular);
+                    device.ReleaseTexture(T::RtReflection);
+                    device.ReleaseTexture(T::RtSsr);
+                    flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
+                    shared.Flags = flags;
+                    releaseUnusedRayTracing();
+                }
+                else if (!device.CreateTexture(T::RtGlassReflection, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
+                {
+                    device.ReleaseTexture(T::RtGlassReflection);
+                    Log("DXR storefront reflection texture could not be created at %ux%u", ssrW, ssrH);
+                }
+                else if (!device.CreateTexture(T::RtGlassSceneColor, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                {
+                    device.ReleaseTexture(T::RtGlassSceneColor);
+                    Log("DXR storefront scene colour texture could not be created at %ux%u", width, height);
+                }
+            }
             bool created = false;
             if (shared.ConfigureBackend == Protocol::Backend::DLSS && dlss.available)
             {
@@ -2083,6 +2130,7 @@ namespace
                 return false;
 
             backend = shared.ConfigureBackend;
+            logFirstDxrEvaluate = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
             device.asyncGeneration = fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
             connection.Message("%s ready at %ux%u -> %ux%u%s%s", backend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height, outputWidth, outputHeight,
                 !fsr.HasFrameGeneration() ? "" : (flags & Protocol::ConfigureFlags::EightBitFrames) ? ", with frame generation (8-bit frames" : ", with frame generation (16-bit frames",
@@ -2090,11 +2138,31 @@ namespace
             return true;
         }
 
+        void ReleaseFailedRayTracing()
+        {
+            rayTracingFailed = true;
+            if (device.Flush())
+            {
+                rayTracingReflections.Release();
+                rayTracingScene.reset();
+            }
+        }
+
         bool Evaluate()
         {
             auto& shared = *connection.shared;
             if (backend == Protocol::Backend::None || (!device.cpuSync && (!device.inputFence || !device.outputFence)))
                 return false;
+
+            const auto evaluateStart = logFirstDxrEvaluate ? GetTickCount64() : 0;
+            if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
+            {
+                if (!rayTracingScene)
+                    rayTracingScene = std::make_unique<DxrScene::Scene>();
+                rayTracingScene->Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log);
+                if (rayTracingScene->Unavailable())
+                    ReleaseFailedRayTracing();
+            }
 
             FrameParams frame;
             frame.width = width;
@@ -2123,9 +2191,39 @@ namespace
             frame.hudLess = shared.HudLess != 0;
 
             using T = Protocol::Texture;
+            const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
+                rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
+                device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
+            const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections;
+            const auto beginFrameStart = logDxrEvaluate ? GetTickCount64() : 0;
+            bool wroteGlass = false;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
+            const auto reflectionsStart = logDxrEvaluate ? GetTickCount64() : 0;
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
+            if (runRtReflections)
+            {
+                device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
+                const auto* rtFrame = rayTracingScene->Frame();
+                const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
+                    rayTracingScene->HasStorefronts();
+                auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
+                auto glassColor = glass && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor)
+                    ? device.Texture(T::RtGlassSceneColor) : nullptr;
+                if (glass)
+                    device.Transition(cmd, true, { T::RtGlassReflection });
+                if (glassColor)
+                    device.Transition(cmd, true, { T::RtGlassSceneColor });
+                wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
+                    device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, width, height, Log);
+                if (glassColor)
+                    device.Transition(cmd, false, { T::RtGlassSceneColor });
+                if (glass)
+                    device.Transition(cmd, false, { T::RtGlassReflection });
+                device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
+            }
             device.Stamp(cmd);
+            const auto upscalerStart = logDxrEvaluate ? GetTickCount64() : 0;
             bool evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
@@ -2146,14 +2244,34 @@ namespace
             device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
 
             if (device.wine)
+            {
                 device.CopyFromUav(cmd, T::Output);
+                if (runRtReflections)
+                    device.CopyFromUav(cmd, T::RtReflection);
+                if (wroteGlass)
+                    device.CopyFromUav(cmd, T::RtGlassReflection);
+            }
 
+            const auto submitStart = logDxrEvaluate ? GetTickCount64() : 0;
             // Answered once the output is in the shared texture
             if (device.cpuSync)
-                return device.SubmitFrameAndWait() && evaluated;
-
-            // The fence always advances, so the game can rely on the values it waits for
-            device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
+                evaluated = device.SubmitFrameAndWait() && evaluated;
+            else
+                // The fence always advances, so the game can rely on the values it waits for
+                device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
+            if (logDxrEvaluate)
+            {
+                logFirstDxrEvaluate = false;
+                const auto end = GetTickCount64();
+                Log("DXR first Evaluate frame %llu: %llu ms total (scene %llu, begin frame %llu, reflections %llu, upscaler %llu, submit%s %llu)",
+                    frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
+                    upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
+            }
+            if (runRtReflections && rayTracingReflections.Failed())
+            {
+                rayTracingScene->MarkFailed();
+                ReleaseFailedRayTracing();
+            }
             return evaluated;
         }
 

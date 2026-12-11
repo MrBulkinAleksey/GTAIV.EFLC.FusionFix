@@ -9,6 +9,7 @@ texture MotionTex2D;
 texture AlbedoTex2D, AlbedoLinearTex2D, GIPrevTex2D;
 texture SceneTex2D, SkinIDTex2D, SkinLightTex2D;
 texture ContactInTex2D, ContactHistTex2D;
+texture RayReflectionsTex2D;
 
 sampler2D DepthTex
 {
@@ -223,6 +224,17 @@ sampler2D SurfaceTex
     MagFilter = LINEAR;
 };
 
+// Last frame's DXR reflection radiance (.rgb) and linear view depth (.a), at render size.
+sampler2D RayReflectionsTex
+{
+    Texture = <RayReflectionsTex2D>;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    MinFilter = POINT;
+    MagFilter = POINT;
+    MipFilter = NONE;
+};
+
 uniform float2 vec2InvViewportSize;
 uniform float fNearPlane;
 uniform float fFarDivNear;
@@ -263,6 +275,8 @@ uniform float fPassThinObjects;   // 1 lets a ray that went far behind an object
 uniform float fStepsPerPixel;     // march steps per pixel of a ray on this pass's target, 1 / SSRStepPixels
 uniform float fMarchFullDepth;    // 1 marches through the full size depth instead of MarchDepthTex (SSRMarchFullDepth, temporary, to compare)
 uniform float fStepJitter;        // 1 shifts each pixel's steps by up to one step (set per pass: SSR and contact shadows each have their own switch)
+uniform float fUseRayReflections; // 1 when RayReflectionsTex holds last frame's DXR reflections
+uniform float2 vec2RayReflectionInvSize; // 1 / render size of RayReflectionsTex
 uniform float2 vec2NoiseOffset;   // pixels, moves where PixelJitter is read every frame while the passes accumulate (FrameHistory::NoiseOffset), 0 otherwise
 uniform float fTowardCamera;      // 0..1, how far reflections pointing back at the camera reach
 uniform float fReflectionBlur;    // blur radius in pixels a reflection reaches at fMaxDistance, 0 keeps it sharp
@@ -1024,21 +1038,143 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return float4((own.rgb * own.a + sum / sumW * (a - own.a)) / a, a);
 }
 
-// The reflection from SSRTrace_PS's hit in SSRResultTex, SSRFallback_PS's guess in
-// SSRFallbackTex filling in where the ray found next to nothing (premultiplied).
+// Reprojects last frame's DXR reflection result (RayReflectionsTex: HDR rgb, linear view depth in .a)
+// with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
+float4 SampleRayReflections(float2 uv, float2 vPos)
+{
+    float z = LinearDepth(uv);
+    float3 C = ReconstructViewPos(vPos, z);
+    float4 old = C.x * vec4ViewToPrevClip[0]
+               + C.y * vec4ViewToPrevClip[1]
+               + C.z * vec4ViewToPrevClip[2]
+               +       vec4ViewToPrevClip[3];
+    if (old.w <= 0.01)
+        return 0.0;
+
+    bool checkDepth = true;
+    float2 source = TemporalHistoryUV(uv, C, checkDepth);
+    float3 raySum = 0.0;
+    float hitWeight = 0.0;
+    float coveredWeight = 0.0;
+    float2 invSize = vec2RayReflectionInvSize;
+    float2 maxTexel = (1.0 / invSize) - 1.0;
+
+    if (all(source > 0.0) && all(source < 1.0))
+    {
+        float2 oldQ = max(0.0, source / invSize - 0.5);
+        float2 oldBase = floor(oldQ);
+        float2 oldF = frac(oldQ);
+        float tol = max(0.08, old.w * 0.025);
+        static const float2 corners[4] =
+        {
+            float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 1.0)
+        };
+        [unroll]
+        for (int j = 0; j < 4; ++j)
+        {
+            float2 corner = corners[j];
+            float2 tap = min(oldBase + corner, maxTexel);
+            float4 s = tex2Dlod(RayReflectionsTex, float4((tap + 0.5) * invSize, 0, 0));
+            float sDepth = abs(s.a);
+            float2 w = lerp(1.0 - oldF, oldF, corner);
+            float dw = checkDepth ? saturate(1.0 - abs(sDepth - old.w) / tol) : 1.0;
+            float weight = sDepth > 0.0 ? w.x * w.y * dw : 0.0;
+            if (s.a > 0.0)
+            {
+                raySum += s.rgb * weight;
+                hitWeight += weight;
+            }
+            coveredWeight += weight;
+        }
+    }
+
+    // Disocclusion fallback: search expanding rings for nearest valid DXR texels at matching depth.
+    if (coveredWeight <= 0.0)
+    {
+        float2 centre = clamp(source, invSize, 1.0 - invSize);
+        static const float2 dirs[8] =
+        {
+            float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0),
+            float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)
+        };
+        float3 anySum = 0.0;
+        float anyCount = 0.0;
+        float radius = 4.0;
+        [loop]
+        for (int ring = 1; ring <= 6 && coveredWeight <= 0.0; ++ring)
+        {
+            float tol = max(0.15, old.w * 0.04 * (float)ring);
+            [unroll]
+            for (int k = 0; k < 8; ++k)
+            {
+                float2 tapUV = centre + dirs[k] * radius * invSize;
+                if (any(tapUV <= 0.0) || any(tapUV >= 1.0))
+                    continue;
+                float4 s = tex2Dlod(RayReflectionsTex, float4(tapUV, 0, 0));
+                float sDepth = abs(s.a);
+                if (sDepth <= 0.0)
+                    continue;
+                float w = saturate(1.0 - abs(sDepth - old.w) / tol);
+                if (s.a > 0.0)
+                {
+                    raySum += s.rgb * w;
+                    hitWeight += w;
+                    anySum += s.rgb;
+                    anyCount += 1.0;
+                }
+                coveredWeight += w;
+            }
+            radius *= 2.0;
+        }
+        if (coveredWeight <= 0.0 && anyCount > 0.0)
+        {
+            raySum = (anySum / anyCount) * 0.6;
+            hitWeight = 1.0;
+            coveredWeight = 1.0;
+        }
+    }
+    return coveredWeight > 0.0 && hitWeight > 0.0
+        ? float4(raySum / hitWeight, saturate(hitWeight / coveredWeight))
+        : 0.0;
+}
+
+// The reflection from SSRTrace_PS's hit in SSRResultTex, DXR reflections in RayReflectionsTex
+// (SSR first, DXR fills misses), or SSRFallback_PS's guess in SSRFallbackTex (premultiplied).
 float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 hit = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (NoSurface(hit))
+    if (fUseRayReflections <= 0.5 && NoSurface(hit))
         return 0.0;
     float wetOnly;
     float surfaceWeight = SSRSurfaceWeight(uv, wetOnly);
 
     if (fDebugMode > 2.5 && fDebugMode < 3.5)
         return hit;
-    float4 r = hit;
+    float4 r = NoSurface(hit) ? 0.0 : hit;
+    float dxrCovered = 0.0;
     [branch]
-    if (max(fFallback, fNeighbourFill) > 0.0 && r.a < 1.0)
+    if (fUseRayReflections > 0.5 && r.a < 1.0)
+    {
+        float4 dxr = SampleRayReflections(uv, vPos);
+        if (dxr.a > 0.0)
+        {
+            // Rough-surface HDR peak rolloff so bright off-screen highlights stay natural on rough surfaces
+            float gloss = tex2Dlod(SpecularTex, float4(uv, 0, 0)).g;
+            float roughness = saturate(1.0 - gloss);
+            float peak = max(dxr.r, max(dxr.g, dxr.b));
+            float rolled = peak / (1.0 + peak * 0.35);
+            dxr.rgb *= lerp(1.0, rolled / max(peak, 1e-4), smoothstep(0.50, 0.72, roughness));
+            dxr.rgb = min(dxr.rgb, HISTORY_CLAMP);
+
+            float fill = dxr.a * (1.0 - r.a);
+            float a = r.a + fill;
+            r.rgb = a > 1e-4 ? (r.rgb * r.a + dxr.rgb * fill) / a : 0.0;
+            r.a = a;
+            dxrCovered = dxr.a;
+        }
+    }
+    [branch]
+    if (fUseRayReflections <= 0.5 && dxrCovered <= 0.01 && max(fFallback, fNeighbourFill) > 0.0 && r.a < 1.0)
     {
         float4 fallback = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
         float fill = fallback.a * (1.0 - r.a) * saturate(1.0 - r.a / kFallbackBelow);
@@ -1060,7 +1196,8 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         if (fmod(id, 8.0) == 2.0)
             r.rgb *= fVehicleScale;
     }
-    return float4(r.rgb, saturate(r.a * surfaceWeight * fIntensity));
+    r.rgb *= max(fIntensity, 1.0);
+    return float4(r.rgb, saturate(r.a * surfaceWeight * min(fIntensity, 1.0)));
 }
 
 // One grid of the rain's rings on open water, as water_rain_rings.patch draws them in the game's
@@ -1493,6 +1630,11 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 current = TemporalPremultiply(tex2Dlod(SSRResultTex, float4(uv, 0, 0)));
     if (fTemporalBlend <= 0.0)
         return GIHistoryDebug() ? float4(1.0, 0.0, 1.0, 1.0) : TemporalResult(current);
+    // Where SSR missed (hitDist <= 0) while DXR reflections are active, the pixel was filled by DXR, which
+    // already ran mirror-image temporal reprojection and filtering in the helper: pass it straight through
+    // instead of smearing it with surface-reprojected history.
+    if (fTemporalAnySurface <= 0.0 && fUseRayReflections > 0.5 && tex2Dlod(SSRHitDistTex, float4(uv, 0, 0)).r <= 0.0)
+        return TemporalResult(current);
 
     float4 m1 = current, m2 = current * current;
     [unroll]

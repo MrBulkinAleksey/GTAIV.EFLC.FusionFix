@@ -300,6 +300,13 @@ public:
     IDirect3DSurface9* SSRSurf = nullptr;
     rage::grcRenderTargetPC* SSRHistoryTex = nullptr;
     IDirect3DSurface9* SSRHistorySurf = nullptr;
+    rage::grcRenderTargetPC* RTReflectionTex = nullptr;
+    IDirect3DSurface9* RTReflectionSurf = nullptr;
+    bool bRTReflectionValid = false;
+    uint32_t nRTReflectionFrame = 0;
+    rage::grcRenderTargetPC* RTGlassReflectionTex = nullptr;
+    uint32_t nRTGlassReflectionFrame = 0;
+    bool bRTGlassBound = false;
     bool bSSRValidThisFrame = false;
     D3DXVECTOR4 SSRReprojRows[4] = {};
     bool bSSRReprojValid = false;
@@ -346,11 +353,13 @@ public:
         D3DXHANDLE SceneTex2D, SkinIDTex2D, SkinLightTex2D, vec4SkinStep, fSkinStrength;
         D3DXHANDLE techSkinLight, techSkinScatter, techSkinScatterFinal, techSkinDebug;
         D3DXHANDLE techGIContactDenoise, techGIContactTemporal, techGIContactUpsample, ContactInTex2D, ContactHistTex2D, fContactBlend;
+        D3DXHANDLE RayReflectionsTex2D, fUseRayReflections, vec2RayReflectionInvSize;
     } SSREffectHandles = {};
 
     // PREF_SSR: 0 off, 1 half resolution, 2 full resolution.
     static bool SSREnabled() { static auto p = FusionFixSettings.GetRef("PREF_SSR"); return p && p->get() != 0; }
     static bool SSRHalfRes() { static auto p = FusionFixSettings.GetRef("PREF_SSR"); return p && p->get() == 1; }
+    static bool RTReflectionsEnabled() { static auto p = FusionFixSettings.GetRef("PREF_RT_REFLECTIONS"); return p && p->get() != 0; }
     // SSR debug view from the graphics menu (PREF_SSR_DEBUG), see SSRDebug_PS in SSR.fx.
     // Built after the SSR pass and shown over the finished frame.
     // Contact shadows (ContactShadows_PS in SSR.fx), bound to s9 for deferred_lighting
@@ -842,6 +851,13 @@ public:
     // lit by came out mirrored across the sky. And the directions the clouds were last lit from.
     float CloudLightDir[3] = {};
     uint32_t nCloudLightFrame = 0;
+    // The game's own deferred_lighting globals (c18 gDirectionalColour, c37 gLightAmbient0, c38 gLightAmbient1)
+    // captured in BindLightingInputs so DXR reflections match the HDR brightness of SSR day and night.
+    float GameDirLightColor[3] = {};
+    float GameDirLightIntensity = 0.0f;
+    float GameAmbient0[3] = {};
+    float GameAmbient1[3] = {};
+    uint32_t nGameLightsFrame = 0;
     float CloudLastSkySun[3] = {}, CloudLastUsedSun[3] = {};
     // Which horizontal axes of the sky's directions run opposite to the world's, learnt by day from
     // the sun against the game's light, and put on the moon at night: the sky's MoonPosition goes
@@ -1119,6 +1135,7 @@ public:
     rage::grcRenderTargetPC* SSRDebugTex = nullptr;
     IDirect3DSurface9* SSRDebugSurf = nullptr;
     bool bSSRDebugValid = false;
+    bool bSSRTraceHalfValid = false; // SSRTraceTex[1] holds this frame's raw half-res SSR trace for DXR ray skipping
 
     // Car glass reflections (shaders/patches/vehicle_glass_reflections.patch). Glass is drawn
     // after lighting and is not in the depth buffer, so the SSR buffer cannot reach it; the
@@ -1179,9 +1196,13 @@ public:
     float fSSRMaxDistance = 24.0f;
     float fSSRThickness = 0.3f;
     float fSSREdgeFade = 0.1f;
-    float fSSRIntensity = 1.0f;
+    float fSSRIntensity = 1.35f;
     float fSSRGlossBoost = 2.0f;
     float fSSRGlossCutoff = 0.5f;
+    bool bRTReflectionsFast = true;
+    float fRTReflectionsFullRoughness = 0.28f;
+    float fRTReflectionsRadius = 300.0f;
+    float fRTGlassBlend = 0.25f;
     // SSRWetGround: while it rains, SSR on ground facing up that is under the
     // gloss cutoff, drawn this many times brighter (fWetGroundBoost in SSR.fx); 0 turns it off. The
     // wet ground pass gives only puddles water's specular: its film keeps about dry asphalt's (0.08),
@@ -1753,6 +1774,9 @@ public:
                 h.fGIMaxBrightness = SSREffect->GetParameterByName(nullptr, "fGIMaxBrightness");
                 h.techGIUpsample = SSREffect->GetTechniqueByName("GIUpsample");
                 h.techGIContactDenoise = SSREffect->GetTechniqueByName("GIContactDenoise");
+                h.RayReflectionsTex2D = SSREffect->GetParameterByName(nullptr, "RayReflectionsTex2D");
+                h.fUseRayReflections = SSREffect->GetParameterByName(nullptr, "fUseRayReflections");
+                h.vec2RayReflectionInvSize = SSREffect->GetParameterByName(nullptr, "vec2RayReflectionInvSize");
                 h.techGIContactTemporal = SSREffect->GetTechniqueByName("GIContactTemporal");
                 h.techGIContactUpsample = SSREffect->GetTechniqueByName("GIContactUpsample");
                 h.ContactInTex2D = SSREffect->GetParameterByName(nullptr, "ContactInTex2D");
@@ -2086,7 +2110,7 @@ public:
             IniFloat("LIGHTING", "GGXSun", &PostFxResource::fLightsGGXSun, 1.0f, 0.0f, 4.0f),
             IniFloat("LIGHTING", "GGXEnvironment", &PostFxResource::fLightsGGXEnvironment, 1.0f, 0.0f, 1.0f),
             IniFloat("LIGHTING", "GGXMax", &PostFxResource::fLightsGGXMax, 2.0f, 0.1f, 16.0f),
-            IniFloat("REFLECTIONS", "SSRIntensity", &PostFxResource::fSSRIntensity, 1.0f, 0.0f, 1.0f),
+            IniFloat("REFLECTIONS", "SSRIntensity", &PostFxResource::fSSRIntensity, 1.35f, 0.0f, 2.5f),
             IniFloat("REFLECTIONS", "SSRWetGround", &PostFxResource::fSSRWetGround, 1.5f, 0.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRStepPixels", &PostFxResource::fSSRStepPixels, 2.0f, 1.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRSmoothing", &PostFxResource::fSSRDenoiseRadius, 2.0f, 0.0f, 8.0f),
@@ -2153,6 +2177,10 @@ public:
             IniFloat("REFLECTIONS", "SSREdgeFade", &PostFxResource::fSSREdgeFade, 0.1f, 0.001f, 0.5f),
             IniFloat("REFLECTIONS", "SSRGlossBoost", &PostFxResource::fSSRGlossBoost, 2.0f, 0.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRGlossCutoff", &PostFxResource::fSSRGlossCutoff, 0.5f, 0.0f, 1.0f),
+            IniFlag("REFLECTIONS", "RayTracedReflectionsFast", &PostFxResource::bRTReflectionsFast, 1),
+            IniFloat("REFLECTIONS", "RayTracedReflectionsFullRoughness", &PostFxResource::fRTReflectionsFullRoughness, 0.28f, 0.05f, 1.0f),
+            IniFloat("REFLECTIONS", "RayTracedReflectionsRadius", &PostFxResource::fRTReflectionsRadius, 200.0f, 25.0f, 600.0f),
+            IniFloat("REFLECTIONS", "RayTracedGlassBlend", &PostFxResource::fRTGlassBlend, 0.25f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterIntensity", &PostFxResource::fSSRWaterIntensity, 1.0f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterBlur", &PostFxResource::fSSRWaterBlur, 3.0f, 0.0f, 32.0f),
             IniFloat("REFLECTIONS", "SSRWaterRipple", &PostFxResource::fSSRWaterNormalStrength, 1.0f, 0.0f, 4.0f),

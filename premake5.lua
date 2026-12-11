@@ -299,10 +299,11 @@ project "GTAIV.EFLC.FusionFix.Helper"
    -- Must not overwrite the plugin's GTAIV.EFLC.FusionFix.pdb in the same folder
    symbolspath "$(OutDir)GTAIV.EFLC.FusionFix.Helper.pdb"
 
-   files { "source/helper/*.cpp" }
-   files { "source/includes/upscaler_protocol.hpp" }
+   files { "source/helper/*.cpp", "source/helper/*.hpp" }
+   files { "source/includes/upscaler_protocol.hpp", "source/includes/raytracing_scene_protocol.hpp" }
    files { "source/resources/Versioninfo.rc" }
 
+   includedirs { "build" }
    includedirs { "source/includes" }
    includedirs { "external/dlss/include" }
    includedirs { "external/fidelityfx/api/include" }
@@ -310,6 +311,15 @@ project "GTAIV.EFLC.FusionFix.Helper"
    includedirs { "external/fidelityfx/framegeneration/include" }
    libdirs { "external/dlss/lib/Windows_x86_64/x64" }
    links { "d3d12", "dxgi", "shell32", "nvsdk_ngx_s" }
+
+   prebuildcommands {
+      "set \"DXC=dxc.exe\" & for /d %%d in (\"$(WindowsSdkDir)bin\\10.*\") do if exist \"%%~fd\\x64\\dxc.exe\" set \"DXC=%%~fd\\x64\\dxc.exe\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E Trace -O3 -WX -Vn DxrTraceShader -Fh \"../build/dxr_Trace.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E FillReflection -O3 -WX -Vn DxrFillReflectionShader -Fh \"../build/dxr_FillReflection.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E Temporal -O3 -WX -Vn DxrTemporalShader -Fh \"../build/dxr_Temporal.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E Filter -O3 -WX -Vn DxrFilterShader -Fh \"../build/dxr_Filter.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E TraceGlass -O3 -WX -Vn DxrTraceGlassShader -Fh \"../build/dxr_TraceGlass.h\" \"../source/helper/dxrreflections.hlsl\"",
+   }
 
    local gamedir = envdir("GTAIV_DIR")
    if gamedir then
