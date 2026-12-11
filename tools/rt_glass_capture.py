@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize a Frame Capture rt-glass.raw and write its positive-depth mask as PNG."""
+"""Summarize a Frame Capture DXR reflection and write its depth mask as PNG."""
 
 import argparse
 import math
@@ -15,9 +15,11 @@ def png_chunk(kind, data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture", type=Path, help="FrameCapture.*.rt-glass.raw")
+    parser.add_argument("capture", type=Path, help="FrameCapture.*.rt-glass.raw or *.rt-reflection.raw")
+    parser.add_argument("--kind", choices=("glass", "world"), help="texture kind (default: infer from file name)")
     parser.add_argument("--mask", type=Path, help="output mask PNG (default: alongside capture)")
     args = parser.parse_args()
+    kind = args.kind or ("world" if args.capture.name.endswith(".rt-reflection.raw") else "glass")
     data = args.capture.read_bytes()
     if len(data) < 22 or data[:6] != b"FFRAW1":
         parser.error("not an FFRAW1 capture")
@@ -27,6 +29,7 @@ def main():
 
     rows = bytearray()
     covered = 0
+    no_hit = 0
     rgb_sum = [0.0, 0.0, 0.0]
     nonfinite = 0
     stamp = None
@@ -34,7 +37,7 @@ def main():
         rows.append(0)  # PNG filter: none
         for x in range(width):
             rgba = struct.unpack_from("<4e", data, 22 + (y * width + x) * 8)
-            if x == 0 and y == 0:
+            if kind == "glass" and x == 0 and y == 0:
                 stamp = rgba
                 rows.append(0)  # the helper reserves this pixel for the frame stamp
                 continue
@@ -42,7 +45,9 @@ def main():
             if not valid:
                 nonfinite += 1
             hit = valid and rgba[3] > 0.0
-            rows.append(255 if hit else 0)
+            missed = kind == "world" and valid and rgba[3] < 0.0
+            rows.append(255 if hit else 128 if missed else 0)
+            no_hit += missed
             if hit:
                 covered += 1
                 for channel in range(3):
@@ -52,9 +57,12 @@ def main():
     header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     mask.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) +
                      png_chunk(b"IDAT", zlib.compress(bytes(rows))) + png_chunk(b"IEND", b""))
-    total = width * height - 1
-    print(f"{width}x{height}, frame stamp {stamp}")
+    total = width * height - (kind == "glass")
+    print(f"{kind} reflection {width}x{height}" + (f", frame stamp {stamp}" if stamp is not None else ""))
     print(f"reflected hits (positive depth): {covered}/{total} ({100 * covered / total if total else 0:.2f}%), non-finite: {nonfinite}")
+    if kind == "world":
+        print(f"no retained hit (negative depth): {no_hit}; untraced/empty pixels: {total - covered - no_hit - nonfinite}")
+        print("mask: white = hit, grey = no retained hit, black = empty or non-finite")
     if covered:
         print("mean RGB at positive-depth pixels:", *(f"{v / covered:.5g}" for v in rgb_sum))
     print(f"mask: {mask}")
