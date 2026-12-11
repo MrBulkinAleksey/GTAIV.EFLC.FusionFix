@@ -46,7 +46,8 @@ namespace DxrReflections
         uint32_t flags;
         uint32_t lightCount;
         float storefrontRange;
-        uint32_t reserved[2];
+        float nightEmission;
+        uint32_t reserved;
         Protocol::Light lights[Protocol::MaxLights];
     };
     static_assert(offsetof(Constants, lights) == 336);
@@ -172,6 +173,8 @@ namespace DxrReflections
                 cb.nearClip = frame->NearClip;
                 cb.farClip = frame->FarClip;
                 cb.flags = frame->Flags;
+                if (scene.HasEmissive())
+                    cb.flags |= Protocol::ReflectionFlags::HasEmissive;
                 if (!hasHistory)
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 if (!ssr)
@@ -180,6 +183,7 @@ namespace DxrReflections
                     cb.flags &= ~Protocol::ReflectionFlags::HasGlassSceneColor;
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 cb.storefrontRange = Protocol::StorefrontRange;
+                cb.nightEmission = frame->NightEmission;
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));

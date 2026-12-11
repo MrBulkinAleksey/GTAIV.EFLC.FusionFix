@@ -23,10 +23,10 @@ namespace DxrScene
 
     struct InstanceMeta
     {
-        uint32_t triangleOffset; // index into surfaceNormals (1 uint32/tri) and surfaceUvs (3 uint32/tri)
+        uint32_t triangleOffset; // index into surfaceNormals (1 uint32/tri) and surfaceUvs (6 uint32/tri)
         uint32_t albedoAndFlags; // low 24 bits: 0xBBGGRR average tint, high 8 bits: Protocol::InstanceFlags
         uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
-        uint32_t meshSlot;       // stable 32-bit mesh hash for radiance cache keys
+        uint32_t meshSlot;       // stable mesh hash, or emissive multiplier as float bits
     };
     static_assert(sizeof(InstanceMeta) == 16);
 
@@ -95,8 +95,8 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
-                    log("DXR scene: %u/%u placed instances (%u storefronts), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
-                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, shared->ResidentMeshes, built, rejectedMeshes,
+                    log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
+                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, shared->ResidentMeshes, built, rejectedMeshes,
                         residentTextures, residentTextureBytes / 1048576.0, texturePoolBytes / 1048576.0,
                         residentBytes / 1048576.0, blasBudgetMiB, residentStorefrontBytes / 1048576.0, shared->SkippedByBudget);
                 }
@@ -127,10 +127,11 @@ namespace DxrScene
         ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
         uint32_t SurfaceNormalWords() const { return normalWords; }
         ID3D12Resource* SurfaceUvs() const { return uvBuffer.Get(); }
-        uint32_t SurfaceUvWords() const { return normalWords * 3; }
+        uint32_t SurfaceUvWords() const { return normalWords * 6; }
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
         uint32_t PlacedInstances() const { return placedInstances; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
+        bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
         const Protocol::FrameData* Frame() const
@@ -144,10 +145,11 @@ namespace DxrScene
             ComPtr<ID3D12Resource> result;
             uint64_t bytes;
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
-            std::vector<uint32_t> uvs;     // 3 packed half2 uint32 per triangle
+            std::vector<uint32_t> uvs;     // 3 packed half2 UVs and 3 packed RGBA8 colors per triangle
             uint32_t triangleOffset = 0;
             bool dynamic = false;
             bool cutout = false;
+            bool emissive = false;
             bool storefront = false;
             uint32_t vertices = 0;
             uint32_t indices = 0;
@@ -172,6 +174,7 @@ namespace DxrScene
         uint32_t sceneEpoch = 0;
         uint32_t placedInstances = 0;
         uint32_t placedStorefronts = 0;
+        uint32_t placedEmissive = 0;
         uint32_t rejectedMeshes = 0;
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
@@ -361,12 +364,15 @@ namespace DxrScene
             const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
             const auto indexBytes = uint64_t(mesh.Indices) * sizeof(uint32_t);
             const bool hasUvs = (mesh.Flags & Protocol::GeometryFlags::HasUvs) != 0;
+            const bool hasColors = (mesh.Flags & Protocol::GeometryFlags::HasColors) != 0;
             const bool cutout = (mesh.Flags & Protocol::GeometryFlags::Cutout) != 0;
+            const bool emissive = (mesh.Flags & Protocol::GeometryFlags::Emissive) != 0;
             const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
             const bool storefront = (mesh.Flags & Protocol::GeometryFlags::Storefront) != 0;
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
             geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-            geometry.Flags = cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            geometry.Flags = emissive ? D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION :
+                cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
             geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
             geometry.Triangles.VertexCount = mesh.Vertices;
             geometry.Triangles.VertexBuffer.StrideInBytes = PositionSize;
@@ -406,9 +412,11 @@ namespace DxrScene
             const auto* verts = reinterpret_cast<const float*>(data);
             const auto* idx = reinterpret_cast<const uint32_t*>(data + vertexBytes);
             const auto* vertUvs = hasUvs ? reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes) : nullptr;
+            const auto* vertColors = hasColors ? reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes +
+                (hasUvs ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0)) : nullptr;
             const uint32_t triCount = mesh.Indices / 3;
             std::vector<uint32_t> normals(triCount);
-            std::vector<uint32_t> uvs(size_t(triCount) * 3, 0u);
+            std::vector<uint32_t> uvs(size_t(triCount) * 6, 0u);
             for (uint32_t t = 0; t < triCount; ++t)
             {
                 const uint32_t i0 = idx[t * 3 + 0];
@@ -424,10 +432,13 @@ namespace DxrScene
                     normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
                     if (vertUvs)
                     {
-                        uvs[t * 3 + 0] = vertUvs[i0];
-                        uvs[t * 3 + 1] = vertUvs[i1];
-                        uvs[t * 3 + 2] = vertUvs[i2];
+                        uvs[t * 6 + 0] = vertUvs[i0];
+                        uvs[t * 6 + 1] = vertUvs[i1];
+                        uvs[t * 6 + 2] = vertUvs[i2];
                     }
+                    uvs[t * 6 + 3] = vertColors ? vertColors[i0] : 0xffffffffu;
+                    uvs[t * 6 + 4] = vertColors ? vertColors[i1] : 0xffffffffu;
+                    uvs[t * 6 + 5] = vertColors ? vertColors[i2] : 0xffffffffu;
                 }
                 else
                 {
@@ -483,6 +494,7 @@ namespace DxrScene
             entry.uvs = std::move(uvs);
             entry.dynamic = dynamic;
             entry.cutout = cutout;
+            entry.emissive = emissive;
             entry.storefront = storefront;
             entry.vertices = mesh.Vertices;
             entry.indices = mesh.Indices;
@@ -527,7 +539,8 @@ namespace DxrScene
 
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
             geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-            geometry.Flags = bottom.cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            geometry.Flags = bottom.emissive ? D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION :
+                bottom.cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
             geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
             geometry.Triangles.VertexCount = bottom.vertices;
             geometry.Triangles.VertexBuffer.StartAddress = bottom.vertexBuffer->GetGPUVirtualAddress();
@@ -575,7 +588,7 @@ namespace DxrScene
             bottoms.clear();
             staging.clear();
             residentBytes = residentStorefrontBytes = 0;
-            placedInstances = placedStorefronts = 0;
+            placedInstances = placedStorefronts = placedEmissive = 0;
             textureSizes.fill(0);
             residentTextures = 0;
             residentTextureBytes = 0;
@@ -614,7 +627,9 @@ namespace DxrScene
                     const uint64_t uvBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasUvs))
                         ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
                     const uint64_t indexBytes = isVertexUpdate ? 0 : uint64_t(mesh.Indices) * sizeof(uint32_t);
-                    const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes;
+                    const uint64_t colorBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasColors))
+                        ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
+                    const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes + colorBytes;
                     if (!mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
                         throw std::runtime_error("invalid scene mesh counts");
                     if (isVertexUpdate)
@@ -715,7 +730,9 @@ namespace DxrScene
                 const uint64_t uvBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasUvs))
                     ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
                 const uint64_t indexBytes = isVertexUpdate ? 0 : uint64_t(mesh.Indices) * sizeof(uint32_t);
-                const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes;
+                const uint64_t colorBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasColors))
+                    ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
+                const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes + colorBytes;
                 if (isVertexUpdate)
                 {
                     if (dynMapped)
@@ -772,12 +789,12 @@ namespace DxrScene
                     normalCapacityBytes = (std::max)(neededNormBytes, normalCapacityBytes * 2);
                     normalCapacityBytes = (normalCapacityBytes + 65535) & ~uint64_t(65535);
                     normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-                    uvBuffer = Buffer(normalCapacityBytes * 3, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                    uvBuffer = Buffer(normalCapacityBytes * 6, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
                 }
                 if (totalTris > 0)
                 {
                     auto uploadNormals = Buffer(neededNormBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                    auto uploadUvs = Buffer(neededNormBytes * 3, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    auto uploadUvs = Buffer(neededNormBytes * 6, true, D3D12_RESOURCE_STATE_GENERIC_READ);
                     void* nMapped = nullptr;
                     void* uMapped = nullptr;
                     const D3D12_RANGE noRead{ 0, 0 };
@@ -790,7 +807,7 @@ namespace DxrScene
                         if (!bottom.normals.empty())
                         {
                             std::memcpy(nDst + bottom.triangleOffset, bottom.normals.data(), bottom.normals.size() * sizeof(uint32_t));
-                            std::memcpy(uDst + size_t(bottom.triangleOffset) * 3, bottom.uvs.data(), bottom.uvs.size() * sizeof(uint32_t));
+                            std::memcpy(uDst + size_t(bottom.triangleOffset) * 6, bottom.uvs.data(), bottom.uvs.size() * sizeof(uint32_t));
                         }
                     }
                     uploadNormals->Unmap(0, nullptr);
@@ -798,7 +815,7 @@ namespace DxrScene
                     Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                     Transition(uvBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                     list->CopyBufferRegion(normalBuffer.Get(), 0, uploadNormals.Get(), 0, totalTris * sizeof(uint32_t));
-                    list->CopyBufferRegion(uvBuffer.Get(), 0, uploadUvs.Get(), 0, totalTris * 3 * sizeof(uint32_t));
+                    list->CopyBufferRegion(uvBuffer.Get(), 0, uploadUvs.Get(), 0, totalTris * 6 * sizeof(uint32_t));
                     Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     Transition(uvBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     staging.push_back(std::move(uploadNormals));
@@ -860,6 +877,7 @@ namespace DxrScene
             auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
             uint32_t placed = 0;
             uint32_t storefronts = 0;
+            uint32_t emissives = 0;
             for (uint32_t i = 0; i < shared->InstanceCount; ++i)
             {
                 const auto& instance = shared->Instances[i];
@@ -870,9 +888,12 @@ namespace DxrScene
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
                 desc.InstanceID = placed;
                 const bool storefront = (instance.Flags & Protocol::InstanceFlags::Storefront) != 0;
-                desc.InstanceMask = storefront ? 0x02 : 0x01;
+                const bool emissive = (instance.Flags & Protocol::InstanceFlags::Emissive) != 0;
+                const bool emissiveOnly = (instance.Flags & Protocol::InstanceFlags::EmissiveOnly) != 0;
+                emissives += emissive;
+                desc.InstanceMask = storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
                 storefronts += storefront;
-                if (storefront || found->second.cutout ||
+                if (storefront || emissive || found->second.cutout ||
                     (instance.Flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) == 0)
                     desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                 else
@@ -894,7 +915,7 @@ namespace DxrScene
                 meta.triangleOffset = found->second.triangleOffset;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
-                meta.meshSlot = static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
+                meta.meshSlot = emissive ? instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
                 descs[placed] = desc;
                 metaDst[placed] = meta;
                 ++placed;
@@ -927,6 +948,7 @@ namespace DxrScene
             }
             placedInstances = placed;
             placedStorefronts = storefronts;
+            placedEmissive = emissives;
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
             return newBottoms;

@@ -26,6 +26,9 @@ import comvars;
 import entityclass;
 import inireload;
 import upscaler;
+import drawcapture;
+import framehistory;
+import renderskip;
 
 namespace
 {
@@ -53,6 +56,7 @@ namespace
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
+        std::vector<uint32_t> colors; // RGBA8 per vertex for emissive materials
         std::vector<SkinVertex> skin; // empty if unskinned
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
@@ -60,6 +64,10 @@ namespace
         bool cutout = false;
         bool decal = false;
         bool storefront = false;
+        bool emissive = false;
+        bool emissiveNight = false;
+        bool emissiveOnly = false;
+        float emissiveMultiplier = 1.0f;
     };
 
     struct Instance
@@ -147,6 +155,8 @@ namespace
     std::vector<Protocol::Light> stagingLights;
     std::vector<Protocol::Light> readyLights;
     float lastCameraPos[3]{};
+    std::atomic<float> capturedNightEmission{-1.0f};
+    std::atomic<uint64_t> capturedNightAt{0};
 
     // Pointer to g_DwdStore (CPool<pgDictionary<rmcDrawable>*>**), resolved at init from RenderPed.
     uintptr_t pDwdStoreGlobal = 0;
@@ -750,6 +760,8 @@ namespace
     {
         uintptr_t info = 0;
         float box[2][4]{};
+        uint32_t timeMask = 0;
+        bool timed = false;
         bool valid = false;
     };
 
@@ -928,6 +940,9 @@ namespace
         bool decal;
         bool storefront;
         bool groundOnly;
+        bool emissive;
+        bool emissiveNight;
+        bool emissiveOnly;
         bool hasFragmentTransform;
         std::array<float, 12> fragmentTransform; // row-vector 4x3, child bind pose in model space
         bool operator==(const MeshSource&) const = default;
@@ -935,7 +950,7 @@ namespace
         size_t Bytes() const
         {
             const size_t vertexBytes = 3 * sizeof(float) + (uvType ? sizeof(uint32_t) : 0) +
-                (hasSkinning ? sizeof(SkinVertex) : 0);
+                (hasSkinning ? sizeof(SkinVertex) : 0) + (emissive && hasColor ? sizeof(uint32_t) : 0);
             return size_t(vertexCount) * vertexBytes + size_t(indexCount) * sizeof(uint32_t);
         }
     };
@@ -1062,6 +1077,8 @@ namespace
         mesh->positions.resize(source.vertexCount);
         if (source.uvType)
             mesh->uvs.resize(source.vertexCount);
+        if (source.emissive && source.hasColor)
+            mesh->colors.resize(source.vertexCount);
         std::vector<uint16_t> boneMap;
         if (source.hasSkinning)
         {
@@ -1093,6 +1110,13 @@ namespace
                     if (!std::isfinite(position[c]))
                         return {};
                 }
+            }
+            if (!mesh->colors.empty())
+            {
+                uint32_t argb = 0xffffffffu;
+                Copy(&argb, vAddr + source.colorOffset, sizeof(argb));
+                // D3DCOLOR is AARRGGBB; the helper consumes bytes in RGBA order.
+                mesh->colors[i] = (argb & 0xff00ff00u) | ((argb & 0xffu) << 16) | ((argb >> 16) & 0xffu);
             }
             if (source.uvType == 1)
             {
@@ -1162,6 +1186,8 @@ namespace
                     mesh->positions[vertices] = mesh->positions[index];
                     if (source.uvType)
                         mesh->uvs[vertices] = mesh->uvs[index];
+                    if (!mesh->colors.empty())
+                        mesh->colors[vertices] = mesh->colors[index];
                     ++vertices;
                 }
                 for (auto& index : mesh->indices)
@@ -1169,6 +1195,8 @@ namespace
                 mesh->positions.resize(vertices);
                 if (source.uvType)
                     mesh->uvs.resize(vertices);
+                if (!mesh->colors.empty())
+                    mesh->colors.resize(vertices);
             }
         }
         // GTA IV stores lighting/AO (artificial, natural, AO) in vertex color rather than RGB albedo,
@@ -1182,6 +1210,25 @@ namespace
         mesh->cutout = source.cutout;
         mesh->decal = source.decal;
         mesh->storefront = source.storefront;
+        mesh->emissive = source.emissive;
+        mesh->emissiveNight = source.emissiveNight;
+        mesh->emissiveOnly = source.emissiveOnly;
+        if (source.emissive)
+        {
+            // grmShaderFx +0x34 holds hashes in the same order as the material parameter pointers at +0x14.
+            constexpr uint32_t emissiveMultiplierHash = 0x5eebed48u;
+            const auto hashes = Read<uintptr_t>(source.shader + 0x34);
+            const auto params = Read<uintptr_t>(source.shader + 0x14);
+            const auto count = Read<uint8_t>(source.shader + 0x1c);
+            for (uint8_t i = 0; hashes && params && i < count && i < 32; ++i)
+                if (Read<uint32_t>(hashes + size_t(i) * 4) == emissiveMultiplierHash)
+                {
+                    const float value = Read<float>(Read<uintptr_t>(params + size_t(i) * 4));
+                    if (std::isfinite(value) && value >= 0.0f && value <= 255.0f)
+                        mesh->emissiveMultiplier = value;
+                    break;
+                }
+        }
         if (source.storefront)
         {
             float largest = 0.0f;
@@ -1213,6 +1260,9 @@ namespace
         bool cutout;
         bool decal;
         bool storefront;
+        bool emissive;
+        bool emissiveNight;
+        bool emissiveOnly;
     };
 
     enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts };
@@ -1270,15 +1320,21 @@ namespace
                     // belonging to bucket 4. Street-light fragments use it for the pole and its fixture.
                     const bool opaqueFragment = includeOpaqueFragment && bucket == 4 &&
                         EffectNamed(shader, "gta_normal_spec_reflect_emissive");
+                    const bool nightEmission = EffectNamed(shader, "gta_emissivenight") ||
+                        EffectNamed(shader, "gta_glass_emissivenight") ||
+                        EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
+                    const bool emissive = nightEmission || EffectNamed(shader, "gta_emissive") ||
+                        EffectNamed(shader, "gta_glass_emissive");
                     if (selection == DrawableMeshes::Storefronts && !storefront)
                         continue;
-                    if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront && !opaqueFragment)
+                    if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront && !opaqueFragment && !emissive)
                     {
                         ++skipped;
                         continue;
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
-                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3, bucket == 2, storefront });
+                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || emissive, bucket == 2,
+                            storefront, emissive, nightEmission, emissive && bucket != 0 && bucket != 2 && bucket != 3 });
                 }
             }
             break;
@@ -1568,6 +1624,9 @@ namespace
             source.cutout = dg.cutout;
             source.decal = dg.decal;
             source.storefront = dg.storefront;
+            source.emissive = dg.emissive;
+            source.emissiveNight = dg.emissiveNight;
+            source.emissiveOnly = dg.emissiveOnly;
             source.groundOnly = selection == DrawableMeshes::GroundAndStorefronts && !dg.storefront;
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
@@ -2015,10 +2074,28 @@ namespace
             {
                 model.info = EntityClass::ModelInfo(index);
                 model.valid = model.info && Copy(model.box, model.info + 0x20, sizeof(model.box));
+                // CTimeModelInfo: vtable type returns 3 and GetTimeInfo returns this+0x60. CE 0x9DEB61 tests its
+                // first word against 1 << the game hour (for example 0x01f0007f for city windows at night).
+                const auto vtable = Read<uintptr_t>(model.info);
+                const auto typeMethod = Read<uintptr_t>(vtable + 3 * sizeof(uintptr_t));
+                const auto timeMethod = Read<uintptr_t>(vtable + 5 * sizeof(uintptr_t));
+                if ((Read<uint32_t>(typeMethod) & 0x00ffffffu) == 0x00c303b0u &&
+                    Read<uint32_t>(timeMethod) == 0xc360418du)
+                    model.timed = Copy(&model.timeMask, model.info + 0x60, sizeof(model.timeMask));
                 for (int axis = 0; model.valid && axis < 3; ++axis)
                     model.valid = std::isfinite(model.box[0][axis]) && std::isfinite(model.box[1][axis]) && model.box[0][axis] <= model.box[1][axis];
             }
             Placement placement;
+            if (model.timed && CClock::ms_nGameClockHours)
+            {
+                // The native test uses the forced hour when it is set (-1 means use the game clock).
+                const auto clock = reinterpret_cast<uintptr_t>(CClock::ms_nGameClockHours);
+                int32_t forcedHour = -1;
+                Copy(&forcedHour, clock + 0x0c, sizeof(forcedHour));
+                const int hour = forcedHour >= 0 && forcedHour < 24 ? forcedHour : CClock::GetHours();
+                if (hour < 24 && !(model.timeMask & (1u << hour)))
+                    return;
+            }
             if (!model.valid || !GetPlacement(entity, placement))
                 return;
             if (flags & Protocol::InstanceFlags::Ped)
@@ -2108,7 +2185,7 @@ namespace
         std::unordered_map<uint32_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
         auto hasWorldGeometry = [](const auto& meshes)
         {
-            return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront; });
+            return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront && !mesh->emissiveOnly; });
         };
         auto resolveModelMeshes = [&](const Candidate& candidate) -> const std::vector<std::shared_ptr<const Mesh>>&
         {
@@ -2454,10 +2531,12 @@ namespace
             nextLog = now + 3000;
             const auto glassInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
                 [](const Instance& instance) { return instance.mesh->storefront; }));
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+            const auto emissiveInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
+                [](const Instance& instance) { return instance.mesh->emissive; }));
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], includeBuildings ? "on" : "off", buildings, objects, dummyObjects, vehicles,
                 stats.buildings, stats.objects, stats.vehicles, stats.peds,
-                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->instances.size(), glassInstances, stats.triangles,
+                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->instances.size(), glassInstances, emissiveInstances, stats.triangles,
                 stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
@@ -2468,9 +2547,68 @@ namespace
             published.store(std::move(snapshot));
     }
 
+    // Only sample a forward night-emissive shader: other shaders may use c45 for another purpose. The capture is
+    // infrequent and restricted to the forward target; it keeps working when the particular reflected window is offscreen.
+    void ObserveNightEmission(IDirect3DDevice9* device, D3DPRIMITIVETYPE, UINT)
+    {
+        if (!reflectionsEnabled.load(std::memory_order_relaxed))
+            return;
+        const uint32_t frame = FrameHistory::Frame();
+        static uint32_t sampledFrame = 0;
+        if (!frame || frame % 30 != 0 || sampledFrame == frame)
+            return;
+        const auto* target = RenderSkip::CurrentTarget();
+        if (!target || std::strcmp(target, "FullScreenCopy") != 0)
+            return;
+        auto* real = RageDirect3DDevice9::RealDevice(device);
+        IDirect3DPixelShader9* ps = nullptr;
+        if (!real || FAILED(real->GetPixelShader(&ps)) || !ps)
+            return;
+        const auto number = DrawCapture::ShaderNumber(ps, true);
+        ps->Release();
+        if (number != 167 && number != 168 && number != 176 && number != 177 && number != 203 && number != 204 &&
+            number != 211 && number != 212 && number != 380 && number != 381 && number != 388 && number != 389)
+            return;
+        float value[4]{};
+        if (SUCCEEDED(real->GetPixelShaderConstantF(45, value, 1)) && std::isfinite(value[3]) && value[3] >= 0.0f && value[3] <= 1.0f)
+        {
+            capturedNightEmission.store(value[3], std::memory_order_relaxed);
+            capturedNightAt.store(GetTickCount64(), std::memory_order_relaxed);
+            sampledFrame = frame;
+        }
+    }
+
+    float NightEmission()
+    {
+        const auto at = capturedNightAt.load(std::memory_order_relaxed);
+        const float captured = capturedNightEmission.load(std::memory_order_relaxed);
+        if (at && GetTickCount64() - at <= 10000 && captured >= 0.0f)
+            return captured;
+        if (!CClock::ms_nGameClockHours || !CClock::ms_nGameClockMinutes)
+            return 0.0f;
+        // If no night-emissive surface has been drawn recently, fade by the clock until the next real sample.
+        const float hour = float(CClock::GetHours()) + float(CClock::GetMinutes()) / 60.0f;
+        const float dusk = std::clamp((hour - 18.0f) / 2.0f, 0.0f, 1.0f);
+        const float dawn = 1.0f - std::clamp((hour - 6.0f) / 2.0f, 0.0f, 1.0f);
+        return (std::max)(dusk, dawn);
+    }
+
     void FillFrameData(Protocol::FrameData& out)
     {
         out = currentFrame;
+        out.NightEmission = NightEmission();
+        if (debugSceneLog)
+        {
+            static uint64_t nextEmissionLog = 0;
+            const auto now = GetTickCount64();
+            if (now >= nextEmissionLog)
+            {
+                const auto capturedAt = capturedNightAt.load(std::memory_order_relaxed);
+                FusionLog::Write("RayTracing", "Emission", "night factor %.3f (%s)\n", out.NightEmission,
+                    capturedAt && now - capturedAt <= 10000 ? "game shader" : "clock fallback");
+                nextEmissionLog = now + 10000;
+            }
+        }
         std::lock_guard lock(lightMutex);
         const uint32_t count = static_cast<uint32_t>((std::min)(readyLights.size(), size_t(Protocol::MaxLights)));
         out.LightCount = count;
@@ -2622,7 +2760,10 @@ namespace
                 if (firstInstance && !link.resident.contains(meshId))
                 {
                     const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
+                    const bool hasColors = mesh.colors.size() == posVec.size() && !mesh.colors.empty();
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
+                        (hasColors ? Protocol::GeometryFlags::HasColors : 0u) |
+                        (mesh.emissive ? Protocol::GeometryFlags::Emissive : 0u) |
                         (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
                         (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u) |
                         (mesh.storefront ? Protocol::GeometryFlags::Storefront : 0u);
@@ -2633,7 +2774,8 @@ namespace
                     const size_t vertices = posVec.size() * sizeof(posVec.front());
                     const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
                     const size_t uvBytes = hasUvs ? mesh.uvs.size() * sizeof(uint32_t) : 0;
-                    const size_t payload = sizeof(record) + vertices + indices + uvBytes;
+                    const size_t colorBytes = hasColors ? mesh.colors.size() * sizeof(uint32_t) : 0;
+                    const size_t payload = sizeof(record) + vertices + indices + uvBytes + colorBytes;
                     if (payload > Protocol::GeometryCapacity)
                         continue;
                     if (newMeshes == link.newMeshLimit || payload > Protocol::GeometryCapacity - bytes)
@@ -2647,6 +2789,8 @@ namespace
                     std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
                     if (hasUvs)
                         std::memcpy(data + sizeof(record) + vertices + indices, mesh.uvs.data(), uvBytes);
+                    if (hasColors)
+                        std::memcpy(data + sizeof(record) + vertices + indices + uvBytes, mesh.colors.data(), colorBytes);
                     bytes += payload;
                     ++newMeshes;
                 }
@@ -2680,10 +2824,13 @@ namespace
                 }
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
-                out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u);
+                out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u) |
+                    (mesh.emissive ? Protocol::InstanceFlags::Emissive : 0u) |
+                    (mesh.emissiveOnly ? Protocol::InstanceFlags::EmissiveOnly : 0u) |
+                    (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
-                out.Reserved = 0;
+                out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : 0;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
         if (sweepCaches)
@@ -2731,6 +2878,7 @@ namespace
                         pDwdStoreGlobal = Read<uintptr_t>(target + 2);
                 }
 
+                DrawCapture::AddObserver(&ObserveNightEmission);
                 CRenderPhaseDeferredLighting_LightsToScreen::OnBuildRenderList() += []()
                 {
                     if (!reflectionsEnabled.load())

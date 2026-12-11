@@ -47,7 +47,8 @@ cbuffer Constants : register(b0)
     uint flags;          // 1: enabled, 2: fastChecker, 4: historyValid, 8: resetCache
     uint lightCount;
     float storefrontRange;
-    uint2 reserved;
+    float nightEmission;
+    uint reserved;
     LocalLight lights[256];
 };
 
@@ -55,10 +56,12 @@ static const uint FlagFastChecker = 2u;
 static const uint FlagHistoryValid = 4u;
 static const uint FlagHasSsrMask = 16u;
 static const uint FlagHasGlassSceneColor = 64u;
+static const uint FlagHasEmissive = 128u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
+static const uint EmissiveMask = 0x04u;
 
 RaytracingAccelerationStructure scene : register(t0);
 Texture2D<float> depthTex : register(t1);
@@ -313,10 +316,84 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
     if (diffuseSlot == 0u)
         return true;
     const uint triIndex = meta.x + primitiveId;
-    const uint3 packedUv = surfaceUvs.Load3(triIndex * 12u);
+    const uint3 packedUv = surfaceUvs.Load3(triIndex * 24u);
     const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
         UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
     return SampleTextureAlpha(diffuseSlot, uv) >= 0.45;
+}
+
+float4 UnpackRgba8(uint color)
+{
+    return float4(color & 255u, (color >> 8) & 255u, (color >> 16) & 255u, (color >> 24) & 255u) * (1.0 / 255.0);
+}
+
+// Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
+// Night materials use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
+// Return reflected emissive colour and the fraction of the solid behind it that remains visible.
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
+{
+    firstDistance = -1.0;
+    if ((flags & FlagHasEmissive) == 0u) return float4(0.0, 0.0, 0.0, 1.0);
+    ray.TMax = min(ray.TMax, solidDistance + 0.03);
+    if (ray.TMax <= ray.TMin) return float4(0.0, 0.0, 0.0, 1.0);
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, EmissiveMask, ray);
+    // Ray-query candidates arrive in traversal order. Keep the four closest layers and composite them front to back
+    // so an opaque sign in front of another sign does not double their brightness.
+    float depths[4];
+    float4 layers[4]; // premultiplied colour, remaining transmission
+    uint count = 0u;
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+            continue;
+        const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * 16u);
+        if (meta.z == 0u)
+            continue;
+        const uint materialFlags = meta.y >> 24;
+        const float strength = asfloat(meta.w) * ((materialFlags & 128u) != 0u ? nightEmission : 1.0);
+        if (strength <= 0.0)
+            continue;
+        const uint tri = meta.x + query.CandidatePrimitiveIndex();
+        const float2 bary = query.CandidateTriangleBarycentrics();
+        const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        const uint3 uv = surfaceUvs.Load3(tri * 24u);
+        const uint3 color = surfaceUvs.Load3(tri * 24u + 12u);
+        const float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
+        const float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
+        const float alpha = SampleTextureAlpha(meta.z, coord) * vertex.a;
+        if (alpha <= 1.0 / 255.0)
+            continue;
+        const float t = query.CandidateTriangleRayT();
+        if (count == 4u)
+        {
+            if (t >= depths[3]) continue;
+        }
+        uint insert = min(count, 3u);
+        [loop]
+        while (insert > 0u)
+        {
+            if (t >= depths[insert - 1u]) break;
+            depths[insert] = depths[insert - 1u];
+            layers[insert] = layers[insert - 1u];
+            --insert;
+        }
+        depths[insert] = t;
+        const float remaining = (materialFlags & 128u) != 0u ? 1.0 : 1.0 - saturate(alpha);
+        layers[insert] = float4(SampleTexturePool(meta.z, coord) * vertex.rgb * (strength * alpha), remaining);
+        count = min(count + 1u, 4u);
+    }
+    float3 sum = 0.0;
+    float transmission = 1.0;
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        if (i >= count) break;
+        sum += transmission * layers[i].rgb;
+        transmission *= layers[i].a;
+    }
+    if (count > 0u) firstDistance = depths[0];
+    return float4(sum, transmission);
 }
 
 float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction)
@@ -359,7 +436,7 @@ bool TraceNearest(RayDesc ray, uint rayFlags, out HitInfo info)
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     if (diffuseSlot != 0u)
     {
-        const uint3 packedUv = surfaceUvs.Load3(triIndex * 12u);
+        const uint3 packedUv = surfaceUvs.Load3(triIndex * 24u);
         const float2 bary = query.CommittedTriangleBarycentrics();
         const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
             UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
@@ -773,9 +850,17 @@ float4 TraceStorefrontPixel(float2 samplePosition)
     reflected.TMax = maxRayDistance;
 
     HitInfo hit;
-    if (!TraceNearest(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, hit)) return 0.0;
-    const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
-    const float3 light = ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0, true);
+    const bool solid = TraceNearest(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, hit);
+    float3 light = 0.0;
+    if (solid)
+    {
+        const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
+        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0, true);
+    }
+    float emissionDistance;
+    const float4 emission = TraceEmissive(reflected, solid ? hit.t : reflected.TMax, emissionDistance);
+    light = light * emission.a + emission.rgb;
+    if (!solid && emissionDistance < 0.0) return 0.0;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
 }
 
@@ -896,6 +981,17 @@ void Trace(uint3 id : SV_DispatchThreadID)
             // reveals the game's real REFLECTION_MAP_COLOUR (Physical Sky + Volumetric Clouds + sun/moon/stars).
             hitDist = -1.0;
             radiance = 0.0;
+        }
+        float emissionDistance;
+        const float4 emission = TraceEmissive(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance);
+        if (emissionDistance >= 0.0)
+        {
+            if (hitDist < 0.0)
+            {
+                hitDist = emissionDistance;
+                radiance = SkyRadiance(ray.Direction);
+            }
+            radiance = radiance * emission.a + emission.rgb;
         }
     }
 

@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 9;
+    constexpr uint32_t Version = 10;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -43,6 +43,8 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
         constexpr uint32_t VertexUpdate = 1u << 3; // payload has Vertices * float3 positions only (no indices/UVs) to refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
+        constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 after UVs
+        constexpr uint32_t Emissive = 1u << 6; // non-opaque candidates must not be reported twice
     }
 
     // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
@@ -71,6 +73,9 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Ped = 1u << 3;
         constexpr uint32_t Storefront = 1u << 4;
+        constexpr uint32_t Emissive = 1u << 5;
+        constexpr uint32_t EmissiveOnly = 1u << 6;
+        constexpr uint32_t EmissiveNight = 1u << 7;
     }
 
     struct Instance
@@ -80,7 +85,7 @@ namespace RayTracingSceneProtocol
         uint32_t Flags;
         uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
         uint32_t DiffuseTextureSlot; // 0 = none
-        uint32_t Reserved;
+        uint32_t Reserved; // emissive multiplier as float bits for emissive materials
     };
 
     namespace LightFlags
@@ -111,6 +116,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t HasSsrMask = 1u << 4;
         constexpr uint32_t Storefronts = 1u << 5;
         constexpr uint32_t HasGlassSceneColor = 1u << 6;
+        constexpr uint32_t HasEmissive = 1u << 7;
     }
 
     struct FrameData
@@ -139,6 +145,8 @@ namespace RayTracingSceneProtocol
         uint32_t LightCount;
         uint32_t BlasBudgetMiB;   // fixed for the session, includes persistent buffers for dynamic BLAS
         uint32_t SceneEpoch;     // changes when the game discards all collected scene data
+        float NightEmission;     // gDayNightEffects.w from a recent draw, or a time-of-day fallback
+        float EmissionPad[3];
         Light Lights[MaxLights];
     };
 
