@@ -2428,6 +2428,11 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasSsrMask;
             if (rtTargets.GlassReflection)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::Storefronts;
+            D3DSURFACE_DESC material{};
+            if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::RoughRays) && rtTargets.MaterialId &&
+                SUCCEEDED(rtTargets.MaterialId->GetLevelDesc(0, &material)) && material.Format == D3DFMT_R16F &&
+                material.Width == frame.Width && material.Height == frame.Height)
+                frame.RtMaterial = rtTargets.MaterialId;
             D3DSURFACE_DESC diffuse{};
             if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) &&
                 rtTargets.Diffuse && SUCCEEDED(rtTargets.Diffuse->GetLevelDesc(0, &diffuse)) &&

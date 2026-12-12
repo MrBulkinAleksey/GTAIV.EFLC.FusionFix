@@ -116,6 +116,7 @@ Texture2D<float4> gbufferDiffuse : register(t11);
 Texture2D<float2> receiverMotion : register(t12);
 Texture2D<float> receiverReactive : register(t13);
 Texture2D<float4> waterGuide : register(t14);
+Texture2D<float> materialId : register(t15); // null SRV reads as category zero
 
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
 RWTexture2D<float4> outputReflection : register(u0);
@@ -1567,7 +1568,13 @@ void Trace(uint3 id : SV_DispatchThreadID)
     {
         uint state = Hash(id.x + id.y * renderSize.x + frame * 0x9e3779b9u);
         const float angle = Random(state) * 6.2831853;
-        const float radius = sqrt(Random(state)) * rough * rough * 0.35;
+        // Match the vehicle mask in SSR.fx: category 2 is the car body.
+        // Keep the base gloss for coverage and sampling density. Only the clear
+        // top layer determines the reflected ray spread on glossy paint.
+        const uint category = uint(materialId[pixel] * 255.0 + 0.5) & 7u;
+        const float coat = category == 2u ? smoothstep(0.50, 0.60, gbufferSpecular[pixel].g) : 0.0;
+        const float rayRoughness = lerp(rough, min(rough, 0.10), coat);
+        const float radius = sqrt(Random(state)) * rayRoughness * rayRoughness * 0.35;
         const float3 tangent = normalize(cross(abs(reflDir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), reflDir));
         const float3 dir = normalize(reflDir + radius * (cos(angle) * tangent + sin(angle) * cross(reflDir, tangent)));
         if (dot(dir, shading) > 0.0) reflDir = dir;

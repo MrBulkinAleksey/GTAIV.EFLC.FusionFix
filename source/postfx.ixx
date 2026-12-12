@@ -753,6 +753,7 @@ private:
                 out.Enabled = true;
                 out.Normal = R.mNormalRT->mD3DTexture;
                 out.Specular = R.mSpecularRT->mD3DTexture;
+                out.MaterialId = reflections && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
                 out.GlassReflection = reflections && R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
                 // SSR traces against this lit, pre-fog scene. Share it with all DXR reflection hits so a hit

@@ -67,6 +67,7 @@ export namespace Upscaler
         IDirect3DTexture9* Diffuse = nullptr;
         IDirect3DTexture9* Normal = nullptr;
         IDirect3DTexture9* Specular = nullptr;
+        IDirect3DTexture9* MaterialId = nullptr;
         IDirect3DTexture9* Reflection = nullptr;
         IDirect3DTexture9* GlassReflection = nullptr;
         IDirect3DTexture9* GlassSceneColor = nullptr;
@@ -557,7 +558,7 @@ namespace
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, // RtGlassReflection, RtGlassSceneColor
-            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT // RtDiffuse, RtWater
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16_SFLOAT // RtDiffuse, RtWater, RtMaterial
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -1990,6 +1991,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
         bool EnableWater = false;
         IDirect3DTexture9* RtWater = nullptr;
+        IDirect3DTexture9* RtMaterial = nullptr;
         IDirect3DTexture9* RtDiffuse = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
@@ -2258,6 +2260,8 @@ export namespace Upscaler
         const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
         if (rtActive)
         {
+            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtMaterial)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] = frame.RtMaterial;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtWater)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtWater)] = frame.RtWater;
             inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
@@ -2285,6 +2289,7 @@ export namespace Upscaler
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
         shared.HasReactive = frame.Reactive != nullptr;
+        shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
         // Reflections are consumed next frame. In-place native passes can leave
         // the HDR scene untouched when only the reflection textures change.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&

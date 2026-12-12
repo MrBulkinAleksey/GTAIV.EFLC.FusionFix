@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 32;
+    constexpr uint32_t Version = 33;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -89,12 +89,13 @@ namespace UpscalerProtocol
     // RtReflection DXGI_FORMAT_R16G16B16A16_FLOAT written by the helper (HDR radiance, linear view depth)
     // RtSsr        DXGI_FORMAT_R16G16B16A16_FLOAT half render size raw SSR trace (alpha = SSR hit confidence)
     // RtGlassReflection DXGI_FORMAT_R16G16B16A16_FLOAT half render size (HDR radiance, linear glass depth; frame stamp at 0,0)
+    // RtMaterial   DXGI_FORMAT_R16_FLOAT          _STENCIL_BUFFER_ material ID for rough reflections
     // RtDiffuse    DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_0_ receiver albedo
     // RtGlassSceneColor DXGI_FORMAT_R16G16B16A16_FLOAT lit pre-fog scene shared by SSR and DXR
     enum class Texture : uint32_t
     {
         Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular,
-        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, RtWater, Count
+        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, RtWater, RtMaterial, Count
     };
 
     // The inputs the game copies every frame
@@ -111,7 +112,8 @@ namespace UpscalerProtocol
     {
         return texture == Texture::RtNormal || texture == Texture::RtSpecular ||
             texture == Texture::RtReflection || texture == Texture::RtSsr ||
-            texture == Texture::RtGlassReflection || texture == Texture::RtGlassSceneColor || texture == Texture::RtDiffuse || texture == Texture::RtWater;
+            texture == Texture::RtGlassReflection || texture == Texture::RtGlassSceneColor || texture == Texture::RtDiffuse || texture == Texture::RtWater ||
+            texture == Texture::RtMaterial;
     }
 
     constexpr bool IsHalfRenderSize(Texture texture)
@@ -234,13 +236,14 @@ namespace UpscalerProtocol
         // The helper's fences; with GameFence, the game's semaphores duplicated into the helper
         uint64_t InputFenceHandle;    // signalled by the game: WaitValue
         uint64_t OutputFenceHandle;   // signalled by the helper: SignalValue
+        uint32_t HasRtMaterial;       // Evaluate: a matching material ID buffer was copied
     };
 #pragma pack(pop)
 
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(sizeof(Shared) == 4176, "The layout must be identical in the x86 and x64 builds");
+    static_assert(sizeof(Shared) == 4200, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";
