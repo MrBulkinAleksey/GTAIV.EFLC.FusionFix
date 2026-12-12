@@ -383,13 +383,13 @@ RT Sun Shadows
 RT Local Shadows
 
 [RTProbes]
-DDGI probes
+Sondas de luz DDGI
 
 [RTFog]
-RT volumetric fog
+Niebla volumétrica RT
 
 [RTReservoirs]
-ReSTIR DI local shadows
+Sombras locales ReSTIR DI
 
 [RTDiffuseGI]
 RT Diffuse GI
