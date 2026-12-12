@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 11;
+    constexpr uint32_t Version = 12;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -86,7 +86,7 @@ namespace RayTracingSceneProtocol
         uint32_t Flags;
         uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
         uint32_t MaterialSlots; // normal and specular slots, low and high 16 bits
-        uint32_t Padding;
+        uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved; // emissive multiplier as float bits for emissive materials
     };
@@ -120,6 +120,15 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Storefronts = 1u << 5;
         constexpr uint32_t HasGlassSceneColor = 1u << 6; // shared pre-fog scene colour is available
         constexpr uint32_t HasEmissive = 1u << 7;
+        constexpr uint32_t AmbientOcclusion = 1u << 8;
+        constexpr uint32_t SunShadows = 1u << 9;
+        constexpr uint32_t LocalShadows = 1u << 10;
+        constexpr uint32_t DiffuseGI = 1u << 11;
+        constexpr uint32_t Emissive = 1u << 12;
+        constexpr uint32_t Adaptive = 1u << 13;
+        constexpr uint32_t RoughRays = 1u << 14;
+        constexpr uint32_t HasDiffuse = 1u << 15;
+        constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive;
     }
 
     struct FrameData

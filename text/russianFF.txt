@@ -364,6 +364,27 @@ Logitech LightSync RGB
 [WetWeather]
 Мокрая погода
 
+[RTAO]
+RT Затенение окружения
+
+[RTSunShadows]
+RT Тени от солнца
+
+[RTLocalShadows]
+RT Локальные тени
+
+[RTDiffuseGI]
+RT Непрямое освещение
+
+[RTEmissive]
+RT Свет от окон и вывесок
+
+[RTAdaptive]
+RT Адаптивная выборка
+
+[RTRoughRays]
+RT Шероховатые отражения
+
 [PlayerMeshShad]
 Тени игрока по модели
 

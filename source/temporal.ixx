@@ -2297,13 +2297,21 @@ public:
             rtInput.NearClip = CurrentCamera.Near;
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
-            rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled;
+            rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
             if (rtTargets.FastChecker)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::FastChecker;
             if (rtTargets.Ssr)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasSsrMask;
             if (rtTargets.GlassReflection)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::Storefronts;
+            D3DSURFACE_DESC diffuse{};
+            if ((rtInput.Flags & (RayTracingSceneProtocol::ReflectionFlags::DiffuseGI | RayTracingSceneProtocol::ReflectionFlags::Emissive)) &&
+                rtTargets.Diffuse && SUCCEEDED(rtTargets.Diffuse->GetLevelDesc(0, &diffuse)) &&
+                diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
+            {
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasDiffuse;
+                frame.RtDiffuse = rtTargets.Diffuse;
+            }
             D3DSURFACE_DESC glassScene{};
             if (rtTargets.GlassSceneColor && SUCCEEDED(rtTargets.GlassSceneColor->GetLevelDesc(0, &glassScene)) &&
                 glassScene.Width == frame.Width && glassScene.Height == frame.Height &&

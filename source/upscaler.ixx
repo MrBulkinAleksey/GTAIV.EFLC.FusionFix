@@ -56,6 +56,8 @@ export namespace Upscaler
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
     struct RayTracingTargets
     {
+        uint32_t FeatureFlags = 0;
+        IDirect3DTexture9* Diffuse = nullptr;
         IDirect3DTexture9* Normal = nullptr;
         IDirect3DTexture9* Specular = nullptr;
         IDirect3DTexture9* Reflection = nullptr;
@@ -509,7 +511,8 @@ namespace
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT // RtGlassReflection, RtGlassSceneColor
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, // RtGlassReflection, RtGlassSceneColor
+            VK_FORMAT_B8G8R8A8_UNORM // RtDiffuse
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -1824,6 +1827,7 @@ export namespace Upscaler
         IDirect3DTexture9* Reactive = nullptr; // R16F, optional
         IDirect3DTexture9* Output = nullptr;  // A16B16G16R16F
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
+        IDirect3DTexture9* RtDiffuse = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
@@ -1975,6 +1979,8 @@ export namespace Upscaler
             flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
         if (wantRtReflections)
             flags |= Protocol::ConfigureFlags::RayTracingReflections;
+        if (wantRtReflections && frame.RtDiffuse)
+            flags |= Protocol::ConfigureFlags::RayTracingDiffuse;
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move
@@ -2057,6 +2063,8 @@ export namespace Upscaler
         if (wantRtReflections)
         {
             inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
+            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtDiffuse)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] = frame.RtDiffuse;
             inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
             inputs[static_cast<size_t>(Protocol::Texture::RtSsr)] = frame.RtSsr;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])

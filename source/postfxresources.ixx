@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <raytracing_scene_protocol.hpp>
 #include <d3dx9tex.h>
 #include <algorithm>
 #include <bit>
@@ -1020,6 +1021,25 @@ public:
     {
         static auto p = FusionFixSettings.GetRef("PREF_PLAYER_MESH_SHADOWS");
         return p && p->get() != 0;
+    }
+    uint32_t RTFeatureFlags() const
+    {
+        static auto pAmbientOcclusion = FusionFixSettings.GetRef("PREF_RT_AO");
+        static auto pSunShadows = FusionFixSettings.GetRef("PREF_RT_SUN_SHADOWS");
+        static auto pLocalShadows = FusionFixSettings.GetRef("PREF_RT_LOCAL_SHADOWS");
+        static auto pDiffuseGI = FusionFixSettings.GetRef("PREF_RT_DIFFUSE_GI");
+        static auto pEmissive = FusionFixSettings.GetRef("PREF_RT_EMISSIVE");
+        static auto pAdaptive = FusionFixSettings.GetRef("PREF_RT_ADAPTIVE");
+        static auto pRoughRays = FusionFixSettings.GetRef("PREF_RT_ROUGH_RAYS");
+        uint32_t result = 0;
+        if (pAmbientOcclusion && pAmbientOcclusion->get()) result |= RayTracingSceneProtocol::ReflectionFlags::AmbientOcclusion;
+        if (pSunShadows && pSunShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::SunShadows;
+        if (pLocalShadows && pLocalShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::LocalShadows;
+        if (pDiffuseGI && pDiffuseGI->get()) result |= RayTracingSceneProtocol::ReflectionFlags::DiffuseGI;
+        if (pEmissive && pEmissive->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Emissive;
+        if (pAdaptive && pAdaptive->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Adaptive;
+        if (pRoughRays && pRoughRays->get()) result |= RayTracingSceneProtocol::ReflectionFlags::RoughRays;
+        return result;
     }
     float fPlayerMeshShadowSoftness = 1.5f;
     // ShapeGroups: the light shaders read a light's shapes in four groups, each only near the way to the light from the

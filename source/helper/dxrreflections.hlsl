@@ -59,6 +59,14 @@ static const uint FlagHistoryValid = 4u;
 static const uint FlagHasSsrMask = 16u;
 static const uint FlagHasGlassSceneColor = 64u;
 static const uint FlagHasEmissive = 128u;
+static const uint FlagAmbientOcclusion = 256u;
+static const uint FlagSunShadows = 512u;
+static const uint FlagLocalShadows = 1024u;
+static const uint FlagDiffuseGI = 2048u;
+static const uint FlagEmissive = 4096u;
+static const uint FlagAdaptive = 8192u;
+static const uint FlagRoughRays = 16384u;
+static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 static const uint WorldMask = 0x01u;
@@ -76,6 +84,7 @@ ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
+Texture2D<float4> gbufferDiffuse : register(t11);
 
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
 RWTexture2D<float4> outputReflection : register(u0);
@@ -86,6 +95,8 @@ RWTexture2D<float4> reflectionGeometryA : register(u4);
 RWTexture2D<float4> reflectionGeometryB : register(u5);
 RWTexture2D<uint> radianceCache : register(u6);
 RWTexture2D<float4> outputGlassReflection : register(u7);
+// xyz is previous minus current hit position. Negative w marks an untraced checker/2x2/4x4 pixel.
+RWTexture2D<float4> reflectionMotion : register(u8);
 
 uint Hash(uint value)
 {
@@ -262,8 +273,8 @@ struct HitInfo
     float specular;
     float roughness;
     bool frontFace;
-    bool hasTexture;
     bool dynamic;
+    float4 motion;
 };
 
 float3 DecodeSrgb(float3 value)
@@ -315,11 +326,11 @@ float SampleTextureAlpha(uint slot, float2 uv)
 
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
 {
-    const uint4 meta = instanceMeta.Load4(instanceId * 32u);
+    const uint4 meta = instanceMeta.Load4(instanceId * 96u);
     const uint diffuseSlot = meta.z;
     if (diffuseSlot == 0u)
         return true;
-    const uint baseUV = instanceMeta.Load(instanceId * 32u + 16u);
+    const uint baseUV = instanceMeta.Load(instanceId * 96u + 16u);
     const uint3 packedUv = surfaceUvs.Load3(baseUV * 4u + primitiveId * 12u);
     const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
         UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
@@ -351,14 +362,14 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
-        const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * 32u);
+        const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * 96u);
         if (meta.z == 0u)
             continue;
         const uint materialFlags = meta.y >> 24;
         const float strength = asfloat(meta.w) * ((materialFlags & 128u) != 0u ? nightEmission : 1.0);
         if (strength <= 0.0)
             continue;
-        const uint2 offsets = instanceMeta.Load2(query.CandidateInstanceID() * 32u + 16u);
+        const uint2 offsets = instanceMeta.Load2(query.CandidateInstanceID() * 96u + 16u);
         const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
@@ -432,7 +443,7 @@ bool TraceNearest(RayDesc ray, uint rayFlags, out HitInfo info)
     info.frontFace = query.CommittedTriangleFrontFace();
     const uint instanceId = query.CommittedInstanceID();
     const uint primitiveId = query.CommittedPrimitiveIndex();
-    const uint4 meta = instanceMeta.Load4(instanceId * 32u);
+    const uint4 meta = instanceMeta.Load4(instanceId * 96u);
     const uint triIndex = meta.x + primitiveId;
     info.worldNormal = TriangleNormal(triIndex, query.CommittedObjectToWorld3x4(), ray.Direction);
 
@@ -443,7 +454,7 @@ bool TraceNearest(RayDesc ray, uint rayFlags, out HitInfo info)
     info.roughness = 0.45;
     if (diffuseSlot != 0u)
     {
-        const uint4 material = instanceMeta.Load4(instanceId * 32u + 16u);
+        const uint4 material = instanceMeta.Load4(instanceId * 96u + 16u);
         const uint3 packedUv = surfaceUvs.Load3(material.x * 4u + primitiveId * 12u);
         const float2 bary = query.CommittedTriangleBarycentrics();
         const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
@@ -493,9 +504,19 @@ bool TraceNearest(RayDesc ray, uint rayFlags, out HitInfo info)
     {
         info.albedo = float3(0.45, 0.45, 0.46);
     }
+    const uint address = instanceId * 96u;
+    const uint2 stamp = instanceMeta.Load2(address + 80u);
+    if (stamp.y != 0u && stamp.x == frame)
+    {
+        const float3 world = ray.Origin + ray.Direction * info.t;
+        const float4 localPos = float4(mul(query.CommittedWorldToObject3x4(), float4(world, 1.0)), 1.0);
+        const float3 previous = float3(dot(asfloat(instanceMeta.Load4(address + 32u)), localPos),
+            dot(asfloat(instanceMeta.Load4(address + 48u)), localPos), dot(asfloat(instanceMeta.Load4(address + 64u)), localPos));
+        const float3 delta = previous - world;
+        if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
+    }
     info.slot = meta.w;
-    info.hasTexture = diffuseSlot != 0u;
-    info.dynamic = ((meta.y >> 24) & (4u | 8u)) != 0u;
+    info.dynamic = ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
 }
 
@@ -547,13 +568,22 @@ uint RadianceTag(uint key)
 
 void StoreRadiance(uint key, float3 color)
 {
+    const uint2 at = RadianceTexel(key);
+    const uint old = radianceCache[at];
+    const uint last = radianceCache[at + uint2(1u, 0u)];
+    if ((old >> 18) == RadianceTag(key) && last != 0u && frame + 1u - last < 8u)
+    {
+        if (last == frame + 1u) return;
+        const float3 rgbOld = float3(old & 63u, (old >> 6) & 63u, (old >> 12) & 63u) / 63.0;
+        const float3 previous = UnpackCacheHdr(rgbOld) * 4.0;
+        color = lerp(color, min(previous, color * 2.0 + 0.1), 0.65);
+    }
     const float3 encoded = PackCacheHdr(color * 0.25);
     const uint3 rgb = uint3(round(saturate(encoded) * 63.0));
     const uint packed = (RadianceTag(key) << 18) | (rgb.b << 12) | (rgb.g << 6) | rgb.r;
-    const uint2 at = RadianceTexel(key);
     uint unused;
     InterlockedExchange(radianceCache[at], packed, unused);
-    radianceCache[at + uint2(1u, 0u)] = frame + 1u;
+    InterlockedExchange(radianceCache[at + uint2(1u, 0u)], frame + 1u, unused);
 }
 
 bool ReadRadiance(uint key, out float3 color)
@@ -561,7 +591,7 @@ bool ReadRadiance(uint key, out float3 color)
     const uint2 at = RadianceTexel(key);
     const uint packed = radianceCache[at];
     const uint stored = radianceCache[at + uint2(1u, 0u)];
-    if (stored == 0u || (packed >> 18) != RadianceTag(key))
+    if (stored == 0u || frame + 1u - stored > 45u || (packed >> 18) != RadianceTag(key))
     {
         color = 0.0;
         return false;
@@ -588,6 +618,54 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     const float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
     const float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
     return min(d * vis, 32.0) * fresnel * nl;
+}
+
+struct LightIterator
+{
+    uint cellBase;
+    uint remaining;
+    uint word;
+    bool inGrid;
+};
+
+LightIterator BeginLights(float3 worldPos)
+{
+    const int2 cell = int2(floor((worldPos.xy - gridOrigin.xy) / 24.0));
+    LightIterator iter = (LightIterator)0;
+    iter.inGrid = all(cell >= 0) && all(cell < 16);
+    iter.cellBase = uint(clamp(cell.y, 0, 15) * 16 + clamp(cell.x, 0, 15)) * 2u;
+    return iter;
+}
+
+bool NextLight(inout LightIterator iter, out uint index)
+{
+    index = 0u;
+    [loop]
+    while (iter.remaining == 0u)
+    {
+        if (iter.word * 32u >= lightCount) return false;
+        iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
+        ++iter.word;
+    }
+    index = (iter.word - 1u) * 32u + firstbitlow(iter.remaining);
+    iter.remaining &= iter.remaining - 1u;
+    return index < lightCount;
+}
+
+float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float attenDist)
+{
+    const float nl = dot(normal, dir);
+    if (nl <= 0.0) return 0.0;
+
+    float spot = 1.0;
+    if (light.flags & LightFlagSpot)
+    {
+        const float cosAngle = dot(-dir, light.direction);
+        if (cosAngle <= light.outerCos) return 0.0;
+        spot = saturate((cosAngle - light.outerCos) / max(light.innerCos - light.outerCos, 1e-4));
+    }
+
+    return attenDist * spot * nl;
 }
 
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront)
@@ -624,23 +702,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     float chosenAtten = 0.0;
     uint chosen = 0xffffffffu;
 
-    const int2 cell = int2(floor((worldPos.xy - gridOrigin.xy) / 24.0));
-    const bool inGrid = all(cell >= 0) && all(cell < 16);
-    const uint cellBase = uint(clamp(cell.y, 0, 15) * 16 + clamp(cell.x, 0, 15)) * 2u;
-    uint remaining = 0u;
-    uint word = 0u;
+    LightIterator iter = BeginLights(worldPos);
+    uint i;
     [loop]
-    while (remaining != 0u || word * 32u < lightCount)
+    while (NextLight(iter, i))
     {
-        if (remaining == 0u)
-        {
-            remaining = inGrid ? lightMasks[cellBase + (word >> 2)][word & 3u] : 0xffffffffu;
-            ++word;
-            if (remaining == 0u) continue;
-        }
-        const uint i = (word - 1u) * 32u + firstbitlow(remaining);
-        remaining &= remaining - 1u;
-        if (i >= lightCount) break;
         const LocalLight light = lights[i];
         const float3 toLight = light.position - worldPos;
         const float distSq = dot(toLight, toLight);
@@ -659,18 +725,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             continue;
         }
 
-        const float nl = dot(normal, dir);
-        if (nl <= 0.0) continue;
-
-        float spot = 1.0;
-        if (light.flags & LightFlagSpot)
-        {
-            const float cosAngle = dot(-dir, light.direction);
-            if (cosAngle <= light.outerCos) continue;
-            spot = saturate((cosAngle - light.outerCos) / max(light.innerCos - light.outerCos, 1e-4));
-        }
-
-        const float atten = attenDist * spot * nl;
+        const float atten = DirectAttenuation(light, normal, dir, attenDist);
+        if (atten <= 0.0) continue;
         float score = RadiancePeak(light.color) * atten;
         uint idx = i;
         float aVal = atten;
@@ -815,17 +871,16 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
     {
         if (confidence < 1.0)
             return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), screenLight, confidence);
-        // Only cache static untextured geometry so moving cars/peds never bake onto walls
-        // and textured hits stay crisp at full texture resolution instead of 0.5 m blocks.
-        if (!storefront && !hit.dynamic && !hit.hasTexture)
+        // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
+        if (!storefront && !hit.dynamic)
         {
             const int3 cell = int3(round(hitPos * 2.0));
-            StoreRadiance(RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace), screenLight);
+            StoreRadiance(RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
         }
         return screenLight;
     }
 
-    if (!storefront && !hit.dynamic && !hit.hasTexture)
+    if (!storefront && !hit.dynamic)
     {
         const int3 cell = int3(round(hitPos * 2.0));
         const uint key = RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace);
@@ -850,7 +905,7 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
             }
         }
         if (cachedWeight > 0.0)
-            return cachedSum / cachedWeight;
+            return cachedSum / cachedWeight * max(hit.albedo, 0.12);
     }
 
     return RebuiltLight(hit, hitPos, viewDir, storefront);
@@ -887,7 +942,7 @@ float4 TraceStorefrontPixel(float2 samplePosition)
 
     const float3 position = eye + viewRay.Direction * receiver.CommittedRayT();
     const float depthGlass = dot(worldToClip[3], float4(position, 1.0));
-    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * 32u) + receiver.CommittedPrimitiveIndex();
+    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * 96u) + receiver.CommittedPrimitiveIndex();
     const float3 normal = TriangleNormal(triangleIndex, receiver.CommittedObjectToWorld3x4(), viewRay.Direction);
     RayDesc reflected;
     reflected.Origin = position + normal * 0.03;
@@ -951,6 +1006,7 @@ bool IsSsrSkipped(uint2 coord)
 void Trace(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
+    reflectionMotion[id.xy] = 0.0;
     if (IsSsrSkipped(id.xy))
     {
         outputReflection[id.xy] = 0.0;
@@ -995,15 +1051,42 @@ void Trace(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    if (IsRoughSkipped(id.xy, rough) || IsCheckerSkipped(id.xy, rough))
+    int skip = IsCheckerSkipped(id.xy, rough) ? 1 : (IsRoughSkipped(id.xy, rough) ? 2 : 0);
+    if ((flags & FlagAdaptive) != 0u)
     {
+        // Reproject the receiver before thinning. Trace newly uncovered geometry at full rate.
+        const float4 prev = mul(previousWorldToClip, float4(position, 1.0));
+        const float2 uv = prev.xy / max(prev.w, 0.01) * float2(0.5, -0.5) + 0.5;
+        const int2 tap = int2(floor(uv * float2(renderSize) + previousJitter));
+        bool stable = false;
+        if ((flags & FlagHistoryValid) && prev.w > 0.01 && all(tap >= 0) && all(tap < int2(renderSize)))
+        {
+            const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
+            stable = abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+        }
+        if (!stable || rough < 0.1) skip = 0;
+        else if (rough >= max(0.38, fullRoughness) && viewDepth > 45.0)
+            skip = any(id.xy & 3u) ? 4 : 0;
+    }
+    if (skip != 0)
+    {
+        reflectionMotion[id.xy] = float4(0, 0, 0, -float(skip));
         outputReflection[id.xy] = 0.0;
         reflectionGuide[id.xy] = 0.0;
         return;
     }
 
     const float3 shading = ReflectionNormal(pixel, normal);
-    const float3 reflDir = reflect(forward, shading);
+    float3 reflDir = reflect(forward, shading);
+    if ((flags & FlagRoughRays) && rough > 0.06)
+    {
+        uint state = Hash(id.x + id.y * renderSize.x + frame * 0x9e3779b9u);
+        const float angle = Random(state) * 6.2831853;
+        const float radius = sqrt(Random(state)) * rough * rough * 0.35;
+        const float3 tangent = normalize(cross(abs(reflDir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), reflDir));
+        const float3 dir = normalize(reflDir + radius * (cos(angle) * tangent + sin(angle) * cross(reflDir, tangent)));
+        if (dot(dir, shading) > 0.0) reflDir = dir;
+    }
     float hitDist = -1.0;
     bool movingHit = false;
     float3 radiance = 0.0;
@@ -1019,6 +1102,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         if (TraceNearest(ray, RAY_FLAG_NONE, hit))
         {
             movingHit = hit.dynamic;
+            reflectionMotion[id.xy] = hit.motion;
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t;
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false);
@@ -1066,6 +1150,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
         const int2 offset = i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
         const int2 tap = int2(texel) + offset;
         if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+        if (reflectionMotion[tap].w < 0.0) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
         if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(abs(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
@@ -1089,19 +1174,19 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
 void FillReflection(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
-    if (IsAnchor(id.xy) || IsSsrSkipped(id.xy)) return;
+    const int stride = -int(reflectionMotion[id.xy].w);
+    if (stride <= 0) return;
     const int2 pixel = int2(id.xy);
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     bool reflective;
     const float rough = ReceiverRoughness(pixel, n, reflective);
     if (!reflective) return;
 
-    if (IsCheckerSkipped(id.xy, rough))
+    if (stride == 1)
     {
         FillCheckerTexel(id.xy, pixel, rough);
         return;
     }
-    if (!IsRoughSkipped(id.xy, rough)) return;
 
     bool valid;
     const float3 position = WorldAt(pixel, valid);
@@ -1110,8 +1195,8 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     if (viewDepth <= 0.01 || viewDepth > 65000.0) return;
     const float tolerance = max(0.08, 0.02 * viewDepth);
 
-    const int2 base = int2(id.xy) & ~1;
-    const float2 f = float2(int2(id.xy) - base) * 0.5;
+    const int2 base = int2(id.xy) & ~(stride - 1);
+    const float2 f = float2(int2(id.xy) - base) / float(stride);
     float3 sum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0, best = 0.0;
     float2 normal = 0.0;
@@ -1120,10 +1205,11 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     for (int i = 0; i < 4; ++i)
     {
         const int2 corner = int2(i & 1, i >> 1);
-        const int2 tap = base + corner * 2;
+        const int2 tap = base + corner * stride;
         const float2 weights = lerp(1.0 - f, f, float2(corner));
         const float weight = weights.x * weights.y;
         if (weight <= 0.0 || any(tap >= int2(renderSize))) continue;
+        if (reflectionMotion[tap].w < 0.0) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
         if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(abs(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
@@ -1179,7 +1265,29 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         // Mirror-image reprojection for smooth receivers, surface reprojection for rough receivers (FEAR ResolveReflection)
         const float3 eye = EyePosition();
         const bool virtualImage = guide.z > 0.0 && guide.w < 0.2;
-        const float3 followed = virtualImage ? position + normalize(position - eye) * guide.z : position;
+        float4 objectMotion = reflectionMotion[coord];
+        const bool interpolated = objectMotion.w < 0.0;
+        // Fill never writes the motion UAV. Follow a matching traced neighbour for checkerboard car hits.
+        if (movingHit && virtualImage && objectMotion.w == -1.0)
+        {
+            float best = max(0.1, guide.z * 0.04);
+            [unroll]
+            for (int j = 0; j < 4; ++j)
+            {
+                const int2 tap = int2(coord) + (j < 2 ? int2(j * 2 - 1, 0) : int2(0, j * 2 - 5));
+                if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+                const float4 other = reflectionGuide[tap];
+                const float difference = abs(other.z - guide.z);
+                if (other.w < 0.0 && difference < best && reflectionMotion[tap].w > 0.0 &&
+                    abs(outputReflection[tap].a - current.a) < max(0.08, current.a * 0.02))
+                {
+                    best = difference;
+                    objectMotion = reflectionMotion[tap];
+                }
+            }
+        }
+        const float3 mirrored = reflect(objectMotion.xyz, UnpackOctNormal(guide.xy));
+        const float3 followed = virtualImage ? position + normalize(position - eye) * guide.z + mirrored : position;
 
         if ((flags & FlagHistoryValid) != 0u && valid)
         {
@@ -1224,14 +1332,13 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 }
                 if (total > 0.2)
                 {
-                    const float motionPx = length(pixel - (float2(coord) - 0.5));
+                    const float motionPx = length(pixel - float2(coord));
                     motionFactor = saturate((motionPx - 1.0) / 8.0);
                     blend = lerp(0.65, 0.40, saturate(guide.w * 2.0));
                     blend = lerp(blend, 0.92, motionFactor);
-                    if (IsCheckerSkipped(coord, guide.w))
+                    if (interpolated)
                         blend *= lerp(0.5, 0.85, motionFactor);
-                    // Dynamic hits do not follow the receiver's transform. Limit trails from cars and pedestrians.
-                    if (movingHit) blend = max(blend, 0.88);
+                    if (movingHit && (!virtualImage || objectMotion.w <= 0.0)) blend = max(blend, 0.88);
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);
@@ -1349,4 +1456,146 @@ void Filter(uint3 id : SV_DispatchThreadID)
         }
     }
     outputReflection[coord] = float4(sum / weight, depthC);
+}
+
+// Half-resolution incident diffuse radiance and fractional occlusion of the already shaded HDR input.
+RWTexture2D<float4> lightingDelta : register(u9);
+RWTexture2D<float4> litComposite : register(u10);
+
+float LocalOcclusion(float3 position, float3 n, float3 origin)
+{
+    LightIterator iter = BeginLights(position);
+    float strongest = 0.0, total = 0.0;
+    float3 target = position;
+    uint i;
+    [loop]
+    while (NextLight(iter, i))
+    {
+        const LocalLight light = lights[i];
+        if (light.flags & LightFlagFill) continue;
+        const float3 toLight = light.position - position;
+        const float d2 = dot(toLight, toLight);
+        const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
+        if (falloff <= 0.0 || d2 <= 0.16) continue;
+        const float power = RadiancePeak(light.color) * DirectAttenuation(light, n, toLight * rsqrt(d2), falloff * falloff);
+        total += power;
+        if (power > strongest)
+        {
+            strongest = power;
+            target = light.position;
+        }
+    }
+    if (strongest < 0.002) return 0.0;
+    const float3 delta = target - origin;
+    if (!TraceShadowAny(origin, normalize(delta), length(delta) - 0.35, true)) return 0.0;
+    return 0.45 * strongest / (total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+}
+
+float3 DiffuseDirection(float3 n, inout uint state)
+{
+    const float3 t = normalize(cross(abs(n.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), n));
+    const float phi = Random(state) * 6.2831853;
+    const float r2 = Random(state);
+    return sqrt(1.0 - r2) * n + sqrt(r2) * (t * cos(phi) + cross(n, t) * sin(phi));
+}
+
+uint2 LightingPixel(uint2 cell)
+{
+    return min(cell * 2u + uint2(frame & 1u, (frame >> 1) & 1u), renderSize - 1u);
+}
+
+[numthreads(8, 8, 1)]
+void TraceLighting(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy * 2u >= renderSize)) return;
+    lightingDelta[id.xy] = 0.0;
+    const uint2 pixel = LightingPixel(id.xy);
+    bool valid;
+    const float3 position = WorldAt(int2(pixel), valid);
+    if (!valid) return;
+    const float3 eye = EyePosition();
+    const float distanceToEye = length(position - eye);
+    const float fade = 1.0 - smoothstep(65.0, 100.0, distanceToEye);
+    if (fade <= 0.0) return;
+    float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
+    if (dot(n, position - eye) > 0.0) n = -n;
+    const float3 origin = position + n * max(0.035, distanceToEye * 0.001);
+    float occlusion = 0.0;
+    if ((flags & FlagSunShadows) && sunIntensity > 0.0 && dot(n, sunDirection) > 0.0)
+    {
+        const float direct = RadiancePeak(sunColor) * sunIntensity * saturate(dot(n, sunDirection));
+        if (TraceShadowAny(origin, sunDirection, min(120.0, maxRayDistance), true))
+            occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    }
+    if (flags & FlagLocalShadows)
+        occlusion += LocalOcclusion(position, n, origin);
+
+    float3 indirect = 0.0;
+    if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
+    {
+        uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = DiffuseDirection(n, state);
+        ray.TMin = 0.035;
+        ray.TMax = (flags & (FlagDiffuseGI | FlagEmissive)) ? 16.0 : 1.8;
+        HitInfo hit;
+        const bool solid = TraceNearest(ray, RAY_FLAG_NONE, hit);
+        if (solid && (flags & FlagAmbientOcclusion))
+            occlusion += 0.35 * saturate(1.0 - hit.t / 1.8);
+        if (solid && (flags & FlagDiffuseGI))
+        {
+            const float3 at = origin + ray.Direction * hit.t;
+            const float3 bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false);
+            indirect = LimitRadiance(bounce, 1.5) * (0.32 / (1.0 + 0.08 * hit.t * hit.t));
+        }
+        if (flags & FlagEmissive)
+        {
+            float t;
+            const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t);
+            if (t >= 0.0)
+                indirect = indirect * emission.a + LimitRadiance(emission.rgb, 3.0) * (0.5 / (1.0 + 0.05 * t * t));
+        }
+    }
+    const float4 result = float4(indirect, min(occlusion, 0.65)) * fade;
+    if (all(isfinite(result))) lightingDelta[id.xy] = result;
+}
+
+[numthreads(8, 8, 1)]
+void ResolveLighting(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= renderSize)) return;
+    const int2 pixel = int2(id.xy);
+    const float4 source = sceneColor[pixel];
+    litComposite[id.xy] = source;
+    bool valid;
+    const float3 position = WorldAt(pixel, valid);
+    if (!valid) return;
+    const float depth = dot(worldToClip[3], float4(position, 1.0));
+    if (depth <= 0.01 || depth > 100.0) return;
+    const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
+    float4 sum = 0.0;
+    float total = 0.0;
+    [unroll]
+    for (int i = 0; i < 9; ++i)
+    {
+        const int2 cell = pixel / 2 + int2(i % 3 - 1, i / 3 - 1);
+        if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) continue;
+        const int2 tap = int2(LightingPixel(uint2(cell)));
+        bool ok;
+        const float3 world = WorldAt(tap, ok);
+        if (!ok) continue;
+        const float planeError = abs(dot(world - position, n)) / max(0.05, depth * 0.005);
+        const float similarity = saturate(dot(n, DecodeGBufferNormal(gbufferNormal[tap])));
+        const float2 offset = float2(tap - pixel);
+        const float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
+        sum += lightingDelta[cell] * w;
+        total += w;
+    }
+    if (total < 0.05) return;
+    const float4 correction = sum / total;
+    // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
+    const float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
+        saturate((max(source.rgb, 0.0) + 0.04) / (max(RadiancePeak(source.rgb), 0.0) + 0.16));
+    litComposite[id.xy] = float4(source.rgb * (1.0 - correction.w) + tint * correction.rgb, source.a);
 }

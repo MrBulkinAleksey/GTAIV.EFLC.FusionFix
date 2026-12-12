@@ -30,8 +30,10 @@ namespace DxrScene
         uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
         uint32_t meshSlot;       // stable mesh hash, or emissive multiplier as float bits
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
+        float previous[3][4];
+        uint32_t motionFrame, valid, padding[2];
     };
-    static_assert(sizeof(InstanceMeta) == 32);
+    static_assert(sizeof(InstanceMeta) == 96);
 
     class Scene
     {
@@ -69,9 +71,15 @@ namespace DxrScene
                     return;
                 }
             }
-            if (shared->Signature != Protocol::Magic || shared->Serial == shared->SeenSerial ||
+            if (shared->Signature != Protocol::Magic ||
                 shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed)
                 return;
+            if (shared->Serial == shared->SeenSerial)
+            {
+                // An unchanged scene still rendered this frame with the same transforms.
+                lastMotionFrame = shared->Frame.FrameIndex;
+                return;
+            }
             try
             {
                 const bool firstBuild = !device;
@@ -154,6 +162,7 @@ namespace DxrScene
         {
             ComPtr<ID3D12Resource> result;
             uint64_t bytes;
+            uint32_t unusedSince = 0;
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
             std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
             bool colors = false, tangents = false;
@@ -203,7 +212,11 @@ namespace DxrScene
         uint64_t dynamicUploadCapacity = 0;
         uint64_t dynamicScratchCapacity = 0;
         uint64_t normalPatchCapacity = 0;
-        uint32_t evictCounter = 0;
+        uint32_t buildTick = 0, refits = 0;
+        bool pressure = false;
+        using TransformKey = std::pair<uint64_t, uint32_t>;
+        std::vector<Protocol::Instance> lastTransforms;
+        uint32_t lastMotionFrame = 0;
 
         static void Check(HRESULT hr, const char* message)
         {
@@ -272,7 +285,8 @@ namespace DxrScene
 
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
             inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
             inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             inputs.NumDescs = static_cast<UINT>(Protocol::MaxInstances);
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
@@ -280,7 +294,7 @@ namespace DxrScene
             if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
                 throw std::runtime_error("could not size the top-level acceleration structure");
             top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-            topScratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            topScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes), false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
@@ -781,7 +795,9 @@ namespace DxrScene
             dynamicScratch.Reset();
             normalPatchUpload.Reset();
             dynamicUploadCapacity = dynamicScratchCapacity = normalPatchCapacity = 0;
-            evictCounter = 0;
+            buildTick = refits = 0;
+            pressure = false;
+            lastTransforms.clear();
         }
 
         uint32_t Build()
@@ -834,23 +850,32 @@ namespace DxrScene
             bool evicted = false;
             uint64_t retiredBytes = 0;
             uint64_t retiredStorefrontBytes = 0;
-            const bool runEviction = hasNewMeshes || residentBytes > ((blasBudgetMiB << 20) * 3) / 4 ||
-                residentStorefrontBytes > (Protocol::StorefrontBlasBudgetBytes * 3) / 4 || (++evictCounter >= 120);
-            if (runEviction)
+            ++buildTick;
+            const auto limit = pressure ? 75u : 90u;
+            pressure = rejectedMeshes || residentBytes * 100 >= uint64_t(blasBudgetMiB) * (1ull << 20) * limit ||
+                residentStorefrontBytes * 100 >= uint64_t(Protocol::StorefrontBlasBudgetBytes) * limit;
+            // A full packet can drop a skinned BLAS. Never reuse that pose on its return.
+            if (hasNewMeshes || !shared->MotionOnly || buildTick % 120 == 0)
             {
-                evictCounter = 0;
                 used.reserve(bottoms.size() + 256);
                 for (uint32_t i = 0; i < shared->InstanceCount; ++i)
                     used.insert(shared->Instances[i].Id);
                 const size_t beforeEvict = bottoms.size();
                 for (auto it = bottoms.begin(); it != bottoms.end();)
                 {
+                    auto& bottom = it->second;
                     if (used.contains(it->first))
+                    {
+                        bottom.unusedSince = 0;
+                        ++it;
+                        continue;
+                    }
+                    if (!bottom.unusedSince) bottom.unusedSince = buildTick;
+                    if (!pressure && !bottom.dynamic && buildTick - bottom.unusedSince < 60)
                     {
                         ++it;
                         continue;
                     }
-                    auto& bottom = it->second;
                     retiredBytes += bottom.bytes;
                     if (bottom.storefront)
                         retiredStorefrontBytes += bottom.bytes;
@@ -963,8 +988,14 @@ namespace DxrScene
             // device metadata when only transforms or skinned vertices have changed.
             const bool motion = shared->MotionOnly && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
                 shared->InstanceCount == placedInstances;
+            // Stable slots give direct access to the previous transform on motion packets.
+            // Only reconstruct an identity lookup when membership changes.
+            std::map<TransformKey, size_t> previousSlots;
             if (!motion)
-                Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
+                for (size_t j = 0; j < lastTransforms.size(); ++j)
+                    if (lastTransforms[j].Owner)
+                        previousSlots.emplace(TransformKey{lastTransforms[j].Id, lastTransforms[j].Owner}, j);
+            Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
             auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
             auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
             uint32_t placed = 0;
@@ -1003,11 +1034,6 @@ namespace DxrScene
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
                 descs[placed] = desc;
-                if (motion)
-                {
-                    ++placed;
-                    continue;
-                }
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
                 InstanceMeta meta{};
@@ -1021,29 +1047,52 @@ namespace DxrScene
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
                 meta.meshSlot = emissive ? instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
+                if (instance.Owner && i < shared->DynamicCount)
+                {
+                    const TransformKey key{ instance.Id, instance.Owner };
+                    const auto old = motion ? previousSlots.end() : previousSlots.find(key);
+                    const size_t j = motion ? i : (old == previousSlots.end() ? lastTransforms.size() : old->second);
+                    if (j < lastTransforms.size() && lastTransforms[j].Id == instance.Id && lastTransforms[j].Owner == instance.Owner &&
+                        lastMotionFrame + 1u == shared->Frame.FrameIndex)
+                    {
+                        std::memcpy(meta.previous, lastTransforms[j].Transform, sizeof(meta.previous));
+                        meta.motionFrame = shared->Frame.FrameIndex;
+                        meta.valid = 1;
+                    }
+                }
                 metaDst[placed] = meta;
                 ++placed;
             }
+            lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
+            lastMotionFrame = shared->Frame.FrameIndex;
             instances->Unmap(0, nullptr);
+            metaUpload->Unmap(0, nullptr);
+            const auto metaCount = placed;
             if (motion)
             {
                 placed = placedInstances;
                 storefronts = placedStorefronts;
                 emissives = placedEmissive;
             }
-            else
-                metaUpload->Unmap(0, nullptr);
-            if (placed && !motion)
+            if (metaCount)
             {
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyBufferRegion(metaBuffer.Get(), 0, metaUpload.Get(), 0, uint64_t(placed) * sizeof(InstanceMeta));
+                list->CopyBufferRegion(metaBuffer.Get(), 0, metaUpload.Get(), 0, uint64_t(metaCount) * sizeof(InstanceMeta));
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             if (placed)
             {
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-                build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+                build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+                if (motion && refits < 60)
+                {
+                    build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                    build.SourceAccelerationStructureData = top->GetGPUVirtualAddress();
+                    ++refits;
+                }
+                else refits = 0;
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                 build.Inputs.NumDescs = placed;
                 build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();

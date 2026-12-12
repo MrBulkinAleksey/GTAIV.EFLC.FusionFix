@@ -2167,6 +2167,13 @@ public:
             // Hardware ray-traced reflections in the upscaler helper (raytracingscene.ixx)
             { 0, "PREF_RT_REFLECTIONS",         "REFLECTIONS", "RayTracedReflections",              "",                           0, nullptr, 0, 1 },
             { 0, "PREF_PLAYER_MESH_SHADOWS",    "NIGHTSHADOWS", "PlayerMeshShadows",                 "",                           0, nullptr, 0, 1 },
+            { 0, "PREF_RT_AO", "REFLECTIONS", "RayTracedAmbientOcclusion", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_SUN_SHADOWS", "REFLECTIONS", "RayTracedSunShadows", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_LOCAL_SHADOWS", "REFLECTIONS", "RayTracedLocalShadows", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_DIFFUSE_GI", "REFLECTIONS", "RayTracedDiffuseGI", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_EMISSIVE", "REFLECTIONS", "RayTracedEmissive", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_ADAPTIVE", "REFLECTIONS", "RayTracedAdaptive", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_ROUGH_RAYS", "REFLECTIONS", "RayTracedRoughRays", "", 0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2414,6 +2421,13 @@ public:
                 continue;
             AddRow(category, "SSR", "PREF_SSR", 3, "MENU_DISPLAY_SSR_QUALITY");
             AddRow(category, "RTReflections", "PREF_RT_REFLECTIONS", 2, toggle);
+            AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
+            AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
+            AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);
+            AddRow(category, "RTDiffuseGI", "PREF_RT_DIFFUSE_GI", 2, toggle);
+            AddRow(category, "RTEmissive", "PREF_RT_EMISSIVE", 2, toggle);
+            AddRow(category, "RTAdaptive", "PREF_RT_ADAPTIVE", 2, toggle);
+            AddRow(category, "RTRoughRays", "PREF_RT_ROUGH_RAYS", 2, toggle);
             AddRow(category, "SSGI", "PREF_SSGI", 2, toggle);
             AddRow(category, "Contact Shadows", "PREF_CONTACTSHADOWS", 2, toggle);
             AddRow(category, "SkinSSS", "PREF_SKIN_SSS", 2, toggle);

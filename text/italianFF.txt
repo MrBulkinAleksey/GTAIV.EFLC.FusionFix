@@ -364,6 +364,27 @@ GGX Lighting
 [WetWeather]
 Wet Weather
 
+[RTAO]
+RT Ambient Occlusion
+
+[RTSunShadows]
+RT Sun Shadows
+
+[RTLocalShadows]
+RT Local Shadows
+
+[RTDiffuseGI]
+RT Diffuse GI
+
+[RTEmissive]
+RT Emissive Lighting
+
+[RTAdaptive]
+RT Adaptive Sampling
+
+[RTRoughRays]
+RT Rough Reflections
+
 [PlayerMeshShad]
 Player Mesh Shadows
 

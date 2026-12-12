@@ -8,11 +8,14 @@ module;
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <raytracing_scene_protocol.hpp>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -77,6 +80,8 @@ namespace
         std::shared_ptr<const std::vector<std::array<float, 3>>> posedPositions; // non-null for live-skinned peds
         uint64_t dynamicMeshId = 0;
         uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
+        uintptr_t owner = 0;
+        uint32_t part = 0;
         uintptr_t sourceEntity = 0;    // non-zero for cached CDummyObject instances (filtered if an active CObject replaces it)
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
         uint32_t flags = 0;
@@ -85,7 +90,7 @@ namespace
 
         bool operator==(const Instance& other) const
         {
-            return mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
+            return owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 posedPositions == other.posedPositions && overrideTexture == other.overrideTexture &&
                 flags == other.flags && colorRgb8 == other.colorRgb8 && detailedTexture == other.detailedTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
@@ -157,6 +162,7 @@ namespace
     };
     std::mutex priorityCameraMutex;
     PriorityCamera priorityCamera;
+    std::array<PriorityFrustum, 2> priorityReflections{};
 
     // Active local lights collected from CRenderPhaseDeferredLighting_LightsToScreen each frame.
     std::mutex lightMutex;
@@ -483,34 +489,31 @@ namespace
         {
             const uint32_t blockBytes = isDxt1 ? 8u : 16u;
             const uint32_t colorOffset = isDxt1 ? 0u : 8u;
-            for (uint32_t y = 0; y < outH; ++y)
+            // Group destination samples by source block, including non-integral reductions.
+            for (uint32_t y = 0; y < outH;)
             {
-                const uint32_t sy = (y * height) / outH;
-                const uint32_t by = sy / 4u;
-                const uint32_t ly = sy & 3u;
-                for (uint32_t x = 0; x < outW; ++x)
+                const uint32_t by = (y * height / outH) / 4;
+                const uint32_t endY = (std::min)(outH, ((by + 1) * 4 * outH + height - 1) / height);
+                for (uint32_t x = 0; x < outW;)
                 {
-                    const uint32_t sx = (x * width) / outW;
-                    const uint32_t bx = sx / 4u;
-                    const uint32_t lx = sx & 3u;
-                    const uintptr_t blockAddr = reinterpret_cast<uintptr_t>(src) + size_t(by) * pitch + size_t(bx) * blockBytes;
-                    uint8_t colorBlock[8];
-                    if (!Copy(colorBlock, blockAddr + colorOffset, sizeof(colorBlock)))
+                    const uint32_t bx = (x * width / outW) / 4;
+                    const uint32_t endX = (std::min)(outW, ((bx + 1) * 4 * outW + width - 1) / width);
+                    const uintptr_t address = reinterpret_cast<uintptr_t>(src) + size_t(by) * pitch + size_t(bx) * blockBytes;
+                    uint8_t block[16], texels[16][4];
+                    if (!Copy(block, address, blockBytes))
                         return false;
-                    uint8_t texels[16][4];
-                    DecodeDxtColorBlock(colorBlock, texels, isDxt1);
-                    const uint32_t pixelIndex = ly * 4u + lx;
-                    if (isDxt35)
-                    {
-                        uint8_t alphaBlock[8];
-                        if (!Copy(alphaBlock, blockAddr, sizeof(alphaBlock)))
-                            return false;
-                        texels[pixelIndex][3] = (format == FmtDxt3)
-                            ? DecodeDxt3Alpha(alphaBlock, pixelIndex)
-                            : DecodeDxt5Alpha(alphaBlock, pixelIndex);
-                    }
-                    std::memcpy(&dstRgba[(size_t(y) * outW + x) * 4], texels[pixelIndex], 4);
+                    DecodeDxtColorBlock(block + colorOffset, texels, isDxt1);
+                    for (auto v = y; v < endY; ++v)
+                        for (auto u = x; u < endX; ++u)
+                        {
+                            const auto i = ((v * height / outH) & 3u) * 4u + ((u * width / outW) & 3u);
+                            if (isDxt35)
+                                texels[i][3] = format == FmtDxt3 ? DecodeDxt3Alpha(block, i) : DecodeDxt5Alpha(block, i);
+                            std::memcpy(dstRgba + (size_t(v) * outW + u) * 4, texels[i], 4);
+                        }
+                    x = endX;
                 }
+                y = endY;
             }
             return true;
         }
@@ -690,6 +693,7 @@ namespace
         const auto params = Read<uintptr_t>(shader + 0x14);
         const auto count = Read<uint8_t>(shader + 0x1c);
         const auto types = Read<uintptr_t>(shader + 0x24);
+        const auto hashes = Read<uintptr_t>(shader + 0x34);
         if (!params || !types || !count || count > 32)
             return;
         for (uint8_t i = 0; i < count; ++i)
@@ -701,6 +705,16 @@ namespace
                 continue;
             const auto resolved = ResolveGrcTexture(tex);
             if (!resolved) continue;
+            // Lowercase Jenkins hashes use the same parameter order as emissiveMultiplier.
+            const auto hash = hashes ? Read<uint32_t>(hashes + size_t(i) * 4) : 0u;
+            switch (hash)
+            {
+            case 0xf1fe2b71u: mesh.grcTexture = resolved; continue; // DiffuseSampler
+            case 0x46b7c64fu: // BumpSampler
+            case 0x8ac11cb0u: mesh.normalTexture = resolved; continue; // NormalSampler
+            case 0x691b10c8u: // SpecularSampler
+            case 0x608799c6u: mesh.specTexture = resolved; continue; // SpecSampler
+            }
             char name[64]{};
             const auto namePtr = Read<uintptr_t>(tex + 0x14);
             std::string lower;
@@ -1587,6 +1601,8 @@ namespace
             if (bm[3][0] * bm[3][0] + bm[3][1] * bm[3][1] + bm[3][2] * bm[3][2] < 0.04f)
                 continue;
             auto& inst = snapshot.instances.emplace_back();
+            inst.owner = vehicle;
+            inst.part = wb.boneIndex + 1u;
             inst.mesh = wheelMesh;
             inst.flags = Protocol::InstanceFlags::Vehicle;
             for (int row = 0; row < 3; ++row)
@@ -2010,6 +2026,10 @@ namespace
             stagingLights.clear();
             readyLights.clear();
         }
+        {
+            std::lock_guard lock(priorityCameraMutex);
+            priorityReflections = {};
+        }
         auto empty = std::make_shared<Snapshot>();
         empty->sceneEpoch = ++sceneEpoch;
         published.store(std::move(empty));
@@ -2158,6 +2178,10 @@ namespace
             camera = priorityCamera;
         }
         const auto reflections = ReflectedPriorityFrusta(camera);
+        {
+            std::lock_guard lock(priorityCameraMutex);
+            priorityReflections = reflections;
+        }
         const auto visibleInGlass = [&](const WorldBox& bounds)
         {
             return std::ranges::any_of(reflections, [&](const auto& frustum) { return bounds.Intersects(frustum); });
@@ -2406,6 +2430,16 @@ namespace
         constexpr uint32_t MaxAnimatedPeds = 16;
         constexpr float MaxAnimatedDistSq = 60.0f * 60.0f;
         uint32_t animatedPeds = 0;
+        struct PoseJob
+        {
+            size_t index;
+            std::shared_ptr<const Mesh> mesh;
+            std::shared_ptr<const std::vector<SkinMatrix>> bones;
+        };
+        std::vector<PoseJob> jobs;
+        // A permanent excess of vertex updates would starve new BLAS uploads. Admit whole
+        // skeletons in priority order and use the normal rigid fallback beyond the budget.
+        size_t poseBudget = Protocol::GeometryCapacity * 3 / 4;
         std::vector<SkinMatrix> skinMats;
         for (const auto& candidate : candidates)
         {
@@ -2430,17 +2464,24 @@ namespace
                     (candidate.priorityDistanceSquared < 0.0f || candidate.distanceSquared <= MaxAnimatedDistSq) &&
                     std::ranges::any_of(pedMeshes, [](const PedMesh& part) { return !part.mesh->skin.empty(); }))
                 {
-                    if (ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
+                    size_t poseBytes = 0;
+                    for (const auto& pm : pedMeshes)
+                        if (!pm.mesh->skin.empty())
+                            poseBytes += sizeof(Protocol::Geometry) + pm.mesh->positions.size() * sizeof(pm.mesh->positions.front());
+                    if (poseBytes <= poseBudget && ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
                     {
+                        poseBudget -= poseBytes;
                         skinThisPed = true;
                         ++animatedPeds;
                     }
                 }
+                const auto bones = skinThisPed ? std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats)) : nullptr;
                 for (const auto& pm : pedMeshes)
                 {
                     if (snapshot->instances.size() == Protocol::MaxInstances)
                         break;
                     auto& instance = snapshot->instances.emplace_back();
+                    instance.owner = candidate.entity;
                     instance.mesh = pm.mesh;
                     instance.overrideTexture = pm.diffuseTexture;
                     instance.flags = candidate.flags;
@@ -2449,7 +2490,7 @@ namespace
                     bool skinnedInstance = false;
                     if (skinThisPed && !pm.mesh->skin.empty())
                     {
-                        if (auto posed = SkinMeshPositions(*pm.mesh, skinMats))
+                        if (pm.mesh->skin.size() == pm.mesh->positions.size() && !bones->empty())
                         {
                             const DynamicMeshKey key{ candidate.entity, pm.mesh->id };
                             auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
@@ -2457,7 +2498,7 @@ namespace
                                 it->second.id = ++nextMeshId;
                             it->second.lastUsed = now;
                             instance.dynamicMeshId = it->second.id;
-                            instance.posedPositions = std::move(posed);
+                            jobs.push_back({ snapshot->instances.size() - 1, pm.mesh, bones });
                             skinnedInstance = true;
                         }
                     }
@@ -2487,6 +2528,7 @@ namespace
                 auto& instance = instances.emplace_back();
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
+                instance.owner = candidate.entity;
                 instance.colorRgb8 = vehiclePaint;
                 instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
@@ -2516,14 +2558,22 @@ namespace
                 snapshot->instances.push_back(inst);
             }
         };
-        // Send time-sensitive poses before using the shared geometry packet to stream other BLAS.
-        std::stable_partition(snapshot->instances.begin(), snapshot->instances.end(),
-            [](const Instance& instance) { return instance.dynamicMeshId != 0; });
+        // Only immutable copies cross threads. Overlap skinning with storefront and world filtering.
+        auto skin = [&jobs]()
+        {
+            std::vector<decltype(Instance::posedPositions)> results;
+            results.reserve(jobs.size());
+            for (const auto& job : jobs)
+                results.push_back(SkinMeshPositions(*job.mesh, *job.bones));
+            return results;
+        };
+        std::future<decltype(skin())> poses;
+        if (!jobs.empty())
+            poses = std::async(std::launch::async | std::launch::deferred, skin);
         const auto worldInstanceCount = snapshot->instances.size();
         appendInstances(storefronts, false);
         appendInstances(staticCache.storefronts, true);
-        // Storefronts have reserved BLAS memory and need first use of the shared upload packet as well.
-        std::rotate(snapshot->instances.begin(), snapshot->instances.begin() + worldInstanceCount, snapshot->instances.end());
+
         // The large, static tail is immutable while a render-thread snapshot references it.
         if (refreshStatic || !staticCache.filtered || staticCache.replacements != activeDummyObjects)
         {
@@ -2536,6 +2586,15 @@ namespace
             if (!staticCache.filtered || *filtered != *staticCache.filtered)
                 staticCache.filtered = std::move(filtered);
         }
+        auto split = snapshot->instances.begin() + worldInstanceCount;
+        if (poses.valid())
+        {
+            const auto results = poses.get();
+            for (size_t i = 0; i < jobs.size(); ++i)
+                snapshot->instances[jobs[i].index].posedPositions = results[i];
+            std::stable_partition(snapshot->instances.begin(), split, [](const Instance& inst) { return inst.dynamicMeshId != 0; });
+        }
+        std::rotate(snapshot->instances.begin(), split, snapshot->instances.end());
         snapshot->world = staticCache.filtered;
         snapshot->worldCount = (std::min)(snapshot->world->size(), Protocol::MaxInstances - snapshot->instances.size());
 
@@ -2639,22 +2698,49 @@ namespace
         if (next.world != old.world || next.instances.size() != old.instances.size() ||
             next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings)
             return false;
+        // Preserve admission priority on full packets, but match surviving slots independently of distance.
+        auto order = [](const auto& instances)
+        {
+            std::vector<size_t> indices(instances.size());
+            std::iota(indices.begin(), indices.end(), size_t{0});
+            auto key = [&](size_t i)
+            {
+                const auto& item = instances[i];
+                return std::tuple{ item.owner, item.part, item.mesh->id, item.dynamicMeshId };
+            };
+            std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) { return key(a) < key(b); });
+            return indices;
+        };
+        std::vector<size_t> before, after;
+        std::vector<uint32_t> remapped;
+        const bool sameOrder = std::equal(old.instances.begin(), old.instances.end(), next.instances.begin(),
+            [](const Instance& a, const Instance& b) { return a.owner == b.owner && a.part == b.part && a.mesh == b.mesh; });
+        if (!sameOrder)
+        {
+            before = order(old.instances);
+            after = order(next.instances);
+            remapped.resize(link.dynamicSlots.size());
+        }
         size_t bytes = 0;
         std::unordered_set<uint64_t> posed;
-        for (size_t i = 0; i < next.instances.size(); ++i)
+        for (size_t k = 0; k < next.instances.size(); ++k)
         {
+            const size_t i = sameOrder ? k : after[k];
+            const size_t j = sameOrder ? k : before[k];
+            if (!sameOrder) remapped[i] = link.dynamicSlots[j];
             const auto& a = next.instances[i];
-            const auto& b = old.instances[i];
-            if (a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
+            const auto& b = old.instances[j];
+            if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.colorRgb8 != b.colorRgb8)
                 return false;
-            if (link.dynamicSlots[i] == UINT32_MAX || !a.dynamicMeshId) continue;
+            if (link.dynamicSlots[j] == UINT32_MAX || !a.dynamicMeshId) continue;
             if (!a.posedPositions || a.posedPositions->size() != a.mesh->positions.size() ||
                 !posed.insert(a.dynamicMeshId).second)
                 return false;
             bytes += sizeof(Protocol::Geometry) + a.posedPositions->size() * sizeof(a.posedPositions->front());
             if (bytes > Protocol::GeometryCapacity) return false;
         }
+        if (!sameOrder) link.dynamicSlots.swap(remapped);
         auto* dst = shared.GeometryData;
         for (size_t i = 0; i < next.instances.size(); ++i)
         {
@@ -2887,6 +2973,12 @@ namespace
                         std::memcpy(data + sizeof(record), posVec.data(), vertices);
                         bytes += sizeof(record) + vertices;
                     }
+                    else
+                    {
+                        // Never pair an old pose with the new transform. Leave this mesh out until it fits.
+                        link.moreToSend = true;
+                        continue;
+                    }
                 }
                 uint32_t diffuseSlot = 0;
                 if (!mesh.storefront && !mesh.uvs.empty())
@@ -2904,6 +2996,7 @@ namespace
                 if (index < link.dynamicSlots.size()) link.dynamicSlots[index] = instances;
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
+                out.Owner = uint32_t(instance.owner) ^ (instance.part * 2654435761u);
                 out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u) |
                     (mesh.emissive ? Protocol::InstanceFlags::Emissive : 0u) |
                     (mesh.emissiveOnly ? Protocol::InstanceFlags::EmissiveOnly : 0u) |
@@ -2994,17 +3087,45 @@ namespace
                         return;
                     std::lock_guard lock(lightMutex);
                     AppendOffscreenMapLights();
-                    const float cx = lastCameraPos[0], cy = lastCameraPos[1], cz = lastCameraPos[2];
                     if (stagingLights.size() > Protocol::MaxLights)
                     {
-                        std::partial_sort(stagingLights.begin(), stagingLights.begin() + Protocol::MaxLights, stagingLights.end(),
-                            [cx, cy, cz](const Protocol::Light& a, const Protocol::Light& b)
+                        std::array<PriorityFrustum, 2> glass;
+                        Vector eye{ lastCameraPos[0], lastCameraPos[1], lastCameraPos[2] };
+                        {
+                            std::lock_guard cameraLock(priorityCameraMutex);
+                            if (priorityCamera.frustum.count) eye = priorityCamera.eye;
+                            glass = priorityReflections;
+                        }
+                        auto score = [&](const Protocol::Light& l)
+                        {
+                            const float x = eye.x - l.Position[0], y = eye.y - l.Position[1], z = eye.z - l.Position[2];
+                            const float d2 = x*x + y*y + z*z;
+                            const float power = (std::max)({l.Color[0], l.Color[1], l.Color[2]});
+                            float weight = 1.0f;
+                            if (l.Flags & Protocol::LightFlags::Spot)
                             {
-                                const float da = (a.Position[0] - cx) * (a.Position[0] - cx) + (a.Position[1] - cy) * (a.Position[1] - cy) + (a.Position[2] - cz) * (a.Position[2] - cz);
-                                const float db = (b.Position[0] - cx) * (b.Position[0] - cx) + (b.Position[1] - cy) * (b.Position[1] - cy) + (b.Position[2] - cz) * (b.Position[2] - cz);
-                                return da < db;
-                            });
-                        stagingLights.resize(Protocol::MaxLights);
+                                const float cosine = (x*l.Direction[0] + y*l.Direction[1] + z*l.Direction[2]) / std::sqrt(d2 + 0.01f);
+                                weight *= 0.5f + 0.5f * std::clamp((cosine - l.OuterCos) * 4.0f, 0.0f, 1.0f);
+                            }
+                            const float r = 1.0f / (std::max)(l.InverseRadius, 0.001f);
+                            const auto& p = l.Position;
+                            const WorldBox bounds{ {p[0]-r, p[1]-r, p[2]-r}, {p[0]+r, p[1]+r, p[2]+r} };
+                            if (std::ranges::any_of(glass, [&](const auto& plane) { return bounds.Intersects(plane); }))
+                                weight *= 1.6f;
+                            return weight * std::sqrt((std::max)(power, 0.0f)) / (1.0f + d2 * l.InverseRadius * l.InverseRadius);
+                        };
+                        std::vector<std::pair<float, size_t>> ranked;
+                        ranked.reserve(stagingLights.size());
+                        for (size_t i = 0; i < stagingLights.size(); ++i)
+                        {
+                            const float s = score(stagingLights[i]);
+                            ranked.emplace_back(std::isfinite(s) ? -s : 0.0f, i);
+                        }
+                        std::partial_sort(ranked.begin(), ranked.begin() + Protocol::MaxLights, ranked.end());
+                        readyLights.clear();
+                        for (size_t i = 0; i < Protocol::MaxLights; ++i)
+                            readyLights.push_back(stagingLights[ranked[i].second]);
+                        return;
                     }
                     readyLights.swap(stagingLights);
                 };

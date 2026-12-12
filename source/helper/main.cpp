@@ -634,6 +634,7 @@ namespace
 
     struct FrameParams
     {
+        ID3D12Resource* litColor = nullptr;
         uint32_t width = 0;           // render size
         uint32_t height = 0;
         uint32_t outputWidth = 0;
@@ -777,7 +778,7 @@ namespace
                 return false;
 
             NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
-            eval.Feature.pInColor = d.Texture(Protocol::Texture::Color);
+            eval.Feature.pInColor = frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color);
             eval.Feature.pInOutput = d.Texture(Protocol::Texture::Output);
             eval.pInDepth = d.Texture(Protocol::Texture::Depth);
             eval.pInMotionVectors = d.Texture(Protocol::Texture::Motion);
@@ -962,7 +963,7 @@ namespace
             ffxDispatchDescUpscale dispatch{};
             dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
             dispatch.commandList = cmd;
-            dispatch.color = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Color), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            dispatch.color = ffxApiGetResourceDX12(frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             dispatch.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             dispatch.motionVectors = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             if (frame.reactive)
@@ -1998,6 +1999,12 @@ namespace
                 }
                 else
                 {
+                    if ((flags & Protocol::ConfigureFlags::RayTracingDiffuse) &&
+                        !device.CreateTexture(T::RtDiffuse, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false))
+                    {
+                        device.ReleaseTexture(T::RtDiffuse);
+                        Log("DXR diffuse texture unavailable, using HDR tint");
+                    }
                     if (!device.CreateTexture(T::RtGlassReflection, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
                     {
                         device.ReleaseTexture(T::RtGlassReflection);
@@ -2216,9 +2223,15 @@ namespace
                     device.Transition(cmd, true, { T::RtGlassReflection });
                 if (glassColor)
                     device.Transition(cmd, true, { T::RtGlassSceneColor });
+                auto diffuse = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse)
+                    ? device.Texture(T::RtDiffuse) : nullptr;
+                if (diffuse)
+                    device.Transition(cmd, true, { T::RtDiffuse });
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
-                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, width, height, Log);
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, width, height, frame.litColor, Log);
+                if (diffuse)
+                    device.Transition(cmd, false, { T::RtDiffuse });
                 if (glassColor)
                     device.Transition(cmd, false, { T::RtGlassSceneColor });
                 if (glass)
@@ -2242,6 +2255,8 @@ namespace
                 generationStats.prepareGaps += preparedFrameId != 0 && frame.frameId != preparedFrameId + 1;
                 generationStats.hudLess += frame.hudLess;
             }
+            if (frame.litColor)
+                rayTracingReflections.TransitionLighting(cmd, frame.litColor, false);
             preparedFrameId = frame.frameId;
             preparedHudLess = frame.hudLess;
             device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });

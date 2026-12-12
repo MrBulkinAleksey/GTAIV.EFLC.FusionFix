@@ -735,6 +735,8 @@ private:
                 if (R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
+                out.FeatureFlags = R.RTFeatureFlags();
+                out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 out.FastChecker = R.bRTReflectionsFast;
                 out.GlassRoughness = R.fRTGlassRoughness;
                 out.FullRoughness = R.fRTReflectionsFullRoughness;
