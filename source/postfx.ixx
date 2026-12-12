@@ -820,7 +820,7 @@ private:
             };
         Upscaler::NotifyRayTracingEvaluated = [](bool evaluated, uint32_t frame)
             {
-                const bool valid = evaluated && Upscaler::IsRayTracingReady && Upscaler::IsRayTracingReady();
+                const bool valid = evaluated && Upscaler::HasReflectionCopy() && Upscaler::IsRayTracingReady && Upscaler::IsRayTracingReady();
                 PostFxResources.bRTReflectionValid = valid;
                 if (valid)
                     PostFxResources.nRTReflectionFrame = frame;

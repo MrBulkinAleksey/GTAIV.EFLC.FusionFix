@@ -1244,6 +1244,11 @@ void Filter(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
     const uint2 coord = id.xy;
+    if (all(coord == 0u))
+    {
+        outputReflection[coord] = float4(frame & 2047u, (frame >> 11) & 2047u, frame >> 22, 0.0);
+        return;
+    }
     const float4 centre = parity == 0u ? reflectionHistoryB[coord] : reflectionHistoryA[coord];
     const float depthC = parity == 0u ? reflectionGeometryB[coord].z : reflectionGeometryA[coord].z;
     if (depthC <= 0.0)

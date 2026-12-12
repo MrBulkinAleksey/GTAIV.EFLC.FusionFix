@@ -238,6 +238,12 @@ export void RenderScreenSpaceReflections()
         effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RTReflectionTex->mD3DTexture : nullptr);
     if (h.fUseRayReflections)
         effect->SetFloat(h.fUseRayReflections, rtOn ? 1.0f : 0.0f);
+    if (rtOn)
+    {
+        const auto frame = R.nRTReflectionFrame;
+        const float stamp[] = { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22) };
+        effect->SetFloatArray("rayFrameStamp", stamp, 3);
+    }
     if (h.vec2RayReflectionInvSize)
     {
         const float invSize[2] = { 1.0f / (std::max)(width, 1.0f), 1.0f / (std::max)(height, 1.0f) };
@@ -266,11 +272,11 @@ export void RenderScreenSpaceReflections()
         {
             const HRESULT rtHr = pDevice->SetRenderTarget(0, target);
             const HRESULT passHr = effect->BeginPass(pass);
-            effect->CommitChanges();
+            const HRESULT commitHr = effect->CommitChanges();
             BindEffectSamplers(pDevice, effect);
             SSRTrace::State(pDevice, "ssr pass");
             const HRESULT drawHr = screenQuad.Draw(pDevice);
-            effect->EndPass();
+            const HRESULT endHr = effect->EndPass();
             if (SSRTrace::Active())
             {
                 D3DVIEWPORT9 view = {};
@@ -279,6 +285,7 @@ export void RenderScreenSpaceReflections()
                     pass, passes, static_cast<void*>(target), unsigned(view.Width), unsigned(view.Height),
                     unsigned(rtHr), unsigned(passHr), unsigned(drawHr));
             }
+            return SUCCEEDED(rtHr) && SUCCEEDED(passHr) && SUCCEEDED(commitHr) && SUCCEEDED(drawHr) && SUCCEEDED(endHr);
         };
         // The depth the march steps through, at half the full size whatever size SSR runs at;
         // timed with the march. Skipped in DXR-only mode (SSR off, RayTracedReflections on).
@@ -286,7 +293,7 @@ export void RenderScreenSpaceReflections()
         {
             ProfilerMark(pDevice, kProfSSRTrace, true);
             setPassSize(float(DWORD(width) / 2), float(DWORD(height) / 2));
-            draw(4, R.SSRMarchDepthSurf);
+            const bool depthOk = draw(4, R.SSRMarchDepthSurf);
             setPassSize(half ? float(DWORD(width) / 2) : width, half ? float(DWORD(height) / 2) : height);
             effect->SetTexture(h.MarchDepthTex2D, R.SSRMarchDepthTex->mD3DTexture);
 
@@ -297,18 +304,17 @@ export void RenderScreenSpaceReflections()
                 pDevice->GetRenderTarget(1, &oldTarget1);
                 pDevice->SetRenderTarget(1, R.SSRHitDistSurf[half]);
             }
-            draw(0, R.SSRTraceSurf[half]);
+            const bool traceOk = draw(0, R.SSRTraceSurf[half]);
             ProfilerMark(pDevice, kProfSSRTrace, false);
             if (temporal || hitDistances)
             {
                 pDevice->SetRenderTarget(1, oldTarget1);
                 SAFE_RELEASE(oldTarget1);
             }
-            if (rtOn && R.SSRTraceTex[1] && R.SSRTraceTex[1]->mD3DTexture)
+            if (depthOk && traceOk && rtOn && R.SSRTraceTex[1] && R.SSRTraceTex[1]->mD3DTexture)
             {
-                if (!half && R.SSRTraceSurf[0] && R.SSRTraceSurf[1])
-                    pDevice->StretchRect(R.SSRTraceSurf[0], nullptr, R.SSRTraceSurf[1], nullptr, D3DTEXF_LINEAR);
-                R.bSSRTraceHalfValid = half || (R.SSRTraceSurf[0] && R.SSRTraceSurf[1]);
+                R.bSSRTraceHalfValid = half || (R.SSRTraceSurf[0] && R.SSRTraceSurf[1] &&
+                    SUCCEEDED(pDevice->StretchRect(R.SSRTraceSurf[0], nullptr, R.SSRTraceSurf[1], nullptr, D3DTEXF_LINEAR)));
             }
         }
         else

@@ -1440,11 +1440,11 @@ namespace
             while (true)
             {
                 auto elapsed = static_cast<DWORD>(GetTickCount64() - start);
-                if (elapsed >= timeout)
+                if (timeout && elapsed >= timeout)
                     return Answer::None;
 
                 HANDLE handles[] = { response, process };
-                auto wait = WaitForMultipleObjects(2, handles, FALSE, timeout - elapsed);
+                auto wait = WaitForMultipleObjects(2, handles, FALSE, timeout ? timeout - elapsed : 0);
                 if (wait != WAIT_OBJECT_0)
                     return Answer::None;
 
@@ -1519,11 +1519,16 @@ namespace
     uint32_t configuredPreset = 0;
     uint32_t configuredFlags = 0;
     bool rtGlassCopySubmitted = false;
+    bool rtCopySubmitted = false;
     bool configureFailed = false;
     // A timeout leaves the upscaler on temporal AA until this retry. A new configuration also brings new fences,
     // which a late signal of the helper can't take back down past the one signalled from the CPU.
     uint64_t retryConfigureAt = 0;
     uint32_t configureRetries = 0;
+    uint64_t configureStart = 0;
+    bool configuring = false;
+    bool draining = false;
+    uint32_t restarts = 0;
     uint32_t successfulEvaluations = 0;
     // Wine without the game's semaphores: the helper answers once its GPU work is done, which it waits up to 2 s for
     constexpr DWORD CpuSyncTimeout = 2500;
@@ -1576,7 +1581,9 @@ namespace
     // Without this the choice vanished from the menu until the game was restarted.
     void Lost()
     {
-        static uint32_t restarts = 0;
+        configuring = draining = false;
+        generatedValue = 0;
+        presentWindow = nullptr;
         if (restarts++ >= 3)
         {
             Log("The helper exited, it is not started again any more");
@@ -1619,6 +1626,8 @@ namespace
     void ScheduleRetry()
     {
         configureFailed = true;
+        generatedValue = 0;
+        preparedFrameId = 0;
         successfulEvaluations = 0;
         const auto now = GetTickCount64();
         if (configureRetries < 5)
@@ -1642,9 +1651,9 @@ namespace
     void EvaluationSucceeded()
     {
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
-        if (configureRetries && ++successfulEvaluations >= 60)
+        if ((configureRetries || restarts) && ++successfulEvaluations >= 60)
         {
-            configureRetries = 0;
+            restarts = configureRetries = 0;
             successfulEvaluations = 0;
         }
     }
@@ -1653,6 +1662,8 @@ namespace
     // ago, the helper answers once its GPU work is submitted. False: nothing can be asked of the helper now.
     bool CollectPending()
     {
+        if (configuring || draining)
+            return false;
         if (!helper.pending)
             return true;
 
@@ -1679,6 +1690,7 @@ namespace
         }
         if (answer == HelperProcess::Answer::None)
         {
+            draining = true;
             ScheduleRetry();
             return false;
         }
@@ -1784,9 +1796,78 @@ export namespace Upscaler
         return generation.load();
     }
 
+    // A timed-out request retains exclusive use of the shared packet until acknowledged or retired.
+    static void PollConfiguration()
+    {
+        const auto answer = helper.Collect(0);
+        if (answer == HelperProcess::Answer::None)
+        {
+            if (WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0)
+            {
+                Lost();
+                return;
+            }
+            const auto now = GetTickCount64();
+            if ((configuring && now - configureStart >= 15000) || (draining && now >= retryConfigureAt))
+            {
+                Log("Retiring unresponsive helper");
+                if (TerminateProcess(helper.process, ERROR_TIMEOUT))
+                {
+                    draining = true;
+                    configuring = false;
+                    retryConfigureAt = now + 2000;
+                }
+                else if (WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0)
+                    Lost();
+                else
+                    Fail();
+            }
+            return;
+        }
+        if (draining)
+        {
+            draining = false;
+            return;
+        }
+        configuring = false;
+        auto& shared = *helper.shared;
+        if (answer != HelperProcess::Answer::Ok)
+        {
+            Log("Configure failed: %s", shared.Message);
+            return;
+        }
+        const auto flags = configuredFlags;
+        const auto outputWidth = configuredOutputWidth, outputHeight = configuredOutputHeight;
+        bridge->gameFence = (shared.Flags & Protocol::ConfigureFlags::GameFence) != 0;
+        if (bridge->wine)
+            Log("Synchronization: %s", bridge->gameFence ? "the game's semaphore, on the GPU" : "on the CPU");
+        if ((flags & Protocol::ConfigureFlags::FrameGeneration) && !(shared.Flags & Protocol::ConfigureFlags::FrameGeneration))
+            Log("Frame generation could not be set up, the upscaler works without it");
+        if ((flags & Protocol::ConfigureFlags::HelperPresent) && !(shared.Flags & Protocol::ConfigureFlags::HelperPresent))
+            Log("The helper could not set up its presentation, the game presents");
+        else if ((flags & Protocol::ConfigureFlags::AmdPacing) && !(shared.Flags & Protocol::ConfigureFlags::AmdPacing))
+            Log("AMD's frame generation swap chain could not be set up: the helper paces the frames itself");
+        if (!bridge->Import(shared, configuredWidth, configuredHeight, outputWidth, outputHeight))
+        {
+            Log("Configure %ux%u -> %ux%u: the shared resources could not be imported", configuredWidth, configuredHeight, outputWidth, outputHeight);
+            return;
+        }
+        if (shared.Flags & Protocol::ConfigureFlags::HelperPresent)
+            presentWindow = reinterpret_cast<HWND>(shared.ChildWindow);
+        Log("Configured %ux%u -> %ux%u in %llu ms: %s", configuredWidth, configuredHeight, outputWidth, outputHeight,
+            GetTickCount64() - configureStart, shared.Message);
+
+        configureFailed = false;
+        generationFailed = false;
+        retryConfigureAt = 0;
+        fenceValue = 0;
+    }
+
     // Render thread, every frame: starts the helper once the device is known
     void Update()
     {
+        if (state == State::Ready && (configuring || draining))
+            PollConfiguration();
         if (state == State::Idle)
         {
             auto device = RageDirect3DDevice9::GetRuntimeDevice();
@@ -1827,7 +1908,11 @@ export namespace Upscaler
         {
             bool ok = false;
             if (!helper.PollStarted(ok))
+            {
+                if (GetTickCount64() - startedAt > 30000 && TerminateProcess(helper.process, ERROR_TIMEOUT))
+                    startedAt = GetTickCount64();
                 return;
+            }
             if (!ok)
             {
                 Log("The helper failed to start: %s", helper.shared ? helper.shared->Message : "");
@@ -1849,7 +1934,7 @@ export namespace Upscaler
         Timing::NextFrame();
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
-        rtGlassCopySubmitted = false;
+        rtGlassCopySubmitted = rtCopySubmitted = false;
         if (state != State::Ready || !IsAvailable(backend) || !frame.Color || !frame.Depth || !frame.Motion || !frame.Output)
             return false;
 
@@ -1918,46 +2003,10 @@ export namespace Upscaler
             shared.PresentFenceHandle = 0;
             if (bridge->PrepareGameFence(shared, helper.process))
                 shared.Flags |= Protocol::ConfigureFlags::GameFence;
-            const auto configureStart = GetTickCount64();
-            // CollectPending above has already drained the previous request, so preserve the answer kind here:
-            // a timeout is recoverable, while an explicit unsupported configuration should not be retried forever.
+            configureStart = GetTickCount64();
+            configuring = true;
             helper.Post(Protocol::Command::Configure);
-            const auto answer = helper.Collect(15000);
-            if (answer != HelperProcess::Answer::Ok)
-            {
-                bool exited = WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0;
-                Log("Configure %ux%u -> %ux%u failed after %llu ms%s: %s", frame.Width, frame.Height, outputWidth, outputHeight,
-                    GetTickCount64() - configureStart, exited ? ", the helper exited" : "", shared.Message);
-                if (exited)
-                    Lost();
-                else if (answer == HelperProcess::Answer::None)
-                    ScheduleRetry();
-                return false;
-            }
-            bridge->gameFence = (shared.Flags & Protocol::ConfigureFlags::GameFence) != 0;
-            if (bridge->wine)
-                Log("Synchronization: %s", bridge->gameFence ? "the game's semaphore, on the GPU" : "on the CPU");
-            if ((flags & Protocol::ConfigureFlags::FrameGeneration) && !(shared.Flags & Protocol::ConfigureFlags::FrameGeneration))
-                Log("Frame generation could not be set up, the upscaler works without it");
-            if ((flags & Protocol::ConfigureFlags::HelperPresent) && !(shared.Flags & Protocol::ConfigureFlags::HelperPresent))
-                Log("The helper could not set up its presentation, the game presents");
-            else if ((flags & Protocol::ConfigureFlags::AmdPacing) && !(shared.Flags & Protocol::ConfigureFlags::AmdPacing))
-                Log("AMD's frame generation swap chain could not be set up: the helper paces the frames itself");
-            if (!bridge->Import(shared, frame.Width, frame.Height, outputWidth, outputHeight))
-            {
-                Log("Configure %ux%u -> %ux%u: the shared resources could not be imported", frame.Width, frame.Height, outputWidth, outputHeight);
-                return false;
-            }
-            if (shared.Flags & Protocol::ConfigureFlags::HelperPresent)
-                presentWindow = reinterpret_cast<HWND>(shared.ChildWindow);
-            // The render thread waits for it: a long one holds the game, as the end of loading
-            Log("Configured %ux%u -> %ux%u in %llu ms: %s", frame.Width, frame.Height, outputWidth, outputHeight,
-                GetTickCount64() - configureStart, shared.Message);
-
-            configureFailed = false;
-            generationFailed = false;
-            retryConfigureAt = 0;
-            fenceValue = 0;
+            return false;
         }
         else if (configureFailed)
         {
@@ -1965,7 +2014,7 @@ export namespace Upscaler
             return false;
         }
 
-        const bool logDxrEvaluate = reconfigure && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
+        const bool logDxrEvaluate = !fenceValue && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
         const auto prepareInputsStart = logDxrEvaluate ? GetTickCount64() : 0;
         auto inputValue = ++fenceValue;
         auto outputValue = ++fenceValue;
@@ -2037,7 +2086,7 @@ export namespace Upscaler
             const auto start = logDxrEvaluate ? GetTickCount64() : 0;
             if (wantRtReflections)
             {
-                bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
+                rtCopySubmitted = bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
                 if (frame.RtGlassReflection && shared.TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassReflection)] &&
                     bridge->SubmitOutput(frame.RtGlassReflection, Protocol::Texture::RtGlassReflection, outputValue, true))
                     rtGlassCopySubmitted = true;
@@ -2061,7 +2110,9 @@ export namespace Upscaler
         // On the CPU: the helper answers once its GPU work, which signals outputValue, has finished; it waits up to
         // CpuSyncTimeout for it
         auto waitStart = Timing::Start();
-        bool answered = helper.Request(Protocol::Command::Evaluate, CpuSyncTimeout);
+        helper.Post(Protocol::Command::Evaluate);
+        const auto answer = helper.Collect(CpuSyncTimeout);
+        bool answered = answer == HelperProcess::Answer::Ok;
         Timing::Add(TimingPart::CpuWait, waitStart);
         if (!answered)
         {
@@ -2072,7 +2123,10 @@ export namespace Upscaler
             if (exited)
                 Lost();
             else
+            {
+                draining = answer == HelperProcess::Answer::None;
                 ScheduleRetry();
+            }
             return false;
         }
 
@@ -2082,6 +2136,8 @@ export namespace Upscaler
     }
 
     // The queued copy and the forward draw are ordered on the GPU. The shader checks the copied frame stamp.
+    bool HasReflectionCopy() { return rtCopySubmitted; }
+
     bool HasGlassReflectionCopy()
     {
         return state == State::Ready && !configureFailed && rtGlassCopySubmitted;
@@ -2160,7 +2216,9 @@ export namespace Upscaler
         }
 
         auto waitStart = Timing::Start();
-        bool answered = helper.Request(Protocol::Command::Generate, CpuSyncTimeout);
+        helper.Post(Protocol::Command::Generate);
+        const auto answer = helper.Collect(CpuSyncTimeout);
+        bool answered = answer == HelperProcess::Answer::Ok;
         Timing::Add(TimingPart::CpuWait, waitStart);
         if (!answered)
         {
@@ -2170,6 +2228,11 @@ export namespace Upscaler
                 Log("Generate failed%s", exited ? ", the helper exited" : "");
             if (exited)
                 Lost();
+            else if (answer == HelperProcess::Answer::None)
+            {
+                draining = true;
+                ScheduleRetry();
+            }
             else
                 generationFailed = true;
             return false;

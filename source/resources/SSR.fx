@@ -276,6 +276,7 @@ uniform float fStepsPerPixel;     // march steps per pixel of a ray on this pass
 uniform float fMarchFullDepth;    // 1 marches through the full size depth instead of MarchDepthTex (SSRMarchFullDepth, temporary, to compare)
 uniform float fStepJitter;        // 1 shifts each pixel's steps by up to one step (set per pass: SSR and contact shadows each have their own switch)
 uniform float fUseRayReflections; // 1 when RayReflectionsTex holds last frame's DXR reflections
+uniform float3 rayFrameStamp;
 uniform float2 vec2RayReflectionInvSize; // 1 / render size of RayReflectionsTex
 uniform float2 vec2NoiseOffset;   // pixels, moves where PixelJitter is read every frame while the passes accumulate (FrameHistory::NoiseOffset), 0 otherwise
 uniform float fTowardCamera;      // 0..1, how far reflections pointing back at the camera reach
@@ -1042,6 +1043,9 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
 float4 SampleRayReflections(float2 uv, float2 vPos)
 {
+    // The helper may have upscaled without a TLAS. Ignore a stale shared texture.
+    if (any(tex2Dlod(RayReflectionsTex, float4(0, 0, 0, 0)).rgb != rayFrameStamp))
+        return 0.0;
     float z = LinearDepth(uv);
     float3 C = ReconstructViewPos(vPos, z);
     float4 old = C.x * vec4ViewToPrevClip[0]
