@@ -96,6 +96,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Spot = 1u << 0;
         constexpr uint32_t Fill = 1u << 1;
         constexpr uint32_t Vehicle = 1u << 2;
+        constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
     }
 
     struct Light
@@ -107,7 +108,8 @@ namespace RayTracingSceneProtocol
         float Direction[3];  // unit direction for spot lights
         float OuterCos;      // cos(outerCone)
         float InnerCos;      // cos(innerCone)
-        float Pad[3];
+        float HalfSpacing; // shared headlight beam, zero for single lamps
+        float Pad[2];
     };
 
     namespace ReflectionFlags

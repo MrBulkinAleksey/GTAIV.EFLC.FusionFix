@@ -68,9 +68,11 @@ namespace DxrReflections
         uint32_t waterFlags, waterHistory;
         float waterIntensity;
         uint32_t signalRows;
+        uint32_t lampIndices[64];
+        uint32_t lampMasks[256][2]; // two 32-bit masks per 24 m cell
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048);
 
     template <UINT FrameSlots>
     class Pass
@@ -416,17 +418,27 @@ namespace DxrReflections
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
+                // Keep the closest visible apertures independent of the lighting spheres.
+                // A fill or a huge distant floodlight must not crowd out nearby headlights.
+                std::pair<float, uint32_t> lamps[Protocol::MaxLights];
+                auto cell = [&](const Protocol::Light& light, int axis, float delta)
+                {
+                    const float v = (light.Position[axis] + delta - cb.gridOrigin[axis]) / 24.0f;
+                    return int(std::clamp(std::floor(v), -1.0f, 16.0f));
+                };
+                uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
                     const auto& l = frame->Lights[i];
                     const float r = l.InverseRadius > 0.0f ? 1.0f / l.InverseRadius : 1e20f;
-                    auto cell = [&](int axis, float delta)
+                    if (l.Flags & Protocol::LightFlags::Lamp)
                     {
-                        const float v = (l.Position[axis] + delta - cb.gridOrigin[axis]) / 24.0f;
-                        return int(std::clamp(std::floor(v), -1.0f, 16.0f));
-                    };
-                    const int x0 = (std::max)(0, cell(0, -r)), x1 = (std::min)(15, cell(0, r));
-                    const int y0 = (std::max)(0, cell(1, -r)), y1 = (std::min)(15, cell(1, r));
+                        const float dx = l.Position[0] - cb.eyePosition[0], dy = l.Position[1] - cb.eyePosition[1];
+                        const float dz = l.Position[2] - cb.eyePosition[2];
+                        lamps[lampCount++] = { dx*dx + dy*dy + dz*dz, i };
+                    }
+                    const int x0 = (std::max)(0, cell(l, 0, -r)), x1 = (std::min)(15, cell(l, 0, r));
+                    const int y0 = (std::max)(0, cell(l, 1, -r)), y1 = (std::min)(15, cell(l, 1, r));
                     uint32_t lightKey = quantize(l.InverseRadius) ^ l.Flags ^
                         (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
                     if (reuse || reflections || traceWater)
@@ -440,6 +452,22 @@ namespace DxrReflections
                             cb.masks[index][i / 32] |= 1u << (i % 32);
                             if (reuse || reflections || traceWater) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
                         }
+                }
+                if (lampCount > 64)
+                {
+                    std::nth_element(lamps, lamps + 64, lamps + lampCount);
+                    lampCount = 64;
+                }
+                for (uint32_t j = 0; j < lampCount; ++j)
+                {
+                    cb.lampIndices[j] = lamps[j].second;
+                    const auto& l = frame->Lights[lamps[j].second];
+                    // Include both sides of a shared headlight beam and the edge of the luminous disk.
+                    const float margin = l.HalfSpacing + 0.4f;
+                    const int x1 = (std::min)(15, cell(l, 0, margin)), y1 = (std::min)(15, cell(l, 1, margin));
+                    for (int y = (std::max)(0, cell(l, 1, -margin)); y <= y1; ++y)
+                        for (int x = (std::max)(0, cell(l, 0, -margin)); x <= x1; ++x)
+                            cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
                 if (reuse) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
                 if (cb.lightCount)

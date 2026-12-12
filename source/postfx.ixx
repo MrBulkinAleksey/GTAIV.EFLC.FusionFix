@@ -2771,6 +2771,8 @@ private:
             }
             SetLightGGXShape(light);
             CollectGlintLight(light);
+            if (Upscaler::ObserveRayTracingLight)
+                Upscaler::ObserveRayTracingLight(light, R.fLightsGGXHeadlights);
             auto pDevice = rage::grcDevice::GetD3DDevice();
             if (!pDevice)
                 return;

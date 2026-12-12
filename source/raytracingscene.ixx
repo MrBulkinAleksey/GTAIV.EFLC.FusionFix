@@ -169,10 +169,13 @@ namespace
     PriorityCamera priorityCamera;
     std::array<PriorityFrustum, 2> priorityReflections{};
 
-    // Active local lights collected from CRenderPhaseDeferredLighting_LightsToScreen each frame.
+    // The main-view draw loop and DXR publication both run on the render thread.
+    uint32_t drawnLightFrame = 0;
+    float headlightSpacing = 0.65f;
+    std::vector<Protocol::Light> drawnLights;
+    // The game thread snapshots the pre-cull list while building its draw commands.
     std::mutex lightMutex;
-    std::vector<Protocol::Light> stagingLights;
-    std::vector<Protocol::Light> readyLights;
+    std::vector<rage::CLightSource> submittedLights;
     float lastCameraPos[3]{};
     std::atomic<float> capturedNightEmission{-1.0f};
     std::atomic<uint64_t> capturedNightAt{0};
@@ -1972,13 +1975,19 @@ namespace
                 entry.Direction[1] = dy / len;
                 entry.Direction[2] = dz / len;
             }
-            entry.OuterCos = std::clamp(std::cos(light->mOuterConeAngle), -1.0f, 1.0f);
-            entry.InnerCos = std::clamp(std::cos(light->mInnerConeAngle), entry.OuterCos, 1.0f);
+            // CLightSource stores cosines already (a typical street lamp has 0.64 / 0.26).
+            entry.OuterCos = std::clamp(light->mOuterConeAngle, -1.0f, 1.0f);
+            entry.InnerCos = std::clamp(light->mInnerConeAngle, entry.OuterCos, 1.0f);
         }
         if (light->mFlags & rage::LF_FILLER)
             entry.Flags |= Protocol::LightFlags::Fill;
         if (light->mFlags & rage::LF_VEHICLE)
             entry.Flags |= Protocol::LightFlags::Vehicle;
+        // Fill volumes have no luminous surface. Traffic signals have their own phased lens meshes.
+        if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC)) &&
+            ((light->mFlags & rage::LF_VEHICLE) ||
+             ((light->mFlags & rage::LF_MAP) && (light->mType == rage::LT_SPOT || light->mCoronaTexHash))))
+            entry.Flags |= Protocol::LightFlags::Lamp;
         return true;
     }
 
@@ -2039,60 +2048,104 @@ namespace
         return cycle(ms % 25000, 10000) | (cycle(ms % 40000, 25000) << 4);
     }
 
-    // The game's submitted list contains nearby lights outside the camera, before the screen-light pass culls them.
-    // Only use it when the PE is the audited CE build and it shares at least one source with this render list: that
-    // reduces the chance of mixing a stale game buffer with another render frame. Current screen lights take priority.
-    void AppendOffscreenMapLights()
+    void CaptureSubmittedLights()
     {
         namespace allocation = fusionfix::shadows::ce::allocation;
         const auto base = SceneCEBase();
-        if (!base || stagingLights.empty())
+        if (!base || !reflectionsEnabled.load(std::memory_order_relaxed))
             return;
         const auto address = Read<uintptr_t>(base + allocation::LightArrayPointerRva);
         const auto count = Read<uint32_t>(base + allocation::LightCountRva);
-        if (address <= 0x10000 || !count || count > 4096)
-            return;
-        std::vector<rage::CLightSource> submitted(count);
-        if (!Copy(submitted.data(), address, submitted.size() * sizeof(submitted[0])))
-            return;
+        std::lock_guard lock(lightMutex);
+        submittedLights.resize(address > 0x10000 && count <= 4096 ? count : 0);
+        if (!submittedLights.empty() && !Copy(submittedLights.data(), address, count * sizeof(rage::CLightSource)))
+            submittedLights.clear();
+    }
+
+    void FillLights(Protocol::FrameData& out)
+    {
+        // The CopyLight callbacks left the main view with an empty list. Use the actual drawn lights,
+        // then add independent exterior sources (including vehicles behind the camera).
+        if (drawnLightFrame != out.FrameIndex)
+            drawnLights.clear();
+        const size_t drawn = drawnLights.size();
+        auto& lights = drawnLights;
+        static std::vector<rage::CLightSource> submitted;
+        {
+            std::lock_guard lock(lightMutex);
+            submitted.clear();
+            submitted.swap(submittedLights);
+        }
+        // Keep the draw's final intensity and cone for matching sources.
         auto sameSource = [](const Protocol::Light& a, const Protocol::Light& b)
         {
-            if ((a.Flags & Protocol::LightFlags::Spot) != (b.Flags & Protocol::LightFlags::Spot) ||
-                a.Position[0] != b.Position[0] || a.Position[1] != b.Position[1] || a.Position[2] != b.Position[2] ||
-                a.InverseRadius != b.InverseRadius)
-                return false;
-            return !(a.Flags & Protocol::LightFlags::Spot) ||
-                (a.Direction[0] == b.Direction[0] && a.Direction[1] == b.Direction[1] && a.Direction[2] == b.Direction[2]);
+            return a.Position[0] == b.Position[0] && a.Position[1] == b.Position[1] && a.Position[2] == b.Position[2] &&
+                a.InverseRadius == b.InverseRadius && a.Flags == b.Flags &&
+                (!(a.Flags & Protocol::LightFlags::Spot) ||
+                    (a.Direction[0] == b.Direction[0] && a.Direction[1] == b.Direction[1] && a.Direction[2] == b.Direction[2]));
         };
-        std::vector<Protocol::Light> extra;
-        bool sameFrame = false;
         for (const auto& source : submitted)
         {
-            Protocol::Light light{};
-            if (!ConvertLight(&source, light))
+            if (lights.size() >= 1024) break;
+            if (!(source.mFlags & rage::LF_EXTERIOR) ||
+                !(source.mFlags & (rage::LF_MAP | rage::LF_VEHICLE | rage::LF_TRAFFIC)))
                 continue;
-            const bool present = std::ranges::any_of(stagingLights, [&](const auto& current) { return sameSource(light, current); });
-            sameFrame |= present;
-            // Exterior map lights have stable owners and do not need a screen-space visibility test. Interior lights,
-            // traffic effects and moving vehicles retain the game's own culling until their ownership is available.
-            if (!present && (source.mFlags & rage::LF_MAP) && (source.mFlags & rage::LF_EXTERIOR) &&
-                !(source.mFlags & (rage::LF_INTERIOR | rage::LF_TRAFFIC | rage::LF_VEHICLE)) && extra.size() < 1024 &&
-                !std::ranges::any_of(extra, [&](const auto& existing) { return sameSource(light, existing); }))
-                extra.push_back(light);
+            Protocol::Light light{};
+            if (!ConvertLight(&source, light) ||
+                std::ranges::any_of(lights, [&](const auto& existing) { return sameSource(light, existing); }))
+                continue;
+            if ((source.mFlags & rage::LF_VEHICLE) && source.mRadius >= 8.0f && source.mProjTexHash)
+                light.HalfSpacing = headlightSpacing;
+            lights.push_back(light);
         }
-        if (debugSceneLog)
+        out.LightCount = uint32_t((std::min)(lights.size(), size_t(Protocol::MaxLights)));
+        static uint64_t nextLightLog = 0;
+        if (debugSceneLog && GetTickCount64() >= nextLightLog)
         {
-            static uint64_t nextLightLog = 0;
-            const auto now = GetTickCount64();
-            if (now >= nextLightLog)
-            {
-                FusionLog::Write("RayTracing", "Lights", "screen %zu, submitted %u, extra exterior map lights %zu, matching source %s\n",
-                    stagingLights.size(), count, extra.size(), sameFrame ? "yes" : "no");
-                nextLightLog = now + 10000;
-            }
+            FusionLog::Write("RayTracing", "Lights", "drawn %zu, submitted %zu, merged %zu, sent %u\n",
+                drawn, submitted.size(), lights.size(), out.LightCount);
+            nextLightLog = GetTickCount64() + 3000;
         }
-        if (sameFrame)
-            stagingLights.insert(stagingLights.end(), extra.begin(), extra.end());
+        if (lights.size() <= Protocol::MaxLights)
+        {
+            std::copy(lights.begin(), lights.end(), out.Lights);
+            return;
+        }
+        std::array<PriorityFrustum, 2> glass;
+        Vector eye{ out.EyePosition[0], out.EyePosition[1], out.EyePosition[2] };
+        {
+            std::lock_guard cameraLock(priorityCameraMutex);
+            glass = priorityReflections;
+        }
+        auto score = [&](const Protocol::Light& l)
+        {
+            const float x = eye.x - l.Position[0], y = eye.y - l.Position[1], z = eye.z - l.Position[2];
+            const float d2 = x*x + y*y + z*z;
+            const float power = (std::max)({l.Color[0], l.Color[1], l.Color[2]});
+            float weight = 1.0f;
+            if (l.Flags & Protocol::LightFlags::Spot)
+            {
+                const float cosine = (x*l.Direction[0] + y*l.Direction[1] + z*l.Direction[2]) / std::sqrt(d2 + 0.01f);
+                weight *= 0.5f + 0.5f * std::clamp((cosine - l.OuterCos) * 4.0f, 0.0f, 1.0f);
+            }
+            const float r = 1.0f / (std::max)(l.InverseRadius, 0.001f);
+            const auto& p = l.Position;
+            const WorldBox bounds{ {p[0]-r, p[1]-r, p[2]-r}, {p[0]+r, p[1]+r, p[2]+r} };
+            if (std::ranges::any_of(glass, [&](const auto& plane) { return bounds.Intersects(plane); }))
+                weight *= 1.6f;
+            return weight * std::sqrt((std::max)(power, 0.0f)) / (1.0f + d2 * l.InverseRadius * l.InverseRadius);
+        };
+        static std::vector<std::pair<float, size_t>> ranked;
+        ranked.clear();
+        ranked.reserve(lights.size());
+        for (size_t i = 0; i < lights.size(); ++i)
+        {
+            const float s = score(lights[i]);
+            ranked.emplace_back(std::isfinite(s) ? -s : 0.0f, i);
+        }
+        std::partial_sort(ranked.begin(), ranked.begin() + Protocol::MaxLights, ranked.end());
+        for (size_t i = 0; i < Protocol::MaxLights; ++i)
+            out.Lights[i] = lights[ranked[i].second];
     }
 
     void ResetCollectedScene()
@@ -2104,8 +2157,7 @@ namespace
         cachedBytes = 0;
         {
             std::lock_guard lock(lightMutex);
-            stagingLights.clear();
-            readyLights.clear();
+            submittedLights.clear();
         }
         {
             std::lock_guard lock(priorityCameraMutex);
@@ -2788,11 +2840,7 @@ namespace
                 nextEmissionLog = now + 10000;
             }
         }
-        std::lock_guard lock(lightMutex);
-        const uint32_t count = static_cast<uint32_t>((std::min)(readyLights.size(), size_t(Protocol::MaxLights)));
-        out.LightCount = count;
-        if (count)
-            std::memcpy(out.Lights, readyLights.data(), count * sizeof(Protocol::Light));
+        FillLights(out);
     }
 
     // Retain the acknowledged instance table and texture assignments while only transforms
@@ -3173,72 +3221,26 @@ namespace
                 }
 
                 DrawCapture::AddObserver(&ObserveNightEmission);
-                CRenderPhaseDeferredLighting_LightsToScreen::OnBuildRenderList() += []()
+                Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
-                    if (!reflectionsEnabled.load())
+                    if (!reflectionsEnabled.load(std::memory_order_relaxed))
                         return;
-                    std::lock_guard lock(lightMutex);
-                    stagingLights.clear();
-                };
-                CRenderPhaseDeferredLighting_LightsToScreen::OnAfterCopyLight() += [](rage::CLightSource* light)
-                {
-                    if (!reflectionsEnabled.load() || !light)
-                        return;
-                    Protocol::Light entry{};
-                    if (!ConvertLight(light, entry))
-                        return;
-                    std::lock_guard lock(lightMutex);
-                    if (stagingLights.size() < 1024)
-                        stagingLights.push_back(entry);
-                };
-                CRenderPhaseDeferredLighting_LightsToScreen::OnAfterBuildRenderList() += []()
-                {
-                    if (!reflectionsEnabled.load())
-                        return;
-                    std::lock_guard lock(lightMutex);
-                    AppendOffscreenMapLights();
-                    if (stagingLights.size() > Protocol::MaxLights)
+                    const auto frame = FrameHistory::Frame();
+                    if (drawnLightFrame != frame)
                     {
-                        std::array<PriorityFrustum, 2> glass;
-                        Vector eye{ lastCameraPos[0], lastCameraPos[1], lastCameraPos[2] };
-                        {
-                            std::lock_guard cameraLock(priorityCameraMutex);
-                            if (priorityCamera.frustum.count) eye = priorityCamera.eye;
-                            glass = priorityReflections;
-                        }
-                        auto score = [&](const Protocol::Light& l)
-                        {
-                            const float x = eye.x - l.Position[0], y = eye.y - l.Position[1], z = eye.z - l.Position[2];
-                            const float d2 = x*x + y*y + z*z;
-                            const float power = (std::max)({l.Color[0], l.Color[1], l.Color[2]});
-                            float weight = 1.0f;
-                            if (l.Flags & Protocol::LightFlags::Spot)
-                            {
-                                const float cosine = (x*l.Direction[0] + y*l.Direction[1] + z*l.Direction[2]) / std::sqrt(d2 + 0.01f);
-                                weight *= 0.5f + 0.5f * std::clamp((cosine - l.OuterCos) * 4.0f, 0.0f, 1.0f);
-                            }
-                            const float r = 1.0f / (std::max)(l.InverseRadius, 0.001f);
-                            const auto& p = l.Position;
-                            const WorldBox bounds{ {p[0]-r, p[1]-r, p[2]-r}, {p[0]+r, p[1]+r, p[2]+r} };
-                            if (std::ranges::any_of(glass, [&](const auto& plane) { return bounds.Intersects(plane); }))
-                                weight *= 1.6f;
-                            return weight * std::sqrt((std::max)(power, 0.0f)) / (1.0f + d2 * l.InverseRadius * l.InverseRadius);
-                        };
-                        std::vector<std::pair<float, size_t>> ranked;
-                        ranked.reserve(stagingLights.size());
-                        for (size_t i = 0; i < stagingLights.size(); ++i)
-                        {
-                            const float s = score(stagingLights[i]);
-                            ranked.emplace_back(std::isfinite(s) ? -s : 0.0f, i);
-                        }
-                        std::partial_sort(ranked.begin(), ranked.begin() + Protocol::MaxLights, ranked.end());
-                        readyLights.clear();
-                        for (size_t i = 0; i < Protocol::MaxLights; ++i)
-                            readyLights.push_back(stagingLights[ranked[i].second]);
-                        return;
+                        drawnLightFrame = frame;
+                        headlightSpacing = spacing;
+                        drawnLights.clear();
                     }
-                    readyLights.swap(stagingLights);
+                    Protocol::Light light{};
+                    if (drawnLights.size() < 1024 && ConvertLight(&source, light))
+                    {
+                        if ((source.mFlags & rage::LF_VEHICLE) && source.mRadius >= 8.0f && source.mProjTexHash)
+                            light.HalfSpacing = spacing;
+                        drawnLights.push_back(light);
+                    }
                 };
+                CRenderPhaseDeferredLighting_LightsToScreen::OnAfterBuildRenderList() += CaptureSubmittedLights;
 
                 FusionFix::onGameProcessEvent() += []()
                 {
@@ -3274,10 +3276,7 @@ namespace
                         ResetCollectedScene();
                     lastPlayer = player;
                     lastGameTime = gameTime;
-                    {
-                        std::lock_guard lock(lightMutex);
-                        std::memcpy(lastCameraPos, centre, sizeof(centre));
-                    }
+                    std::memcpy(lastCameraPos, centre, sizeof(centre));
                     Collect(now, centre, player);
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish, debugSceneLog);

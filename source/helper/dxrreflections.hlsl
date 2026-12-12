@@ -18,7 +18,8 @@ struct LocalLight
     float3 direction;
     float outerCos;
     float innerCos;
-    float3 pad;
+    float halfSpacing;
+    float2 pad;
 };
 
 cbuffer Constants : register(b0)
@@ -61,6 +62,8 @@ cbuffer Constants : register(b0)
     uint waterFlags, waterHistory;
     float waterIntensity;
     uint signalRows;
+    uint4 lampIndices[16];
+    uint4 lampMasks[128];
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -86,6 +89,7 @@ static const uint FlagRoughRays = 16384u;
 static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
+static const uint LightFlagVehicle = 4u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
@@ -459,6 +463,77 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
     return float4(sum, transmission);
 }
 
+// A deferred light illuminates surfaces but has no triangles of its own. Test only
+// apertures along the reflected segment, stopping at the first opaque surface.
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance)
+{
+    if (lightCount == 0u)
+        return TraceEmissive(ray, solidDistance, firstDistance);
+
+    const float2 start = (ray.Origin.xy - gridOrigin.xy) / 24.0;
+    int2 cell = int2(floor(start));
+    const int2 stepCell = int2(ray.Direction.x >= 0.0 ? 1 : -1, ray.Direction.y >= 0.0 ? 1 : -1);
+    const float2 stride = 24.0 / max(abs(ray.Direction.xy), 1e-7);
+    float2 boundary = (0.5 + float2(stepCell) * (0.5 - frac(start))) * stride;
+    uint2 mask = 0u;
+    [loop]
+    for (uint k = 0; k < 32u && all(cell >= 0) && all(cell < 16); ++k)
+    {
+        const uint index = uint(cell.y * 16 + cell.x);
+        const uint4 pair = lampMasks[index >> 1];
+        mask |= (index & 1u) ? pair.zw : pair.xy;
+        if (min(boundary.x, boundary.y) > solidDistance) break;
+        if (boundary.x < boundary.y)
+        {
+            boundary.x += stride.x;
+            cell.x += stepCell.x;
+        }
+        else
+        {
+            boundary.y += stride.y;
+            cell.y += stepCell.y;
+        }
+    }
+
+    float nearest = solidDistance;
+    float3 glow = 0.0;
+    [loop]
+    while (any(mask != 0u))
+    {
+        const uint word = mask.x != 0u ? 0u : 1u;
+        const uint bit = firstbitlow(mask[word]) + word * 32u;
+        mask[word] &= mask[word] - 1u;
+        const LocalLight lamp = lights[lampIndices[bit >> 2][bit & 3u]];
+        const float facing = (lamp.flags & LightFlagSpot) ?
+            smoothstep(-0.15, 0.50, -dot(ray.Direction, lamp.direction)) : 1.0;
+        if (facing <= 0.0) continue;
+        const float2 right = float2(lamp.direction.y, -lamp.direction.x);
+        const float2 offset = right * (lamp.halfSpacing / max(length(right), 1e-4));
+        const float radius = (lamp.flags & LightFlagVehicle) ? 0.13 : 0.19;
+        [loop]
+        for (int side = 1; side >= (lamp.halfSpacing > 0.0 ? -1 : 1); side -= 2)
+        {
+            const float3 delta = lamp.position + float3(offset * side, 0.0) - ray.Origin;
+            const float t = dot(delta, ray.Direction);
+            if (t <= ray.TMin || t - radius >= nearest) continue;
+            const float3 d = delta - t * ray.Direction;
+            const float d2 = dot(d,d);
+            const float radius2 = radius * radius;
+            if (d2 >= radius2) continue;
+            const float front = t - sqrt(radius2 - d2);
+            if (front < ray.TMin || front >= nearest) continue;
+            nearest = front;
+            // Preserve hue under the reflection composite's per-channel HDR ceiling.
+            glow = lamp.color * (facing * min(1.0, 8.0 / max(RadiancePeak(lamp.color), 1e-4)) *
+                (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
+        }
+    }
+    const float4 layer = TraceEmissive(ray, nearest, firstDistance);
+    if (nearest >= solidDistance) return layer;
+    if (firstDistance < 0.0) firstDistance = nearest;
+    return float4(layer.rgb + glow * layer.a, 0.0);
+}
+
 float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction)
 {
     const float3 objectNormal = UnpackOctUint(surfaceNormals.Load(triangleIndex * 4u));
@@ -729,6 +804,14 @@ bool NextLight(inout LightIterator iter, out uint index)
     return index < lightCount;
 }
 
+// The game's deferred spot pass subtracts 1/3 from the squared range term
+// and scales by 1.5. Light beyond about 0.65 of the radius contributes nothing.
+float RangeAttenuation(LocalLight light, float range)
+{
+    const float d = range * range;
+    return (light.flags & LightFlagSpot) ? max(0.0, 1.5 * d - 0.5) : d;
+}
+
 float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float attenDist)
 {
     const float nl = dot(normal, dir);
@@ -793,7 +876,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float invDist = rsqrt(distSq);
         const float3 dir = toLight * invDist;
         const float falloff = 1.0 - x;
-        const float attenDist = falloff * falloff;
+        const float attenDist = RangeAttenuation(light, falloff);
+        if (attenDist <= 0.0) continue;
 
         if (light.flags & LightFlagFill)
         {
@@ -1096,7 +1180,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
         light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
     }
     float emissionDistance;
-    const float4 emission = TraceEmissive(reflected, solid ? hit.t : reflected.TMax, emissionDistance);
+    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance);
     light = light * emission.a + emission.rgb;
     if (!solid && emissionDistance < 0.0) return 0.0;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
@@ -1386,13 +1470,18 @@ void Trace(uint3 id : SV_DispatchThreadID)
             radiance = 0.0;
         }
         float emissionDistance;
-        const float4 emission = TraceEmissive(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance);
+        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance);
         if (emissionDistance >= 0.0)
         {
             if (hitDist < 0.0)
             {
                 hitDist = emissionDistance;
                 radiance = SkyRadiance(ray.Direction);
+            }
+            if (emission.a <= 0.001 && emissionDistance < hitDist)
+            {
+                hitDist = emissionDistance;
+                reflectionMotion[id.xy] = 0.0;
             }
             radiance = radiance * emission.a + emission.rgb;
         }
@@ -1904,7 +1993,7 @@ float LocalOcclusion(float3 position, float3 n, float3 origin, inout uint state)
         const float d2 = dot(toLight, toLight);
         const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
         if (falloff <= 0.0 || d2 <= 0.16) continue;
-        const float power = RadiancePeak(light.color) * DirectAttenuation(light, n, toLight * rsqrt(d2), falloff * falloff);
+        const float power = RadiancePeak(light.color) * DirectAttenuation(light, n, toLight * rsqrt(d2), RangeAttenuation(light, falloff));
         if (power <= 0.0) continue;
         // Keep the dominant lamp deterministic and sample the rest proportional
         // to incident power. A displaced winner enters the reservoir exactly once.
@@ -2076,7 +2165,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
             if (falloff <= 0.0 || d2 < 0.01) continue;
             const float3 L = delta * rsqrt(d2);
-            const float3 c = light.color * DirectAttenuation(light,L,L,falloff*falloff);
+            const float3 c = light.color * DirectAttenuation(light,L,L,RangeAttenuation(light, falloff));
             if (RadiancePeak(c) > strongest)
             {
                 strongest = RadiancePeak(c);
@@ -2132,7 +2221,7 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     const float d2 = dot(delta,delta);
     const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
     if (range <= 0.0 || d2 <= 0.16) return 0.0;
-    return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),range * range));
+    return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
 }
 
 float ReservoirOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state)
@@ -2411,7 +2500,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 moving = hit.dynamic;
             }
             float t;
-            const float4 emission = TraceEmissive(ray,solid ? hit.t : ray.TMax,t);
+            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t);
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
             {
