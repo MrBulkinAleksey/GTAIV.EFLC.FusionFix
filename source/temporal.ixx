@@ -2264,6 +2264,14 @@ public:
         const float renderScale = RenderScale::GetScale();
         const int profile = renderScale >= 0.62f ? 0 : (renderScale >= 0.54f ? 1 : 2);
         frame.Sharpness = backend == Upscaler::Backend::FSR ? sharpnessByScale[profile] : 0.0f;
+        if (frame.DynamicResolution)
+        {
+            // Interpolate between profile anchors to avoid sharpening jumps at scale changes.
+            const float lo = std::clamp((renderScale - 0.5f) / (1.0f / 1.7f - 0.5f), 0.0f, 1.0f);
+            const float hi = std::clamp((renderScale - 1.0f / 1.7f) / (1.0f / 1.5f - 1.0f / 1.7f), 0.0f, 1.0f);
+            const float balanced = sharpnessByScale[2] + lo * (sharpnessByScale[1] - sharpnessByScale[2]);
+            frame.Sharpness = balanced + hi * (sharpnessByScale[0] - balanced);
+        }
         frame.DLSSPreset = static_cast<uint32_t>(nDLSSPreset);
         frame.Reset = !(UpscalerFrame != 0 && UpscalerFrame + 1 == SceneFrame && PreviousCamera.Valid && !IsCameraCut());
 

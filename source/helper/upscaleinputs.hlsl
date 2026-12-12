@@ -30,12 +30,18 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID)
     int2 source = p;
     float alpha = (features & 1u) ? transparency[p] : 0.0;
     float coverage = alpha;
+    const float tolerance = max(1e-6, (1.0 - z) * 0.04);
+    int nearCount = 0;
+    int farCount = 0;
     [unroll]
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 9; ++i)
     {
-        const int2 offset = int2(i & 1, i >> 1) * 2 - 1;
+        if (i == 4) continue;
+        const int2 offset = int2(i % 3, i / 3) - 1;
         const int2 q = clamp(p + offset, int2(0,0), last);
         const float candidate = depth[q];
+        if (candidate > 0.0 && candidate < z - tolerance) ++nearCount;
+        if (candidate > z + tolerance) ++farCount;
         if (candidate > 0.0 && candidate < closest)
         {
             source = q;
@@ -46,10 +52,15 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID)
     float2 mv = velocity[p];
     // Dilate only at a depth edge with distinct foreground movement.
     const float2 foreground = velocity[source];
-    if (z - closest > max(1e-6, (1.0 - z) * 0.04) && length((mv - foreground) * float2(renderSize)) > 0.5)
+    const float separation = length((mv - foreground) * float2(renderSize));
+    // Keep a wire's own motion even where a second silhouette crosses it.
+    const bool thin = farCount >= 5;
+    if (nearCount >= 2 && !thin && separation > 0.5 && all(isfinite(foreground)))
         mv = foreground;
     const float3 rgb = max(scene[p].rgb, 0.0);
     float reactive = alpha;
+    if (nearCount > 0 && isfinite(separation))
+        reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, separation));
     if (features & 2u)
     {
         const float3 changed = abs(litScene[p].rgb - rgb);

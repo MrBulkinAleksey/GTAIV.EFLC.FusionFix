@@ -1117,13 +1117,12 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
             float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0),
             float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)
         };
-        float3 anySum = 0.0;
-        float anyCount = 0.0;
-        float radius = 4.0;
+        // Keep the environment visible where no depth-compatible history exists.
+        float radius = 2.0;
         [loop]
-        for (int ring = 1; ring <= 6 && coveredWeight <= 0.0; ++ring)
+        for (int ring = 1; ring <= 5 && coveredWeight <= 0.0; ++ring)
         {
-            float tol = max(0.15, old.w * 0.04 * (float)ring);
+            float tol = max(0.15, old.w * (0.02 + 0.005 * (float)ring));
             [unroll]
             for (int k = 0; k < 8; ++k)
             {
@@ -1139,19 +1138,13 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
                 {
                     raySum += s.rgb * w;
                     hitWeight += w;
-                    anySum += s.rgb;
-                    anyCount += 1.0;
                 }
                 coveredWeight += w;
             }
             radius *= 2.0;
         }
-        if (coveredWeight <= 0.0 && anyCount > 0.0)
-        {
-            raySum = (anySum / anyCount) * 0.6;
-            hitWeight = 1.0;
-            coveredWeight = 1.0;
-        }
+        // Reduce confidence in distant substitutes without darkening their radiance.
+        coveredWeight *= 1.0 + radius * 0.035;
     }
     return coveredWeight > 0.0 && hitWeight > 0.0
         ? float4(raySum / hitWeight, saturate(hitWeight / coveredWeight))
@@ -1182,7 +1175,8 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             // SSR and DXR are both scene radiance. Apply the same HDR ceiling before blending them.
             dxr.rgb = clamp(dxr.rgb, 0.0, HISTORY_CLAMP);
 
-            float fill = dxr.a * (1.0 - r.a);
+            // Match the helper's 0.85 skip threshold without a step in the DXR weight.
+            float fill = dxr.a * (1.0 - r.a) * (1.0 - smoothstep(0.60, 0.85, r.a));
             float a = r.a + fill;
             r.rgb = a > 1e-4 ? (r.rgb * r.a + dxr.rgb * fill) / a : 0.0;
             r.a = a;
