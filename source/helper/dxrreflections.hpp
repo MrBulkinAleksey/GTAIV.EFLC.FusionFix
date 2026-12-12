@@ -146,7 +146,7 @@ namespace DxrReflections
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
             ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* water, ID3D12Resource* motion, ID3D12Resource* reactive,
-            uint32_t width, uint32_t height, ID3D12Resource*& litColor, LogFunction log)
+            uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
         {
             wroteMotion = false;
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
@@ -218,13 +218,13 @@ namespace DxrReflections
                 bool lighting = !lightingFailed && (traceWater || (frame->Flags & Protocol::ReflectionFlags::Lighting));
                 const bool surfaceLighting = lighting && (frame->Flags &
                     (Protocol::ReflectionFlags::Lighting & ~Protocol::ReflectionFlags::Fog));
-                if (lighting && (!litComposite || (surfaceLighting && !lightingDelta)))
+                if (lighting && (!psoResolve || (!nativeOutput && !litComposite) || (surfaceLighting && !lightingDelta)))
                 {
                     try
                     {
                         if (!psoResolve) psoResolve = CreateComputePso(DxrResolveLightingShader, sizeof(DxrResolveLightingShader));
-                        if (!litComposite) litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        if (surfaceLighting)
+                        if (!nativeOutput && !litComposite) litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        if (surfaceLighting && !lightingDelta)
                         {
                             if (!psoLighting) psoLighting = CreateComputePso(DxrTraceLightingShader, sizeof(DxrTraceLightingShader));
                             lightingDelta = CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -244,13 +244,12 @@ namespace DxrReflections
                                 log("DXR lighting using spatial filtering only: %s", ex.what());
                             }
                         }
-                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * (previousLighting ? 16 : (lightingDelta ? 10 : 8)) / 1048576.0);
+                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * ((litComposite ? 8 : 0) + (previousLighting ? 8 : (lightingDelta ? 2 : 0))) / 1048576.0);
                     }
                     catch (const std::exception& ex)
                     {
                         lighting = false;
                         lightingFailed = true;
-                        lightingDelta.Reset();
                         log("DXR lighting disabled: %s", ex.what());
                     }
                 }
@@ -445,7 +444,7 @@ namespace DxrReflections
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
 
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, water, motion, reactive);
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, water, motion, reactive, nativeOutput);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
                 cmd->SetComputeRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride);
@@ -556,8 +555,8 @@ namespace DxrReflections
                         waterDelta.Swap(previousWater);
                         waterNormals.Swap(previousWaterNormals);
                     }
-                    litColor = litComposite.Get();
-                    TransitionLighting(cmd, litColor, true);
+                    litColor = nativeOutput ? nativeOutput : litComposite.Get();
+                    if (!nativeOutput) TransitionLighting(cmd, litColor, true);
                 }
                 if (queryHeap)
                 {
@@ -1010,7 +1009,8 @@ namespace DxrReflections
 
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
             ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* water, ID3D12Resource* motion, ID3D12Resource* reactive)
+            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* water, ID3D12Resource* motion, ID3D12Resource* reactive,
+            ID3D12Resource* nativeOutput)
         {
             // t0: TLAS
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv{};
@@ -1070,7 +1070,7 @@ namespace DxrReflections
             makeTexUav(UavBase + 7, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 8, reflectionMotion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 9, lightingDelta.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 10, litComposite.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 10, nativeOutput ? nativeOutput : litComposite.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             auto bufferView = [&](UINT index, ID3D12Resource* resource)
             {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC view{};

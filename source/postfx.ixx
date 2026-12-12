@@ -724,6 +724,11 @@ private:
             if (i < std::size(kSections))
                 ProfilerMark(device, kSections[i], begin);
         };
+        Upscaler::RayTracingRequested = []()
+            {
+                auto& R = PostFxResources;
+                return R.RTReflectionsEnabled() || R.RTWaterFlags() || R.RTLightingEnabled(R.RTFeatureFlags());
+            };
         Upscaler::QueryRayTracingTargets = [](Upscaler::RayTracingTargets& out) -> bool
             {
                 auto& R = PostFxResources;
@@ -1535,7 +1540,7 @@ private:
 
                     // Temporal anti-aliasing resolves the HDR scene before everything else. Normally ResolveScene did
                     // it before the game computed bloom and exposure.
-                    if (TemporalAA::GetMode() != TemporalAA::Mode::Off && !TemporalAA::IsSceneResolved() && !RenderScale::IsActive())
+                    if (TemporalAA::NeedsSceneResolve() && !TemporalAA::IsSceneResolved() && !RenderScale::IsActive())
                     {
                         ProfilerScope timed(pDevice, kProfPostTAA);
                         auto source = FilterStippleBeforeResolve(PostFxResources.textureRead);
@@ -1906,8 +1911,7 @@ private:
         // Nor while the last answer of RenderSkip's water query (WaterReflectionWhenSeen, a frame or few old) saw no
         // water: the game draws it whenever it is near, behind the houses too, and the copies and the pass over the
         // whole screen took 1-1.5 ms on an iGPU in a street with no water in sight. With no answer known it runs.
-        const auto mode = TemporalAA::GetMode();
-        const bool rtWater = (mode == TemporalAA::Mode::DLAA || mode == TemporalAA::Mode::FSR) && R.RTWaterFlags();
+        const bool rtWater = TemporalAA::UsesRayTracingBridge() && R.RTWaterFlags();
         const bool mainScene = !bDeviceLost && ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
                                !R.bWaterDoneThisFrame && RenderSkip::WaterPixelsSeen() != 0 && RenderTargetIsScreenSized();
         R.bWaterMaskCaptured = mainScene && CopyRenderTargetToWaterMask(0);
@@ -2183,7 +2187,7 @@ private:
     static void ResolveScene()
     {
         // With the render scale UpscaleScene did it, on the scene at the render size
-        if (TemporalAA::GetMode() == TemporalAA::Mode::Off || TemporalAA::IsSceneResolved() || RenderScale::IsActive())
+        if (!TemporalAA::NeedsSceneResolve() || TemporalAA::IsSceneResolved() || RenderScale::IsActive())
             return;
         if (!PostFxResources.mFullScreenRT || !PostFxResources.mFullScreenRT->mD3DTexture ||
             !PostFxResources.FullScreenTex_temp1 || !PostFxResources.FullScreenTex_temp1->mD3DTexture)
@@ -2198,11 +2202,11 @@ private:
         scene->GetSurfaceLevel(0, &sceneSurface);
         resolved->GetSurfaceLevel(0, &resolvedSurface);
         auto source = FilterStippleBeforeResolve(scene);
-        // Straight into the scene when the resolve reads the stipple filter's copy, or when DLAA or FSR, which take
-        // the scene in before they write, resolve it; temporal AA reading the scene itself writes into the copy
+        // The helper copies inputs before writing outputs. Only the local TAA pass
+        // needs a separate target when its input is the scene itself.
         auto mode = TemporalAA::GetMode();
-        bool upscaler = mode == TemporalAA::Mode::DLAA || mode == TemporalAA::Mode::FSR;
-        bool direct = sceneSurface && (source != scene || upscaler) && TemporalAA::Resolve(pDevice, source, scene, sceneSurface);
+        const bool directOutput = mode != TemporalAA::Mode::TAA;
+        bool direct = sceneSurface && (source != scene || directOutput) && TemporalAA::Resolve(pDevice, source, scene, sceneSurface);
         if (!direct && source != scene)
             TemporalAA::KeepStipple(scene);
         else if (!direct && sceneSurface && resolvedSurface && TemporalAA::Resolve(pDevice, scene, resolved, resolvedSurface))

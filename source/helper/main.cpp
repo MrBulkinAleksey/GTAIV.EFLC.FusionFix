@@ -2040,7 +2040,11 @@ namespace
             maxWidth = dynamicResolution && shared.MaxWidth >= width ? shared.MaxWidth : width;
             maxHeight = dynamicResolution && shared.MaxHeight >= height ? shared.MaxHeight : height;
             shared.Flags = flags;
-            Log("Configure %s at %ux%u -> %ux%u%s%s", shared.ConfigureBackend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height,
+            const bool native = shared.ConfigureBackend == Protocol::Backend::Native;
+            const char* backendName = native ? "Native DXR" : shared.ConfigureBackend == Protocol::Backend::DLSS ? "DLSS" : "FSR";
+            if (native && (!shared.DXRAvailable || width != outputWidth || height != outputHeight))
+                return false;
+            Log("Configure %s at %ux%u -> %ux%u%s%s", backendName, width, height,
                 outputWidth, outputHeight, (flags & Protocol::ConfigureFlags::Wine) ? ", Wine" : "",
                 dynamicResolution ? ", dynamic resolution" : "");
             if (width == 0 || height == 0 || outputWidth > 16384 || outputHeight > 16384 || outputWidth < maxWidth || outputHeight < maxHeight ||
@@ -2077,6 +2081,11 @@ namespace
                     flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
                     shared.Flags = flags;
                     releaseUnusedRayTracing();
+                    if (native)
+                    {
+                        connection.Message("Native DXR targets could not be allocated");
+                        return false;
+                    }
                 }
                 else
                 {
@@ -2104,12 +2113,12 @@ namespace
                     }
                 }
             }
-            if (!inputs.Init(device, maxWidth, maxHeight, (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0))
+            if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0))
             {
                 connection.Message("Could not create the spatial fallback pipeline");
                 return false;
             }
-            bool created = false;
+            bool created = native;
             if (shared.ConfigureBackend == Protocol::Backend::DLSS && dlss.available)
             {
                 auto cmd = device.BeginImmediate();
@@ -2234,7 +2243,7 @@ namespace
             backend = shared.ConfigureBackend;
             logFirstDxrEvaluate = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
             device.asyncGeneration = fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
-            connection.Message("%s ready at %ux%u -> %ux%u%s%s", backend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height, outputWidth, outputHeight,
+            connection.Message("%s ready at %ux%u -> %ux%u%s%s", backendName, width, height, outputWidth, outputHeight,
                 !fsr.HasFrameGeneration() ? "" : (flags & Protocol::ConfigureFlags::EightBitFrames) ? ", with frame generation (8-bit frames" : ", with frame generation (16-bit frames",
                 (flags & Protocol::ConfigureFlags::AsyncGeneration) ? ", on the compute queue)" : fsr.HasFrameGeneration() ? ")" : "");
             return true;
@@ -2243,6 +2252,7 @@ namespace
         void ReleaseFailedRayTracing()
         {
             rayTracingFailed = true;
+            connection.shared->DXRAvailable = 0;
             RequireGpu(device.Flush(), "retire ray tracing");
             rayTracingReflections.Release();
             rayTracingScene.reset();
@@ -2297,6 +2307,8 @@ namespace
                 device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
             const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections;
             const auto beginFrameStart = logDxrEvaluate ? GetTickCount64() : 0;
+            const bool native = backend == Protocol::Backend::Native;
+            const bool sideOutputs = native && shared.NativeSideOutputs;
             bool wroteGlass = false;
             ID3D12Resource* reflected = nullptr;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
@@ -2325,7 +2337,8 @@ namespace
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
                     device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, water,
-                    device.Texture(T::Motion), frame.reactive ? device.Texture(T::Reactive) : nullptr, frame.width, frame.height, frame.litColor, Log);
+                    device.Texture(T::Motion), frame.reactive ? device.Texture(T::Reactive) : nullptr, frame.width, frame.height,
+                    native ? device.Texture(T::Output) : nullptr, frame.litColor, Log);
                 if (water) device.Transition(cmd, false, { T::RtWater });
                 if (inputs.Available() && rayTracingReflections.MotionReady())
                     reflected = rayTracingReflections.MotionTexture();
@@ -2346,7 +2359,16 @@ namespace
             if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
             const auto upscalerStart = logDxrEvaluate ? GetTickCount64() : 0;
-            bool evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);
+            bool evaluated = true;
+            if (native)
+            {
+                // ResolveLighting writes the shared output directly. With no TLAS or
+                // no lighting this frame, preserve the current HDR scene exactly.
+                if (!frame.litColor && !sideOutputs)
+                    inputs.Dispatch(device, cmd, frame, nullptr, true);
+            }
+            else
+                evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
@@ -2364,7 +2386,7 @@ namespace
                 generationStats.hudLess += frame.hudLess;
             }
             if (frame.motion) inputs.Transition(cmd, false);
-            if (frame.litColor)
+            if (!native && frame.litColor)
                 rayTracingReflections.TransitionLighting(cmd, frame.litColor, false);
             preparedFrameId = frame.frameId;
             preparedHudLess = frame.hudLess;
@@ -2384,7 +2406,7 @@ namespace
             }
             if (device.wine)
             {
-                device.CopyFromUav(cmd, T::Output);
+                if (!sideOutputs) device.CopyFromUav(cmd, T::Output);
                 if (evaluated && runRtReflections && rayTracingReflections.MotionReady())
                     device.CopyFromUav(cmd, T::RtReflection);
                 if (evaluated && wroteGlass)
@@ -2640,6 +2662,10 @@ namespace
 
             Log("%s", dlssMessage.c_str());
             Log("%s", fsrMessage.c_str());
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+            shared.DXRAvailable = SUCCEEDED(device.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) &&
+                options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+            Log("Native DXR 1.1 available: %u", shared.DXRAvailable);
             shared.DLSSAvailable = dlss.available;
             shared.FSRAvailable = fsr.available;
             shared.FrameGenerationAvailable = fsr.available && fsr.frameGenerationAvailable;

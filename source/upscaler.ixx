@@ -88,6 +88,7 @@ export namespace Upscaler
     inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
     inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius) = nullptr;
     inline bool (*IsRayTracingReady)() = nullptr;
+    inline bool (*RayTracingRequested)() = nullptr;
     inline void (*NotifyRayTracingEvaluated)(bool valid, uint32_t frame) = nullptr;
 }
 
@@ -229,6 +230,15 @@ namespace
     // Game textures copied into the shared ones, by their index; null ones are skipped
     using Textures = std::array<IDirect3DTexture9*, TextureCount>;
 
+    // Determine the required result before the bridge drops invalid optional destinations.
+    size_t RequiredOutput(const Textures& outputs)
+    {
+        using T = Protocol::Texture;
+        if (outputs[size_t(T::Output)]) return size_t(T::Output);
+        if (outputs[size_t(T::Generated)]) return size_t(T::Generated);
+        return size_t(T::RtReflection);
+    }
+
     // The helper duplicated its handles into this process, they are closed once imported or not
     void CloseSharedHandles(Protocol::Shared& shared)
     {
@@ -312,7 +322,7 @@ namespace
         // before (the frame it presented); 0 for none. activeW/activeH: the render size of this frame's inputs, copied
         // into the top-left of the (possibly larger) shared textures; 0 keeps the configured size.
         virtual bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue = 0, uint32_t activeW = 0, uint32_t activeH = 0) = 0;
-        // Once the output fence reaches waitValue: shared texture (Output or Generated) -> game texture. afterInputs: right after
+        // Output, Generated or reflection-only textures are copied after waitValue. afterInputs: right after
         // SubmitInputs, with no D3D9 call in between, so the game's work has reached the queue already.
         virtual bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) = 0;
 
@@ -1029,6 +1039,7 @@ namespace
 
         bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) override
         {
+            const size_t required = RequiredOutput(outputs);
             // The target's current storage, as for the inputs. Right after them DXVK's command thread is idle and nothing
             // new was recorded: a second wait for it would only cost the render thread.
             if (!afterInputs)
@@ -1049,7 +1060,7 @@ namespace
                         outputs[i] = nullptr;
                 }
             }
-            if (!outputs[size_t(Protocol::Texture::Output)] && !outputs[size_t(Protocol::Texture::Generated)]) return false;
+            if (!outputs[required]) return false;
             slot = (slot + 1) % slots.size();
             auto& s = slots[slot];
             if (!Acquire(s)) return false;
@@ -1058,7 +1069,7 @@ namespace
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if (vk.vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
                 return false;
-            BeginCopyTiming(s, cmd, outputs[size_t(Protocol::Texture::Output)] ? 1u : 3u);
+            BeginCopyTiming(s, cmd, required == size_t(Protocol::Texture::Generated) ? 3u : 1u);
             VkImageMemoryBarrier before[TextureCount * 2], after[TextureCount * 2];
             uint32_t count = 0;
             for (size_t i = 0; i < TextureCount; ++i)
@@ -1426,6 +1437,7 @@ namespace
 
         bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) override
         {
+            const size_t required = RequiredOutput(outputs);
             slot = (slot + 1) % slots.size();
             auto& s = slots[slot];
             if (!Acquire(s)) return false;
@@ -1458,8 +1470,7 @@ namespace
                 copied[i] = true;
             }
             if (count) s.list->ResourceBarrier(count, after);
-            bool ok = SUCCEEDED(s.list->Close()) && (copied[size_t(Protocol::Texture::Output)] ||
-                copied[size_t(Protocol::Texture::Generated)]) && SUCCEEDED(queue->Wait(outputFence, waitValue));
+            bool ok = SUCCEEDED(s.list->Close()) && copied[required] && SUCCEEDED(queue->Wait(outputFence, waitValue));
             if (ok)
             {
                 ID3D12CommandList* lists[] = { s.list };
@@ -1641,6 +1652,7 @@ namespace
     HelperProcess helper;
     std::atomic<bool> dlssAvailable = false;
     std::atomic<bool> fsrAvailable = false;
+    std::atomic<bool> dxrAvailable = false;
     std::atomic<bool> frameGenerationAvailable = false;
     std::atomic<uint32_t> generation = 0;
     std::atomic<void (*)(uint32_t, bool)> publishRayTracingScene = nullptr;
@@ -1695,20 +1707,12 @@ namespace
         return GetThisModulePath() / L"GTAIV.EFLC.FusionFix.exe";
     }
 
-    bool FidelityFXPresent()
-    {
-        for (auto dir : { GetExeModulePath(), GetThisModulePath() })
-            for (auto name : { L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_dx12.dll" })
-                if (std::filesystem::exists(dir / name))
-                    return true;
-        return false;
-    }
-
     void Fail()
     {
         state = State::Failed;
         dlssAvailable = false;
         fsrAvailable = false;
+        dxrAvailable = false;
         frameGenerationAvailable = false;
         ++generation;
         helper.Stop(true);
@@ -1802,6 +1806,7 @@ namespace
 
     void EvaluationSucceeded()
     {
+        if (!helper.shared->DXRAvailable) dxrAvailable = false;
         lastPrepared = helper.shared->Prepared != 0;
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
         if ((configureRetries || restarts) && ++successfulEvaluations >= 60)
@@ -1971,6 +1976,7 @@ export namespace Upscaler
     {
         DLSS = static_cast<uint32_t>(Protocol::Backend::DLSS),
         FSR = static_cast<uint32_t>(Protocol::Backend::FSR),
+        Native = static_cast<uint32_t>(Protocol::Backend::Native),
     };
 
     struct Frame
@@ -1986,6 +1992,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtDiffuse = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
+        bool RtChangesColor = false;
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
         IDirect3DTexture9* RtGlassSceneColor = nullptr; // lit opaque HDR scene, optional
@@ -2025,6 +2032,8 @@ export namespace Upscaler
 
     bool IsAvailable(Backend backend)
     {
+        if (backend == Backend::Native)
+            return state == State::Ready && dxrAvailable.load() && publishRayTracingScene.load() != nullptr;
         return backend == Backend::DLSS ? dlssAvailable.load() : fsrAvailable.load();
     }
 
@@ -2083,10 +2092,6 @@ export namespace Upscaler
             }
             Log("%s, GPU vendor %04x%s", bridge == &dxvkBridge ? "DXVK" : "D3D9on12", bridge->vendorId, bridge->wine ? ", Wine" : "");
 
-            // Nothing to offer: neither an NVIDIA GPU nor AMD's FidelityFX runtime
-            if (bridge->vendorId != 0x10DE && !FidelityFXPresent())
-                return;
-
             if (!helper.Start(HelperPath(), bridge->luid))
             {
                 Log("The helper could not be started: error %lu", GetLastError());
@@ -2115,6 +2120,7 @@ export namespace Upscaler
             Log("Helper started in %llu ms: %s", GetTickCount64() - startedAt, helper.shared->Message);
             dlssAvailable = helper.shared->DLSSAvailable != 0;
             fsrAvailable = helper.shared->FSRAvailable != 0;
+            dxrAvailable = helper.shared->DXRAvailable != 0;
             frameGenerationAvailable = helper.shared->FrameGenerationAvailable != 0;
             state = State::Ready;
             ++generation;
@@ -2140,10 +2146,16 @@ export namespace Upscaler
             flags |= Protocol::ConfigureFlags::DynamicResolution;
         const auto publishScene = publishRayTracingScene.load();
         const bool wantRtReflections = publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
+        if (backend == Backend::Native && !wantRtReflections) return false;
         if (publishScene && debugRayTracingScene.load())
             flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
         if (!wantRtReflections || configuredBackend != backendId || frame.Width > configuredMaxWidth || frame.Height > configuredMaxHeight)
             suppressRt = false;
+        if (backend == Backend::Native && suppressRt)
+        {
+            if (GetTickCount64() < retryConfigureAt) return false;
+            suppressRt = false;
+        }
         if (wantRtReflections && !suppressRt)
             flags |= Protocol::ConfigureFlags::RayTracingReflections | Protocol::ConfigureFlags::RayTracingDiffuse |
                 (frame.EnableWater ? Protocol::ConfigureFlags::RayTracingWater : 0u);
@@ -2227,6 +2239,11 @@ export namespace Upscaler
             return false;
         }
 
+        // Keep the water targets configured while water is off screen, but skip
+        // the GPU transfer when there are no other native effects to evaluate.
+        if (backend == Backend::Native && !frame.RtChangesColor && !frame.CopyReflections)
+            return false;
+
         const bool logDxrEvaluate = !fenceValue && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
         const auto prepareInputsStart = logDxrEvaluate ? GetTickCount64() : 0;
         auto inputValue = ++fenceValue;
@@ -2267,6 +2284,11 @@ export namespace Upscaler
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
         shared.HasReactive = frame.Reactive != nullptr;
+        // Reflections are consumed next frame. In-place native passes can leave
+        // the HDR scene untouched when only the reflection textures change.
+        const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
+            !frame.RtChangesColor && frame.Color == frame.Output;
+        shared.NativeSideOutputs = sideOutputs;
         shared.Prepared = 0;
         lastPrepared = false;
         shared.RenderWidth = frame.Width;
@@ -2314,7 +2336,7 @@ export namespace Upscaler
             const auto start = logDxrEvaluate ? GetTickCount64() : 0;
             Textures outputs{};
             using T = Protocol::Texture;
-            outputs[size_t(T::Output)] = frame.Output;
+            if (!sideOutputs) outputs[size_t(T::Output)] = frame.Output;
             if (rtActive && frame.CopyReflections)
             {
                 outputs[size_t(T::RtReflection)] = frame.RtReflection;

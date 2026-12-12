@@ -1,6 +1,6 @@
 #pragma once
 
-// Shared between the game plugin (x86) and GTAIV.EFLC.FusionFix.exe (x64), which runs DLSS and FSR.
+// Shared between the game plugin (x86) and GTAIV.EFLC.FusionFix.exe (x64), which runs DXR, DLSS and FSR.
 //
 // The game creates a file mapping holding UpscalerProtocol::Shared and two auto-reset events, and starts
 // the helper with their base name. Every request is: the game writes the parameters and the command,
@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 31;
+    constexpr uint32_t Version = 32;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -61,6 +61,7 @@ namespace UpscalerProtocol
         None,
         DLSS,
         FSR,
+        Native, // DXR at scene resolution without an upscaler SDK
     };
 
     enum class Status : uint32_t
@@ -159,6 +160,8 @@ namespace UpscalerProtocol
         // Written by the helper, answering the implicit start request
         uint32_t DLSSAvailable;
         uint32_t FSRAvailable;
+        uint32_t DXRAvailable;        // DXR 1.1 on the shared adapter
+        uint32_t NativeSideOutputs;   // Evaluate request: only reflection textures need copying back
         uint32_t FrameGenerationAvailable;
         uint32_t Prepared; // Evaluate response, FG preparation succeeded
         char Message[512];
@@ -237,7 +240,7 @@ namespace UpscalerProtocol
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(sizeof(Shared) == 4168, "The layout must be identical in the x86 and x64 builds");
+    static_assert(sizeof(Shared) == 4176, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

@@ -223,6 +223,15 @@ export namespace TemporalAA
 
     bool IsTemporalAntialiasing(int32_t value);
     Mode GetMode();
+
+    // Render-thread decision for the entire scene, including the water and motion passes.
+    inline bool NativeRayTracing = false;
+    bool NeedsSceneResolve() { return GetMode() != Mode::Off || NativeRayTracing; }
+    bool UsesRayTracingBridge()
+    {
+        const auto mode = GetMode();
+        return NativeRayTracing || mode == Mode::DLAA || mode == Mode::FSR;
+    }
     bool IsMotionVectorsReady();
     IDirect3DTexture9* GetMotionVectors();
     // [ANTIALIASING] ObjectDepthBias: how much nearer than the G-buffer's depth a pass drawing motion vectors over it
@@ -298,9 +307,9 @@ public:
     static inline IDirect3DTexture9* PlayerShadowTex = nullptr;
     static inline IDirect3DSurface9* PlayerShadowDS = nullptr;
 
-    static bool ShadersLoaded()
+    static bool ObjectShadersLoaded()
     {
-        return VelocityRigidVS && VelocitySkinnedVS && VelocityPS && BoneWriteVS && BoneWritePS && CameraMotionPS && ResolvePS && BoneWriteDecl;
+        return VelocityRigidVS && VelocitySkinnedVS && VelocityPS && BoneWriteVS && BoneWritePS && BoneWriteDecl;
     }
 
     static void LoadShaders(IDirect3DDevice9* pDevice)
@@ -433,10 +442,14 @@ public:
         bDeclCacheStale = true;
     }
 
-    static bool ResourcesReady()
+    static bool MotionReady()
     {
-        return MotionRT && MotionRT->mD3DTexture && HistoryRT[0] && HistoryRT[0]->mD3DTexture && HistoryRT[1] && HistoryRT[1]->mD3DTexture &&
-            DepthRT && DepthRT->mD3DTexture && ShadersLoaded();
+        return MotionRT && MotionRT->mD3DTexture && DepthRT && DepthRT->mD3DTexture && CameraMotionPS;
+    }
+
+    static bool LocalResolveReady()
+    {
+        return HistoryRT[0] && HistoryRT[0]->mD3DTexture && HistoryRT[1] && HistoryRT[1]->mD3DTexture && ResolvePS;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -687,6 +700,12 @@ public:
         CurrentCamera = camera;
 
         Upscaler::Update();
+        const auto mode = GetMode();
+        const bool local = mode == Mode::Off || mode == Mode::TAA;
+        NativeRayTracing = local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
+            Upscaler::RayTracingRequested && Upscaler::RayTracingRequested();
+        if (local && !NativeRayTracing && PublishedRT)
+            ClearRayTracing();
         BeginCapture();
     }
 
@@ -778,7 +797,7 @@ public:
         if (bDeclCacheStale.exchange(false))
             DeclCache.clear();
 
-        bCapturing = TemporalAA::GetMode() != TemporalAA::Mode::Off && TemporalAA::CurrentCamera.Valid && ResourcesReady() && bObjectMotionVectors;
+        bCapturing = TemporalAA::NeedsSceneResolve() && TemporalAA::CurrentCamera.Valid && MotionReady() && bObjectMotionVectors && ObjectShadersLoaded();
         bCapturingPlayerShadow = TemporalAA::bWantPlayerShadowCaptures.load(std::memory_order_relaxed);
         PlayerShadowEntity = (bCapturingPlayerShadow && CPlayer::getLocalPlayerPed)
             ? reinterpret_cast<void*>(CPlayer::getLocalPlayerPed()) : nullptr;
@@ -1213,11 +1232,11 @@ public:
         device->SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, FALSE);
     }
 
-    static void DrawFullscreen(IDirect3DDevice9* device, float width, float height)
+    static HRESULT DrawFullscreen(IDirect3DDevice9* device, float width, float height)
     {
         device->SetVertexShader(nullptr);
         device->SetFVF(kScreenVertexFVF);
-        ScreenQuad::Full(width, height).Draw(device);
+        return ScreenQuad::Full(width, height).Draw(device);
     }
 
     // Render states of a plain fullscreen pass, StateBackup restores them
@@ -1253,21 +1272,23 @@ public:
             }
             bInternalDraw = false;
         }
-        if (device && GetMode() != Mode::Off && CurrentCamera.Valid && ResourcesReady())
+        if (device && NeedsSceneResolve() && CurrentCamera.Valid && MotionReady())
         {
             bInternalDraw = true;
             {
                 StateBackup backup(device);
                 if (ProfileMotion)
                     ProfileMotion(device, true);
-                RenderCameraMotion(device);
-                if (capturing && !Captures.empty())
-                    RenderObjectMotion(device);
+                if (RenderCameraMotion(device))
+                {
+                    if (capturing && !Captures.empty())
+                        RenderObjectMotion(device);
+                    MotionFrame = SceneFrame;
+                }
                 if (ProfileMotion)
                     ProfileMotion(device, false);
             }
             bInternalDraw = false;
-            MotionFrame = SceneFrame;
         }
 
         if (device && OnGBufferEnd)
@@ -1302,18 +1323,18 @@ public:
 
     static inline uint32_t MotionFrame = 0;
 
-    static void RenderCameraMotion(IDirect3DDevice9* device)
+    static bool RenderCameraMotion(IDirect3DDevice9* device)
     {
         using namespace TemporalAA;
 
         auto depthRT = rage::grcTextureFactoryPC::GetRTByName("_DEFERRED_GBUFFER_3_");
         if (!depthRT || !depthRT->mD3DTexture)
-            return;
+            return false;
 
         IDirect3DSurface9* motionSurface = nullptr;
         MotionRT->mD3DTexture->GetSurfaceLevel(0, &motionSurface);
         if (!motionSurface)
-            return;
+            return false;
 
         auto& camera = CurrentCamera;
         auto& previous = PreviousCamera.Valid ? PreviousCamera : CurrentCamera;
@@ -1336,10 +1357,13 @@ public:
         // The same depth, as standard [0, 1] depth, for the resolve, DLAA and FSR, into the second target: both are
         // the render size and 32 bits a pixel
         IDirect3DSurface9* depthSurface = nullptr;
-        DepthRT->mD3DTexture->GetSurfaceLevel(0, &depthSurface);
-
-        device->SetRenderTarget(0, motionSurface);
-        device->SetRenderTarget(1, depthSurface);
+        if (FAILED(DepthRT->mD3DTexture->GetSurfaceLevel(0, &depthSurface)) || !depthSurface ||
+            FAILED(device->SetRenderTarget(0, motionSurface)) || FAILED(device->SetRenderTarget(1, depthSurface)))
+        {
+            motionSurface->Release();
+            SAFE_RELEASE(depthSurface);
+            return false;
+        }
         for (DWORD i = 2; i < 4; ++i)
             device->SetRenderTarget(i, nullptr);
         device->SetDepthStencilSurface(nullptr);
@@ -1354,14 +1378,15 @@ public:
         device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
 
-        device->SetPixelShader(CameraMotionPS);
-        device->SetPixelShaderConstantF(0, constants, 7);
-        DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight));
+        const bool drawn = SUCCEEDED(device->SetPixelShader(CameraMotionPS)) &&
+            SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 7)) &&
+            SUCCEEDED(DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight)));
         motionSurface->Release();
         SAFE_RELEASE(depthSurface);
         device->SetRenderTarget(1, nullptr);
 
         device->SetTexture(0, nullptr);
+        return drawn;
     }
 
     // The previous bones go to BoneRT from a system memory copy (UpdateSurface), a row of BoneTexels for each skinned
@@ -1701,7 +1726,7 @@ public:
 
         // Once per frame, for the scene the motion vectors were rendered for; read by temporal AA and FSR's reactive
         // mask, not by DLSS, which goes without one
-        if (!bReactiveMask || GetMode() == Mode::Off || GetMode() == Mode::DLAA || OpaqueFrame == SceneFrame || MotionFrame != SceneFrame)
+        if (!bReactiveMask || !NeedsSceneResolve() || GetMode() == Mode::DLAA || OpaqueFrame == SceneFrame || MotionFrame != SceneFrame)
             return;
         if (!OpaqueRT || !OpaqueRT->mD3DTexture || !OpaqueLumaPS)
             return;
@@ -2184,10 +2209,22 @@ public:
     }
 
     // ---------------------------------------------------------------------------------------------
-    // DLAA and FSR
+    // Native DXR, DLAA and FSR
 
-    static inline uint32_t UpscalerFrame = 0;             // SceneFrame of the last upscaled frame
-    static inline uint32_t UpscaleTried = 0;              // SceneFrame DLSS or FSR was last asked to resolve
+    static inline bool PublishedRT = false;
+    static void ClearRayTracing()
+    {
+        if (Upscaler::SetRayTracingFrame)
+            Upscaler::SetRayTracingFrame({}, 0.0f);
+        if (Upscaler::NotifyRayTracingEvaluated)
+            Upscaler::NotifyRayTracingEvaluated(false, TemporalAA::SceneFrame);
+        PublishedRT = false;
+        HistoryFrame = 0;
+        UpscalerFrame = 0;
+    }
+
+    static inline uint32_t UpscalerFrame = 0;             // Last successful helper evaluation
+    static inline uint32_t UpscaleTried = 0;              // Last scene submitted to the helper
     static inline LARGE_INTEGER UpscalerTime{};
 
     // Ctrl+Shift+F8: the upscaler's inputs and output of one frame as DDS files next to the plugin, and the jitter of
@@ -2224,7 +2261,7 @@ public:
         }
     }
 
-    static bool Upscale(IDirect3DDevice9* device, Upscaler::Backend backend, IDirect3DTexture9* scene, IDirect3DTexture9* output)
+    static bool EvaluateHelper(IDirect3DDevice9* device, Upscaler::Backend backend, IDirect3DTexture9* scene, IDirect3DTexture9* output)
     {
         using namespace TemporalAA;
 
@@ -2234,6 +2271,7 @@ public:
         auto frameTime = UpscalerTime.QuadPart ? static_cast<float>(static_cast<double>(now.QuadPart - UpscalerTime.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart)) : 16.6f;
         UpscalerTime = now;
 
+        const bool native = backend == Upscaler::Backend::Native;
         Upscaler::Frame frame;
         frame.Color = scene;
         frame.Depth = DepthRT->mD3DTexture;
@@ -2241,17 +2279,17 @@ public:
         // NVIDIA advises against a mask for DLSS
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, true);
-        frame.Reactive = backend == Upscaler::Backend::FSR ? RenderReactive(device, scene) : nullptr;
+        frame.Reactive = backend != Upscaler::Backend::DLSS ? RenderReactive(device, scene) : nullptr;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, false);
         frame.Output = output;
         frame.Width = static_cast<uint32_t>(HistoryWidth);
         frame.Height = static_cast<uint32_t>(HistoryHeight);
-        frame.OutputWidth = RenderScale::GetDisplayWidth();
-        frame.OutputHeight = RenderScale::GetDisplayHeight();
+        frame.OutputWidth = native ? frame.Width : RenderScale::GetDisplayWidth();
+        frame.OutputHeight = native ? frame.Height : RenderScale::GetDisplayHeight();
         // Dynamic resolution: the inputs are shared at the max render size, this frame at HistoryWidth/Height
         static auto enhanced = FusionFixSettings.GetRef("PREF_UPSCALER_INPUTS");
-        frame.EnhancedInputs = enhanced && enhanced->get() != 0;
+        frame.EnhancedInputs = !native && enhanced && enhanced->get() != 0;
         frame.DynamicResolution = backend == Upscaler::Backend::FSR && RenderScale::IsDynamic();
         frame.MaxWidth = RenderScale::GetMaxRenderWidth();
         frame.MaxHeight = RenderScale::GetMaxRenderHeight();
@@ -2276,11 +2314,11 @@ public:
         frame.Reset = !(UpscalerFrame != 0 && UpscalerFrame + 1 == SceneFrame && PreviousCamera.Valid && !IsCameraCut());
 
         // The camera in world space: rows of the inverse view, which looks along -z
-        frame.FrameGeneration = FrameGeneration::IsEnabled();
+        frame.FrameGeneration = !native && FrameGeneration::IsEnabled();
         frame.HighDynamicRange = HDROutput::IsActive();
         frame.HudLess = FrameGeneration::UsesHudLess();
         frame.AsyncGeneration = FrameGeneration::UsesAsyncCompute();
-        frame.PresentWindow = FrameGeneration::HelperPresentWindow();
+        frame.PresentWindow = native ? nullptr : FrameGeneration::HelperPresentWindow();
         frame.HelperPresent = frame.PresentWindow != nullptr;
         frame.AmdPacing = FrameGeneration::UsesAmdPacing();
         auto world = CurrentCamera.View.Inverse();
@@ -2300,6 +2338,21 @@ public:
         Upscaler::RayTracingTargets rtTargets{};
         const bool wantRt = Upscaler::QueryRayTracingTargets && Upscaler::QueryRayTracingTargets(rtTargets) &&
             rtTargets.Enabled && rtTargets.Normal && rtTargets.Specular && rtTargets.Reflection;
+        static uint32_t previousWater = 0;
+        const uint32_t waterModes = wantRt ? rtTargets.WaterFlags : 0;
+        if (previousWater != waterModes) frame.Reset = true;
+        previousWater = waterModes;
+        static uint32_t previousEffects = 0;
+        const uint32_t effects = wantRt ? (rtTargets.FeatureFlags | RayTracingSceneProtocol::ReflectionFlags::Enabled) : 0;
+        constexpr auto coverage = RayTracingSceneProtocol::ReflectionFlags::ScreenAO | RayTracingSceneProtocol::ReflectionFlags::ScreenGI;
+        if ((effects ^ previousEffects) & ~coverage) frame.Reset = true;
+        previousEffects = effects;
+        // A mode change invalidates both the helper's projection history and
+        // the local TAA history before publishing this frame.
+        static auto previousMode = Mode::Off;
+        const auto mode = GetMode();
+        if (mode != previousMode) frame.Reset = true;
+        previousMode = mode;
         if (wantRt)
         {
             RayTracingSceneProtocol::FrameData rtInput{};
@@ -2395,30 +2448,25 @@ public:
             else
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::ResetCache;
             if (Upscaler::SetRayTracingFrame)
+            {
                 Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius);
+                PublishedRT = true;
+            }
 
             frame.RtNormal = rtTargets.Normal;
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
             frame.CopyReflections = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Reflections) != 0;
+            frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || rtInput.Water;
             frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
         }
-        else if (Upscaler::SetRayTracingFrame)
+        else
         {
-            RayTracingSceneProtocol::FrameData empty{};
-            Upscaler::SetRayTracingFrame(empty, 0.0f);
+            if (PublishedRT) ClearRayTracing();
+            if (native) return false;
         }
 
-        static uint32_t previousWater = 0;
-        const uint32_t waterModes = wantRt ? rtTargets.WaterFlags : 0;
-        if (previousWater != waterModes) frame.Reset = true;
-        previousWater = waterModes;
-        static uint32_t previousEffects = 0;
-        const uint32_t effects = wantRt ? (rtTargets.FeatureFlags | RayTracingSceneProtocol::ReflectionFlags::Enabled) : 0;
-        constexpr auto coverage = RayTracingSceneProtocol::ReflectionFlags::ScreenAO | RayTracingSceneProtocol::ReflectionFlags::ScreenGI;
-        if ((effects ^ previousEffects) & ~coverage) frame.Reset = true;
-        previousEffects = effects;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, true);
         bool evaluated = Upscaler::Evaluate(backend, frame);
@@ -2429,6 +2477,7 @@ public:
         if (!evaluated)
             return false;
 
+        if (native && frame.Reset) HistoryFrame = 0;
         RecentJitter[RecentJitterCount % 32][0] = frame.JitterX;
         RecentJitter[RecentJitterCount % 32][1] = frame.JitterY;
         ++RecentJitterCount;
@@ -2480,7 +2529,7 @@ public:
             AddRain(output, true);
             return true;
         }
-        // Into the scene itself only DLSS and FSR resolve: the caller tries again with a target of its own
+        // With an in-place request the caller can retry with a separate target.
         if (outputTexture == scene)
             return false;
 
@@ -2496,7 +2545,7 @@ private:
     {
         using namespace TemporalAA;
 
-        if (!ResourcesReady() || !scene || !output || !CurrentCamera.Valid || MotionFrame != SceneFrame)
+        if (!MotionReady() || !scene || !output || !CurrentCamera.Valid || MotionFrame != SceneFrame)
             return false;
 
         // Once a scene: a second call after a failed one, into a target of the caller's, goes to temporal AA
@@ -2505,7 +2554,7 @@ private:
         {
             UpscaleTried = SceneFrame;
             auto backend = mode == Mode::DLAA ? Upscaler::Backend::DLSS : Upscaler::Backend::FSR;
-            if (outputTexture && Upscale(device, backend, scene, outputTexture))
+            if (outputTexture && EvaluateHelper(device, backend, scene, outputTexture))
             {
                 // The TAA history did not follow these frames
                 HistoryFrame = 0;
@@ -2514,11 +2563,34 @@ private:
                 return true;
             }
         }
-        UpscalerFrame = 0;
+        if (NativeRayTracing && (mode == Mode::Off || mode == Mode::TAA) && UpscaleTried != SceneFrame)
+        {
+            // TAA consumes the lit scene and writes its own output and history.
+            // Avoid submitting DXR twice if the caller retries with a separate target.
+            if (mode == Mode::TAA && outputTexture == scene) return false;
+            UpscaleTried = SceneFrame;
+            auto destination = mode == Mode::TAA ? scene : outputTexture;
+            const bool previouslyLit = UpscalerFrame != 0 && UpscalerFrame + 1 == SceneFrame;
+            const bool ready = destination && EvaluateHelper(device, Upscaler::Backend::Native, scene, destination);
+            if (!ready)
+            {
+                if (previouslyLit) HistoryFrame = 0;
+                UpscalerFrame = 0;
+            }
+            if (mode == Mode::Off)
+            {
+                HistoryFrame = 0;
+                if (ready) ResolveFrame = SceneFrame;
+                return ready;
+            }
+        }
+        else
+            UpscalerFrame = 0;
+        if (mode == Mode::Off) return false;
 
         // TAA resolves at the render size only, the post processing stretches the scene instead; nor into the scene
-        // it reads, which only DLSS and FSR can write
-        if (RenderScale::IsActive() || outputTexture == scene)
+        // it reads, which the helper can write after copying its inputs
+        if (!LocalResolveReady() || RenderScale::IsActive() || outputTexture == scene)
             return false;
 
         auto previousIndex = HistoryIndex;
@@ -3024,7 +3096,7 @@ export namespace TemporalAA
         return Temporal::Resolve(device, scene, outputTexture, output);
     }
 
-    // The scene of this frame went through the resolve, DLAA or FSR
+    // The scene of this frame went through the local resolve or the helper
     bool IsSceneResolved()
     {
         return SceneFrame != 0 && Temporal::ResolveFrame == SceneFrame;

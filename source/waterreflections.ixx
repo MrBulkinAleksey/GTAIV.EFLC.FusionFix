@@ -159,8 +159,7 @@ export void RenderWaterReflections()
     auto& R = PostFxResources;
 
     R.waterGuideFrame = 0;
-    const auto mode = TemporalAA::GetMode();
-    const bool capture = R.RTWaterFlags() && (mode == TemporalAA::Mode::DLAA || mode == TemporalAA::Mode::FSR);
+    const bool capture = R.RTWaterFlags() && TemporalAA::UsesRayTracingBridge();
     const bool ssr = R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f;
     if ((!capture && !ssr) || !R.SSREffect || !R.mDepthRT || !R.SSRHistoryTex)
         return;
