@@ -178,6 +178,8 @@ namespace RayTracingSceneProtocol
         uint32_t MeshResultCount;
         uint32_t FrameSerial;
         uint32_t SkippedByBudget;
+        uint32_t DynamicCount; // prefix before the immutable world instances
+        uint32_t MotionOnly;   // same instance order and materials as the last acknowledged packet
         MeshResult MeshResults[MaxNewMeshes];
         FrameData Frame;
         Instance Instances[MaxInstances];

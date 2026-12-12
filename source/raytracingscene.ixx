@@ -94,6 +94,13 @@ namespace
 
     struct Snapshot
     {
+        std::shared_ptr<const std::vector<Instance>> world;
+        size_t worldCount = 0;
+        size_t Size() const { return instances.size() + worldCount; }
+        const Instance& At(size_t i) const
+        {
+            return i < instances.size() ? instances[i] : (*world)[i - instances.size()];
+        }
         std::vector<Instance> instances;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
@@ -168,6 +175,8 @@ namespace
     {
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
+        std::shared_ptr<const std::vector<Instance>> filtered;
+        std::unordered_set<uintptr_t> replacements;
         std::unordered_map<uintptr_t, uint64_t> visibleUntil;
         float centre[3]{};
         float radius = 0.0f;
@@ -246,6 +255,8 @@ namespace
         uint32_t sceneEpoch = 0;
         uint32_t newMeshLimit = StartupMeshBatchStep;
         std::shared_ptr<const Snapshot> sent;
+        std::vector<uint32_t> dynamicSlots;
+        uint64_t fastPackets = 0, fullPackets = 0;
         std::unordered_set<uint64_t> resident;
         TextureTier standardTextures;
         TextureTier detailedTextures;
@@ -262,6 +273,7 @@ namespace
         {
             newMeshLimit = StartupMeshBatchStep;
             sent.reset();
+            dynamicSlots.clear();
             resident.clear();
             standardTextures = {};
             detailedTextures = {};
@@ -2372,7 +2384,7 @@ namespace
         auto snapshot = std::make_shared<Snapshot>();
         snapshot->sceneEpoch = sceneEpoch;
         snapshot->includeBuildings = includeBuildings;
-        snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.instances.size() + staticCache.storefronts.size(),
+        snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.storefronts.size(),
             size_t(Protocol::MaxInstances)));
         std::vector<Instance> storefronts;
         std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
@@ -2512,26 +2524,41 @@ namespace
         appendInstances(staticCache.storefronts, true);
         // Storefronts have reserved BLAS memory and need first use of the shared upload packet as well.
         std::rotate(snapshot->instances.begin(), snapshot->instances.begin() + worldInstanceCount, snapshot->instances.end());
-        appendInstances(staticCache.instances, true);
+        // The large, static tail is immutable while a render-thread snapshot references it.
+        if (refreshStatic || !staticCache.filtered || staticCache.replacements != activeDummyObjects)
+        {
+            auto filtered = std::make_shared<std::vector<Instance>>();
+            filtered->reserve(staticCache.instances.size());
+            for (const auto& inst : staticCache.instances)
+                if (!inst.sourceEntity || !activeDummyObjects.contains(inst.sourceEntity))
+                    filtered->push_back(inst);
+            staticCache.replacements = std::move(activeDummyObjects);
+            if (!staticCache.filtered || *filtered != *staticCache.filtered)
+                staticCache.filtered = std::move(filtered);
+        }
+        snapshot->world = staticCache.filtered;
+        snapshot->worldCount = (std::min)(snapshot->world->size(), Protocol::MaxInstances - snapshot->instances.size());
 
         if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
-            const auto glassInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
-                [](const Instance& instance) { return instance.mesh->storefront; }));
-            const auto emissiveInstances = static_cast<size_t>(std::ranges::count_if(snapshot->instances,
-                [](const Instance& instance) { return instance.mesh->emissive; }));
+            size_t glassInstances = 0, emissiveInstances = 0;
+            for (size_t i = 0; i < snapshot->Size(); ++i)
+            {
+                glassInstances += snapshot->At(i).mesh->storefront;
+                emissiveInstances += snapshot->At(i).mesh->emissive;
+            }
             FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], includeBuildings ? "on" : "off", buildings, objects, dummyObjects, vehicles,
                 stats.buildings, stats.objects, stats.vehicles, stats.peds,
-                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->instances.size(), glassInstances, emissiveInstances, stats.triangles,
+                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->Size(), glassInstances, emissiveInstances, stats.triangles,
                 stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
         const auto previous = published.load();
         if (!previous || previous->sceneEpoch != snapshot->sceneEpoch || previous->includeBuildings != snapshot->includeBuildings ||
-            previous->instances != snapshot->instances)
+            previous->world != snapshot->world || previous->instances != snapshot->instances)
             published.store(std::move(snapshot));
     }
 
@@ -2602,6 +2629,55 @@ namespace
         out.LightCount = count;
         if (count)
             std::memcpy(out.Lights, readyLights.data(), count * sizeof(Protocol::Light));
+    }
+
+    // Retain the acknowledged instance table and texture assignments while only transforms
+    // and poses change. Validate the entire dynamic prefix before touching shared memory.
+    bool PublishMotion(Protocol::Shared& shared, const Snapshot& next)
+    {
+        const auto& old = *link.sent;
+        if (next.world != old.world || next.instances.size() != old.instances.size() ||
+            next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings)
+            return false;
+        size_t bytes = 0;
+        std::unordered_set<uint64_t> posed;
+        for (size_t i = 0; i < next.instances.size(); ++i)
+        {
+            const auto& a = next.instances[i];
+            const auto& b = old.instances[i];
+            if (a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
+                a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.colorRgb8 != b.colorRgb8)
+                return false;
+            if (link.dynamicSlots[i] == UINT32_MAX || !a.dynamicMeshId) continue;
+            if (!a.posedPositions || a.posedPositions->size() != a.mesh->positions.size() ||
+                !posed.insert(a.dynamicMeshId).second)
+                return false;
+            bytes += sizeof(Protocol::Geometry) + a.posedPositions->size() * sizeof(a.posedPositions->front());
+            if (bytes > Protocol::GeometryCapacity) return false;
+        }
+        auto* dst = shared.GeometryData;
+        for (size_t i = 0; i < next.instances.size(); ++i)
+        {
+            if (link.dynamicSlots[i] == UINT32_MAX) continue;
+            const auto& inst = next.instances[i];
+            auto& out = shared.Instances[link.dynamicSlots[i]];
+            if (std::memcmp(out.Transform, inst.objectToWorld, sizeof(out.Transform)))
+                std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
+            if (!inst.dynamicMeshId) continue;
+            const auto& vertices = *inst.posedPositions;
+            const Protocol::Geometry record{ inst.dynamicMeshId, static_cast<uint32_t>(vertices.size()),
+                static_cast<uint32_t>(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate, 0 };
+            std::memcpy(dst, &record, sizeof(record));
+            dst += sizeof(record);
+            std::memcpy(dst, vertices.data(), vertices.size() * sizeof(vertices.front()));
+            dst += vertices.size() * sizeof(vertices.front());
+        }
+        shared.GeometryBytes = static_cast<uint32_t>(bytes);
+        shared.TextureBytes = 0;
+        shared.MotionOnly = 1;
+        ++shared.Serial;
+        ++link.fastPackets;
+        return true;
     }
 
     void Publish(uint32_t helperGeneration, bool sceneActive)
@@ -2702,10 +2778,23 @@ namespace
         if (sweepCaches || retryTexture)
             std::erase_if(link.failedTextures, [now](const auto& entry) { return entry.second <= now; });
         if (sweepCaches)
+        {
+            if (debugSceneLog)
+                FusionLog::Write("RayTracing", "Transfers", "motion-only %llu, full %llu\n", link.fastPackets, link.fullPackets);
+            link.fastPackets = link.fullPackets = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
+        }
         if (!sceneChanged && snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
             return;
 
+        if (snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
+            !sweepCaches && shared.SeenSerial == shared.Serial && PublishMotion(shared, *snapshot))
+        {
+            link.sent = std::move(snapshot);
+            return;
+        }
+        ++link.fullPackets;
+        link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
         uint32_t decodeBudget = 32;
@@ -2720,8 +2809,9 @@ namespace
         uint32_t skippedByBudget = 0;
         link.moreToSend = false;
         if (snapshot)
-            for (const auto& instance : snapshot->instances)
+            for (size_t index = 0; index < snapshot->Size(); ++index)
             {
+                const auto& instance = snapshot->At(index);
                 const auto& mesh = *instance.mesh;
                 const bool isDynamic = instance.dynamicMeshId != 0 && instance.posedPositions &&
                     instance.posedPositions->size() == mesh.positions.size();
@@ -2811,6 +2901,7 @@ namespace
                     freeBytes -= requiredBytes;
                     used.insert(meshId);
                 }
+                if (index < link.dynamicSlots.size()) link.dynamicSlots[index] = instances;
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
                 out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u) |
@@ -2833,6 +2924,9 @@ namespace
         if (sweepCaches)
             std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
         shared.InstanceCount = instances;
+        shared.MotionOnly = 0;
+        shared.DynamicCount = static_cast<uint32_t>(std::ranges::count_if(link.dynamicSlots,
+            [](uint32_t slot) { return slot != UINT32_MAX; }));
         shared.SkippedByBudget = skippedByBudget;
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);

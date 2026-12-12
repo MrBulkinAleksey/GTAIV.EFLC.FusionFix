@@ -945,13 +945,19 @@ namespace DxrScene
             void* metaMapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
-            Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
+            // The previous build fence protects the upload heap. Preserve its static tail and the
+            // device metadata when only transforms or skinned vertices have changed.
+            const bool motion = shared->MotionOnly && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
+                shared->InstanceCount == placedInstances;
+            if (!motion)
+                Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
             auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
             auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
             uint32_t placed = 0;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
-            for (uint32_t i = 0; i < shared->InstanceCount; ++i)
+            const auto writeCount = motion ? shared->DynamicCount : shared->InstanceCount;
+            for (uint32_t i = 0; i < writeCount; ++i)
             {
                 const auto& instance = shared->Instances[i];
                 const auto found = bottoms.find(instance.Id);
@@ -982,6 +988,12 @@ namespace DxrScene
                 }
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
+                descs[placed] = desc;
+                if (motion)
+                {
+                    ++placed;
+                    continue;
+                }
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
                 InstanceMeta meta{};
@@ -995,18 +1007,26 @@ namespace DxrScene
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
                 meta.meshSlot = emissive ? instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
-                descs[placed] = desc;
                 metaDst[placed] = meta;
                 ++placed;
             }
             instances->Unmap(0, nullptr);
-            metaUpload->Unmap(0, nullptr);
-            if (placed)
+            if (motion)
+            {
+                placed = placedInstances;
+                storefronts = placedStorefronts;
+                emissives = placedEmissive;
+            }
+            else
+                metaUpload->Unmap(0, nullptr);
+            if (placed && !motion)
             {
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                 list->CopyBufferRegion(metaBuffer.Get(), 0, metaUpload.Get(), 0, uint64_t(placed) * sizeof(InstanceMeta));
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
+            }
+            if (placed)
+            {
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
