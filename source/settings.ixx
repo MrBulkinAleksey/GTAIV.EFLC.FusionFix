@@ -2176,6 +2176,11 @@ public:
             { 0, "PREF_RT_ROUGH_RAYS", "REFLECTIONS", "RayTracedRoughRays", "", 0, nullptr, 0, 1 },
             { 0, "PREF_DYNAMIC_RESOLUTION",      "ANTIALIASING", "DynamicResolution",               "", 0, nullptr, 0, 1 },
             { 0, "PREF_UPSCALER_INPUTS",         "ANTIALIASING", "EnhancedUpscalerInputs",          "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_TILES", "REFLECTIONS", "RayTracedTileClassification", "", 1, nullptr, 0, 1 },
+            { 0, "PREF_RT_GLASSCULL", "REFLECTIONS", "RayTracedGlassCulling", "", 1, nullptr, 0, 1 },
+            { 0, "PREF_RT_ASYNCBUILD", "REFLECTIONS", "RayTracedAsyncSceneBuild", "", 1, nullptr, 0, 1 },
+            { 0, "PREF_RT_BUDGET", "REFLECTIONS", "RayTracedDynamicBudget", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_FILTER", "REFLECTIONS", "RayTracedAdaptiveFiltering", "", 0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2437,6 +2442,11 @@ public:
             AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);
             AddRow(category, "RTDiffuseGI", "PREF_RT_DIFFUSE_GI", 2, toggle);
             AddRow(category, "RTEmissive", "PREF_RT_EMISSIVE", 2, toggle);
+            AddRow(category, "RTTiles", "PREF_RT_TILES", 2, toggle);
+            AddRow(category, "RTGlassCull", "PREF_RT_GLASSCULL", 2, toggle);
+            AddRow(category, "RTAsyncBuild", "PREF_RT_ASYNCBUILD", 2, toggle);
+            AddRow(category, "RTBudget", "PREF_RT_BUDGET", 2, toggle);
+            AddRow(category, "RTFilter", "PREF_RT_FILTER", 2, toggle);
             AddRow(category, "RTAdaptive", "PREF_RT_ADAPTIVE", 2, toggle);
             AddRow(category, "RTRoughRays", "PREF_RT_ROUGH_RAYS", 2, toggle);
             AddRow(category, "SSGI", "PREF_SSGI", 2, toggle);

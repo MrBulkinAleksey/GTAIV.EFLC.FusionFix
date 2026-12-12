@@ -2010,6 +2010,7 @@ namespace
             fsr.Release();
             fsr.ReleaseFrameGeneration();
             inputs = {};
+            rayTracingReflections.InvalidateHistory();
             device.ReleaseTextures();
             backend = Protocol::Backend::None;
 

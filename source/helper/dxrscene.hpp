@@ -148,6 +148,61 @@ namespace DxrScene
         uint32_t SurfaceUvWords() const { return normalWords; }
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
         uint32_t PlacedInstances() const { return placedInstances; }
+        // Conservative lower bounds on view depth. A box crossing the camera plane
+        // covers the screen, since projecting just its positive-w corners would clip it.
+        bool ProjectGlass(float (&depth)[36][64]) const
+        {
+            if (movingGlass || glassBounds.size() != placedStorefronts) return false;
+            for (auto& row : depth) std::fill_n(row, 64, 1e20f);
+            const auto& frame = shared->Frame;
+            for (const auto& box : glassBounds)
+            {
+                float x0 = 64, y0 = 36, x1 = -1, y1 = -1, nearW = 1e20f, farW = -1e20f;
+                for (const auto& p : box.corners)
+                {
+                    const auto project = [&](int row)
+                    {
+                        const auto& m = frame.WorldToClip[row];
+                        return m[0]*p[0] + m[1]*p[1] + m[2]*p[2] + m[3];
+                    };
+                    const float w = project(3);
+                    if (!std::isfinite(w)) return false;
+                    nearW = std::min(nearW, w);
+                    farW = std::max(farW, w);
+                    if (w <= 0.001f) continue;
+                    const float x = 32.f * (1.f + project(0) / w);
+                    const float y = 18.f * (1.f - project(1) / w);
+                    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+                    x0 = std::min(x0, x); x1 = std::max(x1, x);
+                    y0 = std::min(y0, y); y1 = std::max(y1, y);
+                }
+                if (farW <= 0.f || nearW > Protocol::StorefrontRange + 1.f) continue;
+                if (nearW <= 0.001f) return false;
+                if (x1 < -1 || y1 < -1 || x0 > 65 || y0 > 37) continue;
+                for (int y = int(std::max(0.f, y0 - 1)); y <= int(std::min(35.f, y1 + 1)); ++y)
+                    for (int x = int(std::max(0.f, x0 - 1)); x <= int(std::min(63.f, x1 + 1)); ++x)
+                        depth[y][x] = std::min(depth[y][x], nearW);
+            }
+            return true;
+        }
+
+        // Quantized moving casters invalidate nearby reconstructed lighting, including
+        // their previous cells when they leave. The grid moves in whole world cells.
+        void HashCasters(const float* origin, uint32_t (&keys)[256]) const
+        {
+            for (const auto& inst : lastTransforms)
+            {
+                if (!(inst.Flags & (Protocol::InstanceFlags::Ped | Protocol::InstanceFlags::Vehicle))) continue;
+                const float x = inst.Transform[0][3], y = inst.Transform[1][3];
+                const float u = (x - origin[0]) / 24.f, v = (y - origin[1]) / 24.f;
+                if (!(u > -1 && v > -1 && u < 17 && v < 17)) continue;
+                const auto hash = inst.Owner ^ (uint32_t(int(u * 96)) * 73856093u) ^ (uint32_t(int(v * 96)) * 19349663u);
+                for (int j = std::max(0, int(std::floor(v - 0.5f))); j <= std::min(15, int(v + 0.5f)); ++j)
+                    for (int i = std::max(0, int(std::floor(u - 0.5f))); i <= std::min(15, int(u + 0.5f)); ++i)
+                        keys[j * 16 + i] = keys[j * 16 + i] * 16777619u + hash;
+            }
+        }
+
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
@@ -158,8 +213,15 @@ namespace DxrScene
         }
 
     private:
+        struct GlassBounds
+        {
+            float corners[8][3]{};
+        };
+        std::vector<GlassBounds> glassBounds;
+        bool movingGlass = false;
         struct Bottom
         {
+            float bounds[2][3]{};
             ComPtr<ID3D12Resource> result;
             uint64_t bytes;
             uint32_t unusedSince = 0;
@@ -213,6 +275,96 @@ namespace DxrScene
         uint64_t dynamicScratchCapacity = 0;
         uint64_t normalPatchCapacity = 0;
         uint32_t buildTick = 0, refits = 0;
+        // Only CPU-written resources and the allocator rotate. GPU-only buffers stay ordered
+        // on the same direct queue as the reflection pass.
+        struct Packet
+        {
+            ComPtr<ID3D12CommandAllocator> allocator;
+            ComPtr<ID3D12Resource> instances, metaUpload, dynamicUpload, normalPatchUpload;
+            std::vector<ComPtr<ID3D12Resource>> staging;
+            uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{};
+            UINT index{};
+        } spare[2];
+        UINT packetIndex = 0, nextPacket = 0;
+        uint64_t packetDone = 0, revision = 0, currentRevision = 0;
+        std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
+        ComPtr<ID3D12QueryHeap> buildQueries;
+        ComPtr<ID3D12Resource> buildResults;
+        uint64_t gpuHz = 0, blasTicks = 0, tlasTicks = 0, waitTicks = 0;
+        unsigned gpuSamples = 0, skipped = 0, rebuilt = 0, updated = 0;
+        float drift = 0;
+
+        bool singlePacket = false;
+
+        void BeginPacket()
+        {
+            const bool rotate = (shared->Frame.Flags & Protocol::ReflectionFlags::AsyncBuild) != 0;
+            if (rotate && !singlePacket)
+            {
+                auto& p = spare[nextPacket];
+                if (!p.allocator)
+                {
+                    try
+                    {
+                        p.index = nextPacket + 1;
+                        Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&p.allocator)), "scene packet allocator");
+                        p.instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        p.metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    }
+                    catch (const std::exception&)
+                    {
+                        p = {};
+                        singlePacket = true;
+                    }
+                }
+            }
+            if (rotate && !singlePacket)
+            {
+                auto& p = spare[nextPacket];
+                nextPacket ^= 1;
+                using std::swap;
+                swap(packetIndex, p.index);
+                swap(allocator, p.allocator);
+                swap(instances, p.instances);
+                swap(metaUpload, p.metaUpload);
+                swap(dynamicUpload, p.dynamicUpload);
+                swap(normalPatchUpload, p.normalPatchUpload);
+                swap(dynamicUploadCapacity, p.dynamicCapacity);
+                swap(normalPatchCapacity, p.normalCapacity);
+                swap(staging, p.staging);
+                swap(packetDone, p.done);
+                swap(currentRevision, p.revision);
+            }
+            else if (spare[0].allocator || spare[1].allocator)
+            {
+                WaitForSceneFence(fenceValue);
+                for (auto& p : spare) p = {};
+                nextPacket = 0;
+                // The active readback still belongs to the old slot until consumed below.
+            }
+            WaitForSceneFence(packetDone);
+            if (buildResults && packetDone)
+            {
+                const size_t base = packetIndex * 3;
+                D3D12_RANGE read{ base * 8, (base + 3) * 8 };
+                void* ptr{};
+                if (SUCCEEDED(buildResults->Map(0, &read, &ptr)))
+                {
+                    const auto* t = static_cast<const uint64_t*>(ptr) + base;
+                    if (t[2] >= t[1] && t[1] >= t[0])
+                    {
+                        blasTicks += t[1] - t[0];
+                        tlasTicks += t[2] - t[1];
+                        ++gpuSamples;
+                    }
+                    const D3D12_RANGE none{};
+                    buildResults->Unmap(0, &none);
+                }
+            }
+            if (!spare[0].allocator && !spare[1].allocator) packetIndex = 0;
+            packetDone = 0;
+            staging.clear();
+        }
         bool pressure = false;
         using TransformKey = std::pair<uint64_t, uint32_t>;
         std::vector<Protocol::Instance> lastTransforms;
@@ -275,6 +427,20 @@ namespace DxrScene
                 options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || FAILED(adapter->QueryInterface(IID_PPV_ARGS(&device))))
                 return false;
             queue = direct;
+            D3D12_QUERY_HEAP_DESC q{ D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 9, 0 };
+            if (SUCCEEDED(queue->GetTimestampFrequency(&gpuHz)) && gpuHz &&
+                SUCCEEDED(device->CreateQueryHeap(&q, IID_PPV_ARGS(&buildQueries))))
+            {
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC d{};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                d.Width = 9 * sizeof(uint64_t);
+                d.Height = d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+                d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buildResults)))) buildQueries.Reset();
+            }
             Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "could not create scene allocator");
             Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "could not create scene list");
             Check(list->Close(), "could not close scene list");
@@ -546,6 +712,20 @@ namespace DxrScene
             entry.cutout = cutout;
             entry.emissive = emissive;
             entry.storefront = storefront;
+            if (storefront && mesh.Vertices)
+            {
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    float lo = verts[axis], hi = lo;
+                    for (uint32_t j = 1; j < mesh.Vertices; ++j)
+                    {
+                        lo = std::min(lo, verts[j * 3 + axis]);
+                        hi = std::max(hi, verts[j * 3 + axis]);
+                    }
+                    entry.bounds[0][axis] = lo;
+                    entry.bounds[1][axis] = hi;
+                }
+            }
             entry.vertices = mesh.Vertices;
             entry.indices = mesh.Indices;
             entry.indexData = std::move(savedIndices);
@@ -615,16 +795,20 @@ namespace DxrScene
             list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
         }
 
-        void WaitForSceneFence()
+        void WaitForSceneFence(uint64_t value)
         {
             auto completed = fence->GetCompletedValue();
             if (completed == UINT64_MAX)
                 throw std::runtime_error("device removed during scene build");
-            if (completed < fenceValue)
+            if (completed < value)
             {
-                Check(fence->SetEventOnCompletion(fenceValue, event), "could not wait for scene build");
-                if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0)
+                LARGE_INTEGER start{}, end{};
+                QueryPerformanceCounter(&start);
+                Check(fence->SetEventOnCompletion(value, event), "could not wait for scene build");
+                if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0 || fence->GetCompletedValue() < value)
                     throw std::runtime_error("scene build timed out");
+                QueryPerformanceCounter(&end);
+                waitTicks += end.QuadPart - start.QuadPart;
             }
         }
 
@@ -750,9 +934,14 @@ namespace DxrScene
             };
             const auto scratch = bytes(topScratch) + bytes(bottomScratch) + bytes(dynamicScratch);
             const auto tables = bytes(top) + bytes(metaBuffer);
-            const auto uploads = bytes(normalPatchUpload) + bytes(dynamicUpload) + bytes(instances) + bytes(metaUpload);
+            auto uploads = bytes(normalPatchUpload) + bytes(dynamicUpload) + bytes(instances) + bytes(metaUpload);
             uint64_t transient = 0;
             for (const auto& r : staging) transient += bytes(r);
+            for (const auto& p : spare)
+            {
+                uploads += bytes(p.instances) + bytes(p.metaUpload) + bytes(p.dynamicUpload) + bytes(p.normalPatchUpload);
+                for (const auto& r : p.staging) transient += bytes(r);
+            }
             const auto total = residentBytes + bytes(texturePool) + normalCapacityBytes + scratch + tables + uploads + transient;
             peakBytes = (std::max)(peakBytes, total);
             const auto now = GetTickCount64();
@@ -767,6 +956,14 @@ namespace DxrScene
             if (QueryPerformanceFrequency(&hz) && buildCount)
                 log("DXR scene CPU (including previous build fence): %u builds, avg %.3f ms, max %.3f ms",
                     buildCount, 1000.0 * buildTicks / hz.QuadPart / buildCount, 1000.0 * maxBuildTicks / hz.QuadPart);
+            if (buildCount && hz.QuadPart)
+                log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
+                    1000.0 * waitTicks / hz.QuadPart / buildCount, rebuilt, updated, skipped);
+            if (gpuSamples)
+                log("DXR scene GPU over %u packets: uploads and BLAS %.3f ms, TLAS %.3f ms", gpuSamples,
+                    1000.0 * blasTicks / gpuHz / gpuSamples, 1000.0 * tlasTicks / gpuHz / gpuSamples);
+            waitTicks = blasTicks = tlasTicks = 0;
+            gpuSamples = rebuilt = updated = skipped = 0;
             buildTicks = maxBuildTicks = buildCount = 0;
             sampleStart = now;
             attributeUploads = repacks = evictions = 0;
@@ -776,7 +973,13 @@ namespace DxrScene
         {
             // The previous Evaluate may still be tracing the old scene after its build fence.
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
-            WaitForSceneFence();
+            WaitForSceneFence(fenceValue);
+            for (auto& p : spare) p = {};
+            singlePacket = false;
+            packetIndex = nextPacket = 0;
+            packetDone = revision = currentRevision = 0;
+            previousDescs.clear();
+            drift = 0;
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
                 bottoms.size(), residentBytes / 1048576.0, residentTextures);
             bottoms.clear();
@@ -804,8 +1007,7 @@ namespace DxrScene
         {
             if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
                 throw std::runtime_error("invalid scene payload size");
-            WaitForSceneFence();
-            staging.clear();
+            BeginPacket();
 
             // Pre-scan GeometryData to size persistent dynamic buffers and check whether new meshes arrived.
             bool hasNewMeshes = false;
@@ -845,7 +1047,7 @@ namespace DxrScene
                 }
             }
 
-            // Only scan all instances for BLAS eviction when new meshes arrived, memory is high, or periodically.
+            // Only scan all instances for BLAS eviction on membership changes or periodically.
             std::unordered_set<uint64_t> used;
             bool evicted = false;
             uint64_t retiredBytes = 0;
@@ -896,6 +1098,9 @@ namespace DxrScene
             Check(allocator->Reset(), "could not reset scene allocator");
             Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
 
+            const UINT queryBase = packetIndex * 3;
+            if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
+            Barrier(nullptr);
             UploadTextures();
 
             uint8_t* dynMapped = nullptr;
@@ -984,10 +1189,25 @@ namespace DxrScene
             void* metaMapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
-            // The previous build fence protects the upload heap. Preserve its static tail and the
-            // device metadata when only transforms or skinned vertices have changed.
+            // A packet may predate the last change of membership. Restore its static tail once.
             const bool motion = shared->MotionOnly && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
-                shared->InstanceCount == placedInstances;
+                shared->InstanceCount == placedInstances && previousDescs.size() == placedInstances;
+            if (!motion)
+            {
+                glassBounds.clear();
+                movingGlass = false;
+                ++revision;
+                previousDescs.resize(shared->InstanceCount);
+            }
+            else if (currentRevision != revision && placedInstances > shared->DynamicCount)
+            {
+                const auto n = shared->DynamicCount;
+                std::memcpy(static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped) + n, previousDescs.data() + n,
+                    (placedInstances - n) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+            }
+            currentRevision = revision;
+            uint32_t changed = 0;
+            float travel = 0;
             // Stable slots give direct access to the previous transform on motion packets.
             // Only reconstruct an identity lookup when membership changes.
             std::map<TransformKey, size_t> previousSlots;
@@ -1017,6 +1237,23 @@ namespace DxrScene
                 emissives += emissive;
                 desc.InstanceMask = storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
                 storefronts += storefront;
+                if (storefront)
+                {
+                    if (i < shared->DynamicCount || found->second.dynamic) movingGlass = true;
+                    else if (!motion)
+                    {
+                        auto& box = glassBounds.emplace_back();
+                        for (int j = 0; j < 8; ++j)
+                            for (int r = 0; r < 3; ++r)
+                            {
+                                const auto& m = desc.Transform[r];
+                                float x = m[3];
+                                for (int k = 0; k < 3; ++k)
+                                    x += m[k] * found->second.bounds[(j >> k) & 1][k];
+                                box.corners[j][r] = x;
+                            }
+                    }
+                }
                 if (storefront || emissive || found->second.cutout ||
                     (instance.Flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) == 0)
                     desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
@@ -1033,6 +1270,13 @@ namespace DxrScene
                 }
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
+                if (motion && std::memcmp(&previousDescs[placed], &desc, sizeof(desc)))
+                {
+                    ++changed;
+                    for (int axis = 0; axis < 3; ++axis)
+                        travel = std::max(travel, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
+                }
+                previousDescs[placed] = desc;
                 descs[placed] = desc;
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
@@ -1080,19 +1324,30 @@ namespace DxrScene
                 list->CopyBufferRegion(metaBuffer.Get(), 0, metaUpload.Get(), 0, uint64_t(metaCount) * sizeof(InstanceMeta));
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            if (placed)
+            if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
+            const bool dirty = !motion || changed || !updatedBottoms.empty();
+            if (placed && !dirty) ++skipped;
+            if (placed && dirty)
             {
+                // A teleport or a large cumulative change merits rebuilding the hierarchy.
+                drift += travel + float(changed + updatedBottoms.size()) / float(placed);
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-                if (motion && refits < 60)
+                if (motion && drift < 32.0f && refits < 240)
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                     build.SourceAccelerationStructureData = top->GetGPUVirtualAddress();
                     ++refits;
+                    ++updated;
                 }
-                else refits = 0;
+                else
+                {
+                    ++rebuilt;
+                    drift = 0;
+                    refits = 0;
+                }
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                 build.Inputs.NumDescs = placed;
                 build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();
@@ -1101,12 +1356,18 @@ namespace DxrScene
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(top.Get());
             }
+            if (buildQueries)
+            {
+                list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 2);
+                list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
+            }
             Check(list->Close(), "could not close scene build");
-            if (placed || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            if ((placed && dirty) || metaCount || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
+                packetDone = fenceValue;
             }
             placedInstances = placed;
             placedStorefronts = storefronts;

@@ -1037,6 +1037,16 @@ public:
         if (pLocalShadows && pLocalShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::LocalShadows;
         if (pDiffuseGI && pDiffuseGI->get()) result |= RayTracingSceneProtocol::ReflectionFlags::DiffuseGI;
         if (pEmissive && pEmissive->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Emissive;
+        static auto pTiles = FusionFixSettings.GetRef("PREF_RT_TILES");
+        if (pTiles && pTiles->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Tiles;
+        static auto pGlassCull = FusionFixSettings.GetRef("PREF_RT_GLASSCULL");
+        if (pGlassCull && pGlassCull->get()) result |= RayTracingSceneProtocol::ReflectionFlags::GlassCull;
+        static auto pAsyncBuild = FusionFixSettings.GetRef("PREF_RT_ASYNCBUILD");
+        if (pAsyncBuild && pAsyncBuild->get()) result |= RayTracingSceneProtocol::ReflectionFlags::AsyncBuild;
+        static auto pBudget = FusionFixSettings.GetRef("PREF_RT_BUDGET");
+        if (pBudget && pBudget->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Budget;
+        static auto pFilter = FusionFixSettings.GetRef("PREF_RT_FILTER");
+        if (pFilter && pFilter->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Filter;
         if (pAdaptive && pAdaptive->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Adaptive;
         if (pRoughRays && pRoughRays->get()) result |= RayTracingSceneProtocol::ReflectionFlags::RoughRays;
         return result;

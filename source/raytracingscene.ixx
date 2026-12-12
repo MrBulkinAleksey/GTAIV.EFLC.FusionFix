@@ -129,6 +129,8 @@ namespace
     std::atomic<bool> helperUnavailable{ false };
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
+    std::atomic<float> targetMs{ 3.0f };
+    std::atomic<bool> profileRays{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
     uint64_t nextCollection = 0;
@@ -159,6 +161,7 @@ namespace
         PriorityFrustum frustum;
         Vector eye{};
         bool storefronts = false;
+        bool adaptive = false;
     };
     std::mutex priorityCameraMutex;
     PriorityCamera priorityCamera;
@@ -854,6 +857,7 @@ namespace
         camera.eye = { frame.ClipToWorld[0][2] / eyeW, frame.ClipToWorld[1][2] / eyeW, frame.ClipToWorld[2][2] / eyeW };
         if (!std::isfinite(Dot(camera.eye, camera.eye)))
             return {};
+        camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;
         camera.storefronts = (frame.Flags & Protocol::ReflectionFlags::Storefronts) != 0;
 
         const auto& clip = frame.WorldToClip;
@@ -2294,6 +2298,21 @@ namespace
                 const float weight = visible ? 0.5f : staticCache.visibleUntil.contains(candidate.entity) ? 0.7f : 1.0f;
                 candidate.priorityDistanceSquared = (std::max)(nearDistanceSquared, candidate.distanceSquared * weight);
             }
+            // Small, distant dummy props only. Buildings, parent LOD groups, dynamic
+            // casters and recently visible props stay eligible for secondary rays.
+            if (camera.adaptive && camera.frustum.count)
+                std::erase_if(staticCandidates, [&](const Candidate& c)
+                {
+                    if (c.parent || !(c.flags & Protocol::InstanceFlags::Object) || c.distanceSquared < 80.f * 80.f ||
+                        staticCache.visibleUntil.contains(c.entity)) return false;
+                    float diagonal = 0;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float size = c.bounds.max[k] - c.bounds.min[k];
+                        diagonal += size * size;
+                    }
+                    return diagonal < 1.f;
+                });
             std::sort(staticCandidates.begin(), staticCandidates.end(), [](const Candidate& a, const Candidate& b)
             {
                 if (a.priorityDistanceSquared != b.priorityDistanceSquared)
@@ -2826,6 +2845,8 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
+        shared.Frame.TargetMs = targetMs.load();
+        if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
         if (snapshot && link.sent && snapshot->includeBuildings != link.sent->includeBuildings)
@@ -3040,6 +3061,9 @@ namespace
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
+                    const float ms = reader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 3.0f);
+                    targetMs = std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.0f) : 3.0f;
+                    profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);
                 };

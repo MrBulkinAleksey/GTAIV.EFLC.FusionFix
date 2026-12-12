@@ -385,6 +385,21 @@ RT Diffuse GI
 [RTEmissive]
 RT Emissive Lighting
 
+[RTTiles]
+RT Tile Classification
+
+[RTGlassCull]
+RT Glass Culling
+
+[RTAsyncBuild]
+RT Scene Buffering
+
+[RTBudget]
+RT Dynamic Budget
+
+[RTFilter]
+RT Adaptive Filter
+
 [RTAdaptive]
 RT Adaptive Sampling
 

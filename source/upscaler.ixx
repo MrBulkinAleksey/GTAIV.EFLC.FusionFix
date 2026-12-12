@@ -2,6 +2,8 @@ module;
 
 #include <common.hxx>
 #include <atomic>
+#include <algorithm>
+#include <vector>
 #include <cstdarg>
 #include <cstdio>
 #include <d3d12.h>
@@ -21,7 +23,7 @@ namespace Protocol = UpscalerProtocol;
 
 export namespace Upscaler
 {
-    // UpscalerTimingLog in [TEMPORAL]: the render thread's time on the CPU in the parts of the exchange with the helper
+    // UpscalerTimingLog in [DEBUG]: the render thread's time on the CPU in the parts of the exchange with the helper
     // and of the frame generation, every 300 upscaled frames in GTAIV.EFLC.FusionFix.Upscaler.log
     enum class TimingPart : int
     {
@@ -33,6 +35,7 @@ export namespace Upscaler
         Evaluate,               // all of Evaluate
         Generate,               // all of Generate
         FrameGenerationEnd,     // the frame generation at the end of the frame, Generate included
+        InputCopies, OutputCopies,
         FrameGenerationPresent, // a frame presented inside the next frame, the generated one taken from the helper first
         Count
     };
@@ -99,6 +102,8 @@ namespace
             "Evaluate, all of it",
             "Generate, all of it",
             "frame generation at the frame's end, all of it",
+            "submit input copies (CPU, including flush)",
+            "submit output copies (CPU)",
             "frames presented inside the next frame",
         };
         constexpr uint32_t Frames = 300;
@@ -111,6 +116,7 @@ namespace
         uint32_t frames = 0;
         double frameSum = 0.0;
         double frameMax = 0.0;
+        double intervals[Frames]{};
         int64_t lastFrame = 0;
 
         int64_t Now()
@@ -162,8 +168,9 @@ namespace
             if (lastFrame)
             {
                 auto frame = Ms(now - lastFrame);
-                if (frame < 250.0)
+                if (frame > 0.0)
                 {
+                    intervals[frames] = frame;
                     frameSum += frame;
                     frameMax = std::max(frameMax, frame);
                     ++frames;
@@ -175,6 +182,9 @@ namespace
 
             {
                 FusionLog::Block log("Upscaler", "Timing");
+                std::sort(intervals, intervals + frames);
+                log.Printf("Rendered frame interval p95 %.2f ms, p99 %.2f ms (including stalls)\n",
+                    intervals[(frames * 95 - 1) / 100], intervals[(frames * 99 - 1) / 100]);
                 log.Printf("Render thread, CPU milliseconds over %u frames: frame %.2f on average, %.2f at most\n", frames, frameSum / frames, frameMax);
                 log.Printf("  %-48s %8s %8s %8s %6s\n", "", "a frame", "a call", "at most", "calls");
                 for (size_t i = 0; i < Parts; ++i)
@@ -331,6 +341,12 @@ namespace
         PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr = nullptr;
         PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = nullptr;
         PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = nullptr;
+        PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
+        PFN_vkCreateQueryPool vkCreateQueryPool = nullptr;
+        PFN_vkDestroyQueryPool vkDestroyQueryPool = nullptr;
+        PFN_vkCmdResetQueryPool vkCmdResetQueryPool = nullptr;
+        PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp = nullptr;
+        PFN_vkGetQueryPoolResults vkGetQueryPoolResults = nullptr;
         PFN_vkCreateImage vkCreateImage = nullptr;
         PFN_vkDestroyImage vkDestroyImage = nullptr;
         PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements = nullptr;
@@ -396,6 +412,12 @@ namespace
             LOAD_DEVICE(vkResetCommandBuffer);
             LOAD_DEVICE(vkCmdPipelineBarrier);
             LOAD_DEVICE(vkCmdCopyImage);
+            LOAD_INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
+            LOAD_DEVICE(vkCreateQueryPool);
+            LOAD_DEVICE(vkDestroyQueryPool);
+            LOAD_DEVICE(vkCmdResetQueryPool);
+            LOAD_DEVICE(vkCmdWriteTimestamp);
+            LOAD_DEVICE(vkGetQueryPoolResults);
             LOAD_DEVICE(vkQueueSubmit);
             LOAD_DEVICE(vkCreateFence);
             LOAD_DEVICE(vkWaitForFences);
@@ -474,12 +496,19 @@ namespace
         uint32_t queueFamily = 0;
         Vulkan vk;
 
+        VkQueryPool copyQueries = VK_NULL_HANDLE;
+        double timestampMs = 0;
+        uint64_t timestampMask = 0;
+        double copyMs[4]{};
+        uint32_t copyCount[4]{};
         VkCommandPool pool = VK_NULL_HANDLE;
         struct Slot
         {
             VkCommandBuffer inputs = VK_NULL_HANDLE;
             VkCommandBuffer output = VK_NULL_HANDLE;
             VkFence fence = VK_NULL_HANDLE;
+            uint32_t query = 0, direction = 0;
+            bool timed = false;
             bool submitted = false;
         };
         std::array<Slot, 8> slots{};   // one for each submission, its fence tracks it
@@ -543,6 +572,18 @@ namespace
             vendorId = properties.properties.vendorID;
             wine = IsWine();
 
+            timestampMs = properties.properties.limits.timestampPeriod / 1000000.0;
+            if (vk.vkGetPhysicalDeviceQueueFamilyProperties && vk.vkCreateQueryPool && vk.vkDestroyQueryPool &&
+                vk.vkCmdResetQueryPool && vk.vkCmdWriteTimestamp && vk.vkGetQueryPoolResults)
+            {
+                uint32_t n = 0;
+                vk.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &n, nullptr);
+                std::vector<VkQueueFamilyProperties> families(n);
+                if (n) vk.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &n, families.data());
+                const auto bits = queueFamily < n ? families[queueFamily].timestampValidBits : 0;
+                if (bits && bits <= 64) timestampMask = UINT64_MAX >> (64 - bits);
+            }
+
             VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
             poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
             poolInfo.queueFamilyIndex = queueFamily;
@@ -591,6 +632,8 @@ namespace
                     vk.vkFreeMemory(device, image.memory, nullptr);
                 image = {};
             }
+            if (copyQueries) vk.vkDestroyQueryPool(device, copyQueries, nullptr);
+            copyQueries = VK_NULL_HANDLE;
             DestroySemaphores();
             width = height = outputWidth = outputHeight = 0;
             frameGeneration = false;
@@ -802,6 +845,47 @@ namespace
             return true;
         }
 
+        void BeginCopyTiming(Slot& s, VkCommandBuffer cmd, uint32_t direction)
+        {
+            s.timed = false;
+            if (!Timing::enabled || !timestampMask || timestampMs <= 0) return;
+            if (!copyQueries)
+            {
+                VkQueryPoolCreateInfo info{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = static_cast<uint32_t>(2 * slots.size());
+                if (vk.vkCreateQueryPool(device, &info, nullptr, &copyQueries) != VK_SUCCESS)
+                {
+                    copyQueries = VK_NULL_HANDLE;
+                    timestampMask = 0;
+                    return;
+                }
+            }
+            s.timed = true;
+            s.direction = direction;
+            s.query = slot * 2;
+            vk.vkCmdResetQueryPool(cmd, copyQueries, s.query, 2);
+            vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, copyQueries, s.query);
+        }
+
+        void ReadCopyTiming(Slot& s)
+        {
+            if (!s.timed) return;
+            s.timed = false;
+            uint64_t ticks[2]{};
+            if (vk.vkGetQueryPoolResults(device, copyQueries, s.query, 2, sizeof(ticks), ticks, sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+            const auto i = s.direction;
+            copyMs[i] += double((ticks[1] - ticks[0]) & timestampMask) * timestampMs;
+            if (++copyCount[i] == 300)
+            {
+                constexpr const char* labels[] = { "scene inputs", "scene outputs", "presentation inputs", "generated output" };
+                Log("DXVK GPU copies: %s %.3f ms per batch over %u submissions", labels[i], copyMs[i] / copyCount[i], copyCount[i]);
+                copyCount[i] = 0;
+                copyMs[i] = 0;
+            }
+        }
+
         bool Acquire(Slot& s)
         {
             if (!s.submitted) return true;
@@ -809,6 +893,7 @@ namespace
             if (vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull) != VK_SUCCESS ||
                 vk.vkResetFences(device, 1, &s.fence) != VK_SUCCESS)
                 return false;
+            ReadCopyTiming(s);
             s.submitted = false;
             return true;
         }
@@ -888,6 +973,7 @@ namespace
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if (vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
 
+            BeginCopyTiming(s, cmd, activeW ? 0u : 2u);
             VkImageMemoryBarrier before[TextureCount * 2];
             VkImageMemoryBarrier after[TextureCount * 2];
             uint32_t barriers = 0;
@@ -919,6 +1005,7 @@ namespace
                 vk.vkCmdCopyImage(cmd, sources[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             }
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, barriers, after);
+            if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
             if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
 
             if (!WaitOnCpu())
@@ -967,6 +1054,7 @@ namespace
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if (vk.vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
                 return false;
+            BeginCopyTiming(s, cmd, outputs[size_t(Protocol::Texture::Output)] ? 1u : 3u);
             VkImageMemoryBarrier before[TextureCount * 2], after[TextureCount * 2];
             uint32_t count = 0;
             for (size_t i = 0; i < TextureCount; ++i)
@@ -992,6 +1080,7 @@ namespace
                     targets[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             }
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, count, after);
+            if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
             if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS ||
                 !Submit(cmd, WaitOnCpu() ? VK_NULL_HANDLE : outputSemaphore, WaitOnCpu() ? 0 : waitValue, VK_NULL_HANDLE, 0, s.fence))
                 return false;
@@ -2151,7 +2240,10 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
-        if (!bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height))
+        const auto inputStart = Timing::Start();
+        const bool submittedInputs = bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height);
+        Timing::Add(TimingPart::InputCopies, inputStart);
+        if (!submittedInputs)
         {
             if (rtActive) suppressRt = true;
             static uint32_t reported = 0;
@@ -2219,7 +2311,9 @@ export namespace Upscaler
                 if (shared.TextureSizes[size_t(T::RtGlassReflection)])
                     outputs[size_t(T::RtGlassReflection)] = frame.RtGlassReflection;
             }
+            const auto outputStart = Timing::Start();
             const bool submitted = bridge->SubmitOutputs(outputs, outputValue, true);
+            Timing::Add(TimingPart::OutputCopies, outputStart);
             rtCopySubmitted = submitted && outputs[size_t(T::RtReflection)];
             rtGlassCopySubmitted = submitted && outputs[size_t(T::RtGlassReflection)];
             if (logDxrEvaluate)
