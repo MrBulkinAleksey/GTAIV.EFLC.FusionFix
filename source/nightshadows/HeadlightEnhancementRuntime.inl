@@ -448,16 +448,52 @@ namespace HeadlightEnhancement
     static int offscreenLightsMode = 0;
     static const uint32_t* pPhaseMask = nullptr;
 
-    // Called in place of the mask test with the car in ECX; ECX and EDX are dead after it.
-    static bool OffscreenLightsReach(uintptr_t vehicle)
+    static bool WithinLightRange(uintptr_t vehicle, const float (&camera)[3])
     {
-        if (offscreenLightsMode == 1 && !PlayerCar::IsLast(vehicle)) return false;
-        float position[3], camera[3];
-        if (!CEntity::GetPosition(vehicle, position) || !GameCamera::Position(camera)) return false;
+        float position[3];
+        if (!CEntity::GetPosition(vehicle, position)) return false;
         const float dx = position[0] - camera[0], dy = position[1] - camera[1], dz = position[2] - camera[2];
         return dx * dx + dy * dy + dz * dz <= offscreenLightsDistance * offscreenLightsDistance;
     }
 
+    static bool OffscreenLightsReach(uintptr_t vehicle)
+    {
+        if (offscreenLightsMode == 1 && !PlayerCar::IsLast(vehicle)) return false;
+        float camera[3];
+        return GameCamera::Position(camera) && WithinLightRange(vehicle, camera);
+    }
+
+    // CE dispatches the entities collected by the render phases at AE6EE0. A car
+    // missing from that list never reaches the phase-mask override at A43616.
+    // Use the game's own enqueue helper before the dispatcher snapshots the
+    // count. It requires bit 0x10 and sets 0x20, cleared by the dispatch loop.
+    // This schedules the normal vehicle update without adding a mesh draw.
+    static SafetyHookMid offscreenQueueHook;
+
+    static void QueueOffscreenLights(SafetyHookContext&) noexcept
+    {
+        const fusionfix::shadows::FloatingPointState fp;
+        const uintptr_t last = offscreenLightsMode == 1 ? PlayerCar::Last() : 0;
+        if (offscreenLightsMode == 1 && !last) return;
+        float camera[3];
+        if (!GameCamera::Position(camera)) return;
+        const auto enqueue = reinterpret_cast<void(__cdecl*)(uintptr_t)>(imageBase + 0x6E2570);
+        const auto consider = [&](uintptr_t vehicle)
+        {
+            const auto flags = *reinterpret_cast<const uint32_t*>(vehicle + 0x28);
+            if ((flags & 0x30u) != 0x10u || !CEntity::GetMatrix(vehicle) || !WithinLightRange(vehicle, camera))
+                return;
+            // A live pool slot can still be waiting for its drawable. A435E0
+            // reads the draw handler's instance and the vehicle transform.
+            const auto handler = *reinterpret_cast<const uintptr_t*>(vehicle + 0x34);
+            if (!handler || !*reinterpret_cast<const uintptr_t*>(handler + 4)) return;
+            enqueue(vehicle);
+        };
+        if (last) consider(last);
+        else CVehicle::ForEachVehicle(consider);
+    }
+
+    // Called in place of the mask test with the car in ECX; ECX and EDX are dead after it.
     static bool __fastcall MakesLights(uintptr_t vehicle)
     {
         const bool seen = (*reinterpret_cast<const uint32_t*>(vehicle + 8) & *pPhaseMask) != 0;
@@ -493,5 +529,20 @@ namespace HeadlightEnhancement
         injector::WriteMemory<int32_t>(at + 9, static_cast<int32_t>(imageBase + 0x644CAA - (at + 13)), true);
         injector::WriteMemory<uint8_t>(at + 13, 0x90, true);
         offscreenLightsStatus = mode == 1 ? "installed, the player's car" : "installed, every car";
+
+        const auto queue = CodeCheck()
+            .Bytes(0x6E2570, {0x56,0x8B,0x74,0x24,0x08,0x8B,0x46,0x28,0xA8,0x10,0x74,0x16,0xA8,0x20,0x75,0x12,0x6A,0x10,0xB9})
+            .Address(0x6E2583, 0x1215470).Bytes(0x6E2587, {0xE8}).Branch(0x6E2588, 0x8F9A10)
+            .Bytes(0x6E258C, {0x89,0x30,0x83,0x4E,0x28,0x20,0x5E,0xC3})
+            .Bytes(0x6E6EF3, {0x0F,0xB7,0x3D}).Address(0x6E6EF6, 0x1215474)
+            .Bytes(0x6E6F10, {0xA1}).Address(0x6E6F11, 0x1215470)
+            .Bytes(0x6E6F2D, {0x83,0x66,0x28,0xDF});
+        if (!queue)
+        {
+            offscreenLightsStatus += ", queue skipped: " + queue.Status();
+            return;
+        }
+        offscreenQueueHook = safetyhook::create_mid(imageBase + 0x6E6EF3, QueueOffscreenLights);
+        offscreenLightsStatus += offscreenQueueHook ? ", queue installed" : ", queue hook failed";
     }
 }
