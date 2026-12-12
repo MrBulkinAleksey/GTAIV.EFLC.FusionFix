@@ -165,6 +165,9 @@ workspace "GTAIV.EFLC.FusionFix"
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_RainLayer /Fo \"../source/resources/temporal/RainLayer.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_RainComposite /Fo \"../source/resources/temporal/RainComposite.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_SteadyDepth /Fo \"../source/resources/temporal/SteadyDepth.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
+      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E VS_PlayerShadowRigid /Fo \"../source/resources/temporal/PlayerShadowRigid.vso\" \"../source/resources/temporal/Temporal.hlsl\"",
+      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E VS_PlayerShadowSkinned /Fo \"../source/resources/temporal/PlayerShadowSkinned.vso\" \"../source/resources/temporal/Temporal.hlsl\"",
+      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_PlayerShadow /Fo \"../source/resources/temporal/PlayerShadow.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
 
       -- HDR output
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_HDROutput /Fo \"../source/resources/hdr/HDROutput.pso\" \"../source/resources/hdr/HDR.hlsl\"",

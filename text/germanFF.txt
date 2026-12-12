@@ -364,6 +364,9 @@ GGX Lighting
 [WetWeather]
 Wet Weather
 
+[PlayerMeshShad]
+Player Mesh Shadows
+
 [VehBoxShadows]
 Car Shadows From All Lamps
 

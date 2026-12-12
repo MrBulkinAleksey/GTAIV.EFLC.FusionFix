@@ -451,3 +451,56 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     float weight = lerp(gSteadyBlend.x, gSteadyBlend.y, saturate(speed * gSteadyBlend.z));
     return float4(lerp(history, now, weight), 0.0, 0.0, 1.0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Player mesh silhouette shadow map (linear view-space depth from local/filler lights)
+// Reuses gWorld (c0..c3), gWorldViewProj (c8..c11 = light ViewProj), gBoneParams (c20 = light pos),
+// gLightFwd (c21 = unit light->player direction), and gBoneMtx[144] (c64..c207).
+
+float4 gPlayerShadowLightFwd : register(c21);
+
+struct PlayerShadowOut
+{
+    float4 Position : POSITION;
+    float  Depth    : TEXCOORD0;
+};
+
+PlayerShadowOut MakePlayerShadowOut(float3 localPos)
+{
+    PlayerShadowOut o;
+    float4 worldPos = mul(float4(localPos, 1.0), gWorld);
+    o.Position = mul(float4(worldPos.xyz, 1.0), gWorldViewProj);
+    o.Depth = dot(worldPos.xyz - gBoneParams.xyz, gPlayerShadowLightFwd.xyz);
+    return o;
+}
+
+PlayerShadowOut VS_PlayerShadowRigid(float4 position : POSITION)
+{
+    return MakePlayerShadowOut(position.xyz);
+}
+
+PlayerShadowOut VS_PlayerShadowSkinned(float4 position : POSITION, float4 weights : BLENDWEIGHT, float4 indices : BLENDINDICES)
+{
+    float4 idx = indices * 765.005859;
+    float4 r1 = weights.y * gBoneMtx[idx.y];
+    float4 r2 = weights.y * gBoneMtx[idx.y + 1];
+    float4 r3 = weights.y * gBoneMtx[idx.y + 2];
+    r1 = gBoneMtx[idx.x] * weights.x + r1;
+    r2 = gBoneMtx[idx.x + 1] * weights.x + r2;
+    r3 = gBoneMtx[idx.x + 2] * weights.x + r3;
+    r1 = gBoneMtx[idx.z] * weights.z + r1;
+    r2 = gBoneMtx[idx.z + 1] * weights.z + r2;
+    r3 = gBoneMtx[idx.z + 2] * weights.z + r3;
+    r1 = gBoneMtx[idx.w] * weights.w + r1;
+    r2 = gBoneMtx[idx.w + 1] * weights.w + r2;
+    r3 = gBoneMtx[idx.w + 2] * weights.w + r3;
+
+    float4 p = float4(position.xyz, 1.0);
+    float3 skinned = float3(dot(p, r1), dot(p, r2), dot(p, r3));
+    return MakePlayerShadowOut(skinned);
+}
+
+float4 PS_PlayerShadow(PlayerShadowOut i) : COLOR0
+{
+    return float4(i.Depth, 0.0, 0.0, 1.0);
+}

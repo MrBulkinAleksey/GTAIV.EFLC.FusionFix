@@ -364,6 +364,9 @@ Logitech LightSync RGB
 [WetWeather]
 Мокрая погода
 
+[PlayerMeshShad]
+Тени игрока по модели
+
 [VehBoxShadows]
 Тени машин от всех фонарей
 

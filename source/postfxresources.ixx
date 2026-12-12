@@ -912,6 +912,11 @@ public:
     // themselves (shaders/patches/local_light_contact_shadows.patch); they follow the Contact
     // Shadows menu toggle.
     bool bLocalContactShadows = true;
+    // LocalContactShadowsFillerPlayer: the filler lights inside a room (PS11, zz_z_zz_filler_body_shadows.patch) take
+    // the player for an occluder of their contact shadows too; off (b6), their rays go on past the player, whose shadow
+    // from them is the bones' (FillerBodyShadows): a head by a wall broke their contact shadow into splinters and wedges.
+    // Told by a person's material ID (every ped's is 137, the player's too) inside the sphere round the player's bones.
+    bool bLocalContactShadowsFillerPlayer = false;
     // From binding the lighting inputs to the end of deferred lighting, the light loop may turn
     // c203 off for a light and back on (see InstallLocalContactLightHook).
     bool bLocalContactPass = false;
@@ -986,9 +991,26 @@ public:
     float fPedBoneRadiusScale = 0.8f;
     // PedBoneShoulderWidth: how far out to the upper arms' bones the shoulders reach, 1 all the way
     float fPedBoneShoulderWidth = 0.8f;
+    // PedBoneLightNear: a light this near the player's nearest bone gives the bones' shadow in full, none at a third of it
+    float fPedBoneLightNear = 0.75f;
     // PedBoneShadowsFollowDraw: the bone capsules moved to where the player was drawn this frame, from where the
     // bones were posed at the light list's hand over
     bool bPedBoneShadowsFollowDraw = true;
+    // FillerBodyShadows: the filler lights inside a room (LF_FILLER inside only, fillerVolumePoint's PS11) shadow the
+    // player's bones and the props' shapes too (zz_z_zz_filler_body_shadows.patch), at any height. Most of a room's
+    // light is theirs, some at chest height round the player, and their contact shadow alone left a lit gap between a
+    // body and the wall it stood at, as its rays passed behind the body.
+    bool bFillerBodyShadows = true;
+    // FillerBodyShadowsMax: how many of a room's filler lights take the bones, those giving the player the most light
+    int32_t nFillerBodyShadowsMax = 4;
+    // PlayerMeshShadows: render the player's actual skinned mesh silhouette into a 1024x512 R32F shadow atlas (8 tiles
+    // of 256x256) for local/filler lights instead of the 25 bone capsules, with tighter filter softness.
+    bool PlayerMeshShadowsEnabled() const
+    {
+        static auto p = FusionFixSettings.GetRef("PREF_PLAYER_MESH_SHADOWS");
+        return p && p->get() != 0;
+    }
+    float fPlayerMeshShadowSoftness = 1.5f;
     // ShapeGroups: the light shaders read a light's shapes in four groups, each only near the way to the light from the
     // pixels it may shadow (zz_shape_groups.patch); 0 reads them all everywhere
     bool bShapeGroups = true;
@@ -2078,7 +2100,11 @@ public:
             IniFlag("NIGHTSHADOWS", "PedBoneShadows", &PostFxResource::bPedBoneShadows, 1),
             IniFloat("NIGHTSHADOWS", "PedBoneRadiusScale", &PostFxResource::fPedBoneRadiusScale, 0.8f, 0.3f, 2.0f),
             IniFloat("NIGHTSHADOWS", "PedBoneShoulderWidth", &PostFxResource::fPedBoneShoulderWidth, 0.8f, 0.3f, 1.2f),
+            IniFloat("NIGHTSHADOWS", "PedBoneLightNear", &PostFxResource::fPedBoneLightNear, 0.75f, 0.0f, 3.0f),
             IniFlag("NIGHTSHADOWS", "PedBoneShadowsFollowDraw", &PostFxResource::bPedBoneShadowsFollowDraw, 1),
+            IniFlag("NIGHTSHADOWS", "FillerBodyShadows", &PostFxResource::bFillerBodyShadows, 1),
+            IniInt("NIGHTSHADOWS", "FillerBodyShadowsMax", &PostFxResource::nFillerBodyShadowsMax, 4, 1, 64),
+            IniFloat("NIGHTSHADOWS", "PlayerMeshShadowSoftness", &PostFxResource::fPlayerMeshShadowSoftness, 1.5f, 0.25f, 8.0f),
             IniFlag("NIGHTSHADOWS", "ShapeGroups", &PostFxResource::bShapeGroups, 1),
             IniFlag("PERFORMANCE", "FusedLightingPasses", &PostFxResource::bFusedLightingPasses, 1),
             IniFlag("PERFORMANCE", "DepthBoundsLights", &PostFxResource::bDepthBoundsLights, 1),
@@ -2204,6 +2230,7 @@ public:
             IniFloat("LIGHTING", "IndirectLightMaxDistance", &PostFxResource::fGIMaxDistance, 60.0f, 1.0f, 1000.0f),
             IniFloat("LIGHTING", "IndirectLightTemporal", &PostFxResource::fGITemporalBlend, 0.9f, 0.0f, 0.97f),
             IniFlag("LIGHTING", "LocalContactShadows", &PostFxResource::bLocalContactShadows, 1),
+            IniFlag("LIGHTING", "LocalContactShadowsFillerPlayer", &PostFxResource::bLocalContactShadowsFillerPlayer, 0),
             IniFloat("LIGHTING", "LocalContactShadowsLength", &PostFxResource::fLocalContactShadowLength, 0.5f, 0.05f, 10.0f),
             IniFloat("LIGHTING", "LocalContactShadowsThickness", &PostFxResource::fLocalContactShadowThickness, 0.2f, 0.01f, 5.0f),
             IniFloat("LIGHTING", "LocalContactShadowsMaxDistance", &PostFxResource::fLocalContactShadowMaxDistance, 40.0f, 1.0f, 1000.0f),

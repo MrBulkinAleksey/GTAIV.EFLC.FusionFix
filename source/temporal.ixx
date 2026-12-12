@@ -31,6 +31,9 @@ import inireload;
 #define IDR_TEMPORAL_PS_RAIN_LAYER      3011
 #define IDR_TEMPORAL_PS_RAIN_COMPOSITE  3012
 #define IDR_TEMPORAL_PS_STEADY_DEPTH    3013
+#define IDR_TEMPORAL_VS_PLAYER_RIGID    3014
+#define IDR_TEMPORAL_VS_PLAYER_SKINNED  3015
+#define IDR_TEMPORAL_PS_PLAYER_SHADOW   3016
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
@@ -184,6 +187,22 @@ export namespace TemporalAA
     // Render thread frame counter, advanced once per scene
     uint32_t SceneFrame = 0;
 
+    // Player mesh silhouette shadow map atlas (1024x512 R32F = 8 tiles of 256x256, 1 tile per local/filler light).
+    struct PlayerShadowTileRequest
+    {
+        float LightPos[3]{};
+        float PlayerCentre[3]{};
+        float PlayerRadius = 1.15f;
+        float OutRow0[4]{};       // world -> tile U (divide by w)
+        float OutRow1[4]{};       // world -> tile V (divide by w)
+        float OutRow2[4]{};       // world -> linear view Z from light (w)
+        float OutTileOrigin[2]{}; // (col * 0.25, row * 0.5)
+    };
+    inline std::atomic<bool> bWantPlayerShadowCaptures{ false };
+    bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, PlayerShadowTileRequest* tiles, uint32_t count,
+        bool drawHeadProxy = false, const float headPos[3] = nullptr);
+    IDirect3DTexture9* GetPlayerShadowAtlas();
+
     bool IsTemporalAntialiasing(int32_t value);
     Mode GetMode();
     bool IsMotionVectorsReady();
@@ -253,7 +272,12 @@ public:
     static inline IDirect3DPixelShader9* RainLayerPS = nullptr;
     static inline IDirect3DPixelShader9* RainCompositePS = nullptr;
     static inline IDirect3DPixelShader9* SteadyDepthPS = nullptr;
+    static inline IDirect3DVertexShader9* PlayerShadowRigidVS = nullptr;
+    static inline IDirect3DVertexShader9* PlayerShadowSkinnedVS = nullptr;
+    static inline IDirect3DPixelShader9* PlayerShadowPS = nullptr;
     static inline IDirect3DVertexDeclaration9* BoneWriteDecl = nullptr;
+    static inline IDirect3DTexture9* PlayerShadowTex = nullptr;
+    static inline IDirect3DSurface9* PlayerShadowDS = nullptr;
 
     static bool ShadersLoaded()
     {
@@ -292,6 +316,9 @@ public:
         loadCompiledShader(IDR_TEMPORAL_PS_RAIN_LAYER, RainLayerPS);
         loadCompiledShader(IDR_TEMPORAL_PS_RAIN_COMPOSITE, RainCompositePS);
         loadCompiledShader(IDR_TEMPORAL_PS_STEADY_DEPTH, SteadyDepthPS);
+        loadCompiledShader(IDR_TEMPORAL_VS_PLAYER_RIGID, PlayerShadowRigidVS);
+        loadCompiledShader(IDR_TEMPORAL_VS_PLAYER_SKINNED, PlayerShadowSkinnedVS);
+        loadCompiledShader(IDR_TEMPORAL_PS_PLAYER_SHADOW, PlayerShadowPS);
 
         if (!BoneWriteDecl)
         {
@@ -374,6 +401,9 @@ public:
         destroy(ReactiveRT);
         destroy(SteadyDepthRT[0]);
         destroy(SteadyDepthRT[1]);
+        SAFE_RELEASE(PlayerShadowTex);
+        SAFE_RELEASE(PlayerShadowDS);
+        ClearPlayerShadowCaptures();
         SteadyFrame = 0;
         ReleaseSceneTargets();
         HistoryFrame = 0;
@@ -577,7 +607,7 @@ public:
             if (around)
                 around(entity, true);
             int result;
-            if (!bBuildingSceneList || !bObjectMotionVectors)
+            if (!bBuildingSceneList || (!bObjectMotionVectors && !TemporalAA::bWantPlayerShadowCaptures.load(std::memory_order_relaxed)))
                 result = hook.unsafe_thiscall<int>(entity, a2, a3, a4, a5);
             else
             {
@@ -699,21 +729,44 @@ public:
     static inline std::vector<float> BonesCurrent;
     static inline std::vector<float> BonesPrevious;
     static inline std::vector<Capture> Captures;
+    static inline std::vector<Capture> PlayerShadowCaptures;
+    static inline std::vector<float> PlayerShadowBones;
+    static inline void* PlayerShadowEntity = nullptr;
+    static inline bool bCapturingPlayerShadow = false;
     static inline std::vector<void*> EntityStack;
     static inline IDirect3DSurface9* SceneDepthSurface = nullptr;
     static inline bool bCapturing = false;
     static inline DWORD RenderThreadId = 0;
     static inline thread_local bool bInternalDraw = false;
 
+    static void ClearPlayerShadowCaptures()
+    {
+        for (auto& capture : PlayerShadowCaptures)
+        {
+            SAFE_RELEASE(capture.Decl);
+            SAFE_RELEASE(capture.Indices);
+            for (uint32_t i = 0; i < capture.StreamCount; ++i)
+                SAFE_RELEASE(capture.Streams[i]);
+        }
+        PlayerShadowCaptures.clear();
+        PlayerShadowBones.clear();
+    }
+
     static void BeginCapture()
     {
         EndCaptureCleanup();
+        ClearPlayerShadowCaptures();
         if (bDeclCacheStale.exchange(false))
             DeclCache.clear();
 
         bCapturing = TemporalAA::GetMode() != TemporalAA::Mode::Off && TemporalAA::CurrentCamera.Valid && ResourcesReady() && bObjectMotionVectors;
+        bCapturingPlayerShadow = TemporalAA::bWantPlayerShadowCaptures.load(std::memory_order_relaxed);
+        PlayerShadowEntity = (bCapturingPlayerShadow && CPlayer::getLocalPlayerPed)
+            ? reinterpret_cast<void*>(CPlayer::getLocalPlayerPed()) : nullptr;
+        if (!PlayerShadowEntity)
+            bCapturingPlayerShadow = false;
         RenderThreadId = GetCurrentThreadId();
-        if (bCapturing)
+        if (bCapturing || bCapturingPlayerShadow)
             InstallDrawHook();
     }
 
@@ -733,13 +786,13 @@ public:
 
     static void OnEntityBegin(void* entity)
     {
-        if (bCapturing)
+        if (bCapturing || bCapturingPlayerShadow)
             EntityStack.push_back(entity);
     }
 
     static void OnEntityEnd(void* entity)
     {
-        if (bCapturing && !EntityStack.empty())
+        if ((bCapturing || bCapturingPlayerShadow) && !EntityStack.empty())
             EntityStack.pop_back();
     }
 
@@ -846,6 +899,51 @@ public:
 
         auto& declInfo = GetDeclInfo(decl);
 
+        // Capture player ped draws for the player silhouette shadow atlas even when standing still or when TAA is off.
+        if (bCapturingPlayerShadow && entity == PlayerShadowEntity && PlayerShadowCaptures.size() < 48)
+        {
+            Capture pc{};
+            pc.Decl = decl;
+            pc.Decl->AddRef();
+            pc.Indices = indices;
+            pc.Indices->AddRef();
+            pc.Type = type;
+            pc.BaseVertex = baseVertex;
+            pc.MinIndex = minIndex;
+            pc.NumVertices = numVertices;
+            pc.StartIndex = startIndex;
+            pc.PrimitiveCount = primitiveCount;
+            pc.StreamCount = std::min(declInfo.Streams, MaxStreams);
+            pc.Skinned = declInfo.Skinned;
+            device->GetVertexShaderConstantF(0, pc.World, 4);
+            if (declInfo.Skinned)
+            {
+                pc.Bones = static_cast<int32_t>(PlayerShadowBones.size());
+                PlayerShadowBones.resize(PlayerShadowBones.size() + BoneTexels * 4);
+                device->GetVertexShaderConstantF(64, &PlayerShadowBones[pc.Bones], BoneTexels);
+            }
+            if (pc.StreamCount > 0)
+            {
+                pc.Streams[0] = stream0;
+                if (pc.Streams[0])
+                    pc.Streams[0]->AddRef();
+                pc.Offsets[0] = offset0;
+                pc.Strides[0] = stride0;
+                for (uint32_t i = 1; i < pc.StreamCount; ++i)
+                    device->GetStreamSource(i, &pc.Streams[i], &pc.Offsets[i], &pc.Strides[i]);
+            }
+            device->GetRenderState(D3DRS_CULLMODE, &pc.CullMode);
+            PlayerShadowCaptures.push_back(pc);
+        }
+
+        if (!bCapturing)
+        {
+            decl->Release();
+            indices->Release();
+            SAFE_RELEASE(stream0);
+            return;
+        }
+
         DrawRecord draw;
         draw.IndexBuffer = indices;
         draw.VertexBuffer = stream0;
@@ -931,7 +1029,7 @@ public:
 
     static HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numVertices, UINT startIndex, UINT primitiveCount)
     {
-        if (bCapturing && !bInternalDraw && !EntityStack.empty() && GetCurrentThreadId() == RenderThreadId)
+        if ((bCapturing || bCapturingPlayerShadow) && !bInternalDraw && !EntityStack.empty() && GetCurrentThreadId() == RenderThreadId)
             CaptureDraw(device, type, baseVertex, minIndex, numVertices, startIndex, primitiveCount);
         return RealDrawIndexedPrimitive(device, type, baseVertex, minIndex, numVertices, startIndex, primitiveCount);
     }
@@ -1383,6 +1481,252 @@ public:
 
         device->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
         motionSurface->Release();
+    }
+
+    static bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, TemporalAA::PlayerShadowTileRequest* tiles, uint32_t count,
+        bool drawHeadProxy, const float headPos[3])
+    {
+        if (!device || !tiles || count == 0 || PlayerShadowCaptures.empty())
+            return false;
+        LoadShaders(device);
+        if (!PlayerShadowRigidVS || !PlayerShadowSkinnedVS || !PlayerShadowPS)
+            return false;
+        constexpr UINT AtlasW = 1024, AtlasH = 512, TileW = 256, TileH = 256;
+        if (!PlayerShadowTex)
+        {
+            if (FAILED(device->CreateTexture(AtlasW, AtlasH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &PlayerShadowTex, nullptr)))
+                return false;
+        }
+        if (!PlayerShadowDS)
+        {
+            if (FAILED(device->CreateDepthStencilSurface(AtlasW, AtlasH, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &PlayerShadowDS, nullptr)))
+                return false;
+        }
+        IDirect3DSurface9* atlasSurf = nullptr;
+        if (FAILED(PlayerShadowTex->GetSurfaceLevel(0, &atlasSurf)) || !atlasSurf)
+            return false;
+
+        // Save minimal D3D9 state touched by the pass
+        IDirect3DSurface9* savedRT = nullptr;
+        IDirect3DSurface9* savedDS = nullptr;
+        IDirect3DVertexShader9* savedVS = nullptr;
+        IDirect3DPixelShader9* savedPS = nullptr;
+        IDirect3DVertexDeclaration9* savedDecl = nullptr;
+        IDirect3DIndexBuffer9* savedIB = nullptr;
+        IDirect3DVertexBuffer9* savedVB0 = nullptr;
+        UINT savedOff0 = 0, savedStride0 = 0;
+        D3DVIEWPORT9 savedVP{};
+        DWORD savedZEnable = 0, savedZWrite = 0, savedZFunc = 0, savedAlpha = 0, savedATest = 0;
+        DWORD savedCull = 0, savedScissor = 0, savedColorWrite = 0, savedStencil = 0, savedFVF = 0;
+        float savedVSConsts[22 * 4]{};
+        float savedBones[BoneTexels * 4]{};
+
+        device->GetRenderTarget(0, &savedRT);
+        device->GetDepthStencilSurface(&savedDS);
+        device->GetViewport(&savedVP);
+        device->GetVertexShader(&savedVS);
+        device->GetPixelShader(&savedPS);
+        device->GetVertexShaderConstantF(0, savedVSConsts, 22);
+        device->GetVertexShaderConstantF(64, savedBones, BoneTexels);
+        device->GetVertexDeclaration(&savedDecl);
+        device->GetIndices(&savedIB);
+        device->GetStreamSource(0, &savedVB0, &savedOff0, &savedStride0);
+        device->GetFVF(&savedFVF);
+        device->GetRenderState(D3DRS_ZENABLE, &savedZEnable);
+        device->GetRenderState(D3DRS_ZWRITEENABLE, &savedZWrite);
+        device->GetRenderState(D3DRS_ZFUNC, &savedZFunc);
+        device->GetRenderState(D3DRS_ALPHABLENDENABLE, &savedAlpha);
+        device->GetRenderState(D3DRS_ALPHATESTENABLE, &savedATest);
+        device->GetRenderState(D3DRS_CULLMODE, &savedCull);
+        device->GetRenderState(D3DRS_SCISSORTESTENABLE, &savedScissor);
+        device->GetRenderState(D3DRS_COLORWRITEENABLE, &savedColorWrite);
+        device->GetRenderState(D3DRS_STENCILENABLE, &savedStencil);
+
+        bInternalDraw = true;
+        device->SetRenderTarget(0, atlasSurf);
+        device->SetDepthStencilSurface(PlayerShadowDS);
+        D3DVIEWPORT9 fullVP{ 0, 0, AtlasW, AtlasH, 0.0f, 1.0f };
+        device->SetViewport(&fullVP);
+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        device->SetRenderState(D3DRS_ZENABLE, TRUE);
+        device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED);
+        device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        device->SetPixelShader(PlayerShadowPS);
+
+        const uint32_t tileCount = std::min<uint32_t>(count, 8);
+        for (uint32_t k = 0; k < tileCount; ++k)
+        {
+            auto& req = tiles[k];
+            const float dx = req.PlayerCentre[0] - req.LightPos[0];
+            const float dy = req.PlayerCentre[1] - req.LightPos[1];
+            const float dz = req.PlayerCentre[2] - req.LightPos[2];
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist < 0.25f)
+                continue;
+            const float fx = dx / dist, fy = dy / dist, fz = dz / dist;
+            // Choose world up not parallel to forward
+            const float ux = std::abs(fz) < 0.98f ? 0.0f : 1.0f;
+            const float uy = 0.0f;
+            const float uz = std::abs(fz) < 0.98f ? 1.0f : 0.0f;
+            // right = normalize(cross(up, fwd)) for LH view (X right, Y up, Z forward)
+            float rx = uy * fz - uz * fy;
+            float ry = uz * fx - ux * fz;
+            float rz = ux * fy - uy * fx;
+            const float rlen = std::sqrt(rx * rx + ry * ry + rz * rz);
+            if (rlen < 1e-5f)
+                continue;
+            rx /= rlen; ry /= rlen; rz /= rlen;
+            // camUp = cross(fwd, right)
+            const float cux = fy * rz - fz * ry;
+            const float cuy = fz * rx - fx * rz;
+            const float cuz = fx * ry - fy * rx;
+
+            const float radius = std::clamp(req.PlayerRadius, 0.8f, 1.8f);
+            const float tanHalf = std::clamp(radius / std::sqrt(std::max(dist * dist - radius * radius, 0.25f)), 0.08f, 1.5f);
+            const float sx = 1.0f / tanHalf;
+            const float sy = 1.0f / tanHalf;
+            const float zn = std::max(0.05f, dist - radius - 0.15f);
+            const float zf = dist + radius + 0.5f;
+            const float sz = zf / (zf - zn);
+            const float tz = -zn * sz;
+
+            const float dotRL = rx * req.LightPos[0] + ry * req.LightPos[1] + rz * req.LightPos[2];
+            const float dotUL = cux * req.LightPos[0] + cuy * req.LightPos[1] + cuz * req.LightPos[2];
+            const float dotFL = fx * req.LightPos[0] + fy * req.LightPos[1] + fz * req.LightPos[2];
+
+            // Row-vector ViewProj (clip = mul(float4(world, 1), vp)):
+            // col 0 = (rx*sx, ry*sx, rz*sx, -dotRL*sx)
+            // col 1 = (cux*sy, cuy*sy, cuz*sy, -dotUL*sy)
+            // col 2 = (fx*sz, fy*sz, fz*sz, -dotFL*sz + tz)
+            // col 3 = (fx, fy, fz, -dotFL)
+            const float vp[16] =
+            {
+                rx * sx,    cux * sy,   fx * sz,        fx,
+                ry * sx,    cuy * sy,   fy * sz,        fy,
+                rz * sx,    cuz * sy,   fz * sz,        fz,
+                -dotRL * sx, -dotUL * sy, -dotFL * sz + tz, -dotFL
+            };
+
+            // Output rows for deferred_lighting pixel shader:
+            // u = dp4(P, OutRow0) / w, v = dp4(P, OutRow1) / w, w = dp4(P, OutRow2)
+            req.OutRow0[0] = 0.5f * (rx * sx + fx);
+            req.OutRow0[1] = 0.5f * (ry * sx + fy);
+            req.OutRow0[2] = 0.5f * (rz * sx + fz);
+            req.OutRow0[3] = -0.5f * (dotRL * sx + dotFL);
+            req.OutRow1[0] = 0.5f * (-cux * sy + fx);
+            req.OutRow1[1] = 0.5f * (-cuy * sy + fy);
+            req.OutRow1[2] = 0.5f * (-cuz * sy + fz);
+            req.OutRow1[3] = 0.5f * (dotUL * sy - dotFL);
+            req.OutRow2[0] = fx;
+            req.OutRow2[1] = fy;
+            req.OutRow2[2] = fz;
+            req.OutRow2[3] = -dotFL;
+            req.OutTileOrigin[0] = float(k & 3u) * 0.25f;
+            req.OutTileOrigin[1] = float(k >> 2) * 0.5f;
+
+            D3DVIEWPORT9 tileVP{ (k & 3u) * TileW, (k >> 2) * TileH, TileW, TileH, 0.0f, 1.0f };
+            device->SetViewport(&tileVP);
+            const float lightPos4[4] = { req.LightPos[0], req.LightPos[1], req.LightPos[2], 0.0f };
+            const float lightFwd4[4] = { fx, fy, fz, 0.0f };
+            device->SetVertexShaderConstantF(8, vp, 4);
+            device->SetVertexShaderConstantF(20, lightPos4, 1);
+            device->SetVertexShaderConstantF(21, lightFwd4, 1);
+
+            for (const auto& capture : PlayerShadowCaptures)
+            {
+                device->SetVertexDeclaration(capture.Decl);
+                for (uint32_t i = 0; i < capture.StreamCount; ++i)
+                    device->SetStreamSource(i, capture.Streams[i], capture.Offsets[i], capture.Strides[i]);
+                device->SetIndices(capture.Indices);
+                device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                device->SetVertexShaderConstantF(0, capture.World, 4);
+                if (capture.Skinned && capture.Bones >= 0 && static_cast<size_t>(capture.Bones + BoneTexels * 4) <= PlayerShadowBones.size())
+                {
+                    device->SetVertexShaderConstantF(64, &PlayerShadowBones[capture.Bones], BoneTexels);
+                    device->SetVertexShader(PlayerShadowSkinnedVS);
+                }
+                else
+                {
+                    device->SetVertexShader(PlayerShadowRigidVS);
+                }
+                device->DrawIndexedPrimitive(capture.Type, capture.BaseVertex, capture.MinIndex, capture.NumVertices, capture.StartIndex, capture.PrimitiveCount);
+            }
+
+            // In first-person mode the head components are hidden during G-buffer, so draw a small head octahedron proxy.
+            if (drawHeadProxy && headPos)
+            {
+                constexpr float r = 0.115f;
+                const float cx = headPos[0], cy = headPos[1], cz = headPos[2];
+                const float v[6][3] =
+                {
+                    { cx + r, cy, cz }, { cx - r, cy, cz },
+                    { cx, cy + r, cz }, { cx, cy - r, cz },
+                    { cx, cy, cz + r * 1.15f }, { cx, cy, cz - r * 1.15f }
+                };
+                static constexpr int idx[8][3] =
+                {
+                    { 4, 0, 2 }, { 4, 2, 1 }, { 4, 1, 3 }, { 4, 3, 0 },
+                    { 5, 2, 0 }, { 5, 1, 2 }, { 5, 3, 1 }, { 5, 0, 3 }
+                };
+                float tris[24][3];
+                for (int t = 0; t < 8; ++t)
+                    for (int c = 0; c < 3; ++c)
+                        std::memcpy(tris[t * 3 + c], v[idx[t][c]], sizeof(float) * 3);
+                const float identity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+                device->SetVertexShaderConstantF(0, identity, 4);
+                device->SetVertexShader(PlayerShadowRigidVS);
+                device->SetVertexDeclaration(nullptr);
+                device->SetFVF(D3DFVF_XYZ);
+                device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 8, tris, sizeof(float) * 3);
+            }
+        }
+
+        bInternalDraw = false;
+
+        // Restore D3D9 state
+        device->SetRenderTarget(0, savedRT);
+        device->SetDepthStencilSurface(savedDS);
+        device->SetViewport(&savedVP);
+        device->SetVertexShader(savedVS);
+        device->SetPixelShader(savedPS);
+        device->SetVertexShaderConstantF(0, savedVSConsts, 22);
+        device->SetVertexShaderConstantF(64, savedBones, BoneTexels);
+        if (savedDecl)
+            device->SetVertexDeclaration(savedDecl);
+        else
+            device->SetFVF(savedFVF);
+        device->SetIndices(savedIB);
+        device->SetStreamSource(0, savedVB0, savedOff0, savedStride0);
+        device->SetRenderState(D3DRS_ZENABLE, savedZEnable);
+        device->SetRenderState(D3DRS_ZWRITEENABLE, savedZWrite);
+        device->SetRenderState(D3DRS_ZFUNC, savedZFunc);
+        device->SetRenderState(D3DRS_ALPHABLENDENABLE, savedAlpha);
+        device->SetRenderState(D3DRS_ALPHATESTENABLE, savedATest);
+        device->SetRenderState(D3DRS_CULLMODE, savedCull);
+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, savedScissor);
+        device->SetRenderState(D3DRS_COLORWRITEENABLE, savedColorWrite);
+        device->SetRenderState(D3DRS_STENCILENABLE, savedStencil);
+
+        SAFE_RELEASE(savedRT);
+        SAFE_RELEASE(savedDS);
+        SAFE_RELEASE(savedVS);
+        SAFE_RELEASE(savedPS);
+        SAFE_RELEASE(savedDecl);
+        SAFE_RELEASE(savedIB);
+        SAFE_RELEASE(savedVB0);
+        atlasSurf->Release();
+        return true;
+    }
+
+    static IDirect3DTexture9* GetPlayerShadowAtlas()
+    {
+        return PlayerShadowTex;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -2682,5 +3026,16 @@ export namespace TemporalAA
     {
         Temporal::CaptureOpaque();
         Temporal::StabilizeDepth();
+    }
+
+    bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, PlayerShadowTileRequest* tiles, uint32_t count,
+        bool drawHeadProxy, const float headPos[3])
+    {
+        return Temporal::RenderPlayerShadowAtlas(device, tiles, count, drawHeadProxy, headPos);
+    }
+
+    IDirect3DTexture9* GetPlayerShadowAtlas()
+    {
+        return Temporal::GetPlayerShadowAtlas();
     }
 }

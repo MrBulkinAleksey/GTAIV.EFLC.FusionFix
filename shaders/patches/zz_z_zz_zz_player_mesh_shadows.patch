@@ -1,0 +1,688 @@
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm
+index a9fc0c3..25c5336 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm
+@@ -59,6 +59,8 @@
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c88, 1.00999999, 0, 1, 0 // FusionFix: zz_sphere_early_out.patch: a little over one, 0, 1
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c139, 0, 0.1, 0.0208333333, 0.0052083333 // FusionFix prop shape shadows: zero, the prop's own surface; a shape's two texels in s7, the first's middle (FusionFix: zz_ped_capsule_look.patch: 96 texels, 48 shapes)
+@@ -78,6 +80,7 @@
+     dcl_2d s13 // FusionFix GGX lights: the G-buffer's specular (_DEFERRED_GBUFFER_2_), bound by FusionFix during lighting
+     dcl_2d s11 // FusionFix filler body shadows: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix filler body shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     add r0.xy, c0.x, vPos
+     mul r0.xy, r0, c77.zwzw
+     texld r1, r0, s2
+@@ -553,6 +556,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       min r31.w, r31.w, r17.w
+     endif
+     mul r26.xyz, r26, r31.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm
+index 30403a6..2549ce1 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm
+@@ -94,6 +94,8 @@
+     defi i0, 12, 0, 0, 0
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c189, 0.0625, 16, 0.0666666701, 0 // FusionFix vehicle box shadows: a sixteenth, 16, a fifteenth: the strength packed in c143.w
+@@ -119,6 +121,7 @@
+     dcl_2d s14
+     dcl_2d s11 // FusionFix skin lighting: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix prop shape shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     add r0.zw, c0.x, vPos.xyxy
+     mul r0.zw, r0, c84
+     texld r2, r0.zwzw, s1
+@@ -848,6 +851,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       min r31.w, r31.w, r17.w // FusionFix: local_light_with_shadow_blend.patch: the darker of the contact shadow and the boxes, not both
+     endif
+     // --- FusionFix: local_light_with_shadow_blend.patch: the darkest of the shadow map, the contact shadow and the boxes, rather than all three
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm
+index 6b21771..deed774 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm
+@@ -64,6 +64,8 @@
+     defi i0, 12, 0, 0, 0
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c189, 0.0625, 16, 0.0666666701, 0 // FusionFix vehicle box shadows: a sixteenth, 16, a fifteenth: the strength packed in c143.w
+@@ -87,6 +89,7 @@
+     dcl_2d s5
+     dcl_2d s11 // FusionFix skin lighting: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix prop shape shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     mul r0.xyz, c78.w, c78
+     add r1.xy, c0.x, vPos
+     mul r1.xy, r1, c79.zwzw
+@@ -630,6 +633,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       min r31.w, r31.w, r17.w // FusionFix: local_light_with_shadow_blend.patch: the darker of the contact shadow and the boxes, not both
+     endif
+     mul r26.xyz, r26, r31.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm
+index 41df1cc..4e1f5c6 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm
+@@ -96,6 +96,8 @@
+     defi i0, 12, 0, 0, 0
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c189, 0.0625, 16, 0.0666666701, 0 // FusionFix vehicle box shadows: a sixteenth, 16, a fifteenth: the strength packed in c143.w
+@@ -121,6 +123,7 @@
+     dcl_2d s14
+     dcl_2d s11 // FusionFix skin lighting: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix prop shape shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     mul r0.xyz, c85.w, c85
+     add r1.xy, c0.x, vPos
+     mul r1.xy, r1, c86.zwzw
+@@ -853,6 +856,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       min r31.w, r31.w, r17.w // FusionFix: local_light_with_shadow_blend.patch: the darker of the contact shadow and the boxes, not both
+     endif
+     // --- FusionFix: local_light_with_shadow_blend.patch: the darkest of the shadow map, the contact shadow and the boxes, rather than all three
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm
+index 5b7484c..fcbc4cb 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm
+@@ -59,6 +59,8 @@
+     defi i0, 12, 0, 0, 0
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c189, 0.0625, 16, 0.0666666701, 0 // FusionFix vehicle box shadows: a sixteenth, 16, a fifteenth: the strength packed in c143.w
+@@ -81,6 +83,7 @@
+     dcl_2d s4
+     dcl_2d s11 // FusionFix skin lighting: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix prop shape shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     add r0.xy, c0.x, vPos
+     mul r0.xy, r0, c77.zwzw
+     texld r1, r0, s1
+@@ -596,6 +599,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       mul r31.w, r31.w, r17.w
+     endif
+     mul r26.xyz, r26, r31.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm
+index 3c6ce4f..15fe9bc 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm
+@@ -62,6 +62,8 @@
+     defi i0, 12, 0, 0, 0
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c189, 0.0625, 16, 0.0666666701, 0 // FusionFix vehicle box shadows: a sixteenth, 16, a fifteenth: the strength packed in c143.w
+@@ -85,6 +87,7 @@
+     dcl_2d s5
+     dcl_2d s11 // FusionFix skin lighting: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix prop shape shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     add r0.xy, c0.x, vPos
+     mul r0.xy, r0, c77.zwzw
+     texld r1, r0, s1
+@@ -605,6 +608,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       mul r31.w, r31.w, r17.w
+     endif
+     mul r26.xyz, r26, r31.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm
+index 71e6466..1dab6e3 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm
+@@ -62,6 +62,8 @@
+     defi i0, 12, 0, 0, 0
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c189, 0.0625, 16, 0.0666666701, 0 // FusionFix vehicle box shadows: a sixteenth, 16, a fifteenth: the strength packed in c143.w
+@@ -85,6 +87,7 @@
+     dcl_2d s5
+     dcl_2d s11 // FusionFix skin lighting: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix prop shape shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     add r0.xy, c1.x, vPos
+     mul r0.xy, r0, c77.zwzw
+     texld r1, r0, s1
+@@ -607,6 +610,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       mul r31.w, r31.w, r17.w
+     endif
+     mul r26.xyz, r26, r31.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm
+index b166522..c9769fa 100644
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm
+@@ -63,6 +63,8 @@
+     defi i0, 12, 0, 0, 0
+     defi i2, 2, 0, 0, 0 // FusionFix local contact shadows: rays per pixel
+     def c138, 0, 1, 0.5, 0.05 // FusionFix vehicle box shadows: zero, one, a half, the narrowest penumbra
++    def c214, 0.25, 0.5, 0, 0.49 // FusionFix player mesh shadows: tile scale uv, zero, half-extent
++    def c215, 0.07, 2, 0, 1 // FusionFix player mesh shadows: depth bias, v-radius scale, zero, one
+     def c185, 3, -2, 31.875, 0.05 // FusionFix vehicle box shadows: the smoothstep's terms; the material ID's 255 and 0.4 over 8
+     def c186, 8, -2.4, 1.5, -0.100000001 // FusionFix vehicle box shadows: the category's 8, less vehicles' 2 and the 0.4, how far from it peds and the player lie; the waist below the middle
+     def c189, 0.0625, 16, 0.0666666701, 0 // FusionFix vehicle box shadows: a sixteenth, 16, a fifteenth: the strength packed in c143.w
+@@ -86,6 +88,7 @@
+     dcl_2d s5
+     dcl_2d s11 // FusionFix skin lighting: the material IDs (_STENCIL_BUFFER_), bound by FusionFix during lighting
+     dcl_2d s7 // FusionFix prop shape shadows: the light's shapes
++    dcl_2d s12 // FusionFix player mesh shadows: 1024x512 R32F silhouette shadow atlas
+     add r0.xy, c0.x, vPos
+     mul r0.xy, r0, c77.zwzw
+     texld r1, r0, s1
+@@ -610,6 +613,64 @@
+         endrep
+       endif
+       mov r13.x, c115.x
++      // --- FusionFix player mesh silhouette shadow map (c210-c213, s12; zz_z_zz_zz_player_mesh_shadows.patch):
++      // --- replaces the 25 player bone capsules for this light with its 256x256 tile in the 1024x512 R32F atlas
++      mov r18.w, c213.w
++      if_gt r18.w, c215.z
++        mov r18.xyz, r15
++        mov r18.w, c215.w
++        dp4 r19.z, r18, c212
++        if_gt r19.z, c215.x
++          rcp r19.w, r19.z
++          dp4 r19.x, r18, c210
++          dp4 r19.y, r18, c211
++          mul r19.xy, r19, r19.w
++          add r21.xy, r19, -c214.y
++          abs r21.xy, r21
++          max r21.x, r21.x, r21.y
++          if_lt r21.x, c214.w
++            mul r20.xy, r19, c214
++            add r20.xy, r20, c213
++            mov r20.zw, c215.z
++            mov r21.x, c213.z
++            mul r21.y, r21.x, c215.y
++            mov r21.zw, c215.z
++            mov r22.w, c215.z
++            add r23, r20, r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.xzzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            add r23, r20, -r21.zyzz
++            texldl r24, r23, s12
++            add r24.y, r24.x, c215.x
++            add r24.y, r19.z, -r24.y
++            cmp r24.z, -r24.x, c215.z, c215.w
++            cmp r24.y, r24.y, r24.z, c215.z
++            add r22.w, r22.w, r24.y
++            mul r22.w, r22.w, c214.x
++            mul r22.w, r22.w, c213.w
++            add r22.w, c215.w, -r22.w
++            mul r17.w, r17.w, r22.w
++          endif
++        endif
++      endif
+       mul r31.w, r31.w, r17.w
+     endif
+     mul r26.xyz, r26, r31.w

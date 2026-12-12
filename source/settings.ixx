@@ -2166,6 +2166,7 @@ public:
             { 0, "PREF_CAR_MIRRORS",            "MISC",       "CarMirrors",                         "",                           1, nullptr, 0, 1 },
             // Hardware ray-traced reflections in the upscaler helper (raytracingscene.ixx)
             { 0, "PREF_RT_REFLECTIONS",         "REFLECTIONS", "RayTracedReflections",              "",                           0, nullptr, 0, 1 },
+            { 0, "PREF_PLAYER_MESH_SHADOWS",    "NIGHTSHADOWS", "PlayerMeshShadows",                 "",                           0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2426,6 +2427,7 @@ public:
             AddRow(category, "WetWeather", "PREF_WET_WEATHER", 2, toggle);
             AddRow(category, "CarRaindrops", "PREF_CAR_RAINDROPS", 2, toggle);
             AddRow(category, "VehBoxShadows", "PREF_VEHICLE_BOX_SHADOWS", 2, toggle);
+            AddRow(category, "PlayerMeshShad", "PREF_PLAYER_MESH_SHADOWS", 2, toggle);
             AddRow(category, "ImprovedGrass", "PREF_GPU_GRASS", 2, toggle);
             AddEmptyLine(category);
             // The number next to the slider is the reach in feet, 0 keeps the game's own
