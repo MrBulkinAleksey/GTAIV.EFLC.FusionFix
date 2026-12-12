@@ -106,6 +106,9 @@ Sonnenstrahlen
 [Antialiasing]
 Kantenglättung
 
+[EffectBudget]
+Adaptive Effektqualität
+
 [DynResolution]
 Dynamic Resolution
 

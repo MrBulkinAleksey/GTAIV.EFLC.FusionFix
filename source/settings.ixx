@@ -2181,6 +2181,7 @@ public:
             { 0, "PREF_RT_ASYNCBUILD", "REFLECTIONS", "RayTracedAsyncSceneBuild", "", 1, nullptr, 0, 1 },
             { 0, "PREF_RT_BUDGET", "REFLECTIONS", "RayTracedDynamicBudget", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_FILTER", "REFLECTIONS", "RayTracedAdaptiveFiltering", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_EFFECT_BUDGET", "PERFORMANCE", "AdaptiveEffects", "", 0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2397,6 +2398,7 @@ public:
             AddRow(category, "Antialiasing", "PREF_ANTIALIASING", 6, "MENU_DISPLAY_ANTIALIASING");
             // DLAA and FSR: the scene below the screen size, applied with a device reset
             AddRow(category, "UpscalerQuality", "PREF_UPSCALER_QUALITY", 5, "MENU_DISPLAY_UPSCALER_QUALITY");
+            AddRow(category, "EffectBudget", "PREF_EFFECT_BUDGET", 2, toggle);
             AddRow(category, "DynResolution", "PREF_DYNAMIC_RESOLUTION", 2, toggle);
             AddRow(category, "UpscaleInputs", "PREF_UPSCALER_INPUTS", 2, toggle);
             // AMD frame generation, with DLAA or FSR and AMD's frame generation library

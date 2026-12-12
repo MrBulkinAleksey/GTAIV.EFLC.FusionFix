@@ -106,6 +106,9 @@ Rayons de soleil
 [Antialiasing]
 Anticrénelage
 
+[EffectBudget]
+Qualité adaptative des effets
+
 [DynResolution]
 Dynamic Resolution
 

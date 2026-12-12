@@ -100,6 +100,7 @@ float4 vec4Layer;         // base height, thickness, 1 / coverage scale, coverag
 float4 vec4Wind;          // coverage offset (xy), detail offset (zw)
 float4 vec4Shape;         // extinction per metre at full density, 1 / detail scale, detail strength, haze distance
 float fMaxDistance;
+float fEffectPressure;
 float2 vec2DepthTexel;    // one texel of the full size depth target, in texture coordinates
 // Last frame's view projection without translation or jitter, by columns (xyz) of its x, y and w, to
 // find where a direction stood then; vec4History.x is 1 when there is a history to use, .y the share
@@ -806,7 +807,7 @@ float4 Clouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
     float rayScale;
     float3 dir = RayDirection(vpos, rayScale);
-    return Light(March(uv, vpos, dir, rayScale, false, CLOUD_STEPS / 4, 4.0, 2.0, 0.25), dir, false, uv);
+    return Light(March(uv, vpos, dir, rayScale, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
 }
 
 // The march at half size, its sums in two targets: (transmittance, sun, shade, silver) and (glow,
@@ -815,7 +816,7 @@ void CloudsMarch_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS, out float4 sums0 
 {
     float rayScale;
     float3 dir = RayDirection(vpos, rayScale);
-    CloudSums sums = March(uv, vpos, dir, rayScale, true, CLOUD_STEPS, 1.0, LIGHT_STEPS, 0.05);
+    CloudSums sums = March(uv, vpos, dir, rayScale, true, CLOUD_STEPS, 1.0 + 0.35 * fEffectPressure, LIGHT_STEPS, 0.05);
     sums0 = float4(sums.transmittance, sums.sun, sums.shade, sums.silver);
     sums1 = float4(sums.glow, sums.depth, sums.top, sums.height);
 }

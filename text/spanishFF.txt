@@ -106,6 +106,9 @@ Rayos solares
 [Antialiasing]
 Suavizado de líneas
 
+[EffectBudget]
+Calidad adaptativa de efectos
+
 [DynResolution]
 Dynamic Resolution
 

@@ -193,7 +193,7 @@ export void RenderScreenSpaceReflections()
     // With DXR active, treat thick occluders as SSR misses so DXR fills their hidden side instead of SSR punching through
     effect->SetFloat(h.fPassThinObjects, R.bSSRPassThinObjects ? 1.0f : 0.0f);
     effect->SetFloat(h.fStepJitter, R.bSSRStepJitter ? 1.0f : 0.0f);
-    effect->SetFloat(h.fStepsPerPixel, 1.0f / R.fSSRStepPixels);
+    effect->SetFloat(h.fStepsPerPixel, 1.0f / (R.fSSRStepPixels * (1.0f + 0.5f * RenderScale::EffectPressure())));
     effect->SetFloat(h.fMarchFullDepth, R.SSRMarchFullDepth() ? 1.0f : 0.0f);
     const bool temporal = ssrOn && R.fSSRTemporalBlend > 0.0f && h.techSSRTemporal && R.SSRAccumSurf[half][0] && R.SSRAccumSurf[half][1] &&
                           R.SSRHitDistSurf[half];

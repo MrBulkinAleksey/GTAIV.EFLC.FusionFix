@@ -106,6 +106,9 @@ Sun Shafts
 [Antialiasing]
 Anti-aliasing
 
+[EffectBudget]
+Adaptive Effect Quality
+
 [DynResolution]
 Dynamic Resolution
 

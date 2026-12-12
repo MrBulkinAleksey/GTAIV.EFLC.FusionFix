@@ -73,6 +73,8 @@ namespace
     float fDynamicScale = 1.0f;        // of the max, [ANTIALIASING] DynamicResolutionScale (1 = the max)
     float dynamicLimit = 1.0f, dynamicFloor = 0.7f;
     int targetFps = 0;
+    bool adaptiveEffects = false;
+    float effectPressure = 0.0f;
     uint64_t resizeAfter = 0;
     double averageMs = 0.0;
     unsigned samples = 0;
@@ -505,6 +507,7 @@ namespace
         targetFps = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DynamicResolutionTargetFPS", 60), 0, 240);
         fDynamicScale = dynamicLimit;
         averageMs = 0;
+        effectPressure = 0;
         samples = 0;
         resizeAfter = 0;
     }
@@ -512,7 +515,7 @@ namespace
     // Sample the scene through the upscale, before presentation. Never flush to obtain a timestamp.
     void StartTimer()
     {
-        if (!bDynamic || !targetFps || timerUnsupported || timing) return;
+        if ((!bDynamic && !adaptiveEffects) || !targetFps || timerUnsupported || timing) return;
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
         timerSlot = (timerSlot + 1) % std::size(timers);
@@ -651,6 +654,7 @@ namespace
         for (auto& t : timers) t.Release();
         timerUnsupported = timing = bDynamic = false;
         averageMs = 0;
+        effectPressure = 0;
         samples = 0;
         resizeAfter = 0;
         {
@@ -722,6 +726,7 @@ export namespace RenderScale
     // Dynamic resolution: on, and the largest render size of the session (the quality's), which the upscaler's inputs
     // are shared at while the frame renders at GetRenderWidth/Height
     bool IsDynamic() { return bActive && bDynamic; }
+    float EffectPressure() { return effectPressure; }
     uint32_t GetMaxRenderWidth() { return bActive ? MaxRenderWidth : 0; }
     uint32_t GetMaxRenderHeight() { return bActive ? MaxRenderHeight : 0; }
 
@@ -729,7 +734,7 @@ export namespace RenderScale
     // (DLSS is created for one size); without it, or turned off, the targets go back to the max.
     void UpdateDynamic()
     {
-        if (!bActive || bInPost || rage::grcDevice::IsDeviceLost())
+        if (bInPost || rage::grcDevice::IsDeviceLost())
             return;
         if (timing)
         {
@@ -737,25 +742,36 @@ export namespace RenderScale
             t.pending = SUCCEEDED(t.stop->Issue(D3DISSUE_END));
             timing = false;
         }
+        static auto adaptive = FusionFixSettings.GetRef("PREF_EFFECT_BUDGET");
+        adaptiveEffects = adaptive && adaptive->get() && targetFps && !timerUnsupported;
+        if (!adaptiveEffects) effectPressure = 0;
+        if (!bActive && !adaptiveEffects) { samples = 0; return; }
         static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
         if (GetTickCount64() < resizeAfter) return;
         if (retiredFence && retiredFence->GetData(nullptr, 0, 0) == S_OK) ReleaseRetired();
         static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
-        bDynamic = fsr && dynamicPref && dynamicPref->get() != 0;
-        if (!bDynamic) samples = 0;
+        bDynamic = bActive && fsr && dynamicPref && dynamicPref->get() != 0;
+        if (!bDynamic && !adaptiveEffects) samples = 0;
+        if (targetFps && samples >= 30)
+        {
+            // Spend effect quality first. Restore resolution before increasing ray counts.
+            const double ratio = averageMs * targetFps / 1000.0;
+            const bool over = ratio > 1.08, spare = ratio < 0.82;
+            if (adaptiveEffects && over && effectPressure < 1.0f)
+                effectPressure += 0.25f;
+            else if (bDynamic && (over || (spare && fDynamicScale < dynamicLimit)))
+                fDynamicScale = std::clamp(fDynamicScale + (over ? -0.05f : 0.05f), dynamicFloor, dynamicLimit);
+            else if (adaptiveEffects && spare && effectPressure > 0.0f)
+                effectPressure -= 0.25f;
+            samples = 0;
+        }
+        if (!bActive) return;
         uint32_t w = MaxRenderWidth, h = MaxRenderHeight;
         if (!w || !h) return;
         if (bDynamic)
         {
-            if (targetFps && samples >= 30)
-            {
-                const double targetMs = 1000.0 / targetFps;
-                const float step = averageMs > targetMs * 1.08 ? -0.05f : (averageMs < targetMs * 0.82 ? 0.05f : 0.0f);
-                fDynamicScale = std::clamp(fDynamicScale + step, dynamicFloor, dynamicLimit);
-                samples = 0;
-            }
             w = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderWidth) * fDynamicScale)));
             h = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderHeight) * fDynamicScale)));
         }
@@ -767,9 +783,9 @@ export namespace RenderScale
     // Render thread, at the G-buffer pass of the main scene
     void BeginScene()
     {
-        if (!bActive || bInScene)
-            return;
+        if (bInScene) return;
         StartTimer();
+        if (!bActive) return;
         bInScene = true;
         ApplyGlobalScreenSize(true);
     }

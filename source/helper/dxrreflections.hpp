@@ -289,10 +289,11 @@ namespace DxrReflections
                 const bool reflections = (cb.flags & Protocol::ReflectionFlags::Reflections) != 0;
                 const bool tiled = reflections && (cb.flags & Protocol::ReflectionFlags::Tiles) != 0;
                 const bool profile = (cb.flags & Protocol::ReflectionFlags::Profile) != 0;
-                cb.budgetPressure = pressure;
-                if (tiled && pressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
-                lastPressure = pressure > 0;
-                const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || pressure > 0;
+                const float sharedPressure = float(cb.flags >> Protocol::ReflectionFlags::PressureShift) * 0.25f;
+                cb.budgetPressure = (std::max)(pressure, sharedPressure);
+                if (tiled && cb.budgetPressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                lastPressure = cb.budgetPressure > 0;
+                const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.cacheEpoch = quantize(cb.sunIntensity) ^ (quantize(cb.ambientScale) << 16);
                 for (int i = 0; i < 3; ++i)

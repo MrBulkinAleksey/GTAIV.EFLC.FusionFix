@@ -106,6 +106,9 @@ Logitech LightSync RGB
 [Antialiasing]
 Сглаживание
 
+[EffectBudget]
+Адаптивное качество эффектов
+
 [DynResolution]
 Динамическое разрешение
 

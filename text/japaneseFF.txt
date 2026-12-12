@@ -106,6 +106,9 @@ Raw Input
 [Antialiasing]
 アンチエイリアシング
 
+[EffectBudget]
+エフェクト品質の自動調整
+
 [DynResolution]
 Dynamic Resolution
 

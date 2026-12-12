@@ -512,6 +512,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     effect->SetFloat(effect->GetParameterByName(nullptr, "fLump"), 2.0f * R.fVolumetricCloudsLumps / R.fCloudShadowsScale);
     const D3DXVECTOR4 morph(R.CloudMorphPhase(), R.kCloudMorphReach / R.fCloudShadowsScale, R.kCloudWeatherScale, R.kCloudWeatherReach);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4Morph"), &morph);
+    effect->SetFloat(effect->GetParameterByName(nullptr, "fEffectPressure"), RenderScale::EffectPressure());
     effect->SetFloat(effect->GetParameterByName(nullptr, "fMaxDistance"), R.fVolumetricCloudsMaxDistance);
 
     IDirect3DSurface9* oldTarget = nullptr;

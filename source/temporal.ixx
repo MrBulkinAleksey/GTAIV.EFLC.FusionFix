@@ -2345,6 +2345,7 @@ public:
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
+            rtInput.Flags |= uint32_t(RenderScale::EffectPressure() * 4.0f) << RayTracingSceneProtocol::ReflectionFlags::PressureShift;
             if (frame.EnhancedInputs)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::EnhancedInputs;
             if (rtTargets.FastChecker)
