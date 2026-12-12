@@ -1342,13 +1342,9 @@ export namespace GpuGrass
         drawing = true;
         ProceduralGround::GatherAhead = fRange;
 
-        // The camera: a rigid view, its position -t R^T
-        const auto& v = camera.View;
-        const float eye[3] = {
-            -(v._41 * v._11 + v._42 * v._12 + v._43 * v._13),
-            -(v._41 * v._21 + v._42 * v._22 + v._43 * v._23),
-            -(v._41 * v._31 + v._42 * v._32 + v._43 * v._33),
-        };
+        float eye[3];
+        D3DXMATRIX currentClip, previousClip, jitteredClip;
+        TemporalAA::MotionProjections(eye, &currentClip._11, &previousClip._11, &jitteredClip._11);
         UpdatePieces(eye);
         const bool edgeTextureReady = UpdateEdgeTexture(pDevice);
 
@@ -1495,7 +1491,9 @@ export namespace GpuGrass
             pDevice->SetRenderState(state, value);
         pDevice->SetRenderState(D3DRS_ZFUNC, zfunc == D3DCMP_ALWAYS || zfunc == D3DCMP_NEVER ? D3DCMP_LESSEQUAL : zfunc);
 
-        effect->SetMatrix(h.viewProj, &camera.ViewProjection);
+        effect->SetMatrix(h.viewProj, &jitteredClip);
+        effect->SetMatrix(h.viewProjNoJitter, &currentClip);
+        effect->SetMatrix(h.prevViewProj, &previousClip);
         const float wl = GrassShared::GustWavelength;
         const D3DXVECTOR4 wind(GrassShared::Direction[0] / wl, GrassShared::Direction[1] / wl, -GrassShared::GustPhase, GrassShared::FlutterPhase);
         const D3DXVECTOR4 windDir(GrassShared::Direction[0], GrassShared::Direction[1], GrassShared::BendPerHeight, GrassShared::FlutterPerHeight);
@@ -1587,7 +1585,6 @@ export namespace GpuGrass
             return;
         auto motionTexture = TemporalAA::GetMotionVectors();
         const auto& camera = FrameHistory::Current();
-        const auto& previous = FrameHistory::Previous();
         if (!motionTexture || !camera.Valid)
             return;
         IDirect3DSurface9* motion = nullptr;
@@ -1626,8 +1623,6 @@ export namespace GpuGrass
         pDevice->SetRenderState(D3DRS_ZFUNC, drawnZFunc);
 
         // The rest of the effect's values are Render's of this frame
-        effect->SetMatrix(h.viewProjNoJitter, &camera.ViewProjectionNoJitter);
-        effect->SetMatrix(h.prevViewProj, previous.Valid ? &previous.ViewProjectionNoJitter : &camera.ViewProjectionNoJitter);
         effect->SetVector(h.windPrev, &windBefore);
         effect->SetFloat(h.depthBias, TemporalAA::ObjectDepthBias());
         DrawBlades(pDevice, h.motion, nullptr, drawnCount);

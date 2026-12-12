@@ -184,6 +184,24 @@ export namespace TemporalAA
     FrameCamera CurrentCamera;
     FrameCamera PreviousCamera;
 
+    // Current and previous poses share one origin. Compose in double before uploading
+    // floats so that the motion shader never subtracts large world translations.
+    void MotionProjections(float* eye, float* current, float* previous, float* jittered = nullptr)
+    {
+        const auto world = CurrentCamera.View.Inverse();
+        auto origin = TemporalMath::Matrix::Identity();
+        for (int i = 0; i < 3; ++i)
+        {
+            eye[i] = static_cast<float>(world.m[3][i]);
+            origin.m[3][i] = eye[i];
+        }
+        const auto& prior = PreviousCamera.Valid ? PreviousCamera : CurrentCamera;
+        (origin * CurrentCamera.ViewProjectionNoJitter).To(current);
+        (origin * prior.ViewProjectionNoJitter).To(previous);
+        if (jittered)
+            (origin * CurrentCamera.View * CurrentCamera.Projection).To(jittered);
+    }
+
     // Render thread frame counter, advanced once per scene
     uint32_t SceneFrame = 0;
 
@@ -1408,11 +1426,9 @@ public:
             return;
 
         auto& camera = CurrentCamera;
-        auto& previous = PreviousCamera.Valid ? PreviousCamera : CurrentCamera;
 
-        float viewProjections[8 * 4];
-        camera.ViewProjectionNoJitter.To(&viewProjections[0]);
-        previous.ViewProjectionNoJitter.To(&viewProjections[16]);
+        float eye[3], viewProjections[8 * 4];
+        MotionProjections(eye, viewProjections, viewProjections + 16);
 
         float depthParams[4] =
         {
@@ -1456,8 +1472,15 @@ public:
             device->SetIndices(capture.Indices);
             device->SetRenderState(D3DRS_CULLMODE, capture.CullMode);
 
-            device->SetVertexShaderConstantF(0, capture.World, 4);
-            device->SetVertexShaderConstantF(4, capture.PrevWorld, 4);
+            float poses[32];
+            std::memcpy(poses, capture.World, sizeof(capture.World));
+            std::memcpy(poses + 16, capture.PrevWorld, sizeof(capture.PrevWorld));
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                poses[12 + axis] -= eye[axis];
+                poses[28 + axis] -= eye[axis];
+            }
+            device->SetVertexShaderConstantF(0, poses, 8);
             device->SetVertexShaderConstantF(8, capture.WorldViewProj, 4);
 
             if (capture.Skinned)

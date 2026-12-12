@@ -246,7 +246,7 @@ float3 CardPosition(VSInput input, Card b, float4 wind, float3 pressed)
     offset *= min(1.0, 0.9 * height / max(reach, 1e-4));
     float drop = dot(offset, offset) / (2.0 * height);
     // The blades spread out a little towards the top
-    return b.root + b.across * (input.vertex.y * b.width * 0.5 * (1.0 + 0.3 * b.t)) + float3(offset, b.t * height * (1.0 - 0.5 * pressed.z) - drop);
+    return (b.root - vec4Eye.xyz) + b.across * (input.vertex.y * b.width * 0.5 * (1.0 + 0.3 * b.t)) + float3(offset, b.t * height * (1.0 - 0.5 * pressed.z) - drop);
 }
 
 // `clip` with the log depth for its z (as z / w): what the pixel shader would write, interpolated per vertex
@@ -309,10 +309,10 @@ VSOutput GrassVS(VSInput input)
     // A faint sheen on the blades, none on leaves, nor far off
     output.specular = 0.05 * (1.0 - b.isPlant) * (1.0 - b.dry * 0.5) * (1.0 - b.distant);
 
-    float4 rootClip = mul(float4(root, 1.0), matViewProj);
+    float4 rootClip = mul(float4(root - vec4Eye.xyz, 1.0), matViewProj);
     output.ground = float4(rootClip.xy, rootClip.w, lerp(1.0, 0.85, b.clump * b.isGrass));
     output.uv = float4(CardUV(input, b), b.distant, b.dry);
-    output.view = float4(position - vec4Eye.xyz, (1.0 - b.isPlant) * (1.0 - b.dry * 0.4) * (1.0 - 0.5 * b.distant));
+    output.view = float4(position, (1.0 - b.isPlant) * (1.0 - b.dry * 0.4) * (1.0 - 0.5 * b.distant));
     return output;
 }
 
