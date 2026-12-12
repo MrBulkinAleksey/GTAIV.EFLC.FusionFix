@@ -89,6 +89,7 @@ static const uint FlagHasGlassSceneColor = 64u;
 static const uint FlagHasEmissive = 128u;
 static const uint FlagAmbientOcclusion = 256u;
 static const uint FlagSunShadows = 512u;
+static const uint FlagProbes = 1u << 28;
 static const uint FlagLocalShadows = 1024u;
 static const uint FlagDiffuseGI = 2048u;
 static const uint FlagEmissive = 4096u;
@@ -2114,15 +2115,51 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     if (any(projected < 0.0) || any(projected >= float2(renderSize))) return sampleValue;
     const int2 tap = PreviousCell(projected);
     if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return sampleValue;
-    const float4 guide = previousSurface[tap];
-    if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.06, prev.w * 0.012)) return sampleValue;
-    const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
-    const float reactive = abs(abs(guide.w) - luma) / max(0.04, max(abs(guide.w), luma));
     const float velocity = length(projected - (float2(pixel) + 0.5));
-    const float keep = alignment * (1.0 - saturate(receiverReactive[pixel])) * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
+    const float trust = 1.0 - saturate(receiverReactive[pixel]);
+    const float depthLimit = max(0.06, prev.w * 0.012);
+    const float4 guide = previousSurface[tap];
     const float4 history = previousLighting[tap];
-    if (!all(isfinite(history)) || !isfinite(keep)) return sampleValue;
-    return lerp(sampleValue, history, keep);
+    float4 result = sampleValue;
+    // Keep the original short response and nearest sample for shadows and AO.
+    if (guide.z > 0.0 && abs(guide.z - prev.w) <= depthLimit && all(isfinite(history)))
+    {
+        const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
+        const float reactive = abs(abs(guide.w) - luma) / max(0.04, max(abs(guide.w), luma));
+        const float keep = alignment * trust * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
+        if (isfinite(keep)) result.w = lerp(sampleValue.w, history.w, keep);
+    }
+    if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) || trust <= 0.0) return result;
+
+    // LightingPixel rotates through a 2x2 quad. Reproject onto the previous
+    // sample lattice instead of snapping indirect light to a different cell.
+    const uint oldFrame = frame - 1u;
+    const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
+    const float2 coord = (projected - 0.5 - offset) * 0.5;
+    const int2 base = int2(floor(coord));
+    const float2 f = frac(coord);
+    float3 sum = 0.0;
+    float weight = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 corner = int2(i & 1, i >> 1);
+        const int2 at = base + corner;
+        if (any(at < 0) || any(at * 2 >= int2(renderSize))) continue;
+        const float4 g = previousSurface[at];
+        if (g.z <= 0.0 || abs(g.z - prev.w) > depthLimit) continue;
+        const float alignment = smoothstep(0.86, 0.98, dot(UnpackOctNormal(g.xy), n));
+        const float reactive = abs(abs(g.w) - luma) / max(0.04, max(abs(g.w), luma));
+        const float2 w = lerp(1.0 - f, f, float2(corner));
+        const float k = w.x * w.y * alignment * (1.0 - smoothstep(0.12, 0.55, reactive));
+        const float3 rgb = previousLighting[at].rgb;
+        if (!all(isfinite(rgb))) continue;
+        sum += rgb * k;
+        weight += k;
+    }
+    const float keepGI = trust * smoothstep(0.25, 0.85, weight) * lerp(0.94, 0.46, smoothstep(1.5, 14.0, velocity));
+    if (weight > 0.25 && isfinite(keepGI)) result.rgb = lerp(sampleValue.rgb, sum / weight, keepGI);
+    return result;
 }
 
 // One sample on a disk perpendicular to the light direction. Penumbra width
@@ -2145,15 +2182,23 @@ float BlockedPower(float3 origin, float3 target, float power)
     return TraceShadowAny(origin, delta / distance, distance - 0.35, true) ? power : 0.0;
 }
 
-float3 DiffuseDirection(float3 n, inout uint state)
+float3 DiffuseDirection(float3 n, float2 sampleUV)
 {
     const float3 t = normalize(cross(abs(n.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), n));
-    const float phi = Random(state) * 6.2831853;
-    const float r2 = Random(state);
+    const float phi = sampleUV.x * 6.2831853;
+    const float r2 = sampleUV.y;
     return sqrt(1.0 - r2) * n + sqrt(r2) * (t * cos(phi) + cross(n, t) * sin(phi));
 }
 
-static const uint FlagProbes = 1u << 28;
+// A distinct rotation per cell and an R2 sequence over time. One ray per
+// update still covers the hemisphere without long runs of similar directions.
+float2 DiffuseSample(uint key)
+{
+    const uint seed = Hash(key);
+    const float2 shift = float2(seed & 65535u, seed >> 16u) / 65536.0;
+    return frac(shift + float(frame & 4095u) * float2(0.754877666, 0.569840296));
+}
+
 static const uint FlagFog = 1u << 29;
 static const uint FlagReservoirs = 1u << 30;
 RWTexture2D<float4> probeAtlas : register(u16);
@@ -2188,7 +2233,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID)
         const float3 axis = k < 2u ? float3(1,0,0) : (k < 4u ? float3(0,1,0) : float3(0,0,1));
         RayDesc ray;
         ray.Origin = origin;
-        ray.Direction = DiffuseDirection((k & 1u) ? -axis : axis, state);
+        ray.Direction = DiffuseDirection((k & 1u) ? -axis : axis, DiffuseSample(base.x + base.y * 112u + k));
         ray.TMin = 0.04;
         ray.TMax = 32.0;
         HitInfo hit;
@@ -2481,7 +2526,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
         RayDesc ray;
         ray.Origin = origin;
-        ray.Direction = DiffuseDirection(n, state);
+        const uint key = id.x + id.y * ((renderSize.x + 1u) >> 1u);
+        ray.Direction = DiffuseDirection(n, DiffuseSample(key));
         ray.TMin = 0.035;
         ray.TMax = (flags & (FlagDiffuseGI | FlagEmissive)) ? 16.0 : 1.8;
         CountEvent(4);
