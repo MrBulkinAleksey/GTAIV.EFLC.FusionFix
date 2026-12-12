@@ -320,6 +320,9 @@ namespace DxrReflections
                     reservoirs.Swap(first);
                 });
                 cb.eyePosition[3] = frame->FogDensity;
+                cb.gridOrigin[2] = frame->CloudCover;
+                cb.gridOrigin[3] = frame->ScreenGIIntensity;
+                if (frame->FogDensity <= 0.0f) cb.flags &= ~F::Fog;
                 if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
                 if (resetCache) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 if (!workList) cb.flags &= ~(Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Profile);

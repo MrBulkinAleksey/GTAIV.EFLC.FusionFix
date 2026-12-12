@@ -51,7 +51,7 @@ cbuffer Constants : register(b0)
     float nightEmission;
     float glassRoughness;
     LocalLight lights[256];
-    float4 gridOrigin;
+    float4 gridOrigin; // xy light grid, z cloud coverage, w SSGI intensity
     uint4 lightMasks[512]; // 16 x 16 cells, eight 32-bit words each
     float4 glassDepth[576];
     float budgetPressure;
@@ -863,8 +863,18 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     highlight *= 0.15;
     highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
-    // Slight diffuse lift (+15%) to match on-screen SSR brightness (which also includes surface env/spec energy)
-    return max(diffuse * (storefront ? 1.0 : 1.15) + highlight, 0.0);
+    // Sky IBL for off-screen materials. Limit sky energy by local ambient
+    // lighting so an interior cannot acquire an outdoor specular floor.
+    const float3 reflected = reflect(-viewDir, normal);
+    const float rough = saturate(hitRoughness);
+    const float skyWeight = saturate(lerp(reflected.z, normal.z, rough * rough));
+    const float3 sky = lerp(skyHorizonColor, skyZenithColor, skyWeight);
+    const float3 ambient = max(0.0, ambientColor * ambientScale);
+    const float3 environment = lerp(ambient, min(sky, 2.0 * ambient), skyWeight);
+    const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
+    const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
+    const float3 ibl = environment * fresnel * (1.0 - 0.75 * rough);
+    return max(diffuse + highlight + ibl, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, out float3 light, out float confidence)
@@ -2011,10 +2021,11 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     float4 integral = float4(0,0,0,1);
     fogAtlas[id.xy] = integral;
     float start = 0.0;
+    const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
     [loop]
-    for (uint k = 1u; k <= 32u; ++k)
+    for (uint k = 1u; k <= slices; ++k)
     {
-        const float endDistance = 96.0 * float(k*k) / 1024.0;
+        const float endDistance = 96.0 * float(k*k) / float(slices*slices);
         const float3 p = EyePosition() + dir * (0.5 * (start + endDistance));
         const float variation = 1.0 + 0.18 * sin(dot(p.xy, float2(0.075,0.043))) * sin(p.z * 0.12 + p.x * 0.045);
         const float density = eyePosition.w * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
@@ -2059,8 +2070,9 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
 float4 FogAt(uint2 pixel, float distanceToEye)
 {
     const float2 xy = clamp((float2(pixel) + 0.5) * float2(160,90) / float2(renderSize) - 0.5, 0.0, float2(159,89));
-    const float z = sqrt(saturate(distanceToEye / 96.0)) * 32.0;
-    const uint slice = min(31u, uint(z));
+    const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
+    const float z = sqrt(saturate(distanceToEye / 96.0)) * float(slices);
+    const uint slice = min(slices - 1u, uint(z));
     const uint2 a = uint2(xy), b = min(a + 1u, uint2(159,89));
     const float2 f = frac(xy);
     float4 sum = 0.0;
@@ -2188,7 +2200,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         const float direct = RadiancePeak(sunColor) * sunIntensity * saturate(dot(n, sunDirection));
         float3 direction = sunDirection;
         if (flags & FlagLightingHistory)
-            direction = normalize(direction + LightDisk(direction, shadowState) * 0.00465);
+            direction = normalize(direction + LightDisk(direction, shadowState) * (0.00465 + 0.005 * gridOrigin.z));
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
         if (!blocked && dot(n, direction) > 0.0)
             blocked = TraceShadowCaster(origin, direction, min(120.0, maxRayDistance), true, building);
@@ -2233,7 +2245,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             {
                 const float range = saturate(hit.t / max(0.1, screenGIRayLength));
                 const float coverage = 1.0 - smoothstep(0.75 * screenGIRange, screenGIRange, dot(worldToClip[3].xyz, relativePos));
-                bounce *= 1.0 - coverage * confidence * (1.0 - range * range);
+                bounce *= 1.0 - coverage * saturate(gridOrigin.w) * confidence * (1.0 - range * range);
             }
             indirect = LimitRadiance(bounce, 1.5) * (0.32 / (1.0 + 0.08 * hit.t * hit.t));
         }
@@ -2249,7 +2261,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     {
         const float3 probes = ProbeLight(eye + relativePos, n);
         // Keep short-range path detail when the per-pixel integrator is also enabled.
-        const float gain = (flags & (FlagDiffuseGI | FlagScreenGI)) ? 0.08 : 0.24;
+        const float screenWeight = (flags & FlagScreenGI) ? saturate(gridOrigin.w) : 0.0;
+        const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);
         indirect += probes * gain;
     }
     const float4 result = float4(indirect, min(occlusion, 0.65)) * fade;

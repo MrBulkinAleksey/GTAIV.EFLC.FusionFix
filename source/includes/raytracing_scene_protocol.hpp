@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 17;
+    constexpr uint32_t Version = 18;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -178,6 +178,8 @@ namespace RayTracingSceneProtocol
         float ScreenGIRayLength;
         float EffectPressure;
         float FogDensity;
+        float CloudCover;
+        float ScreenGIIntensity;
         Light Lights[MaxLights];
     };
 
@@ -217,6 +219,7 @@ namespace RayTracingSceneProtocol
     static_assert(sizeof(TextureRecord) == 16);
     static_assert(sizeof(Instance) == 80);
     static_assert(sizeof(Light) == 64);
+    static_assert(offsetof(FrameData, Lights) == 368);
     static_assert(sizeof(MeshResult) == 16);
     static_assert(offsetof(Shared, Frame) % 8 == 0);
     static_assert(offsetof(Shared, Instances) % 8 == 0);

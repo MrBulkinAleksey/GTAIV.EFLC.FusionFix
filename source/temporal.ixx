@@ -2355,6 +2355,8 @@ public:
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
             rtInput.EffectPressure = RenderScale::EffectPressure();
             rtInput.FogDensity = rtTargets.FogDensity;
+            rtInput.CloudCover = rtTargets.CloudCover;
+            rtInput.ScreenGIIntensity = rtTargets.ScreenGIIntensity;
             if (frame.EnhancedInputs)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::EnhancedInputs;
             if (rtTargets.FastChecker)

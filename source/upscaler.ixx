@@ -60,7 +60,7 @@ export namespace Upscaler
     struct RayTracingTargets
     {
         uint32_t FeatureFlags = 0;
-        float ScreenGIRange = 0, ScreenGIRayLength = 0, FogDensity = 0;
+        float ScreenGIRange = 0, ScreenGIRayLength = 0, FogDensity = 0, CloudCover = 0, ScreenGIIntensity = 0;
         IDirect3DTexture9* Diffuse = nullptr;
         IDirect3DTexture9* Normal = nullptr;
         IDirect3DTexture9* Specular = nullptr;

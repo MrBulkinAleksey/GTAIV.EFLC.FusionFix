@@ -392,6 +392,16 @@ constexpr float kAerialDebugScale = 25.0f;
 constexpr float kRayleighHeightM = 600.0f, kMieHeightM = 1200.0f;
 constexpr float kLog2e = 1.44269504f;
 
+// Luminance-weighted sea-level extinction already applied to the opaque scene.
+export float AerialExtinction()
+{
+    const auto& R = PostFxResources;
+    if (R.fAerialLastStrength <= 0.0f) return 0.0f;
+    const int level = std::clamp(R.AerialPerspectiveLevel(), 1, int(std::size(kAerialScale)));
+    const float rayleigh = 0.2126f * 0.005802f + 0.7152f * 0.013558f + 0.0722f * 0.0331f;
+    return R.fAerialLastStrength * kAerialScale[level - 1] * (rayleigh + 0.004440f * R.fAerialLastHaze) / 1000.0f;
+}
+
 static void SetAerialConstants(IDirect3DDevice9* pDevice, const float (&values)[12])
 {
     pDevice->SetPixelShaderConstantF(kAerialRegister, values, 3);
