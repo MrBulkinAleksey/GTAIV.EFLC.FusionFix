@@ -1332,8 +1332,12 @@ float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
 
     float4 r = HitColour(TraceHit(C, n, 1.0, 0.0), fWaterBlur);
 
+    // DXR fills by SSR confidence, independent of how reflective the water is.
+    // Match TraceWater's Fresnel response when replacing the original reflection.
     guide.a = saturate(r.a * fWaterIntensity);
-    return float4(r.rgb, saturate(r.a * fWaterIntensity));
+    float cosine = saturate(dot(-normalize(C), n));
+    float fresnel = 0.0204 + 0.9796 * pow(1.0 - cosine, 5.0);
+    return float4(r.rgb, guide.a * fresnel);
 }
 
 float4 SSRWater_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
@@ -1342,13 +1346,13 @@ float4 SSRWater_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return WaterSample(uv, vPos, true, ignored);
 }
 
-// ONE + ONE blending keeps the scene's original alpha and adds the guide to
-// a cleared second target. Both outputs use the same wave and rain samples.
+// ONE / INVSRCALPHA blends premultiplied scene colour and writes the guide
+// unchanged over a cleared second target. Scene alpha writes are masked out.
 void WaterCapture_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS,
                      out float4 scene : COLOR0, out float4 guide : COLOR1)
 {
     float4 r = WaterSample(uv, vPos, true, guide);
-    scene = float4(r.rgb * r.a, 0.0);
+    scene = float4(r.rgb * r.a, r.a);
 }
 
 void WaterGuide_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS,

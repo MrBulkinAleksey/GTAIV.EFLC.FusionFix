@@ -9,6 +9,7 @@ module;
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <limits>
 #include <random>
 #include <regex>
 #include <array>
@@ -52,6 +53,44 @@ using namespace PostFxPass;
 
 // SSR on the water, its mask and the rain's rings on it.
 
+// Water drawn at a local elevation (e.g. the park lake) need not be at the
+// global ocean level. Query the gameplay world on the game thread, without
+// waves: the reflection shader already applies the wave texture to the normal.
+static constexpr float kUnknownWaterLevel = std::numeric_limits<float>::quiet_NaN();
+static std::atomic<float> localWaterLevel{ kUnknownWaterLevel };
+
+export void UpdateReflectionWaterLevel()
+{
+    if (!CTimer::ms_bScriptPause || *CTimer::ms_bScriptPause)
+        return;
+
+    auto sample = [](const float (&point)[3], float& height)
+    {
+        height = kUnknownWaterLevel;
+        return Natives::GetWaterHeightNoWaves(point[0], point[1], point[2], &height) && std::isfinite(height);
+    };
+    float height = kUnknownWaterLevel;
+    float eye[3]{}, player[3]{};
+    const bool haveEye = GameCamera::Position(eye);
+    bool found = haveEye && sample(eye, height);
+    if (!found && CPlayer::getLocalPlayerPed && CEntity::GetPosition(CPlayer::getLocalPlayerPed(), player))
+    {
+        found = sample(player, height);
+        // From a bank or a pier both points may be dry. Probe just beyond the player.
+        if (!found && haveEye)
+        {
+            const float dx = player[0] - eye[0], dy = player[1] - eye[1];
+            const float distance = std::sqrt(dx * dx + dy * dy);
+            if (distance > 0.1f && distance < 30.0f)
+            {
+                const float ahead[3] = { player[0] + dx * (6.0f / distance), player[1] + dy * (6.0f / distance), player[2] };
+                found = sample(ahead, height);
+            }
+        }
+    }
+    localWaterLevel.store(found ? height : kUnknownWaterLevel, std::memory_order_relaxed);
+}
+
 static constexpr RenderStateValue kWaterSSRRenderStates[] =
 {
     { D3DRS_ZENABLE,          FALSE },
@@ -65,8 +104,8 @@ static constexpr RenderStateValue kWaterSSRRenderStates[] =
     { D3DRS_SEPARATEALPHABLENDENABLE, FALSE },
     { D3DRS_BLENDOP,          D3DBLENDOP_ADD },
     { D3DRS_SRCBLEND,         D3DBLEND_SRCALPHA },
-    { D3DRS_DESTBLEND,        D3DBLEND_ONE },
-    // Additive and RGB only, so a miss adds nothing and the scene alpha is untouched.
+    { D3DRS_DESTBLEND,        D3DBLEND_INVSRCALPHA },
+    // A dark hit must be able to replace a bright sky reflection. Leave scene alpha untouched.
     { D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE },
 };
 
@@ -171,7 +210,11 @@ export void RenderWaterReflections()
 
     const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;
 
-    float waterLevel = (R.pWaterLevel ? *R.pWaterLevel : 0.0f) + R.fSSRWaterLevelOffset;
+    const float localLevel = localWaterLevel.load(std::memory_order_relaxed);
+    R.usedLocalWaterLevel = std::isfinite(localLevel);
+    const float planeLevel = R.usedLocalWaterLevel ? localLevel : (R.pWaterLevel ? *R.pWaterLevel : 0.0f);
+    const float waterLevel = planeLevel + R.fSSRWaterLevelOffset;
+    R.lastWaterPlane = waterLevel;
 
     if (viewInv.m[3][2] <= waterLevel)
         return;

@@ -2063,8 +2063,8 @@ private:
                         R.nWaterSsrSurface < 0 ? "not drawn" : R.nWaterSsrSurface ? "had the wave texture" : "had no wave texture (flat, no rings)");
                 R.nWaterRingDraws = 0;
                 log.Component("RTWater");
-                log.Printf("DXR water modes 0x%X, guide captures %u, skipped or failed captures %u since the last log\n",
-                    R.RTWaterFlags(), R.waterGuideCaptures, R.waterGuideFailures);
+                log.Printf("DXR water modes 0x%X, last plane %.3f (%s), guide captures %u, skipped or failed captures %u since the last log\n",
+                    R.RTWaterFlags(), R.lastWaterPlane, R.usedLocalWaterLevel ? "local" : "global", R.waterGuideCaptures, R.waterGuideFailures);
                 R.waterGuideCaptures = R.waterGuideFailures = 0;
                 log.Component("WetGround");
                 log.Printf("wet ground: %s; effect %s (hr 0x%08lX); wetness %.3f, rain %.3f, materials 0x%02X, debug %d\n",
@@ -3510,6 +3510,8 @@ public:
                     InstallPedSkinHooks();
                     CRenderPhaseDeferredLighting_LightsToScreen::OnBuildRenderList() += []()
                     {
+                        if (PostFxResources.SSREnabled() || PostFxResources.RTWaterFlags())
+                            UpdateReflectionWaterLevel();
                         PostFxResources.bInteriorScene = Natives::IsInteriorScene();
                         PostFxResources.bPlayerInCar = CPlayer::findPlayerCar && CPlayer::findPlayerCar() != 0;
                         auto cb = new T_CB_Generic_NoArgs(BindSSRTexture);

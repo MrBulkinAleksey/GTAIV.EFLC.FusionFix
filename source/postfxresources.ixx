@@ -1313,10 +1313,11 @@ public:
     // The film reflects at a third of the puddles' weight, less where its gloss is low (grass).
     float fSSRWetGround = 1.5f;
     float fSSRWaterIntensity = 1.0f;
-    // CWater::Render loads this as the Z of every flat water vertex, so it is the real
-    // surface height rather than an assumed sea level.
+    // Global water plane for views without a local water sample.
     const float* pWaterLevel = nullptr;
     float fSSRWaterLevelOffset = 0.0f;
+    float lastWaterPlane = 0.0f;
+    bool usedLocalWaterLevel = false;
     float fSSRWaterBlur = 3.0f;
     float fSSRWaterNormalStrength = 1.0f;
     int nAmbientOcclusionSamples = 9;
