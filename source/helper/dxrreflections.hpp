@@ -47,11 +47,13 @@ namespace DxrReflections
         uint32_t lightCount;
         float storefrontRange;
         float nightEmission;
-        uint32_t reserved;
+        float glassRoughness;
         Protocol::Light lights[Protocol::MaxLights];
+        float gridOrigin[4];
+        uint32_t masks[256][8];
     };
     static_assert(offsetof(Constants, lights) == 336);
-    static_assert(sizeof(Constants) == 336 + Protocol::MaxLights * 64);
+    static_assert(sizeof(Constants) == 336 + Protocol::MaxLights * 64 + 16 + 8192);
 
     template <UINT FrameSlots>
     class Pass
@@ -106,6 +108,8 @@ namespace DxrReflections
                 {
                     const auto start = GetTickCount64();
                     CreateSizeDependent(width, height);
+                    log("DXR reflection buffers MiB (estimated): guide/history %.1f, radiance cache %.1f",
+                        double(width) * height * 40 / 1048576.0, double(RadianceWidth) * RadianceHeight * 4 / 1048576.0);
                     log("DXR reflection targets %ux%u allocated in %llu ms", width, height, GetTickCount64() - start);
                 }
 
@@ -184,6 +188,29 @@ namespace DxrReflections
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 cb.storefrontRange = Protocol::StorefrontRange;
                 cb.nightEmission = frame->NightEmission;
+                cb.glassRoughness = frame->GlassRoughness;
+                // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
+                for (int axis = 0; axis < 2; ++axis)
+                {
+                    const float w = cb.clipToWorld[3][2];
+                    const float eye = std::abs(w) > 1e-8f ? cb.clipToWorld[axis][2] / w : 0.0f;
+                    cb.gridOrigin[axis] = std::floor(eye / 24.0f) * 24.0f - 192.0f;
+                }
+                for (uint32_t i = 0; i < cb.lightCount; ++i)
+                {
+                    const auto& l = frame->Lights[i];
+                    const float r = l.InverseRadius > 0.0f ? 1.0f / l.InverseRadius : 1e20f;
+                    auto cell = [&](int axis, float delta)
+                    {
+                        const float v = (l.Position[axis] + delta - cb.gridOrigin[axis]) / 24.0f;
+                        return int(std::clamp(std::floor(v), -1.0f, 16.0f));
+                    };
+                    const int x0 = (std::max)(0, cell(0, -r)), x1 = (std::min)(15, cell(0, r));
+                    const int y0 = (std::max)(0, cell(1, -r)), y1 = (std::min)(15, cell(1, r));
+                    for (int y = y0; y <= y1; ++y)
+                        for (int x = x0; x <= x1; ++x)
+                            cb.masks[y * 16 + x][i / 32] |= 1u << (i % 32);
+                }
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
@@ -551,7 +578,7 @@ namespace DxrReflections
                 device->CreateShaderResourceView(res, &desc, CpuHandle(slot));
             };
             makeRawSrv(5, scene.SurfaceNormals(), scene.SurfaceNormalWords());
-            makeRawSrv(6, scene.InstanceMetaBuffer(), scene.PlacedInstances() * 4);
+            makeRawSrv(6, scene.InstanceMetaBuffer(), scene.PlacedInstances() * 8);
             makeRawSrv(7, scene.SurfaceUvs(), scene.SurfaceUvWords());
             makeRawSrv(8, scene.TexturePool(), scene.TexturePoolWords());
             makeTexSrv(9, ssr, DXGI_FORMAT_R16G16B16A16_FLOAT);

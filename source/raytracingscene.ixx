@@ -60,6 +60,7 @@ namespace
         std::vector<SkinVertex> skin; // empty if unskinned
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
+        uintptr_t normalTexture = 0, specTexture = 0;
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
         bool cutout = false;
         bool decal = false;
@@ -672,30 +673,13 @@ namespace
         return PublishTextureTier(key, width, height, false, serial, now, budget, bytes);
     }
 
-    bool LooksNonDiffuseName(const char* name)
+    void FindMaterialTextures(uintptr_t shader, Mesh& mesh)
     {
-        if (!name || !name[0])
-            return false;
-        std::string lower;
-        lower.reserve(64);
-        for (size_t i = 0; i < 64 && name[i]; ++i)
-            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(name[i]))));
-        return lower.find("_n.") != std::string::npos || lower.find("_s.") != std::string::npos ||
-            lower.find("_norm") != std::string::npos || lower.find("normal") != std::string::npos ||
-            lower.find("_spec") != std::string::npos || lower.find("bump") != std::string::npos ||
-            lower.find("envmap") != std::string::npos || lower.find("reflect") != std::string::npos;
-    }
-
-    uintptr_t FindDiffuseTexture(uintptr_t shader)
-    {
-        if (!shader)
-            return 0;
         const auto params = Read<uintptr_t>(shader + 0x14);
         const auto count = Read<uint8_t>(shader + 0x1c);
         const auto types = Read<uintptr_t>(shader + 0x24);
         if (!params || !types || !count || count > 32)
-            return 0;
-        uintptr_t fallback = 0;
+            return;
         for (uint8_t i = 0; i < count; ++i)
         {
             if (Read<uint8_t>(types + i) != 0)
@@ -703,21 +687,26 @@ namespace
             const auto tex = Read<uintptr_t>(params + i * sizeof(uintptr_t));
             if (!tex)
                 continue;
-            if (!fallback)
-                fallback = tex;
+            const auto resolved = ResolveGrcTexture(tex);
+            if (!resolved) continue;
             char name[64]{};
             const auto namePtr = Read<uintptr_t>(tex + 0x14);
+            std::string lower;
             if (namePtr && Copy(name, namePtr, sizeof(name) - 1))
+                for (const unsigned char c : std::string(name))
+                    lower.push_back(static_cast<char>(std::tolower(c)));
+            const auto has = [&](const char* tag) { return lower.find(tag) != std::string::npos; };
+            if (has("_norm") || has("normal") || has("bump") || has("_n.") || lower.ends_with("_n"))
             {
-                if (!LooksNonDiffuseName(name))
-                    return tex;
+                if (!mesh.normalTexture) mesh.normalTexture = resolved;
             }
-            else
+            else if (has("_spec") || has("_s.") || lower.ends_with("_s"))
             {
-                return tex;
+                if (!mesh.specTexture) mesh.specTexture = resolved;
             }
+            else if (!mesh.grcTexture && !has("envmap") && !has("reflect"))
+                mesh.grcTexture = resolved;
         }
-        return fallback;
     }
 
     struct Placement
@@ -1204,8 +1193,7 @@ namespace
         mesh->albedoRgb8 = 0x00787878u;
         if (source.uvType && source.shader)
         {
-            if (const auto diffuseTex = FindDiffuseTexture(source.shader))
-                mesh->grcTexture = ResolveGrcTexture(diffuseTex);
+            FindMaterialTextures(source.shader, *mesh);
         }
         mesh->cutout = source.cutout;
         mesh->decal = source.decal;
@@ -2763,6 +2751,7 @@ namespace
                     const bool hasColors = mesh.colors.size() == posVec.size() && !mesh.colors.empty();
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
                         (hasColors ? Protocol::GeometryFlags::HasColors : 0u) |
+                        (mesh.normalTexture && !isDynamic && !mesh.storefront && !mesh.emissive ? Protocol::GeometryFlags::Tangents : 0u) |
                         (mesh.emissive ? Protocol::GeometryFlags::Emissive : 0u) |
                         (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
                         (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u) |
@@ -2830,6 +2819,14 @@ namespace
                     (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
+                out.MaterialSlots = 0;
+                if (diffuseSlot && !mesh.emissive && instance.detailedTexture)
+                {
+                    if (!isDynamic && mesh.normalTexture)
+                        out.MaterialSlots = PublishTexture(mesh.normalTexture, false, serial, now, decodeBudget, texBytes);
+                    if (mesh.specTexture)
+                        out.MaterialSlots |= PublishTexture(mesh.specTexture, false, serial, now, decodeBudget, texBytes) << 16;
+                }
                 out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : 0;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }

@@ -2352,6 +2352,7 @@ public:
             rtInput.AmbientScale = 1.0f;
             rtInput.GlossCutoff = rtTargets.GlossCutoff;
             rtInput.Wetness = rtTargets.Wetness;
+            rtInput.GlassRoughness = rtTargets.GlassRoughness;
             rtInput.FullRoughness = rtTargets.FullRoughness;
             rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, 200.0f);
             rtInput.NearClip = CurrentCamera.Near;

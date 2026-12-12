@@ -70,6 +70,7 @@ export namespace Upscaler
         float AmbientColor[3]{ 0.14f, 0.15f, 0.17f };
         float GlossCutoff = 0.05f;
         float Wetness = 0.0f;
+        float GlassRoughness = 0.12f;
         float FullRoughness = 0.45f;
         float SceneRadius = 200.0f;
         bool Enabled = false;

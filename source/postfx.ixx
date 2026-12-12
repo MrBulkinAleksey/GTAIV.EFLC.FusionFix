@@ -736,6 +736,7 @@ private:
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.FastChecker = R.bRTReflectionsFast;
+                out.GlassRoughness = R.fRTGlassRoughness;
                 out.FullRoughness = R.fRTReflectionsFullRoughness;
                 out.SceneRadius = R.fRTReflectionsRadius;
                 out.GlossCutoff = R.fSSRGlossCutoff;

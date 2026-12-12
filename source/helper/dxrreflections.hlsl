@@ -48,8 +48,10 @@ cbuffer Constants : register(b0)
     uint lightCount;
     float storefrontRange;
     float nightEmission;
-    uint reserved;
+    float glassRoughness;
     LocalLight lights[256];
+    float4 gridOrigin;
+    uint4 lightMasks[512]; // 16 x 16 cells, eight 32-bit words each
 };
 
 static const uint FlagFastChecker = 2u;
@@ -257,6 +259,8 @@ struct HitInfo
     float3 worldNormal;
     float3 albedo;
     uint slot;
+    float specular;
+    float roughness;
     bool frontFace;
     bool hasTexture;
     bool dynamic;
@@ -311,12 +315,12 @@ float SampleTextureAlpha(uint slot, float2 uv)
 
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
 {
-    const uint4 meta = instanceMeta.Load4(instanceId * 16u);
+    const uint4 meta = instanceMeta.Load4(instanceId * 32u);
     const uint diffuseSlot = meta.z;
     if (diffuseSlot == 0u)
         return true;
-    const uint triIndex = meta.x + primitiveId;
-    const uint3 packedUv = surfaceUvs.Load3(triIndex * 24u);
+    const uint baseUV = instanceMeta.Load(instanceId * 32u + 16u);
+    const uint3 packedUv = surfaceUvs.Load3(baseUV * 4u + primitiveId * 12u);
     const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
         UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
     return SampleTextureAlpha(diffuseSlot, uv) >= 0.45;
@@ -347,18 +351,19 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
-        const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * 16u);
+        const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * 32u);
         if (meta.z == 0u)
             continue;
         const uint materialFlags = meta.y >> 24;
         const float strength = asfloat(meta.w) * ((materialFlags & 128u) != 0u ? nightEmission : 1.0);
         if (strength <= 0.0)
             continue;
-        const uint tri = meta.x + query.CandidatePrimitiveIndex();
+        const uint2 offsets = instanceMeta.Load2(query.CandidateInstanceID() * 32u + 16u);
+        const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        const uint3 uv = surfaceUvs.Load3(tri * 24u);
-        const uint3 color = surfaceUvs.Load3(tri * 24u + 12u);
+        const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
+        const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
         const float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
         const float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
         const float alpha = SampleTextureAlpha(meta.z, coord) * vertex.a;
@@ -427,19 +432,45 @@ bool TraceNearest(RayDesc ray, uint rayFlags, out HitInfo info)
     info.frontFace = query.CommittedTriangleFrontFace();
     const uint instanceId = query.CommittedInstanceID();
     const uint primitiveId = query.CommittedPrimitiveIndex();
-    const uint4 meta = instanceMeta.Load4(instanceId * 16u);
+    const uint4 meta = instanceMeta.Load4(instanceId * 32u);
     const uint triIndex = meta.x + primitiveId;
     info.worldNormal = TriangleNormal(triIndex, query.CommittedObjectToWorld3x4(), ray.Direction);
 
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
+    info.specular = 0.04;
+    info.roughness = 0.45;
     if (diffuseSlot != 0u)
     {
-        const uint3 packedUv = surfaceUvs.Load3(triIndex * 24u);
+        const uint4 material = instanceMeta.Load4(instanceId * 32u + 16u);
+        const uint3 packedUv = surfaceUvs.Load3(material.x * 4u + primitiveId * 12u);
         const float2 bary = query.CommittedTriangleBarycentrics();
         const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
             UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
+        const uint normalSlot = material.w & 65535u;
+        const uint specSlot = material.w >> 16;
+        if (normalSlot && material.z)
+        {
+            const uint2 axes = surfaceUvs.Load2(material.z * 4u + primitiveId * 8u);
+            const float3x3 rotation = (float3x3)query.CommittedObjectToWorld3x4();
+            const float3 tangent = mul(rotation, UnpackOctUint(axes.x));
+            const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
+            const float2 xy = SampleTexturePool(normalSlot, uv).rg * 2.0 - 1.0;
+            const float3 n = info.worldNormal;
+            if (abs(dot(cross(tangent, bitangent), n)) > 0.01)
+            {
+                const float3 t = normalize(tangent - n * dot(tangent, n));
+                const float3 b = cross(n, t) * sign(dot(cross(n, t), bitangent));
+                info.worldNormal = normalize(n * max(0.35, sqrt(saturate(1.0 - dot(xy, xy)))) + (t * xy.x + b * xy.y) * 0.65);
+            }
+        }
+        if (specSlot)
+        {
+            const float2 spec = SampleTexturePool(specSlot, uv).rg;
+            info.specular = lerp(0.015, 0.15, spec.r);
+            info.roughness = lerp(0.75, 0.18, spec.g);
+        }
         float3 tex = SampleTexturePool(diffuseSlot, uv);
         if (isVehicle && albedoRgb != 0u)
         {
@@ -563,8 +594,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
-    const float3 f0 = float3(0.04, 0.04, 0.04);
-    const float hitRoughness = 0.45;
+    const float3 f0 = hit.specular.xxx;
+    const float hitRoughness = hit.roughness;
 
     // Ambient hemisphere matching GTA IV's deferred_lighting (c37 gLightAmbient0)
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
@@ -593,9 +624,23 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     float chosenAtten = 0.0;
     uint chosen = 0xffffffffu;
 
+    const int2 cell = int2(floor((worldPos.xy - gridOrigin.xy) / 24.0));
+    const bool inGrid = all(cell >= 0) && all(cell < 16);
+    const uint cellBase = uint(clamp(cell.y, 0, 15) * 16 + clamp(cell.x, 0, 15)) * 2u;
+    uint remaining = 0u;
+    uint word = 0u;
     [loop]
-    for (uint i = 0; i < lightCount; ++i)
+    while (remaining != 0u || word * 32u < lightCount)
     {
+        if (remaining == 0u)
+        {
+            remaining = inGrid ? lightMasks[cellBase + (word >> 2)][word & 3u] : 0xffffffffu;
+            ++word;
+            if (remaining == 0u) continue;
+        }
+        const uint i = (word - 1u) * 32u + firstbitlow(remaining);
+        remaining &= remaining - 1u;
+        if (i >= lightCount) break;
         const LocalLight light = lights[i];
         const float3 toLight = light.position - worldPos;
         const float distSq = dot(toLight, toLight);
@@ -731,11 +776,14 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
     {
         const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
         confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, 0.06, edge);
-        light = max(glassSceneColor[pixel].rgb, 0.0);
-        return true;
+        if (spread <= 0.0)
+        {
+            light = max(glassSceneColor[pixel].rgb, 0.0);
+            return true;
+        }
     }
 
-    confidence = 1.0;
+    else confidence = smoothstep(0.0, 0.04, 1.0 - max(abs(ndc.x), abs(ndc.y))) * (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch));
     // The pre-fog scene is the same colour source SSR stored for this frame. Fall back to the upscaler input only
     // when the optional pre-fog copy is unavailable.
     const bool hasPreFog = (flags & FlagHasGlassSceneColor) != 0u;
@@ -770,8 +818,8 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
     float confidence;
     if (ScreenLightAt(hitPos, eye, spread, storefront, screenLight, confidence))
     {
-        if (storefront && confidence < 1.0)
-            return lerp(RebuiltLight(hit, hitPos, viewDir, true), screenLight, confidence);
+        if (confidence < 1.0)
+            return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), screenLight, confidence);
         // Only cache static untextured geometry so moving cars/peds never bake onto walls
         // and textured hits stay crisp at full texture resolution instead of 0.5 m blocks.
         if (!storefront && !hit.dynamic && !hit.hasTexture)
@@ -844,7 +892,7 @@ float4 TraceStorefrontPixel(float2 samplePosition)
 
     const float3 position = eye + viewRay.Direction * receiver.CommittedRayT();
     const float depthGlass = dot(worldToClip[3], float4(position, 1.0));
-    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * 16u) + receiver.CommittedPrimitiveIndex();
+    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * 32u) + receiver.CommittedPrimitiveIndex();
     const float3 normal = TriangleNormal(triangleIndex, receiver.CommittedObjectToWorld3x4(), viewRay.Direction);
     RayDesc reflected;
     reflected.Origin = position + normal * 0.03;
@@ -858,7 +906,7 @@ float4 TraceStorefrontPixel(float2 samplePosition)
     if (solid)
     {
         const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
-        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, 0.0, true);
+        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true);
     }
     float emissionDistance;
     const float4 emission = TraceEmissive(reflected, solid ? hit.t : reflected.TMax, emissionDistance);
@@ -962,6 +1010,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const float3 shading = ReflectionNormal(pixel, normal);
     const float3 reflDir = reflect(forward, shading);
     float hitDist = -1.0;
+    bool movingHit = false;
     float3 radiance = 0.0;
 
     if (dot(reflDir, shading) > 0.0)
@@ -974,6 +1023,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         HitInfo hit;
         if (TraceNearest(ray, RAY_FLAG_NONE, hit))
         {
+            movingHit = hit.dynamic;
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t;
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false);
@@ -999,7 +1049,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
 
     outputReflection[id.xy] = float4(radiance, viewDepth);
-    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, rough);
+    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, movingHit ? -rough : rough);
 }
 
 void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
@@ -1014,6 +1064,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
     float3 sum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0;
     float2 normal = 0.0;
+    bool dynamicTap = false;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -1022,11 +1073,12 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
         if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
-        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(guide.w - rough) > 0.12 || !all(isfinite(value))) continue;
+        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(abs(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
         if (total == 0.0) normal = guide.xy;
         total += 1.0;
         if (guide.z > 0.0)
         {
+            dynamicTap = dynamicTap || guide.w < 0.0;
             sum += value.rgb;
             hitSum += guide.z;
             hitWeight += 1.0;
@@ -1035,7 +1087,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
     outputReflection[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
-    reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0, rough);
+    reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0, dynamicTap ? -rough : rough);
 }
 
 [numthreads(8, 8, 1)]
@@ -1068,6 +1120,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     float3 sum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0, best = 0.0;
     float2 normal = 0.0;
+    bool dynamicTap = false;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -1078,7 +1131,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         if (weight <= 0.0 || any(tap >= int2(renderSize))) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
-        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(guide.w - rough) > 0.12 || !all(isfinite(value))) continue;
+        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(abs(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
         total += weight;
         if (weight > best)
         {
@@ -1087,6 +1140,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         }
         if (guide.z > 0.0)
         {
+            dynamicTap = dynamicTap || guide.w < 0.0;
             sum += value.rgb * weight;
             hitSum += guide.z * weight;
             hitWeight += weight;
@@ -1095,7 +1149,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
     outputReflection[id.xy] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
-    reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1.0, rough);
+    reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1.0, dynamicTap ? -rough : rough);
 }
 
 float3 LimitRadiance(float3 c, float limit)
@@ -1110,7 +1164,9 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= renderSize)) return;
     const uint2 coord = id.xy;
     const float4 current = outputReflection[coord];
-    const float4 guide = reflectionGuide[coord];
+    float4 guide = reflectionGuide[coord];
+    const bool movingHit = guide.w < 0.0;
+    guide.w = abs(guide.w);
 
     float4 color = 0.0;
     float4 geometry = 0.0;
@@ -1152,7 +1208,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                     if (old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
                         dot(normal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
-                    if (guide.w < 0.2)
+                    if (movingHit || guide.w < 0.2)
                     {
                         if (currentHit && oldHit)
                         {
@@ -1179,6 +1235,8 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                     blend = lerp(blend, 0.92, motionFactor);
                     if (IsCheckerSkipped(coord, guide.w))
                         blend *= lerp(0.5, 0.85, motionFactor);
+                    // Dynamic hits do not follow the receiver's transform. Limit trails from cars and pedestrians.
+                    if (movingHit) blend = max(blend, 0.88);
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);
@@ -1263,7 +1321,9 @@ void Filter(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    const float4 guide = reflectionGuide[coord];
+    float4 guide = reflectionGuide[coord];
+    const bool movingHit = guide.w < 0.0;
+    guide.w = abs(guide.w);
     const float3 normal = UnpackOctNormal(guide.xy);
     const float spread = 0.5 + 0.75 * guide.w;
     const float tolerance = max(0.08, 0.02 * depthC);
@@ -1271,7 +1331,7 @@ void Filter(uint3 id : SV_DispatchThreadID)
     float weight = 1.0;
 
     [branch]
-    if (guide.w >= 0.25)
+    if (!movingHit && guide.w >= 0.25)
     {
         [unroll]
         for (int y = -2; y <= 2; ++y)
@@ -1286,7 +1346,7 @@ void Filter(uint3 id : SV_DispatchThreadID)
                 const float depthT = parity == 0u ? reflectionGeometryB[tap].z : reflectionGeometryA[tap].z;
                 if (value.a <= 0.08 || depthT <= 0.0 || abs(depthT - depthC) > tolerance) continue;
                 const float4 other = reflectionGuide[tap];
-                if (abs(other.w - guide.w) > 0.12 || dot(normal, UnpackOctNormal(other.xy)) < 0.9) continue;
+                if (abs(abs(other.w) - guide.w) > 0.12 || dot(normal, UnpackOctNormal(other.xy)) < 0.9) continue;
                 const float w = exp(-(float(x * x + y * y)) / (2.0 * spread * spread));
                 sum += value.rgb * w;
                 weight += w;

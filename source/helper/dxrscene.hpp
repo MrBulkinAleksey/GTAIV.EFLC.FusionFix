@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <map>
+#include <iterator>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
@@ -23,12 +25,13 @@ namespace DxrScene
 
     struct InstanceMeta
     {
-        uint32_t triangleOffset; // index into surfaceNormals (1 uint32/tri) and surfaceUvs (6 uint32/tri)
+        uint32_t triangleOffset; // word offset of packed normals
         uint32_t albedoAndFlags; // low 24 bits: 0xBBGGRR average tint, high 8 bits: Protocol::InstanceFlags
         uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
         uint32_t meshSlot;       // stable mesh hash, or emissive multiplier as float bits
+        uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
     };
-    static_assert(sizeof(InstanceMeta) == 16);
+    static_assert(sizeof(InstanceMeta) == 32);
 
     class Scene
     {
@@ -87,6 +90,7 @@ namespace DxrScene
                 sceneEpoch = shared->Frame.SceneEpoch;
                 const auto buildStart = firstBuild ? GetTickCount64() : 0;
                 const auto built = Build();
+                ReportMemory(log);
                 if (firstBuild)
                     log("DXR scene startup CPU: allocate scene resources %llu ms, prepare and submit first build %llu ms (%u new meshes, %u KiB geometry, %u KiB textures)",
                         buildStart - initStart, GetTickCount64() - buildStart, built, shared->GeometryBytes / 1024, shared->TextureBytes / 1024);
@@ -111,8 +115,7 @@ namespace DxrScene
         bool HasTop() const
         {
             return shared && shared->Result == Protocol::Status::Ready &&
-                top != nullptr && placedInstances > 0 && normalBuffer != nullptr &&
-                uvBuffer != nullptr && metaBuffer != nullptr && texturePool != nullptr;
+                top != nullptr && placedInstances > 0 && normalBuffer != nullptr && metaBuffer != nullptr && texturePool != nullptr;
         }
         bool Unavailable() const
         {
@@ -126,8 +129,8 @@ namespace DxrScene
         ID3D12Resource* Top() const { return top.Get(); }
         ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
         uint32_t SurfaceNormalWords() const { return normalWords; }
-        ID3D12Resource* SurfaceUvs() const { return uvBuffer.Get(); }
-        uint32_t SurfaceUvWords() const { return normalWords * 6; }
+        ID3D12Resource* SurfaceUvs() const { return normalBuffer.Get(); }
+        uint32_t SurfaceUvWords() const { return normalWords; }
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
         uint32_t PlacedInstances() const { return placedInstances; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
@@ -145,7 +148,9 @@ namespace DxrScene
             ComPtr<ID3D12Resource> result;
             uint64_t bytes;
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
-            std::vector<uint32_t> uvs;     // 3 packed half2 UVs and 3 packed RGBA8 colors per triangle
+            std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
+            bool colors = false, tangents = false;
+            uint32_t Words() const { return static_cast<uint32_t>(normals.size() + uvs.size()); }
             uint32_t triangleOffset = 0;
             bool dynamic = false;
             bool cutout = false;
@@ -185,7 +190,7 @@ namespace DxrScene
         uint32_t texturePoolBytes = 0;
         std::vector<ComPtr<ID3D12Resource>> staging;
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
-        ComPtr<ID3D12Resource> normalBuffer, uvBuffer, metaBuffer, texturePool;
+        ComPtr<ID3D12Resource> normalBuffer, metaBuffer, texturePool;
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
         uint64_t normalCapacityBytes = 0;
         uint64_t dynamicUploadCapacity = 0;
@@ -416,7 +421,9 @@ namespace DxrScene
                 (hasUvs ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0)) : nullptr;
             const uint32_t triCount = mesh.Indices / 3;
             std::vector<uint32_t> normals(triCount);
-            std::vector<uint32_t> uvs(size_t(triCount) * 6, 0u);
+            const bool tangents = hasUvs && !dynamic && (mesh.Flags & Protocol::GeometryFlags::Tangents);
+            const uint32_t tangentBase = triCount * (hasColors ? 6u : 3u);
+            std::vector<uint32_t> uvs(tangentBase + (tangents ? triCount * 2u : 0u), 0u);
             for (uint32_t t = 0; t < triCount; ++t)
             {
                 const uint32_t i0 = idx[t * 3 + 0];
@@ -432,13 +439,33 @@ namespace DxrScene
                     normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
                     if (vertUvs)
                     {
-                        uvs[t * 6 + 0] = vertUvs[i0];
-                        uvs[t * 6 + 1] = vertUvs[i1];
-                        uvs[t * 6 + 2] = vertUvs[i2];
+                        uvs[t * 3 + 0] = vertUvs[i0];
+                        uvs[t * 3 + 1] = vertUvs[i1];
+                        uvs[t * 3 + 2] = vertUvs[i2];
                     }
-                    uvs[t * 6 + 3] = vertColors ? vertColors[i0] : 0xffffffffu;
-                    uvs[t * 6 + 4] = vertColors ? vertColors[i1] : 0xffffffffu;
-                    uvs[t * 6 + 5] = vertColors ? vertColors[i2] : 0xffffffffu;
+                    if (vertColors)
+                    {
+                        const auto c = (triCount + t) * 3u;
+                        uvs[c] = vertColors[i0];
+                        uvs[c + 1] = vertColors[i1];
+                        uvs[c + 2] = vertColors[i2];
+                    }
+                    if (tangents)
+                    {
+                        const auto halfValue = [](uint32_t bits)
+                        {
+                            const int exponent = (bits >> 10) & 31;
+                            const float m = float(bits & 1023) + (exponent ? 1024.0f : 0.0f);
+                            return std::ldexp((bits & 32768) ? -m : m, (exponent ? exponent : 1) - 25);
+                        };
+                        const float du = halfValue(vertUvs[i1]) - halfValue(vertUvs[i0]);
+                        const float dv = halfValue(vertUvs[i1] >> 16) - halfValue(vertUvs[i0] >> 16);
+                        const float eu = halfValue(vertUvs[i2]) - halfValue(vertUvs[i0]);
+                        const float ev = halfValue(vertUvs[i2] >> 16) - halfValue(vertUvs[i0] >> 16);
+                        const float sign = du * ev < dv * eu ? -1.0f : 1.0f;
+                        uvs[tangentBase + t * 2] = PackOctNormal(sign*(ux*ev-vx*dv), sign*(uy*ev-vy*dv), sign*(uz*ev-vz*dv));
+                        uvs[tangentBase + t * 2 + 1] = PackOctNormal(sign*(vx*du-ux*eu), sign*(vy*du-uy*eu), sign*(vz*du-uz*eu));
+                    }
                 }
                 else
                 {
@@ -492,6 +519,8 @@ namespace DxrScene
             entry.bytes = bytes;
             entry.normals = std::move(normals);
             entry.uvs = std::move(uvs);
+            entry.colors = hasColors;
+            entry.tangents = tangents;
             entry.dynamic = dynamic;
             entry.cutout = cutout;
             entry.emissive = emissive;
@@ -578,6 +607,143 @@ namespace DxrScene
             }
         }
 
+        std::map<uint32_t, uint32_t> holes;
+        uint64_t attributeUploads = 0, peakBytes = 0, sampleStart = 0;
+        uint32_t evictions = 0, repacks = 0;
+
+        void FreeWords(uint32_t offset, uint32_t count)
+        {
+            auto next = holes.lower_bound(offset);
+            if (next != holes.end() && offset + count == next->first)
+            {
+                count += next->second;
+                next = holes.erase(next);
+            }
+            if (next != holes.begin())
+            {
+                auto prev = std::prev(next);
+                if (prev->first + prev->second == offset)
+                {
+                    offset = prev->first;
+                    count += prev->second;
+                    holes.erase(prev);
+                }
+            }
+            if (offset + count == normalWords)
+                normalWords = offset;
+            else
+                holes.emplace(offset, count);
+        }
+
+        // Each mesh owns a contiguous range in a single raw buffer. Only rebuild when
+        // allocation would exceed capacity, compacting holes before deciding to grow.
+        void UploadAttributes(std::vector<Bottom*>& added, const std::vector<Bottom*>& updated)
+        {
+            if (added.empty() && updated.empty())
+                return;
+            for (auto* mesh : added)
+            {
+                const auto n = mesh->Words();
+                auto hole = std::find_if(holes.begin(), holes.end(), [n](const auto& h) { return h.second >= n; });
+                if (hole != holes.end())
+                {
+                    mesh->triangleOffset = hole->first;
+                    if (hole->second > n)
+                        holes.emplace(hole->first + n, hole->second - n);
+                    holes.erase(hole);
+                }
+                else
+                {
+                    mesh->triangleOffset = normalWords;
+                    normalWords += n;
+                }
+            }
+            const bool repack = uint64_t(normalWords) * 4 > normalCapacityBytes;
+            if (repack)
+            {
+                holes.clear();
+                normalWords = 0;
+                added.clear();
+                ++repacks;
+                for (auto& [id, mesh] : bottoms)
+                {
+                    mesh.triangleOffset = normalWords;
+                    normalWords += mesh.Words();
+                    added.push_back(&mesh);
+                }
+                const uint64_t required = uint64_t(normalWords) * 4;
+                if (required > normalCapacityBytes)
+                {
+                    if (normalBuffer)
+                        staging.push_back(std::move(normalBuffer));
+                    normalCapacityBytes = ((std::max)(required, normalCapacityBytes + normalCapacityBytes / 2) + 65535) & ~uint64_t(65535);
+                    normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                }
+            }
+
+            uint64_t bytes = 0;
+            for (auto* mesh : added) bytes += mesh->Words() * 4ull;
+            if (!repack)
+                for (auto* mesh : updated) bytes += mesh->normals.size() * 4ull;
+            attributeUploads += bytes;
+            // Large streaming bursts use transient upload space. Keep a small reusable buffer for poses.
+            if (!normalPatchUpload || bytes > normalPatchCapacity)
+            {
+                normalPatchCapacity = (bytes + 65535) & ~uint64_t(65535);
+                normalPatchUpload = Buffer(normalPatchCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            }
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{ 0, 0 };
+            Check(normalPatchUpload->Map(0, &noRead, &mapped), "could not map scene attributes");
+            Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            uint64_t cursor = 0;
+            auto write = [&](const Bottom& mesh, bool full)
+            {
+                auto dst = static_cast<uint8_t*>(mapped) + cursor;
+                const auto normalBytes = mesh.normals.size() * 4;
+                const auto uvBytes = full ? mesh.uvs.size() * 4 : 0;
+                std::memcpy(dst, mesh.normals.data(), normalBytes);
+                if (uvBytes) std::memcpy(dst + normalBytes, mesh.uvs.data(), uvBytes);
+                list->CopyBufferRegion(normalBuffer.Get(), mesh.triangleOffset * 4ull, normalPatchUpload.Get(), cursor, normalBytes + uvBytes);
+                cursor += normalBytes + uvBytes;
+            };
+            for (auto* mesh : added) write(*mesh, true);
+            if (!repack)
+                for (auto* mesh : updated) write(*mesh, false);
+            normalPatchUpload->Unmap(0, nullptr);
+            if (normalPatchCapacity > (8u << 20))
+            {
+                staging.push_back(std::move(normalPatchUpload));
+                normalPatchCapacity = 0;
+            }
+            Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+
+        void ReportMemory(LogFunction log)
+        {
+            auto bytes = [](const ComPtr<ID3D12Resource>& r) -> uint64_t
+            {
+                return r ? (r->GetDesc().Width + 65535) & ~uint64_t(65535) : 0;
+            };
+            const auto scratch = bytes(topScratch) + bytes(bottomScratch) + bytes(dynamicScratch);
+            const auto tables = bytes(top) + bytes(metaBuffer);
+            const auto uploads = bytes(normalPatchUpload) + bytes(dynamicUpload) + bytes(instances) + bytes(metaUpload);
+            uint64_t transient = 0;
+            for (const auto& r : staging) transient += bytes(r);
+            const auto total = residentBytes + bytes(texturePool) + normalCapacityBytes + scratch + tables + uploads + transient;
+            peakBytes = (std::max)(peakBytes, total);
+            const auto now = GetTickCount64();
+            if (!sampleStart) sampleStart = now;
+            if (now < nextLog) return;
+            constexpr double mib = 1048576.0;
+            const double seconds = double(now - sampleStart) * 0.001;
+            log("DXR scene buffers MiB (estimated, includes uploads): %.1f peak %.1f, BLAS %.1f textures %.1f attributes %.1f TLAS/meta %.1f scratch %.1f uploads %.1f transient %.1f, attribute copies %.1f MiB, repacks %u, evictions %.1f/s",
+                total/mib, peakBytes/mib, residentBytes/mib, bytes(texturePool)/mib, normalCapacityBytes/mib, tables/mib,
+                scratch/mib, uploads/mib, transient/mib, attributeUploads/mib, repacks, seconds > 0 ? evictions/seconds : 0.0);
+            sampleStart = now;
+            attributeUploads = repacks = evictions = 0;
+        }
+
         void ResetSceneContents(LogFunction log)
         {
             // The previous Evaluate may still be tracing the old scene after its build fence.
@@ -593,7 +759,7 @@ namespace DxrScene
             residentTextures = 0;
             residentTextureBytes = 0;
             normalBuffer.Reset();
-            uvBuffer.Reset();
+            holes.clear();
             normalWords = 0;
             normalCapacityBytes = 0;
             bottomScratch.Reset();
@@ -682,6 +848,8 @@ namespace DxrScene
                         staging.push_back(std::move(bottom.vertexBuffer));
                         staging.push_back(std::move(bottom.indexBuffer));
                     }
+                    FreeWords(bottom.triangleOffset, bottom.Words());
+                    ++evictions;
                     it = bottoms.erase(it);
                 }
                 evicted = bottoms.size() != beforeEvict;
@@ -718,7 +886,7 @@ namespace DxrScene
 
             size_t offset = 0;
             uint32_t newBottoms = 0;
-            std::vector<Bottom*> updatedBottoms;
+            std::vector<Bottom*> updatedBottoms, added;
             shared->MeshResultCount = 0;
             rejectedMeshes = 0;
             while (offset < shared->GeometryBytes)
@@ -756,6 +924,7 @@ namespace DxrScene
                     else
                     {
                         resident = BuildBottom(mesh, data + sizeof(mesh), requiredBytes);
+                        if (resident) added.push_back(&bottoms.at(mesh.Id));
                         newBottoms += resident;
                         rejectedMeshes += !resident;
                     }
@@ -770,103 +939,7 @@ namespace DxrScene
             if (newBottoms || !updatedBottoms.empty())
                 Barrier(nullptr);
 
-            // Rebuild the compacted triangle-normal and UV buffers whenever the set of resident meshes changed
-            if (newBottoms || evicted || !normalBuffer || !uvBuffer)
-            {
-                uint64_t totalTris = 0;
-                for (auto& [id, bottom] : bottoms)
-                {
-                    bottom.triangleOffset = static_cast<uint32_t>(totalTris);
-                    totalTris += bottom.normals.size();
-                }
-                const uint64_t neededNormBytes = (std::max)(totalTris * sizeof(uint32_t), UINT64(256));
-                if (!normalBuffer || !uvBuffer || neededNormBytes > normalCapacityBytes)
-                {
-                    if (normalBuffer)
-                        staging.push_back(std::move(normalBuffer));
-                    if (uvBuffer)
-                        staging.push_back(std::move(uvBuffer));
-                    normalCapacityBytes = (std::max)(neededNormBytes, normalCapacityBytes * 2);
-                    normalCapacityBytes = (normalCapacityBytes + 65535) & ~uint64_t(65535);
-                    normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-                    uvBuffer = Buffer(normalCapacityBytes * 6, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-                }
-                if (totalTris > 0)
-                {
-                    auto uploadNormals = Buffer(neededNormBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                    auto uploadUvs = Buffer(neededNormBytes * 6, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                    void* nMapped = nullptr;
-                    void* uMapped = nullptr;
-                    const D3D12_RANGE noRead{ 0, 0 };
-                    Check(uploadNormals->Map(0, &noRead, &nMapped), "could not map normal upload");
-                    Check(uploadUvs->Map(0, &noRead, &uMapped), "could not map uv upload");
-                    auto* nDst = static_cast<uint32_t*>(nMapped);
-                    auto* uDst = static_cast<uint32_t*>(uMapped);
-                    for (const auto& [id, bottom] : bottoms)
-                    {
-                        if (!bottom.normals.empty())
-                        {
-                            std::memcpy(nDst + bottom.triangleOffset, bottom.normals.data(), bottom.normals.size() * sizeof(uint32_t));
-                            std::memcpy(uDst + size_t(bottom.triangleOffset) * 6, bottom.uvs.data(), bottom.uvs.size() * sizeof(uint32_t));
-                        }
-                    }
-                    uploadNormals->Unmap(0, nullptr);
-                    uploadUvs->Unmap(0, nullptr);
-                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                    Transition(uvBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                    list->CopyBufferRegion(normalBuffer.Get(), 0, uploadNormals.Get(), 0, totalTris * sizeof(uint32_t));
-                    list->CopyBufferRegion(uvBuffer.Get(), 0, uploadUvs.Get(), 0, totalTris * 6 * sizeof(uint32_t));
-                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    Transition(uvBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    staging.push_back(std::move(uploadNormals));
-                    staging.push_back(std::move(uploadUvs));
-                }
-                normalWords = static_cast<uint32_t>(totalTris);
-            }
-            else if (!updatedBottoms.empty() && normalBuffer)
-            {
-                uint64_t patchBytes = 0;
-                for (const auto* b : updatedBottoms)
-                    patchBytes += b->normals.size() * sizeof(uint32_t);
-                if (patchBytes > 0)
-                {
-                    if (!normalPatchUpload || patchBytes > normalPatchCapacity)
-                    {
-                        if (normalPatchUpload)
-                            staging.push_back(std::move(normalPatchUpload));
-                        normalPatchCapacity = ((std::max)(patchBytes, normalPatchCapacity * 2) + 65535) & ~uint64_t(65535);
-                        normalPatchUpload = Buffer(normalPatchCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                    }
-                    void* nMapped = nullptr;
-                    const D3D12_RANGE noRead{ 0, 0 };
-                    Check(normalPatchUpload->Map(0, &noRead, &nMapped), "could not map updated normal upload");
-                    auto* dst = static_cast<uint8_t*>(nMapped);
-                    uint64_t cursor = 0;
-                    for (const auto* b : updatedBottoms)
-                    {
-                        const uint64_t bBytes = b->normals.size() * sizeof(uint32_t);
-                        if (bBytes)
-                        {
-                            std::memcpy(dst + cursor, b->normals.data(), bBytes);
-                            cursor += bBytes;
-                        }
-                    }
-                    normalPatchUpload->Unmap(0, nullptr);
-                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                    cursor = 0;
-                    for (const auto* b : updatedBottoms)
-                    {
-                        const uint64_t bBytes = b->normals.size() * sizeof(uint32_t);
-                        if (bBytes)
-                        {
-                            list->CopyBufferRegion(normalBuffer.Get(), uint64_t(b->triangleOffset) * sizeof(uint32_t),
-                                normalPatchUpload.Get(), cursor, bBytes);
-                            cursor += bBytes;
-                        }
-                    }
-                    Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                }
-            }
+            UploadAttributes(added, updatedBottoms);
 
             void* mapped = nullptr;
             void* metaMapped = nullptr;
@@ -912,7 +985,13 @@ namespace DxrScene
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
                 InstanceMeta meta{};
-                meta.triangleOffset = found->second.triangleOffset;
+                const auto& bottom = found->second;
+                const auto tris = static_cast<uint32_t>(bottom.normals.size());
+                meta.triangleOffset = bottom.triangleOffset;
+                meta.uvOffset = meta.triangleOffset + tris;
+                meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
+                meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
+                meta.materialSlots = instance.MaterialSlots;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
                 meta.meshSlot = emissive ? instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
