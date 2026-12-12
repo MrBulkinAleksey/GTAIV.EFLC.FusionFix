@@ -548,7 +548,7 @@ namespace
     void ResizeSceneTargets(uint32_t w, uint32_t h)
     {
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
-        if (!device || !OnDynamicResize || retiredFence) return;
+        if (!device || !RenderScale::OnDynamicResize || retiredFence) return;
         resizeAfter = GetTickCount64() + 1500;
         samples = 0;
         struct Replacement
@@ -615,7 +615,7 @@ namespace
         SceneDepth = nullptr;
         BoundDepth = {};
         ApplyGlobalScreenSize(bInScene);
-        OnDynamicResize(w, h);
+        RenderScale::OnDynamicResize(w, h);
         if (FAILED(retiredFence->Issue(D3DISSUE_END)))
         {
             // Keep the old references until reset when the driver cannot tell us they are idle.
