@@ -70,13 +70,15 @@ namespace DxrReflections
         uint32_t signalRows;
         uint32_t lampIndices[64];
         uint32_t lampMasks[256][2]; // two 32-bit masks per 24 m cell
-        float waterTime, waterPad[3];
+        float waterTime;
+        uint32_t flashWords, waterPad[2];
         float signCenters[32][4], signExtents[32][4];
         uint32_t signMasks[256];
         Protocol::EmissiveDraw emission[Protocol::MaxEmissiveDraws];
+        uint32_t flashMasks[8];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32);
     static_assert(sizeof(Constants) <= 65536);
 
     template <UINT FrameSlots>
@@ -497,6 +499,11 @@ namespace DxrReflections
                 {
                     const auto& l = frame->Lights[i];
                     const float r = l.InverseRadius > 0.0f ? 1.0f / l.InverseRadius : 1e20f;
+                    if (l.Flags & Protocol::LightFlags::Emergency)
+                    {
+                        cb.flashWords |= 1u << (i / 32);
+                        cb.flashMasks[i / 32] |= 1u << (i % 32);
+                    }
                     if (l.Flags & Protocol::LightFlags::Lamp)
                     {
                         const float dx = l.Position[0] - cb.eyePosition[0], dy = l.Position[1] - cb.eyePosition[1];

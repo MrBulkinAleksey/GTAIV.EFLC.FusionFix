@@ -65,11 +65,13 @@ cbuffer Constants : register(b0)
     uint4 lampIndices[16];
     uint4 lampMasks[128];
     float waterTime;
-    float3 waterPad;
+    uint flashWords;
+    uint2 waterPad;
     float4 signCenters[32]; // xyz world centre, w bounding radius
     float4 signExtents[32]; // xyz world half extents, w active strength
     uint4 signMasks[64];
     float4 emissionRows[1024]; // two rows per draw, w = strength / active state
+    uint4 flashMasks[2];
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -2349,20 +2351,14 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     LightIterator iter = BeginLights(position);
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
     float2 powerPair = 0.0;
-    float flashPower = 0.0, flashBlocked = 0.0;
     float total = 0.0, chosenPower = 0.0;
     uint chosen = 0, index;
     [loop]
     while (NextLight(iter,index))
     {
+        if (lights[index].flags & LightFlagEmergency) continue;
         float power = LampPower(lights[index], position, n);
         if (power <= 0.0) continue;
-        if (lights[index].flags & LightFlagEmergency)
-        {
-            flashPower += power;
-            flashBlocked += BlockedPower(origin, lights[index].position, power);
-            continue;
-        }
         uint candidate = index;
         if (power > powerPair.y)
         {
@@ -2387,13 +2383,11 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             chosenPower = power;
         }
     }
-    if (powerPair.x < 0.002 && flashPower < 0.002) return 0.0;
-    float blocked = flashBlocked;
-    if (powerPair.x >= 0.002)
-        blocked += BlockedPower(origin, lights[best.x].position, powerPair.x);
+    if (powerPair.x < 0.002) return 0.0;
+    float blocked = BlockedPower(origin, lights[best.x].position, powerPair.x);
     if (powerPair.y >= 0.002)
         blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
-    const float scale = 0.45 / (powerPair.x + powerPair.y + flashPower + total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    const float scale = 0.45 / (powerPair.x + powerPair.y + total + RadiancePeak(ambientColor) * ambientScale + 0.05);
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     float sum = total;
     uint samples = 1;
@@ -2856,6 +2850,43 @@ float3 ResolveWater(uint2 pixel, float4 guide)
     return sum / max(0.12,weights);
 }
 
+// The native HDR buffer already contains the flashes. Estimate their share per
+// channel and remove only the blocked fraction, outside the temporal filter.
+float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 headroom)
+{
+    const float distanceToEye = length(relativePos);
+    const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
+    if (fade <= 0.0) return 0.0;
+    if (dot(n, relativePos) > 0.0) n = -n;
+    const float3 position = EyePosition() + relativePos;
+    const float3 origin = EyePosition() + (relativePos + n * max(0.035, distanceToEye * 0.001));
+    const LightIterator grid = BeginLights(position);
+    float3 incident = 0.0, blocked = 0.0;
+    uint words = flashWords;
+    [loop]
+    while (words != 0u)
+    {
+        const uint word = firstbitlow(words);
+        words &= words - 1u;
+        uint mask = flashMasks[word >> 2][word & 3u];
+        if (grid.inGrid) mask &= lightMasks[grid.cellBase + (word >> 2)][word & 3u];
+        [loop]
+        while (mask != 0u)
+        {
+            const LocalLight lamp = lights[word * 32u + firstbitlow(mask)];
+            mask &= mask - 1u;
+            const float power = LampPower(lamp, position, n);
+            if (power < 0.002) continue;
+            const float3 radiance = lamp.color * (power / RadiancePeak(lamp.color));
+            incident += radiance;
+            if (BlockedPower(origin, lamp.position, power) > 0.0) blocked += radiance;
+        }
+    }
+    // A visible flash of the same colour must retain its share even if the
+    // reconstructed intensity exceeds the direct light available in the frame.
+    return min(tint * incident, headroom) * (blocked / max(incident, 1e-6)) * fade;
+}
+
 [numthreads(8, 8, 1)]
 void ResolveLighting(uint3 id : SV_DispatchThreadID)
 {
@@ -2902,8 +2933,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         sum += lightingDelta[cell] * w;
         total += w;
     }
-    if (total < 0.05) return;
-    const float4 correction = sum / total;
+    // A thin receiver can miss every half-resolution tap and still cast or receive a flash shadow.
+    const float4 correction = total >= 0.05 ? sum / max(total, 0.05) : 0.0;
     // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
     const float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
         saturate((max(source.rgb, 0.0) + 0.04) / (max(RadiancePeak(source.rgb), 0.0) + 0.16));
@@ -2911,6 +2942,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     float3 shadowable = source.rgb;
     if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
         shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);
-    const float3 lit = source.rgb - shadowable * correction.w + tint * correction.rgb;
+    float3 flashShadow = 0.0;
+    if (flashWords != 0u && (flags & FlagLocalShadows))
+        flashShadow = FlashShadow(relativePos, n, tint, max(0.0, shadowable));
+    const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + tint * correction.rgb;
     litComposite[id.xy] = float4(lit * fog.a + fog.rgb, source.a);
 }
