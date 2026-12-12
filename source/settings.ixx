@@ -378,7 +378,7 @@ private:
     static constexpr int32_t FirstCustomScreen = 256;
     static constexpr int32_t NoTab = 73;
     static constexpr int32_t DisplayScreen = 8;
-    static inline std::array<Page, 16> pages;
+    static inline std::array<Page, 32> pages;
     static inline size_t pageCount = 0;
     static inline size_t customTabCount = 0;
     // Stock tabs in visual order; Stats is skipped online and Game uses NetworkGame
@@ -2411,8 +2411,6 @@ public:
             // AMD frame generation, with DLAA or FSR and AMD's frame generation library
             AddRow(category, "FrameGeneration", "PREF_FRAME_GENERATION", 2, toggle);
             AddEmptyLine(category);
-            AddRow(category, "Volumetric Fog", "PREF_VOLUMETRICFOG", 2, toggle);
-            AddRow(category, "Sun Shafts", "PREF_SUNSHAFTS", 2, toggle);
             AddRow(category, "UnclampLighting", "PREF_UNCLAMPLIGHTING", 2, toggle);
             AddRow(category, "Tone Mapping", "PREF_TONEMAPPING", 2, toggle);
             AddRow(category, "AO", "PREF_SAO", 3, "MENU_DISPLAY_AO");
@@ -2438,7 +2436,7 @@ public:
         });
         SetRowCondition("PREF_FRAME_GENERATION", upscalerAntialiasing);
 
-        // Graphics: a Lighting category for the screen space effects and the reach of the night shadows
+        // Graphics: keep the common lighting and reflection switches on the first page.
         for (auto screen : { MenuScreen::Graphics, MenuScreen::TitleGraphics })
         {
             auto category = AddCategory(screen, "FF_LIGHTING", "MO_ANALYZER");
@@ -2446,28 +2444,33 @@ public:
                 continue;
             AddRow(category, "SSR", "PREF_SSR", 3, "MENU_DISPLAY_SSR_QUALITY");
             AddRow(category, "SSGI", "PREF_SSGI", 2, toggle);
-            AddRow(category, "Contact Shadows", "PREF_CONTACTSHADOWS", 2, toggle);
             AddRow(category, "SkinSSS", "PREF_SKIN_SSS", 2, toggle);
             AddRow(category, "VolumetricLight", "PREF_VOLUMETRIC_LIGHT", 2, toggle);
-            AddRow(category, "SunFlare", "PREF_SUN_FLARE", 2, toggle);
             AddRow(category, "CarMirrors", "PREF_CAR_MIRRORS", 2, toggle);
-            AddRow(category, "VolumeClouds", "PREF_VOLUMETRIC_CLOUDS", 2, toggle);
-            AddRow(category, "PbrSky", "PREF_PBR_SKY", 2, toggle);
-            AddRow(category, "AerialPersp", "PREF_AERIAL_PERSPECTIVE", 4, "MENU_DISPLAY_AERIAL");
             AddRow(category, "GGXLighting", "PREF_GGX_LIGHTING", 2, toggle);
-            AddRow(category, "WetWeather", "PREF_WET_WEATHER", 2, toggle);
-            AddRow(category, "CarRaindrops", "PREF_CAR_RAINDROPS", 2, toggle);
-            AddRow(category, "VehBoxShadows", "PREF_VEHICLE_BOX_SHADOWS", 2, toggle);
-            AddRow(category, "PlayerMeshShad", "PREF_PLAYER_MESH_SHADOWS", 2, toggle);
-            AddRow(category, "ImprovedGrass", "PREF_GPU_GRASS", 2, toggle);
             AddEmptyLine(category);
+            auto environment = AddSubmenu(category, "FF_ENVIRONMENT", true);
+            AddRow(environment, "PbrSky", "PREF_PBR_SKY", 2, toggle);
+            AddRow(environment, "VolumeClouds", "PREF_VOLUMETRIC_CLOUDS", 2, toggle);
+            AddRow(environment, "AerialPersp", "PREF_AERIAL_PERSPECTIVE", 4, "MENU_DISPLAY_AERIAL");
+            AddRow(environment, "Volumetric Fog", "PREF_VOLUMETRICFOG", 2, toggle);
+            AddRow(environment, "Sun Shafts", "PREF_SUNSHAFTS", 2, toggle);
+            AddRow(environment, "SunFlare", "PREF_SUN_FLARE", 2, toggle);
+            AddRow(environment, "WetWeather", "PREF_WET_WEATHER", 2, toggle);
+            AddRow(environment, "CarRaindrops", "PREF_CAR_RAINDROPS", 2, toggle);
+            AddRow(environment, "ImprovedGrass", "PREF_GPU_GRASS", 2, toggle);
+
+            auto shadows = AddSubmenu(category, "FF_SHADOWS", true);
+            AddRow(shadows, "Contact Shadows", "PREF_CONTACTSHADOWS", 2, toggle);
+            AddRow(shadows, "VehBoxShadows", "PREF_VEHICLE_BOX_SHADOWS", 2, toggle);
+            AddRow(shadows, "PlayerMeshShad", "PREF_PLAYER_MESH_SHADOWS", 2, toggle);
             // The number next to the slider is the reach in feet, 0 keeps the game's own
             for (auto [label, preference] : { std::pair{ "FF_HREACH", "PREF_HEADLIGHT_REACH" }, std::pair{ "FF_LREACH", "PREF_LAMP_REACH" } })
             {
                 auto id = GetPrefIDByName(preference);
                 if (id && valueTextHook)
                     valueTexts[*id] = [this, id = *id] { auto step = std::clamp(Get(id), 0, 100); return step ? std::format(L"{} ft", step * 5) : std::wstring(CText::getText("MO_DEF")); };
-                AddRow(category, label, preference, 101, valueTextHook ? "MENU_DISPLAY_VALUE_SLIDERBAR" : slider);
+                AddRow(shadows, label, preference, 101, valueTextHook ? "MENU_DISPLAY_VALUE_SLIDERBAR" : slider);
             }
         }
 
@@ -2478,10 +2481,6 @@ public:
             if (category == MenuScreen::Invalid)
                 continue;
             AddRow(category, "RTReflections", "PREF_RT_REFLECTIONS", 2, toggle);
-            AddRow(category, "RTWater", "PREF_RT_WATER", 2, toggle);
-            AddRow(category, "RTWaterShadow", "PREF_RT_WATER_SHADOW", 2, toggle);
-            AddRow(category, "RTWaterRefract", "PREF_RT_WATER_REFRACT", 2, toggle);
-            AddRow(category, "RTCaustics", "PREF_RT_CAUSTICS", 2, toggle);
             AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
             AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
             AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);
@@ -2492,12 +2491,19 @@ public:
             AddRow(category, "RTEmissive", "PREF_RT_EMISSIVE", 2, toggle);
             AddRow(category, "RTRoughRays", "PREF_RT_ROUGH_RAYS", 2, toggle);
             AddEmptyLine(category);
-            AddRow(category, "RTTiles", "PREF_RT_TILES", 2, toggle);
-            AddRow(category, "RTGlassCull", "PREF_RT_GLASSCULL", 2, toggle);
-            AddRow(category, "RTAsyncBuild", "PREF_RT_ASYNCBUILD", 2, toggle);
-            AddRow(category, "RTBudget", "PREF_RT_BUDGET", 2, toggle);
-            AddRow(category, "RTFilter", "PREF_RT_FILTER", 2, toggle);
-            AddRow(category, "RTAdaptive", "PREF_RT_ADAPTIVE", 2, toggle);
+            auto water = AddSubmenu(category, "FF_RT_WATER", true);
+            AddRow(water, "RTWater", "PREF_RT_WATER", 2, toggle);
+            AddRow(water, "RTWaterShadow", "PREF_RT_WATER_SHADOW", 2, toggle);
+            AddRow(water, "RTWaterRefract", "PREF_RT_WATER_REFRACT", 2, toggle);
+            AddRow(water, "RTCaustics", "PREF_RT_CAUSTICS", 2, toggle);
+
+            auto performance = AddSubmenu(category, "FF_RT_PERF", true);
+            AddRow(performance, "RTTiles", "PREF_RT_TILES", 2, toggle);
+            AddRow(performance, "RTGlassCull", "PREF_RT_GLASSCULL", 2, toggle);
+            AddRow(performance, "RTAsyncBuild", "PREF_RT_ASYNCBUILD", 2, toggle);
+            AddRow(performance, "RTBudget", "PREF_RT_BUDGET", 2, toggle);
+            AddRow(performance, "RTFilter", "PREF_RT_FILTER", 2, toggle);
+            AddRow(performance, "RTAdaptive", "PREF_RT_ADAPTIVE", 2, toggle);
         }
 
         // Graphics: a Textures category for the sharpness and filtering of surfaces (texturequality.ixx)

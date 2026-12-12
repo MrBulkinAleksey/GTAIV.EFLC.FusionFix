@@ -532,6 +532,18 @@ Steam Controller
 [FF_RAYTRACING]
 レイトレーシング
 
+[FF_ENVIRONMENT]
+環境...
+
+[FF_SHADOWS]
+影と描画距離...
+
+[FF_RT_WATER]
+水...
+
+[FF_RT_PERF]
+パフォーマンス...
+
 [FF_TEXTURES]
 テクスチャ
 

@@ -532,6 +532,18 @@ Lighting
 [FF_RAYTRACING]
 Ray Tracing
 
+[FF_ENVIRONMENT]
+Environment...
+
+[FF_SHADOWS]
+Shadows and range...
+
+[FF_RT_WATER]
+Water...
+
+[FF_RT_PERF]
+Performance...
+
 [FF_TEXTURES]
 Textures
 

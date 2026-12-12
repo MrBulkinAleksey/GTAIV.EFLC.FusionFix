@@ -532,6 +532,18 @@ Avancé
 [FF_RAYTRACING]
 Ray tracing
 
+[FF_ENVIRONMENT]
+Environnement...
+
+[FF_SHADOWS]
+Ombres et portée...
+
+[FF_RT_WATER]
+Eau...
+
+[FF_RT_PERF]
+Performances...
+
 [FF_TEXTURES]
 Textures
 

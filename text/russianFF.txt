@@ -532,6 +532,18 @@ Steam Controller
 [FF_RAYTRACING]
 Трассировка лучей
 
+[FF_ENVIRONMENT]
+Окружение...
+
+[FF_SHADOWS]
+Тени и их дальность...
+
+[FF_RT_WATER]
+Вода...
+
+[FF_RT_PERF]
+Производительность...
+
 [FF_TEXTURES]
 Текстуры
 
