@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 19;
+    constexpr uint32_t Version = 20;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -85,7 +85,7 @@ namespace RayTracingSceneProtocol
         float Transform[3][4];
         uint32_t Flags;
         uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
-        uint32_t MaterialSlots; // normal and specular slots, low and high 16 bits
+        uint32_t MaterialSlots; // normal and specular slots, or traffic group 1..4 for emissive-only lenses
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved; // emissive multiplier as float bits for emissive materials
@@ -190,6 +190,8 @@ namespace RayTracingSceneProtocol
         float ScreenGIIntensity;
         uint32_t Water;
         float WaterIntensity;
+        uint32_t SignalRows; // two bits per traffic group, refreshed even on motion-only frames
+        uint32_t Padding;
         Light Lights[MaxLights];
     };
 
@@ -229,7 +231,7 @@ namespace RayTracingSceneProtocol
     static_assert(sizeof(TextureRecord) == 16);
     static_assert(sizeof(Instance) == 80);
     static_assert(sizeof(Light) == 64);
-    static_assert(offsetof(FrameData, Lights) == 376);
+    static_assert(offsetof(FrameData, Lights) == 384);
     static_assert(sizeof(MeshResult) == 16);
     static_assert(offsetof(Shared, Frame) % 8 == 0);
     static_assert(offsetof(Shared, Instances) % 8 == 0);

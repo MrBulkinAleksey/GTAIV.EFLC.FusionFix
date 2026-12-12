@@ -66,7 +66,8 @@ namespace DxrReflections
         float screenGIRange, screenGIRayLength;
         uint32_t cellKeys[256];
         uint32_t waterFlags, waterHistory;
-        float waterIntensity, waterPad;
+        float waterIntensity;
+        uint32_t signalRows;
     };
     static_assert(offsetof(Constants, lights) == 352);
     static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16);
@@ -410,6 +411,7 @@ namespace DxrReflections
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 cb.storefrontRange = Protocol::StorefrontRange;
                 cb.nightEmission = frame->NightEmission;
+                cb.signalRows = frame->SignalRows;
                 cb.glassRoughness = frame->GlassRoughness;
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)

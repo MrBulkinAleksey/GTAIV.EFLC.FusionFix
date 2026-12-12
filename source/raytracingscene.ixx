@@ -72,6 +72,8 @@ namespace
         bool emissiveNight = false;
         bool emissiveOnly = false;
         float emissiveMultiplier = 1.0f;
+        std::array<float, 3> signalAxis{}; // local X of a traffic head in model space
+        bool IsSignal() const { return emissiveOnly && signalAxis != std::array<float, 3>{}; }
     };
 
     struct Instance
@@ -961,6 +963,7 @@ namespace
         bool emissive;
         bool emissiveNight;
         bool emissiveOnly;
+        bool trafficSignal;
         bool hasFragmentTransform;
         std::array<float, 12> fragmentTransform; // row-vector 4x3, child bind pose in model space
         bool operator==(const MeshSource&) const = default;
@@ -1230,6 +1233,12 @@ namespace
         mesh->emissive = source.emissive;
         mesh->emissiveNight = source.emissiveNight;
         mesh->emissiveOnly = source.emissiveOnly;
+        if (source.trafficSignal)
+        {
+            mesh->signalAxis = { 1, 0, 0 };
+            if (source.hasFragmentTransform)
+                std::copy_n(source.fragmentTransform.begin(), 3, mesh->signalAxis.begin());
+        }
         if (source.emissive)
         {
             // grmShaderFx +0x34 holds hashes in the same order as the material parameter pointers at +0x14.
@@ -1280,6 +1289,7 @@ namespace
         bool emissive;
         bool emissiveNight;
         bool emissiveOnly;
+        bool trafficSignal;
     };
 
     enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts };
@@ -1295,6 +1305,27 @@ namespace
             if (length < sizeof(name) && Copy(name, address, sizeof(name) - 1) &&
                 _strnicmp(name, effect, length) == 0 &&
                 (name[length] == '\0' || _stricmp(name + length, ".sps") == 0 || _stricmp(name + length, ".fxc") == 0))
+                return true;
+        }
+        return false;
+    }
+
+    // Other strong emitters on the same lamp assembly use different textures.
+    bool IsSignalLens(uintptr_t shader)
+    {
+        if (!EffectNamed(shader, "gta_emissivestrong"))
+            return false;
+        const auto params = Read<uintptr_t>(shader + 0x14);
+        const auto types = Read<uintptr_t>(shader + 0x24);
+        const auto count = Read<uint8_t>(shader + 0x1c);
+        for (unsigned i = 0; params && types && i < count && i < 32; ++i)
+        {
+            if (Read<uint8_t>(types + i) != 0)
+                continue;
+            const auto tex = Read<uintptr_t>(params + i * sizeof(uintptr_t));
+            char name[sizeof("BM_traff_colors")]{};
+            if (tex && Copy(name, Read<uintptr_t>(tex + 0x14), sizeof(name)) &&
+                _strnicmp(name, "BM_traff_colors", sizeof(name)) == 0)
                 return true;
         }
         return false;
@@ -1340,7 +1371,8 @@ namespace
                     const bool nightEmission = EffectNamed(shader, "gta_emissivenight") ||
                         EffectNamed(shader, "gta_glass_emissivenight") ||
                         EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
-                    const bool emissive = nightEmission || EffectNamed(shader, "gta_emissive") ||
+                    const bool signal = bucket == 4 && IsSignalLens(shader);
+                    const bool emissive = signal || nightEmission || EffectNamed(shader, "gta_emissive") ||
                         EffectNamed(shader, "gta_glass_emissive");
                     if (selection == DrawableMeshes::Storefronts && !storefront)
                         continue;
@@ -1351,7 +1383,7 @@ namespace
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
                         result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || emissive, bucket == 2,
-                            storefront, emissive, nightEmission, emissive && bucket != 0 && bucket != 2 && bucket != 3 });
+                            storefront, emissive, nightEmission, emissive && bucket != 0 && bucket != 2 && bucket != 3, signal });
                 }
             }
             break;
@@ -1646,6 +1678,7 @@ namespace
             source.emissive = dg.emissive;
             source.emissiveNight = dg.emissiveNight;
             source.emissiveOnly = dg.emissiveOnly;
+            source.trafficSignal = dg.trafficSignal;
             source.groundOnly = selection == DrawableMeshes::GroundAndStorefronts && !dg.storefront;
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
@@ -1949,13 +1982,9 @@ namespace
         return true;
     }
 
-    // The game's submitted list contains nearby lights outside the camera, before the screen-light pass culls them.
-    // Only use it when the PE is the audited CE build and it shares at least one source with this render list: that
-    // reduces the chance of mixing a stale game buffer with another render frame. Current screen lights take priority.
-    void AppendOffscreenMapLights()
+    uintptr_t SceneCEBase()
     {
         namespace ce = fusionfix::shadows::ce;
-        namespace allocation = fusionfix::shadows::ce::allocation;
         static const uintptr_t base = []() -> uintptr_t
         {
             const auto image = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -1968,6 +1997,55 @@ namespace
                 return 0;
             return image;
         }();
+        return base;
+    }
+
+    // CE 0xAF9050 selects the longer cycle by the pole position. 0xD21040 classifies
+    // the head's world X axis by heading (60..150 or 240..330 degrees).
+    uint32_t SignalGroup(const Instance& instance)
+    {
+        const auto& axis = instance.mesh->signalAxis;
+        const auto& m = instance.objectToWorld;
+        const float x = m[0][0] * axis[0] + m[0][1] * axis[1] + m[0][2] * axis[2];
+        const float y = m[1][0] * axis[0] + m[1][1] * axis[1] + m[1][2] * axis[2];
+        const float heading = std::atan2(-x, y) * 57.295776f;
+        uint32_t group = (heading > 60 && heading < 150) || (heading > -120 && heading < -30) ? 1u : 2u;
+        if (const auto base = SceneCEBase())
+        {
+            const auto count = Read<uint32_t>(base + 0x11FFBCC);
+            for (unsigned i = 0; i < count && i < 64; ++i)
+            {
+                float bounds[6];
+                if (Copy(bounds, base + 0x11FFEC0 + i * 32, sizeof(bounds)) &&
+                    m[0][3] >= bounds[0] && m[0][3] <= bounds[4] && m[1][3] >= bounds[1] && m[1][3] <= bounds[5])
+                    return group + 2;
+            }
+        }
+        return group;
+    }
+
+    // CE 0xD210E0 and 0xD21140. BM_traff_colors runs top to bottom red, amber, green.
+    uint32_t SignalRows()
+    {
+        const auto base = SceneCEBase();
+        const uint32_t ms = base ? Read<uint32_t>(base + 0xD73608) :
+            (CTimer::m_snTimeInMilliseconds ? uint32_t(*CTimer::m_snTimeInMilliseconds) : 0u);
+        auto cycle = [](uint32_t t, uint32_t green)
+        {
+            const uint32_t first = t < green ? 2u : t < green + 2500 ? 1u : 0u;
+            const uint32_t second = t < green + 2500 ? 0u : t < green + 12500 ? 2u : 1u;
+            return first | (second << 2);
+        };
+        return cycle(ms % 25000, 10000) | (cycle(ms % 40000, 25000) << 4);
+    }
+
+    // The game's submitted list contains nearby lights outside the camera, before the screen-light pass culls them.
+    // Only use it when the PE is the audited CE build and it shares at least one source with this render list: that
+    // reduces the chance of mixing a stale game buffer with another render frame. Current screen lights take priority.
+    void AppendOffscreenMapLights()
+    {
+        namespace allocation = fusionfix::shadows::ce::allocation;
+        const auto base = SceneCEBase();
         if (!base || stagingLights.empty())
             return;
         const auto address = Read<uintptr_t>(base + allocation::LightArrayPointerRva);
@@ -2242,9 +2320,15 @@ namespace
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).
-                if (selection == DrawableMeshes::Storefronts ? entry->second.empty() : !hasWorldGeometry(entry->second))
+                const bool missingRoot = selection == DrawableMeshes::Storefronts ? entry->second.empty() : !hasWorldGeometry(entry->second);
+                const auto miIt = models.find(modelIndex);
+                const bool traffic = selection == DrawableMeshes::WorldAndStorefronts && miIt != models.end() &&
+                    miIt->second.info && Read<uint8_t>(miIt->second.info + 0x43) == 3;
+                const auto signalLens = [](const auto& mesh) { return mesh->IsSignal(); };
+                // A pole in the root does not imply the separate head drawables are present.
+                if (missingRoot || (traffic && !std::ranges::any_of(entry->second, signalLens)))
                 {
-                    if (const auto miIt = models.find(modelIndex); miIt != models.end() && miIt->second.info)
+                    if (miIt != models.end() && miIt->second.info)
                     {
                         const auto frag = Read<uintptr_t>(miIt->second.info + 8);
                         if (frag > 0x10000)
@@ -2262,11 +2346,12 @@ namespace
                                     if (childDrw <= 0x10000)
                                         continue;
                                     std::array<float, 12> bindTransform{};
-                                    const bool haveBindTransform = (candidate.flags & Protocol::InstanceFlags::Object) != 0 &&
+                                    const bool haveBindTransform = (traffic || (candidate.flags & Protocol::InstanceFlags::Object) != 0) &&
                                         FragmentBindTransform(drawable, child, bindTransform);
                                     auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, selection,
-                                        haveBindTransform && (candidate.flags & Protocol::InstanceFlags::Object) != 0,
-                                        haveBindTransform ? &bindTransform : nullptr);
+                                        haveBindTransform, haveBindTransform ? &bindTransform : nullptr);
+                                    if (!missingRoot && (!haveBindTransform || !std::ranges::any_of(part, signalLens)))
+                                        continue;
                                     for (auto& m : part)
                                         entry->second.push_back(std::move(m));
                                 }
@@ -2619,16 +2704,17 @@ namespace
         if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
-            size_t glassInstances = 0, emissiveInstances = 0;
+            size_t glassInstances = 0, emissiveInstances = 0, signalInstances = 0;
             for (size_t i = 0; i < snapshot->Size(); ++i)
             {
                 glassInstances += snapshot->At(i).mesh->storefront;
                 emissiveInstances += snapshot->At(i).mesh->emissive;
+                signalInstances += snapshot->At(i).mesh->IsSignal();
             }
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive including %zu traffic signals), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], includeBuildings ? "on" : "off", buildings, objects, dummyObjects, vehicles,
                 stats.buildings, stats.objects, stats.vehicles, stats.peds,
-                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->Size(), glassInstances, emissiveInstances, stats.triangles,
+                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->Size(), glassInstances, emissiveInstances, signalInstances, stats.triangles,
                 stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
@@ -2689,6 +2775,7 @@ namespace
     {
         out = currentFrame;
         out.NightEmission = NightEmission();
+        out.SignalRows = SignalRows();
         if (debugSceneLog)
         {
             static uint64_t nextEmissionLog = 0;
@@ -3023,7 +3110,7 @@ namespace
                     (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
-                out.MaterialSlots = 0;
+                out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
                 if (diffuseSlot && !mesh.emissive && instance.detailedTexture)
                 {
                     if (!isDynamic && mesh.normalTexture)

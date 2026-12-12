@@ -59,7 +59,8 @@ cbuffer Constants : register(b0)
     float screenGIRange, screenGIRayLength;
     uint4 cellKeys[64];
     uint waterFlags, waterHistory;
-    float waterIntensity, waterPad;
+    float waterIntensity;
+    uint signalRows;
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -405,7 +406,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
         const float strength = asfloat(meta.w) * ((materialFlags & 128u) != 0u ? nightEmission : 1.0);
         if (strength <= 0.0)
             continue;
-        const uint2 offsets = instanceMeta.Load2(query.CandidateInstanceID() * 96u + 16u);
+        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * 96u + 16u);
         const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
@@ -413,6 +414,16 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
         const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
         const float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
         const float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
+        // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.
+        const uint group = offsets.w;
+        const bool signal = group != 0u && group <= 4u && (materialFlags & 64u) != 0u;
+        if (signal)
+        {
+            // Use the triangle centre so all pixels of a lens switch together at atlas seams.
+            const float row = UnpackHalf2(uv.x).y + UnpackHalf2(uv.y).y + UnpackHalf2(uv.z).y;
+            if ((uint)clamp(row, 0.0, 2.0) != ((signalRows >> (2u * (group - 1u))) & 3u))
+                continue;
+        }
         const float alpha = SampleTextureAlpha(meta.z, coord) * vertex.a;
         if (alpha <= 1.0 / 255.0)
             continue;
