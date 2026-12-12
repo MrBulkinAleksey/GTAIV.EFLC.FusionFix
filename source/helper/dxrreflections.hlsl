@@ -568,8 +568,9 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
     return true;
 }
 
-bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest)
+bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, bool alphaTest, out bool building)
 {
+    building = false;
     if (maxDist <= 0.05) return false;
     CountEvent(5);
     RayDesc ray;
@@ -587,13 +588,21 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest)
                 AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics()))
                 masked.CommitNonOpaqueTriangleHit();
         }
-        return masked.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+        if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+        building = instanceMeta.Load(masked.CommittedInstanceID() * 96u + 88u) != 0u;
+        return true;
     }
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
     query.Proceed();
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest)
+{
+    bool unused;
+    return TraceShadowCaster(origin, dir, maxDist, alphaTest, unused);
 }
 
 // Persistent world-space radiance cache (0.5 m cells, quantized normal, symmetric 6:6:6 HDR)
@@ -916,6 +925,13 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
     return true;
 }
 
+uint ScreenSlot(float3 position, uint slot)
+{
+    const LightIterator grid = BeginLights(position);
+    const uint i = grid.cellBase / 2u;
+    return slot ^ cacheEpoch ^ (grid.inGrid ? cellKeys[i / 4u][i & 3u] : 0u);
+}
+
 float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence)
 {
     float3 screenLight;
@@ -927,7 +943,7 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
         if (!storefront && !hit.dynamic)
         {
             const int3 cell = int3(round(hitPos * 2.0));
-            StoreRadiance(RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
+            StoreRadiance(RadianceKey(cell, ScreenSlot(hitPos, hit.slot), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
         }
         return screenLight;
     }
@@ -935,7 +951,7 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
     if (!storefront && !hit.dynamic)
     {
         const int3 cell = int3(round(hitPos * 2.0));
-        const uint key = RadianceKey(cell, hit.slot, hit.worldNormal, hit.frontFace);
+        const uint key = RadianceKey(cell, ScreenSlot(hitPos, hit.slot), hit.worldNormal, hit.frontFace);
         float3 cachedSum = 0.0;
         float cachedWeight = 0.0;
         float3 cached;
@@ -950,7 +966,7 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
         [unroll]
         for (int i = 0; i < 3; ++i)
         {
-            if (ReadRadiance(RadianceKey(cell + offsets[i], hit.slot, hit.worldNormal, hit.frontFace), cached, 45u))
+            if (ReadRadiance(RadianceKey(cell + offsets[i], ScreenSlot(hitPos, hit.slot), hit.worldNormal, hit.frontFace), cached, 45u))
             {
                 cachedSum += cached;
                 cachedWeight += 1.0;
@@ -1771,11 +1787,29 @@ static const uint FlagLightingHistory = 1u << 27;
 
 // Reproject the actual subpixel traced last frame. Reject disocclusions, incompatible
 // normals and changes of surface brightness, including moving shadows and headlights.
-float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue)
+// Only reuse a confirmed opaque building blocker once. A clear sample always
+// traces the whole scene so newly arrived dynamic casters remain visible.
+bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
+{
+    if (!(flags & 0x80000000u) || !(flags & FlagLightingHistory) ||
+        !(flags & FlagHistoryValid) || !(frame & 1u)) return false;
+    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
+    if (prev.w < 15.0) return false;
+    const float2 projected = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+    if (length(projected - (float2(pixel) + 0.5)) > 2.0) return false;
+    const float2 offset = float2(0, ((frame - 1u) >> 1u) & 1u);
+    const int2 tap = int2(floor((projected - offset + 0.5) * 0.5));
+    if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return false;
+    const float4 guide = previousSurface[tap];
+    return guide.w < 0.0 && abs(guide.z - prev.w) < prev.w * 0.002 &&
+        dot(UnpackOctNormal(guide.xy), n) > 0.99;
+}
+
+float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue, bool building)
 {
     const float depth = dot(worldToClip[3].xyz, relativePos);
     const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
-    lightingSurface[cell] = float4(PackOctNormal(n), depth, luma);
+    lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -max(luma, 0.0001) : luma);
     if (!(flags & FlagHistoryValid)) return sampleValue;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
     if (prev.w <= 0.01) return sampleValue;
@@ -1789,7 +1823,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float4 guide = previousSurface[tap];
     if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.06, prev.w * 0.012)) return sampleValue;
     const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
-    const float reactive = abs(guide.w - luma) / max(0.04, max(guide.w, luma));
+    const float reactive = abs(abs(guide.w) - luma) / max(0.04, max(abs(guide.w), luma));
     const float velocity = length(projected - (float2(pixel) + 0.5));
     const float keep = alignment * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
     const float4 history = previousLighting[tap];
@@ -2147,6 +2181,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     if (dot(n, relativePos) > 0.0) n = -n;
     const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
     float occlusion = 0.0;
+    bool building = false;
     uint shadowState = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x85ebca6bu + 1u);
     if ((flags & FlagSunShadows) && sunIntensity > 0.0 && dot(n, sunDirection) > 0.0)
     {
@@ -2154,7 +2189,10 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         float3 direction = sunDirection;
         if (flags & FlagLightingHistory)
             direction = normalize(direction + LightDisk(direction, shadowState) * 0.00465);
-        if (dot(n, direction) > 0.0 && TraceShadowAny(origin, direction, min(120.0, maxRayDistance), true))
+        bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
+        if (!blocked && dot(n, direction) > 0.0)
+            blocked = TraceShadowCaster(origin, direction, min(120.0, maxRayDistance), true, building);
+        if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
     if (flags & FlagReservoirs)
@@ -2218,7 +2256,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     if (!all(isfinite(result))) return;
     float4 filtered = result;
     if (flags & FlagLightingHistory)
-        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result);
+        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building);
     lightingDelta[id.xy] = filtered;
 }
 

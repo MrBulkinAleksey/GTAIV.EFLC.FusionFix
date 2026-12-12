@@ -31,7 +31,7 @@ namespace DxrScene
         uint32_t meshSlot;       // stable mesh hash, or emissive multiplier as float bits
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
         float previous[3][4];
-        uint32_t motionFrame, valid, padding[2];
+        uint32_t motionFrame, valid, staticBuilding, padding;
     };
     static_assert(sizeof(InstanceMeta) == 96);
 
@@ -1288,6 +1288,8 @@ namespace DxrScene
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
                 meta.materialSlots = instance.MaterialSlots;
+                meta.staticBuilding = i >= shared->DynamicCount && !bottom.dynamic &&
+                    (instance.Flags & Protocol::InstanceFlags::Building) && !bottom.cutout;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
                 meta.meshSlot = emissive ? instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);

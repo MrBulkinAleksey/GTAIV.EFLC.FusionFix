@@ -339,6 +339,8 @@ namespace DxrReflections
                 for (int i = 0; i < 3; ++i)
                     cb.cacheEpoch = cb.cacheEpoch * 16777619u + quantize(cb.sunDirection[i]) +
                         257u * quantize(cb.sunColor[i]) + 65537u * quantize(cb.ambientColor[i]);
+                cb.cacheEpoch = cb.cacheEpoch * 16777619u + quantize(cb.wetness) + 257u * quantize(frame->NightEmission);
+                if (reuse && cb.cacheEpoch == lastLightingEpoch) cb.flags |= 1u << 31;
                 if (!diffuse) cb.flags &= ~Protocol::ReflectionFlags::HasDiffuse;
                 if (scene.HasEmissive())
                     cb.flags |= Protocol::ReflectionFlags::HasEmissive;
@@ -373,8 +375,9 @@ namespace DxrReflections
                     };
                     const int x0 = (std::max)(0, cell(0, -r)), x1 = (std::min)(15, cell(0, r));
                     const int y0 = (std::max)(0, cell(1, -r)), y1 = (std::min)(15, cell(1, r));
-                    uint32_t lightKey = quantize(l.InverseRadius) ^ l.Flags;
-                    if (reuse)
+                    uint32_t lightKey = quantize(l.InverseRadius) ^ l.Flags ^
+                        (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
+                    if (reuse || reflections)
                         for (int j = 0; j < 3; ++j)
                             lightKey = lightKey * 16777619u + quantize(l.Position[j]) + quantize(l.Color[j]) * 257u +
                                 quantize(l.Direction[j]) * 65537u;
@@ -383,7 +386,7 @@ namespace DxrReflections
                         {
                             const int index = y * 16 + x;
                             cb.masks[index][i / 32] |= 1u << (i % 32);
-                            if (reuse) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
+                            if (reuse || reflections) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
                         }
                 }
                 if (reuse) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
@@ -515,6 +518,7 @@ namespace DxrReflections
                 parity ^= 1u;
                 hasHistory = true;
                 lastSampling = sampling;
+                lastLightingEpoch = cb.cacheEpoch;
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 return traceGlass;
@@ -582,7 +586,7 @@ namespace DxrReflections
         bool initialized = false;
         bool failed = false;
         bool hasHistory = false;
-        uint32_t lastFrame = 0, lastSampling = 0;
+        uint32_t lastFrame = 0, lastSampling = 0, lastLightingEpoch = 0;
         bool cacheCleared = false;
         bool glassFailed = false, lightingFailed = false;
 
