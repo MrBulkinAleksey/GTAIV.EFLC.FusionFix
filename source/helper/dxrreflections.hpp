@@ -70,9 +70,10 @@ namespace DxrReflections
         uint32_t signalRows;
         uint32_t lampIndices[64];
         uint32_t lampMasks[256][2]; // two 32-bit masks per 24 m cell
+        float waterTime, waterPad[3];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16);
 
     template <UINT FrameSlots>
     class Pass
@@ -311,6 +312,7 @@ namespace DxrReflections
                 cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
                 cb.waterHistory = cb.waterFlags && lastWater == cb.waterFlags;
                 cb.waterIntensity = frame->WaterIntensity;
+                cb.waterTime = float(frame->WaterTimeMs % 1000000u) * 0.001f;
                 cb.parity = parity;
                 cb.jitter[0] = frame->Jitter[0];
                 cb.jitter[1] = frame->Jitter[1];

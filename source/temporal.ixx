@@ -2416,6 +2416,7 @@ public:
                 frame.RtWater = rtTargets.Water;
                 rtInput.Water = rtTargets.WaterFlags;
                 rtInput.WaterIntensity = rtTargets.WaterIntensity;
+                rtInput.WaterTimeMs = CTimer::m_snTimeInMilliseconds ? *CTimer::m_snTimeInMilliseconds : 0u;
             }
             rtInput.CloudCover = rtTargets.CloudCover;
             rtInput.ScreenGIIntensity = rtTargets.ScreenGIIntensity;

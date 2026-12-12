@@ -193,7 +193,7 @@ namespace RayTracingSceneProtocol
         uint32_t Water;
         float WaterIntensity;
         uint32_t SignalRows; // two bits per traffic group, refreshed even on motion-only frames
-        uint32_t Padding;
+        uint32_t WaterTimeMs; // game clock for shoreline foam, formerly padding
         Light Lights[MaxLights];
     };
 

@@ -64,6 +64,8 @@ cbuffer Constants : register(b0)
     uint signalRows;
     uint4 lampIndices[16];
     uint4 lampMasks[128];
+    float waterTime;
+    float3 waterPad;
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -2452,6 +2454,60 @@ float WaterFocus(float3 relativePos, float drop)
     return focus * smoothstep(2.0,5.5,support) * (1.0 - smoothstep(2.0,6.0,drop));
 }
 
+float FoamNoise(float2 p)
+{
+    const int2 cell = int2(floor(p));
+    const float2 f = smoothstep(0.0,1.0,frac(p));
+    float result = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 corner = int2(i & 1,i >> 1);
+        const uint2 key = asuint(cell + corner);
+        const float2 w = lerp(1.0 - f,f,float2(corner));
+        result += w.x * w.y * float(Hash(key.x * 73856093u ^ key.y * 19349663u) >> 8) * (1.0 / 16777216.0);
+    }
+    return result;
+}
+
+// Look across the water plane in metres. Only accept a break in the mask
+// with nearby solid geometry, so screen edges and distant silhouettes stay clear.
+float WaterContact(float3 relativePos, float2 offset)
+{
+    const float4 clip = mul(worldToClip,float4(relativePos + float3(offset,0.0),0.0));
+    if (clip.w <= 0.01) return 0.0;
+    const float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
+    const int2 tap = int2(floor(uv * float2(renderSize) + jitter));
+    if (any(tap < 0) || any(tap >= int2(renderSize))) return 0.0;
+    if (waterGuide[tap].z > 0.0) return 0.0;
+    bool valid;
+    const float3 hit = RelativeWorldAt(tap,valid) - relativePos;
+    if (!valid || hit.z < -0.06) return 0.0;
+    return (1.0 - smoothstep(0.08,0.42,length(hit.xy))) * (1.0 - smoothstep(0.12,0.48,abs(hit.z)));
+}
+
+float ShoreFoam(float3 relativePos, float2 slope, float dist)
+{
+    if (dist > 42.0) return 0.0;
+    float contact = 0.0;
+    [unroll]
+    for (int i = 0; i < 8; ++i)
+    {
+        const float angle = i * 0.785398163;
+        const float2 axis = float2(cos(angle),sin(angle));
+        contact += WaterContact(relativePos,axis * ((i & 1) ? 0.32 : 0.16));
+    }
+    if (contact <= 0.0) return 0.0;
+    const float2 p = (EyePosition().xy + relativePos.xy) + slope * 0.12;
+    // Periodic drift keeps the 1000-second clock wrap continuous.
+    const float2 drift = float2(sin(waterTime * 1.25663706),cos(waterTime * 0.9424778));
+    const float swell = FoamNoise(p * 2.7 + drift * 0.45);
+    const float2 q = float2(p.x + p.y,p.y - p.x);
+    const float bubbles = FoamNoise(q * 9.0 - drift + swell * 1.5);
+    const float band = saturate(contact * 0.38 + (swell - 0.5) * 0.6);
+    return 0.78 * band * smoothstep(0.16,0.72,bubbles + band * 0.24) * (1.0 - smoothstep(22.0,42.0,dist));
+}
+
 [numthreads(8,8,1)]
 void TraceWater(uint3 id : SV_DispatchThreadID)
 {
@@ -2557,6 +2613,13 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 delta += transmission * bottom.albedo * sunColor * sunIntensity * (0.55 * nl * focus);
             }
         }
+    }
+    const float foam = ShoreFoam(relativePos,g.xy,dist);
+    if (foam > 0.0)
+    {
+        const float3 direct = !blocked && sunDirection.z > 0.0 ? sunColor * sunIntensity * nl : 0.0;
+        const float3 white = float3(0.77,0.84,0.85) * max(0.0,ambientColor * ambientScale + direct);
+        delta = lerp(delta,white - base,foam);
     }
     delta *= 1.0 - smoothstep(0.7 * reach,reach,dist);
     if (!all(isfinite(delta))) return;
