@@ -2362,6 +2362,7 @@ namespace
 
             if (!evaluated)
             {
+                rayTracingReflections.InvalidateHistory();
                 // Discard the failed SDK recording. The game's GPU may already be waiting for this output.
                 RequireGpu(SUCCEEDED(cmd->Close()), "discard evaluate");
                 device.direct.stampCounts[device.direct.frame] = 0;

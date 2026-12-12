@@ -1764,12 +1764,62 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 // Half-resolution incident diffuse radiance and fractional occlusion of the already shaded HDR input.
 RWTexture2D<float4> lightingDelta : register(u9);
 RWTexture2D<float4> litComposite : register(u10);
+RWTexture2D<float4> previousLighting : register(u13);
+RWTexture2D<float4> lightingSurface : register(u14);
+RWTexture2D<float4> previousSurface : register(u15);
+static const uint FlagLightingHistory = 1u << 27;
 
-float LocalOcclusion(float3 position, float3 n, float3 origin)
+// Reproject the actual subpixel traced last frame. Reject disocclusions, incompatible
+// normals and changes of surface brightness, including moving shadows and headlights.
+float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue)
+{
+    const float depth = dot(worldToClip[3].xyz, relativePos);
+    const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+    lightingSurface[cell] = float4(PackOctNormal(n), depth, luma);
+    if (!(flags & FlagHistoryValid)) return sampleValue;
+    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
+    if (prev.w <= 0.01) return sampleValue;
+    const float2 uv = prev.xy / prev.w * float2(0.5,-0.5) + 0.5;
+    const float2 projected = uv * float2(renderSize) + previousJitter;
+    if (any(projected < 0.0) || any(projected >= float2(renderSize))) return sampleValue;
+    const uint oldFrame = frame - 1u;
+    const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
+    const int2 tap = int2(floor((projected - offset + 0.5) * 0.5));
+    if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return sampleValue;
+    const float4 guide = previousSurface[tap];
+    if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.06, prev.w * 0.012)) return sampleValue;
+    const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
+    const float reactive = abs(guide.w - luma) / max(0.04, max(guide.w, luma));
+    const float velocity = length(projected - (float2(pixel) + 0.5));
+    const float keep = alignment * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
+    const float4 history = previousLighting[tap];
+    if (!all(isfinite(history)) || !isfinite(keep)) return sampleValue;
+    return lerp(sampleValue, history, keep);
+}
+
+// One sample on a disk perpendicular to the light direction. Penumbra width
+// grows with the distance between the blocker and receiver.
+float3 LightDisk(float3 dir, inout uint state)
+{
+    const float3 tangent = normalize(cross(abs(dir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), dir));
+    const float phi = Random(state) * 6.2831853;
+    return (tangent * cos(phi) + cross(dir, tangent) * sin(phi)) * sqrt(Random(state));
+}
+
+float BlockedPower(float3 origin, float3 target, float power, inout uint state)
+{
+    if (power < 0.002) return 0.0;
+    float3 delta = target - origin;
+    if (flags & FlagLightingHistory)
+        delta += LightDisk(normalize(delta), state) * 0.08;
+    return TraceShadowAny(origin, normalize(delta), length(delta) - 0.35, true) ? power : 0.0;
+}
+
+float LocalOcclusion(float3 position, float3 n, float3 origin, inout uint state)
 {
     LightIterator iter = BeginLights(position);
-    float strongest = 0.0, total = 0.0;
-    float3 target = position;
+    float strongest = 0.0, rest = 0.0;
+    float3 target = position, secondary = position;
     uint i;
     [loop]
     while (NextLight(iter, i))
@@ -1781,17 +1831,36 @@ float LocalOcclusion(float3 position, float3 n, float3 origin)
         const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
         if (falloff <= 0.0 || d2 <= 0.16) continue;
         const float power = RadiancePeak(light.color) * DirectAttenuation(light, n, toLight * rsqrt(d2), falloff * falloff);
-        total += power;
-        if (power > strongest)
+        if (power <= 0.0) continue;
+        // Keep the dominant lamp deterministic and sample the rest proportional
+        // to incident power. A displaced winner enters the reservoir exactly once.
+        const bool wins = power > strongest;
+        const float candidate = wins ? strongest : power;
+        rest += candidate;
+        if (candidate > 0.0 && Random(state) * rest < candidate)
+            secondary = wins ? target : light.position;
+        if (wins)
         {
             strongest = power;
             target = light.position;
         }
     }
     if (strongest < 0.002) return 0.0;
-    const float3 delta = target - origin;
-    if (!TraceShadowAny(origin, normalize(delta), length(delta) - 0.35, true)) return 0.0;
-    return 0.45 * strongest / (total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    const float total = strongest + rest;
+    float blocked;
+    if ((flags & FlagLightingHistory) && rest > 0.0 && Random(state) < budgetPressure)
+    {
+        // Under pressure trace just one of the two groups without dimming the result.
+        const float3 chosen = Random(state) * total < strongest ? target : secondary;
+        blocked = BlockedPower(origin, chosen, total, state);
+    }
+    else
+    {
+        blocked = BlockedPower(origin, target, strongest, state);
+        if (flags & FlagLightingHistory)
+            blocked += BlockedPower(origin, secondary, rest, state);
+    }
+    return 0.45 * blocked / (total + RadiancePeak(ambientColor) * ambientScale + 0.05);
 }
 
 float3 DiffuseDirection(float3 n, inout uint state)
@@ -1812,6 +1881,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
     lightingDelta[id.xy] = 0.0;
+    if (flags & FlagLightingHistory) lightingSurface[id.xy] = 0.0;
     const uint2 pixel = LightingPixel(id.xy);
     bool valid;
     const float3 relativePos = RelativeWorldAt(int2(pixel), valid);
@@ -1824,14 +1894,18 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     if (dot(n, relativePos) > 0.0) n = -n;
     const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
     float occlusion = 0.0;
+    uint shadowState = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x85ebca6bu + 1u);
     if ((flags & FlagSunShadows) && sunIntensity > 0.0 && dot(n, sunDirection) > 0.0)
     {
         const float direct = RadiancePeak(sunColor) * sunIntensity * saturate(dot(n, sunDirection));
-        if (TraceShadowAny(origin, sunDirection, min(120.0, maxRayDistance), true))
+        float3 direction = sunDirection;
+        if (flags & FlagLightingHistory)
+            direction = normalize(direction + LightDisk(direction, shadowState) * 0.00465);
+        if (dot(n, direction) > 0.0 && TraceShadowAny(origin, direction, min(120.0, maxRayDistance), true))
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
     if (flags & FlagLocalShadows)
-        occlusion += LocalOcclusion(eye + relativePos, n, origin);
+        occlusion += LocalOcclusion(eye + relativePos, n, origin, shadowState);
 
     float3 indirect = 0.0;
     if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
@@ -1879,7 +1953,11 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         }
     }
     const float4 result = float4(indirect, min(occlusion, 0.65)) * fade;
-    if (all(isfinite(result))) lightingDelta[id.xy] = result;
+    if (!all(isfinite(result))) return;
+    float4 filtered = result;
+    if (flags & FlagLightingHistory)
+        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result);
+    lightingDelta[id.xy] = filtered;
 }
 
 [numthreads(8, 8, 1)]

@@ -205,7 +205,22 @@ namespace DxrReflections
                         if (!psoResolve) psoResolve = CreateComputePso(DxrResolveLightingShader, sizeof(DxrResolveLightingShader));
                         lightingDelta = CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
                         litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * 10 / 1048576.0);
+                        // History is optional on devices close to their memory budget.
+                        try
+                        {
+                            auto halfTarget = [&] { return CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT); };
+                            previousLighting = halfTarget();
+                            lightingSurface = halfTarget();
+                            previousSurface = halfTarget();
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            previousLighting.Reset();
+                            lightingSurface.Reset();
+                            previousSurface.Reset();
+                            log("DXR lighting using spatial filtering only: %s", ex.what());
+                        }
+                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * (previousLighting ? 16 : 10) / 1048576.0);
                     }
                     catch (const std::exception& ex)
                     {
@@ -265,6 +280,8 @@ namespace DxrReflections
                 cb.nearClip = frame->NearClip;
                 cb.farClip = frame->FarClip;
                 cb.flags = frame->Flags;
+                if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
+                if (resetCache) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 if (!workList) cb.flags &= ~(Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Profile);
                 if (!counters) cb.flags &= ~Protocol::ReflectionFlags::Profile;
                 if (traceGlass && (cb.flags & Protocol::ReflectionFlags::GlassCull) && !scene.ProjectGlass(cb.glassDepth))
@@ -410,6 +427,12 @@ namespace DxrReflections
                     UavBarrier(cmd, lightingDelta.Get());
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
+                    if (previousLighting)
+                    {
+                        // Each command list owns its descriptor slice until its fence completes.
+                        lightingDelta.Swap(previousLighting);
+                        lightingSurface.Swap(previousSurface);
+                    }
                     litColor = litComposite.Get();
                     TransitionLighting(cmd, litColor, true);
                 }
@@ -456,7 +479,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 12;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 13;
+        static constexpr UINT UavCount = 16;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 7;
@@ -495,6 +518,7 @@ namespace DxrReflections
 
         UINT descriptorSize = 0;
         uint32_t texWidth = 0, texHeight = 0, activeWidth = 0, activeHeight = 0;
+        ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         bool wroteMotion = false, previousGlass = false;
         uint32_t parity = 0;
         uint32_t sceneEpoch = 0;
@@ -649,7 +673,7 @@ namespace DxrReflections
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-            // Root signature: b0 CBV + t0..t11 SRV table + u0..u12 UAV table
+            // Root signature: b0 CBV + t0..t11 SRV table + u0..u15 UAV table
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             srvRange.NumDescriptors = SrvCount;
@@ -768,6 +792,9 @@ namespace DxrReflections
             reflectionMotion.Reset();
             lightingDelta.Reset();
             litComposite.Reset();
+            previousLighting.Reset();
+            lightingSurface.Reset();
+            previousSurface.Reset();
             historyA.Reset();
             historyB.Reset();
             geometryA.Reset();
@@ -903,6 +930,9 @@ namespace DxrReflections
             };
             bufferView(11, workList.Get());
             bufferView(12, dispatchArgs.Get());
+            makeTexUav(UavBase + 13, previousLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 14, lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 15, previousSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         }
     };
 }
