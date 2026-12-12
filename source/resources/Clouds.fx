@@ -861,9 +861,8 @@ float4 SampleCatmullRom(sampler2D tex, float2 uv, float2 texel)
     return sum / weight;
 }
 
-// Accumulates the half size clouds over frames. The clouds are kilometres away, so last frame's
-// pixel is found by the camera's turn alone, as a direction; its colour is held within the range
-// of this frame's 3x3 neighbourhood, so drifting clouds and a moving camera leave no trails.
+// Reproject the march's opacity-weighted distance with camera translation and wind.
+// Empty sky has no finite hit and follows camera rotation alone.
 float4 CloudsResolve_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
     float4 current = tex2Dlod(CurrentTex, float4(uv, 0, 0));
@@ -872,6 +871,9 @@ float4 CloudsResolve_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
         return current;
 
     float3 dir = WorldRay(vpos);
+    float distance = tex2Dlod(MarchTex1, float4(uv, 0, 0)).y;
+    if (distance > 0.0 && distance < 65504.0)
+        dir += float3(vec4PrevX.w, vec4PrevY.w, vec4PrevW.w) / max(distance, 1.0);
     float3 clip = float3(dot(dir, vec4PrevX.xyz), dot(dir, vec4PrevY.xyz), dot(dir, vec4PrevW.xyz));
     if (clip.z <= 0.0)
         return current;

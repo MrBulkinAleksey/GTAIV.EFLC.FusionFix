@@ -770,6 +770,7 @@ public:
     rage::grcRenderTargetPC* CloudMarchTex[2] = {};
     IDirect3DSurface9* CloudMarchSurf[2] = {};
     int nCloudAccumIndex = 0;
+    float cloudHistoryEye[3]{}, cloudHistoryWind[2]{};
     uint32_t nCloudAccumFrame = 0; // FrameHistory::Frame() of the accumulation, 0 if none
     IDirect3DVolumeTexture9* CloudDetailTexture = nullptr;
     IDirect3DVolumeTexture9* CloudDetailTex();

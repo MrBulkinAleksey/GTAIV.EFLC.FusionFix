@@ -571,11 +571,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const float depthTexel[2] = { 1.0f / width, 1.0f / height };
     effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2DepthTexel"), depthTexel, 2);
 
-    // Last frame's view projection by columns: a direction (w 0) leaves its translation out.
+    // The fourth components carry camera motion and the wrapped coverage offset in metres.
     const bool history = halfSize && FrameHistory::CanReproject(R.nCloudAccumFrame);
     {
         const D3DXMATRIX& m = FrameHistory::Previous().ViewProjectionNoJitter;
-        const D3DXVECTOR4 prevX(m._11, m._21, m._31, 0.0f), prevY(m._12, m._22, m._32, 0.0f), prevW(m._14, m._24, m._34, 0.0f);
+        auto drift = [&](float offset) { return (offset - std::round(offset)) * R.fCloudShadowsScale; };
+        const D3DXVECTOR4 prevX(m._11, m._21, m._31, worldX.w - R.cloudHistoryEye[0] + drift(wind.x - R.cloudHistoryWind[0]));
+        const D3DXVECTOR4 prevY(m._12, m._22, m._32, worldY.w - R.cloudHistoryEye[1] + drift(wind.y - R.cloudHistoryWind[1]));
+        const D3DXVECTOR4 prevW(m._14, m._24, m._34, worldZ.w - R.cloudHistoryEye[2]);
         effect->SetVector(effect->GetParameterByName(nullptr, "vec4PrevX"), &prevX);
         effect->SetVector(effect->GetParameterByName(nullptr, "vec4PrevY"), &prevY);
         effect->SetVector(effect->GetParameterByName(nullptr, "vec4PrevW"), &prevW);
@@ -641,6 +644,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         effect->CommitChanges();
         // Never the scene while drawing into it.
         bindTextures(halfSize && target != sceneSurface, target != R.CloudSkyRefSurf, halfSize && target == R.CloudSurf[0]);
+        if (halfSize && target == R.CloudSurf[nextAccum])
+        {
+            SetTextureBoth(pDevice, 5, nullptr);
+            SetTextureBoth(pDevice, 9, R.CloudMarchTex[1]->mD3DTexture);
+        }
         BindEffectConstantsOnly(pDevice, effect);
         ProfilerScope timedPass(pDevice, reflection ? -1 : profile);
         screenQuad.Draw(pDevice);
@@ -671,6 +679,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         drawPass("CloudsResolve", R.CloudSurf[nextAccum], halfWidth, halfHeight, false, kProfCloudsResolve);
         drawPass("CloudsComposite", sceneSurface, width, height, true, kProfCloudsComposite);
         R.nCloudAccumIndex ^= 1;
+        R.cloudHistoryEye[0] = worldX.w;
+        R.cloudHistoryEye[1] = worldY.w;
+        R.cloudHistoryEye[2] = worldZ.w;
+        R.cloudHistoryWind[0] = wind.x;
+        R.cloudHistoryWind[1] = wind.y;
         R.nCloudAccumFrame = FrameHistory::Frame();
     }
     else if (reflection && R.bVolumetricCloudsReflectionsHalfRes && ReflectionHalfTarget(pDevice, width, height))

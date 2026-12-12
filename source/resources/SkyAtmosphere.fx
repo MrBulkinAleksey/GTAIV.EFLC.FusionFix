@@ -75,23 +75,27 @@ Medium SampleMedium(float height)
 float RaySphere(float r, float mu, float radius)
 {
     const float b = r * mu;
-    const float c = r * r - radius * radius;
+    const float c = (r - radius) * (r + radius);
     const float disc = b * b - c;
     if (disc < 0.0)
         return -1.0;
     const float s = sqrt(disc);
-    const float t0 = -b - s;
-    const float t1 = -b + s;
-    return t0 > 0.0 ? t0 : (t1 > 0.0 ? t1 : -1.0);
+    // Recover the smaller root from the product instead of subtracting nearly equal radii.
+    const float q = -b - (b >= 0.0 ? s : -s);
+    const float other = abs(q) > 1e-8 ? c / q : 0.0;
+    const float lo = min(q, other), hi = max(q, other);
+    return lo > 0.0 ? lo : (hi > 0.0 ? hi : -1.0);
 }
 
 // Bruneton's mapping of (height, direction cosine) to the transmittance table and back.
 float2 TransmittanceUV(float r, float mu)
 {
     const float H = sqrt(TOP_RADIUS * TOP_RADIUS - GROUND_RADIUS * GROUND_RADIUS);
-    const float rho = sqrt(max(0.0, r * r - GROUND_RADIUS * GROUND_RADIUS));
-    const float disc = r * r * (mu * mu - 1.0) + TOP_RADIUS * TOP_RADIUS;
-    const float d = max(0.0, -r * mu + sqrt(max(disc, 0.0)));
+    const float rho = sqrt(max(0.0, (r - GROUND_RADIUS) * (r + GROUND_RADIUS)));
+    const float gap = (TOP_RADIUS - r) * (TOP_RADIUS + r);
+    const float b = r * mu;
+    const float s = sqrt(max(b * b + gap, 0.0));
+    const float d = max(0.0, b > 0.0 ? gap / max(s + b, 1e-6) : s - b);
     const float dMin = TOP_RADIUS - r;
     const float dMax = rho + H;
     return float2((d - dMin) / (dMax - dMin), rho / H);
@@ -157,7 +161,8 @@ float4 Transmittance_PS(float2 uv : TEXCOORD0) : COLOR0
     for (int i = 0; i < TRANSMITTANCE_STEPS; ++i)
     {
         const float t = (i + 0.5) * dt;
-        const float height = sqrt(r * r + t * t + 2.0 * r * mu * t) - GROUND_RADIUS;
+        const float delta = (r - GROUND_RADIUS) * (r + GROUND_RADIUS) + t * (t + 2.0 * r * mu);
+        const float height = delta / (sqrt(max(0.0, GROUND_RADIUS * GROUND_RADIUS + delta)) + GROUND_RADIUS);
         depth += SampleMedium(height).extinction * dt;
     }
     return float4(exp(-depth), 1.0);
