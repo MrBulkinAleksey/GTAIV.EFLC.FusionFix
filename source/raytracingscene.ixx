@@ -73,7 +73,7 @@ namespace
         bool emissive = false;
         bool emissiveNight = false;
         bool emissiveOnly = false;
-        bool additiveSign = false;
+        uint32_t additiveBlend = 0;
         float emissiveMultiplier = 1.0f;
         std::array<float, 3> signalAxis{}; // local X of a traffic head in model space
         bool IsSignal() const { return emissiveOnly && signalAxis != std::array<float, 3>{}; }
@@ -1018,7 +1018,7 @@ namespace
         bool emissive;
         bool emissiveNight;
         bool emissiveOnly;
-        bool additiveSign;
+        uint32_t additiveBlend;
         bool trafficSignal;
         bool hasFragmentTransform;
         std::array<float, 12> fragmentTransform; // row-vector 4x3, child bind pose in model space
@@ -1289,7 +1289,7 @@ namespace
         mesh->emissive = source.emissive;
         mesh->emissiveNight = source.emissiveNight;
         mesh->emissiveOnly = source.emissiveOnly;
-        mesh->additiveSign = source.additiveSign;
+        mesh->additiveBlend = source.additiveBlend;
         if (source.trafficSignal)
         {
             mesh->signalAxis = { 1, 0, 0 };
@@ -1346,7 +1346,7 @@ namespace
         bool emissive;
         bool emissiveNight;
         bool emissiveOnly;
-        bool additiveSign;
+        uint32_t additiveBlend;
         bool trafficSignal;
     };
 
@@ -1391,10 +1391,40 @@ namespace
         return false;
     }
 
+    // Forward draw observations cross from the render thread to scene collection.
+    // Match actual model, triangle count and s0, never a shader name or texture alone.
+    struct AdditiveDraw
+    {
+        uint32_t blend;
+        uint64_t seen;
+    };
+    using AdditiveDraws = std::unordered_map<uint64_t, AdditiveDraw>;
+    std::mutex additiveMutex;
+    AdditiveDraws observedAdditive, collectedAdditive;
+    std::unordered_set<uint16_t> additiveModels;
+
+    uint64_t AdditiveKey(uint16_t model, uint32_t primitives, uintptr_t texture)
+    {
+        return (uint64_t(model) << 48) | (uint64_t(primitives) << 32) | texture;
+    }
+
+    uint32_t ObservedBlend(uint16_t model, uintptr_t geometry, uintptr_t shader)
+    {
+        if (!additiveModels.contains(model)) return 0;
+        const auto count = Read<uint32_t>(geometry + 0x2c) / 3;
+        if (!count || count > 65535) return 0;
+        Mesh material{};
+        FindMaterialTextures(shader, material);
+        if (!material.grcTexture) return 0;
+        const auto texture = Read<uintptr_t>(material.grcTexture + 0x18);
+        const auto found = collectedAdditive.find(AdditiveKey(model, count, texture));
+        return found == collectedAdditive.end() ? 0u : found->second.blend;
+    }
+
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
     // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
-    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint32_t& skipped, DrawableMeshes selection,
+    std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint16_t modelId, uint32_t& skipped, DrawableMeshes selection,
         bool includeOpaqueFragment)
     {
         std::vector<DrawableGeometry> result;
@@ -1426,29 +1456,34 @@ namespace
                     const bool storefront = selection != DrawableMeshes::World && bucket == 1 && EffectNamed(shader, "gta_glass_reflect");
                     // This fragment material is drawn opaque into the G-buffer (depth write, no alpha test), despite
                     // belonging to bucket 4. Street-light fragments use it for the pole and its fixture.
-                    const bool opaqueFragment = includeOpaqueFragment && bucket == 4 &&
-                        EffectNamed(shader, "gta_normal_spec_reflect_emissive");
+                    const bool reflectiveFixture = bucket == 4 && EffectNamed(shader, "gta_normal_spec_reflect_emissive", true);
+                    const bool opaqueFragment = includeOpaqueFragment && reflectiveFixture;
                     const bool nightEmission = EffectNamed(shader, "gta_emissivenight", true) ||
                         EffectNamed(shader, "gta_glass_emissivenight", true) ||
                         EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
                     const bool signal = bucket == 4 && IsSignalLens(shader);
-                    // 60 Diner draws db_diner4_lit over the opaque db_diner4 backing
-                    // with SRCALPHA/ONE and no depth write. Keep traffic lenses on their own atlas path.
-                    const bool additiveSign = !signal && selection != DrawableMeshes::World &&
-                        EffectNamed(shader, "gta_emissivestrong_alpha");
-                    const bool emissive = signal || additiveSign || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
+                    const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t));
+                    if (!geometry || !shader) continue;
+                    // Strong neon (including 60 Diner) also works before the first visible draw.
+                    // Reflective lamp housings share their shader with bulbs, so require a live
+                    // positive additive pass for those instead of making entire poles glow.
+                    const bool strong = !signal && EffectNamed(shader, "gta_emissivestrong", true);
+                    const bool forward = bucket != 0 && bucket != 2 && bucket != 3;
+                    uint32_t additiveBlend = !signal && !storefront && (forward || bucket == 2 || bucket == 3) ?
+                        ObservedBlend(modelId, geometry, shader) : 0u;
+                    if (strong && !additiveBlend) additiveBlend = Protocol::Additive;
+                    const bool emissive = signal || additiveBlend || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
                         EffectNamed(shader, "gta_glass_emissive", true);
-                    if (selection == DrawableMeshes::Storefronts && !storefront)
+                    const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture;
+                    if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
-                    if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront && !opaqueFragment && !emissive)
+                    if (forward && !storefront && !opaqueFragment && !emissive)
                     {
                         ++skipped;
                         continue;
                     }
-                    if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
-                        result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || emissive, bucket == 2,
-                            storefront, emissive, nightEmission, additiveSign || (emissive && bucket != 0 && bucket != 2 && bucket != 3),
-                            additiveSign, signal });
+                    result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || (emissive && !reflectiveFixture),
+                        bucket == 2 && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal });
                 }
             }
             break;
@@ -1728,7 +1763,7 @@ namespace
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto& dg : ReadDrawableGeometries(drawable, stats.meshes[size_t(MeshStatus::Shader)], selection, includeOpaqueFragment))
+        for (const auto& dg : ReadDrawableGeometries(drawable, model, stats.meshes[size_t(MeshStatus::Shader)], selection, includeOpaqueFragment))
         {
             MeshSource source{};
             source.model = model;
@@ -1743,9 +1778,9 @@ namespace
             source.emissive = dg.emissive;
             source.emissiveNight = dg.emissiveNight;
             source.emissiveOnly = dg.emissiveOnly;
-            source.additiveSign = dg.additiveSign;
+            source.additiveBlend = dg.additiveBlend;
             source.trafficSignal = dg.trafficSignal;
-            source.groundOnly = selection == DrawableMeshes::GroundAndStorefronts && !dg.storefront;
+            source.groundOnly = selection == DrawableMeshes::GroundAndStorefronts && !dg.storefront && !dg.emissiveOnly;
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
             {
@@ -2275,6 +2310,14 @@ namespace
 
         if (refreshStatic)
         {
+            {
+                std::lock_guard lock(additiveMutex);
+                std::erase_if(observedAdditive, [now](const auto& pair) { return now > pair.second.seen + 30000; });
+                collectedAdditive = observedAdditive;
+            }
+            additiveModels.clear();
+            for (const auto& entry : collectedAdditive)
+                additiveModels.insert(static_cast<uint16_t>(entry.first >> 48));
             std::erase_if(cache, [&](const auto& entry)
             {
                 if (now - entry.second.lastUsed < UnusedLifetime)
@@ -2848,17 +2891,18 @@ namespace
         if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
-            size_t glassInstances = 0, emissiveInstances = 0, signalInstances = 0;
+            size_t glassInstances = 0, emissiveInstances = 0, signalInstances = 0, additiveInstances = 0;
             for (size_t i = 0; i < snapshot->Size(); ++i)
             {
                 glassInstances += snapshot->At(i).mesh->storefront;
                 emissiveInstances += snapshot->At(i).mesh->emissive;
                 signalInstances += snapshot->At(i).mesh->IsSignal();
+                additiveInstances += snapshot->At(i).mesh->additiveBlend != 0;
             }
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive including %zu traffic signals), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive including %zu traffic signals and %zu additive), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], includeBuildings ? "on" : "off", buildings, objects, dummyObjects, vehicles,
                 stats.buildings, stats.objects, stats.vehicles, stats.peds,
-                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->Size(), glassInstances, emissiveInstances, signalInstances, stats.triangles,
+                stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->Size(), glassInstances, emissiveInstances, signalInstances, additiveInstances, stats.triangles,
                 stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
@@ -2869,20 +2913,33 @@ namespace
             published.store(std::move(snapshot));
     }
 
-    void ObserveSign(IDirect3DDevice9* real, UINT primitives, uint32_t frame)
+    void ObserveSign(IDirect3DDevice9* real, UINT primitives, uint32_t frame, bool knownShader, uint32_t blend)
     {
         IDirect3DBaseTexture9* texture = nullptr;
         if (FAILED(real->GetTexture(0, &texture)) || !texture) return;
         const auto address = reinterpret_cast<uintptr_t>(texture);
         texture->Release();
 
+        float strength[4]{};
+        if (knownShader && (FAILED(real->GetPixelShaderConstantF(66, strength, 1)) ||
+            !std::isfinite(strength[0]) || strength[0] < 0.f || strength[0] > 255.f)) return;
+        if (blend && primitives && primitives <= 65535 && (!knownShader || strength[0] > 0.f))
+        {
+            uint16_t model{};
+            const float* place = nullptr;
+            if (EntityClass::CurrentModel(model, place))
+            {
+                std::lock_guard lock(additiveMutex);
+                observedAdditive[AdditiveKey(model, primitives, address)] = {blend, GetTickCount64()};
+            }
+        }
+        // Other effects can use unrelated constants. Retain their mesh UVs and material gain.
+        if (!knownShader) return;
         // GTA computes UV as dot(globalAnimUV0/1.xyz, float3(uv, 1)).
         // The unused fourth components can contain NaNs even on valid draws.
-        float world[4], uv[2][4], strength[4];
+        float world[4], uv[2][4];
         if (FAILED(real->GetVertexShaderConstantF(3, world, 1)) ||
-            FAILED(real->GetVertexShaderConstantF(208, uv[0], 2)) ||
-            FAILED(real->GetPixelShaderConstantF(66, strength, 1)) ||
-            !std::isfinite(strength[0]) || strength[0] < 0.f || strength[0] > 255.f) return;
+            FAILED(real->GetVertexShaderConstantF(208, uv[0], 2))) return;
         for (int j = 0; j < 3; ++j)
             if (!std::isfinite(world[j]) || !std::isfinite(uv[0][j]) || !std::isfinite(uv[1][j]) ||
                 std::abs(uv[0][j]) > 65536.f || std::abs(uv[1][j]) > 65536.f) return;
@@ -2950,13 +3007,13 @@ namespace
     }
 
     // Capture animated draws every frame. Only the global night factor at c45 is shared and sampled infrequently.
-    void ObserveEmission(IDirect3DDevice9* device, D3DPRIMITIVETYPE, UINT primitives)
+    void ObserveEmission(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives)
     {
         if (!reflectionsEnabled.load(std::memory_order_relaxed))
             return;
         const uint32_t frame = FrameHistory::Frame();
         static uint32_t sampledFrame = 0;
-        if (!frame || (link.signs.empty() && (frame % 30 != 0 || sampledFrame == frame)))
+        if (!frame || type != D3DPT_TRIANGLELIST)
             return;
         const auto* target = RenderSkip::CurrentTarget();
         if (!target || std::strcmp(target, "FullScreenCopy") != 0)
@@ -2968,6 +3025,7 @@ namespace
         const auto number = DrawCapture::ShaderNumber(ps, true);
         ps->Release();
         // Forward colour variants with TextureSampler at s0 and emissiveMultiplier at c66.
+        bool knownShader = true;
         switch (number)
         {
         case 167: case 168: case 176: case 177:
@@ -2976,9 +3034,25 @@ namespace
         case 203: case 204: case 211: case 212:
         case 214: case 215: case 222: case 223:
         case 380: case 381: case 388: case 389:
-            ObserveSign(real, primitives, frame);
+        case 391: case 392: case 399: case 400:
             break;
+        default:
+            knownShader = false;
         }
+        DWORD enabled, dst, op, src, depth, write, channels;
+        uint32_t blend = 0;
+        if (SUCCEEDED(real->GetRenderState(D3DRS_ALPHABLENDENABLE, &enabled)) && enabled &&
+            SUCCEEDED(real->GetRenderState(D3DRS_DESTBLEND, &dst)) && dst == D3DBLEND_ONE &&
+            SUCCEEDED(real->GetRenderState(D3DRS_BLENDOP, &op)) && op == D3DBLENDOP_ADD &&
+            SUCCEEDED(real->GetRenderState(D3DRS_ZENABLE, &depth)) && depth &&
+            SUCCEEDED(real->GetRenderState(D3DRS_ZWRITEENABLE, &write)) && !write &&
+            SUCCEEDED(real->GetRenderState(D3DRS_COLORWRITEENABLE, &channels)) && (channels & 7u) &&
+            SUCCEEDED(real->GetRenderState(D3DRS_SRCBLEND, &src)))
+        {
+            if (src == D3DBLEND_SRCALPHA) blend = Protocol::Additive;
+            if (src == D3DBLEND_ONE) blend = Protocol::UnscaledAdditive;
+        }
+        if (knownShader || blend) ObserveSign(real, primitives, frame, knownShader, blend);
         if (frame % 30 != 0 || sampledFrame == frame) return;
         if (number != 167 && number != 168 && number != 176 && number != 177 && number != 203 && number != 204 &&
             number != 211 && number != 212 && number != 380 && number != 381 && number != 388 && number != 389)
@@ -3374,7 +3448,7 @@ namespace
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
-                if (mesh.additiveSign) out.MaterialSlots |= Protocol::AdditiveSign;
+                out.MaterialSlots |= mesh.additiveBlend;
                 if (diffuseSlot && sign.texture)
                 {
                     link.signs.push_back({sign, mesh.diffuseParameter});

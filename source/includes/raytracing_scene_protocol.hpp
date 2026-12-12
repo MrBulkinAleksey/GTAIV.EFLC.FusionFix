@@ -88,7 +88,9 @@ namespace RayTracingSceneProtocol
     };
     static_assert(sizeof(EmissiveDraw) == 32);
 
-    constexpr uint32_t AdditiveSign = 1u << 15; // emissive-only MaterialSlots, independent of night fading
+    // Low bits of MaterialSlots on emissive geometry only. Keep the high word for UV animation.
+    constexpr uint32_t Additive = 1u << 15; // SRCALPHA / ONE
+    constexpr uint32_t UnscaledAdditive = Additive | (1u << 14); // ONE / ONE
 
     struct Instance
     {

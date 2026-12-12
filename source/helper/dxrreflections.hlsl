@@ -336,11 +336,11 @@ float2 UnpackHalf2(uint packed)
     return float2(f16tof32(packed & 0xffffu), f16tof32(packed >> 16));
 }
 
-float3 SampleTexturePool(uint slot, float2 uv)
+float4 SampleTextureRGBA(uint slot, float2 uv)
 {
     const uint4 info = texturePool.Load4((slot - 1u) * 16u);
     if (info.y == 0u || info.z == 0u)
-        return float3(0.24, 0.24, 0.25);
+        return float4(0.24, 0.24, 0.25, 0.0);
     const int2 extent = int2(info.yz);
     const float2 texel = frac(uv) * float2(extent) - 0.5;
     const int2 corner = int2(floor(texel));
@@ -348,7 +348,7 @@ float3 SampleTexturePool(uint slot, float2 uv)
     const int2 a = int2(corner.x < 0 ? extent.x - 1 : corner.x, corner.y < 0 ? extent.y - 1 : corner.y);
     const int2 b = int2(a.x + 1 == extent.x ? 0 : a.x + 1, a.y + 1 == extent.y ? 0 : a.y + 1);
     const int2 coords[4] = { a, int2(b.x, a.y), int2(a.x, b.y), b };
-    float3 c[4];
+    float4 c[4];
     [unroll]
     for (uint k = 0; k < 4; ++k)
     {
@@ -356,9 +356,14 @@ float3 SampleTexturePool(uint slot, float2 uv)
         float3 rgb = float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) * (1.0 / 255.0);
         if ((info.w & 1u) != 0u)
             rgb = DecodeSrgb(rgb);
-        c[k] = rgb;
+        c[k] = float4(rgb, float(packed >> 24) / 255.0);
     }
     return lerp(lerp(c[0], c[1], weight.x), lerp(c[2], c[3], weight.x), weight.y);
+}
+
+float3 SampleTexturePool(uint slot, float2 uv)
+{
+    return SampleTextureRGBA(slot, uv).rgb;
 }
 
 float SampleTextureAlpha(uint slot, float2 uv)
@@ -393,6 +398,10 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
     const uint diffuseSlot = meta.z;
     if (diffuseSlot == 0u)
         return true;
+    // A solid fixture can also have an additive pass. Its glow mask must
+    // not cut holes into the underlying housing for world and shadow rays.
+    if (((meta.y >> 24) & 96u) == 32u && (instanceMeta.Load(instanceId * 96u + 28u) & 0x8000u))
+        return true;
     const uint baseUV = instanceMeta.Load(instanceId * 96u + 16u);
     const uint3 packedUv = surfaceUvs.Load3(baseUV * 4u + primitiveId * 12u);
     float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
@@ -411,10 +420,16 @@ float4 UnpackRgba8(uint color)
     return float4(color & 255u, (color >> 8) & 255u, (color >> 16) & 255u, (color >> 24) & 255u) * (1.0 / 255.0);
 }
 
+float3 LimitRadiance(float3 c, float limit)
+{
+    const float peak = RadiancePeak(c);
+    return peak > limit ? c * (limit / peak) : c;
+}
+
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit)
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit, bool lighting)
 {
     animatedHit = false;
     firstDistance = -1.0;
@@ -461,9 +476,14 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             if ((uint)clamp(row, 0.0, 2.0) != ((signalRows >> (2u * (group - 1u))) & 3u))
                 continue;
         }
-        const float alpha = SampleTextureAlpha(meta.z, coord) * vertex.a;
-        if (alpha <= 1.0 / 255.0)
-            continue;
+        // Filter colour and coverage at the same UV so narrow strokes do not
+        // disappear between point-sampled alpha texels. ONE/ONE ignores alpha.
+        const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
+        const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
+        const float4 texel = SampleTextureRGBA(meta.z, coord);
+        const float alpha = unscaled ? 1.0 : texel.a * vertex.a;
+        float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
+        if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
         const float t = query.CandidateTriangleRayT();
         if (count == 4u)
         {
@@ -479,9 +499,16 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             --insert;
         }
         depths[insert] = t;
-        const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
-        const float remaining = additive ? 1.0 : 1.0 - saturate(alpha);
-        layers[insert] = float4(SampleTexturePool(meta.z, coord) * vertex.rgb * (strength * alpha), remaining);
+        if (lighting)
+        {
+            // The projected solid angle already supplies distance falloff. Keep the
+            // radiance of bright additive signs up to the reflection HDR ceiling.
+            if (offsets.w & 0x8000u)
+                emitted = LimitRadiance(emitted, 8.0) * (1.0 - smoothstep(12.0, 16.0, t));
+            else
+                emitted = LimitRadiance(emitted, 3.0) * (0.5 / (1.0 + 0.05 * t*t));
+        }
+        layers[insert] = float4(emitted, additive ? 1.0 : 1.0 - saturate(alpha));
         count = min(count + 1u, 4u);
     }
     float3 sum = 0.0;
@@ -503,7 +530,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
 {
     dynamicEmission = false;
     if (lightCount == 0u)
-        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission);
+        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false);
 
     const float2 start = (ray.Origin.xy - gridOrigin.xy) / 24.0;
     int2 cell = int2(floor(start));
@@ -566,7 +593,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
         }
     }
     bool animated;
-    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated);
+    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false);
     dynamicEmission = dynamicEmission || animated;
     if (nearest >= solidDistance) return layer;
     if (firstDistance < 0.0) firstDistance = nearest;
@@ -638,8 +665,8 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
         const float2 bary = query.CommittedTriangleBarycentrics();
         float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
             UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
-        const uint normalSlot = material.w & 65535u;
         const bool emissive = ((meta.y >> 24) & 32u) != 0u;
+        const uint normalSlot = emissive ? 0u : material.w & 65535u;
         const uint specSlot = emissive ? 0u : material.w >> 16;
         if (emissive)
         {
@@ -874,12 +901,6 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
     return attenDist * spot * nl;
 }
 
-float3 LimitRadiance(float3 c, float limit)
-{
-    const float peak = RadiancePeak(c);
-    return peak > limit ? c * (limit / peak) : c;
-}
-
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
 float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight)
@@ -936,13 +957,13 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     float t, blocker;
     bool solid = TraceDistance(ray, blocker);
     bool animated;
-    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t, animated).rgb;
+    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t, animated, true).rgb;
     if (t < 0.0) return 0.0;
     float c = saturate(dot(ray.Direction,axis));
     float ratio = nl * area * c*c*c / 3.14159265;
     // Secondary hits have no companion cosine ray. Bound their grazing weights.
     float weight = any(diffuseDir != 0.0) ? ratio / (1.0 + ratio) : min(1.0, ratio);
-    return LimitRadiance(emitted, 3.0) * (weight * 0.5 / (1.0 + 0.05 * t*t));
+    return emitted * weight;
 }
 
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront)
@@ -2502,9 +2523,9 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             float t, diffuseWeight;
             float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight);
             bool animated;
-            const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t, animated);
+            const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t, animated, true);
             if (t >= 0.0)
-                indirect = indirect * emission.a + LimitRadiance(emission.rgb, 3.0) * (diffuseWeight * 0.5 / (1.0 + 0.05 * t * t));
+                indirect = indirect * emission.a + emission.rgb * diffuseWeight;
             indirect += guided;
         }
     }
