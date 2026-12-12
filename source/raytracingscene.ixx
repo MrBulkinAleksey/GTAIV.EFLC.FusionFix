@@ -31,6 +31,7 @@ import inireload;
 import upscaler;
 import drawcapture;
 import framehistory;
+import nightshadows;
 import renderskip;
 
 namespace
@@ -176,6 +177,12 @@ namespace
     // The game thread snapshots the pre-cull list while building its draw commands.
     std::mutex lightMutex;
     std::vector<rage::CLightSource> submittedLights;
+    struct EmergencyLights
+    {
+        float positions[128][3];
+        unsigned count;
+    };
+    EmergencyLights submittedFlashes{};
     float lastCameraPos[3]{};
     std::atomic<float> capturedNightEmission{-1.0f};
     std::atomic<uint64_t> capturedNightAt{0};
@@ -2057,6 +2064,8 @@ namespace
         const auto address = Read<uintptr_t>(base + allocation::LightArrayPointerRva);
         const auto count = Read<uint32_t>(base + allocation::LightCountRva);
         std::lock_guard lock(lightMutex);
+        // Snapshot the emitters with the game light list before the next simulation frame.
+        submittedFlashes.count = CopyEmergencyLightPositions(submittedFlashes.positions, std::size(submittedFlashes.positions));
         submittedLights.resize(address > 0x10000 && count <= 4096 ? count : 0);
         if (!submittedLights.empty() && !Copy(submittedLights.data(), address, count * sizeof(rage::CLightSource)))
             submittedLights.clear();
@@ -2069,13 +2078,30 @@ namespace
         if (drawnLightFrame != out.FrameIndex)
             drawnLights.clear();
         const size_t drawn = drawnLights.size();
-        auto& lights = drawnLights;
+        static std::vector<Protocol::Light> lights;
+        lights.assign(drawnLights.begin(), drawnLights.end());
+        EmergencyLights flashes;
         static std::vector<rage::CLightSource> submitted;
         {
             std::lock_guard lock(lightMutex);
             submitted.clear();
             submitted.swap(submittedLights);
+            flashes = submittedFlashes;
         }
+        const unsigned flashCount = flashes.count;
+        const auto isFlash = [&](const Protocol::Light& light)
+        {
+            namespace F = Protocol::LightFlags;
+            constexpr auto vehicleFill = F::Vehicle | F::Fill;
+            if ((light.Flags & (vehicleFill | F::Spot)) != vehicleFill) return false;
+            for (unsigned i = 0; i < flashCount; ++i)
+            {
+                const float dx = light.Position[0] - flashes.positions[i][0], dy = light.Position[1] - flashes.positions[i][1];
+                const float dz = light.Position[2] - flashes.positions[i][2];
+                if (dx*dx + dy*dy + dz*dz < 0.02f * 0.02f) return true;
+            }
+            return false;
+        };
         // Keep the draw's final intensity and cone for matching sources.
         auto sameSource = [](const Protocol::Light& a, const Protocol::Light& b)
         {
@@ -2087,23 +2113,32 @@ namespace
         for (const auto& source : submitted)
         {
             if (lights.size() >= 1024) break;
-            if (!(source.mFlags & rage::LF_EXTERIOR) ||
-                !(source.mFlags & (rage::LF_MAP | rage::LF_VEHICLE | rage::LF_TRAFFIC)))
+            if (!(source.mFlags & (rage::LF_MAP | rage::LF_VEHICLE | rage::LF_TRAFFIC)))
                 continue;
             Protocol::Light light{};
-            if (!ConvertLight(&source, light) ||
+            if (!ConvertLight(&source, light) || (!(source.mFlags & rage::LF_EXTERIOR) && !isFlash(light)) ||
                 std::ranges::any_of(lights, [&](const auto& existing) { return sameSource(light, existing); }))
                 continue;
             if ((source.mFlags & rage::LF_VEHICLE) && source.mRadius >= 8.0f && source.mProjTexHash)
                 light.HalfSpacing = headlightSpacing;
             lights.push_back(light);
         }
+        unsigned emergency = 0;
+        if (flashCount)
+            for (auto& light : lights)
+                if (isFlash(light))
+                {
+                    light.Flags &= ~Protocol::LightFlags::Fill;
+                    light.Flags |= Protocol::LightFlags::Emergency | Protocol::LightFlags::Lamp;
+                    light.HalfSpacing = 0.0f;
+                    ++emergency;
+                }
         out.LightCount = uint32_t((std::min)(lights.size(), size_t(Protocol::MaxLights)));
         static uint64_t nextLightLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLightLog)
         {
-            FusionLog::Write("RayTracing", "Lights", "drawn %zu, submitted %zu, merged %zu, sent %u\n",
-                drawn, submitted.size(), lights.size(), out.LightCount);
+            FusionLog::Write("RayTracing", "Lights", "drawn %zu, submitted %zu, merged %zu, sent %u, emergency %u of %u positions\n",
+                drawn, submitted.size(), lights.size(), out.LightCount, emergency, flashCount);
             nextLightLog = GetTickCount64() + 3000;
         }
         if (lights.size() <= Protocol::MaxLights)
@@ -2122,7 +2157,7 @@ namespace
             const float x = eye.x - l.Position[0], y = eye.y - l.Position[1], z = eye.z - l.Position[2];
             const float d2 = x*x + y*y + z*z;
             const float power = (std::max)({l.Color[0], l.Color[1], l.Color[2]});
-            float weight = 1.0f;
+            float weight = (l.Flags & Protocol::LightFlags::Emergency) ? 4.0f : 1.0f;
             if (l.Flags & Protocol::LightFlags::Spot)
             {
                 const float cosine = (x*l.Direction[0] + y*l.Direction[1] + z*l.Direction[2]) / std::sqrt(d2 + 0.01f);
@@ -2158,6 +2193,7 @@ namespace
         {
             std::lock_guard lock(lightMutex);
             submittedLights.clear();
+            submittedFlashes.count = 0;
         }
         {
             std::lock_guard lock(priorityCameraMutex);

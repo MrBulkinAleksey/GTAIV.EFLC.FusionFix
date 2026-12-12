@@ -437,7 +437,8 @@ namespace DxrReflections
                     {
                         const float dx = l.Position[0] - cb.eyePosition[0], dy = l.Position[1] - cb.eyePosition[1];
                         const float dz = l.Position[2] - cb.eyePosition[2];
-                        lamps[lampCount++] = { dx*dx + dy*dy + dz*dz, i };
+                        const float scale = (l.Flags & Protocol::LightFlags::Emergency) ? 0.25f : 1.0f;
+                        lamps[lampCount++] = { (dx*dx + dy*dy + dz*dz) * scale, i };
                     }
                     const int x0 = (std::max)(0, cell(l, 0, -r)), x1 = (std::min)(15, cell(l, 0, r));
                     const int y0 = (std::max)(0, cell(l, 1, -r)), y1 = (std::min)(15, cell(l, 1, r));

@@ -374,6 +374,17 @@ static bool CarLightShadowsOffBySun();
 #include "NightShadowAdmissionRuntime.inl"
 #include "EmergencyTrafficShadowsRuntime.inl"
 
+export unsigned CopyEmergencyLightPositions(float (*positions)[3], unsigned capacity) noexcept
+{
+    namespace flash = EmergencyTrafficShadows;
+    if (!CTimer::m_frameCount) return 0;
+    AcquireSRWLockShared(&flash::flashLock);
+    const unsigned count = flash::Frame() - flash::flashFrame <= 1u ? (std::min)(capacity, flash::flashCount) : 0u;
+    if (count) memcpy(positions, flash::flashPositions, count * sizeof(*positions));
+    ReleaseSRWLockShared(&flash::flashLock);
+    return count;
+}
+
 // LampShadowsInDaylight = 0: the map's lamps (their 2dfx lights, in CE 0xc1e615 where their shadow bits are made) cast no
 // shadows while the sun's cascades are drawn, outside by day: at dusk and dawn the lamps' shadows took some 4 GPU ms on
 // top of the sun's 6, where the sun's light washed them out. Inside, where the game draws no cascades, and once the sun is
@@ -627,6 +638,7 @@ public:
                 EmergencyTrafficShadows::Install(static_cast<unsigned>(std::clamp(iniReader.ReadInteger("NIGHTSHADOWS", "TrafficSignalShadows", 2), 0, 7)),
                     iniReader.ReadInteger("NIGHTSHADOWS", "EmergencyLightShadows", 1) != 0,
                     iniReader.ReadFloat("NIGHTSHADOWS", "TrafficSignalIntensity", 1.05f));
+                EmergencyTrafficShadows::InstallFlashObserver();
                 LampShadowSizeGate::Install(iniReader.ReadFloat("NIGHTSHADOWS", "LampShadowSizeReach", 1.3f),
                     iniReader.ReadInteger("NIGHTSHADOWS", "LampShadowRetention", 0) != 0,
                     iniReader.ReadInteger("NIGHTSHADOWS", "LampShadowFade", 0) != 0,

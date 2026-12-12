@@ -567,12 +567,43 @@ namespace EmergencyTrafficShadows
         }
     }
 
+    // The six native emitters submit vehicle filler points, just like ordinary
+    // vehicle lights. Keep only positions for matching the game's actual light
+    // list. No synthetic flashes, shadow slot allocation or colour heuristics.
+    static SRWLOCK flashLock = SRWLOCK_INIT;
+    static float flashPositions[128][3]{};
+    static unsigned flashCount = 0;
+    static uint32_t flashFrame = 0;
+    static std::atomic<bool> observeFlashes{false};
+
+    static void RecordFlash(const SafetyHookContext& regs) noexcept
+    {
+        const auto* args = reinterpret_cast<const uint32_t*>(regs.esp);
+        if (!CTimer::m_frameCount || args[2] != 0 || args[3] != 0x110 || args[6] < 0x10000) return;
+        const auto* xyz = reinterpret_cast<const float*>(args[6]);
+        if (!Readable(args[6], 3 * sizeof(float))) return;
+        const uint32_t frame = Frame();
+        AcquireSRWLockExclusive(&flashLock);
+        if (flashFrame != frame)
+        {
+            flashFrame = frame;
+            flashCount = 0;
+        }
+        if (flashCount < std::size(flashPositions))
+            memcpy(flashPositions[flashCount++], xyz, 3 * sizeof(float));
+        ReleaseSRWLockExclusive(&flashLock);
+    }
+
     static void OnSubmit(SafetyHookContext& regs) noexcept
     {
         const fusionfix::shadows::FloatingPointState fp;
         const uint32_t caller = *reinterpret_cast<const uint32_t*>(regs.esp) - static_cast<uint32_t>(game) - 5;
         if (caller == TrafficSiteRva) { if (trafficRequested) TrafficSignal::Observe(regs); }
-        else if (emergencyRequested && lab_siren::PoliceSite(caller)) Emergency::Promote(regs, caller);
+        else if (lab_siren::PoliceSite(caller))
+        {
+            if (observeFlashes) RecordFlash(regs);
+            if (emergencyRequested) Emergency::Promote(regs, caller);
+        }
     }
     static void OnSelectionResult() noexcept { if (trafficRequested) TrafficSignal::Result(); }
 
@@ -584,6 +615,20 @@ namespace EmergencyTrafficShadows
     static bool CallsSubmit(uint32_t rva) noexcept
     {
         return Bytes(rva, {0xE8}) && rva + 5 + Word(rva + 1) == SubmitRva;
+    }
+
+    // DXR also works without the native seven-slot shadow allocator. Share
+    // the existing hook when present, otherwise install only the observer.
+    static void InstallFlashObserver() noexcept
+    {
+        for (const auto site : lab_siren::PoliceSites)
+            if (!CallsSubmit(site)) return;
+        if (!submitHook)
+        {
+            if (!Bytes(SubmitRva, {0xFF,0x74,0x24,0x40,0xF3,0x0F,0x10,0x44,0x24,0x38})) return;
+            submitHook = safetyhook::create_mid(game + SubmitRva, OnSubmit);
+        }
+        observeFlashes = static_cast<bool>(submitHook);
     }
 
     // After the allocation adapter and only with its publication on; every site is checked first.

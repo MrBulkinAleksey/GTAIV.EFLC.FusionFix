@@ -14,7 +14,7 @@ struct LocalLight
     float3 position;
     float inverseRadius;
     float3 color;
-    uint flags;          // 1: spot, 2: fill, 4: vehicle
+    uint flags;          // 1: spot, 2: fill, 4: vehicle, 8: lamp, 16: emergency
     float3 direction;
     float outerCos;
     float innerCos;
@@ -92,6 +92,7 @@ static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 static const uint LightFlagVehicle = 4u;
+static const uint LightFlagEmergency = 16u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
@@ -467,8 +468,9 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
 
 // A deferred light illuminates surfaces but has no triangles of its own. Test only
 // apertures along the reflected segment, stopping at the first opaque surface.
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance)
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool flashHit)
 {
+    flashHit = false;
     if (lightCount == 0u)
         return TraceEmissive(ray, solidDistance, firstDistance);
 
@@ -511,7 +513,8 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
         if (facing <= 0.0) continue;
         const float2 right = float2(lamp.direction.y, -lamp.direction.x);
         const float2 offset = right * (lamp.halfSpacing / max(length(right), 1e-4));
-        const float radius = (lamp.flags & LightFlagVehicle) ? 0.13 : 0.19;
+        const bool flash = (lamp.flags & LightFlagEmergency) != 0u;
+        const float radius = flash ? 0.16 : ((lamp.flags & LightFlagVehicle) ? 0.13 : 0.19);
         [loop]
         for (int side = 1; side >= (lamp.halfSpacing > 0.0 ? -1 : 1); side -= 2)
         {
@@ -525,6 +528,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
             const float front = t - sqrt(radius2 - d2);
             if (front < ray.TMin || front >= nearest) continue;
             nearest = front;
+            flashHit = flash;
             // Preserve hue under the reflection composite's per-channel HDR ceiling.
             glow = lamp.color * (facing * min(1.0, 8.0 / max(RadiancePeak(lamp.color), 1e-4)) *
                 (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
@@ -890,6 +894,18 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 
         const float atten = DirectAttenuation(light, normal, dir, attenDist);
         if (atten <= 0.0) continue;
+        // A brief flash must not depend on which weaker lights the reservoir picked.
+        if (light.flags & LightFlagEmergency)
+        {
+            const float dist = sqrt(distSq);
+            if (!TraceShadowAny(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35), storefront))
+            {
+                const float3 rad = light.color * atten;
+                diffuse += albedo * rad;
+                highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
+            }
+            continue;
+        }
         float score = RadiancePeak(light.color) * atten;
         uint idx = i;
         float aVal = atten;
@@ -1182,7 +1198,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
         light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
     }
     float emissionDistance;
-    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance);
+    bool flashHit;
+    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, flashHit);
     light = light * emission.a + emission.rgb;
     if (!solid && emissionDistance < 0.0) return 0.0;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
@@ -1472,7 +1489,13 @@ void Trace(uint3 id : SV_DispatchThreadID)
             radiance = 0.0;
         }
         float emissionDistance;
-        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance);
+        bool flashHit;
+        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, flashHit);
+        if (flashHit)
+        {
+            movingHit = true;
+            reflectionMotion[id.xy] = 0.0;
+        }
         if (emissionDistance >= 0.0)
         {
             if (hitDist < 0.0)
@@ -2188,6 +2211,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     LightIterator iter = BeginLights(position);
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
     float2 powerPair = 0.0;
+    float flashPower = 0.0, flashBlocked = 0.0;
     float total = 0.0, chosenPower = 0.0;
     uint chosen = 0, index;
     [loop]
@@ -2195,6 +2219,12 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     {
         float power = LampPower(lights[index], position, n);
         if (power <= 0.0) continue;
+        if (lights[index].flags & LightFlagEmergency)
+        {
+            flashPower += power;
+            flashBlocked += BlockedPower(origin, lights[index].position, power);
+            continue;
+        }
         uint candidate = index;
         if (power > powerPair.y)
         {
@@ -2219,11 +2249,13 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             chosenPower = power;
         }
     }
-    if (powerPair.x < 0.002) return 0.0;
-    float blocked = BlockedPower(origin, lights[best.x].position, powerPair.x);
+    if (powerPair.x < 0.002 && flashPower < 0.002) return 0.0;
+    float blocked = flashBlocked;
+    if (powerPair.x >= 0.002)
+        blocked += BlockedPower(origin, lights[best.x].position, powerPair.x);
     if (powerPair.y >= 0.002)
         blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
-    const float scale = 0.45 / (powerPair.x + powerPair.y + total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    const float scale = 0.45 / (powerPair.x + powerPair.y + flashPower + total + RadiancePeak(ambientColor) * ambientScale + 0.05);
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     float sum = total;
     uint samples = 1;
@@ -2246,7 +2278,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);
             if (!count || candidate >= lightCount || any(candidate == best)) continue;
             const LocalLight lamp = lights[candidate];
-            if ((packed >> 16u) != LampTag(lamp)) continue;
+            if ((lamp.flags & LightFlagEmergency) || (packed >> 16u) != LampTag(lamp)) continue;
             const float power = LampPower(lamp,position,n);
             const float oldWeight = asfloat(oldReservoirs[address + int2(1,0)]);
             if (power <= 0.0 || !isfinite(oldWeight) || oldWeight <= 0.0) continue;
@@ -2573,7 +2605,9 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 moving = hit.dynamic;
             }
             float t;
-            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t);
+            bool flashHit;
+            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, flashHit);
+            moving = moving || flashHit;
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
             {
