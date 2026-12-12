@@ -66,6 +66,9 @@ cbuffer Constants : register(b0)
     uint4 lampMasks[128];
     float waterTime;
     float3 waterPad;
+    float4 signCenters[32]; // xyz world centre, w bounding radius
+    float4 signExtents[32]; // xyz world half extents, w active strength
+    uint4 signMasks[64];
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -834,6 +837,76 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
     return attenDist * spot * nl;
 }
 
+float3 LimitRadiance(float3 c, float limit)
+{
+    const float peak = RadiancePeak(c);
+    return peak > limit ? c * (limit / peak) : c;
+}
+
+// Project the most important nearby emitter onto a rectangle perpendicular to the
+// receiver-to-centre direction. This proposal never substitutes for the actual mesh.
+float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight)
+{
+    diffuseWeight = 1.0;
+    int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
+    if (any(cell < 0) || any(cell >= 16)) return 0.0;
+    uint index = cell.y * 16 + cell.x;
+    uint mask = signMasks[index >> 2u][index & 3u];
+    float best = 0.0;
+    uint selected = 0u;
+    [loop]
+    while (mask != 0u)
+    {
+        uint j = firstbitlow(mask);
+        mask &= mask - 1u;
+        float3 delta = signCenters[j].xyz - origin;
+        float r = signCenters[j].w;
+        float d2 = dot(delta, delta);
+        if (d2 < 0.04 || d2 > (16.0 + r) * (16.0 + r)) continue;
+        float projected = saturate((dot(delta,n) + r) * rsqrt(d2));
+        float score = projected * signExtents[j].w * r*r / (d2 + r*r);
+        if (score > best) { best = score; selected = j; }
+    }
+    if (best <= 0.0005) return 0.0;
+
+    float3 axis = signCenters[selected].xyz - origin;
+    float dist = length(axis);
+    axis /= dist;
+    float3 u = normalize(cross(abs(axis.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), axis));
+    float3 v = cross(axis, u);
+    float3 extent = signExtents[selected].xyz;
+    float2 halfSize = max(0.04, float2(dot(abs(u),extent), dot(abs(v),extent))) / dist;
+    float area = 4.0 * halfSize.x * halfSize.y;
+
+    // Balance heuristic for one cosine ray and one uniform rectangle sample.
+    // The rectangle's solid angle density is 1 / (area * cos(theta)^3).
+    float cosD = dot(diffuseDir, axis);
+    if (cosD > 0.0 && all(abs(float2(dot(diffuseDir,u), dot(diffuseDir,v))) <= halfSize * cosD))
+    {
+        float ratio = saturate(dot(diffuseDir,n)) * area * cosD*cosD*cosD / 3.14159265;
+        diffuseWeight = ratio / (1.0 + ratio);
+    }
+    float x = Random(state);
+    float y = Random(state);
+    float2 uv = (2.0 * float2(x,y) - 1.0) * halfSize;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = normalize(axis + u * uv.x + v * uv.y);
+    ray.TMin = 0.035;
+    ray.TMax = 16.0;
+    float nl = dot(n,ray.Direction);
+    if (nl <= 0.0) return 0.0;
+    float t, blocker;
+    bool solid = TraceDistance(ray, blocker);
+    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t).rgb;
+    if (t < 0.0) return 0.0;
+    float c = saturate(dot(ray.Direction,axis));
+    float ratio = nl * area * c*c*c / 3.14159265;
+    // Secondary hits have no companion cosine ray. Bound their grazing weights.
+    float weight = any(diffuseDir != 0.0) ? ratio / (1.0 + ratio) : min(1.0, ratio);
+    return LimitRadiance(emitted, 3.0) * (weight * 0.5 / (1.0 + 0.05 * t*t));
+}
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront)
 {
     const float3 normal = hit.worldNormal;
@@ -977,6 +1050,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
         diffuse += albedo * rad;
         highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
+    }
+
+    if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
+    {
+        float unused;
+        diffuse += albedo * SampleSign(worldPos + normal * 0.04, normal, 0.0, state, unused);
     }
 
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
@@ -1617,12 +1696,6 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     const bool hit = hitWeight * 2.0 >= total;
     outputReflection[id.xy] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
     reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1.0, dynamicTap ? -rough : rough);
-}
-
-float3 LimitRadiance(float3 c, float limit)
-{
-    const float peak = RadiancePeak(c);
-    return peak > limit ? c * (limit / peak) : c;
 }
 
 [numthreads(8, 8, 1)]
@@ -2380,12 +2453,14 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             }
             indirect = LimitRadiance(bounce, 1.5) * (0.32 / (1.0 + 0.08 * hit.t * hit.t));
         }
-        if (flags & FlagEmissive)
+        if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
-            float t;
+            float t, diffuseWeight;
+            float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight);
             const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t);
             if (t >= 0.0)
-                indirect = indirect * emission.a + LimitRadiance(emission.rgb, 3.0) * (0.5 / (1.0 + 0.05 * t * t));
+                indirect = indirect * emission.a + LimitRadiance(emission.rgb, 3.0) * (diffuseWeight * 0.5 / (1.0 + 0.05 * t * t));
+            indirect += guided;
         }
     }
     if (flags & FlagProbes)

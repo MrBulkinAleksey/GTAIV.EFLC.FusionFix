@@ -1304,7 +1304,7 @@ namespace
 
     enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts };
 
-    bool EffectNamed(uintptr_t shader, const char* effect)
+    bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha = false)
     {
         // grmShaderFx holds the effect name and preset name at +0x44 and +0x48.
         const size_t length = std::strlen(effect);
@@ -1312,10 +1312,12 @@ namespace
         {
             char name[64]{};
             const auto address = Read<uintptr_t>(shader + offset);
-            if (length < sizeof(name) && Copy(name, address, sizeof(name) - 1) &&
-                _strnicmp(name, effect, length) == 0 &&
-                (name[length] == '\0' || _stricmp(name + length, ".sps") == 0 || _stricmp(name + length, ".fxc") == 0))
-                return true;
+            if (length >= sizeof(name) || !Copy(name, address, sizeof(name) - 1) || _strnicmp(name, effect, length))
+                continue;
+            const char* suffix = name + length;
+            // ProLaps lettering and SHARK text use separate _alpha presets over an emissive backing.
+            if (allowAlpha && !_strnicmp(suffix, "_alpha", 6)) suffix += 6;
+            if (!*suffix || !_stricmp(suffix, ".sps") || !_stricmp(suffix, ".fxc")) return true;
         }
         return false;
     }
@@ -1378,12 +1380,12 @@ namespace
                     // belonging to bucket 4. Street-light fragments use it for the pole and its fixture.
                     const bool opaqueFragment = includeOpaqueFragment && bucket == 4 &&
                         EffectNamed(shader, "gta_normal_spec_reflect_emissive");
-                    const bool nightEmission = EffectNamed(shader, "gta_emissivenight") ||
-                        EffectNamed(shader, "gta_glass_emissivenight") ||
+                    const bool nightEmission = EffectNamed(shader, "gta_emissivenight", true) ||
+                        EffectNamed(shader, "gta_glass_emissivenight", true) ||
                         EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
                     const bool signal = bucket == 4 && IsSignalLens(shader);
-                    const bool emissive = signal || nightEmission || EffectNamed(shader, "gta_emissive") ||
-                        EffectNamed(shader, "gta_glass_emissive");
+                    const bool emissive = signal || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
+                        EffectNamed(shader, "gta_glass_emissive", true);
                     if (selection == DrawableMeshes::Storefronts && !storefront)
                         continue;
                     if (bucket != 0 && bucket != 2 && bucket != 3 && !storefront && !opaqueFragment && !emissive)

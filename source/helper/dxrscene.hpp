@@ -114,8 +114,8 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
-                    log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
-                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, shared->ResidentMeshes, built, rejectedMeshes,
+                    log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
+                        shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, signs.size(), shared->ResidentMeshes, built, rejectedMeshes,
                         residentTextures, residentTextureBytes / 1048576.0, texturePoolBytes / 1048576.0,
                         residentBytes / 1048576.0, blasBudgetMiB, residentStorefrontBytes / 1048576.0, shared->SkippedByBudget);
                 }
@@ -203,6 +203,15 @@ namespace DxrScene
             }
         }
 
+        // Sampling guides only. The ray query evaluates the actual textured triangles.
+        struct SignBounds
+        {
+            float center[3], radius;
+            float extent[3], strength;
+            bool night;
+        };
+        const std::vector<SignBounds>& Signs() const { return signs; }
+
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
@@ -218,6 +227,7 @@ namespace DxrScene
             float corners[8][3]{};
         };
         std::vector<GlassBounds> glassBounds;
+        std::vector<SignBounds> signs;
         bool movingGlass = false;
         struct Bottom
         {
@@ -712,7 +722,7 @@ namespace DxrScene
             entry.cutout = cutout;
             entry.emissive = emissive;
             entry.storefront = storefront;
-            if (storefront && mesh.Vertices)
+            if ((storefront || emissive) && mesh.Vertices)
             {
                 for (int axis = 0; axis < 3; ++axis)
                 {
@@ -1195,6 +1205,7 @@ namespace DxrScene
             if (!motion)
             {
                 glassBounds.clear();
+                signs.clear();
                 movingGlass = false;
                 ++revision;
                 previousDescs.resize(shared->InstanceCount);
@@ -1283,6 +1294,31 @@ namespace DxrScene
                 InstanceMeta meta{};
                 const auto& bottom = found->second;
                 const auto tris = static_cast<uint32_t>(bottom.normals.size());
+                // The static tail survives motion packets. Exclude traffic lenses and moving lights.
+                if (!motion && i >= shared->DynamicCount && !bottom.dynamic && emissive && texSlot && !storefront &&
+                    !(instance.Flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) &&
+                    !(emissiveOnly && instance.MaterialSlots >= 1 && instance.MaterialSlots <= 4))
+                {
+                    SignBounds box{};
+                    std::memcpy(&box.strength, &instance.Reserved, sizeof(float));
+                    box.night = (instance.Flags & Protocol::InstanceFlags::EmissiveNight) != 0;
+                    float r2 = 0;
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        const auto& m = desc.Transform[a];
+                        box.center[a] = m[3];
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            const float lo = bottom.bounds[0][k], hi = bottom.bounds[1][k];
+                            box.center[a] += m[k] * (lo + hi) * 0.5f;
+                            box.extent[a] += std::abs(m[k]) * (hi - lo) * 0.5f;
+                        }
+                        r2 += box.extent[a] * box.extent[a];
+                    }
+                    box.radius = std::sqrt(r2);
+                    if (box.radius >= 0.15f && box.radius <= 12.0f && std::isfinite(box.strength) && box.strength > 0)
+                        signs.push_back(box);
+                }
                 meta.triangleOffset = bottom.triangleOffset;
                 meta.uvOffset = meta.triangleOffset + tris;
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;

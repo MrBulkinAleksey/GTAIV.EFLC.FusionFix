@@ -71,9 +71,11 @@ namespace DxrReflections
         uint32_t lampIndices[64];
         uint32_t lampMasks[256][2]; // two 32-bit masks per 24 m cell
         float waterTime, waterPad[3];
+        float signCenters[32][4], signExtents[32][4];
+        uint32_t signMasks[256];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048);
 
     template <UINT FrameSlots>
     class Pass
@@ -420,6 +422,41 @@ namespace DxrReflections
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
+                if ((cb.flags & F::Emissive) && scene.HasEmissive())
+                {
+                    // Rank by apparent size and active intensity. Unselected signs still use cosine sampling.
+                    const auto& signs = scene.Signs();
+                    std::vector<std::pair<float, size_t>> ranked;
+                    for (size_t j = 0; j < signs.size(); ++j)
+                    {
+                        const auto& b = signs[j];
+                        const float gain = b.strength * (b.night ? cb.nightEmission : 1.0f);
+                        float d2 = 0;
+                        for (int a = 0; a < 3; ++a)
+                        {
+                            const float d = b.center[a] - cb.eyePosition[a];
+                            d2 += d*d;
+                        }
+                        if (gain > 0 && d2 < 125.0f * 125.0f)
+                            ranked.emplace_back(-(std::min)(gain, 8.0f) * b.radius*b.radius / (1.0f + d2), j);
+                    }
+                    const auto count = std::min<size_t>(32, ranked.size());
+                    std::partial_sort(ranked.begin(), ranked.begin() + count, ranked.end());
+                    for (size_t j = 0; j < count; ++j)
+                    {
+                        const auto& b = signs[ranked[j].second];
+                        std::memcpy(cb.signCenters[j], b.center, sizeof(b.center));
+                        std::memcpy(cb.signExtents[j], b.extent, sizeof(b.extent));
+                        cb.signCenters[j][3] = b.radius;
+                        cb.signExtents[j][3] = (std::min)(8.0f, b.strength * (b.night ? cb.nightEmission : 1.0f));
+                        auto edge = [&](int a, float side) {
+                            return int(std::floor((b.center[a] + side * (16.0f + b.radius) - cb.gridOrigin[a]) / 24.0f));
+                        };
+                        for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(15, edge(1,1)); ++y)
+                            for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(15, edge(0,1)); ++x)
+                                cb.signMasks[y*16+x] |= 1u << j;
+                    }
+                }
                 // Keep the closest visible apertures independent of the lighting spheres.
                 // A fill or a huge distant floodlight must not crowd out nearby headlights.
                 std::pair<float, uint32_t> lamps[Protocol::MaxLights];
