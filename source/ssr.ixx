@@ -191,7 +191,7 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fEdgeFade, R.fSSREdgeFade);
     effect->SetFloat(h.fIntensity, R.fSSRIntensity);
     // With DXR active, treat thick occluders as SSR misses so DXR fills their hidden side instead of SSR punching through
-    effect->SetFloat(h.fPassThinObjects, (R.bSSRPassThinObjects && !rtOn) ? 1.0f : 0.0f);
+    effect->SetFloat(h.fPassThinObjects, R.bSSRPassThinObjects ? 1.0f : 0.0f);
     effect->SetFloat(h.fStepJitter, R.bSSRStepJitter ? 1.0f : 0.0f);
     effect->SetFloat(h.fStepsPerPixel, 1.0f / R.fSSRStepPixels);
     effect->SetFloat(h.fMarchFullDepth, R.SSRMarchFullDepth() ? 1.0f : 0.0f);
@@ -201,8 +201,8 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fTowardCamera, R.fSSRTowardCamera);
     effect->SetFloat(h.fReflectionBlur, R.fSSRReflectionBlur);
     effect->SetFloat(h.fDistanceFade, R.fSSRDistanceFade);
-    effect->SetFloat(h.fFallback, R.fSSRFallback);
-    effect->SetFloat(h.fNeighbourFill, R.fSSRNeighbourFill);
+    effect->SetFloat(h.fFallback, ssrOn ? R.fSSRFallback : 0.0f);
+    effect->SetFloat(h.fNeighbourFill, ssrOn ? R.fSSRNeighbourFill : 0.0f);
     // The fill's distance gate reads how far the hits went, which the march writes with its second target
     const bool hitDistances = R.SSRHitDistSurf[half] && R.SSRHitDistTex[half] && R.fSSRNeighbourFillMinDistance > 0.0f;
     effect->SetFloat(h.fFillMinDistance, hitDistances ? R.fSSRNeighbourFillMinDistance / (std::max)(R.fSSRMaxDistance, 0.01f) : 0.0f);
@@ -330,7 +330,7 @@ export void RenderScreenSpaceReflections()
         effect->SetTexture(h.SSRResultTex2D, R.SSRTraceTex[half]->mD3DTexture);
         IDirect3DTexture9* fill = R.SSRFallbackTex[half]->mD3DTexture;
         ProfilerMark(pDevice, kProfSSRFill, true);
-        if (!rtOn && (R.fSSRFallback > 0.0f || R.fSSRNeighbourFill > 0.0f))
+        if (ssrOn && (R.fSSRFallback > 0.0f || R.fSSRNeighbourFill > 0.0f))
         {
             draw(1, R.SSRFallbackSurf[half]);
             // The fill's cascade, each step twice as far out as the last (the first reached nine

@@ -289,6 +289,12 @@ uniform float fStepJitter;        // 1 shifts each pixel's steps by up to one st
 uniform float fUseRayReflections; // 1 when RayReflectionsTex holds last frame's DXR reflections
 uniform float3 rayFrameStamp;
 uniform float2 vec2RayReflectionInvSize; // 1 / render size of RayReflectionsTex
+
+bool HasCurrentRayFrame()
+{
+    return fUseRayReflections > 0.5 && all(tex2Dlod(RayReflectionsTex, float4(0, 0, 0, 0)).rgb == rayFrameStamp);
+}
+
 uniform float2 vec2NoiseOffset;   // pixels, moves where PixelJitter is read every frame while the passes accumulate (FrameHistory::NoiseOffset), 0 otherwise
 uniform float fTowardCamera;      // 0..1, how far reflections pointing back at the camera reach
 uniform float fReflectionBlur;    // blur radius in pixels a reflection reaches at fMaxDistance, 0 keeps it sharp
@@ -598,6 +604,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
     // view space point at t is P0 + (P1 - P0) * t * invZ1 * rayZ, so its distance from P0 takes
     // two multiplications instead of building the point and its length every step.
     float hidden = 0.0;
+    const bool passThin = fPassThinObjects > 0.0 && !HasCurrentRayFrame();
     float firstHidden = -1.0;
     float prevU = 0.0;
 
@@ -642,7 +649,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
             }
             if (firstHidden < 0.0)
                 firstHidden = prevU;
-            if (fPassThinObjects <= 0.0)
+            if (!passThin)
                 break;
         }
 
@@ -1000,7 +1007,7 @@ static const float kFallbackBelow = 0.1;
 float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (NoSurface(trace) || trace.a >= kFallbackBelow)
+    if (HasCurrentRayFrame() || NoSurface(trace) || trace.a >= kFallbackBelow)
         return 0.0;
     float3 n;
     float3 C = SSRSurface(uv, vPos, n);
@@ -1020,6 +1027,7 @@ float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // through where SSR finds nothing over a wide area. Reads the last step from SSRFallbackTex.
 float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
+    if (HasCurrentRayFrame()) return 0.0;
     float2x2 turn = FillTurn(vPos);
     float4 own = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
@@ -1054,9 +1062,6 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
 float4 SampleRayReflections(float2 uv, float2 vPos)
 {
-    // The helper may have upscaled without a TLAS. Ignore a stale shared texture.
-    if (any(tex2Dlod(RayReflectionsTex, float4(0, 0, 0, 0)).rgb != rayFrameStamp))
-        return 0.0;
     float z = LinearDepth(uv);
     float3 C = ReconstructViewPos(vPos, z);
     float4 old = C.x * vec4ViewToPrevClip[0]
@@ -1158,7 +1163,8 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
 float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 hit = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (fUseRayReflections <= 0.5 && NoSurface(hit))
+    bool currentRayFrame = HasCurrentRayFrame();
+    if (!currentRayFrame && NoSurface(hit))
         return 0.0;
     float wetOnly;
     float surfaceWeight = SSRSurfaceWeight(uv, wetOnly);
@@ -1168,7 +1174,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 r = NoSurface(hit) ? 0.0 : hit;
     float dxrCovered = 0.0;
     [branch]
-    if (fUseRayReflections > 0.5 && r.a < 1.0)
+    if (currentRayFrame && r.a < 1.0)
     {
         float4 dxr = SampleRayReflections(uv, vPos);
         if (dxr.a > 0.0)
@@ -1184,7 +1190,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         }
     }
     [branch]
-    if (fUseRayReflections <= 0.5 && dxrCovered <= 0.01 && max(fFallback, fNeighbourFill) > 0.0 && r.a < 1.0)
+    if (!currentRayFrame && dxrCovered <= 0.01 && max(fFallback, fNeighbourFill) > 0.0 && r.a < 1.0)
     {
         float4 fallback = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
         float fill = fallback.a * (1.0 - r.a) * saturate(1.0 - r.a / kFallbackBelow);
@@ -1650,7 +1656,7 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // Where SSR missed (hitDist <= 0) while DXR reflections are active, the pixel was filled by DXR, which
     // already ran mirror-image temporal reprojection and filtering in the helper: pass it straight through
     // instead of smearing it with surface-reprojected history.
-    if (fTemporalAnySurface <= 0.0 && fUseRayReflections > 0.5 && tex2Dlod(SSRHitDistTex, float4(uv, 0, 0)).r <= 0.0)
+    if (fTemporalAnySurface <= 0.0 && HasCurrentRayFrame() && tex2Dlod(SSRHitDistTex, float4(uv, 0, 0)).r <= 0.0)
         return TemporalResult(current);
 
     float4 m1 = current, m2 = current * current;
