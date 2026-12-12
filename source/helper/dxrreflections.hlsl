@@ -99,6 +99,8 @@ ByteAddressBuffer texturePool : register(t8);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
 Texture2D<float4> gbufferDiffuse : register(t11);
+Texture2D<float2> receiverMotion : register(t12);
+Texture2D<float> receiverReactive : register(t13);
 
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
 RWTexture2D<float4> outputReflection : register(u0);
@@ -1795,8 +1797,24 @@ RWTexture2D<float4> lightingSurface : register(u14);
 RWTexture2D<float4> previousSurface : register(u15);
 static const uint FlagLightingHistory = 1u << 27;
 
-// Reproject the actual subpixel traced last frame. Reject disocclusions, incompatible
-// normals and changes of surface brightness, including moving shadows and headlights.
+// Motion is previous minus current UV without jitter. The camera transform
+// remains the depth reference and a fallback for invalid object vectors.
+float2 PreviousReceiver(uint2 pixel, float4 prev)
+{
+    const float2 velocity = receiverMotion[pixel];
+    if (all(isfinite(velocity)) && all(abs(velocity) <= 1.0))
+        return float2(pixel) + 0.5 - jitter + velocity * float2(renderSize) + previousJitter;
+    return (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+}
+
+int2 PreviousCell(float2 projected)
+{
+    const uint oldFrame = frame - 1u;
+    const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
+    return int2(floor((projected - offset + 0.5) * 0.5));
+}
+
+
 // Only reuse a confirmed opaque building blocker once. A clear sample always
 // traces the whole scene so newly arrived dynamic casters remain visible.
 bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
@@ -1807,8 +1825,8 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
     if (prev.w < 15.0) return false;
     const float2 projected = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
     if (length(projected - (float2(pixel) + 0.5)) > 2.0) return false;
-    const float2 offset = float2(0, ((frame - 1u) >> 1u) & 1u);
-    const int2 tap = int2(floor((projected - offset + 0.5) * 0.5));
+    if (length(PreviousReceiver(pixel, prev) - projected) > 0.5 || receiverReactive[pixel] > 0.1) return false;
+    const int2 tap = PreviousCell(projected);
     if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return false;
     const float4 guide = previousSurface[tap];
     return guide.w < 0.0 && abs(guide.z - prev.w) < prev.w * 0.002 &&
@@ -1823,19 +1841,16 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     if (!(flags & FlagHistoryValid)) return sampleValue;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
     if (prev.w <= 0.01) return sampleValue;
-    const float2 uv = prev.xy / prev.w * float2(0.5,-0.5) + 0.5;
-    const float2 projected = uv * float2(renderSize) + previousJitter;
+    const float2 projected = PreviousReceiver(pixel, prev);
     if (any(projected < 0.0) || any(projected >= float2(renderSize))) return sampleValue;
-    const uint oldFrame = frame - 1u;
-    const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
-    const int2 tap = int2(floor((projected - offset + 0.5) * 0.5));
+    const int2 tap = PreviousCell(projected);
     if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return sampleValue;
     const float4 guide = previousSurface[tap];
     if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.06, prev.w * 0.012)) return sampleValue;
     const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
     const float reactive = abs(abs(guide.w) - luma) / max(0.04, max(abs(guide.w), luma));
     const float velocity = length(projected - (float2(pixel) + 0.5));
-    const float keep = alignment * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
+    const float keep = alignment * (1.0 - saturate(receiverReactive[pixel])) * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
     const float4 history = previousLighting[tap];
     if (!all(isfinite(history)) || !isfinite(keep)) return sampleValue;
     return lerp(sampleValue, history, keep);
@@ -2105,7 +2120,7 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),range * range));
 }
 
-float ReservoirOcclusion(uint2 cell, float3 relativePos, float3 n, float3 origin, inout uint state)
+float ReservoirOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state)
 {
     const float3 position = EyePosition() + relativePos;
     LightIterator iter = BeginLights(position);
@@ -2129,8 +2144,7 @@ float ReservoirOcclusion(uint2 cell, float3 relativePos, float3 n, float3 origin
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
     if ((flags & FlagHistoryValid) && prev.w > 0.01)
     {
-        const float2 prevPixel = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
-        const int2 center = int2(floor(prevPixel * 0.5));
+        const int2 center = PreviousCell(PreviousReceiver(pixel, prev));
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         [loop]
         for (int j = -1; j <= 1; ++j)
@@ -2208,7 +2222,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
     if (flags & FlagReservoirs)
-        occlusion += ReservoirOcclusion(id.xy, relativePos, n, origin, shadowState);
+        occlusion += ReservoirOcclusion(id.xy, pixel, relativePos, n, origin, shadowState);
     else if (flags & FlagLocalShadows)
         occlusion += LocalOcclusion(eye + relativePos, n, origin, shadowState);
 

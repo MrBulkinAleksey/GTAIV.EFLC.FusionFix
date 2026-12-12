@@ -141,7 +141,7 @@ namespace DxrReflections
         bool Execute(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
             ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse,
+            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource*& litColor, LogFunction log)
         {
             wroteMotion = false;
@@ -397,7 +397,7 @@ namespace DxrReflections
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
 
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse);
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, motion, reactive);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
                 cmd->SetComputeRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride);
@@ -538,7 +538,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1024;
-        static constexpr UINT SrvCount = 12;
+        static constexpr UINT SrvCount = 14;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 20;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -737,7 +737,7 @@ namespace DxrReflections
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-            // Root signature: b0 CBV + t0..t11 SRV table + u0..u19 UAV table
+            // Root signature: b0 CBV + t0..t13 SRV table + u0..u19 UAV table
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             srvRange.NumDescriptors = SrvCount;
@@ -931,7 +931,7 @@ namespace DxrReflections
 
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
             ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse)
+            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* motion, ID3D12Resource* reactive)
         {
             // t0: TLAS
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv{};
@@ -971,6 +971,8 @@ namespace DxrReflections
             makeTexSrv(9, ssr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(10, glassColor, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(11, diffuse, DXGI_FORMAT_B8G8R8A8_UNORM);
+            makeTexSrv(12, motion, DXGI_FORMAT_R16G16_FLOAT);
+            makeTexSrv(13, reactive, DXGI_FORMAT_R16_FLOAT);
 
             auto makeTexUav = [&](UINT slot, ID3D12Resource* res, DXGI_FORMAT fmt)
             {

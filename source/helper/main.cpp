@@ -2316,7 +2316,8 @@ namespace
                     device.Transition(cmd, true, { T::RtDiffuse });
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
-                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, frame.width, frame.height, frame.litColor, Log);
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse,
+                    device.Texture(T::Motion), frame.reactive ? device.Texture(T::Reactive) : nullptr, frame.width, frame.height, frame.litColor, Log);
                 if (inputs.Available() && rayTracingReflections.MotionReady())
                     reflected = rayTracingReflections.MotionTexture();
                 if (diffuse)
