@@ -72,19 +72,60 @@ export void UpdateReflectionWaterLevel()
     float height = kUnknownWaterLevel;
     float eye[3]{}, player[3]{};
     const bool haveEye = GameCamera::Position(eye);
-    bool found = haveEye && sample(eye, height);
-    if (!found && CPlayer::getLocalPlayerPed && CEntity::GetPosition(CPlayer::getLocalPlayerPed(), player))
+    // A pier can be a dry hole in the water grid. Keep a nearby wet point
+    // across camera turns, but always query its current height again.
+    static float wet[3]{};
+    static bool haveWet = false;
+    auto remember = [&](const float (&point)[3])
     {
-        found = sample(player, height);
-        // From a bank or a pier both points may be dry. Probe just beyond the player.
+        if (!sample(point, height)) return false;
+        std::copy_n(point, 3, wet);
+        haveWet = true;
+        return true;
+    };
+    bool found = haveEye && remember(eye);
+    const bool havePlayer = !found && CPlayer::getLocalPlayerPed && CEntity::GetPosition(CPlayer::getLocalPlayerPed(), player);
+    if (havePlayer) found = remember(player);
+    if (!found && havePlayer && haveWet)
+    {
+        const float dx = player[0] - wet[0], dy = player[1] - wet[1];
+        haveWet = dx * dx + dy * dy <= 100.0f && std::abs(player[2] - wet[2]) < 10.0f && sample(wet, height);
+        found = haveWet;
+    }
+    if (!found && havePlayer)
+    {
+        // Probe a fixed ring around the player even when looking straight down.
+        // Throttle misses inland, where none of the probes can find water.
+        static uint32_t lastSearch = 0;
+        static float lastOrigin[3]{};
+        const uint32_t now = GetTickCount();
+        const float dx = player[0] - lastOrigin[0], dy = player[1] - lastOrigin[1];
+        if (!lastSearch || now - lastSearch >= 500u || dx * dx + dy * dy >= 4.0f ||
+            std::abs(player[2] - lastOrigin[2]) >= 2.0f)
+        {
+            lastSearch = now;
+            std::copy_n(player, 3, lastOrigin);
+            static constexpr float offsets[][2] = {
+                {6,0}, {-6,0}, {0,6}, {0,-6}, {4.24f,4.24f}, {-4.24f,4.24f}, {4.24f,-4.24f}, {-4.24f,-4.24f}
+            };
+            for (const auto& offset : offsets)
+            {
+                const float nearby[3] = { player[0] + offset[0], player[1] + offset[1], player[2] };
+                if (remember(nearby))
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
         if (!found && haveEye)
         {
-            const float dx = player[0] - eye[0], dy = player[1] - eye[1];
-            const float distance = std::sqrt(dx * dx + dy * dy);
+            const float vx = player[0] - eye[0], vy = player[1] - eye[1];
+            const float distance = std::sqrt(vx * vx + vy * vy);
             if (distance > 0.1f && distance < 30.0f)
             {
-                const float ahead[3] = { player[0] + dx * (6.0f / distance), player[1] + dy * (6.0f / distance), player[2] };
-                found = sample(ahead, height);
+                const float ahead[3] = { player[0] + vx * (6.0f / distance), player[1] + vy * (6.0f / distance), player[2] };
+                found = remember(ahead);
             }
         }
     }

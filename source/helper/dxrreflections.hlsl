@@ -2586,7 +2586,9 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     }
 
     const bool caustics = (waterFlags & WaterCaustics) && !blocked && sunIntensity > 0.0 && sunDirection.z > 0.0 && nl > 0.0;
-    if (((waterFlags & WaterRefraction) || caustics) && dist < 45.0 && transmitted > 0.02)
+    // SSR confidence controls the reflection fill, not the visibility of sunlight on the bed.
+    const bool refracting = (waterFlags & WaterRefraction) && transmitted > 0.02;
+    if ((refracting || (caustics && 1.0 - fresnel > 0.02)) && dist < 45.0)
     {
         RayDesc ray;
         ray.Origin = pos - float3(0,0,0.035);
@@ -2601,11 +2603,11 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             kind |= 4u;
             moving = moving || bottom.dynamic;
             const float3 transmission = exp(-bottom.t * float3(0.55,0.26,0.18)) *
-                (transmitted * (1.0 - smoothstep(25.0,45.0,dist)));
-            if (waterFlags & WaterRefraction)
+                ((1.0 - fresnel) * (1.0 - smoothstep(25.0,45.0,dist)));
+            if (refracting)
             {
                 const float3 floorLight = RebuiltLight(bottom,ray.Origin + bottom.t * ray.Direction,-ray.Direction,false);
-                delta += (LimitRadiance(floorLight,2.0) - base) * transmission * 0.6;
+                delta += (LimitRadiance(floorLight,2.0) - base) * transmission * (0.6 * (1.0 - g.w));
             }
             if (caustics)
             {
