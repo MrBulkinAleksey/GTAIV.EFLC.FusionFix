@@ -2182,6 +2182,9 @@ public:
             { 0, "PREF_RT_BUDGET", "REFLECTIONS", "RayTracedDynamicBudget", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_FILTER", "REFLECTIONS", "RayTracedAdaptiveFiltering", "", 0, nullptr, 0, 1 },
             { 0, "PREF_EFFECT_BUDGET", "PERFORMANCE", "AdaptiveEffects", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_PROBES", "REFLECTIONS", "RayTracedProbes", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_FOG", "REFLECTIONS", "RayTracedVolumeFog", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_RESTIR", "REFLECTIONS", "RayTracedReservoirs", "", 0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2474,6 +2477,9 @@ public:
             AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
             AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
             AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);
+            AddRow(category, "RTReservoirs", "PREF_RT_RESTIR", 2, toggle);
+            AddRow(category, "RTProbes", "PREF_RT_PROBES", 2, toggle);
+            AddRow(category, "RTFog", "PREF_RT_FOG", 2, toggle);
             AddRow(category, "RTDiffuseGI", "PREF_RT_DIFFUSE_GI", 2, toggle);
             AddRow(category, "RTEmissive", "PREF_RT_EMISSIVE", 2, toggle);
             AddRow(category, "RTRoughRays", "PREF_RT_ROUGH_RAYS", 2, toggle);

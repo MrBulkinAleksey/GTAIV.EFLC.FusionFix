@@ -1871,6 +1871,258 @@ float3 DiffuseDirection(float3 n, inout uint state)
     return sqrt(1.0 - r2) * n + sqrt(r2) * (t * cos(phi) + cross(n, t) * sin(phi));
 }
 
+static const uint FlagProbes = 1u << 28;
+static const uint FlagFog = 1u << 29;
+static const uint FlagReservoirs = 1u << 30;
+RWTexture2D<float4> probeAtlas : register(u16);
+RWTexture2D<float4> fogAtlas : register(u17);
+RWTexture2D<uint> reservoirs : register(u18);
+RWTexture2D<uint> oldReservoirs : register(u19);
+
+// A world-locked toroidal grid. Each probe owns six diffuse lobes and a cell tag.
+// One cosine-weighted observation per lobe per update, depth in the alpha channel.
+static const float ProbeStep = 4.0;
+int3 ProbeBase() { return int3(floor(EyePosition() / ProbeStep)) - int3(8,8,4); }
+uint2 ProbeAddress(int3 cell)
+{
+    const uint3 p = uint3(cell) & uint3(15,15,7);
+    return uint2(p.x * 7u, p.y + p.z * 16u);
+}
+
+[numthreads(8,8,1)]
+void UpdateProbes(uint3 id : SV_DispatchThreadID)
+{
+    const int3 cell = ProbeBase() + int3(id);
+    const uint2 base = ProbeAddress(cell);
+    bool keep = false;
+    if (flags & FlagHistoryValid)
+        keep = all(probeAtlas[base].xyz == float3(cell));
+    uint state = Hash(1u + base.x + base.y * 112u + frame * 0x9e3779b9u);
+    if (keep && Random(state) < 0.75 * budgetPressure) return;
+    const float3 origin = float3(cell) * ProbeStep;
+    [loop]
+    for (uint k = 0u; k < 6u; ++k)
+    {
+        const float3 axis = k < 2u ? float3(1,0,0) : (k < 4u ? float3(0,1,0) : float3(0,0,1));
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = DiffuseDirection((k & 1u) ? -axis : axis, state);
+        ray.TMin = 0.04;
+        ray.TMax = 32.0;
+        HitInfo hit;
+        float3 incident = lerp(skyHorizonColor, skyZenithColor, saturate(ray.Direction.z)) * saturate(ray.Direction.z);
+        float d = ray.TMax;
+        if (TraceMaterial(ray, RAY_FLAG_NONE, true, hit))
+        {
+            d = hit.t;
+            incident = RebuiltLight(hit, origin + ray.Direction * d, -ray.Direction, false);
+        }
+        const uint2 at = base + uint2(k + 1u, 0);
+        float4 value = float4(LimitRadiance(max(incident, 0.0), 2.0), d);
+        if (!all(isfinite(value))) value = 0.0;
+        if (keep)
+        {
+            const float4 old = probeAtlas[at];
+            value = lerp(old, value, abs(old.w - d) > 4.0 ? 0.16 : 0.08);
+        }
+        probeAtlas[at] = value;
+    }
+    probeAtlas[base] = float4(float3(cell), 1.0);
+}
+
+float3 ProbeLight(float3 position, float3 normal)
+{
+    const float3 coord = (position + normal * 0.15) / ProbeStep;
+    const int3 low = int3(floor(coord));
+    const float3 fraction = frac(coord);
+    const int3 begin = ProbeBase();
+    const float3 edge = min(coord - float3(begin), float3(begin + int3(15,15,7)) - coord);
+    const float fade = saturate(min(edge.x, min(edge.y, edge.z)));
+    if (fade <= 0.0) return 0.0;
+    float3 sum = 0.0;
+    float weights = 0.0;
+    [loop]
+    for (int k = 0; k < 8; ++k)
+    {
+        const int3 corner = int3(k & 1, (k >> 1) & 1, k >> 2);
+        const int3 cell = low + corner;
+        const float3 tri = lerp(1.0 - fraction, fraction, float3(corner));
+        const float3 delta = float3(cell) * ProbeStep - position;
+        const float dist = max(0.01, length(delta));
+        const float3 dir = delta / dist;
+        const uint2 base = ProbeAddress(cell);
+        const float3 a = abs(dir);
+        const uint face = a.x > max(a.y,a.z) ? (dir.x > 0 ? 2u : 1u) :
+            (a.y > a.z ? (dir.y > 0 ? 4u : 3u) : (dir.z > 0 ? 6u : 5u));
+        const float reach = probeAtlas[base + uint2(face,0)].w;
+        const float w = tri.x * tri.y * tri.z * saturate(0.35 + dot(dir,normal)) * saturate(reach - dist + 0.5);
+        const float3 n2 = normal * normal;
+        sum += w * (n2.x * probeAtlas[base + uint2(normal.x < 0 ? 2 : 1,0)].rgb +
+                    n2.y * probeAtlas[base + uint2(normal.y < 0 ? 4 : 3,0)].rgb +
+                    n2.z * probeAtlas[base + uint2(normal.z < 0 ? 6 : 5,0)].rgb);
+        weights += w;
+    }
+    return sum * (fade / max(0.08, weights));
+}
+
+// Front-to-back atmospheric scattering. A column has 32 quadratic distance
+// intervals and a clear boundary at the eye. All lights share the scene grid.
+[numthreads(8,8,1)]
+void IntegrateFog(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 160u || id.y >= 90u) return;
+    bool valid;
+    const float3 view = UnprojectRelative((float2(id.xy) + 0.5) * float2(renderSize) / float2(160,90) + jitter, 0.0, valid);
+    const float3 dir = valid ? normalize(view) : float3(0,0,1);
+    float4 integral = float4(0,0,0,1);
+    fogAtlas[id.xy] = integral;
+    float start = 0.0;
+    [loop]
+    for (uint k = 1u; k <= 32u; ++k)
+    {
+        const float endDistance = 96.0 * float(k*k) / 1024.0;
+        const float3 p = EyePosition() + dir * (0.5 * (start + endDistance));
+        const float variation = 1.0 + 0.18 * sin(dot(p.xy, float2(0.075,0.043))) * sin(p.z * 0.12 + p.x * 0.045);
+        const float density = eyePosition.w * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
+        float3 scatter = ambientColor * ambientScale;
+        if (sunIntensity > 0.0 && !TraceShadowAny(p, sunDirection, min(maxRayDistance, 120.0), true))
+            scatter += sunColor * sunIntensity * (0.18 + 0.7 * pow(saturate(dot(dir,sunDirection)), 8.0));
+        LightIterator it = BeginLights(p);
+        float strongest = 0.0;
+        float3 direct = 0.0, target = p;
+        uint i;
+        [loop]
+        while (NextLight(it,i))
+        {
+            const LocalLight light = lights[i];
+            if (light.flags & LightFlagFill) continue;
+            const float3 delta = light.position - p;
+            const float d2 = dot(delta,delta);
+            const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
+            if (falloff <= 0.0 || d2 < 0.01) continue;
+            const float3 L = delta * rsqrt(d2);
+            const float3 c = light.color * DirectAttenuation(light,L,L,falloff*falloff);
+            if (RadiancePeak(c) > strongest)
+            {
+                strongest = RadiancePeak(c);
+                target = light.position;
+                direct = c;
+            }
+        }
+        if (strongest > 0.002)
+        {
+            const float3 delta = target - p;
+            if (!TraceShadowAny(p,normalize(delta),length(delta) - 0.35,true)) scatter += direct;
+        }
+        const float opacity = 1.0 - exp(-density * (endDistance - start));
+        integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
+        integral.a *= 1.0 - opacity;
+        fogAtlas[id.xy + uint2(0,k * 90u)] = integral;
+        start = endDistance;
+    }
+}
+
+float4 FogAt(uint2 pixel, float distanceToEye)
+{
+    const float2 xy = clamp((float2(pixel) + 0.5) * float2(160,90) / float2(renderSize) - 0.5, 0.0, float2(159,89));
+    const float z = sqrt(saturate(distanceToEye / 96.0)) * 32.0;
+    const uint slice = min(31u, uint(z));
+    const uint2 a = uint2(xy), b = min(a + 1u, uint2(159,89));
+    const float2 f = frac(xy);
+    float4 sum = 0.0;
+    [unroll]
+    for (uint k = 0; k < 2; ++k)
+    {
+        const uint row = (slice + k) * 90u;
+        const float4 top = lerp(fogAtlas[uint2(a.x,a.y+row)], fogAtlas[uint2(b.x,a.y+row)], f.x);
+        const float4 bottom = lerp(fogAtlas[uint2(a.x,b.y+row)], fogAtlas[uint2(b.x,b.y+row)], f.x);
+        sum += lerp(top,bottom,f.y) * (k == 0 ? 1.0 - (z - slice) : z - slice);
+    }
+    return sum;
+}
+
+// The light list is rebuilt every frame. Verify both the index and a quantized
+// position/radius tag before accepting a previous sample.
+uint LampTag(LocalLight lamp)
+{
+    const uint3 q = uint3(int3(round(lamp.position * 4.0)));
+    return Hash(q.x ^ Hash(q.y) ^ Hash(q.z) ^ asuint(lamp.inverseRadius) ^ lamp.flags) & 0xffffu;
+}
+
+float LampPower(LocalLight lamp, float3 position, float3 n)
+{
+    if (lamp.flags & LightFlagFill) return 0.0;
+    const float3 delta = lamp.position - position;
+    const float d2 = dot(delta,delta);
+    const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
+    if (range <= 0.0 || d2 <= 0.16) return 0.0;
+    return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),range * range));
+}
+
+float ReservoirOcclusion(uint2 cell, float3 relativePos, float3 n, float3 origin, inout uint state)
+{
+    const float3 position = EyePosition() + relativePos;
+    LightIterator iter = BeginLights(position);
+    float total = 0.0, chosenPower = 0.0;
+    uint chosen = 0, index;
+    [loop]
+    while (NextLight(iter,index))
+    {
+        const float power = LampPower(lights[index], position, n);
+        if (power <= 0.0) continue;
+        total += power;
+        if (Random(state) * total < power)
+        {
+            chosen = index;
+            chosenPower = power;
+        }
+    }
+    if (total < 0.002 || chosenPower <= 0.0) return 0.0;
+    float sum = total;
+    uint samples = 1;
+    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
+    if ((flags & FlagHistoryValid) && prev.w > 0.01)
+    {
+        const float2 prevPixel = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+        const int2 center = int2(floor(prevPixel * 0.5));
+        const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
+        [loop]
+        for (int j = -1; j <= 1; ++j)
+        {
+            const int2 tap = center + side * j;
+            if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
+            const float4 guide = previousSurface[tap];
+            if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.05,0.01 * prev.w) ||
+                dot(n,UnpackOctNormal(guide.xy)) < 0.92) continue;
+            const int2 address = int2(tap.x * 2,tap.y);
+            const uint packed = oldReservoirs[address];
+            const uint candidate = packed & 255u;
+            const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);
+            if (!count || candidate >= lightCount) continue;
+            const LocalLight lamp = lights[candidate];
+            if ((packed >> 16u) != LampTag(lamp)) continue;
+            const float power = LampPower(lamp,position,n);
+            const float oldWeight = asfloat(oldReservoirs[address + int2(1,0)]);
+            if (power <= 0.0 || !isfinite(oldWeight) || oldWeight <= 0.0) continue;
+            const float weight = min(power * oldWeight, total * 2.0) * float(count);
+            sum += weight;
+            samples += count;
+            if (Random(state) * sum < weight)
+            {
+                chosen = candidate;
+                chosenPower = power;
+            }
+        }
+    }
+    const uint2 dest = uint2(cell.x * 2u,cell.y);
+    const float estimate = sum / float(samples);
+    reservoirs[dest] = chosen | (samples << 8u) | (LampTag(lights[chosen]) << 16u);
+    reservoirs[dest + uint2(1,0)] = asuint(estimate / max(1e-6, chosenPower));
+    // Visibility is always refreshed, including for a reused lamp.
+    const float blocked = BlockedPower(origin,lights[chosen].position,min(total,estimate),state);
+    return 0.45 * blocked / (total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+}
+
 uint2 LightingPixel(uint2 cell)
 {
     return min(cell * 2u + uint2(frame & 1u, (frame >> 1) & 1u), renderSize - 1u);
@@ -1882,6 +2134,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     if (any(id.xy * 2u >= renderSize)) return;
     lightingDelta[id.xy] = 0.0;
     if (flags & FlagLightingHistory) lightingSurface[id.xy] = 0.0;
+    if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
     const uint2 pixel = LightingPixel(id.xy);
     bool valid;
     const float3 relativePos = RelativeWorldAt(int2(pixel), valid);
@@ -1904,7 +2157,9 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         if (dot(n, direction) > 0.0 && TraceShadowAny(origin, direction, min(120.0, maxRayDistance), true))
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
-    if (flags & FlagLocalShadows)
+    if (flags & FlagReservoirs)
+        occlusion += ReservoirOcclusion(id.xy, relativePos, n, origin, shadowState);
+    else if (flags & FlagLocalShadows)
         occlusion += LocalOcclusion(eye + relativePos, n, origin, shadowState);
 
     float3 indirect = 0.0;
@@ -1952,6 +2207,13 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
                 indirect = indirect * emission.a + LimitRadiance(emission.rgb, 3.0) * (0.5 / (1.0 + 0.05 * t * t));
         }
     }
+    if (flags & FlagProbes)
+    {
+        const float3 probes = ProbeLight(eye + relativePos, n);
+        // Keep short-range path detail when the per-pixel integrator is also enabled.
+        const float gain = (flags & (FlagDiffuseGI | FlagScreenGI)) ? 0.08 : 0.24;
+        indirect += probes * gain;
+    }
     const float4 result = float4(indirect, min(occlusion, 0.65)) * fade;
     if (!all(isfinite(result))) return;
     float4 filtered = result;
@@ -1966,10 +2228,12 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= renderSize)) return;
     const int2 pixel = int2(id.xy);
     const float4 source = sceneColor[pixel];
-    litComposite[id.xy] = source;
     bool valid;
     const float3 relativePos = RelativeWorldAt(pixel, valid);
-    if (!valid) return;
+    float4 fog = float4(0,0,0,1);
+    if (flags & FlagFog) fog = FogAt(id.xy, valid ? length(relativePos) : 96.0);
+    litComposite[id.xy] = float4(source.rgb * fog.a + fog.rgb, source.a);
+    if (!valid || !(flags & (FlagProbes | FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))) return;
     const float depth = dot(worldToClip[3].xyz, relativePos);
     if (depth <= 0.01 || depth > 100.0) return;
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
@@ -1996,5 +2260,10 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
     const float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
         saturate((max(source.rgb, 0.0) + 0.04) / (max(RadiancePeak(source.rgb), 0.0) + 0.16));
-    litComposite[id.xy] = float4(source.rgb * (1.0 - correction.w) + tint * correction.rgb, source.a);
+    // Bound the shadow correction by the direct-light headroom above the ambient estimate.
+    float3 shadowable = source.rgb;
+    if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
+        shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);
+    const float3 lit = source.rgb - shadowable * correction.w + tint * correction.rgb;
+    litComposite[id.xy] = float4(lit * fog.a + fog.rgb, source.a);
 }

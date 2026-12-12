@@ -382,6 +382,15 @@ RT Sun Shadows
 [RTLocalShadows]
 RT Local Shadows
 
+[RTProbes]
+DDGI probes
+
+[RTFog]
+RT volumetric fog
+
+[RTReservoirs]
+ReSTIR DI local shadows
+
 [RTDiffuseGI]
 RT Diffuse GI
 

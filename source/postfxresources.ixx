@@ -1040,6 +1040,12 @@ public:
         if (pAmbientOcclusion && pAmbientOcclusion->get()) result |= RayTracingSceneProtocol::ReflectionFlags::AmbientOcclusion;
         if (pSunShadows && pSunShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::SunShadows;
         if (pLocalShadows && pLocalShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::LocalShadows;
+        static auto probes = FusionFixSettings.GetRef("PREF_RT_PROBES");
+        static auto fog = FusionFixSettings.GetRef("PREF_RT_FOG");
+        static auto reservoirs = FusionFixSettings.GetRef("PREF_RT_RESTIR");
+        if (probes && probes->get()) result |= F::Probes;
+        if (fog && fog->get()) result |= F::Fog;
+        if (reservoirs && reservoirs->get()) result |= F::Reservoirs | F::LocalShadows;
         if (pDiffuseGI && pDiffuseGI->get()) result |= RayTracingSceneProtocol::ReflectionFlags::DiffuseGI;
         if (pEmissive && pEmissive->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Emissive;
         static auto pTiles = FusionFixSettings.GetRef("PREF_RT_TILES");

@@ -730,6 +730,7 @@ private:
                 const bool reflections = R.RTReflectionsEnabled();
                 out.FeatureFlags = R.RTFeatureFlags();
                 out.ScreenGIRange = R.fGIMaxDistance;
+                out.FogDensity = R.bInteriorScene ? 0.0008f : 0.0015f + 0.0025f * std::clamp(R.fWetness, 0.0f, 1.0f);
                 out.ScreenGIRayLength = R.fGIRayLength;
                 if ((!reflections && !R.RTLightingEnabled(out.FeatureFlags)) || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
                     !R.mSpecularRT || !R.mSpecularRT->mD3DTexture || !R.RTReflectionTex || !R.RTReflectionTex->mD3DTexture)

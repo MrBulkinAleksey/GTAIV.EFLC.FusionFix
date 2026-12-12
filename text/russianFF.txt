@@ -382,6 +382,15 @@ RT Тени от солнца
 [RTLocalShadows]
 RT Локальные тени
 
+[RTProbes]
+Световые пробы DDGI
+
+[RTFog]
+Объёмный туман RT
+
+[RTReservoirs]
+Локальные тени ReSTIR DI
+
 [RTDiffuseGI]
 RT Непрямое освещение
 

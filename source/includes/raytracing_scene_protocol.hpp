@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 16;
+    constexpr uint32_t Version = 17;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -138,8 +138,10 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Reflections = 1u << 24;
         constexpr uint32_t ScreenAO = 1u << 25;
         constexpr uint32_t ScreenGI = 1u << 26;
-        constexpr uint32_t PressureShift = 28; // 0..4, in quarters of the shared effects budget
-        constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive;
+        constexpr uint32_t Probes = 1u << 28;
+        constexpr uint32_t Fog = 1u << 29;
+        constexpr uint32_t Reservoirs = 1u << 30;
+        constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive | Probes | Fog;
     }
 
     struct FrameData
@@ -174,6 +176,8 @@ namespace RayTracingSceneProtocol
         float GlassRoughness;
         float TargetMs;          // reflection and lighting passes per rendered frame
         float ScreenGIRayLength;
+        float EffectPressure;
+        float FogDensity;
         Light Lights[MaxLights];
     };
 

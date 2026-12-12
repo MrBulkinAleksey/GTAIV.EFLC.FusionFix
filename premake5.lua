@@ -327,6 +327,8 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceGlass -O3 -WX -Vn DxrTraceGlassShader -Fh \"../build/dxr_TraceGlass.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_0 -E PrepareInputs -O3 -WX -Vn PrepareInputsShader -Fh \"../build/PrepareInputs.h\" \"../source/helper/upscaleinputs.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_0 -E SpatialFallback -O3 -WX -Vn SpatialFallbackShader -Fh \"../build/SpatialFallback.h\" \"../source/helper/upscaleinputs.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E UpdateProbes -O3 -WX -Vn DxrUpdateProbesShader -Fh \"../build/dxr_UpdateProbes.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E IntegrateFog -O3 -WX -Vn DxrIntegrateFogShader -Fh \"../build/dxr_IntegrateFog.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceLighting -O3 -WX -Vn DxrTraceLightingShader -Fh \"../build/dxr_TraceLighting.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ResolveLighting -O3 -WX -Vn DxrResolveLightingShader -Fh \"../build/dxr_ResolveLighting.h\" \"../source/helper/dxrreflections.hlsl\"",
    }

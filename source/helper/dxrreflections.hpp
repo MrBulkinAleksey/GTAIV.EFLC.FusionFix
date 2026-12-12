@@ -16,6 +16,8 @@
 #include "dxr_Temporal.h"
 #include "dxr_Filter.h"
 #include "dxr_TraceGlass.h"
+#include "dxr_UpdateProbes.h"
+#include "dxr_IntegrateFog.h"
 #include "dxr_TraceLighting.h"
 #include "dxr_ResolveLighting.h"
 
@@ -112,6 +114,8 @@ namespace DxrReflections
             psoFilter.Reset();
             psoGlass.Reset();
             psoLighting.Reset();
+            psoProbes.Reset();
+            psoFog.Reset();
             psoResolve.Reset();
             lightingFailed = false;
             rootSig.Reset();
@@ -280,6 +284,42 @@ namespace DxrReflections
                 cb.nearClip = frame->NearClip;
                 cb.farClip = frame->FarClip;
                 cb.flags = frame->Flags;
+                namespace F = Protocol::ReflectionFlags;
+                // Keep individual optional passes independent on low-memory devices.
+                auto prepare = [&](uint32_t flag, auto create)
+                {
+                    if (!lighting || !(cb.flags & flag)) return;
+                    if (!(unavailable & flag))
+                    {
+                        try { create(); }
+                        catch (const std::exception& ex)
+                        {
+                            unavailable |= flag;
+                            log("DXR optional pass %08x unavailable: %s", flag, ex.what());
+                        }
+                    }
+                    cb.flags &= ~unavailable;
+                };
+                prepare(F::Probes, [&]
+                {
+                    if (!psoProbes) psoProbes = CreateComputePso(DxrUpdateProbesShader, sizeof(DxrUpdateProbesShader));
+                    if (!probes) probes = CreateUavTexture(16 * 7, 16 * 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                });
+                prepare(F::Fog, [&]
+                {
+                    if (!psoFog) psoFog = CreateComputePso(DxrIntegrateFogShader, sizeof(DxrIntegrateFogShader));
+                    if (!froxels) froxels = CreateUavTexture(160, 90 * 33, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                });
+                if (!previousLighting) cb.flags &= ~F::Reservoirs;
+                prepare(F::Reservoirs, [&]
+                {
+                    if (reservoirs) return;
+                    auto make = [&] { return CreateUavTexture(((texWidth + 1) / 2) * 2, (texHeight + 1) / 2, DXGI_FORMAT_R32_UINT); };
+                    auto first = make();
+                    previousReservoirs = make();
+                    reservoirs.Swap(first);
+                });
+                cb.eyePosition[3] = frame->FogDensity;
                 if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
                 if (resetCache) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 if (!workList) cb.flags &= ~(Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Profile);
@@ -289,7 +329,7 @@ namespace DxrReflections
                 const bool reflections = (cb.flags & Protocol::ReflectionFlags::Reflections) != 0;
                 const bool tiled = reflections && (cb.flags & Protocol::ReflectionFlags::Tiles) != 0;
                 const bool profile = (cb.flags & Protocol::ReflectionFlags::Profile) != 0;
-                const float sharedPressure = float(cb.flags >> Protocol::ReflectionFlags::PressureShift) * 0.25f;
+                const float sharedPressure = frame->EffectPressure;
                 cb.budgetPressure = (std::max)(pressure, sharedPressure);
                 if (tiled && cb.budgetPressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 lastPressure = cb.budgetPressure > 0;
@@ -305,7 +345,7 @@ namespace DxrReflections
                 const auto sampling = cb.flags & (Protocol::ReflectionFlags::Adaptive | Protocol::ReflectionFlags::RoughRays |
                     Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget |
                     Protocol::ReflectionFlags::Reflections | Protocol::ReflectionFlags::Lighting |
-                    Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI);
+                    Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI | F::Reservoirs);
                 if (!hasHistory || lastFrame + 1u != frame->FrameIndex || sampling != lastSampling)
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 // Only the same shared glass output from the immediately preceding scene frame.
@@ -423,6 +463,18 @@ namespace DxrReflections
                 if (lighting)
                 {
                     UavBarrier(cmd, nullptr);
+                    if (cb.flags & F::Probes)
+                    {
+                        cmd->SetPipelineState(psoProbes.Get());
+                        cmd->Dispatch(2, 2, 8);
+                        UavBarrier(cmd, probes.Get());
+                    }
+                    if (cb.flags & F::Fog)
+                    {
+                        cmd->SetPipelineState(psoFog.Get());
+                        cmd->Dispatch(20, 12, 1);
+                        UavBarrier(cmd, froxels.Get());
+                    }
                     cmd->SetPipelineState(psoLighting.Get());
                     cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                     UavBarrier(cmd, lightingDelta.Get());
@@ -433,6 +485,7 @@ namespace DxrReflections
                         // Each command list owns its descriptor slice until its fence completes.
                         lightingDelta.Swap(previousLighting);
                         lightingSurface.Swap(previousSurface);
+                        if (cb.flags & F::Reservoirs) reservoirs.Swap(previousReservoirs);
                     }
                     litColor = litComposite.Get();
                     TransitionLighting(cmd, litColor, true);
@@ -480,7 +533,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 12;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 16;
+        static constexpr UINT UavCount = 20;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 7;
@@ -520,6 +573,9 @@ namespace DxrReflections
         UINT descriptorSize = 0;
         uint32_t texWidth = 0, texHeight = 0, activeWidth = 0, activeHeight = 0;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
+        ComPtr<ID3D12Resource> probes, froxels, reservoirs, previousReservoirs;
+        ComPtr<ID3D12PipelineState> psoProbes, psoFog;
+        uint32_t unavailable = 0;
         bool wroteMotion = false, previousGlass = false;
         uint32_t parity = 0;
         uint32_t sceneEpoch = 0;
@@ -674,7 +730,7 @@ namespace DxrReflections
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-            // Root signature: b0 CBV + t0..t11 SRV table + u0..u15 UAV table
+            // Root signature: b0 CBV + t0..t11 SRV table + u0..u19 UAV table
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             srvRange.NumDescriptors = SrvCount;
@@ -796,6 +852,11 @@ namespace DxrReflections
             previousLighting.Reset();
             lightingSurface.Reset();
             previousSurface.Reset();
+            probes.Reset();
+            froxels.Reset();
+            reservoirs.Reset();
+            previousReservoirs.Reset();
+            unavailable = 0;
             historyA.Reset();
             historyB.Reset();
             geometryA.Reset();
@@ -934,6 +995,10 @@ namespace DxrReflections
             makeTexUav(UavBase + 13, previousLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 14, lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 15, previousSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 16, probes.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 17, froxels.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 18, reservoirs.Get(), DXGI_FORMAT_R32_UINT);
+            makeTexUav(UavBase + 19, previousReservoirs.Get(), DXGI_FORMAT_R32_UINT);
         }
     };
 }

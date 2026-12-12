@@ -2345,7 +2345,8 @@ public:
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
-            rtInput.Flags |= uint32_t(RenderScale::EffectPressure() * 4.0f) << RayTracingSceneProtocol::ReflectionFlags::PressureShift;
+            rtInput.EffectPressure = RenderScale::EffectPressure();
+            rtInput.FogDensity = rtTargets.FogDensity;
             if (frame.EnhancedInputs)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::EnhancedInputs;
             if (rtTargets.FastChecker)
@@ -2355,7 +2356,7 @@ public:
             if (rtTargets.GlassReflection)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::Storefronts;
             D3DSURFACE_DESC diffuse{};
-            if ((rtInput.Flags & (RayTracingSceneProtocol::ReflectionFlags::DiffuseGI | RayTracingSceneProtocol::ReflectionFlags::Emissive)) &&
+            if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) &&
                 rtTargets.Diffuse && SUCCEEDED(rtTargets.Diffuse->GetLevelDesc(0, &diffuse)) &&
                 diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
             {
