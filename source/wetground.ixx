@@ -26,6 +26,7 @@ import comvars;
 import d3dx9_43;
 import framegeneration;
 import framehistory;
+import grasswind;
 import hdr;
 import natives;
 import settings;
@@ -75,7 +76,13 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
         else if (rain > R.fWetness)
             R.fWetness = R.fWetGroundWetting > 0.0f ? (std::min)(rain, R.fWetness + float(dt) / R.fWetGroundWetting) : rain;
         else
-            R.fWetness = R.fWetGroundDrying > 0.0f ? (std::max)(rain, R.fWetness - float(dt) / R.fWetGroundDrying) : rain;
+        {
+            // The sky direction remains solar when the directional light switches to the moon.
+            const auto& sun = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
+            const float altitude = sun.size() >= 3 ? std::clamp(sun[1], 0.0f, 1.0f) : 0.0f;
+            const float evaporation = 1.0f + altitude * (1.0f - std::clamp(R.Cloud.coverage, 0.0f, 1.0f));
+            R.fWetness = R.fWetGroundDrying > 0.0f ? (std::max)(rain, R.fWetness - float(dt) * evaporation / R.fWetGroundDrying) : rain;
+        }
     }
 
     if (R.fWetGround <= 0.0f)
@@ -179,7 +186,13 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
 
     // Saved besides what StateBackup keeps around OnGBufferEnd: the textures, sampler states and
     // constants the pass sets.
-    static constexpr DWORD kSlots = 6;
+    auto tracks = GrassShared::TrampleTexture;
+    const D3DXVECTOR4 trackGrid(tracks ? 1.0f / GrassShared::TrampleGridSide : 0.0f,
+        GrassShared::TrampleUVOffset[0], GrassShared::TrampleUVOffset[1], RenderScale::EffectPressure());
+    effect->SetVector(effect->GetParameterByName(nullptr, "vec4TrackGrid"), &trackGrid);
+    const float pixelSize[] = { 1.0f / width, 1.0f / height };
+    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2WetPixel"), pixelSize, 2);
+    static constexpr DWORD kSlots = 7;
     static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER,
                                                                D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
     IDirect3DBaseTexture9* oldTextures[kSlots] = {};
@@ -228,15 +241,15 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     effect->BeginPass(0);
     effect->CommitChanges();
     IDirect3DBaseTexture9* textures[kSlots] = { LightingDepth(), R.WetCopyTex[0], R.WetCopyTex[1], R.WetCopyTex[2],
-                                                R.mMaterialIdRT->mD3DTexture, noise };
+                                                R.mMaterialIdRT->mD3DTexture, noise, tracks };
     for (DWORD slot = 0; slot < kSlots; ++slot)
     {
         const bool wrap = slot == 5;
         SetTextureBoth(pDevice, slot, textures[slot]);
         SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
         SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, wrap ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, wrap ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, slot >= 5 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, slot >= 5 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
         SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, wrap ? D3DTEXF_LINEAR : D3DTEXF_NONE);
         SetSamplerStateBoth(pDevice, slot, D3DSAMP_SRGBTEXTURE, FALSE);
     }

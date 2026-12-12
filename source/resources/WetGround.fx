@@ -21,6 +21,9 @@ sampler2D SpecularTex : register(s3);
 sampler2D MaterialTex : register(s4); // _STENCIL_BUFFER_, the material IDs
 sampler2D NoiseTex : register(s5);    // the clouds' coverage map, tiling, rank equalised
 
+sampler2D TrackTex : register(s6);
+float4 vec4TrackGrid;
+float2 vec2WetPixel;
 float4 vec4ProjInfo;
 float fNearPlane;
 float fFarDivNear;
@@ -63,6 +66,17 @@ float2 Rings(float2 p, float cell, float rate, float seed)
     float x = r - 0.4 * phase;
     float profile = cos(40.0 * x * cell) * exp(-400.0 * x * x * cell * cell) * (1.0 - phase) * (1.0 - phase);
     return d / max(r, 1e-3) * profile;
+}
+
+// Local height relative to the centre, reconstructed without the camera translation.
+// Reject foreground silhouettes and discontinuities rather than pooling water at their edges.
+float BasinHeight(float2 uv, float2 offset, float3 view, float3 centre)
+{
+    float raw = tex2Dlod(DepthTex, float4(uv + offset * vec2WetPixel, 0, 0)).r;
+    float3 v = view + float3(offset * vec4ProjInfo.xy, 0.0);
+    float3 delta = v * (pow(abs(fFarDivNear), raw) * fNearPlane) - centre;
+    float rise = dot(delta, vec4WorldZ.xyz);
+    return rise * (1.0 - smoothstep(0.06, 0.16, abs(rise))) * (1.0 - smoothstep(0.6, 1.4, length(delta)));
 }
 
 Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
@@ -133,6 +147,24 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
 
     // Two octaves of the map, the second breaking up the first's edges.
     float n = tex2D(NoiseTex, P.xy * vec4Shape.x).r * 0.8 + tex2D(NoiseTex, P.xy * vec4Shape.x * 3.7 + 0.31).r * 0.2;
+    [branch]
+    if (flat > 0.0 && distance < 35.0 && vec4TrackGrid.w < 1.0)
+    {
+        float2 stepX = float2(clamp(0.4 / max(1e-4, abs(vec4ProjInfo.x) * z), 1.0, 32.0), 0.0);
+        float3 centre = v * z;
+        float basin = BasinHeight(uv, stepX, v, centre) + BasinHeight(uv, -stepX, v, centre)
+                    + BasinHeight(uv, stepX.yx, v, centre) + BasinHeight(uv, -stepX.yx, v, centre);
+        n = saturate(n + clamp(basin * 0.8, -0.10, 0.10) * (1.0 - smoothstep(20.0, 35.0, distance)) * (1.0 - vec4TrackGrid.w));
+    }
+    // Wheel stamps reach 1, footprints stop at 0.7. Check height on stacked roads.
+    [branch]
+    if (vec4TrackGrid.x > 0.0 && ground > 0.0)
+    {
+        float4 stamp = tex2Dlod(TrackTex, float4(P.xy * vec4TrackGrid.x + vec4TrackGrid.yz, 0, 0));
+        float gap = abs(frac(P.z / 64.0 - stamp.a + 0.5) - 0.5) * 64.0;
+        float track = smoothstep(0.71, 0.98, stamp.b) * (1.0 - smoothstep(0.35, 0.9, gap));
+        wet *= 1.0 - 0.32 * track * ground;
+    }
     float threshold = 1.0 - vec4Wet.y * wet;
     float puddle = flat * smoothstep(threshold, threshold + 0.06, n);
 
