@@ -1969,61 +1969,15 @@ float3 LightDisk(float3 dir, inout uint state)
     return (tangent * cos(phi) + cross(dir, tangent) * sin(phi)) * sqrt(Random(state));
 }
 
-float BlockedPower(float3 origin, float3 target, float power, inout uint state)
+// A single jittered visibility test multiplies the whole HDR pixel, including
+// reflections. Use the lamp centre so a static receiver has stable visibility.
+float BlockedPower(float3 origin, float3 target, float power)
 {
     if (power < 0.002) return 0.0;
-    float3 delta = target - origin;
-    if (flags & FlagLightingHistory)
-        delta += LightDisk(normalize(delta), state) * 0.08;
-    return TraceShadowAny(origin, normalize(delta), length(delta) - 0.35, true) ? power : 0.0;
-}
-
-float LocalOcclusion(float3 position, float3 n, float3 origin, inout uint state)
-{
-    LightIterator iter = BeginLights(position);
-    float strongest = 0.0, rest = 0.0;
-    float3 target = position, secondary = position;
-    uint i;
-    [loop]
-    while (NextLight(iter, i))
-    {
-        const LocalLight light = lights[i];
-        if (light.flags & LightFlagFill) continue;
-        const float3 toLight = light.position - position;
-        const float d2 = dot(toLight, toLight);
-        const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
-        if (falloff <= 0.0 || d2 <= 0.16) continue;
-        const float power = RadiancePeak(light.color) * DirectAttenuation(light, n, toLight * rsqrt(d2), RangeAttenuation(light, falloff));
-        if (power <= 0.0) continue;
-        // Keep the dominant lamp deterministic and sample the rest proportional
-        // to incident power. A displaced winner enters the reservoir exactly once.
-        const bool wins = power > strongest;
-        const float candidate = wins ? strongest : power;
-        rest += candidate;
-        if (candidate > 0.0 && Random(state) * rest < candidate)
-            secondary = wins ? target : light.position;
-        if (wins)
-        {
-            strongest = power;
-            target = light.position;
-        }
-    }
-    if (strongest < 0.002) return 0.0;
-    const float total = strongest + rest;
-    float blocked;
-    if ((flags & FlagLightingHistory) && rest > 0.0 && Random(state) < budgetPressure)
-    {
-        // Under pressure trace just one of the two groups without dimming the result.
-        const float3 chosen = Random(state) * total < strongest ? target : secondary;
-        blocked = BlockedPower(origin, chosen, total, state);
-    }
-    else
-    {
-        blocked = BlockedPower(origin, target, strongest, state);
-        if (flags & FlagLightingHistory)
-            blocked += BlockedPower(origin, secondary, rest, state);
-    }
-    return 0.45 * blocked / (total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    const float3 delta = target - origin;
+    const float distance = length(delta);
+    if (distance <= 0.4) return 0.0;
+    return TraceShadowAny(origin, delta / distance, distance - 0.35, true) ? power : 0.0;
 }
 
 float3 DiffuseDirection(float3 n, inout uint state)
@@ -2224,25 +2178,51 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
 }
 
-float ReservoirOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state)
+// Keep the two dominant lamps out of both the fresh and reused reservoirs.
+// Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
+float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state)
 {
     const float3 position = EyePosition() + relativePos;
     LightIterator iter = BeginLights(position);
+    uint2 best = uint2(0xffffffffu, 0xffffffffu);
+    float2 powerPair = 0.0;
     float total = 0.0, chosenPower = 0.0;
     uint chosen = 0, index;
     [loop]
     while (NextLight(iter,index))
     {
-        const float power = LampPower(lights[index], position, n);
+        float power = LampPower(lights[index], position, n);
         if (power <= 0.0) continue;
-        total += power;
-        if (Random(state) * total < power)
+        uint candidate = index;
+        if (power > powerPair.y)
         {
-            chosen = index;
+            candidate = best.y;
+            const float displaced = powerPair.y;
+            if (power > powerPair.x)
+            {
+                best = uint2(index, best.x);
+                powerPair = float2(power, powerPair.x);
+            }
+            else
+            {
+                best.y = index;
+                powerPair.y = power;
+            }
+            power = displaced;
+        }
+        total += power;
+        if ((flags & FlagReservoirs) && power > 0.0 && Random(state) * total < power)
+        {
+            chosen = candidate;
             chosenPower = power;
         }
     }
-    if (total < 0.002 || chosenPower <= 0.0) return 0.0;
+    if (powerPair.x < 0.002) return 0.0;
+    float blocked = BlockedPower(origin, lights[best.x].position, powerPair.x);
+    if (powerPair.y >= 0.002)
+        blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
+    const float scale = 0.45 / (powerPair.x + powerPair.y + total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     float sum = total;
     uint samples = 1;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
@@ -2262,7 +2242,7 @@ float ReservoirOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, 
             const uint packed = oldReservoirs[address];
             const uint candidate = packed & 255u;
             const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);
-            if (!count || candidate >= lightCount) continue;
+            if (!count || candidate >= lightCount || any(candidate == best)) continue;
             const LocalLight lamp = lights[candidate];
             if ((packed >> 16u) != LampTag(lamp)) continue;
             const float power = LampPower(lamp,position,n);
@@ -2283,8 +2263,8 @@ float ReservoirOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, 
     reservoirs[dest] = chosen | (samples << 8u) | (LampTag(lights[chosen]) << 16u);
     reservoirs[dest + uint2(1,0)] = asuint(estimate / max(1e-6, chosenPower));
     // Visibility is always refreshed, including for a reused lamp.
-    const float blocked = BlockedPower(origin,lights[chosen].position,min(total,estimate),state);
-    return 0.45 * blocked / (total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    blocked += BlockedPower(origin, lights[chosen].position, min(total, estimate));
+    return blocked * scale;
 }
 
 uint2 LightingPixel(uint2 cell)
@@ -2326,10 +2306,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
-    if (flags & FlagReservoirs)
-        occlusion += ReservoirOcclusion(id.xy, pixel, relativePos, n, origin, shadowState);
-    else if (flags & FlagLocalShadows)
-        occlusion += LocalOcclusion(eye + relativePos, n, origin, shadowState);
+    if (flags & (FlagLocalShadows | FlagReservoirs))
+        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState);
 
     float3 indirect = 0.0;
     if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
