@@ -234,6 +234,9 @@ export void RenderScreenSpaceReflections()
     const bool wetGround = R.fSSRWetGround > 0.0f && hasNormals && hasSpecular;
     effect->SetFloat(h.fWetness, wetGround ? R.fWetness : 0.0f);
     effect->SetFloat(h.fWetGroundBoost, R.fSSRWetGround);
+    const float wetScales[] = { R.wetMaskValid ? R.fWetPuddleReflection : 1.0f, R.wetMaskValid ? R.fWetFilmReflection : 1.0f };
+    effect->SetFloatArray("wetReflectionScale", wetScales, 2);
+    effect->SetTexture("WetMaskTex2D", R.wetMaskValid ? R.WetMaskTex : nullptr);
     if (h.RayReflectionsTex2D)
         effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RTReflectionTex->mD3DTexture : nullptr);
     if (h.fUseRayReflections)
@@ -352,6 +355,7 @@ export void RenderScreenSpaceReflections()
         ProfilerMark(pDevice, kProfSSRResolve, false);
     }
     effect->End();
+    effect->SetTexture("WetMaskTex2D", nullptr);
 
     // Debug view, while the G-buffer still holds this frame. Changes nothing the game sees.
     // Smooth the result into the texture deferred_lighting reads (skipped in DXR-only mode: helper already denoised & resolved).

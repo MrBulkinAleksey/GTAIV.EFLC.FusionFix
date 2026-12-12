@@ -29,6 +29,7 @@ float4 vec4WorldX;
 float4 vec4WorldY;
 float4 vec4WorldZ;
 float4 vec4Wet;     // wetness 0..1, the share of flat ground under puddles, rain now 0..1, seconds
+float2 puddleMaterial; // gloss and specular intensity
 float4 vec4Shape;   // 1 / puddle tile in metres, ripple strength, ripples' far end in metres, darkening
 float4 vec4Allow0;  // material categories 0..3 that get wet (1) or not (0)
 float4 vec4Allow1;  // and 4..7
@@ -39,6 +40,7 @@ struct Targets
     float4 albedo : COLOR0;
     float4 normal : COLOR1;
     float4 specular : COLOR2;
+    float4 mask : COLOR3;
 };
 
 float Hash(float2 p)
@@ -66,6 +68,7 @@ float2 Rings(float2 p, float cell, float rate, float seed)
 Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
 {
     Targets o;
+    o.mask = 0.0;
     o.albedo = tex2D(AlbedoTex, uv);
     o.normal = tex2D(NormalTex, uv);
     o.specular = tex2D(SpecularTex, uv);
@@ -154,9 +157,10 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     // and puddles a little less dark (dark water reads as a mirror too).
     float filmGloss = lerp(o.specular.y, max(o.specular.y, 0.46), wet * ground * soak);
     float filmSpec = lerp(o.specular.x, max(o.specular.x, 0.08), wet * ground * soak);
-    o.specular.y = lerp(filmGloss, 0.9, puddle);
+    o.mask = float4(puddle, saturate(wet * ground * soak), 0.0, 0.0);
+    o.specular.y = lerp(filmGloss, puddleMaterial.x, puddle);
     // Keep the wet film unchanged while tempering puddle reflections and specular highlights.
-    o.specular.x = lerp(filmSpec, 0.09, puddle);
+    o.specular.x = lerp(filmSpec, puddleMaterial.y, puddle);
 
     // The water's surface is level, and the rain rings it.
     float3 Nw = normalize(lerp(N, float3(0.0, 0.0, 1.0), puddle));

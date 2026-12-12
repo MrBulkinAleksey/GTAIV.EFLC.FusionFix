@@ -10,6 +10,17 @@ texture AlbedoTex2D, AlbedoLinearTex2D, GIPrevTex2D;
 texture SceneTex2D, SkinIDTex2D, SkinLightTex2D;
 texture ContactInTex2D, ContactHistTex2D;
 texture RayReflectionsTex2D;
+texture WetMaskTex2D;
+float2 wetReflectionScale;
+sampler2D WetMaskTex
+{
+    Texture = <WetMaskTex2D>;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    MinFilter = LINEAR;
+    MagFilter = LINEAR;
+    MipFilter = NONE;
+};
 
 sampler2D DepthTex
 {
@@ -1194,6 +1205,11 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         id -= id >= 128.0 ? 128.0 : 0.0;
         if (fmod(id, 8.0) == 2.0)
             r.rgb *= fVehicleScale;
+    }
+    if (any(wetReflectionScale != 1.0))
+    {
+        float2 mask = tex2Dlod(WetMaskTex, float4(uv, 0, 0)).rg;
+        r.rgb *= lerp(lerp(1.0, wetReflectionScale.y, mask.y), wetReflectionScale.x, mask.x);
     }
     r.rgb *= max(fIntensity, 1.0);
     // Apply strengths below one after the gloss weight is clamped. Gloss boost can make surfaceWeight exceed one;

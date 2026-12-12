@@ -524,6 +524,10 @@ public:
         static auto p = FusionFixSettings.GetRef("PREF_WET_WEATHER");
         return !p || p->get() != 0;
     }
+    float fWetPuddleReflection = 1.0f;
+    float fWetFilmReflection = 1.0f;
+    float fWetPuddleSpecular = 0.09f;
+    float fWetPuddleRoughness = 0.10f;
     float fWetGroundPuddles = 0.35f;
     float fWetGroundPuddleSize = 24.0f;
     float fWetGroundRipples = 1.0f;
@@ -683,6 +687,9 @@ public:
     HRESULT hrWetGroundEffect = S_OK;
     ID3DXEffect* HeadlightGlintsEffect = nullptr;
     HRESULT hrHeadlightGlintsEffect = S_OK;
+    IDirect3DTexture9* WetMaskTex = nullptr;
+    IDirect3DSurface9* WetMaskSurf = nullptr;
+    bool wetMaskValid = false;
     IDirect3DTexture9* WetCopyTex[3] = {};
     IDirect3DSurface9* WetCopySurf[3] = {};
     // How wet the world is, 0..1: rises with the rain over WetGroundWetting seconds and dries over
@@ -737,6 +744,9 @@ public:
     }
     void ReleaseWetCopies()
     {
+        wetMaskValid = false;
+        SAFE_RELEASE(WetMaskSurf);
+        SAFE_RELEASE(WetMaskTex);
         for (int i = 0; i < 3; ++i)
         {
             SAFE_RELEASE(WetCopySurf[i]);
@@ -2155,6 +2165,10 @@ public:
             IniFloat("LIGHTING", "GGXGlintsGloss", &PostFxResource::fLightsGGXGlintsGloss, 0.5f, 0.0f, 1.0f),
             IniFloat("LIGHTING", "GGXGlintsMax", &PostFxResource::fLightsGGXGlintsMax, 64.0f, 1.0f, 1000.0f),
             IniFloat("WEATHER", "WetGround", &PostFxResource::fWetGround, 1.0f, 0.0f, 1.0f),
+            IniFloat("WEATHER", "WetPuddleReflection", &PostFxResource::fWetPuddleReflection, 1.0f, 0.0f, 2.0f),
+            IniFloat("WEATHER", "WetFilmReflection", &PostFxResource::fWetFilmReflection, 1.0f, 0.0f, 2.0f),
+            IniFloat("WEATHER", "WetPuddleSpecular", &PostFxResource::fWetPuddleSpecular, 0.09f, 0.0f, 1.0f),
+            IniFloat("WEATHER", "WetPuddleRoughness", &PostFxResource::fWetPuddleRoughness, 0.10f, 0.0f, 1.0f),
             IniFloat("WEATHER", "WetGroundPuddles", &PostFxResource::fWetGroundPuddles, 0.35f, 0.0f, 1.0f),
             IniFloat("WEATHER", "WetGroundPuddleSize", &PostFxResource::fWetGroundPuddleSize, 24.0f, 2.0f, 500.0f),
             IniFloat("WEATHER", "WetGroundRipples", &PostFxResource::fWetGroundRipples, 1.0f, 0.0f, 3.0f),

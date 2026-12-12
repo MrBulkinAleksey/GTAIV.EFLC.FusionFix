@@ -60,6 +60,7 @@ using namespace PostFxPass;
 export void RenderWetGround(IDirect3DDevice9* pDevice)
 {
     auto& R = PostFxResources;
+    R.wetMaskValid = false;
     auto skip = [&](const char* why) { R.szWetGroundStatus = why; };
 
     // The wetness, in game time, so it stands still while the game is paused.
@@ -130,6 +131,19 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
         return skip("could not copy the G-buffer");
     }
     R.szWetGroundStatus = "drawn";
+    // Only custom radiance scales need a fourth MRT. Use the same bit depth as the G-buffer.
+    const bool wantMask = (R.fWetPuddleReflection != 1.0f || R.fWetFilmReflection != 1.0f) &&
+        (R.SSREnabled() || R.RTReflectionsEnabled());
+    D3DSURFACE_DESC maskDesc{};
+    if (R.WetMaskTex && (!wantMask || !R.WetMaskSurf || FAILED(R.WetMaskSurf->GetDesc(&maskDesc)) ||
+        maskDesc.Width != desc[0].Width || maskDesc.Height != desc[0].Height))
+    {
+        SAFE_RELEASE(R.WetMaskSurf);
+        SAFE_RELEASE(R.WetMaskTex);
+    }
+    if (wantMask && !R.WetMaskTex && SUCCEEDED(RealDevice(pDevice)->CreateTexture(desc[0].Width, desc[0].Height,
+        1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &R.WetMaskTex, nullptr)))
+        R.WetMaskTex->GetSurfaceLevel(0, &R.WetMaskSurf);
 
     ID3DXEffect* effect = R.WetGroundEffect;
     const float width = float(desc[0].Width), height = float(desc[0].Height);
@@ -152,6 +166,8 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     // The rings' clock wraps every 1000 s, where a frame's jump goes unseen among the rings.
     const D3DXVECTOR4 wet(R.fWetness * R.fWetGround, R.fWetGroundPuddles, rain, float(std::fmod(seconds, 1000.0)));
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4Wet"), &wet);
+    const float material[] = { 1.0f - R.fWetPuddleRoughness, R.fWetPuddleSpecular };
+    effect->SetFloatArray("puddleMaterial", material, 2);
     const D3DXVECTOR4 shape(1.0f / R.fWetGroundPuddleSize, R.fWetGroundRipples, 15.0f, R.fWetGroundDarkening);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4Shape"), &shape);
     const int mask = R.nWetGroundMaterials;
@@ -192,7 +208,13 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     pDevice->SetRenderState(D3DRS_COLORWRITEENABLE2, 0x0F);
     for (DWORD i = 0; i < 3; ++i)
         pDevice->SetRenderTarget(i, gbufferSurf[i]);
-    pDevice->SetRenderTarget(3, nullptr);
+    DWORD savedWrite3 = 0;
+    pDevice->GetRenderState(D3DRS_COLORWRITEENABLE3, &savedWrite3);
+    const bool maskBound = SUCCEEDED(pDevice->SetRenderTarget(3, R.WetMaskSurf)) && R.WetMaskSurf;
+    if (maskBound)
+        pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, 0x0F);
+    else
+        pDevice->SetRenderTarget(3, nullptr);
     pDevice->SetDepthStencilSurface(nullptr);
     D3DVIEWPORT9 viewport = { 0, 0, desc[0].Width, desc[0].Height, 0.0f, 1.0f };
     pDevice->SetViewport(&viewport);
@@ -220,7 +242,10 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     }
     BindEffectConstantsOnly(pDevice, effect);
     const ScreenQuad quad = ScreenQuad::Full(width, height);
-    quad.Draw(pDevice);
+    const HRESULT draw = quad.Draw(pDevice);
+    R.wetMaskValid = maskBound && SUCCEEDED(draw);
+    pDevice->SetRenderTarget(3, nullptr);
+    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, savedWrite3);
     effect->EndPass();
     effect->End();
 
