@@ -313,6 +313,7 @@ export void RenderAmbientOcclusion()
             BindEffectSamplers(pDevice, effect);
             screenQuad.Draw(pDevice);
             effect->EndPass();
+            R.nAOAppliedFrame = FrameHistory::Frame();
             ProfilerMark(pDevice, kProfAOApply, false);
         }
         effect->End();

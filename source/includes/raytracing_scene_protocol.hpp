@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 15;
+    constexpr uint32_t Version = 16;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -135,6 +135,9 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Budget = 1u << 20;
         constexpr uint32_t Filter = 1u << 21;
         constexpr uint32_t Profile = 1u << 22;
+        constexpr uint32_t Reflections = 1u << 24;
+        constexpr uint32_t ScreenAO = 1u << 25;
+        constexpr uint32_t ScreenGI = 1u << 26;
         constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive;
     }
 
@@ -143,7 +146,7 @@ namespace RayTracingSceneProtocol
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
         float ClipToRelativeWorld[4][4]; // inverse of the translation-free view-projection
         float EyePosition[3];
-        float EyePad;
+        float ScreenGIRange;
         float WorldToClip[4][4];
         float RelativeWorldToPreviousClip[4][4]; // relative to the current eye, projected into the previous frame
         float Jitter[2];
@@ -169,7 +172,7 @@ namespace RayTracingSceneProtocol
         float NightEmission;     // gDayNightEffects.w from a recent draw, or a time-of-day fallback
         float GlassRoughness;
         float TargetMs;          // reflection and lighting passes per rendered frame
-        float EmissionPad;
+        float ScreenGIRayLength;
         Light Lights[MaxLights];
     };
 

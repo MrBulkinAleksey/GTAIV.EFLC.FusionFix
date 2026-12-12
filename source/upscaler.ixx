@@ -60,6 +60,7 @@ export namespace Upscaler
     struct RayTracingTargets
     {
         uint32_t FeatureFlags = 0;
+        float ScreenGIRange = 0, ScreenGIRayLength = 0;
         IDirect3DTexture9* Diffuse = nullptr;
         IDirect3DTexture9* Normal = nullptr;
         IDirect3DTexture9* Specular = nullptr;
@@ -1979,6 +1980,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
         IDirect3DTexture9* RtDiffuse = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
+        bool CopyReflections = false;
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
         IDirect3DTexture9* RtGlassSceneColor = nullptr; // lit opaque HDR scene, optional
@@ -2305,7 +2307,7 @@ export namespace Upscaler
             Textures outputs{};
             using T = Protocol::Texture;
             outputs[size_t(T::Output)] = frame.Output;
-            if (rtActive)
+            if (rtActive && frame.CopyReflections)
             {
                 outputs[size_t(T::RtReflection)] = frame.RtReflection;
                 if (shared.TextureSizes[size_t(T::RtGlassReflection)])

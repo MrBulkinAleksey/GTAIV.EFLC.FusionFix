@@ -2311,6 +2311,8 @@ public:
             }
             rtInput.SunIntensity = rtTargets.SunIntensity;
             rtInput.AmbientScale = 1.0f;
+            rtInput.ScreenGIRange = rtTargets.ScreenGIRange;
+            rtInput.ScreenGIRayLength = rtTargets.ScreenGIRayLength;
             rtInput.GlossCutoff = rtTargets.GlossCutoff;
             rtInput.Wetness = rtTargets.Wetness;
             rtInput.GlassRoughness = rtTargets.GlassRoughness;
@@ -2354,6 +2356,7 @@ public:
             frame.RtNormal = rtTargets.Normal;
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
+            frame.CopyReflections = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Reflections) != 0;
             frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
         }
@@ -2365,7 +2368,8 @@ public:
 
         static uint32_t previousEffects = 0;
         const uint32_t effects = wantRt ? (rtTargets.FeatureFlags | RayTracingSceneProtocol::ReflectionFlags::Enabled) : 0;
-        if (effects != previousEffects) frame.Reset = true;
+        constexpr auto coverage = RayTracingSceneProtocol::ReflectionFlags::ScreenAO | RayTracingSceneProtocol::ReflectionFlags::ScreenGI;
+        if ((effects ^ previousEffects) & ~coverage) frame.Reset = true;
         previousEffects = effects;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, true);

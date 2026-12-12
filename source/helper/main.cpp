@@ -2374,7 +2374,7 @@ namespace
             if (device.wine)
             {
                 device.CopyFromUav(cmd, T::Output);
-                if (evaluated && runRtReflections)
+                if (evaluated && runRtReflections && rayTracingReflections.MotionReady())
                     device.CopyFromUav(cmd, T::RtReflection);
                 if (evaluated && wroteGlass)
                     device.CopyFromUav(cmd, T::RtGlassReflection);

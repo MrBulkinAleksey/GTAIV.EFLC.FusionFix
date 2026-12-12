@@ -200,6 +200,7 @@ public:
     IDirect3DSurface9* AOAccumSurf[2] = {};
     int nAOAccumIndex = 0;
     uint32_t nAOAccumFrame = 0; // FrameHistory::Frame() of AOAccumTex[nAOAccumIndex], 0 if none
+    uint32_t nAOAppliedFrame = 0;
     bool AOEnabled = true;
 
     // Pre alpha pass depth texture copy
@@ -1031,7 +1032,10 @@ public:
         static auto pEmissive = FusionFixSettings.GetRef("PREF_RT_EMISSIVE");
         static auto pAdaptive = FusionFixSettings.GetRef("PREF_RT_ADAPTIVE");
         static auto pRoughRays = FusionFixSettings.GetRef("PREF_RT_ROUGH_RAYS");
-        uint32_t result = 0;
+        namespace F = RayTracingSceneProtocol::ReflectionFlags;
+        uint32_t result = RTReflectionsEnabled() ? F::Reflections : 0u;
+        if (nAOAppliedFrame && nAOAppliedFrame == FrameHistory::Frame()) result |= F::ScreenAO;
+        if (GIResult && nGIAccumFrame == FrameHistory::Frame()) result |= F::ScreenGI;
         if (pAmbientOcclusion && pAmbientOcclusion->get()) result |= RayTracingSceneProtocol::ReflectionFlags::AmbientOcclusion;
         if (pSunShadows && pSunShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::SunShadows;
         if (pLocalShadows && pLocalShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::LocalShadows;
@@ -1051,6 +1055,7 @@ public:
         if (pRoughRays && pRoughRays->get()) result |= RayTracingSceneProtocol::ReflectionFlags::RoughRays;
         return result;
     }
+    static bool RTLightingEnabled(uint32_t flags) { return (flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) != 0; }
     float fPlayerMeshShadowSoftness = 1.5f;
     // ShapeGroups: the light shaders read a light's shapes in four groups, each only near the way to the light from the
     // pixels it may shadow (zz_shape_groups.patch); 0 reads them all everywhere

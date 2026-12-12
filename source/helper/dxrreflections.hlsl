@@ -56,13 +56,15 @@ cbuffer Constants : register(b0)
     float4 glassDepth[576];
     float budgetPressure;
     uint cacheEpoch;
-    uint2 padding;
+    float screenGIRange, screenGIRayLength;
     uint4 cellKeys[64];
 };
 
 static const uint FlagTiles = 1u << 17;
 static const uint FlagGlassCull = 1u << 18;
 static const uint FlagFilter = 1u << 21;
+static const uint FlagScreenAO = 1u << 25;
+static const uint FlagScreenGI = 1u << 26;
 static const uint FlagProfile = 1u << 22;
 static const uint FlagReuseGlass = 1u << 23;
 static const uint FlagFastChecker = 2u;
@@ -914,10 +916,9 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
     return true;
 }
 
-float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront)
+float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence)
 {
     float3 screenLight;
-    float confidence;
     if (ScreenLightAt(hitPos, eye, spread, storefront, screenLight, confidence))
     {
         if (confidence < 1.0)
@@ -1048,7 +1049,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
     if (solid)
     {
         const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
-        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true);
+        float confidence;
+        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
     }
     float emissionDistance;
     const float4 emission = TraceEmissive(reflected, solid ? hit.t : reflected.TMax, emissionDistance);
@@ -1330,7 +1332,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
             reflectionMotion[id.xy] = hit.motion;
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t;
-            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false);
+            float confidence;
+            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence);
         }
         else
         {
@@ -1847,11 +1850,24 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         else
             solid = TraceDistance(ray, hit.t);
         if (solid && (flags & FlagAmbientOcclusion))
-            occlusion += 0.35 * saturate(1.0 - hit.t / 1.8);
+        {
+            // The blue G-buffer channel already includes material and screen-space visibility.
+            const float visibility = (flags & FlagScreenAO) ? saturate(gbufferSpecular[pixel].b) : 1.0;
+            const float obscured = 0.35 * saturate(1.0 - hit.t / 1.8);
+            occlusion += max(0.0, obscured - (1.0 - visibility)) / max(visibility, 0.01);
+        }
         if (solid && (flags & FlagDiffuseGI))
         {
             const float3 at = origin + ray.Direction * hit.t;
-            const float3 bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false);
+            float confidence;
+            float3 bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
+            // SSGI covers only visible, nearby hits. Keep the off-screen and longer paths.
+            if (flags & FlagScreenGI)
+            {
+                const float range = saturate(hit.t / max(0.1, screenGIRayLength));
+                const float coverage = 1.0 - smoothstep(0.75 * screenGIRange, screenGIRange, dot(worldToClip[3].xyz, relativePos));
+                bounce *= 1.0 - coverage * confidence * (1.0 - range * range);
+            }
             indirect = LimitRadiance(bounce, 1.5) * (0.32 / (1.0 + 0.08 * hit.t * hit.t));
         }
         if (flags & FlagEmissive)

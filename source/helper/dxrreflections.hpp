@@ -59,7 +59,8 @@ namespace DxrReflections
         uint32_t masks[256][8];
         float glassDepth[36][64];
         float budgetPressure;
-        uint32_t cacheEpoch, padding[2];
+        uint32_t cacheEpoch;
+        float screenGIRange, screenGIRayLength;
         uint32_t cellKeys[256];
     };
     static_assert(offsetof(Constants, lights) == 352);
@@ -257,6 +258,8 @@ namespace DxrReflections
                 cb.ambientScale = frame->AmbientScale;
                 cb.maxRayDistance = frame->MaxRayDistance;
                 cb.fullRoughness = frame->FullRoughness;
+                cb.screenGIRange = frame->ScreenGIRange;
+                cb.screenGIRayLength = frame->ScreenGIRayLength;
                 cb.glossCutoff = frame->GlossCutoff;
                 cb.wetness = frame->Wetness;
                 cb.nearClip = frame->NearClip;
@@ -266,7 +269,8 @@ namespace DxrReflections
                 if (!counters) cb.flags &= ~Protocol::ReflectionFlags::Profile;
                 if (traceGlass && (cb.flags & Protocol::ReflectionFlags::GlassCull) && !scene.ProjectGlass(cb.glassDepth))
                     cb.flags &= ~Protocol::ReflectionFlags::GlassCull;
-                const bool tiled = (cb.flags & Protocol::ReflectionFlags::Tiles) != 0;
+                const bool reflections = (cb.flags & Protocol::ReflectionFlags::Reflections) != 0;
+                const bool tiled = reflections && (cb.flags & Protocol::ReflectionFlags::Tiles) != 0;
                 const bool profile = (cb.flags & Protocol::ReflectionFlags::Profile) != 0;
                 cb.budgetPressure = pressure;
                 if (tiled && pressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
@@ -281,7 +285,9 @@ namespace DxrReflections
                 if (scene.HasEmissive())
                     cb.flags |= Protocol::ReflectionFlags::HasEmissive;
                 const auto sampling = cb.flags & (Protocol::ReflectionFlags::Adaptive | Protocol::ReflectionFlags::RoughRays |
-                    Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget);
+                    Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget |
+                    Protocol::ReflectionFlags::Reflections | Protocol::ReflectionFlags::Lighting |
+                    Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI);
                 if (!hasHistory || lastFrame + 1u != frame->FrameIndex || sampling != lastSampling)
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 // Only the same shared glass output from the immediately preceding scene frame.
@@ -359,6 +365,7 @@ namespace DxrReflections
                 }
                 auto dispatch = [&]
                 {
+                    if (!reflections) return;
                     if (tiled) cmd->ExecuteIndirect(indirect.Get(), 1, dispatchArgs.Get(), 0, nullptr, 0);
                     else cmd->Dispatch(gx, gy, 1);
                 };
@@ -427,7 +434,7 @@ namespace DxrReflections
                     counterReady[slot] = true;
                 }
                 previousGlass = traceGlass;
-                wroteMotion = true;
+                wroteMotion = reflections;
                 parity ^= 1u;
                 hasHistory = true;
                 lastSampling = sampling;

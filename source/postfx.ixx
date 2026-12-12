@@ -727,20 +727,23 @@ private:
         Upscaler::QueryRayTracingTargets = [](Upscaler::RayTracingTargets& out) -> bool
             {
                 auto& R = PostFxResources;
-                if (!R.RTReflectionsEnabled() || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
+                const bool reflections = R.RTReflectionsEnabled();
+                out.FeatureFlags = R.RTFeatureFlags();
+                out.ScreenGIRange = R.fGIMaxDistance;
+                out.ScreenGIRayLength = R.fGIRayLength;
+                if ((!reflections && !R.RTLightingEnabled(out.FeatureFlags)) || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
                     !R.mSpecularRT || !R.mSpecularRT->mD3DTexture || !R.RTReflectionTex || !R.RTReflectionTex->mD3DTexture)
                     return false;
                 out.Enabled = true;
                 out.Normal = R.mNormalRT->mD3DTexture;
                 out.Specular = R.mSpecularRT->mD3DTexture;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
-                out.GlassReflection = R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
+                out.GlassReflection = reflections && R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
                 // SSR traces against this lit, pre-fog scene. Share it with all DXR reflection hits so a hit
                 // visible on screen has the same source colour on either side of the SSR/DXR transition.
                 if (R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
-                out.Ssr = (R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
-                out.FeatureFlags = R.RTFeatureFlags();
+                out.Ssr = (reflections && R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 out.FastChecker = R.bRTReflectionsFast;
                 out.GlassRoughness = R.fRTGlassRoughness;
