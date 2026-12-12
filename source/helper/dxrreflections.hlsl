@@ -2898,7 +2898,7 @@ float3 ResolveWater(uint2 pixel, float4 guide)
 
 // The native HDR buffer already contains the flashes. Estimate their share per
 // channel and remove only the blocked fraction, outside the temporal filter.
-float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 headroom)
+float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, float3 headroom)
 {
     const float distanceToEye = length(relativePos);
     const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
@@ -2928,9 +2928,25 @@ float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 headroom)
             if (BlockedPower(origin, lamp.position, power) > 0.0) blocked += radiance;
         }
     }
-    // A visible flash of the same colour must retain its share even if the
-    // reconstructed intensity exceeds the direct light available in the frame.
-    return min(tint * incident, headroom) * (blocked / max(incident, 1e-6)) * fade;
+    if (!any(blocked > 0.0)) return 0.0;
+
+    // The native pass may already have shadowed the flash. Total direct light
+    // alone lets a second subtraction turn grey pavement cyan or green.
+    // Estimate background illumination from channels the flash barely affects.
+    // The fallback tint comes from the lit frame itself and cannot undo albedo.
+    const float3 albedo = (flags & FlagHasDiffuse) ? max(tint, 0.04) : float3(1.0, 1.0, 1.0);
+    const float3 illumination = max(0.0, source) / albedo;
+    const float white = min(incident.r, min(incident.g, incident.b));
+    const float3 chroma = incident - white;
+    const float3 relative = chroma / max(RadiancePeak(chroma), 1e-6);
+    const float3 reference = 1.0 - smoothstep(0.10, 0.65, relative);
+    const float background = RadiancePeak(illumination * reference);
+    const float3 excess = max(0.0, illumination - background);
+
+    // Keep the original bounds for neutral light. Cap the coloured part
+    // before sharing it between visible and occluded flashes of each colour.
+    const float3 available = min(tint * incident, tint * white + albedo * excess);
+    return min(available, headroom) * (blocked / max(incident, 1e-6)) * fade;
 }
 
 [numthreads(8, 8, 1)]
@@ -2990,7 +3006,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);
     float3 flashShadow = 0.0;
     if (flashWords != 0u && (flags & FlagLocalShadows))
-        flashShadow = FlashShadow(relativePos, n, tint, max(0.0, shadowable));
+        flashShadow = FlashShadow(relativePos, n, tint, source.rgb, max(0.0, shadowable));
     const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + tint * correction.rgb;
     litComposite[id.xy] = float4(lit * fog.a + fog.rgb, source.a);
 }
