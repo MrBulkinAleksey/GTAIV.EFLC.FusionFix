@@ -2282,6 +2282,11 @@ public:
             }
             const auto invVp = (relativeView * CurrentCamera.ProjectionNoJitter).Inverse();
             const auto& prevVp = PreviousCamera.Valid ? PreviousCamera.ViewProjectionNoJitter : CurrentCamera.ViewProjectionNoJitter;
+            // Fold the current eye into the previous projection in double precision.
+            auto toWorld = TemporalMath::Matrix::Identity();
+            for (int axis = 0; axis < 3; ++axis)
+                toWorld.m[3][axis] = world.m[3][axis];
+            const auto relativeToPrevious = toWorld * prevVp;
             for (int row = 0; row < 4; ++row)
             {
                 for (int col = 0; col < 4; ++col)
@@ -2289,7 +2294,7 @@ public:
                     // Transpose from D3D row-vector convention to HLSL column-vector mul(M, v)
                     rtInput.WorldToClip[row][col] = static_cast<float>(CurrentCamera.ViewProjectionNoJitter.m[col][row]);
                     rtInput.ClipToRelativeWorld[row][col] = static_cast<float>(invVp.m[col][row]);
-                    rtInput.PreviousWorldToClip[row][col] = static_cast<float>(prevVp.m[col][row]);
+                    rtInput.RelativeWorldToPreviousClip[row][col] = static_cast<float>(relativeToPrevious.m[col][row]);
                 }
             }
             rtInput.Jitter[0] = CurrentCamera.JitterPixels[0];

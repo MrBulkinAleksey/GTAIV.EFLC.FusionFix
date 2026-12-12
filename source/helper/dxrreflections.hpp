@@ -30,7 +30,7 @@ namespace DxrReflections
         float clipToRelativeWorld[4][4];
         float eyePosition[4];
         float worldToClip[4][4];
-        float previousWorldToClip[4][4];
+        float relativeWorldToPreviousClip[4][4];
         uint32_t renderSize[2];
         uint32_t frame;
         uint32_t parity;
@@ -236,7 +236,7 @@ namespace DxrReflections
                 std::memcpy(cb.clipToRelativeWorld, frame->ClipToRelativeWorld, sizeof(cb.clipToRelativeWorld));
                 std::memcpy(cb.eyePosition, frame->EyePosition, sizeof(frame->EyePosition));
                 std::memcpy(cb.worldToClip, frame->WorldToClip, sizeof(cb.worldToClip));
-                std::memcpy(cb.previousWorldToClip, frame->PreviousWorldToClip, sizeof(cb.previousWorldToClip));
+                std::memcpy(cb.relativeWorldToPreviousClip, frame->RelativeWorldToPreviousClip, sizeof(cb.relativeWorldToPreviousClip));
                 cb.renderSize[0] = width;
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;

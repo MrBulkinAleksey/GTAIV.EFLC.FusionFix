@@ -26,7 +26,7 @@ cbuffer Constants : register(b0)
     row_major float4x4 clipToRelativeWorld;
     float4 eyePosition;
     row_major float4x4 worldToClip;
-    row_major float4x4 previousWorldToClip;
+    row_major float4x4 relativeWorldToPreviousClip;
     uint2 renderSize;
     uint frame;
     uint parity;
@@ -203,22 +203,24 @@ float3 EyePosition()
     return eyePosition.xyz;
 }
 
-float3 Unproject(float2 samplePosition, float z, out bool valid)
+// World axes, origin at the current eye. Adding and subtracting the eye before
+// normalizing a near-plane vector quantizes the direction of distant glass rays.
+float3 UnprojectRelative(float2 samplePosition, float z, out bool valid)
 {
     const float2 shifted = samplePosition - jitter;
     const float2 ndc = float2(shifted.x * (2.0 / float(renderSize.x)) - 1.0, 1.0 - shifted.y * (2.0 / float(renderSize.y)));
     const float4 relative = mul(clipToRelativeWorld, float4(ndc, z, 1.0));
     valid = abs(relative.w) > 1e-8 && all(isfinite(relative));
-    return valid ? EyePosition() + relative.xyz / relative.w : 0.0;
+    return valid ? relative.xyz / relative.w : 0.0;
 }
 
-float3 WorldAt(int2 pixel, out bool valid)
+float3 RelativeWorldAt(int2 pixel, out bool valid)
 {
     pixel = clamp(pixel, int2(0, 0), int2(renderSize) - 1);
     const float z = depthTex[pixel];
     valid = z > 0.0 && z < 0.99999;
     if (!valid) return 0.0;
-    return Unproject(float2(pixel) + 0.5, z, valid);
+    return UnprojectRelative(float2(pixel) + 0.5, z, valid);
 }
 
 float ReceiverRoughness(int2 pixel, float3 worldNormal, out bool reflective)
@@ -859,7 +861,9 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
     light = 0.0;
     confidence = 0.0;
     if (storefront && (flags & FlagHasGlassSceneColor) == 0u) return false;
-    const float4 clip = mul(worldToClip, float4(worldPos, 1.0));
+    // Only XY and W are needed for perspective projection. Omit the view translation.
+    const float3 relativeHit = worldPos - eye;
+    const float4 clip = mul(worldToClip, float4(relativeHit, 0.0));
     if (clip.w <= 0.01) return false;
     const float2 ndc = clip.xy / clip.w;
     if (any(abs(ndc) >= 1.0)) return false;
@@ -868,10 +872,10 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
     if (any(pixel < 0) || any(pixel >= int2(renderSize))) return false;
 
     bool valid;
-    const float3 seen = WorldAt(pixel, valid);
+    const float3 seen = RelativeWorldAt(pixel, valid);
     if (!valid) return false;
-    const float expected = length(worldPos - eye);
-    const float mismatch = abs(length(seen - eye) - expected);
+    const float expected = length(relativeHit);
+    const float mismatch = abs(length(seen) - expected);
     const float tolerance = max(0.15, 0.025 * expected);
     if (mismatch > tolerance) return false;
 
@@ -900,8 +904,8 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
             const int2 tap = int2(round(pixelF + axis * ((i & 1) ? -radius : radius)));
             if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
             bool tapValid;
-            const float3 tapSeen = WorldAt(tap, tapValid);
-            const float w = tapValid ? saturate(1.0 - abs(length(tapSeen - eye) - expected) / max(0.15, 0.02 * expected)) : 0.0;
+            const float3 tapSeen = RelativeWorldAt(tap, tapValid);
+            const float w = tapValid ? saturate(1.0 - abs(length(tapSeen) - expected) / max(0.15, 0.02 * expected)) : 0.0;
             sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * w;
             weight += w;
         }
@@ -987,11 +991,10 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
         if (nearest > storefrontRange + 1.0) return 0.0;
     }
     bool valid;
-    const float3 nearPosition = Unproject(samplePosition, 0.0, valid);
+    const float3 towardNear = UnprojectRelative(samplePosition, 0.0, valid);
     if (!valid) return 0.0;
 
     const float3 eye = EyePosition();
-    const float3 towardNear = nearPosition - eye;
     RayDesc viewRay;
     viewRay.Origin = eye;
     viewRay.TMin = length(towardNear);
@@ -1002,9 +1005,9 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
     const float depth = depthTex[int2(samplePosition)];
     if (depth > 0.0 && depth < 0.99999)
     {
-        const float3 opaque = Unproject(samplePosition, depth, valid);
+        const float3 opaque = UnprojectRelative(samplePosition, depth, valid);
         if (valid)
-            viewRay.TMax = min(viewRay.TMax, length(opaque - eye) + 0.03);
+            viewRay.TMax = min(viewRay.TMax, length(opaque) + 0.03);
     }
     if (viewRay.TMax <= viewRay.TMin || viewRay.TMax + 0.1 < nearest) return 0.0;
     CountEvent(3);
@@ -1014,13 +1017,13 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
     receiver.Proceed();
     if (receiver.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 0.0;
 
-    const float3 position = eye + viewRay.Direction * receiver.CommittedRayT();
-    const float depthGlass = dot(worldToClip[3], float4(position, 1.0));
+    const float3 relativePos = viewRay.Direction * receiver.CommittedRayT();
+    const float depthGlass = dot(worldToClip[3].xyz, relativePos);
     // Visibility is traced every frame. Reuse just the reflected colour of distant,
     // stationary panes on alternating texels for at most one rendered frame.
     if ((flags & FlagReuseGlass) && depthGlass > 42.0 && ((texel.x ^ texel.y ^ frame) & 1u))
     {
-        const float4 prev = mul(previousWorldToClip, float4(position, 1.0));
+        const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
         if (prev.w > 0.01)
         {
             const float2 oldPixel = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize);
@@ -1033,7 +1036,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
     const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * 96u) + receiver.CommittedPrimitiveIndex();
     const float3 normal = TriangleNormal(triangleIndex, receiver.CommittedObjectToWorld3x4(), viewRay.Direction);
     RayDesc reflected;
-    reflected.Origin = position + normal * 0.03;
+    reflected.Origin = eye + (relativePos + normal * 0.03);
     reflected.Direction = reflect(viewRay.Direction, normal);
     reflected.TMin = 0.03;
     reflected.TMax = maxRayDistance;
@@ -1213,7 +1216,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     const int2 pixel = int2(id.xy);
 
     bool valid;
-    const float3 position = WorldAt(pixel, valid);
+    const float3 relativePos = RelativeWorldAt(pixel, valid);
     if (!valid)
     {
         outputReflection[id.xy] = 0.0;
@@ -1221,7 +1224,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    const float viewDepth = dot(worldToClip[3], float4(position, 1.0));
+    const float viewDepth = dot(worldToClip[3].xyz, relativePos);
     if (viewDepth <= 0.01 || viewDepth > 65000.0)
     {
         outputReflection[id.xy] = 0.0;
@@ -1230,9 +1233,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
 
     const float3 eye = EyePosition();
-    const float3 toPos = position - eye;
-    const float dist = length(toPos);
-    const float3 forward = dist > 1e-5 ? toPos / dist : float3(0.0, 1.0, 0.0);
+    const float dist = length(relativePos);
+    const float3 forward = dist > 1e-5 ? relativePos / dist : float3(0.0, 1.0, 0.0);
 
     float3 normal = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(normal, forward) > 0.0)
@@ -1252,7 +1254,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     if ((flags & FlagAdaptive) != 0u || budgetPressure > 0.0)
     {
         // Reproject the receiver before thinning. Trace newly uncovered geometry at full rate.
-        const float4 prev = mul(previousWorldToClip, float4(position, 1.0));
+        const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
         const float2 uv = prev.xy / max(prev.w, 0.01) * float2(0.5, -0.5) + 0.5;
         const int2 tap = int2(floor(uv * float2(renderSize) + previousJitter));
         bool stable = false;
@@ -1314,7 +1316,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     if (dot(reflDir, shading) > 0.0)
     {
         RayDesc ray;
-        ray.Origin = position + normal * max(0.06, 0.003 * dist);
+        ray.Origin = eye + (relativePos + normal * max(0.06, 0.003 * dist));
         ray.Direction = reflDir;
         ray.TMin = 0.06;
         const float savings = max(budgetPressure, (flags & FlagAdaptive) ? 0.45 : 0.0) *
@@ -1357,9 +1359,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
 void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
 {
     bool valid;
-    const float3 position = WorldAt(pixel, valid);
+    const float3 relativePos = RelativeWorldAt(pixel, valid);
     if (!valid) return;
-    const float viewDepth = dot(worldToClip[3], float4(position, 1.0));
+    const float viewDepth = dot(worldToClip[3].xyz, relativePos);
     if (viewDepth <= 0.01 || viewDepth > 65000.0) return;
     const float tolerance = max(0.08, 0.02 * viewDepth);
 
@@ -1413,9 +1415,9 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     }
 
     bool valid;
-    const float3 position = WorldAt(pixel, valid);
+    const float3 relativePos = RelativeWorldAt(pixel, valid);
     if (!valid) return;
-    const float viewDepth = dot(worldToClip[3], float4(position, 1.0));
+    const float viewDepth = dot(worldToClip[3].xyz, relativePos);
     if (viewDepth <= 0.01 || viewDepth > 65000.0) return;
     const float tolerance = max(0.08, 0.02 * viewDepth);
 
@@ -1480,7 +1482,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     if (current.a > 0.0)
     {
         bool valid;
-        const float3 position = WorldAt(int2(coord), valid);
+        const float3 relativePos = RelativeWorldAt(int2(coord), valid);
         float3 previousColor = 0.0;
         float blend = 1.0;
         float motionFactor = 0.0;
@@ -1488,7 +1490,6 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         geometry = float4(guide.xy, current.a, guide.z);
 
         // Mirror-image reprojection for smooth receivers, surface reprojection for rough receivers (FEAR ResolveReflection)
-        const float3 eye = EyePosition();
         const bool virtualImage = guide.z > 0.0 && guide.w < 0.2;
         float4 objectMotion = reflectionMotion[coord];
         const bool interpolated = objectMotion.w < 0.0;
@@ -1512,11 +1513,11 @@ void Temporal(uint3 id : SV_DispatchThreadID)
             }
         }
         const float3 mirrored = reflect(objectMotion.xyz, UnpackOctNormal(guide.xy));
-        const float3 followed = virtualImage ? position + normalize(position - eye) * guide.z + mirrored : position;
+        const float3 followed = virtualImage ? relativePos + normalize(relativePos) * guide.z + mirrored : relativePos;
 
         if ((flags & FlagHistoryValid) != 0u && valid)
         {
-            const float4 previous = mul(previousWorldToClip, float4(followed, 1.0));
+            const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
             if (previous.w > 0.01)
             {
                 const float2 ndc = previous.xy / previous.w;
@@ -1694,9 +1695,9 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (enhanced && (flags & FlagHistoryValid) && guide.z > 0.0 && guide.w < 0.25 && (!movingHit || displacement.w > 0.0))
     {
         bool valid;
-        const float3 position = WorldAt(int2(coord), valid);
-        const float3 virtualPos = position + normalize(position - EyePosition()) * guide.z + reflect(displacement.xyz, normal);
-        const float4 old = mul(previousWorldToClip, float4(virtualPos, 1.0));
+        const float3 relativePos = RelativeWorldAt(int2(coord), valid);
+        const float3 virtualPos = relativePos + normalize(relativePos) * guide.z + reflect(displacement.xyz, normal);
+        const float4 old = mul(relativeWorldToPreviousClip, float4(virtualPos, 1.0));
         if (valid && old.w > 0.01)
         {
             const float2 prevUv = old.xy / old.w * float2(0.5, -0.5) + 0.5;
@@ -1810,15 +1811,15 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     lightingDelta[id.xy] = 0.0;
     const uint2 pixel = LightingPixel(id.xy);
     bool valid;
-    const float3 position = WorldAt(int2(pixel), valid);
+    const float3 relativePos = RelativeWorldAt(int2(pixel), valid);
     if (!valid) return;
     const float3 eye = EyePosition();
-    const float distanceToEye = length(position - eye);
+    const float distanceToEye = length(relativePos);
     const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
     if (fade <= 0.0) return;
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
-    if (dot(n, position - eye) > 0.0) n = -n;
-    const float3 origin = position + n * max(0.035, distanceToEye * 0.001);
+    if (dot(n, relativePos) > 0.0) n = -n;
+    const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
     float occlusion = 0.0;
     if ((flags & FlagSunShadows) && sunIntensity > 0.0 && dot(n, sunDirection) > 0.0)
     {
@@ -1827,7 +1828,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
     if (flags & FlagLocalShadows)
-        occlusion += LocalOcclusion(position, n, origin);
+        occlusion += LocalOcclusion(eye + relativePos, n, origin);
 
     float3 indirect = 0.0;
     if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
@@ -1873,9 +1874,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     const float4 source = sceneColor[pixel];
     litComposite[id.xy] = source;
     bool valid;
-    const float3 position = WorldAt(pixel, valid);
+    const float3 relativePos = RelativeWorldAt(pixel, valid);
     if (!valid) return;
-    const float depth = dot(worldToClip[3], float4(position, 1.0));
+    const float depth = dot(worldToClip[3].xyz, relativePos);
     if (depth <= 0.01 || depth > 100.0) return;
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     float4 sum = 0.0;
@@ -1887,9 +1888,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) continue;
         const int2 tap = int2(LightingPixel(uint2(cell)));
         bool ok;
-        const float3 world = WorldAt(tap, ok);
+        const float3 relativeTap = RelativeWorldAt(tap, ok);
         if (!ok) continue;
-        const float planeError = abs(dot(world - position, n)) / max(0.05, depth * 0.005);
+        const float planeError = abs(dot(relativeTap - relativePos, n)) / max(0.05, depth * 0.005);
         const float similarity = saturate(dot(n, DecodeGBufferNormal(gbufferNormal[tap])));
         const float2 offset = float2(tap - pixel);
         const float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
