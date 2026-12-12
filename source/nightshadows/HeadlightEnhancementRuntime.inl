@@ -436,74 +436,88 @@ namespace HeadlightEnhancement
         shadowOriginStatus = "installed";
     }
 
-    // A car's lights, its headlight beams among them, are only made while the car was seen by one
-    // of the frame's render phases (CE 0xA43616 tests vehicle+8 against the phase mask 0x159B75C).
-    // Outdoors some phase still takes in a car behind the camera; in a tunnel none does, so the
-    // beam of a car behind the camera went out and came back on once the car was in view. Map
-    // lights keep theirs within 35 m of the camera whether seen or not (CE 0xC1DBA4); mode 1 does
-    // the same for the player's car (PlayerCar::Last), mode 2 for every car. Cars take a distance of
-    // their own, by default as far as high beams reach (75 to 98 m): a car 35 m behind the camera
-    // still lit the road ahead of it.
+    // CE normally reaches A4491E only for a vehicle in the entity update list
+    // (vehicle+28 bit 0x20) AND visible to a render phase (A43616). Inspect
+    // both before AE6EE0 consumes the list and clears the membership bits.
+    // Leave the list and the phase mask untouched.
+    static SafetyHookMid offscreenBeamHook;
     static float offscreenLightsDistance = 100.0f;
     static int offscreenLightsMode = 0;
-    static const uint32_t* pPhaseMask = nullptr;
 
-    static bool WithinLightRange(uintptr_t vehicle, const float (&camera)[3])
+    static void SubmitMissingBeam(uintptr_t car, const float (&camera)[3], uint32_t phases, bool player)
     {
-        float position[3];
-        if (!CEntity::GetPosition(vehicle, position)) return false;
-        const float dx = position[0] - camera[0], dy = position[1] - camera[1], dz = position[2] - camera[2];
-        return dx * dx + dy * dy + dz * dz <= offscreenLightsDistance * offscreenLightsDistance;
+        const auto flags = *reinterpret_cast<const uint32_t*>(car + 0x28);
+        if (!(flags & 0x10)) return;
+        const bool seen = (*reinterpret_cast<const uint32_t*>(car + 8) & phases) != 0;
+        if ((flags & 0x20) && seen)
+        {
+            if (player)
+            {
+                BeamTrace::Mark(BeamTrace::CarSeen);
+                BeamTrace::Mark(BeamTrace::LightsMade);
+            }
+            return;
+        }
+
+        // Only the ordinary car path (CE C33DD0 -> CEBF00, damage mask 0).
+        // Other vehicle classes have different bone layouts and light calls.
+        const auto vtable = *reinterpret_cast<const uintptr_t*>(car);
+        if (!vtable || *reinterpret_cast<const uintptr_t*>(vtable + 0x84) != imageBase + 0x833DD0 ||
+            *reinterpret_cast<const uint32_t*>(car + 0x1304) != VEHICLETYPE_AUTOMOBILE) return;
+        const auto matrix = CEntity::GetMatrix(car);
+        const auto handler = *reinterpret_cast<const uintptr_t*>(car + 0x34);
+        if (!matrix || !handler || !*reinterpret_cast<const uintptr_t*>(handler + 4)) return;
+        const float dx = matrix[12] - camera[0], dy = matrix[13] - camera[1], dz = matrix[14] - camera[2];
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (!(d2 <= offscreenLightsDistance * offscreenLightsDistance)) return;
+
+        // A436A3..A436F4: the native beam fade. The spot submission still
+        // tests the light volume against the viewport, including offscreen origins.
+        const float distance = std::sqrt(d2);
+        const float slope = *reinterpret_cast<const float*>(imageBase + 0xC3CCB0);
+        const float fade = std::clamp((80.0f - distance) * slope, 0.0f, 1.0f) * std::clamp(2.0f - dz, 0.0f, 1.0f);
+        if (!(fade > 0.0f)) return;
+        const auto byte = [car](uintptr_t offset) { return *reinterpret_cast<const uint8_t*>(car + offset); };
+        const auto entry = nextLightMode ? FindLightMode(PlayerCar::VehicleToken(car)) : nullptr;
+        const unsigned mode = entry && entry->mode ? entry->mode : (byte(0x10C2) & 3u);
+        const bool high = (byte(0xF19) & 2) != 0;
+        if (mode == 1) return;
+        if (!high && mode != 2)
+        {
+            if (!(byte(0xF14) & 8)) return;
+            const auto timeLights = reinterpret_cast<bool(__thiscall*)(uintptr_t)>(imageBase + 0x6497A0);
+            if (!timeLights(car)) return;
+        }
+        const int left = byte(0x1190) == 0, right = byte(0x1191) == 0;
+        if (!left && !right) return;
+        const int modelIndex = *reinterpret_cast<const int16_t*>(car + 0x2E);
+        if (modelIndex < 0) return;
+        const auto model = reinterpret_cast<const uintptr_t*>(imageBase + 0xE95CD8)[modelIndex];
+        if (!model || !*reinterpret_cast<const uintptr_t*>(model + 0xCC)) return;
+
+        // Same nine arguments as A448E1..A4491E. The native headlight routine
+        // owns bone transforms, single/dual beams, high beams and shadow keys.
+        const float corona = std::clamp((distance - 50.0f) * 0.003f, 0.0f, 0.75f) + 0.1875f;
+        using Headlights = void(__thiscall*)(uintptr_t, int, int, int, int, float, float, uintptr_t, const float*, int);
+        if (player) BeamTrace::Mark(BeamTrace::LightsMade);
+        reinterpret_cast<Headlights>(imageBase + 0x63F5E0)(car, 0x32, 0x33, left, right, fade, corona, model, matrix, high);
     }
 
-    static bool OffscreenLightsReach(uintptr_t vehicle)
-    {
-        if (offscreenLightsMode == 1 && !PlayerCar::IsLast(vehicle)) return false;
-        float camera[3];
-        return GameCamera::Position(camera) && WithinLightRange(vehicle, camera);
-    }
-
-    // CE dispatches the entities collected by the render phases at AE6EE0. A car
-    // missing from that list never reaches the phase-mask override at A43616.
-    // Use the game's own enqueue helper before the dispatcher snapshots the
-    // count. It requires bit 0x10 and sets 0x20, cleared by the dispatch loop.
-    // This schedules the normal vehicle update without adding a mesh draw.
-    static SafetyHookMid offscreenQueueHook;
-
-    static void QueueOffscreenLights(SafetyHookContext&) noexcept
+    static void OffscreenBeams(SafetyHookContext&) noexcept
     {
         const fusionfix::shadows::FloatingPointState fp;
-        const uintptr_t last = offscreenLightsMode == 1 ? PlayerCar::Last() : 0;
+        if (*reinterpret_cast<const uint8_t*>(imageBase + 0xEE21F4)) return;
+        const auto pool = CVehicle::GetCheckedVehiclePool();
+        if (!pool || pool->m_nStorageSize < 0x1308) return;
+        const auto last = PlayerCar::Last();
         if (offscreenLightsMode == 1 && !last) return;
         float camera[3];
         if (!GameCamera::Position(camera)) return;
-        const auto enqueue = reinterpret_cast<void(__cdecl*)(uintptr_t)>(imageBase + 0x6E2570);
-        const auto consider = [&](uintptr_t vehicle)
-        {
-            const auto flags = *reinterpret_cast<const uint32_t*>(vehicle + 0x28);
-            if ((flags & 0x30u) != 0x10u || !CEntity::GetMatrix(vehicle) || !WithinLightRange(vehicle, camera))
-                return;
-            // A live pool slot can still be waiting for its drawable. A435E0
-            // reads the draw handler's instance and the vehicle transform.
-            const auto handler = *reinterpret_cast<const uintptr_t*>(vehicle + 0x34);
-            if (!handler || !*reinterpret_cast<const uintptr_t*>(handler + 4)) return;
-            enqueue(vehicle);
-        };
-        if (last) consider(last);
-        else CVehicle::ForEachVehicle(consider);
-    }
-
-    // Called in place of the mask test with the car in ECX; ECX and EDX are dead after it.
-    static bool __fastcall MakesLights(uintptr_t vehicle)
-    {
-        const bool seen = (*reinterpret_cast<const uint32_t*>(vehicle + 8) & *pPhaseMask) != 0;
-        const bool made = seen || OffscreenLightsReach(vehicle);
-        if (BeamTrace::enabled && PlayerCar::IsLast(vehicle))
-        {
-            if (seen) BeamTrace::Mark(BeamTrace::CarSeen);
-            if (made) BeamTrace::Mark(BeamTrace::LightsMade);
-        }
-        return made;
+        const uint32_t phases = *reinterpret_cast<const uint32_t*>(imageBase + 0x119B75C);
+        if (offscreenLightsMode == 1)
+            SubmitMissingBeam(last, camera, phases, true);
+        else
+            CVehicle::ForEachVehicle([&](uintptr_t car) { SubmitMissingBeam(car, camera, phases, car == last); });
     }
 
     static void InstallOffscreenLights(int mode, float distance)
@@ -511,38 +525,27 @@ namespace HeadlightEnhancement
         if (mode != 1 && mode != 2) return;
         offscreenLightsMode = mode;
         offscreenLightsDistance = distance;
-        const auto at = imageBase + 0x643616;
-        // mov eax, [0x159B75C] / test [esi+8], eax / je 0xA44CAA
-        const auto check = CodeCheck().Bytes(0x643616, {0xA1}).Address(0x643617, 0x119B75C)
-            .Bytes(0x64361B, {0x85,0x46,0x08,0x0F,0x84}).Branch(0x643620, 0x644CAA);
+        const auto check = CodeCheck()
+            .Bytes(0x6435FA, {0x80,0x3D}).Address(0x6435FC, 0xEE21F4)
+            .Bytes(0x643616, {0xA1}).Address(0x643617, 0x119B75C)
+            .Bytes(0x64361B, {0x85,0x46,0x08,0x0F,0x84}).Branch(0x643620, 0x644CAA)
+            .Bytes(0x6436AB, {0xF3,0x0F,0x10,0x2D}).Address(0x6436AF, 0xC3CCB0)
+            .Bytes(0x6437B2, {0x8B,0x04,0x85}).Address(0x6437B5, 0xE95CD8)
+            .Bytes(0x6437D6, {0xE8}).Branch(0x6437D7, 0x6497A0)
+            .Bytes(0x644797, {0x80,0xBE,0x91,0x11,0,0,0})
+            .Bytes(0x6447C5, {0x80,0xBE,0x90,0x11,0,0,0})
+            .Bytes(0x644916, {0xFF,0x74,0x24,0x28,0x6A,0x33,0x6A,0x32,0xE8}).Branch(0x64491F, 0x63F5E0)
+            .Bytes(0x63F5E0, {0x55,0x8B,0xEC,0x83,0xE4,0xF0,0x81,0xEC,0xC8,0,0,0})
+            .Bytes(0x63FF1C, {0xC2,0x24,0})
+            .Bytes(0x6E6EF3, {0x0F,0xB7,0x3D}).Address(0x6E6EF6, 0x1215474)
+            .Bytes(0x6E6F2D, {0x83,0x66,0x28,0xDF});
         if (!check)
         {
             offscreenLightsStatus = check.Status();
             return;
         }
-        pPhaseMask = reinterpret_cast<const uint32_t*>(imageBase + 0x119B75C);
-        // call MakesLights / test al, al / je 0xA44CAA / nop
-        injector::MakeCALL(at, MakesLights, true);
-        constexpr uint8_t branch[]{0x84,0xC0,0x0F,0x84};
-        for (size_t i = 0; i < sizeof(branch); ++i)
-            injector::WriteMemory<uint8_t>(at + 5 + i, branch[i], true);
-        injector::WriteMemory<int32_t>(at + 9, static_cast<int32_t>(imageBase + 0x644CAA - (at + 13)), true);
-        injector::WriteMemory<uint8_t>(at + 13, 0x90, true);
-        offscreenLightsStatus = mode == 1 ? "installed, the player's car" : "installed, every car";
-
-        const auto queue = CodeCheck()
-            .Bytes(0x6E2570, {0x56,0x8B,0x74,0x24,0x08,0x8B,0x46,0x28,0xA8,0x10,0x74,0x16,0xA8,0x20,0x75,0x12,0x6A,0x10,0xB9})
-            .Address(0x6E2583, 0x1215470).Bytes(0x6E2587, {0xE8}).Branch(0x6E2588, 0x8F9A10)
-            .Bytes(0x6E258C, {0x89,0x30,0x83,0x4E,0x28,0x20,0x5E,0xC3})
-            .Bytes(0x6E6EF3, {0x0F,0xB7,0x3D}).Address(0x6E6EF6, 0x1215474)
-            .Bytes(0x6E6F10, {0xA1}).Address(0x6E6F11, 0x1215470)
-            .Bytes(0x6E6F2D, {0x83,0x66,0x28,0xDF});
-        if (!queue)
-        {
-            offscreenLightsStatus += ", queue skipped: " + queue.Status();
-            return;
-        }
-        offscreenQueueHook = safetyhook::create_mid(imageBase + 0x6E6EF3, QueueOffscreenLights);
-        offscreenLightsStatus += offscreenQueueHook ? ", queue installed" : ", queue hook failed";
+        offscreenBeamHook = safetyhook::create_mid(imageBase + 0x6E6EF3, OffscreenBeams);
+        offscreenLightsStatus = !offscreenBeamHook ? "beam hook failed" :
+            mode == 1 ? "headlights of the player's car" : "headlights of nearby cars";
     }
 }
