@@ -138,9 +138,8 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
         return skip("could not copy the G-buffer");
     }
     R.szWetGroundStatus = "drawn";
-    // Only custom radiance scales need a fourth MRT. Use the same bit depth as the G-buffer.
-    const bool wantMask = (R.fWetPuddleReflection != 1.0f || R.fWetFilmReflection != 1.0f) &&
-        (R.SSREnabled() || R.RTReflectionsEnabled());
+    // The reflection composite needs distinct puddle and film coverage even at neutral INI gains.
+    const bool wantMask = R.SSREnabled() || R.RTReflectionsEnabled();
     D3DSURFACE_DESC maskDesc{};
     if (R.WetMaskTex && (!wantMask || !R.WetMaskSurf || FAILED(R.WetMaskSurf->GetDesc(&maskDesc)) ||
         maskDesc.Width != desc[0].Width || maskDesc.Height != desc[0].Height))

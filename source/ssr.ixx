@@ -235,8 +235,8 @@ export void RenderScreenSpaceReflections()
     const bool wetGround = R.fSSRWetGround > 0.0f && hasNormals && hasSpecular;
     effect->SetFloat(h.fWetness, wetGround ? R.fWetness : 0.0f);
     effect->SetFloat(h.fWetGroundBoost, R.fSSRWetGround);
-    const float wetScales[] = { R.wetMaskValid ? R.fWetPuddleReflection : 1.0f, R.wetMaskValid ? R.fWetFilmReflection : 1.0f };
-    effect->SetFloatArray(h.wetReflectionScale, wetScales, 2);
+    const float wetScales[] = { R.fWetPuddleReflection, R.fWetFilmReflection, R.wetMaskValid && hasNormals ? 1.0f : 0.0f };
+    effect->SetFloatArray(h.wetReflectionScale, wetScales, 3);
     effect->SetTexture(h.WetMaskTex2D, R.wetMaskValid ? R.WetMaskTex : nullptr);
     const bool rayClouds = rtOn && R.fGameReflectionScale > 0.0f && hasNormals && R.VolumetricCloudsOn() && R.bVolumetricCloudsReflections &&
                            R.RayCloudTex && R.nRayCloudFrame == R.nRTReflectionFrame;

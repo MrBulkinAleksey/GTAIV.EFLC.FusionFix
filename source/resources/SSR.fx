@@ -12,7 +12,7 @@ texture ContactInTex2D, ContactHistTex2D;
 texture RayReflectionsTex2D;
 texture RayCloudTex2D;
 texture WetMaskTex2D;
-float2 wetReflectionScale;
+float3 wetReflectionScale; // puddle gain, film gain, valid wet mask and normals
 sampler2D WetMaskTex
 {
     Texture = <WetMaskTex2D>;
@@ -1231,6 +1231,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     }
     // On wet ground the game's reflection strength, which deferred_lighting multiplies SSR by,
     // is that of dry asphalt, so the reflection is drawn brighter there.
+    float wetPeak = max(r.r, max(r.g, r.b));
     r.rgb *= 1.0 + (fWetGroundBoost - 1.0) * wetOnly;
     // Car bodies (material category 2: the ID less its 128 and 8 bits): deferred_lighting scales the reflection by
     // 10 x max(c39.w, c155.y), which SSR's scene light does not need. With Vehicle Paint's gloss SSR
@@ -1243,10 +1244,21 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         if (fmod(id, 8.0) == 2.0)
             r.rgb *= fVehicleScale;
     }
-    if (any(wetReflectionScale != 1.0))
+    [branch]
+    if (wetReflectionScale.z > 0.0)
     {
         float2 mask = tex2Dlod(WetMaskTex, float4(uv, 0, 0)).rg;
-        r.rgb *= lerp(lerp(1.0, wetReflectionScale.y, mask.y), wetReflectionScale.x, mask.x);
+        // Keep more sky at grazing angles. The deferred pass already scales
+        // specular intensity, so use only a gentle Fresnel modulation here.
+        float3 view = normalize(float3((vPos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0));
+        float grazing = 1.0 - saturate(abs(dot(view, GBufferNormal(uv))));
+        float fresnel = grazing * grazing * grazing * grazing * grazing;
+        // Ease off for HDR highlights without changing their hue. Measure
+        // before the wet film boost so it cannot promote itself to a highlight.
+        float highlight = smoothstep(1.0, 3.0, wetPeak);
+        float attenuation = (1.0 - 0.25 * fresnel) * (1.0 - highlight);
+        float2 gain = wetReflectionScale.xy * (1.0 - float2(0.20, 0.40) * attenuation);
+        r.rgb *= lerp(lerp(1.0, gain.y, mask.y), gain.x, mask.x);
     }
     r.rgb *= max(fIntensity, 1.0);
     // Apply strengths below one after the gloss weight is clamped. Gloss boost can make surfaceWeight exceed one;
