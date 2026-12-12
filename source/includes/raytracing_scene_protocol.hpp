@@ -88,6 +88,8 @@ namespace RayTracingSceneProtocol
     };
     static_assert(sizeof(EmissiveDraw) == 32);
 
+    constexpr uint32_t AdditiveSign = 1u << 15; // emissive-only MaterialSlots, independent of night fading
+
     struct Instance
     {
         uint64_t Id;

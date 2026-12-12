@@ -412,7 +412,7 @@ float4 UnpackRgba8(uint color)
 }
 
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
-// Night materials use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
+// Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
 float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit)
 {
@@ -479,7 +479,8 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             --insert;
         }
         depths[insert] = t;
-        const float remaining = (materialFlags & 128u) != 0u ? 1.0 : 1.0 - saturate(alpha);
+        const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
+        const float remaining = additive ? 1.0 : 1.0 - saturate(alpha);
         layers[insert] = float4(SampleTexturePool(meta.z, coord) * vertex.rgb * (strength * alpha), remaining);
         count = min(count + 1u, 4u);
     }

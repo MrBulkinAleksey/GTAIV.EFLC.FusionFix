@@ -73,6 +73,7 @@ namespace
         bool emissive = false;
         bool emissiveNight = false;
         bool emissiveOnly = false;
+        bool additiveSign = false;
         float emissiveMultiplier = 1.0f;
         std::array<float, 3> signalAxis{}; // local X of a traffic head in model space
         bool IsSignal() const { return emissiveOnly && signalAxis != std::array<float, 3>{}; }
@@ -1017,6 +1018,7 @@ namespace
         bool emissive;
         bool emissiveNight;
         bool emissiveOnly;
+        bool additiveSign;
         bool trafficSignal;
         bool hasFragmentTransform;
         std::array<float, 12> fragmentTransform; // row-vector 4x3, child bind pose in model space
@@ -1287,6 +1289,7 @@ namespace
         mesh->emissive = source.emissive;
         mesh->emissiveNight = source.emissiveNight;
         mesh->emissiveOnly = source.emissiveOnly;
+        mesh->additiveSign = source.additiveSign;
         if (source.trafficSignal)
         {
             mesh->signalAxis = { 1, 0, 0 };
@@ -1343,6 +1346,7 @@ namespace
         bool emissive;
         bool emissiveNight;
         bool emissiveOnly;
+        bool additiveSign;
         bool trafficSignal;
     };
 
@@ -1428,7 +1432,11 @@ namespace
                         EffectNamed(shader, "gta_glass_emissivenight", true) ||
                         EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
                     const bool signal = bucket == 4 && IsSignalLens(shader);
-                    const bool emissive = signal || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
+                    // 60 Diner draws db_diner4_lit over the opaque db_diner4 backing
+                    // with SRCALPHA/ONE and no depth write. Keep traffic lenses on their own atlas path.
+                    const bool additiveSign = !signal && selection != DrawableMeshes::World &&
+                        EffectNamed(shader, "gta_emissivestrong_alpha");
+                    const bool emissive = signal || additiveSign || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
                         EffectNamed(shader, "gta_glass_emissive", true);
                     if (selection == DrawableMeshes::Storefronts && !storefront)
                         continue;
@@ -1439,7 +1447,8 @@ namespace
                     }
                     if (const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t)))
                         result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || emissive, bucket == 2,
-                            storefront, emissive, nightEmission, emissive && bucket != 0 && bucket != 2 && bucket != 3, signal });
+                            storefront, emissive, nightEmission, additiveSign || (emissive && bucket != 0 && bucket != 2 && bucket != 3),
+                            additiveSign, signal });
                 }
             }
             break;
@@ -1734,6 +1743,7 @@ namespace
             source.emissive = dg.emissive;
             source.emissiveNight = dg.emissiveNight;
             source.emissiveOnly = dg.emissiveOnly;
+            source.additiveSign = dg.additiveSign;
             source.trafficSignal = dg.trafficSignal;
             source.groundOnly = selection == DrawableMeshes::GroundAndStorefronts && !dg.storefront;
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
@@ -2962,6 +2972,7 @@ namespace
         {
         case 167: case 168: case 176: case 177:
         case 179: case 180: case 188: case 189:
+        case 191: case 192: case 200: case 201:
         case 203: case 204: case 211: case 212:
         case 214: case 215: case 222: case 223:
         case 380: case 381: case 388: case 389:
@@ -3363,6 +3374,7 @@ namespace
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
+                if (mesh.additiveSign) out.MaterialSlots |= Protocol::AdditiveSign;
                 if (diffuseSlot && sign.texture)
                 {
                     link.signs.push_back({sign, mesh.diffuseParameter});
