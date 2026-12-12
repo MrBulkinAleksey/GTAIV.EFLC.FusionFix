@@ -505,6 +505,9 @@ Advanced
 [FF_LIGHTING]
 Lighting
 
+[FF_RAYTRACING]
+Ray Tracing
+
 [FF_TEXTURES]
 Textures
 

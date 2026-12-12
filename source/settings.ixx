@@ -2436,19 +2436,6 @@ public:
             if (category == MenuScreen::Invalid)
                 continue;
             AddRow(category, "SSR", "PREF_SSR", 3, "MENU_DISPLAY_SSR_QUALITY");
-            AddRow(category, "RTReflections", "PREF_RT_REFLECTIONS", 2, toggle);
-            AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
-            AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
-            AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);
-            AddRow(category, "RTDiffuseGI", "PREF_RT_DIFFUSE_GI", 2, toggle);
-            AddRow(category, "RTEmissive", "PREF_RT_EMISSIVE", 2, toggle);
-            AddRow(category, "RTTiles", "PREF_RT_TILES", 2, toggle);
-            AddRow(category, "RTGlassCull", "PREF_RT_GLASSCULL", 2, toggle);
-            AddRow(category, "RTAsyncBuild", "PREF_RT_ASYNCBUILD", 2, toggle);
-            AddRow(category, "RTBudget", "PREF_RT_BUDGET", 2, toggle);
-            AddRow(category, "RTFilter", "PREF_RT_FILTER", 2, toggle);
-            AddRow(category, "RTAdaptive", "PREF_RT_ADAPTIVE", 2, toggle);
-            AddRow(category, "RTRoughRays", "PREF_RT_ROUGH_RAYS", 2, toggle);
             AddRow(category, "SSGI", "PREF_SSGI", 2, toggle);
             AddRow(category, "Contact Shadows", "PREF_CONTACTSHADOWS", 2, toggle);
             AddRow(category, "SkinSSS", "PREF_SKIN_SSS", 2, toggle);
@@ -2473,6 +2460,28 @@ public:
                     valueTexts[*id] = [this, id = *id] { auto step = std::clamp(Get(id), 0, 100); return step ? std::format(L"{} ft", step * 5) : std::wstring(CText::getText("MO_DEF")); };
                 AddRow(category, label, preference, 101, valueTextHook ? "MENU_DISPLAY_VALUE_SLIDERBAR" : slider);
             }
+        }
+
+        // Graphics: ray-traced effects, followed by their performance settings.
+        for (auto screen : { MenuScreen::Graphics, MenuScreen::TitleGraphics })
+        {
+            auto category = AddCategory(screen, "FF_RAYTRACING", "MO_ANALYZER");
+            if (category == MenuScreen::Invalid)
+                continue;
+            AddRow(category, "RTReflections", "PREF_RT_REFLECTIONS", 2, toggle);
+            AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
+            AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
+            AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);
+            AddRow(category, "RTDiffuseGI", "PREF_RT_DIFFUSE_GI", 2, toggle);
+            AddRow(category, "RTEmissive", "PREF_RT_EMISSIVE", 2, toggle);
+            AddRow(category, "RTRoughRays", "PREF_RT_ROUGH_RAYS", 2, toggle);
+            AddEmptyLine(category);
+            AddRow(category, "RTTiles", "PREF_RT_TILES", 2, toggle);
+            AddRow(category, "RTGlassCull", "PREF_RT_GLASSCULL", 2, toggle);
+            AddRow(category, "RTAsyncBuild", "PREF_RT_ASYNCBUILD", 2, toggle);
+            AddRow(category, "RTBudget", "PREF_RT_BUDGET", 2, toggle);
+            AddRow(category, "RTFilter", "PREF_RT_FILTER", 2, toggle);
+            AddRow(category, "RTAdaptive", "PREF_RT_ADAPTIVE", 2, toggle);
         }
 
         // Graphics: a Textures category for the sharpness and filtering of surfaces (texturequality.ixx)

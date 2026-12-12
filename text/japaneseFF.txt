@@ -505,6 +505,9 @@ Steam Controller
 [FF_LIGHTING]
 ライティング
 
+[FF_RAYTRACING]
+レイトレーシング
+
 [FF_TEXTURES]
 テクスチャ
 

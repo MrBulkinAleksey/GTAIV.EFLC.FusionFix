@@ -505,6 +505,9 @@ Steam Controller
 [FF_LIGHTING]
 Освещение
 
+[FF_RAYTRACING]
+Трассировка лучей
+
 [FF_TEXTURES]
 Текстуры
 
