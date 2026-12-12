@@ -530,7 +530,7 @@ Steam Controller
 Освещение
 
 [FF_RAYTRACING]
-Трассировка лучей
+Рейтресинг
 
 [FF_ENVIRONMENT]
 Окружение...
