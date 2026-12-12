@@ -285,6 +285,9 @@ private:
         }
         PostFxResources.CloudReflectionHalfSurf = nullptr;
         PostFxResources.CloudReflectionHalfTex = nullptr;
+        SAFE_RELEASE(PostFxResources.RayCloudSurf);
+        SAFE_RELEASE(PostFxResources.RayCloudTex);
+        PostFxResources.nRayCloudFrame = 0;
         SAFE_RELEASE(PostFxResources.CloudSkyRefSurf);
         if (PostFxResources.CloudSkyRefTex)
         {

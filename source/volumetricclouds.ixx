@@ -142,11 +142,17 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         return skip("VolumetricCloudsReflections 0");
     // At night cloud reflections showed nothing for some 2.6 GPU milliseconds. The sun-shadow cutoff
     // is higher than the horizon, however, and also hid brightly lit clouds at sunrise and sunset.
-    if (reflection && !R.bVolumetricCloudsReflectionsAtNight)
+    bool rayClouds = !reflection && R.RTReflectionsEnabled() && R.bVolumetricCloudsReflections &&
+                     R.fVolumetricCloudsReflectionBrightness > 0.0f;
+    if ((reflection || rayClouds) && !R.bVolumetricCloudsReflectionsAtNight)
     {
         const float elevation = RenderSkip::SunElevation();
         if (std::isnan(elevation) ? RenderSkip::SunIsLow() : elevation < -6.0f)
-            return skip("night, VolumetricCloudsReflectionsAtNight 0");
+        {
+            if (reflection)
+                return skip("night, VolumetricCloudsReflectionsAtNight 0");
+            rayClouds = false;
+        }
     }
     if (!R.mDepthRT || !R.mDepthRT->mD3DTexture)
         return skip("no depth texture");
@@ -626,7 +632,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     {
         // Only the reflection's own viewport starts away from the target's corner.
         const float x0 = target == sceneSurface ? originX : 0.0f, y0 = target == sceneSurface ? originY : 0.0f;
-        pDevice->SetRenderTarget(0, target);
+        if (FAILED(pDevice->SetRenderTarget(0, target)))
+            return false;
         D3DVIEWPORT9 viewport = { DWORD(x0), DWORD(y0), DWORD(w), DWORD(h), 0.0f, 1.0f };
         pDevice->SetViewport(&viewport);
         pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, blend ? TRUE : FALSE);
@@ -652,9 +659,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         }
         BindEffectConstantsOnly(pDevice, effect);
         ProfilerScope timedPass(pDevice, reflection ? -1 : profile);
-        screenQuad.Draw(pDevice);
+        const HRESULT result = screenQuad.Draw(pDevice);
         effect->EndPass();
         effect->End();
+        return SUCCEEDED(result);
     };
 
     if (halfSize)
@@ -671,6 +679,20 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             for (int i = skyRefRecent ? 1 : 30; i > 0; --i)
                 drawPass("CloudsSkyRef", R.CloudSkyRefSurf, 1.0f, 1.0f, true, kProfCloudsSkyRef);
             R.nCloudSkyRefFrame = FrameHistory::Frame();
+        }
+        // SSR resolves before the next fog pass. Store the whole upper hemisphere in scene
+        // exposure so even rays outside the camera frustum can see the same cloud field.
+        if (rayClouds)
+        {
+            constexpr UINT size = PostFxResource::RayCloudSize;
+            if (!R.RayCloudTex && SUCCEEDED(RealDevice(pDevice)->CreateTexture(size, size, 1, D3DUSAGE_RENDERTARGET,
+                    D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.RayCloudTex, nullptr)))
+            {
+                if (FAILED(R.RayCloudTex->GetSurfaceLevel(0, &R.RayCloudSurf)))
+                    SAFE_RELEASE(R.RayCloudTex);
+            }
+            if (R.RayCloudSurf && drawPass("RayClouds", R.RayCloudSurf, float(size), float(size), false, kProfCloudsDXR))
+                R.nRayCloudFrame = FrameHistory::Frame();
         }
         // The march into its two targets, then its light into the half size clouds.
         pDevice->SetRenderTarget(1, R.CloudMarchSurf[1]);

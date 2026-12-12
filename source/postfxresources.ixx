@@ -373,6 +373,7 @@ public:
         D3DXHANDLE techSkinLight, techSkinScatter, techSkinScatterFinal, techSkinDebug;
         D3DXHANDLE techGIContactDenoise, techGIContactTemporal, techGIContactUpsample, ContactInTex2D, ContactHistTex2D, fContactBlend;
         D3DXHANDLE rayFrameStamp, WetMaskTex2D, wetReflectionScale;
+        D3DXHANDLE RayCloudTex2D, fRayCloudBrightness;
         D3DXHANDLE RayReflectionsTex2D, fUseRayReflections, vec2RayReflectionInvSize;
     } SSREffectHandles = {};
 
@@ -782,6 +783,11 @@ public:
     IDirect3DSurface9* CloudSkyRefSurf = nullptr;
     // The frame it was last drawn in, 0 never: the reflections take the sky's hue from it.
     uint32_t nCloudSkyRefFrame = 0;
+    // The upper hemisphere for DXR sky misses, RGB premultiplied and A transmittance.
+    static constexpr UINT RayCloudSize = 256;
+    IDirect3DTexture9* RayCloudTex = nullptr;
+    IDirect3DSurface9* RayCloudSurf = nullptr;
+    uint32_t nRayCloudFrame = 0;
     // The march's sums at half size, which CloudsLight lights: (transmittance, sun, shade, silver)
     // and (glow, first hit).
     rage::grcRenderTargetPC* CloudMarchTex[2] = {};
@@ -1871,6 +1877,8 @@ public:
                 h.rayFrameStamp = SSREffect->GetParameterByName(nullptr, "rayFrameStamp");
                 h.WetMaskTex2D = SSREffect->GetParameterByName(nullptr, "WetMaskTex2D");
                 h.wetReflectionScale = SSREffect->GetParameterByName(nullptr, "wetReflectionScale");
+                h.RayCloudTex2D = SSREffect->GetParameterByName(nullptr, "RayCloudTex2D");
+                h.fRayCloudBrightness = SSREffect->GetParameterByName(nullptr, "fRayCloudBrightness");
                 h.RayReflectionsTex2D = SSREffect->GetParameterByName(nullptr, "RayReflectionsTex2D");
                 h.fUseRayReflections = SSREffect->GetParameterByName(nullptr, "fUseRayReflections");
                 h.vec2RayReflectionInvSize = SSREffect->GetParameterByName(nullptr, "vec2RayReflectionInvSize");

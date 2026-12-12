@@ -10,6 +10,7 @@ texture AlbedoTex2D, AlbedoLinearTex2D, GIPrevTex2D;
 texture SceneTex2D, SkinIDTex2D, SkinLightTex2D;
 texture ContactInTex2D, ContactHistTex2D;
 texture RayReflectionsTex2D;
+texture RayCloudTex2D;
 texture WetMaskTex2D;
 float2 wetReflectionScale;
 sampler2D WetMaskTex
@@ -234,6 +235,17 @@ sampler2D SurfaceTex
     MinFilter = LINEAR;
     MagFilter = LINEAR;
 };
+
+sampler2D RayCloudTex
+{
+    Texture = <RayCloudTex2D>;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    MinFilter = LINEAR;
+    MagFilter = LINEAR;
+    MipFilter = NONE;
+};
+uniform float fRayCloudBrightness;
 
 // Last frame's DXR reflection radiance (.rgb) and linear view depth (.a), at render size.
 sampler2D RayReflectionsTex
@@ -1058,6 +1070,12 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return float4((own.rgb * own.a + sum / sumW * (a - own.a)) / a, a);
 }
 
+// vec4WaterToView rotates world into reconstruction space; its transpose rotates back.
+float3 ViewToWorld(float3 v)
+{
+    return v.x * vec4WaterToView[0].xyz + v.y * vec4WaterToView[1].xyz + v.z * vec4WaterToView[2].xyz;
+}
+
 // Reprojects last frame's DXR reflection result (RayReflectionsTex: HDR rgb, linear view depth in .a)
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
 float4 SampleRayReflections(float2 uv, float2 vPos)
@@ -1076,6 +1094,7 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
     float3 raySum = 0.0;
     float hitWeight = 0.0;
     float coveredWeight = 0.0;
+    float confidence = 1.0;
     float2 invSize = vec2RayReflectionInvSize;
     float2 maxTexel = (1.0 / invSize) - 1.0;
 
@@ -1112,10 +1131,9 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
     if (coveredWeight <= 0.0)
     {
         float2 centre = clamp(source, invSize, 1.0 - invSize);
-        static const float2 dirs[8] =
+        static const float2 dirs[4] =
         {
-            float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0),
-            float2(0.7, 0.7), float2(-0.7, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7)
+            float2(1.0, 0.0), float2(0.0, 1.0), float2(0.7, 0.7), float2(0.7, -0.7)
         };
         // Keep the environment visible where no depth-compatible history exists.
         float radius = 2.0;
@@ -1123,31 +1141,50 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
         for (int ring = 1; ring <= 5 && coveredWeight <= 0.0; ++ring)
         {
             float tol = max(0.15, old.w * (0.02 + 0.005 * (float)ring));
-            [unroll]
-            for (int k = 0; k < 8; ++k)
+            // Visit opposite halves in two passes to leave ps_3_0 instruction slots for the sky lookup.
+            [loop]
+            for (int side = 0; side < 2; ++side)
             {
-                float2 tapUV = centre + dirs[k] * radius * invSize;
-                if (any(tapUV <= 0.0) || any(tapUV >= 1.0))
-                    continue;
-                float4 s = tex2Dlod(RayReflectionsTex, float4(tapUV, 0, 0));
-                float sDepth = abs(s.a);
-                if (sDepth <= 0.0)
-                    continue;
-                float w = saturate(1.0 - abs(sDepth - old.w) / tol);
-                if (s.a > 0.0)
+                float signedRadius = side == 0 ? radius : -radius;
+                [unroll]
+                for (int k = 0; k < 4; ++k)
                 {
-                    raySum += s.rgb * w;
-                    hitWeight += w;
+                    float2 tapUV = centre + dirs[k] * signedRadius * invSize;
+                    if (any(tapUV <= 0.0) || any(tapUV >= 1.0))
+                        continue;
+                    float4 s = tex2Dlod(RayReflectionsTex, float4(tapUV, 0, 0));
+                    float sDepth = abs(s.a);
+                    if (sDepth <= 0.0)
+                        continue;
+                    float w = saturate(1.0 - abs(sDepth - old.w) / tol);
+                    if (s.a > 0.0)
+                    {
+                        raySum += s.rgb * w;
+                        hitWeight += w;
+                    }
+                    coveredWeight += w;
                 }
-                coveredWeight += w;
             }
             radius *= 2.0;
         }
         // Reduce confidence in distant substitutes without darkening their radiance.
-        coveredWeight *= 1.0 + radius * 0.035;
+        confidence = rcp(1.0 + radius * 0.035);
+    }
+    // Only negative-depth taps saw open sky. Keep untraced pixels and the clear
+    // fraction of each cloud transparent for the game's environment reflection.
+    [branch]
+    if (fRayCloudBrightness > 0.0 && coveredWeight > hitWeight)
+    {
+        float3 dir = reflect(normalize(ViewToWorld(C)), GBufferNormalWorld(uv));
+        float2 cloudUV = 0.5 + 0.5 * dir.xy / (1.0 + max(dir.z, 0.0));
+        float4 cloud = tex2Dlod(RayCloudTex, float4(cloudUV, 0, 0));
+        float skyWeight = (coveredWeight - hitWeight) * saturate(dir.z * 5.0);
+        // RGB already includes opacity. Alpha stores transmittance.
+        raySum += cloud.rgb * (skyWeight * fRayCloudBrightness);
+        hitWeight += skyWeight * saturate(1.0 - cloud.a);
     }
     return coveredWeight > 0.0 && hitWeight > 0.0
-        ? float4(raySum / hitWeight, saturate(hitWeight / coveredWeight))
+        ? float4(raySum / hitWeight, saturate(confidence * hitWeight / coveredWeight))
         : 0.0;
 }
 
@@ -1335,12 +1372,6 @@ void WaterGuide_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS,
 //   8: indirect light alone
 //   5: _DEFERRED_GBUFFER_2_ as stored: red specular intensity, green gloss, blue the
 //      reflection strength deferred_lighting uses; see SSRSurfaceWeight
-
-// vec4WaterToView rotates world into reconstruction space; its transpose rotates back.
-float3 ViewToWorld(float3 v)
-{
-    return v.x * vec4WaterToView[0].xyz + v.y * vec4WaterToView[1].xyz + v.z * vec4WaterToView[2].xyz;
-}
 
 float4 SSRDebug_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {

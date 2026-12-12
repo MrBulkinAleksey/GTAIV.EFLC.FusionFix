@@ -238,6 +238,10 @@ export void RenderScreenSpaceReflections()
     const float wetScales[] = { R.wetMaskValid ? R.fWetPuddleReflection : 1.0f, R.wetMaskValid ? R.fWetFilmReflection : 1.0f };
     effect->SetFloatArray(h.wetReflectionScale, wetScales, 2);
     effect->SetTexture(h.WetMaskTex2D, R.wetMaskValid ? R.WetMaskTex : nullptr);
+    const bool rayClouds = rtOn && hasNormals && R.VolumetricCloudsOn() && R.bVolumetricCloudsReflections &&
+                           R.RayCloudTex && R.nRayCloudFrame == R.nRTReflectionFrame;
+    effect->SetTexture(h.RayCloudTex2D, rayClouds ? R.RayCloudTex : nullptr);
+    effect->SetFloat(h.fRayCloudBrightness, rayClouds ? R.fVolumetricCloudsReflectionBrightness : 0.0f);
     if (h.RayReflectionsTex2D)
         effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RTReflectionTex->mD3DTexture : nullptr);
     if (h.fUseRayReflections)
@@ -357,6 +361,7 @@ export void RenderScreenSpaceReflections()
     }
     effect->End();
     effect->SetTexture(h.WetMaskTex2D, nullptr);
+    effect->SetTexture(h.RayCloudTex2D, nullptr);
 
     // Debug view, while the G-buffer still holds this frame. Changes nothing the game sees.
     // Smooth the result into the texture deferred_lighting reads (skipped in DXR-only mode: helper already denoised & resolved).

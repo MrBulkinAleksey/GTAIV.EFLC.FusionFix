@@ -401,7 +401,7 @@ float3 RayDirection(float2 vpos, out float rayScale)
 // 1, LIGHT_STEPS and 0.05; the reflections (Clouds_PS) a quarter of the steps, each four times as long,
 // and two steps towards the sun from a quarter of the layer: drawn at the full size of a 1024 x 1024
 // map every frame with the scene's budget, they cost five times the scene's clouds.
-CloudSums March(float2 uv, float2 vpos, float3 dir, float rayScale, bool full, int steps, float stepScale, float lightSteps, float lightStart)
+CloudSums March(float2 vpos, float3 dir, float sceneLimit, bool full, int steps, float stepScale, float lightSteps, float lightStart)
 {
     CloudSums sums;
     sums.transmittance = 1.0;
@@ -419,7 +419,7 @@ CloudSums March(float2 uv, float2 vpos, float3 dir, float rayScale, bool full, i
     float curve = max(1.0 - dir.z * dir.z, 1e-6) / (2.0 * EARTH_RADIUS);
     float2 span = LayerSpan(dir, origin.z, curve);
     float t0 = span.x;
-    float t1 = min(min(span.y, fMaxDistance), SceneDistance(uv, rayScale));
+    float t1 = min(min(span.y, fMaxDistance), sceneLimit);
     [branch]
     if (t1 <= t0)
         return sums;
@@ -741,13 +741,14 @@ float4 Light(CloudSums sums, float3 dir, bool full, float2 uv)
     // should be the brightest, sank to the grey of the sky there.
     // Haze: distant cloud fades into the sky, by its mean depth along the ray.
     float haze = sums.depth >= 0.0 ? exp(-sums.depth / vec4Shape.w) : 0.0;
+    // The DXR hemisphere shares the scene's exposure and sky reference, but has no screen-space backdrop.
+    float skyMul = fSkyMatch > 0.0 && skyLuma > 1e-4 ? clamp(fSkyMatch * skyLuma, 0.1, 2.0) : 1.0;
+    colour *= skyMul;
     [branch]
     if (full && fSkyMatch > 0.0)
     {
         float3 sky = tex2Dlod(SceneTex, float4(uv, 0, 0)).rgb;
         float behind = dot(sky, float3(0.2126, 0.7152, 0.0722));
-        float skyMul = skyLuma > 1e-4 ? clamp(fSkyMatch * skyLuma, 0.1, 2.0) : 1.0;
-        colour *= skyMul;
         // The silver lining against the sun: the half lit band at a cloud's edge, where it is there
         // but still lets the sky through, takes the glow the sky has right behind it past the sky's
         // brightness away from the sun, the halo, which is the same sunlight scattered forwards.
@@ -807,7 +808,16 @@ float4 Clouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
     float rayScale;
     float3 dir = RayDirection(vpos, rayScale);
-    return Light(March(uv, vpos, dir, rayScale, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
+    return Light(March(vpos, dir, SceneDistance(uv, rayScale), false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
+}
+
+// Inverse stereographic projection. No screen depth here, the traced ray already tested visibility.
+float4 RayClouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
+{
+    float2 p = uv * 2.0 - 1.0;
+    float r2 = dot(p, p);
+    float3 dir = float3(2.0 * p, 1.0 - r2) / (1.0 + r2);
+    return Light(March(vpos, dir, 1e9, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
 }
 
 // The march at half size, its sums in two targets: (transmittance, sun, shade, silver) and (glow,
@@ -816,7 +826,7 @@ void CloudsMarch_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS, out float4 sums0 
 {
     float rayScale;
     float3 dir = RayDirection(vpos, rayScale);
-    CloudSums sums = March(uv, vpos, dir, rayScale, true, CLOUD_STEPS, 1.0 + 0.35 * fEffectPressure, LIGHT_STEPS, 0.05);
+    CloudSums sums = March(vpos, dir, SceneDistance(uv, rayScale), true, CLOUD_STEPS, 1.0 + 0.35 * fEffectPressure, LIGHT_STEPS, 0.05);
     sums0 = float4(sums.transmittance, sums.sun, sums.shade, sums.silver);
     sums1 = float4(sums.glow, sums.depth, sums.top, sums.height);
 }
@@ -933,6 +943,15 @@ technique Clouds
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 Clouds_PS();
+    }
+}
+
+technique RayClouds
+{
+    pass Hemisphere
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 RayClouds_PS();
     }
 }
 
