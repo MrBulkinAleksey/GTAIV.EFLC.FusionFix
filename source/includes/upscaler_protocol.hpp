@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 30;
+    constexpr uint32_t Version = 31;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -93,7 +93,7 @@ namespace UpscalerProtocol
     enum class Texture : uint32_t
     {
         Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular,
-        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, Count
+        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, RtWater, Count
     };
 
     // The inputs the game copies every frame
@@ -110,7 +110,7 @@ namespace UpscalerProtocol
     {
         return texture == Texture::RtNormal || texture == Texture::RtSpecular ||
             texture == Texture::RtReflection || texture == Texture::RtSsr ||
-            texture == Texture::RtGlassReflection || texture == Texture::RtGlassSceneColor || texture == Texture::RtDiffuse;
+            texture == Texture::RtGlassReflection || texture == Texture::RtGlassSceneColor || texture == Texture::RtDiffuse || texture == Texture::RtWater;
     }
 
     constexpr bool IsHalfRenderSize(Texture texture)
@@ -139,6 +139,7 @@ namespace UpscalerProtocol
         constexpr uint32_t RayTracingReflections = 1 << 10; // DXR reflections traced during Evaluate into RtReflection
         constexpr uint32_t RayTracingDiffuse = 1 << 11; // share the receiver albedo for indirect light
         constexpr uint32_t DynamicResolution = 1u << 12;
+        constexpr uint32_t RayTracingWater = 1u << 13; // RGBA16F world normal XY, view depth, SSR confidence
         constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
     }
 
@@ -236,7 +237,7 @@ namespace UpscalerProtocol
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(sizeof(Shared) == 4152, "The layout must be identical in the x86 and x64 builds");
+    static_assert(sizeof(Shared) == 4168, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

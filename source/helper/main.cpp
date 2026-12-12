@@ -2080,6 +2080,12 @@ namespace
                 }
                 else
                 {
+                    if ((flags & Protocol::ConfigureFlags::RayTracingWater) &&
+                        !device.CreateTexture(T::RtWater, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                    {
+                        device.ReleaseTexture(T::RtWater);
+                        Log("DXR water guide unavailable, keeping the game's water and SSR");
+                    }
                     if ((flags & Protocol::ConfigureFlags::RayTracingDiffuse) &&
                         !device.CreateTexture(T::RtDiffuse, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false))
                     {
@@ -2314,10 +2320,13 @@ namespace
                     ? device.Texture(T::RtDiffuse) : nullptr;
                 if (diffuse)
                     device.Transition(cmd, true, { T::RtDiffuse });
+                auto water = rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
+                if (water) device.Transition(cmd, true, { T::RtWater });
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
-                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse,
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, water,
                     device.Texture(T::Motion), frame.reactive ? device.Texture(T::Reactive) : nullptr, frame.width, frame.height, frame.litColor, Log);
+                if (water) device.Transition(cmd, false, { T::RtWater });
                 if (inputs.Available() && rayTracingReflections.MotionReady())
                     reflected = rayTracingReflections.MotionTexture();
                 if (diffuse)

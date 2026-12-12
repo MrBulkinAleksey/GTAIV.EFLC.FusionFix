@@ -382,6 +382,18 @@ RT Sun Shadows
 [RTLocalShadows]
 RT Local Shadows
 
+[RTWater]
+RT 水面反射
+
+[RTWaterShadow]
+RT 水面の影
+
+[RTWaterRefract]
+RT 水の屈折
+
+[RTCaustics]
+RT 水の集光模様
+
 [RTProbes]
 DDGI ライトプローブ
 

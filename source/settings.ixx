@@ -2185,6 +2185,10 @@ public:
             { 0, "PREF_RT_PROBES", "REFLECTIONS", "RayTracedProbes", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_FOG", "REFLECTIONS", "RayTracedVolumeFog", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_RESTIR", "REFLECTIONS", "RayTracedReservoirs", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_WATER", "REFLECTIONS", "RayTracedWater", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_WATER_SHADOW", "REFLECTIONS", "RayTracedWaterShadows", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_WATER_REFRACT", "REFLECTIONS", "RayTracedWaterRefraction", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_CAUSTICS", "REFLECTIONS", "RayTracedWaterCaustics", "", 0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2474,6 +2478,10 @@ public:
             if (category == MenuScreen::Invalid)
                 continue;
             AddRow(category, "RTReflections", "PREF_RT_REFLECTIONS", 2, toggle);
+            AddRow(category, "RTWater", "PREF_RT_WATER", 2, toggle);
+            AddRow(category, "RTWaterShadow", "PREF_RT_WATER_SHADOW", 2, toggle);
+            AddRow(category, "RTWaterRefract", "PREF_RT_WATER_REFRACT", 2, toggle);
+            AddRow(category, "RTCaustics", "PREF_RT_CAUSTICS", 2, toggle);
             AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
             AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
             AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);

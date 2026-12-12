@@ -322,11 +322,28 @@ public:
     // where water was drawn, which limits the water reflection pass to real water.
     // D3DPOOL_DEFAULT textures in the render target's own format, so released on device loss.
     IDirect3DTexture9* WaterMaskTex[2] = {};
+    IDirect3DTexture9* WaterGuide = nullptr;
+    uint32_t waterGuideFrame = 0;
+    uint32_t waterGuideCaptures = 0, waterGuideFailures = 0;
+    static uint32_t RTWaterFlags()
+    {
+        namespace W = RayTracingSceneProtocol::WaterFlags;
+        static auto reflection = FusionFixSettings.GetRef("PREF_RT_WATER");
+        static auto shadow = FusionFixSettings.GetRef("PREF_RT_WATER_SHADOW");
+        static auto refraction = FusionFixSettings.GetRef("PREF_RT_WATER_REFRACT");
+        static auto caustics = FusionFixSettings.GetRef("PREF_RT_CAUSTICS");
+        return (reflection && reflection->get() ? W::Reflection : 0u) |
+               (shadow && shadow->get() ? W::Shadow : 0u) |
+               (refraction && refraction->get() ? W::Refraction : 0u) |
+               (caustics && caustics->get() ? W::Caustics : 0u);
+    }
     D3DSURFACE_DESC WaterMaskDesc = {};
     bool bWaterMaskCaptured = false;
     bool bWaterDoneThisFrame = false; // reset by the SSR pass, which runs before any water
     void ReleaseWaterMask()
     {
+        SAFE_RELEASE(WaterGuide);
+        waterGuideFrame = 0;
         SAFE_RELEASE(WaterMaskTex[0]);
         SAFE_RELEASE(WaterMaskTex[1]);
         WaterMaskDesc = {};
@@ -1278,6 +1295,7 @@ public:
     float fRTReflectionsFullRoughness = 0.28f;
     float fRTReflectionsRadius = 300.0f;
     float fRTGlassRoughness = 0.12f;
+    float fRTWaterIntensity = 1.0f;
     float fRTGlassBlend = 0.25f;
     // SSRWetGround: while it rains, SSR on ground facing up that is under the
     // gloss cutoff, drawn this many times brighter (fWetGroundBoost in SSR.fx); 0 turns it off. The
@@ -2268,6 +2286,7 @@ public:
             IniFloat("REFLECTIONS", "RayTracedReflectionsFullRoughness", &PostFxResource::fRTReflectionsFullRoughness, 0.28f, 0.05f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedReflectionsRadius", &PostFxResource::fRTReflectionsRadius, 200.0f, 25.0f, 600.0f),
             IniFloat("REFLECTIONS", "RayTracedGlassRoughness", &PostFxResource::fRTGlassRoughness, 0.12f, 0.0f, 1.0f),
+            IniFloat("REFLECTIONS", "RayTracedWaterIntensity", &PostFxResource::fRTWaterIntensity, 1.0f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedGlassBlend", &PostFxResource::fRTGlassBlend, 0.25f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterIntensity", &PostFxResource::fSSRWaterIntensity, 1.0f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterBlur", &PostFxResource::fSSRWaterBlur, 3.0f, 0.0f, 32.0f),

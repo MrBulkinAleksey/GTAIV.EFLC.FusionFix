@@ -60,6 +60,9 @@ export namespace Upscaler
     struct RayTracingTargets
     {
         uint32_t FeatureFlags = 0;
+        uint32_t WaterFlags = 0;
+        float WaterIntensity = 1.0f;
+        IDirect3DTexture9* Water = nullptr;
         float ScreenGIRange = 0, ScreenGIRayLength = 0, FogDensity = 0, CloudCover = 0, ScreenGIIntensity = 0;
         IDirect3DTexture9* Diffuse = nullptr;
         IDirect3DTexture9* Normal = nullptr;
@@ -543,7 +546,7 @@ namespace
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, // RtGlassReflection, RtGlassSceneColor
-            VK_FORMAT_B8G8R8A8_UNORM // RtDiffuse
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT // RtDiffuse, RtWater
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -1978,6 +1981,8 @@ export namespace Upscaler
         IDirect3DTexture9* Reactive = nullptr; // R16F, optional
         IDirect3DTexture9* Output = nullptr;  // A16B16G16R16F
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
+        bool EnableWater = false;
+        IDirect3DTexture9* RtWater = nullptr;
         IDirect3DTexture9* RtDiffuse = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
@@ -2140,7 +2145,8 @@ export namespace Upscaler
         if (!wantRtReflections || configuredBackend != backendId || frame.Width > configuredMaxWidth || frame.Height > configuredMaxHeight)
             suppressRt = false;
         if (wantRtReflections && !suppressRt)
-            flags |= Protocol::ConfigureFlags::RayTracingReflections | Protocol::ConfigureFlags::RayTracingDiffuse;
+            flags |= Protocol::ConfigureFlags::RayTracingReflections | Protocol::ConfigureFlags::RayTracingDiffuse |
+                (frame.EnableWater ? Protocol::ConfigureFlags::RayTracingWater : 0u);
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move
@@ -2234,6 +2240,8 @@ export namespace Upscaler
         const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
         if (rtActive)
         {
+            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtWater)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtWater)] = frame.RtWater;
             inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtDiffuse)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] = frame.RtDiffuse;

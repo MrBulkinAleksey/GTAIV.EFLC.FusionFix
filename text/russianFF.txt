@@ -382,6 +382,18 @@ RT Тени от солнца
 [RTLocalShadows]
 RT Локальные тени
 
+[RTWater]
+RT Отражения воды
+
+[RTWaterShadow]
+RT Тени на воде
+
+[RTWaterRefract]
+RT Преломление воды
+
+[RTCaustics]
+RT Каустика воды
+
 [RTProbes]
 Световые пробы DDGI
 

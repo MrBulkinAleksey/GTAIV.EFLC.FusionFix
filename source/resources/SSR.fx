@@ -1233,7 +1233,7 @@ float2 WaterRingGrid(float2 p, float cell, float rate, float seed)
     return d / r * (x * exp(-100.0 * x * x) * (1.0 - phase) * (1.0 - phase));
 }
 
-float3 WaterNormal(float2 worldXY, float distSq)
+float3 WaterNormal(float2 worldXY, float distSq, out float2 normalXY)
 {
     float near = max(1.0 - distSq * 0.0004, 0.0);
 
@@ -1252,14 +1252,16 @@ float3 WaterNormal(float2 worldXY, float distSq)
     }
 
     float3 nWorld = normalize(float3(slope, 1.0));
+    normalXY = nWorld.xy;
 
     return float3(dot(vec4WaterToView[0].xyz, nWorld),
                   dot(vec4WaterToView[1].xyz, nWorld),
                   dot(vec4WaterToView[2].xyz, nWorld));
 }
 
-float4 SSRWater_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
+float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
 {
+    guide = 0.0;
     // The water plane extends under everything, including tunnels below water level, so
     // only reflect where the game actually drew water this frame.
     if (fUseWaterMask > 0.0)
@@ -1285,12 +1287,37 @@ float4 SSRWater_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float2 worldXY = float2(dot(vec4WaterWorldX.xyz, C) + vec4WaterWorldX.w,
                             dot(vec4WaterWorldY.xyz, C) + vec4WaterWorldY.w);
 
-    float3 n = WaterNormal(worldXY, dot(C, C));
+    float2 normalXY;
+    float3 n = WaterNormal(worldXY, dot(C, C), normalXY);
+    guide = float4(normalXY, t, 0.0);
+    if (!traceSSR) return 0.0;
     n = (dot(n, C) > 0.0) ? -n : n;
 
     float4 r = HitColour(TraceHit(C, n, 1.0, 0.0), fWaterBlur);
 
+    guide.a = saturate(r.a * fWaterIntensity);
     return float4(r.rgb, saturate(r.a * fWaterIntensity));
+}
+
+float4 SSRWater_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
+{
+    float4 ignored;
+    return WaterSample(uv, vPos, true, ignored);
+}
+
+// ONE + ONE blending keeps the scene's original alpha and adds the guide to
+// a cleared second target. Both outputs use the same wave and rain samples.
+void WaterCapture_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS,
+                     out float4 scene : COLOR0, out float4 guide : COLOR1)
+{
+    float4 r = WaterSample(uv, vPos, true, guide);
+    scene = float4(r.rgb * r.a, 0.0);
+}
+
+void WaterGuide_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS,
+                   out float4 scene : COLOR0, out float4 guide : COLOR1)
+{
+    scene = WaterSample(uv, vPos, false, guide);
 }
 
 // SSR debug view (graphics menu). Built right after the SSR pass, while the G-buffer is intact,
@@ -2245,6 +2272,16 @@ technique SSRWater
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 SSRWater_PS();
+    }
+    pass Hybrid
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 WaterCapture_PS();
+    }
+    pass GuideOnly
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 WaterGuide_PS();
     }
 }
 

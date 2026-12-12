@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 18;
+    constexpr uint32_t Version = 19;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -144,6 +144,14 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive | Probes | Fog;
     }
 
+    namespace WaterFlags
+    {
+        constexpr uint32_t Reflection = 1u;
+        constexpr uint32_t Shadow = 2u;
+        constexpr uint32_t Refraction = 4u;
+        constexpr uint32_t Caustics = 8u;
+    }
+
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
@@ -180,6 +188,8 @@ namespace RayTracingSceneProtocol
         float FogDensity;
         float CloudCover;
         float ScreenGIIntensity;
+        uint32_t Water;
+        float WaterIntensity;
         Light Lights[MaxLights];
     };
 
@@ -219,7 +229,7 @@ namespace RayTracingSceneProtocol
     static_assert(sizeof(TextureRecord) == 16);
     static_assert(sizeof(Instance) == 80);
     static_assert(sizeof(Light) == 64);
-    static_assert(offsetof(FrameData, Lights) == 368);
+    static_assert(offsetof(FrameData, Lights) == 376);
     static_assert(sizeof(MeshResult) == 16);
     static_assert(offsetof(Shared, Frame) % 8 == 0);
     static_assert(offsetof(Shared, Instances) % 8 == 0);

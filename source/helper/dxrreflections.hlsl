@@ -58,6 +58,8 @@ cbuffer Constants : register(b0)
     uint cacheEpoch;
     float screenGIRange, screenGIRayLength;
     uint4 cellKeys[64];
+    uint waterFlags, waterHistory;
+    float waterIntensity, waterPad;
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -101,6 +103,7 @@ Texture2D<float4> glassSceneColor : register(t10);
 Texture2D<float4> gbufferDiffuse : register(t11);
 Texture2D<float2> receiverMotion : register(t12);
 Texture2D<float> receiverReactive : register(t13);
+Texture2D<float4> waterGuide : register(t14);
 
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
 RWTexture2D<float4> outputReflection : register(u0);
@@ -115,7 +118,8 @@ RWTexture2D<float4> outputGlassReflection : register(u7);
 RWTexture2D<float4> reflectionMotion : register(u8);
 
 // Header: occupied tiles, SSR skips, reflection, glass, indirect, shadow rays,
-// cache hits and probes, emissive rays, eligible pixels, storefront reflections.
+// cache hits and probes, emissive rays, eligible pixels, storefront reflections,
+// water samples, reflected rays, sun tests, refracted rays and bottom hits.
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -2196,6 +2200,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     if (flags & FlagLightingHistory) lightingSurface[id.xy] = 0.0;
     if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
     const uint2 pixel = LightingPixel(id.xy);
+    if (waterFlags && waterGuide[pixel].z > 0.0) return;
     bool valid;
     const float3 relativePos = RelativeWorldAt(int2(pixel), valid);
     if (!valid) return;
@@ -2287,12 +2292,231 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     lightingDelta[id.xy] = filtered;
 }
 
+// The D3D9 water draw owns the visibility mask. Its depth is linear view Z,
+// including for ocean pixels whose opaque depth is the sky.
+RWTexture2D<float4> waterDelta : register(u20);
+RWTexture2D<float4> previousWater : register(u21);
+RWTexture2D<uint> waterNormals : register(u22);
+RWTexture2D<uint> previousWaterNormals : register(u23);
+
+static const uint WaterReflection = 1u, WaterShadow = 2u, WaterRefraction = 4u, WaterCaustics = 8u;
+
+float3 WaveNormal(float2 xy)
+{
+    return float3(xy, sqrt(saturate(1.0 - dot(xy,xy))));
+}
+
+float3 WaterRelative(uint2 pixel, float depth)
+{
+    bool valid;
+    const float3 v = UnprojectRelative(float2(pixel) + 0.5, 0.0, valid);
+    return valid ? v * (depth / max(1e-6, dot(worldToClip[3].xyz, v))) : 0.0;
+}
+
+// Estimate sun-ray concentration by comparing a patch of the surface with
+// its refracted footprint at the bottom hit's elevation.
+float WaterFocus(uint2 pixel, float3 relativePos, float3 n, float drop)
+{
+    if (drop < 0.06 || drop > 6.0 || any(pixel + 2u >= renderSize)) return 0.0;
+    const float4 gx = waterGuide[pixel + uint2(2,0)];
+    const float4 gy = waterGuide[pixel + uint2(0,2)];
+    if (min(gx.z, gy.z) <= 0.0) return 0.0;
+    const float3 dx = WaterRelative(pixel + uint2(2,0), gx.z) - relativePos;
+    const float3 dy = WaterRelative(pixel + uint2(0,2), gy.z) - relativePos;
+    if (max(abs(dx.z),abs(dy.z)) > 0.08 || max(length(dx),length(dy)) > 0.75) return 0.0;
+    const float3 l = refract(-sunDirection,n,0.7502);
+    const float3 lx = refract(-sunDirection,WaveNormal(gx.xy),0.7502);
+    const float3 ly = refract(-sunDirection,WaveNormal(gy.xy),0.7502);
+    if (max(l.z,max(lx.z,ly.z)) >= -0.05) return 0.0;
+    const float2 a = dx.xy + drop * (l.xy / l.z - lx.xy / lx.z);
+    const float2 b = dy.xy + drop * (l.xy / l.z - ly.xy / ly.z);
+    const float area = abs(dx.x * dy.y - dx.y * dy.x);
+    const float projected = abs(a.x * b.y - a.y * b.x);
+    return saturate(area / max(projected, 1e-6) - 1.0) * (1.0 - smoothstep(2.0,6.0,drop));
+}
+
+[numthreads(8,8,1)]
+void TraceWater(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy * 2u >= renderSize)) return;
+    waterDelta[id.xy] = 0.0;
+    waterNormals[id.xy] = 0u;
+    const uint2 pixel = LightingPixel(id.xy);
+    const float4 g = waterGuide[pixel];
+    if (g.z <= 0.0 || !all(isfinite(g))) return;
+    const float3 relativePos = WaterRelative(pixel,g.z);
+    const float dist = length(relativePos);
+    const float reach = min(maxRayDistance, 160.0) * (1.0 - 0.45 * budgetPressure);
+    if (dist < 0.05 || dist >= reach) return;
+    const float3 pos = EyePosition() + relativePos;
+    const float3 view = relativePos / dist;
+    const float3 n = WaveNormal(g.xy);
+    const float cosine = saturate(dot(-view,n));
+    if (cosine <= 0.0) return;
+    CountEvent(11);
+    const float fresnel = 0.0204 + 0.9796 * pow(1.0 - cosine, 5.0);
+    const float3 base = max(sceneColor[pixel].rgb,0.0);
+    const float transmitted = (1.0 - fresnel) * (1.0 - g.w);
+    float3 delta = 0.0;
+    bool moving = false;
+    uint kind = 0u;
+    uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u + 1u);
+    const float3 above = pos + float3(0,0,0.045);
+    const float nl = saturate(dot(n,sunDirection));
+    bool blocked = false;
+    if ((waterFlags & (WaterShadow | WaterCaustics)) && sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0)
+    {
+        const float3 dir = normalize(sunDirection + LightDisk(sunDirection,state) * (0.00465 + 0.005 * gridOrigin.z));
+        CountEvent(13);
+        blocked = TraceShadowAny(above,dir,min(maxRayDistance,120.0),true);
+        if (blocked && (waterFlags & WaterShadow))
+        {
+            const float3 direct = max(0.0, sunColor * sunIntensity * nl);
+            delta -= base * transmitted * 0.42 * direct / (direct + ambientColor * ambientScale + 0.05);
+            kind |= 1u;
+        }
+    }
+
+    if ((waterFlags & WaterReflection) && g.w < 0.85 && waterIntensity > 0.0)
+    {
+        RayDesc ray;
+        ray.Origin = above;
+        ray.Direction = reflect(view,n);
+        ray.TMin = 0.05;
+        ray.TMax = maxRayDistance * (1.0 - budgetPressure * 0.45);
+        if (ray.Direction.z > 0.0)
+        {
+            const float rough = 0.015 + 0.09 * saturate(length(g.xy) + wetness * 0.35);
+            if (flags & FlagRoughRays)
+                ray.Direction = normalize(ray.Direction + LightDisk(ray.Direction,state) * min(rough,ray.Direction.z));
+            HitInfo hit;
+            CountEvent(12);
+            const bool solid = TraceMaterial(ray,RAY_FLAG_NONE,budgetPressure > 0.5,hit);
+            float3 radiance = 0.0;
+            if (solid)
+            {
+                float confidence;
+                radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction,EyePosition(),-ray.Direction,rough,false,confidence);
+                moving = hit.dynamic;
+            }
+            float t;
+            const float4 emission = TraceEmissive(ray,solid ? hit.t : ray.TMax,t);
+            // Preserve the game's sky, clouds and distant reflection layer on a miss.
+            if (solid || t >= 0.0)
+            {
+                kind |= 2u;
+                const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
+                const float3 reflected = LimitRadiance(radiance * emission.a + emission.rgb, 6.0);
+                delta += (reflected - base) * (fresnel * fill * waterIntensity);
+            }
+        }
+    }
+
+    const bool caustics = (waterFlags & WaterCaustics) && !blocked && sunIntensity > 0.0 && sunDirection.z > 0.0 && nl > 0.0;
+    if (((waterFlags & WaterRefraction) || caustics) && dist < 45.0 && transmitted > 0.02)
+    {
+        RayDesc ray;
+        ray.Origin = pos - float3(0,0,0.035);
+        ray.Direction = refract(view,n,0.7502);
+        ray.TMin = 0.03;
+        ray.TMax = 12.0;
+        HitInfo bottom;
+        if (ray.Direction.z < -0.02) CountEvent(14);
+        if (ray.Direction.z < -0.02 && TraceMaterial(ray,RAY_FLAG_NONE,false,bottom))
+        {
+            CountEvent(15);
+            kind |= 4u;
+            moving = moving || bottom.dynamic;
+            const float3 transmission = exp(-bottom.t * float3(0.55,0.26,0.18)) *
+                (transmitted * (1.0 - smoothstep(25.0,45.0,dist)));
+            if (waterFlags & WaterRefraction)
+            {
+                const float3 floorLight = RebuiltLight(bottom,ray.Origin + bottom.t * ray.Direction,-ray.Direction,false);
+                delta += (LimitRadiance(floorLight,2.0) - base) * transmission * 0.6;
+            }
+            if (caustics)
+            {
+                const float focus = WaterFocus(pixel,relativePos,n,-ray.Direction.z * bottom.t);
+                delta += transmission * bottom.albedo * sunColor * sunIntensity * (0.55 * nl * focus);
+            }
+        }
+    }
+    delta *= 1.0 - smoothstep(0.7 * reach,reach,dist);
+    if (!all(isfinite(delta))) return;
+    const uint2 xy = uint2(round(saturate(g.xy * 0.5 + 0.5) * 1023.0));
+    const uint stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
+        (kind << 28u) | (moving ? 0x80000000u : 0u);
+    waterNormals[id.xy] = stamp;
+    if (waterHistory && (flags & FlagHistoryValid) && !moving)
+    {
+        // Water has its own surface depth. Opaque motion would follow the riverbed.
+        const float4 prev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
+        if (prev.w > 0.01)
+        {
+            const float2 q = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+            const int2 tap = PreviousCell(q);
+            if (all(tap >= 0) && all(tap * 2 < int2(renderSize)))
+            {
+                const float4 old = previousWater[tap];
+                const uint tag = previousWaterNormals[tap];
+                if ((tag >> 28u) == kind && old.w > 0.0 && abs(old.w - prev.w) < max(0.08,0.025 * prev.w))
+                {
+                    const float2 oldXY = float2(tag & 1023u,(tag >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0;
+                    const float oldSSR = float((tag >> 20u) & 255u) / 255.0;
+                    const float keep = (1.0 - smoothstep(0.005,0.08,length(oldXY-g.xy))) *
+                        (1.0 - smoothstep(0.03,0.3,abs(oldSSR-g.w)));
+                    const float3 limit = 0.035 + 0.45 * abs(delta);
+                    delta = lerp(delta,clamp(old.rgb,delta-limit,delta+limit),0.7 * keep);
+                }
+            }
+        }
+    }
+    waterDelta[id.xy] = float4(delta, g.z);
+}
+
+float3 ResolveWater(uint2 pixel, float4 guide)
+{
+    float3 sum = 0.0;
+    float weights = 0.0;
+    const int2 low = int2(floor((float2(pixel) - float2(frame & 1u,(frame >> 1u) & 1u)) * 0.5));
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        const int2 cell = low + int2(k & 1,k >> 1);
+        if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) continue;
+        const float4 value = waterDelta[cell];
+        if (value.w <= 0.0) continue;
+        const uint2 tap = LightingPixel(uint2(cell));
+        const float4 other = waterGuide[tap];
+        const float2 offset = float2(tap) - float2(pixel);
+        const float2 slope = other.xy - guide.xy;
+        const float w = exp2(-dot(offset,offset) - 95.0 * dot(slope,slope)) *
+            saturate(1.0 - abs(value.w-guide.z) / max(0.12,0.05 * guide.z)) *
+            saturate(1.0 - abs(other.w-guide.w) * 3.0);
+        sum += value.rgb * w;
+        weights += w;
+    }
+    return sum / max(0.12,weights);
+}
+
 [numthreads(8, 8, 1)]
 void ResolveLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
     const int2 pixel = int2(id.xy);
     const float4 source = sceneColor[pixel];
+    if (waterFlags)
+    {
+        const float4 guide = waterGuide[pixel];
+        if (guide.z > 0.0 && all(isfinite(guide)))
+        {
+            const float3 litWater = max(0.0, source.rgb + ResolveWater(id.xy,guide));
+            float4 air = float4(0,0,0,1);
+            if (flags & FlagFog) air = FogAt(id.xy,length(WaterRelative(id.xy,guide.z)));
+            litComposite[id.xy] = float4(litWater * air.a + air.rgb, source.a);
+            return;
+        }
+    }
     bool valid;
     const float3 relativePos = RelativeWorldAt(pixel, valid);
     float4 fog = float4(0,0,0,1);
@@ -2310,6 +2534,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         const int2 cell = pixel / 2 + int2(i % 3 - 1, i / 3 - 1);
         if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) continue;
         const int2 tap = int2(LightingPixel(uint2(cell)));
+        if (waterFlags && waterGuide[tap].z > 0.0) continue;
         bool ok;
         const float3 relativeTap = RelativeWorldAt(tap, ok);
         if (!ok) continue;

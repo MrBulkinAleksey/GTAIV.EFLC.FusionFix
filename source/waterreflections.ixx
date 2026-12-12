@@ -158,9 +158,11 @@ export void RenderWaterReflections()
 {
     auto& R = PostFxResources;
 
-    if (!R.SSREnabled() || !R.SSREffect || !R.mDepthRT || !R.SSRHistoryTex)
-        return;
-    if (!R.bSSRReprojValid || R.fSSRWaterIntensity <= 0.0f)
+    R.waterGuideFrame = 0;
+    const auto mode = TemporalAA::GetMode();
+    const bool capture = R.RTWaterFlags() && (mode == TemporalAA::Mode::DLAA || mode == TemporalAA::Mode::FSR);
+    const bool ssr = R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f;
+    if ((!capture && !ssr) || !R.SSREffect || !R.mDepthRT || !R.SSRHistoryTex)
         return;
 
     IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
@@ -267,11 +269,49 @@ export void RenderWaterReflections()
     // The shaders back on both devices, D3DX saves nothing (see SavedShaders); the rest is saved above
     SavedShaders shaders(pDevice);
     effect->SetTechnique(h.techSSRWater);
-    effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-    effect->BeginPass(0);
-    effect->CommitChanges();
-    BindEffectSamplers(pDevice, effect);
-    screenQuad.Draw(pDevice);
-    effect->EndPass();
+    if (FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE))) return;
+    auto draw = [&](UINT pass)
+    {
+        if (FAILED(effect->BeginPass(pass))) return false;
+        const bool ok = SUCCEEDED(effect->CommitChanges());
+        BindEffectSamplers(pDevice, effect);
+        const bool drawn = ok && SUCCEEDED(screenQuad.Draw(pDevice));
+        effect->EndPass();
+        return drawn;
+    };
+
+    // Never trace the fallback plane through a tunnel when either mask copy failed.
+    bool captured = false;
+    if (capture && waterMask && passes >= 3)
+    {
+        const auto& desc = R.WaterMaskDesc;
+        if (!R.WaterGuide)
+            RealDevice(pDevice)->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.WaterGuide, nullptr);
+        IDirect3DSurface9 *guide = nullptr, *old = nullptr;
+        if (R.WaterGuide && SUCCEEDED(R.WaterGuide->GetSurfaceLevel(0, &guide)) &&
+            SUCCEEDED(pDevice->ColorFill(guide, nullptr, 0)))
+        {
+            pDevice->GetRenderTarget(1, &old);
+            if (SUCCEEDED(pDevice->SetRenderTarget(1, guide)))
+            {
+                static constexpr RenderStateValue captureStates[] = {
+                    { D3DRS_SRCBLEND, D3DBLEND_ONE }, { D3DRS_COLORWRITEENABLE1, 15 }
+                };
+                AppliedRenderStates captureState(pDevice, captureStates);
+                captured = draw(ssr ? 1u : 2u);
+                pDevice->SetRenderTarget(1, old);
+                if (captured) R.waterGuideFrame = FrameHistory::Frame();
+            }
+        }
+        SAFE_RELEASE(old);
+        SAFE_RELEASE(guide);
+    }
+    if (capture)
+    {
+        if (captured) ++R.waterGuideCaptures;
+        else ++R.waterGuideFailures;
+    }
+    if (ssr && !captured) draw(0);
     effect->End();
 }

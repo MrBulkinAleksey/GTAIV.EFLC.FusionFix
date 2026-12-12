@@ -382,6 +382,18 @@ RT Sun Shadows
 [RTLocalShadows]
 RT Local Shadows
 
+[RTWater]
+Reflets RT sur l’eau
+
+[RTWaterShadow]
+Ombres RT sur l’eau
+
+[RTWaterRefract]
+Réfraction RT de l’eau
+
+[RTCaustics]
+Caustiques RT de l’eau
+
 [RTProbes]
 Sondes DDGI
 

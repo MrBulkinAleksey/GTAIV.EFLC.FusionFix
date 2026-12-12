@@ -382,6 +382,18 @@ RT Sun Shadows
 [RTLocalShadows]
 RT Local Shadows
 
+[RTWater]
+RT-Wasserreflexionen
+
+[RTWaterShadow]
+RT-Schatten auf Wasser
+
+[RTWaterRefract]
+RT-Lichtbrechung im Wasser
+
+[RTCaustics]
+RT-Wasserkaustiken
+
 [RTProbes]
 DDGI-Lichtsonden
 

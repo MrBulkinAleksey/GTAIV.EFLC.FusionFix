@@ -57,6 +57,7 @@ export void RenderScreenSpaceReflections()
     auto& R = PostFxResources;
     R.bSSRHistoryThisFrame = false;
     R.bWaterDoneThisFrame = false;
+    R.waterGuideFrame = 0;
     R.SSRResult = nullptr;
     R.bSSRValidThisFrame = false;
     R.bSSRDebugValid = false;

@@ -729,13 +729,17 @@ private:
                 auto& R = PostFxResources;
                 const bool reflections = R.RTReflectionsEnabled();
                 out.FeatureFlags = R.RTFeatureFlags();
+                out.WaterFlags = R.RTWaterFlags();
+                out.WaterIntensity = R.fRTWaterIntensity;
+                if (out.WaterFlags && R.waterGuideFrame && R.waterGuideFrame == FrameHistory::Frame())
+                    out.Water = R.WaterGuide;
                 out.ScreenGIRange = R.fGIMaxDistance;
                 out.ScreenGIIntensity = R.fGIIntensity;
                 const float density = R.bInteriorScene ? 0.0008f : 0.0015f + 0.0025f * std::clamp(R.fWetness, 0.0f, 1.0f);
                 out.FogDensity = (std::max)(0.0f, density - AerialExtinction());
                 out.CloudCover = std::clamp(R.Cloud.coverage, 0.0f, 1.0f);
                 out.ScreenGIRayLength = R.fGIRayLength;
-                if ((!reflections && !R.RTLightingEnabled(out.FeatureFlags)) || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
+                if ((!reflections && !out.WaterFlags && !R.RTLightingEnabled(out.FeatureFlags)) || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
                     !R.mSpecularRT || !R.mSpecularRT->mD3DTexture || !R.RTReflectionTex || !R.RTReflectionTex->mD3DTexture)
                     return false;
                 out.Enabled = true;
@@ -1320,7 +1324,7 @@ private:
                     pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV[0]);
                     SetTextureBoth(pDevice, 0, prevTex[0]);
 
-                    if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
+                    if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.RTWaterFlags() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
                     {
                         D3DVIEWPORT9 vpBeforeCapture;
                         pDevice->GetViewport(&vpBeforeCapture);
@@ -1902,7 +1906,9 @@ private:
         // Nor while the last answer of RenderSkip's water query (WaterReflectionWhenSeen, a frame or few old) saw no
         // water: the game draws it whenever it is near, behind the houses too, and the copies and the pass over the
         // whole screen took 1-1.5 ms on an iGPU in a street with no water in sight. With no answer known it runs.
-        const bool mainScene = !bDeviceLost && R.SSREnabled() && R.SSREffect && R.fSSRWaterIntensity > 0.0f &&
+        const auto mode = TemporalAA::GetMode();
+        const bool rtWater = (mode == TemporalAA::Mode::DLAA || mode == TemporalAA::Mode::FSR) && R.RTWaterFlags();
+        const bool mainScene = !bDeviceLost && ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
                                !R.bWaterDoneThisFrame && RenderSkip::WaterPixelsSeen() != 0 && RenderTargetIsScreenSized();
         R.bWaterMaskCaptured = mainScene && CopyRenderTargetToWaterMask(0);
         ProfilerMark(pProfileDevice, kProfWaterGame, true);
@@ -2043,6 +2049,10 @@ private:
                         R.WaterRingsLast[0], R.WaterRingsLast[1], R.WaterRingsLast[2], R.WaterRingsLast[3], R.nWaterRingDraws,
                         R.nWaterSsrSurface < 0 ? "not drawn" : R.nWaterSsrSurface ? "had the wave texture" : "had no wave texture (flat, no rings)");
                 R.nWaterRingDraws = 0;
+                log.Component("RTWater");
+                log.Printf("DXR water modes 0x%X, guide captures %u, skipped or failed captures %u since the last log\n",
+                    R.RTWaterFlags(), R.waterGuideCaptures, R.waterGuideFailures);
+                R.waterGuideCaptures = R.waterGuideFailures = 0;
                 log.Component("WetGround");
                 log.Printf("wet ground: %s; effect %s (hr 0x%08lX); wetness %.3f, rain %.3f, materials 0x%02X, debug %d\n",
                         R.szWetGroundStatus, R.WetGroundEffect ? "built" : "missing", static_cast<unsigned long>(R.hrWetGroundEffect), R.fWetness,

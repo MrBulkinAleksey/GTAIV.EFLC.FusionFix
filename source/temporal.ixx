@@ -2355,6 +2355,15 @@ public:
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
             rtInput.EffectPressure = RenderScale::EffectPressure();
             rtInput.FogDensity = rtTargets.FogDensity;
+            frame.EnableWater = rtTargets.WaterFlags != 0;
+            D3DSURFACE_DESC water{};
+            if (rtTargets.Water && SUCCEEDED(rtTargets.Water->GetLevelDesc(0, &water)) &&
+                water.Width == frame.Width && water.Height == frame.Height && water.Format == D3DFMT_A16B16G16R16F)
+            {
+                frame.RtWater = rtTargets.Water;
+                rtInput.Water = rtTargets.WaterFlags;
+                rtInput.WaterIntensity = rtTargets.WaterIntensity;
+            }
             rtInput.CloudCover = rtTargets.CloudCover;
             rtInput.ScreenGIIntensity = rtTargets.ScreenGIIntensity;
             if (frame.EnhancedInputs)
@@ -2401,6 +2410,10 @@ public:
             Upscaler::SetRayTracingFrame(empty, 0.0f);
         }
 
+        static uint32_t previousWater = 0;
+        const uint32_t waterModes = wantRt ? rtTargets.WaterFlags : 0;
+        if (previousWater != waterModes) frame.Reset = true;
+        previousWater = waterModes;
         static uint32_t previousEffects = 0;
         const uint32_t effects = wantRt ? (rtTargets.FeatureFlags | RayTracingSceneProtocol::ReflectionFlags::Enabled) : 0;
         constexpr auto coverage = RayTracingSceneProtocol::ReflectionFlags::ScreenAO | RayTracingSceneProtocol::ReflectionFlags::ScreenGI;

@@ -18,6 +18,7 @@
 #include "dxr_TraceGlass.h"
 #include "dxr_UpdateProbes.h"
 #include "dxr_IntegrateFog.h"
+#include "dxr_TraceWater.h"
 #include "dxr_TraceLighting.h"
 #include "dxr_ResolveLighting.h"
 
@@ -64,9 +65,11 @@ namespace DxrReflections
         uint32_t cacheEpoch;
         float screenGIRange, screenGIRayLength;
         uint32_t cellKeys[256];
+        uint32_t waterFlags, waterHistory;
+        float waterIntensity, waterPad;
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16);
 
     template <UINT FrameSlots>
     class Pass
@@ -116,6 +119,7 @@ namespace DxrReflections
             psoLighting.Reset();
             psoProbes.Reset();
             psoFog.Reset();
+            psoWater.Reset();
             psoResolve.Reset();
             lightingFailed = false;
             rootSig.Reset();
@@ -141,7 +145,7 @@ namespace DxrReflections
         bool Execute(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
             ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* motion, ID3D12Resource* reactive,
+            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* water, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource*& litColor, LogFunction log)
         {
             wroteMotion = false;
@@ -170,6 +174,7 @@ namespace DxrReflections
                     ReleaseSizeDependent();
                     texWidth = UINT(capacity.Width);
                     texHeight = capacity.Height;
+                    CreateTileBuffers(texWidth, texHeight);
                 }
                 // Lighting-only sessions need none of the six full-size reflection UAVs.
                 // Keep allocated targets alive across toggles for in-flight descriptor slices.
@@ -209,7 +214,8 @@ namespace DxrReflections
                     }
                 }
                 const bool traceGlass = glass && psoGlass;
-                bool lighting = !lightingFailed && (frame->Flags & Protocol::ReflectionFlags::Lighting);
+                bool traceWater = water && frame->Water && !waterFailed && !lightingFailed;
+                bool lighting = !lightingFailed && (traceWater || (frame->Flags & Protocol::ReflectionFlags::Lighting));
                 const bool surfaceLighting = lighting && (frame->Flags &
                     (Protocol::ReflectionFlags::Lighting & ~Protocol::ReflectionFlags::Fog));
                 if (lighting && (!litComposite || (surfaceLighting && !lightingDelta)))
@@ -249,6 +255,32 @@ namespace DxrReflections
                     }
                 }
 
+                if (lighting && traceWater && !waterDelta)
+                {
+                    try
+                    {
+                        if (!psoWater) psoWater = CreateComputePso(DxrTraceWaterShader, sizeof(DxrTraceWaterShader));
+                        auto half = [&](DXGI_FORMAT format) {
+                            return CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, format);
+                        };
+                        auto delta = half(DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        auto history = half(DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        auto normals = half(DXGI_FORMAT_R32_UINT);
+                        auto previous = half(DXGI_FORMAT_R32_UINT);
+                        waterDelta.Swap(delta);
+                        previousWater.Swap(history);
+                        waterNormals.Swap(normals);
+                        previousWaterNormals.Swap(previous);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        traceWater = false;
+                        waterFailed = true;
+                        lighting = (frame->Flags & Protocol::ReflectionFlags::Lighting) != 0;
+                        log("DXR water disabled: %s", ex.what());
+                    }
+                }
+
                 ID3D12DescriptorHeap* heaps[] = { srvUavHeap.Get() };
                 cmd->SetDescriptorHeaps(1, heaps);
                 const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
@@ -274,6 +306,9 @@ namespace DxrReflections
                 cb.renderSize[0] = width;
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;
+                cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
+                cb.waterHistory = cb.waterFlags && lastWater == cb.waterFlags;
+                cb.waterIntensity = frame->WaterIntensity;
                 cb.parity = parity;
                 cb.jitter[0] = frame->Jitter[0];
                 cb.jitter[1] = frame->Jitter[1];
@@ -393,7 +428,7 @@ namespace DxrReflections
                     const int y0 = (std::max)(0, cell(1, -r)), y1 = (std::min)(15, cell(1, r));
                     uint32_t lightKey = quantize(l.InverseRadius) ^ l.Flags ^
                         (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
-                    if (reuse || reflections)
+                    if (reuse || reflections || traceWater)
                         for (int j = 0; j < 3; ++j)
                             lightKey = lightKey * 16777619u + quantize(l.Position[j]) + quantize(l.Color[j]) * 257u +
                                 quantize(l.Direction[j]) * 65537u;
@@ -402,7 +437,7 @@ namespace DxrReflections
                         {
                             const int index = y * 16 + x;
                             cb.masks[index][i / 32] |= 1u << (i % 32);
-                            if (reuse || reflections) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
+                            if (reuse || reflections || traceWater) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
                         }
                 }
                 if (reuse) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
@@ -410,7 +445,7 @@ namespace DxrReflections
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
 
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, motion, reactive);
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, water, motion, reactive);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
                 cmd->SetComputeRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride);
@@ -500,6 +535,13 @@ namespace DxrReflections
                         cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                         UavBarrier(cmd, lightingDelta.Get());
                     }
+                    if (traceWater)
+                    {
+                        UavBarrier(cmd, nullptr);
+                        cmd->SetPipelineState(psoWater.Get());
+                        cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+                        UavBarrier(cmd, nullptr);
+                    }
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
                     if (surfaceLighting && previousLighting)
@@ -508,6 +550,11 @@ namespace DxrReflections
                         lightingDelta.Swap(previousLighting);
                         lightingSurface.Swap(previousSurface);
                         if (cb.flags & F::Reservoirs) reservoirs.Swap(previousReservoirs);
+                    }
+                    if (traceWater)
+                    {
+                        waterDelta.Swap(previousWater);
+                        waterNormals.Swap(previousWaterNormals);
                     }
                     litColor = litComposite.Get();
                     TransitionLighting(cmd, litColor, true);
@@ -536,6 +583,7 @@ namespace DxrReflections
                 wroteMotion = reflections;
                 parity ^= 1u;
                 hasHistory = true;
+                lastWater = cb.waterFlags;
                 lastSampling = sampling;
                 lastLightingEpoch = cb.cacheEpoch;
                 lastFrame = frame->FrameIndex;
@@ -554,9 +602,9 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1024;
-        static constexpr UINT SrvCount = 14;
+        static constexpr UINT SrvCount = 15;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 20;
+        static constexpr UINT UavCount = 24;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 7;
@@ -598,6 +646,10 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> probes, froxels, reservoirs, previousReservoirs;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog;
+        ComPtr<ID3D12PipelineState> psoWater;
+        ComPtr<ID3D12Resource> waterDelta, previousWater, waterNormals, previousWaterNormals;
+        bool waterFailed = false;
+        uint32_t lastWater = 0;
         uint32_t unavailable = 0;
         bool wroteMotion = false, previousGlass = false;
         uint32_t parity = 0;
@@ -683,6 +735,9 @@ namespace DxrReflections
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
                 events[2]/profiles, events[3]/profiles, events[10]/profiles, events[4]/profiles, events[5]/profiles,
                 events[8]/profiles, events[7] ? events[6]*100.0/events[7] : 0.0, events[7]/profiles);
+            if (events[11])
+                log("DXR water per frame: %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
+                    events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
             std::fill_n(events, 16, 0ull);
             profiles = 0;
         }
@@ -753,7 +808,7 @@ namespace DxrReflections
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-            // Root signature: b0 CBV + t0..t13 SRV table + u0..u19 UAV table
+            // Root signature: b0 CBV + t0..t14 SRV table + u0..u23 UAV table
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             srvRange.NumDescriptors = SrvCount;
@@ -877,6 +932,12 @@ namespace DxrReflections
             previousSurface.Reset();
             probes.Reset();
             froxels.Reset();
+            waterDelta.Reset();
+            previousWater.Reset();
+            waterNormals.Reset();
+            previousWaterNormals.Reset();
+            waterFailed = false;
+            lastWater = 0;
             reservoirs.Reset();
             previousReservoirs.Reset();
             unavailable = 0;
@@ -926,6 +987,12 @@ namespace DxrReflections
             historyB = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             geometryA = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             geometryB = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            hasHistory = false;
+        }
+
+        // The first 16 words are profiling counters even in water-only mode.
+        void CreateTileBuffers(uint32_t w, uint32_t h)
+        {
             if (indirect)
             {
                 try
@@ -939,12 +1006,11 @@ namespace DxrReflections
                     dispatchArgs.Reset();
                 }
             }
-            hasHistory = false;
         }
 
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
             ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* motion, ID3D12Resource* reactive)
+            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* water, ID3D12Resource* motion, ID3D12Resource* reactive)
         {
             // t0: TLAS
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv{};
@@ -986,6 +1052,7 @@ namespace DxrReflections
             makeTexSrv(11, diffuse, DXGI_FORMAT_B8G8R8A8_UNORM);
             makeTexSrv(12, motion, DXGI_FORMAT_R16G16_FLOAT);
             makeTexSrv(13, reactive, DXGI_FORMAT_R16_FLOAT);
+            makeTexSrv(14, water, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
             auto makeTexUav = [&](UINT slot, ID3D12Resource* res, DXGI_FORMAT fmt)
             {
@@ -1021,6 +1088,10 @@ namespace DxrReflections
             makeTexUav(UavBase + 17, froxels.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 18, reservoirs.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 19, previousReservoirs.Get(), DXGI_FORMAT_R32_UINT);
+            makeTexUav(UavBase + 20, waterDelta.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 21, previousWater.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 22, waterNormals.Get(), DXGI_FORMAT_R32_UINT);
+            makeTexUav(UavBase + 23, previousWaterNormals.Get(), DXGI_FORMAT_R32_UINT);
         }
     };
 }
