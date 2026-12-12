@@ -761,10 +761,16 @@ private:
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = (reflections && R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
-                out.FastChecker = R.bRTReflectionsFast;
+                // High preserves the configured scene and sampling density. Scale the live
+                // inputs only, so changing presets never overwrites the user's ini tuning.
+                static auto qualityPref = FusionFixSettings.GetRef("PREF_RT_QUALITY");
+                const int quality = qualityPref ? std::clamp(qualityPref->get(), 0, 3) : 2;
+                constexpr float scaleByQuality[] = { 0.5f, 0.75f, 1.0f, 1.25f };
+                const float qualityScale = scaleByQuality[quality];
+                out.FastChecker = quality < 3 && R.bRTReflectionsFast;
                 out.GlassRoughness = R.fRTGlassRoughness;
-                out.FullRoughness = R.fRTReflectionsFullRoughness;
-                out.SceneRadius = R.fRTReflectionsRadius;
+                out.FullRoughness = std::clamp(R.fRTReflectionsFullRoughness * qualityScale, 0.05f, 1.0f);
+                out.SceneRadius = std::clamp(R.fRTReflectionsRadius * qualityScale, 25.0f, 600.0f);
                 out.GlossCutoff = R.fSSRGlossCutoff;
                 out.Wetness = R.fWetness;
 

@@ -374,16 +374,16 @@ GGX Lighting
 Wet Weather
 
 [RTAO]
-RT Ambient Occlusion
+Occlusione ambientale
 
 [RTSunShadows]
-RT Sun Shadows
+Ombre solari
 
 [RTLocalShadows]
-RT Local Shadows
+Ombre locali
 
 [RTWater]
-Riflessi RT sull’acqua
+Acqua
 
 [RTWaterShadow]
 Ombre RT sull’acqua
@@ -398,13 +398,13 @@ Caustiche RT dell’acqua
 Sonde DDGI
 
 [RTFog]
-Nebbia volumetrica RT
+Nebbia volumetrica
 
 [RTReservoirs]
 Ombre locali ReSTIR DI
 
 [RTDiffuseGI]
-RT Diffuse GI
+Illuminazione globale
 
 [RTEmissive]
 RT Emissive Lighting
@@ -455,7 +455,7 @@ Walls block headlights
 Volumetric Clouds
 
 [PbrSky]
-Physical Sky
+Cielo migliorato
 
 [AerialPersp]
 Aerial Perspective
@@ -532,17 +532,17 @@ Illuminazione
 [FF_RAYTRACING]
 Ray tracing
 
-[FF_ENVIRONMENT]
-Ambiente...
+[FF_MATERIALS]
+Materiali migliorati
 
-[FF_SHADOWS]
-Ombre e distanza...
+[FF_RAIN]
+Effetti della pioggia
 
-[FF_RT_WATER]
-Acqua...
+[FF_RT_QUALITY]
+Qualità ray tracing
 
-[FF_RT_PERF]
-Prestazioni...
+[FF_ULTRA]
+Ultra
 
 [FF_TEXTURES]
 Texture
@@ -629,7 +629,7 @@ Usa ~PAD_LSTICK_ALL~ per muoverti in aria. ~n~Premi ~INPUT_MOUSE_LMB~ per aprire
 Quando sei in aria usa ~PAD_LSTICK_ALL~ per muoverti. In caduta libera premi ~INPUT_MOUSE_LMB~ per aprire il paracadute. ~n~Tieni premuto ~INPUT_VEH_CIN_CAM~ per provare diverse visuali.
 
 [RTReflections]
-Ray-Traced Reflections
+Riflessi
 
 [DUMMY_l11]
 Dummy label.

@@ -374,16 +374,16 @@ GGX Lighting
 Wet Weather
 
 [RTAO]
-RT Ambient Occlusion
+アンビエントオクルージョン
 
 [RTSunShadows]
-RT Sun Shadows
+太陽光の影
 
 [RTLocalShadows]
-RT Local Shadows
+ローカルシャドウ
 
 [RTWater]
-RT 水面反射
+水
 
 [RTWaterShadow]
 RT 水面の影
@@ -398,13 +398,13 @@ RT 水の集光模様
 DDGI ライトプローブ
 
 [RTFog]
-RT ボリュームフォグ
+ボリュームフォグ
 
 [RTReservoirs]
 ReSTIR DI ローカルシャドウ
 
 [RTDiffuseGI]
-RT Diffuse GI
+グローバルイルミネーション
 
 [RTEmissive]
 RT Emissive Lighting
@@ -455,7 +455,7 @@ Walls block headlights
 Volumetric Clouds
 
 [PbrSky]
-Physical Sky
+空の描画強化
 
 [AerialPersp]
 Aerial Perspective
@@ -532,17 +532,17 @@ Steam Controller
 [FF_RAYTRACING]
 レイトレーシング
 
-[FF_ENVIRONMENT]
-環境...
+[FF_MATERIALS]
+マテリアルの強化
 
-[FF_SHADOWS]
-影と描画距離...
+[FF_RAIN]
+雨のエフェクト
 
-[FF_RT_WATER]
-水...
+[FF_RT_QUALITY]
+レイトレーシング品質
 
-[FF_RT_PERF]
-パフォーマンス...
+[FF_ULTRA]
+ウルトラ
 
 [FF_TEXTURES]
 テクスチャ
@@ -629,7 +629,7 @@ Debug
 空中では~PAD_LSTICK_ALL~で移動できる。自由落下中に~INPUT_MOUSE_LMB~でパラシュートを開く。~n~~INPUT_VEH_CIN_CAM~を長押しでカメラを切り替えられる。
 
 [RTReflections]
-Ray-Traced Reflections
+反射
 
 [DUMMY_l11]
 Dummy label.

@@ -374,16 +374,16 @@ GGX Lighting
 Wet Weather
 
 [RTAO]
-RT Ambient Occlusion
+Occlusion ambiante
 
 [RTSunShadows]
-RT Sun Shadows
+Ombres du soleil
 
 [RTLocalShadows]
-RT Local Shadows
+Ombres locales
 
 [RTWater]
-Reflets RT sur l’eau
+Eau
 
 [RTWaterShadow]
 Ombres RT sur l’eau
@@ -398,13 +398,13 @@ Caustiques RT de l’eau
 Sondes DDGI
 
 [RTFog]
-Brouillard volumétrique RT
+Brouillard volumétrique
 
 [RTReservoirs]
 Ombres locales ReSTIR DI
 
 [RTDiffuseGI]
-RT Diffuse GI
+Éclairage global
 
 [RTEmissive]
 RT Emissive Lighting
@@ -455,7 +455,7 @@ Walls block headlights
 Volumetric Clouds
 
 [PbrSky]
-Physical Sky
+Ciel amélioré
 
 [AerialPersp]
 Aerial Perspective
@@ -532,17 +532,17 @@ Avancé
 [FF_RAYTRACING]
 Ray tracing
 
-[FF_ENVIRONMENT]
-Environnement...
+[FF_MATERIALS]
+Matériaux améliorés
 
-[FF_SHADOWS]
-Ombres et portée...
+[FF_RAIN]
+Effets de pluie
 
-[FF_RT_WATER]
-Eau...
+[FF_RT_QUALITY]
+Qualité du ray tracing
 
-[FF_RT_PERF]
-Performances...
+[FF_ULTRA]
+Ultra
 
 [FF_TEXTURES]
 Textures
@@ -629,7 +629,7 @@ Utilise ~PAD_LSTICK_ALL~ pour te déplacer dans les airs. ~n~Appuie sur ~INPUT_M
 Dans les airs, utilise ~PAD_LSTICK_ALL~ pour te déplacer. En chute libre, appuie sur ~INPUT_MOUSE_LMB~ pour ouvrir ton parachute. ~n~Maintiens ~INPUT_VEH_CIN_CAM~ pour changer d'angle de caméra.
 
 [RTReflections]
-Ray-Traced Reflections
+Reflets
 
 [DUMMY_l11]
 Dummy label.

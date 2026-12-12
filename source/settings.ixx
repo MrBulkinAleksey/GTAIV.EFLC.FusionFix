@@ -378,7 +378,7 @@ private:
     static constexpr int32_t FirstCustomScreen = 256;
     static constexpr int32_t NoTab = 73;
     static constexpr int32_t DisplayScreen = 8;
-    static inline std::array<Page, 32> pages;
+    static inline std::array<Page, 16> pages;
     static inline size_t pageCount = 0;
     static inline size_t customTabCount = 0;
     // Stock tabs in visual order; Stats is skipped online and Game uses NetworkGame
@@ -2189,6 +2189,7 @@ public:
             { 0, "PREF_RT_WATER_SHADOW", "REFLECTIONS", "RayTracedWaterShadows", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_WATER_REFRACT", "REFLECTIONS", "RayTracedWaterRefraction", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_CAUSTICS", "REFLECTIONS", "RayTracedWaterCaustics", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_RT_QUALITY", "REFLECTIONS", "RayTracingQuality", "MENU_DISPLAY_RT_QUALITY", 2, nullptr, 0, 3 },
         };
 
         for (auto& setting : arr)
@@ -2201,6 +2202,68 @@ public:
             if (!stored.strEnum.empty() && !displayIDs.contains(stored.strEnum))
                 displayIDs.emplace(stored.strEnum, nextDisplayID++);
         }
+
+        // Former menu switches keep their saved .cfg value unless overridden in the plugin ini.
+        CIniReader graphicsIni("");
+        // Older ini templates duplicated the menu defaults, but the game only used the .cfg.
+        const bool legacyGraphicsIni = graphicsIni.ReadInteger("REFLECTIONS", "RayTracedReflections", -1) >= 0;
+        auto graphicsOverride = [&](const CSetting& pref)
+        {
+            const int32_t value = graphicsIni.ReadInteger(pref.iniSec, pref.iniName, -1);
+            return legacyGraphicsIni && value == pref.iniDefValInt ? -1 : value;
+        };
+        for (auto name : { "PREF_EFFECT_BUDGET", "PREF_UPSCALER_INPUTS", "PREF_UNCLAMPLIGHTING", "PREF_CAR_MIRRORS",
+            "PREF_SUNSHAFTS", "PREF_SUN_FLARE", "PREF_AERIAL_PERSPECTIVE", "PREF_VOLUMETRICFOG",
+            "PREF_VEHICLE_BOX_SHADOWS", "PREF_PLAYER_MESH_SHADOWS", "PREF_HEADLIGHT_REACH", "PREF_LAMP_REACH",
+            "PREF_RT_TILES", "PREF_RT_GLASSCULL", "PREF_RT_ASYNCBUILD", "PREF_RT_BUDGET", "PREF_RT_FILTER",
+            "PREF_RT_ADAPTIVE", "PREF_RT_ROUGH_RAYS" })
+        {
+            auto& pref = mFusionPrefs.at(*GetPrefIDByName(name));
+            const auto value = graphicsOverride(pref);
+            if (value >= 0)
+                pref.value = std::clamp(value, pref.idStart, pref.idEnd);
+        }
+
+        // Persist only the master switch. Keep the original component mix across off/on and restart.
+        // For a group that was entirely off, the second item of each pair selects its initial effects.
+        auto group = [this, &graphicsOverride](const char* name, const char* section, const char* key,
+            std::initializer_list<std::pair<const char*, bool>> members)
+        {
+            bool enabled = false;
+            for (auto member : members)
+                enabled |= Get(member.first) != 0;
+
+            std::vector<std::pair<int32_t, int32_t>> components;
+            for (auto [member, initial] : members)
+            {
+                const auto id = *GetPrefIDByName(member);
+                components.emplace_back(id, enabled ? Get(id) : int(initial));
+            }
+            auto configured = components;
+            for (auto& [id, value] : configured)
+            {
+                const auto overrideValue = graphicsOverride(mFusionPrefs.at(id));
+                if (overrideValue >= 0)
+                    value = overrideValue != 0;
+            }
+            // An empty mix must still let the master switch turn the effect on.
+            if (std::any_of(configured.begin(), configured.end(), [](auto c) { return c.second != 0; }))
+                components = std::move(configured);
+            auto apply = [components](int32_t on)
+            {
+                for (auto [id, value] : components)
+                    mFusionPrefs.at(id).value = on ? value : 0;
+            };
+            const auto id = RegisterPreference(name, 1, enabled, section, key, apply);
+            apply(Get(id));
+        };
+        group("PREF_MATERIALS", "LIGHTING", "ImprovedMaterials", { { "PREF_GGX_LIGHTING", true }, { "PREF_SKIN_SSS", true } });
+        group("PREF_RAIN_EFFECTS", "WEATHER", "RainEffects", { { "PREF_WET_WEATHER", true }, { "PREF_CAR_RAINDROPS", true } });
+        group("PREF_RT_LOCAL", "REFLECTIONS", "LocalShadowsEnabled", { { "PREF_RT_LOCAL_SHADOWS", true }, { "PREF_RT_RESTIR", false } });
+        group("PREF_RT_GI", "REFLECTIONS", "GlobalIlluminationEnabled", { { "PREF_RT_DIFFUSE_GI", true },
+            { "PREF_RT_PROBES", false }, { "PREF_RT_EMISSIVE", true } });
+        group("PREF_RT_WATER_FX", "REFLECTIONS", "WaterEffectsEnabled", { { "PREF_RT_WATER", true },
+            { "PREF_RT_WATER_SHADOW", true }, { "PREF_RT_WATER_REFRACT", true }, { "PREF_RT_CAUSTICS", true } });
 
         // DirectX 12 (D3D9on12) is only enabled with API=2 in d3d9.cfg. The menu shows it while the game runs on
         // it, but only switches between DirectX 9 and Vulkan.
@@ -2238,6 +2301,7 @@ public:
         DefineDisplay("MENU_DISPLAY_TEXTURE_LOD_BIAS", { "MO_OFF", "LodBias1", "LodBias2", "LodBias3", "LodBias4" });
         DefineDisplay("MENU_DISPLAY_SSR_QUALITY", { "MO_OFF", "SSRHalf", "SSRFull" });
         DefineDisplay("MENU_DISPLAY_AO", { "MO_OFF", "SAO", "GTAO" });
+        DefineDisplay("MENU_DISPLAY_RT_QUALITY", { "MO_LOW", "MO_MED", "MO_HIGH", "FF_ULTRA" });
         DefineDisplay("MENU_DISPLAY_AERIAL", { "MO_OFF", "MO_LOW", "MO_MED", "MO_HIGH" });
         DefineDisplay("MENU_DISPLAY_SSR_DEBUG", { "MO_OFF", "SSRDbgColour", "SSRDbgHits", "SSRDbgNormals", "SSRDbgHorizon", "SSRDbgSpecular", "SSRDbgGlass", "SSRDbgContact", "SSRDbgGI", "SSRDbgSkin", "SSRDbgGIHistory" });
         DefineDisplay("MENU_DISPLAY_FG_DEBUG", { "MO_OFF", "FGDbgMarker", "FGDbgGenerated", "FGDbgBoth" });
@@ -2405,13 +2469,10 @@ public:
             AddRow(category, "Antialiasing", "PREF_ANTIALIASING", 6, "MENU_DISPLAY_ANTIALIASING");
             // DLAA and FSR: the scene below the screen size, applied with a device reset
             AddRow(category, "UpscalerQuality", "PREF_UPSCALER_QUALITY", 5, "MENU_DISPLAY_UPSCALER_QUALITY");
-            AddRow(category, "EffectBudget", "PREF_EFFECT_BUDGET", 2, toggle);
             AddRow(category, "DynResolution", "PREF_DYNAMIC_RESOLUTION", 2, toggle);
-            AddRow(category, "UpscaleInputs", "PREF_UPSCALER_INPUTS", 2, toggle);
             // AMD frame generation, with DLAA or FSR and AMD's frame generation library
             AddRow(category, "FrameGeneration", "PREF_FRAME_GENERATION", 2, toggle);
             AddEmptyLine(category);
-            AddRow(category, "UnclampLighting", "PREF_UNCLAMPLIGHTING", 2, toggle);
             AddRow(category, "Tone Mapping", "PREF_TONEMAPPING", 2, toggle);
             AddRow(category, "AO", "PREF_SAO", 3, "MENU_DISPLAY_AO");
             AddRow(category, "Shadow Filter", "PREF_SHADOWFILTER", 3, "MENU_DISPLAY_SHADOWFILTER");
@@ -2427,7 +2488,6 @@ public:
             return aa && (aa->get() == AntialiasingText.eDLAA || aa->get() == AntialiasingText.eFSR);
         };
         SetRowCondition("PREF_UPSCALER_QUALITY", upscalerAntialiasing);
-        SetRowCondition("PREF_UPSCALER_INPUTS", upscalerAntialiasing);
         SetRowCondition("PREF_DYNAMIC_RESOLUTION", [this]() -> bool
         {
             static auto aa = GetRef("PREF_ANTIALIASING");
@@ -2436,7 +2496,7 @@ public:
         });
         SetRowCondition("PREF_FRAME_GENERATION", upscalerAntialiasing);
 
-        // Graphics: keep the common lighting and reflection switches on the first page.
+        // Lighting and ray tracing use the same compact layout in the pause and title menus.
         for (auto screen : { MenuScreen::Graphics, MenuScreen::TitleGraphics })
         {
             auto category = AddCategory(screen, "FF_LIGHTING", "MO_ANALYZER");
@@ -2444,66 +2504,28 @@ public:
                 continue;
             AddRow(category, "SSR", "PREF_SSR", 3, "MENU_DISPLAY_SSR_QUALITY");
             AddRow(category, "SSGI", "PREF_SSGI", 2, toggle);
-            AddRow(category, "SkinSSS", "PREF_SKIN_SSS", 2, toggle);
+            AddRow(category, "Contact Shadows", "PREF_CONTACTSHADOWS", 2, toggle);
             AddRow(category, "VolumetricLight", "PREF_VOLUMETRIC_LIGHT", 2, toggle);
-            AddRow(category, "CarMirrors", "PREF_CAR_MIRRORS", 2, toggle);
-            AddRow(category, "GGXLighting", "PREF_GGX_LIGHTING", 2, toggle);
-            AddEmptyLine(category);
-            auto environment = AddSubmenu(category, "FF_ENVIRONMENT", true);
-            AddRow(environment, "PbrSky", "PREF_PBR_SKY", 2, toggle);
-            AddRow(environment, "VolumeClouds", "PREF_VOLUMETRIC_CLOUDS", 2, toggle);
-            AddRow(environment, "AerialPersp", "PREF_AERIAL_PERSPECTIVE", 4, "MENU_DISPLAY_AERIAL");
-            AddRow(environment, "Volumetric Fog", "PREF_VOLUMETRICFOG", 2, toggle);
-            AddRow(environment, "Sun Shafts", "PREF_SUNSHAFTS", 2, toggle);
-            AddRow(environment, "SunFlare", "PREF_SUN_FLARE", 2, toggle);
-            AddRow(environment, "WetWeather", "PREF_WET_WEATHER", 2, toggle);
-            AddRow(environment, "CarRaindrops", "PREF_CAR_RAINDROPS", 2, toggle);
-            AddRow(environment, "ImprovedGrass", "PREF_GPU_GRASS", 2, toggle);
-
-            auto shadows = AddSubmenu(category, "FF_SHADOWS", true);
-            AddRow(shadows, "Contact Shadows", "PREF_CONTACTSHADOWS", 2, toggle);
-            AddRow(shadows, "VehBoxShadows", "PREF_VEHICLE_BOX_SHADOWS", 2, toggle);
-            AddRow(shadows, "PlayerMeshShad", "PREF_PLAYER_MESH_SHADOWS", 2, toggle);
-            // The number next to the slider is the reach in feet, 0 keeps the game's own
-            for (auto [label, preference] : { std::pair{ "FF_HREACH", "PREF_HEADLIGHT_REACH" }, std::pair{ "FF_LREACH", "PREF_LAMP_REACH" } })
-            {
-                auto id = GetPrefIDByName(preference);
-                if (id && valueTextHook)
-                    valueTexts[*id] = [this, id = *id] { auto step = std::clamp(Get(id), 0, 100); return step ? std::format(L"{} ft", step * 5) : std::wstring(CText::getText("MO_DEF")); };
-                AddRow(shadows, label, preference, 101, valueTextHook ? "MENU_DISPLAY_VALUE_SLIDERBAR" : slider);
-            }
+            AddRow(category, "FF_MATERIALS", "PREF_MATERIALS", 2, toggle);
+            AddRow(category, "VolumeClouds", "PREF_VOLUMETRIC_CLOUDS", 2, toggle);
+            AddRow(category, "PbrSky", "PREF_PBR_SKY", 2, toggle);
+            AddRow(category, "ImprovedGrass", "PREF_GPU_GRASS", 2, toggle);
+            AddRow(category, "FF_RAIN", "PREF_RAIN_EFFECTS", 2, toggle);
         }
 
-        // Graphics: ray-traced effects, followed by their performance settings.
         for (auto screen : { MenuScreen::Graphics, MenuScreen::TitleGraphics })
         {
             auto category = AddCategory(screen, "FF_RAYTRACING", "MO_ANALYZER");
             if (category == MenuScreen::Invalid)
                 continue;
             AddRow(category, "RTReflections", "PREF_RT_REFLECTIONS", 2, toggle);
-            AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
             AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
-            AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL_SHADOWS", 2, toggle);
-            AddRow(category, "RTReservoirs", "PREF_RT_RESTIR", 2, toggle);
-            AddRow(category, "RTProbes", "PREF_RT_PROBES", 2, toggle);
+            AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL", 2, toggle);
+            AddRow(category, "RTDiffuseGI", "PREF_RT_GI", 2, toggle);
+            AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
+            AddRow(category, "RTWater", "PREF_RT_WATER_FX", 2, toggle);
             AddRow(category, "RTFog", "PREF_RT_FOG", 2, toggle);
-            AddRow(category, "RTDiffuseGI", "PREF_RT_DIFFUSE_GI", 2, toggle);
-            AddRow(category, "RTEmissive", "PREF_RT_EMISSIVE", 2, toggle);
-            AddRow(category, "RTRoughRays", "PREF_RT_ROUGH_RAYS", 2, toggle);
-            AddEmptyLine(category);
-            auto water = AddSubmenu(category, "FF_RT_WATER", true);
-            AddRow(water, "RTWater", "PREF_RT_WATER", 2, toggle);
-            AddRow(water, "RTWaterShadow", "PREF_RT_WATER_SHADOW", 2, toggle);
-            AddRow(water, "RTWaterRefract", "PREF_RT_WATER_REFRACT", 2, toggle);
-            AddRow(water, "RTCaustics", "PREF_RT_CAUSTICS", 2, toggle);
-
-            auto performance = AddSubmenu(category, "FF_RT_PERF", true);
-            AddRow(performance, "RTTiles", "PREF_RT_TILES", 2, toggle);
-            AddRow(performance, "RTGlassCull", "PREF_RT_GLASSCULL", 2, toggle);
-            AddRow(performance, "RTAsyncBuild", "PREF_RT_ASYNCBUILD", 2, toggle);
-            AddRow(performance, "RTBudget", "PREF_RT_BUDGET", 2, toggle);
-            AddRow(performance, "RTFilter", "PREF_RT_FILTER", 2, toggle);
-            AddRow(performance, "RTAdaptive", "PREF_RT_ADAPTIVE", 2, toggle);
+            AddRow(category, "FF_RT_QUALITY", "PREF_RT_QUALITY", 4, "MENU_DISPLAY_RT_QUALITY");
         }
 
         // Graphics: a Textures category for the sharpness and filtering of surfaces (texturequality.ixx)

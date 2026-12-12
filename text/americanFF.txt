@@ -374,16 +374,16 @@ GGX Lighting
 Wet Weather
 
 [RTAO]
-RT Ambient Occlusion
+Ambient Occlusion
 
 [RTSunShadows]
-RT Sun Shadows
+Sun Shadows
 
 [RTLocalShadows]
-RT Local Shadows
+Local Shadows
 
 [RTWater]
-RT Water Reflections
+Water
 
 [RTWaterShadow]
 RT Water Shadows
@@ -398,13 +398,13 @@ RT Water Caustics
 DDGI probes
 
 [RTFog]
-RT volumetric fog
+Volumetric Fog
 
 [RTReservoirs]
 ReSTIR DI local shadows
 
 [RTDiffuseGI]
-RT Diffuse GI
+Global Illumination
 
 [RTEmissive]
 RT Emissive Lighting
@@ -455,7 +455,7 @@ Walls block headlights
 Volumetric Clouds
 
 [PbrSky]
-Physical Sky
+Improved Sky
 
 [AerialPersp]
 Aerial Perspective
@@ -532,17 +532,17 @@ Lighting
 [FF_RAYTRACING]
 Ray Tracing
 
-[FF_ENVIRONMENT]
-Environment...
+[FF_MATERIALS]
+Improved Materials
 
-[FF_SHADOWS]
-Shadows and range...
+[FF_RAIN]
+Rain Effects
 
-[FF_RT_WATER]
-Water...
+[FF_RT_QUALITY]
+Ray Tracing Quality
 
-[FF_RT_PERF]
-Performance...
+[FF_ULTRA]
+Ultra
 
 [FF_TEXTURES]
 Textures
@@ -629,7 +629,7 @@ Use ~PAD_LSTICK_ALL~ to move in the air. ~n~Press ~INPUT_MOUSE_LMB~ to activate 
 When airborne use ~PAD_LSTICK_ALL~ to move. In freefall press ~INPUT_MOUSE_LMB~ to activate parachute. ~n~Hold ~INPUT_VEH_CIN_CAM~ to view different cameras.
 
 [RTReflections]
-Ray-Traced Reflections
+Reflections
 
 [DUMMY_l11]
 Dummy label.
