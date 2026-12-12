@@ -8,6 +8,7 @@ export module ssrocclusion;
 import common;
 import comvars;
 import inireload;
+import postfxresources;
 
 // SSR Occlusion: the sun's and the ambient passes multiply the reflection by the G-buffer's occlusion, right for the
 // game's sky-only parabolic map, but where SSR found the scene the occluder is already in the reflection and it was
@@ -28,7 +29,7 @@ class SSROcclusion
         auto pDevice = rage::grcDevice::GetD3DDevice();
         if (!pDevice)
             return;
-        const float params[4] = { fStrength, 0.0f, 0.0f, 0.0f };
+        const float params[4] = { fStrength, PostFxResource::kSceneReflectionFloor, 0.0f, 0.0f };
         pDevice->SetPixelShaderConstantF(155, params, 1);
     }
 

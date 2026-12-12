@@ -316,7 +316,7 @@ uniform float fTemporalAnySurface; // 1 while accumulating indirect light, which
 uniform float fFallback;          // 0..1, strength of the fill from past what hid the ray (ScreenFallback), see SSRFallback_PS
 uniform float fNeighbourFill;     // 0..1, strength of the fill from the hits around a miss (NeighbourFill, SSRSpread_PS)
 uniform float fFillMinDistance;   // over fMaxDistance: hits nearer than this along their ray fill no misses (0: all do)
-uniform float fVehicleScale = 1.0; // SSRVehicleUnits / (10 x the game's c39.w) on car bodies, SkinIDTex their material IDs
+uniform float fVehicleScale = 1.0; // SSRVehicleUnits / (10 x the scene reflection scale) on car bodies, SkinIDTex their material IDs
 uniform float fSpreadRadius;      // pixels, how far SSRSpread_PS looks this step
 uniform float fContactBlend;      // GIContactTemporal_PS: share of last frame's contact shadows kept, 0 while there is none
 
@@ -1233,7 +1233,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // is that of dry asphalt, so the reflection is drawn brighter there.
     r.rgb *= 1.0 + (fWetGroundBoost - 1.0) * wetOnly;
     // Car bodies (material category 2: the ID less its 128 and 8 bits): deferred_lighting scales the reflection by
-    // 10 x c39.w for its dim parabolic map, which SSR's scene light does not need. With Vehicle Paint's gloss SSR
+    // 10 x max(c39.w, c155.y), which SSR's scene light does not need. With Vehicle Paint's gloss SSR
     // shows in full on clean paint, and at night lamp-lit poles and walls turned roofs white.
     [branch]
     if (fVehicleScale != 1.0)

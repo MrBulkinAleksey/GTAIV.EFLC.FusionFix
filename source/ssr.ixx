@@ -208,10 +208,10 @@ export void RenderScreenSpaceReflections()
     const bool hitDistances = R.SSRHitDistSurf[half] && R.SSRHitDistTex[half] && R.fSSRNeighbourFillMinDistance > 0.0f;
     effect->SetFloat(h.fFillMinDistance, hitDistances ? R.fSSRNeighbourFillMinDistance / (std::max)(R.fSSRMaxDistance, 0.01f) : 0.0f);
     // Car bodies: SSR's colour in the units of the game's parabolic map, see fSSRVehicleUnits (last frame's c39.w).
-    const bool vehicleUnits = R.fGameReflectionScale > 0.0f && R.mMaterialIdRT && R.mMaterialIdRT->mD3DTexture;
+    const bool vehicleUnits = R.mMaterialIdRT && R.mMaterialIdRT->mD3DTexture;
     if (vehicleUnits)
         effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT->mD3DTexture);
-    effect->SetFloat(h.fVehicleScale, vehicleUnits ? (std::min)(R.fSSRVehicleUnits / (10.0f * R.fGameReflectionScale), 1.0f) : 1.0f);
+    effect->SetFloat(h.fVehicleScale, vehicleUnits ? R.VehicleReflectionScale() : 1.0f);
     // Debug view 3 has SSRTrace_PS write where its rays hit in place of the hit, and SSR_PS pass it on.
     effect->SetFloat(h.fDebugMode, float(R.SSRDebugMode()));
 
@@ -238,7 +238,7 @@ export void RenderScreenSpaceReflections()
     const float wetScales[] = { R.wetMaskValid ? R.fWetPuddleReflection : 1.0f, R.wetMaskValid ? R.fWetFilmReflection : 1.0f };
     effect->SetFloatArray(h.wetReflectionScale, wetScales, 2);
     effect->SetTexture(h.WetMaskTex2D, R.wetMaskValid ? R.WetMaskTex : nullptr);
-    const bool rayClouds = rtOn && hasNormals && R.VolumetricCloudsOn() && R.bVolumetricCloudsReflections &&
+    const bool rayClouds = rtOn && R.fGameReflectionScale > 0.0f && hasNormals && R.VolumetricCloudsOn() && R.bVolumetricCloudsReflections &&
                            R.RayCloudTex && R.nRayCloudFrame == R.nRTReflectionFrame;
     effect->SetTexture(h.RayCloudTex2D, rayClouds ? R.RayCloudTex : nullptr);
     effect->SetFloat(h.fRayCloudBrightness, rayClouds ? R.fVolumetricCloudsReflectionBrightness : 0.0f);

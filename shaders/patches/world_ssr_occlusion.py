@@ -7,7 +7,7 @@
 # from; but where SSR found the scene in the reflection, the occluder is already in it, and the occlusion darkened it
 # twice: puddles along walls, car paint and shop windows in shaded streets reflected the street darker than it is.
 # Here the occlusion fades out by SSR's weight (r10.w): ao + (1 - ao) x weight x c155.x.
-# c155 (set as the lighting begins) = strength (0 = as the game), -, -, -. Def c192 (one; free there); r11.w free there.
+# c155 (set as the lighting begins) = strength (0 = as the game), scene reflection floor, -, -. Def c192 (one; free there); r11.w free there.
 #
 # Usage: world_ssr_occlusion.py <FusionShaders checkout with the other patches applied>
 # Commit that state first; the patch is the diff this script leaves (git diff).
@@ -50,7 +50,22 @@ def patch(path):
     i, m = target
     ao = m.group(3)
     lines[i] = f'{m.group(1)}mul {m.group(2)}, r11.w, {m.group(4)} // {TAG}: was {ao}\n'
+    if not re.match(r'\s*mul \S+, \S+, c39\.w\s*$', lines[i + 1]):
+        sys.exit(f'{path.name}: missing reflection scale')
+    del lines[i + 1]
     lines.insert(i, block(ao))
+    j = blend[0] - 5
+    source = re.match(r'\s*add r11.xyz, r10, -(r\d+)\s*$', lines[j])
+    if not source:
+        sys.exit(f'{path.name}: missing SSR blend')
+    sky = source.group(1)
+    lines[j] = f"""\
+      // --- {TAG}: only the sky map goes dark in tunnels
+      mul {sky}.xyz, {sky}, c39.w
+      mov r11.w, c39.w
+      max r11.w, r11.w, c155.y
+      mad r11.xyz, r10, r11.w, -{sky}
+"""
     last_def = max(j for j, l in enumerate(lines) if l.strip().startswith('def c'))
     lines.insert(last_def + 1, DEF)
     path.write_text(''.join(lines))
