@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 29;
+    constexpr uint32_t Version = 30;
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";
@@ -70,7 +70,8 @@ namespace UpscalerProtocol
         Failed,
     };
 
-    // Shared textures, the inputs at the render size (Width x Height), the output at OutputWidth x OutputHeight:
+    // Shared textures, the inputs at the render size (Width x Height, or MaxWidth x MaxHeight with dynamic resolution,
+    // of which each frame uses the top-left RenderWidth x RenderHeight), the output at OutputWidth x OutputHeight:
     // Color     DXGI_FORMAT_R16G16B16A16_FLOAT  HDR scene
     // Depth     DXGI_FORMAT_R32_FLOAT           standard [0, 1] depth
     // Motion    DXGI_FORMAT_R16G16_FLOAT        previous - current position in texture coordinates, no jitter
@@ -125,7 +126,7 @@ namespace UpscalerProtocol
 
     namespace ConfigureFlags
     {
-        constexpr uint32_t ReactiveMask = 1 << 0;   // Reactive is written every frame and used by FSR
+        constexpr uint32_t EnhancedInputs = 1 << 0; // refine motion and build FSR masks
         constexpr uint32_t Wine = 1 << 1;           // textures without the UAV flag, for opaque handles
         constexpr uint32_t GameFence = 1 << 2;      // the fence handles are the game's semaphores; cleared by the helper if it can't open them
         constexpr uint32_t FrameGeneration = 1 << 3; // FSR frame generation; cleared by the helper if it can't create it
@@ -137,6 +138,7 @@ namespace UpscalerProtocol
         constexpr uint32_t RayTracingSceneDebug = 1 << 9; // keep the scene active for logging without DXR reflections
         constexpr uint32_t RayTracingReflections = 1 << 10; // DXR reflections traced during Evaluate into RtReflection
         constexpr uint32_t RayTracingDiffuse = 1 << 11; // share the receiver albedo for indirect light
+        constexpr uint32_t DynamicResolution = 1u << 12;
         constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
     }
 
@@ -157,7 +159,7 @@ namespace UpscalerProtocol
         uint32_t DLSSAvailable;
         uint32_t FSRAvailable;
         uint32_t FrameGenerationAvailable;
-        uint32_t Reserved0;
+        uint32_t Prepared; // Evaluate response, FG preparation succeeded
         char Message[512];
 
         // Request
@@ -172,7 +174,15 @@ namespace UpscalerProtocol
         uint32_t Flags;               // ConfigureFlags, GameFence cleared by the helper when it falls back to the CPU
         uint32_t OutputWidth;         // upscaled size, Width x Height or larger
         uint32_t OutputHeight;
-        uint32_t Reserved;
+        uint32_t HasReactive; // per-frame, independent of context creation
+        // Dynamic resolution (ConfigureFlags::DynamicResolution, FSR): the shared inputs and the upscaler are made at
+        // MaxWidth x MaxHeight, and each frame is rendered at RenderWidth x RenderHeight (no larger), which Evaluate
+        // carries and the upscaler reads as the top-left part of the inputs. Without the flag the render size is
+        // Width x Height and these four are ignored.
+        uint32_t MaxWidth;
+        uint32_t MaxHeight;
+        uint32_t RenderWidth;         // Evaluate: this frame's render size
+        uint32_t RenderHeight;
 
         // Evaluate
         uint64_t WaitValue;           // signalled by the game when the inputs are ready
@@ -208,7 +218,7 @@ namespace UpscalerProtocol
         uint32_t SyncInterval;        // 0: no wait for the vertical blank, torn where the display allows it
         uint32_t PresentGenerate;     // the generated frame first
         float PresentDelay;           // of the frame time, from the generated frame to the rendered one
-        uint32_t Reserved2;
+        uint32_t GenerationAccepted; // Present accepted interpolation or a history reset
 
         // Response
         uint32_t ResponseSerial;
@@ -226,7 +236,7 @@ namespace UpscalerProtocol
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(sizeof(Shared) == 4136, "The layout must be identical in the x86 and x64 builds");
+    static_assert(sizeof(Shared) == 4152, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

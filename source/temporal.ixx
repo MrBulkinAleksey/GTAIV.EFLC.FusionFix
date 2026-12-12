@@ -232,6 +232,7 @@ public:
     static inline float fCameraCutDistance = 25.0f;
     static inline int32_t nDLSSPreset = 0;
     static inline float fFSRSharpness = 0.0f;
+    static inline float sharpnessByScale[3]{};
     static inline bool bReactiveMask = true;
     static inline float fReactiveScale = 2.0f;
     static inline float fReactiveMax = 0.75f;
@@ -381,7 +382,7 @@ public:
         HistoryFrame = 0;
     }
 
-    static void ReleaseResources()
+    static void ReleaseResources(bool resizing = false)
     {
         auto destroy = [](rage::grcRenderTargetPC*& rt)
         {
@@ -407,7 +408,7 @@ public:
         SteadyFrame = 0;
         ReleaseSceneTargets();
         HistoryFrame = 0;
-        UpscalerFrame = 0;
+        if (!resizing) UpscalerFrame = 0;
         OpaqueFrame = 0;
         // Declarations by address: one made after the reset at the address of a released one is another. Emptied on
         // the render thread, which reads them; the reset runs on the main thread
@@ -2225,13 +2226,21 @@ public:
         frame.Height = static_cast<uint32_t>(HistoryHeight);
         frame.OutputWidth = RenderScale::GetDisplayWidth();
         frame.OutputHeight = RenderScale::GetDisplayHeight();
+        // Dynamic resolution: the inputs are shared at the max render size, this frame at HistoryWidth/Height
+        static auto enhanced = FusionFixSettings.GetRef("PREF_UPSCALER_INPUTS");
+        frame.EnhancedInputs = enhanced && enhanced->get() != 0;
+        frame.DynamicResolution = backend == Upscaler::Backend::FSR && RenderScale::IsDynamic();
+        frame.MaxWidth = RenderScale::GetMaxRenderWidth();
+        frame.MaxHeight = RenderScale::GetMaxRenderHeight();
         frame.JitterX = CurrentCamera.JitterPixels[0];
         frame.JitterY = CurrentCamera.JitterPixels[1];
         frame.CameraNear = CurrentCamera.Near;
         frame.CameraFar = CurrentCamera.Far;
         frame.CameraFovY = CurrentCamera.FovY;
         frame.FrameTimeMs = std::clamp(frameTime, 1.0f, 200.0f);
-        frame.Sharpness = backend == Upscaler::Backend::FSR ? fFSRSharpness : 0.0f;
+        const float renderScale = RenderScale::GetScale();
+        const int profile = renderScale >= 0.62f ? 0 : (renderScale >= 0.54f ? 1 : 2);
+        frame.Sharpness = backend == Upscaler::Backend::FSR ? sharpnessByScale[profile] : 0.0f;
         frame.DLSSPreset = static_cast<uint32_t>(nDLSSPreset);
         frame.Reset = !(UpscalerFrame != 0 && UpscalerFrame + 1 == SceneFrame && PreviousCamera.Valid && !IsCameraCut());
 
@@ -2298,6 +2307,8 @@ public:
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
+            if (frame.EnhancedInputs)
+                rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::EnhancedInputs;
             if (rtTargets.FastChecker)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::FastChecker;
             if (rtTargets.Ssr)
@@ -2339,6 +2350,10 @@ public:
             Upscaler::SetRayTracingFrame(empty, 0.0f);
         }
 
+        static uint32_t previousEffects = 0;
+        const uint32_t effects = wantRt ? (rtTargets.FeatureFlags | RayTracingSceneProtocol::ReflectionFlags::Enabled) : 0;
+        if (effects != previousEffects) frame.Reset = true;
+        previousEffects = effects;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, true);
         bool evaluated = Upscaler::Evaluate(backend, frame);
@@ -2559,6 +2574,12 @@ public:
         fCameraCutDistance = std::max(iniReader.ReadFloat("ANTIALIASING", "CameraCutDistance", 25.0f), 1.0f);
         nDLSSPreset = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DLSSPreset", 0), 0, 15);
         fFSRSharpness = std::clamp(iniReader.ReadFloat("ANTIALIASING", "FSRSharpness", 0.0f), 0.0f, 1.0f);
+        const char* names[] = { "FSRSharpnessQuality", "FSRSharpnessBalanced", "FSRSharpnessPerformance" };
+        for (size_t i = 0; i < std::size(names); ++i)
+        {
+            const float value = iniReader.ReadFloat("ANTIALIASING", names[i], -1.0f);
+            sharpnessByScale[i] = value < 0.0f ? fFSRSharpness : std::clamp(value, 0.0f, 1.0f);
+        }
         fReactiveScale = std::clamp(iniReader.ReadFloat("ANTIALIASING", "ReactiveMaskScale", 2.0f), 0.0f, 64.0f);
         fReactiveMax = std::clamp(iniReader.ReadFloat("ANTIALIASING", "ReactiveMaskMaximum", 0.75f), 0.0f, 1.0f);
         bRainLayer = iniReader.ReadInteger("ANTIALIASING", "RainAfterAntialiasing", 1) != 0;
@@ -2918,6 +2939,13 @@ export namespace TemporalAA
 
     void CreateResources(uint32_t width, uint32_t height)
     {
+        Temporal::CreateResources(width, height);
+    }
+
+    // Dynamic resolution: the motion vectors, depth and history at the new render size, between frames
+    void ResizeResources(uint32_t width, uint32_t height)
+    {
+        Temporal::ReleaseResources(true);
         Temporal::CreateResources(width, height);
     }
 

@@ -1,0 +1,90 @@
+// Inputs are active top-left rectangles. Motion is previous minus current UV without jitter.
+cbuffer Sizes : register(b0)
+{
+    uint2 renderSize;
+    uint2 displaySize;
+    uint features;
+};
+Texture2D<float4> scene : register(t0);
+Texture2D<float> depth : register(t1);
+Texture2D<float2> velocity : register(t2);
+Texture2D<float> transparency : register(t3);
+Texture2D<float4> litScene : register(t4);
+Texture2D<float4> reflection : register(t5);
+Texture2D<float4> material : register(t6);
+RWTexture2D<float2> motionOut : register(u0);
+RWTexture2D<float> reactiveOut : register(u1);
+RWTexture2D<float> compositionOut : register(u2);
+RWTexture2D<float4> colorOut : register(u3);
+
+float Peak(float3 c) { return max(c.x, max(c.y, c.z)); }
+
+[numthreads(8,8,1)]
+void PrepareInputs(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= renderSize)) return;
+    const int2 p = int2(id.xy);
+    const int2 last = int2(renderSize) - 1;
+    const float z = depth[p];
+    float closest = z;
+    int2 source = p;
+    float alpha = (features & 1u) ? transparency[p] : 0.0;
+    float coverage = alpha;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 offset = int2(i & 1, i >> 1) * 2 - 1;
+        const int2 q = clamp(p + offset, int2(0,0), last);
+        const float candidate = depth[q];
+        if (candidate > 0.0 && candidate < closest)
+        {
+            source = q;
+            closest = candidate;
+        }
+        if (features & 1u) coverage = max(coverage, 0.5 * transparency[q]);
+    }
+    float2 mv = velocity[p];
+    // Dilate only at a depth edge with distinct foreground movement.
+    const float2 foreground = velocity[source];
+    if (z - closest > max(1e-6, (1.0 - z) * 0.04) && length((mv - foreground) * float2(renderSize)) > 0.5)
+        mv = foreground;
+    const float3 rgb = max(scene[p].rgb, 0.0);
+    float reactive = alpha;
+    if (features & 2u)
+    {
+        const float3 changed = abs(litScene[p].rgb - rgb);
+        reactive = max(reactive, saturate(Peak(changed) / (0.12 + Peak(rgb))));
+    }
+    if (features & 4u)
+    {
+        const float4 hit = reflection[p];
+        const float4 spec = material[p];
+        const float gloss = saturate(min(spec.r, spec.b) * spec.g * 2.0);
+        const float weight = hit.w * gloss;
+        const float disagreement = saturate(length((hit.xy - mv) * float2(renderSize)) / 6.0);
+        reactive = max(reactive, weight * disagreement);
+        coverage = max(coverage, weight * 0.5);
+        // Keep the receiver's vector dominant on mixed materials.
+        if (source.x == p.x && source.y == p.y && alpha < 0.1)
+            mv = lerp(mv, hit.xy, 0.35 * weight);
+    }
+    if (features & 1u)
+        reactive = max(reactive, saturate(Peak(rgb) - 1.0) * max(alpha, coverage * 0.5));
+    motionOut[p] = all(isfinite(mv)) ? clamp(mv, -1.0, 1.0) : 0.0;
+    reactiveOut[p] = saturate(reactive);
+    compositionOut[p] = saturate(coverage);
+}
+
+// A failed SDK dispatch must not expose the previous output to an already queued copy.
+[numthreads(8,8,1)]
+void SpatialFallback(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= displaySize)) return;
+    const float2 pos = (float2(id.xy) + 0.5) * float2(renderSize) / float2(displaySize) - 0.5;
+    const int2 last = int2(renderSize) - 1;
+    const int2 lo = int2(floor(pos));
+    const int2 a = max(lo, int2(0,0)), b = min(lo + 1, last);
+    const float2 f = frac(pos);
+    colorOut[id.xy] = lerp(lerp(scene[a], scene[int2(b.x,a.y)], f.x),
+                           lerp(scene[int2(a.x,b.y)], scene[b], f.x), f.y);
+}

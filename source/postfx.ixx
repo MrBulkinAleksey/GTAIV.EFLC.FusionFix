@@ -497,6 +497,12 @@ private:
         if (PostFxResources.HiZEffect)
             PostFxResources.HiZEffect->OnResetDevice();
 
+        CreateScreenSpaceTargets(width, height);
+        bDeviceLost = false;
+    }
+
+    static void CreateScreenSpaceTargets(int32_t width, int32_t height)
+    {
         for (auto i = 0; i < PostFxResources.nAmbientOcclusionMaxMipLevel; ++i)
             SAFE_RELEASE(PostFxResources.AOCamDepthSurf[i]);
         SAFE_RELEASE(PostFxResources.AOSurf);
@@ -683,7 +689,6 @@ private:
             R.AOBlurTex->mD3DTexture->GetSurfaceLevel(0, &R.AOBlurSurf);
         FusionLog::Write("PostFx", "Device", "reset %dx%d, scene %dx%d, thread %lu, AO targets %s", int(*rage::grcDevice::ms_nActiveWidth),
                          int(*rage::grcDevice::ms_nActiveHeight), int(width), int(height), GetCurrentThreadId(), R.AOCamDepthSurf[0] && R.AOSurf && R.AOBlurSurf ? "made" : "MISSING");
-        bDeviceLost = false;
     }
 
     static void Init()
@@ -845,6 +850,14 @@ private:
             if (SSRTrace::Active())
                 SSRTrace::Line("render scale: %s %s, target %s%s", what, SSRTrace::SurfaceName(depth).c_str(), SSRTrace::SurfaceName(target).c_str(),
                                flags ? (std::string(", flags ") + std::to_string(flags)).c_str() : "");
+        };
+        // Dynamic resolution: the scene's targets were resized between frames; the temporal resources follow them, and
+        // the G-buffer pointers are looked up again (the screen-space effects size themselves from the viewport)
+        RenderScale::OnDynamicResize = [](uint32_t width, uint32_t height)
+        {
+            CreateScreenSpaceTargets(width, height);
+            TemporalAA::ResizeResources(width, height);
+            RefreshGBufferTargets();
         };
 
         initialized = true;

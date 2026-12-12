@@ -106,6 +106,12 @@ Raggi solari
 [Antialiasing]
 Antialiasing
 
+[DynResolution]
+Dynamic Resolution
+
+[UpscaleInputs]
+Enhanced Motion and Masks
+
 [UpscalerQuality]
 Upscaling
 

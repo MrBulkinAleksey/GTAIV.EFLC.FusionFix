@@ -5,6 +5,7 @@ module;
 #include <cstdio>
 #include <cstdlib>
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <vector>
 
@@ -502,11 +503,25 @@ namespace
         PreviousSmall = std::move(now);
     }
 
-    void ReleaseTargets()
+    void ResetPacing()
     {
-        bPending = false;
-        bPendingGenerated = false;
-        bSkipPresent = false;
+        LastFrameEnd = {};
+        FrameMs = DrawsEma = 0.0;
+        TargetDraws[0] = TargetDraws[1] = 0.0;
+        DrawsThisFrame = 0;
+        bPending = bPendingGenerated = bSkipPresent = false;
+        bGeneratedTaken = bDeferredFlow = false;
+        Upscaler::ResetGenerationHistory();
+    }
+
+    std::atomic<bool> resetAfterDeviceLoss{ false };
+
+    void ReleaseTargets(bool deviceReset = false)
+    {
+        // Device reset can run on the main thread. The render thread owns interpolation history.
+        bPending = bPendingGenerated = bSkipPresent = false;
+        if (deviceReset) resetAfterDeviceLoss = true;
+        else ResetPacing();
         ReleaseGpuTiming();
         SAFE_RELEASE(SmallRT);
         SAFE_RELEASE(SmallMemory);
@@ -642,7 +657,10 @@ namespace
                 if (!Upscaler::TakeGenerated(GeneratedRT->mD3DTexture))
                 {
                     LogOnce(9, "A generated frame could not be taken from the helper: the rendered frame goes alone");
-                    return;
+                    GeneratedAt = PendingDue = Now();
+                    if (!bPending) return;
+                    bPending = false;
+                    generated = false;
                 }
             }
         }
@@ -936,11 +954,7 @@ namespace
         {
             Log("Frame generation: %s", mode == Mode::Off ? "off" : mode == Mode::ShowGenerated ? "showing the generated frames" : "on");
             // A fresh start for the pacing
-            LastFrameEnd.QuadPart = 0;
-            bPending = false;
-            bPendingGenerated = false;
-            bSkipPresent = false;
-            Upscaler::DropGenerated();
+            ResetPacing();
         }
     }
 
@@ -1090,6 +1104,7 @@ namespace
     void OnBeforePresent()
     {
         ++FrameNumber;
+        if (resetAfterDeviceLoss.exchange(false)) ResetPacing();
         UpdateMode();
         bool hudLess = bHudLessCaptured;
         bHudLessCaptured = false;
@@ -1104,11 +1119,12 @@ namespace
         // waiting frames, which were in the targets, with them
         if (rage::grcDevice::IsDeviceLost())
         {
-            bPending = bPendingGenerated = bSkipPresent = false;
+            ResetPacing();
             bGpuRecording = false;
-            Upscaler::DropGenerated();
             return;
         }
+        static bool wasHelper = false;
+        if (!wasHelper && IsHelperPresenting()) ResetPacing();
         // The helper presents the frames, and generates them: the game neither keeps nor presents any
         if (bHelperPresent && !bHelperPresentBroken)
         {
@@ -1123,11 +1139,17 @@ namespace
             bPresentedByHelper = PresentThroughHelper(device, generate, hudLess);
             if (bPresentedByHelper)
             {
+                wasHelper = true;
                 // Sharpened by the post processing as without the frame generation (DefersSharpening)
                 if (sharpen)
                     LogOnce(11, "The frame was left unsharpened for the frame generation while the helper presents it");
                 return;
             }
+        }
+        if (wasHelper)
+        {
+            ResetPacing();
+            wasHelper = false;
         }
         if (mode == Mode::Off)
         {
@@ -1143,6 +1165,8 @@ namespace
             auto frame = Ms(LastFrameEnd, now);
             if (frame > 0.0 && frame < 250.0)
                 FrameMs = FrameMs > 0.0 ? FrameMs + (frame - FrameMs) * 0.1 : frame;
+            else
+                ResetPacing();
         }
         LastFrameEnd = now;
 
@@ -1468,7 +1492,7 @@ public:
 
             FusionFix::onBeforeReset() += []()
             {
-                ReleaseTargets();
+                ReleaseTargets(true);
             };
         };
     }

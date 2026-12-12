@@ -295,11 +295,12 @@ namespace
         virtual void ReleaseImports() = 0;
         // Game textures -> shared textures, then the input fence reaches signalValue. Null inputs are skipped, a texture
         // given twice is copied from once into both. waitValue: of the present fence, the helper done with the textures
-        // before (the frame it presented); 0 for none.
-        virtual bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue = 0) = 0;
+        // before (the frame it presented); 0 for none. activeW/activeH: the render size of this frame's inputs, copied
+        // into the top-left of the (possibly larger) shared textures; 0 keeps the configured size.
+        virtual bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue = 0, uint32_t activeW = 0, uint32_t activeH = 0) = 0;
         // Once the output fence reaches waitValue: shared texture (Output or Generated) -> game texture. afterInputs: right after
         // SubmitInputs, with no D3D9 call in between, so the game's work has reached the queue already.
-        virtual bool SubmitOutput(IDirect3DTexture9* target, Protocol::Texture index, uint64_t waitValue, bool afterInputs) = 0;
+        virtual bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) = 0;
 
         // Size of a shared texture
         uint32_t Width(size_t index) const
@@ -580,12 +581,7 @@ namespace
             // Nothing may still be using the images: wait for the last submissions
             for (auto& s : slots)
             {
-                if (s.submitted)
-                {
-                    vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull);
-                    vk.vkResetFences(device, 1, &s.fence);
-                    s.submitted = false;
-                }
+                if (!Acquire(s)) return;
             }
             for (auto& image : images)
             {
@@ -806,18 +802,15 @@ namespace
             return true;
         }
 
-        Slot& NextSlot()
+        bool Acquire(Slot& s)
         {
-            slot = (slot + 1) % slots.size();
-            auto& s = slots[slot];
-            if (s.submitted)
-            {
-                Timing::Scope timed(Upscaler::TimingPart::CpuWait);
-                vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull);
-                vk.vkResetFences(device, 1, &s.fence);
-                s.submitted = false;
-            }
-            return s;
+            if (!s.submitted) return true;
+            Timing::Scope timed(Upscaler::TimingPart::CpuWait);
+            if (vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull) != VK_SUCCESS ||
+                vk.vkResetFences(device, 1, &s.fence) != VK_SUCCESS)
+                return false;
+            s.submitted = false;
+            return true;
         }
 
         bool Submit(VkCommandBuffer buffer, VkSemaphore waitSemaphore, uint64_t waitValue, VkSemaphore signalSemaphore, uint64_t signalValue, VkFence fence)
@@ -852,8 +845,15 @@ namespace
             return result == VK_SUCCESS;
         }
 
-        bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue) override
+        bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
         {
+            // This frame's render size: the inputs are copied into the top-left of the shared textures, which dynamic
+            // resolution makes larger. The size of the copies and the check of the game's textures below.
+            if (activeW && activeH)
+            {
+                width = activeW;
+                height = activeH;
+            }
             // Everything the game rendered so far must reach the queue first. Before the images are asked for, too: DXVK
             // can give a texture new storage (relocation), which only its command thread knows about.
             {
@@ -879,13 +879,14 @@ namespace
             }
             Timing::Add(Upscaler::TimingPart::Images, imagesStart);
 
-            auto& s = NextSlot();
-
+            slot = (slot + 1) % slots.size();
+            auto& s = slots[slot];
+            if (!Acquire(s)) return false;
             auto cmd = s.inputs;
-            vk.vkResetCommandBuffer(cmd, 0);
+            if (vk.vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return false;
             VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vk.vkBeginCommandBuffer(cmd, &begin);
+            if (vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
 
             VkImageMemoryBarrier before[TextureCount * 2];
             VkImageMemoryBarrier after[TextureCount * 2];
@@ -918,7 +919,7 @@ namespace
                 vk.vkCmdCopyImage(cmd, sources[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             }
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, barriers, after);
-            vk.vkEndCommandBuffer(cmd);
+            if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
 
             if (!WaitOnCpu())
             {
@@ -931,13 +932,11 @@ namespace
             // Wine: done before the helper is asked to read them
             if (!Submit(cmd, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, 0, s.fence))
                 return false;
-            Timing::Scope timed(Upscaler::TimingPart::CpuWait);
-            auto done = vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull) == VK_SUCCESS;
-            vk.vkResetFences(device, 1, &s.fence);
-            return done;
+            s.submitted = true;
+            return Acquire(s);
         }
 
-        bool SubmitOutput(IDirect3DTexture9* target, Protocol::Texture index, uint64_t waitValue, bool afterInputs) override
+        bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) override
         {
             // The target's current storage, as for the inputs. Right after them DXVK's command thread is idle and nothing
             // new was recorded: a second wait for it would only cost the render thread.
@@ -947,49 +946,54 @@ namespace
                 interop->FlushRenderingCommands();
             }
 
-            auto i = static_cast<size_t>(index);
-            GameImage destination;
-            auto imagesStart = Timing::Start();
-            bool found = images[i].image && GetGameImage(target, destination);
-            Timing::Add(Upscaler::TimingPart::Images, imagesStart);
-            if (!found || destination.format != Format(i) ||
-                destination.extent.width != Width(i) || destination.extent.height != Height(i))
+            GameImage targets[TextureCount]{};
             {
-                static uint32_t reported = 0;
-                if (Report(reported))
-                    Log("output: target %zu is format %d %ux%u, expected %d %ux%u", i, destination.format, destination.extent.width,
-                        destination.extent.height, Format(i), Width(i), Height(i));
-                return false;
+                Timing::Scope timed(Upscaler::TimingPart::Images);
+                for (size_t i = 0; i < TextureCount; ++i)
+                {
+                    if (!outputs[i]) continue;
+                    auto& dst = targets[i];
+                    if (!images[i].image || !GetGameImage(outputs[i], dst) || dst.format != Format(i) ||
+                        dst.extent.width != Width(i) || dst.extent.height != Height(i))
+                        outputs[i] = nullptr;
+                }
             }
-
-            // A slot of its own: the copy of the generated frame can come after the next frame's Evaluate
-            auto& s = NextSlot();
-            auto output = images[i].image;
+            if (!outputs[size_t(Protocol::Texture::Output)] && !outputs[size_t(Protocol::Texture::Generated)]) return false;
+            slot = (slot + 1) % slots.size();
+            auto& s = slots[slot];
+            if (!Acquire(s)) return false;
             auto cmd = s.output;
-            vk.vkResetCommandBuffer(cmd, 0);
             VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vk.vkBeginCommandBuffer(cmd, &begin);
-
-            VkImageMemoryBarrier before[2] =
+            if (vk.vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+                return false;
+            VkImageMemoryBarrier before[TextureCount * 2], after[TextureCount * 2];
+            uint32_t count = 0;
+            for (size_t i = 0; i < TextureCount; ++i)
             {
-                ImageBarrier(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily),
-                ImageBarrier(destination.image, destination.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
-            };
-            VkImageMemoryBarrier after[2] =
+                if (!outputs[i]) continue;
+                auto src = images[i].image;
+                auto& dst = targets[i];
+                before[count] = ImageBarrier(src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    0, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, queueFamily);
+                after[count++] = ImageBarrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily, VK_QUEUE_FAMILY_EXTERNAL);
+                before[count] = ImageBarrier(dst.image, dst.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                after[count++] = ImageBarrier(dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst.layout,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            }
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, count, before);
+            for (size_t i = 0; i < TextureCount; ++i)
             {
-                ImageBarrier(output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, 0, queueFamily, VK_QUEUE_FAMILY_EXTERNAL),
-                ImageBarrier(destination.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, destination.layout, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
-            };
-
-            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, before);
-            auto copy = FullCopy(Width(i), Height(i));
-            vk.vkCmdCopyImage(cmd, output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2, after);
-            vk.vkEndCommandBuffer(cmd);
-
-            // Wine: the helper answered Evaluate once the output was ready
-            if (!Submit(cmd, WaitOnCpu() ? VK_NULL_HANDLE : outputSemaphore, WaitOnCpu() ? 0 : waitValue, VK_NULL_HANDLE, 0, s.fence))
+                if (!outputs[i]) continue;
+                auto copy = FullCopy(Width(i), Height(i));
+                vk.vkCmdCopyImage(cmd, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    targets[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            }
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, count, after);
+            if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS ||
+                !Submit(cmd, WaitOnCpu() ? VK_NULL_HANDLE : outputSemaphore, WaitOnCpu() ? 0 : waitValue, VK_NULL_HANDLE, 0, s.fence))
                 return false;
             s.submitted = true;
             return true;
@@ -1063,6 +1067,7 @@ namespace
         {
             ID3D12CommandAllocator* allocator = nullptr;
             ID3D12GraphicsCommandList* list = nullptr;
+            IDirect3DQuery9* flush = nullptr;
             uint64_t value = 0;               // fence value the GPU is done with the slot at
         };
         std::array<Slot, 8> slots{};
@@ -1104,28 +1109,28 @@ namespace
             return event != nullptr;
         }
 
-        void WaitFor(uint64_t value)
+        bool WaitFor(uint64_t value)
         {
             Timing::Scope timed(Upscaler::TimingPart::CpuWait);
-            if (value && fence->GetCompletedValue() < value && SUCCEEDED(fence->SetEventOnCompletion(value, event)))
-                WaitForSingleObject(event, 2000);
+            if (value == UINT64_MAX) return false;
+            if (fence->GetCompletedValue() < value &&
+                (FAILED(fence->SetEventOnCompletion(value, event)) || WaitForSingleObject(event, 2000) != WAIT_OBJECT_0))
+                return false;
+            auto completed = fence->GetCompletedValue();
+            return completed != UINT64_MAX && completed >= value;
         }
 
-        Slot& NextSlot()
+        bool Acquire(Slot& s)
         {
-            slot = (slot + 1) % slots.size();
-            auto& s = slots[slot];
-            WaitFor(s.value);
-            s.allocator->Reset();
-            s.list->Reset(s.allocator, nullptr);
-            return s;
+            return WaitFor(s.value) && SUCCEEDED(s.allocator->Reset()) && SUCCEEDED(s.list->Reset(s.allocator, nullptr));
         }
 
         // Advances the fence after the work submitted so far: D3D9on12 waits for it before it uses a returned
         // resource again
         uint64_t SignalCopies()
         {
-            queue->Signal(fence, ++fenceValue);
+            if (fenceValue == UINT64_MAX || FAILED(queue->Signal(fence, ++fenceValue)))
+                fenceValue = UINT64_MAX;
             return fenceValue;
         }
 
@@ -1133,17 +1138,18 @@ namespace
         {
             ID3D12Fence* fences[] = { fence };
             UINT64 values[] = { fenceValue };
-            on12->ReturnUnderlyingResource(texture, 1, values, fences);
+            on12->ReturnUnderlyingResource(texture, fenceValue == UINT64_MAX ? 0u : 1u, values, fences);
             resource->Release();
             resource = nullptr;
         }
 
-        bool Matches(ID3D12Resource* gameResource, ID3D12Resource* shared)
+        // A game resource of the given size and format: the inputs are checked against this frame's render size, the
+        // shared texture they copy into being possibly larger (dynamic resolution)
+        bool MatchesSize(ID3D12Resource* resource, uint32_t w, uint32_t h, DXGI_FORMAT format)
         {
-            auto a = gameResource->GetDesc();
-            auto b = shared->GetDesc();
-            return a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && a.Width == b.Width && a.Height == b.Height &&
-                TypelessFormat(a.Format) == TypelessFormat(b.Format);
+            auto d = resource->GetDesc();
+            return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == w && d.Height == h &&
+                TypelessFormat(d.Format) == TypelessFormat(format);
         }
 
         void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* source)
@@ -1156,9 +1162,10 @@ namespace
             from.pResource = source;
             from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             from.SubresourceIndex = 0;
-            // Matches() made sure both have the source's size
+            // The shared side may be larger than the current active rectangle.
             auto desc = source->GetDesc();
-            D3D12_BOX box{ 0, 0, 0, static_cast<UINT>(desc.Width), desc.Height, 1 };
+            auto dst = destination->GetDesc();
+            D3D12_BOX box{ 0, 0, 0, static_cast<UINT>((std::min)(desc.Width, dst.Width)), (std::min)(desc.Height, dst.Height), 1 };
             list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
         }
 
@@ -1171,12 +1178,15 @@ namespace
 
         bool CopiesComplete() override
         {
-            return !fenceValue || fence->GetCompletedValue() >= fenceValue;
+            auto done = fence->GetCompletedValue();
+            return done != UINT64_MAX && done >= fenceValue;
         }
 
         void ReleaseImports() override
         {
-            WaitFor(fenceValue);
+            if (!WaitFor(fenceValue)) return;
+            for (auto& s : slots)
+                if (s.flush) { s.flush->Release(); s.flush = nullptr; }
             for (auto& image : images)
             {
                 if (image)
@@ -1229,18 +1239,26 @@ namespace
             return true;
         }
 
-        bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue) override
+        bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
         {
+            // This frame's render size, copied into the top-left of the (possibly larger) shared textures
+            if (activeW && activeH)
+            {
+                width = activeW;
+                height = activeH;
+            }
+            slot = (slot + 1) % slots.size();
+            auto& s = slots[slot];
+            if (!Acquire(s)) return false;
             // D3D9on12 records into command lists of its own, which have to reach the GPU before this queue can
             // wait for them. An event query is the D3D9 way to submit them.
             {
                 Timing::Scope timed(Upscaler::TimingPart::Flush);
-                IDirect3DQuery9* query = nullptr;
-                if (SUCCEEDED(device9->CreateQuery(D3DQUERYTYPE_EVENT, &query)) && query)
+                if ((!s.flush && FAILED(device9->CreateQuery(D3DQUERYTYPE_EVENT, &s.flush))) || !s.flush ||
+                    FAILED(s.flush->Issue(D3DISSUE_END)) || FAILED(s.flush->GetData(nullptr, 0, D3DGETDATA_FLUSH)))
                 {
-                    query->Issue(D3DISSUE_END);
-                    query->GetData(nullptr, 0, D3DGETDATA_FLUSH);
-                    query->Release();
+                    s.list->Close();
+                    return false;
                 }
             }
 
@@ -1261,13 +1279,12 @@ namespace
                     ok = SUCCEEDED(on12->UnwrapUnderlyingResource(inputs[i], queue, IID_PPV_ARGS(&sources[i]))) && sources[i];
                     unwrapped[i] = ok;
                 }
-                ok = ok && images[i] && Matches(sources[i], images[i]);
+                ok = ok && images[i] && MatchesSize(sources[i], Width(i), Height(i), images[i]->GetDesc().Format);
             }
             Timing::Add(Upscaler::TimingPart::Images, imagesStart);
 
             if (ok)
             {
-                auto& s = NextSlot();
                 D3D12_RESOURCE_BARRIER before[TextureCount * 2];
                 D3D12_RESOURCE_BARRIER after[TextureCount * 2];
                 UINT barriers = 0;
@@ -1292,69 +1309,76 @@ namespace
 
                 if (ok)
                 {
-                    if (waitValue && presentFence)
-                        queue->Wait(presentFence, waitValue);
+                    if (waitValue && (!presentFence || FAILED(queue->Wait(presentFence, waitValue)))) ok = false;
+                }
+                if (ok)
+                {
                     ID3D12CommandList* lists[] = { s.list };
                     queue->ExecuteCommandLists(1, lists);
-                    queue->Signal(inputFence, signalValue);
+                    ok = SUCCEEDED(queue->Signal(inputFence, signalValue));
                 }
                 s.value = SignalCopies();
             }
             else
             {
-                SignalCopies();
+                s.list->Close();
+                s.value = SignalCopies();
             }
 
             for (size_t i = 0; i < TextureCount; ++i)
                 if (unwrapped[i])
                     Return(inputs[i], sources[i]);
-            return ok;
+            return ok && s.value != UINT64_MAX;
         }
 
-        bool SubmitOutput(IDirect3DTexture9* target, Protocol::Texture index, uint64_t waitValue, bool afterInputs) override
+        bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) override
         {
-            auto source = images[static_cast<size_t>(index)];
-            ID3D12Resource* destination = nullptr;
-            auto imagesStart = Timing::Start();
-            bool unwrapped = source && SUCCEEDED(on12->UnwrapUnderlyingResource(target, queue, IID_PPV_ARGS(&destination))) && destination;
-            Timing::Add(Upscaler::TimingPart::Images, imagesStart);
-            if (!unwrapped)
-                return false;
-
-            bool ok = Matches(destination, source);
+            slot = (slot + 1) % slots.size();
+            auto& s = slots[slot];
+            if (!Acquire(s)) return false;
+            ID3D12Resource* destinations[TextureCount]{};
+            D3D12_RESOURCE_BARRIER before[TextureCount * 2], after[TextureCount * 2];
+            UINT count = 0;
+            for (size_t i = 0; i < TextureCount; ++i)
+            {
+                if (!outputs[i]) continue;
+                auto src = images[i];
+                auto& dst = destinations[i];
+                if (!src || FAILED(on12->UnwrapUnderlyingResource(outputs[i], queue, IID_PPV_ARGS(&dst))) || !dst)
+                {
+                    outputs[i] = nullptr;
+                    continue;
+                }
+                if (!MatchesSize(dst, Width(i), Height(i), src->GetDesc().Format)) continue;
+                before[count] = Transition(src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                after[count++] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                before[count] = Transition(dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                after[count++] = Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            }
+            if (count) s.list->ResourceBarrier(count, before);
+            bool copied[TextureCount]{};
+            for (size_t i = 0; i < TextureCount; ++i)
+            {
+                auto dst = destinations[i];
+                if (!dst || !MatchesSize(dst, Width(i), Height(i), images[i]->GetDesc().Format)) continue;
+                Copy(s.list, dst, images[i]);
+                copied[i] = true;
+            }
+            if (count) s.list->ResourceBarrier(count, after);
+            bool ok = SUCCEEDED(s.list->Close()) && (copied[size_t(Protocol::Texture::Output)] ||
+                copied[size_t(Protocol::Texture::Generated)]) && SUCCEEDED(queue->Wait(outputFence, waitValue));
             if (ok)
             {
-                auto& s = NextSlot();
-                D3D12_RESOURCE_BARRIER before[2] =
-                {
-                    Transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    Transition(destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-                };
-                D3D12_RESOURCE_BARRIER after[2] =
-                {
-                    Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
-                    Transition(destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
-                };
-                s.list->ResourceBarrier(2, before);
-                Copy(s.list, destination, source);
-                s.list->ResourceBarrier(2, after);
-                ok = SUCCEEDED(s.list->Close());
-
-                if (ok)
-                {
-                    queue->Wait(outputFence, waitValue);
-                    ID3D12CommandList* lists[] = { s.list };
-                    queue->ExecuteCommandLists(1, lists);
-                }
-                s.value = SignalCopies();
+                ID3D12CommandList* lists[] = { s.list };
+                queue->ExecuteCommandLists(1, lists);
             }
-            else
+            s.value = SignalCopies();
+            for (size_t i = 0; i < TextureCount; ++i)
             {
-                SignalCopies();
+                if (destinations[i]) Return(outputs[i], destinations[i]);
+                if (!copied[i]) outputs[i] = nullptr;
             }
-
-            Return(target, destination);
-            return ok;
+            return ok && s.value != UINT64_MAX;
         }
     };
 
@@ -1530,17 +1554,19 @@ namespace
     std::atomic<bool> debugRayTracingScene = false;
 
     uint32_t configuredBackend = 0;
-    uint32_t configuredWidth = 0;
-    uint32_t configuredHeight = 0;
+    uint32_t configuredMaxWidth = 0;
+    uint32_t configuredMaxHeight = 0;
     uint32_t configuredOutputWidth = 0;
     uint32_t configuredOutputHeight = 0;
     uint32_t configuredPreset = 0;
     uint32_t configuredFlags = 0;
+    HWND configuredWindow = nullptr;
+    bool suppressRt = false;
+    bool lastPrepared = false;
     bool rtGlassCopySubmitted = false;
     bool rtCopySubmitted = false;
     bool configureFailed = false;
-    // A timeout leaves the upscaler on temporal AA until this retry. A new configuration also brings new fences,
-    // which a late signal of the helper can't take back down past the one signalled from the CPU.
+    // A failed request falls back until the next configuration attempt.
     uint64_t retryConfigureAt = 0;
     uint32_t configureRetries = 0;
     uint64_t configureStart = 0;
@@ -1551,11 +1577,11 @@ namespace
     // Wine without the game's semaphores: the helper answers once its GPU work is done, which it waits up to 2 s for
     constexpr DWORD CpuSyncTimeout = 2500;
     uint64_t fenceValue = 0;
-    uint64_t pendingOutputValue = 0;   // signalled by the helper for the request posted last
     Protocol::Command pendingCommand = Protocol::Command::None;
 
     // Frame generation: FrameId of the frames the helper prepared, Generate is asked once for the last one
-    bool generationFailed = false;     // until the next configuration
+    bool generationFailed = false;
+    uint64_t generationRetryAt = 0;
     uint64_t frameId = 0;
     uint64_t preparedFrameId = 0;      // 0: this frame was not prepared
     uint64_t generatedFrameId = 0;
@@ -1673,14 +1699,31 @@ namespace
         }
     }
 
+    void RetryGeneration()
+    {
+        generationFailed = true;
+        generationRetryAt = GetTickCount64() + 2000;
+        generatedFrameId = generatedValue = 0;
+        lastPrepared = false;
+    }
+
     void EvaluationSucceeded()
     {
+        lastPrepared = helper.shared->Prepared != 0;
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
         if ((configureRetries || restarts) && ++successfulEvaluations >= 60)
         {
             restarts = configureRetries = 0;
             successfulEvaluations = 0;
         }
+    }
+
+    void CommandSucceeded()
+    {
+        if (pendingCommand == Protocol::Command::Evaluate)
+            EvaluationSucceeded();
+        else if (pendingCommand == Protocol::Command::Present && helper.shared->PresentGenerate && !helper.shared->GenerationAccepted)
+            RetryGeneration();
     }
 
     // The request posted last without waiting is answered before anything else is written. The answer came long
@@ -1696,8 +1739,7 @@ namespace
         auto answer = helper.Collect(500);
         if (answer == HelperProcess::Answer::Ok)
         {
-            if (pendingCommand == Protocol::Command::Evaluate)
-                EvaluationSucceeded();
+            CommandSucceeded();
             return true;
         }
 
@@ -1705,9 +1747,7 @@ namespace
         bool exited = WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0;
         if (Report(reported))
             Log("%s %s%s", CommandName(pendingCommand), answer == HelperProcess::Answer::None ? "got no answer" : "failed", exited ? ", the helper exited" : "");
-        // The copy of the output waits on the GPU for a value nobody will signal now
-        if (answer == HelperProcess::Answer::None)
-            bridge->SignalFromCpu(pendingOutputValue);
+        // A slow producer can still write the output. Only Lost() may release its waits after exit.
         if (exited)
         {
             Lost();
@@ -1715,20 +1755,36 @@ namespace
         }
         if (answer == HelperProcess::Answer::None)
         {
-            draining = true;
-            ScheduleRetry();
-            return false;
+            // The render thread itself can block behind an outstanding output copy, so do not
+            // depend on a later frame to retire a producer that never responds.
+            auto late = helper.Collect(2000);
+            if (late == HelperProcess::Answer::None)
+            {
+                if (WaitForSingleObject(helper.process, 0) != WAIT_OBJECT_0)
+                    TerminateProcess(helper.process, ERROR_TIMEOUT);
+                state = State::Retiring;
+                if (WaitForSingleObject(helper.process, 2000) == WAIT_OBJECT_0) Lost();
+                return false;
+            }
+            if (late == HelperProcess::Answer::Ok)
+            {
+                CommandSucceeded();
+                return true;
+            }
         }
         successfulEvaluations = 0;
         // A failed Generate leaves the upscaler working, a failed Hide too
         if (pendingCommand == Protocol::Command::Hide)
             ;
         else if (pendingCommand == Protocol::Command::Generate)
-            generationFailed = true;
+            RetryGeneration();
         else if (pendingCommand == Protocol::Command::Present)
             presentFailed = true;
         else
-            configureFailed = true;
+        {
+            ScheduleRetry();
+            return false;
+        }
         return true;
     }
 
@@ -1767,7 +1823,11 @@ namespace
         auto& shared = *helper.shared;
         if (answer != HelperProcess::Answer::Ok)
         {
+            // OpenGameFence consumed the helper-owned handles before any Configure failure.
+            CloseSharedHandles(shared);
+            if (configuredFlags & Protocol::ConfigureFlags::RayTracingReflections) suppressRt = true;
             Log("Configure failed: %s", shared.Message);
+            ScheduleRetry();
             return;
         }
         const auto flags = configuredFlags;
@@ -1781,14 +1841,16 @@ namespace
             Log("The helper could not set up its presentation, the game presents");
         else if ((flags & Protocol::ConfigureFlags::AmdPacing) && !(shared.Flags & Protocol::ConfigureFlags::AmdPacing))
             Log("AMD's frame generation swap chain could not be set up: the helper paces the frames itself");
-        if (!bridge->Import(shared, configuredWidth, configuredHeight, outputWidth, outputHeight))
+        if (!bridge->Import(shared, configuredMaxWidth, configuredMaxHeight, outputWidth, outputHeight))
         {
-            Log("Configure %ux%u -> %ux%u: the shared resources could not be imported", configuredWidth, configuredHeight, outputWidth, outputHeight);
+            if (flags & Protocol::ConfigureFlags::RayTracingReflections) suppressRt = true;
+            Log("Configure %ux%u -> %ux%u: the shared resources could not be imported", configuredMaxWidth, configuredMaxHeight, outputWidth, outputHeight);
+            ScheduleRetry();
             return;
         }
         if (shared.Flags & Protocol::ConfigureFlags::HelperPresent)
             presentWindow = reinterpret_cast<HWND>(shared.ChildWindow);
-        Log("Configured %ux%u -> %ux%u in %llu ms: %s", configuredWidth, configuredHeight, outputWidth, outputHeight,
+        Log("Configured %ux%u -> %ux%u in %llu ms: %s", configuredMaxWidth, configuredMaxHeight, outputWidth, outputHeight,
             GetTickCount64() - configureStart, shared.Message);
 
         configureFailed = false;
@@ -1797,11 +1859,10 @@ namespace
         fenceValue = 0;
     }
 
-    void Post(Protocol::Command command, uint64_t outputValue)
+    void Post(Protocol::Command command)
     {
         helper.Post(command);
         pendingCommand = command;
-        pendingOutputValue = outputValue;
     }
 }
 
@@ -1837,6 +1898,12 @@ export namespace Upscaler
         uint32_t Height = 0;
         uint32_t OutputWidth = 0;     // size of Output, 0 for the render size
         uint32_t OutputHeight = 0;
+        // Dynamic resolution (FSR): the inputs are shared at MaxWidth x MaxHeight and this frame renders at
+        // Width x Height (no larger), the helper's context kept across sizes. 0 max = the render size.
+        bool EnhancedInputs = false;
+        bool DynamicResolution = false;
+        uint32_t MaxWidth = 0;
+        uint32_t MaxHeight = 0;
         float JitterX = 0.0f;
         float JitterY = 0.0f;
         float CameraNear = 0.1f;
@@ -1972,15 +2039,17 @@ export namespace Upscaler
             return false;
 
         auto backendId = static_cast<uint32_t>(backend);
-        auto flags = frame.Reactive ? Protocol::ConfigureFlags::ReactiveMask : 0u;
+        uint32_t flags = frame.EnhancedInputs ? Protocol::ConfigureFlags::EnhancedInputs : 0u;
+        if (frame.DynamicResolution && backend == Backend::FSR)
+            flags |= Protocol::ConfigureFlags::DynamicResolution;
         const auto publishScene = publishRayTracingScene.load();
         const bool wantRtReflections = publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
         if (publishScene && debugRayTracingScene.load())
             flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
-        if (wantRtReflections)
-            flags |= Protocol::ConfigureFlags::RayTracingReflections;
-        if (wantRtReflections && frame.RtDiffuse)
-            flags |= Protocol::ConfigureFlags::RayTracingDiffuse;
+        if (!wantRtReflections || configuredBackend != backendId || frame.Width > configuredMaxWidth || frame.Height > configuredMaxHeight)
+            suppressRt = false;
+        if (wantRtReflections && !suppressRt)
+            flags |= Protocol::ConfigureFlags::RayTracingReflections | Protocol::ConfigureFlags::RayTracingDiffuse;
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move
@@ -1994,14 +2063,19 @@ export namespace Upscaler
                 (frame.AmdPacing && (flags & Protocol::ConfigureFlags::FrameGeneration) ? Protocol::ConfigureFlags::AmdPacing : 0u);
         auto outputWidth = frame.OutputWidth ? frame.OutputWidth : frame.Width;
         auto outputHeight = frame.OutputHeight ? frame.OutputHeight : frame.Height;
+        // The size the shared inputs are made at: the render size, or the largest one with dynamic resolution. Only a
+        // change of it (or the backend, output, preset, flags) configures again; the render size itself varies per frame.
+        auto maxWidth = (flags & Protocol::ConfigureFlags::DynamicResolution) && frame.MaxWidth >= frame.Width ? frame.MaxWidth : frame.Width;
+        auto maxHeight = (flags & Protocol::ConfigureFlags::DynamicResolution) && frame.MaxHeight >= frame.Height ? frame.MaxHeight : frame.Height;
         if (retryConfigureAt && GetTickCount64() >= retryConfigureAt)
         {
             retryConfigureAt = 0;
             configuredBackend = 0;
         }
-        bool reconfigure = configuredBackend != backendId || configuredWidth != frame.Width || configuredHeight != frame.Height ||
+        bool reconfigure = configuredBackend != backendId || configuredMaxWidth != maxWidth || configuredMaxHeight != maxHeight ||
             configuredOutputWidth != outputWidth || configuredOutputHeight != outputHeight ||
-            configuredPreset != frame.DLSSPreset || configuredFlags != flags;
+            (backend == Backend::DLSS && configuredPreset != frame.DLSSPreset) || configuredFlags != flags ||
+            ((flags & Protocol::ConfigureFlags::HelperPresent) && configuredWindow != frame.PresentWindow);
         if (reconfigure)
         {
             // Leave this frame to temporal AA while the previous queue submissions finish.
@@ -2017,18 +2091,24 @@ export namespace Upscaler
             presentFailed = false;
             presentedValue = 0;
             configuredBackend = backendId;
-            configuredWidth = frame.Width;
-            configuredHeight = frame.Height;
+            configuredMaxWidth = maxWidth;
+            configuredMaxHeight = maxHeight;
             configuredOutputWidth = outputWidth;
             configuredOutputHeight = outputHeight;
             configuredPreset = frame.DLSSPreset;
             configuredFlags = flags;
+            configuredWindow = frame.PresentWindow;
+            generatedFrameId = 0;
+            lastPrepared = false;
             configureFailed = true;
 
             auto& shared = *helper.shared;
+            for (auto& handle : shared.TextureHandles) handle = 0;
             shared.ConfigureBackend = static_cast<Protocol::Backend>(backendId);
             shared.Width = frame.Width;
             shared.Height = frame.Height;
+            shared.MaxWidth = maxWidth;
+            shared.MaxHeight = maxHeight;
             shared.OutputWidth = outputWidth;
             shared.OutputHeight = outputHeight;
             shared.DLSSPreset = frame.DLSSPreset;
@@ -2046,7 +2126,7 @@ export namespace Upscaler
         }
         else if (configureFailed)
         {
-            // A failed configuration is not retried every frame, only when something changes
+            // Wait for the retry deadline or a change of configuration.
             return false;
         }
 
@@ -2060,7 +2140,8 @@ export namespace Upscaler
         inputs[static_cast<size_t>(Protocol::Texture::Depth)] = frame.Depth;
         inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
         inputs[static_cast<size_t>(Protocol::Texture::Reactive)] = frame.Reactive;
-        if (wantRtReflections)
+        const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
+        if (rtActive)
         {
             inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtDiffuse)])
@@ -2070,19 +2151,24 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
-        if (!bridge->SubmitInputs(inputs, inputValue))
+        if (!bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height))
         {
-            // Nothing was submitted, the helper was not asked for this frame. Retried when the mode or size changes.
+            if (rtActive) suppressRt = true;
             static uint32_t reported = 0;
             if (Report(reported))
-                Log("The inputs could not be submitted");
-            configureFailed = true;
+                Log("The inputs could not be submitted%s", rtActive ? ", retrying without DXR" : "");
+            ScheduleRetry();
             return false;
         }
 
         auto& shared = *helper.shared;
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
+        shared.HasReactive = frame.Reactive != nullptr;
+        shared.Prepared = 0;
+        lastPrepared = false;
+        shared.RenderWidth = frame.Width;
+        shared.RenderHeight = frame.Height;
         shared.JitterX = frame.JitterX;
         shared.JitterY = frame.JitterY;
         shared.MotionScaleX = static_cast<float>(frame.Width);
@@ -2110,6 +2196,8 @@ export namespace Upscaler
                 frameId, publishStart - prepareInputsStart, GetTickCount64() - publishStart);
 
         // The helper prepares the frame generation with this frame
+        if (generationFailed && GetTickCount64() >= generationRetryAt)
+            generationFailed = false;
         bool prepared = bridge->frameGeneration && !generationFailed;
         auto prepare = [&]()
         {
@@ -2122,14 +2210,18 @@ export namespace Upscaler
         const auto copyOutputs = [&]()
         {
             const auto start = logDxrEvaluate ? GetTickCount64() : 0;
-            if (wantRtReflections)
+            Textures outputs{};
+            using T = Protocol::Texture;
+            outputs[size_t(T::Output)] = frame.Output;
+            if (rtActive)
             {
-                rtCopySubmitted = bridge->SubmitOutput(frame.RtReflection, Protocol::Texture::RtReflection, outputValue, true);
-                if (frame.RtGlassReflection && shared.TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassReflection)] &&
-                    bridge->SubmitOutput(frame.RtGlassReflection, Protocol::Texture::RtGlassReflection, outputValue, true))
-                    rtGlassCopySubmitted = true;
+                outputs[size_t(T::RtReflection)] = frame.RtReflection;
+                if (shared.TextureSizes[size_t(T::RtGlassReflection)])
+                    outputs[size_t(T::RtGlassReflection)] = frame.RtGlassReflection;
             }
-            const bool submitted = bridge->SubmitOutput(frame.Output, Protocol::Texture::Output, outputValue, true);
+            const bool submitted = bridge->SubmitOutputs(outputs, outputValue, true);
+            rtCopySubmitted = submitted && outputs[size_t(T::RtReflection)];
+            rtGlassCopySubmitted = submitted && outputs[size_t(T::RtGlassReflection)];
             if (logDxrEvaluate)
                 Log("DXR first Evaluate frame %llu: submit output copies %llu ms%s", frameId, GetTickCount64() - start,
                     submitted ? "" : " (failed)");
@@ -2140,9 +2232,10 @@ export namespace Upscaler
         // next time
         if (!bridge->WaitOnCpu())
         {
-            Post(Protocol::Command::Evaluate, outputValue);
+            Post(Protocol::Command::Evaluate);
+            if (!copyOutputs()) { ScheduleRetry(); return false; }
             prepare();
-            return copyOutputs();
+            return true;
         }
 
         // On the CPU: the helper answers once its GPU work, which signals outputValue, has finished; it waits up to
@@ -2169,8 +2262,9 @@ export namespace Upscaler
         }
 
         EvaluationSucceeded();
-        prepare();
-        return copyOutputs();
+        if (!copyOutputs()) { ScheduleRetry(); return false; }
+        if (lastPrepared) prepare();
+        return true;
     }
 
     // The queued copy and the forward draw are ordered on the GPU. The shader checks the copied frame stamp.
@@ -2184,7 +2278,7 @@ export namespace Upscaler
     // The frame generation is set up and prepared with this frame's Evaluate
     bool IsFrameGenerationReady()
     {
-        return state == State::Ready && preparedFrameId != 0 && bridge && bridge->frameGeneration && !generationFailed;
+        return state == State::Ready && !configureFailed && preparedFrameId != 0 && bridge && bridge->frameGeneration && !generationFailed;
     }
 
     // The last generated frame has nothing of the previous one: not worth showing
@@ -2217,7 +2311,7 @@ export namespace Upscaler
         auto id = preparedFrameId;
         preparedFrameId = 0;
 
-        if (!CollectPending() || generationFailed)
+        if (!CollectPending() || generationFailed || !lastPrepared || configureFailed)
             return false;
 
         auto inputValue = ++fenceValue;
@@ -2232,7 +2326,7 @@ export namespace Upscaler
             static uint32_t reported = 0;
             if (Report(reported))
                 Log("The frame for the frame generation could not be submitted");
-            generationFailed = true;
+            RetryGeneration();
             return false;
         }
 
@@ -2242,13 +2336,13 @@ export namespace Upscaler
         shared.FrameId = id;
         shared.MaxLuminance = maxLuminance;
         // The frame before this one was not generated from: there is nothing to interpolate from
-        shared.GenerateReset = preparedReset || generatedFrameId + 1 != id ? 1 : 0;
+        shared.GenerateReset = !generatedFrameId || preparedReset || generatedFrameId + 1 != id ? 1 : 0;
         generatedReset = shared.GenerateReset != 0;
         generatedFrameId = id;
 
         if (!bridge->WaitOnCpu())
         {
-            Post(Protocol::Command::Generate, outputValue);
+            Post(Protocol::Command::Generate);
             generatedValue = outputValue;
             return true;
         }
@@ -2272,7 +2366,7 @@ export namespace Upscaler
                 ScheduleRetry();
             }
             else
-                generationFailed = true;
+                RetryGeneration();
             return false;
         }
         generatedValue = outputValue;
@@ -2291,10 +2385,18 @@ export namespace Upscaler
         // The helper answered long ago; a failed Generate leaves nothing to take
         if (!CollectPending() || generationFailed)
             return false;
-        return bridge->SubmitOutput(generated, Protocol::Texture::Generated, value, afterPost);
+        Textures outputs{};
+        outputs[size_t(Protocol::Texture::Generated)] = generated;
+        return bridge->SubmitOutputs(outputs, value, afterPost);
     }
 
     // The frame PostGenerate posted won't be taken
+    void ResetGenerationHistory()
+    {
+        generatedFrameId = generatedValue = 0;
+        generatedReset = true;
+    }
+
     void DropGenerated()
     {
         generatedValue = 0;
@@ -2335,7 +2437,7 @@ export namespace Upscaler
         preparedFrameId = 0;
         if (!CollectPending() || !IsPresentReady())
             return false;
-        withGeneration = withGeneration && !generationFailed;
+        withGeneration = withGeneration && !generationFailed && lastPrepared;
 
         auto inputValue = ++fenceValue;
         auto presentValue = ++fenceValue;
@@ -2360,18 +2462,21 @@ export namespace Upscaler
         shared.SyncInterval = syncInterval;
         shared.PresentDelay = delay;
         shared.PresentGenerate = withGeneration ? 1 : 0;
+        shared.GenerationAccepted = 0;
+        shared.GenerateReset = 1;
+        if (!withGeneration) generatedFrameId = 0;
         if (withGeneration)
         {
             shared.FrameId = id;
             shared.MaxLuminance = maxLuminance;
             // The frame before this one was not generated from: there is nothing to interpolate from
-            shared.GenerateReset = preparedReset || generatedFrameId + 1 != id ? 1 : 0;
+            shared.GenerateReset = !generatedFrameId || preparedReset || generatedFrameId + 1 != id ? 1 : 0;
             generatedReset = shared.GenerateReset != 0;
             generatedFrameId = id;
             if (generated)
                 *generated = !generatedReset;
         }
-        Post(Protocol::Command::Present, presentValue);
+        Post(Protocol::Command::Present);
         presentedValue = presentValue;
         hideSent = false;
         return true;
@@ -2385,7 +2490,8 @@ export namespace Upscaler
         // fullscreen, the picture froze)
         if (!presentWindow || hideSent || state != State::Ready || !CollectPending())
             return;
-        Post(Protocol::Command::Hide, 0);
+        generatedFrameId = 0;
+        Post(Protocol::Command::Hide);
         hideSent = true;
     }
 

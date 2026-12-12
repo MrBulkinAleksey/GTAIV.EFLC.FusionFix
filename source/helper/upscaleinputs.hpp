@@ -1,0 +1,131 @@
+#pragma once
+
+// Included after Device and FrameParams in the helper. Descriptor ranges are reused only
+// after the direct queue's corresponding allocator has completed.
+class UpscaleInputs
+{
+    static constexpr UINT SrvCount = 7, Count = SrvCount + 4;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> prepare, fallback;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    ComPtr<ID3D12Resource> motion, reactive, composition;
+    UINT stride = 0;
+
+public:
+    bool Init(Device& d, UINT w, UINT h, bool enhance)
+    {
+        auto dev = d.device.Get();
+        stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hd.NumDescriptors = Device::Frames * Count;
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SrvCount, 0, 0, 0 },
+            { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, Count - SrvCount, 0, 0, SrvCount }
+        };
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants = { 0, 0, 5 };
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = { 2, ranges };
+        D3D12_ROOT_SIGNATURE_DESC rs{};
+        rs.NumParameters = 2;
+        rs.pParameters = params;
+        ComPtr<ID3DBlob> blob;
+        if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
+            FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
+        ps.pRootSignature = root.Get();
+        ps.CS = { SpatialFallbackShader, sizeof(SpatialFallbackShader) };
+        if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&fallback)))) return false;
+        if (!enhance) return true;
+        auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& target)
+        {
+            D3D12_HEAP_PROPERTIES props{};
+            props.Type = D3D12_HEAP_TYPE_DEFAULT;
+            props.CreationNodeMask = props.VisibleNodeMask = 1;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = w;
+            desc.Height = h;
+            desc.DepthOrArraySize = desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Format = format;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            return d.CanWrite(format) && SUCCEEDED(dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&target)));
+        };
+        ps.CS = { PrepareInputsShader, sizeof(PrepareInputsShader) };
+        if (!create(DXGI_FORMAT_R16G16_FLOAT, motion) || !create(DXGI_FORMAT_R16_FLOAT, reactive) ||
+            !create(DXGI_FORMAT_R16_FLOAT, composition) || FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
+        {
+            motion.Reset();
+            reactive.Reset();
+            composition.Reset();
+            Log("Enhanced motion and masks unavailable, keeping game inputs");
+        }
+        return true;
+    }
+
+    bool Available() const { return prepare != nullptr; }
+
+    void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected, bool spatial)
+    {
+        using T = Protocol::Texture;
+        const UINT base = d.direct.frame * Count;
+        auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += SIZE_T(base) * stride;
+        auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += UINT64(base) * stride;
+        ID3D12Resource* textures[] = { d.Texture(T::Color), d.Texture(T::Depth), d.Texture(T::Motion), d.Texture(T::Reactive),
+            frame.litColor, reflected, reflected ? d.Texture(T::RtSpecular) : nullptr,
+            motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output) };
+        const DXGI_FORMAT formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
+        for (UINT i = 0; i < Count; ++i, cpu.ptr += stride)
+        {
+            if (i < SrvCount)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                view.Texture2D.MipLevels = 1;
+                view.Format = formats[i];
+                d.device->CreateShaderResourceView(textures[i], &view, cpu);
+            }
+            else
+            {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+                view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                view.Format = formats[i];
+                d.device->CreateUnorderedAccessView(textures[i], nullptr, &view, cpu);
+            }
+        }
+        ID3D12DescriptorHeap* heaps[] = { heap.Get() };
+        cmd->SetDescriptorHeaps(1, heaps);
+        cmd->SetComputeRootSignature(root.Get());
+        UINT constants[] = { frame.width, frame.height, frame.outputWidth, frame.outputHeight,
+            (frame.reactive ? 1u : 0u) | (frame.litColor ? 2u : 0u) | (reflected ? 4u : 0u) };
+        cmd->SetComputeRoot32BitConstants(0, 5, constants, 0);
+        cmd->SetComputeRootDescriptorTable(1, gpu);
+        cmd->SetPipelineState(spatial ? fallback.Get() : prepare.Get());
+        cmd->Dispatch(((spatial ? frame.outputWidth : frame.width) + 7) / 8,
+            ((spatial ? frame.outputHeight : frame.height) + 7) / 8, 1);
+        if (!spatial)
+        {
+            frame.motion = motion.Get();
+            frame.mask = reactive.Get();
+            frame.composition = composition.Get();
+            Transition(cmd, true);
+        }
+    }
+
+    void Transition(ID3D12GraphicsCommandList* cmd, bool read)
+    {
+        for (auto res : { motion.Get(), reactive.Get(), composition.Get() })
+            DxrReflections::Pass<Device::Frames>::TransitionLighting(cmd, res, read);
+    }
+};

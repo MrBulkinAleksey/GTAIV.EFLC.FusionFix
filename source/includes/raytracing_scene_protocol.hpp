@@ -128,6 +128,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Adaptive = 1u << 13;
         constexpr uint32_t RoughRays = 1u << 14;
         constexpr uint32_t HasDiffuse = 1u << 15;
+        constexpr uint32_t EnhancedInputs = 1u << 16;
         constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive;
     }
 

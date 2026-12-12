@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <cstdlib>
 #include <shellapi.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -40,6 +41,8 @@
 #include <dx12/ffx_api_framegeneration_dx12.h>
 
 #include "upscaler_protocol.hpp"
+#include "PrepareInputs.h"
+#include "SpatialFallback.h"
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
 
@@ -73,6 +76,47 @@ namespace
     }
 
     // -----------------------------------------------------------------------------------------------
+    // A broken queue cannot safely recycle command allocators or acknowledge more shared work.
+    // The game observes process exit, retires the imports and starts a fresh helper.
+    void RequireGpu(bool ok, const char* operation)
+    {
+        if (ok) return;
+        Log("Retiring helper after GPU failure in %s", operation);
+        TerminateProcess(GetCurrentProcess(), ERROR_DEVICE_NOT_AVAILABLE);
+        std::abort();
+    }
+
+    double ClockMs()
+    {
+        static const double scale = [] {
+            LARGE_INTEGER hz{};
+            QueryPerformanceFrequency(&hz);
+            return 1000.0 / double(hz.QuadPart);
+        }();
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        return double(now.QuadPart) * scale;
+    }
+
+    struct CpuInterval
+    {
+        double total{}, peak{};
+        unsigned samples{};
+
+        void Record(const char* label, double start)
+        {
+            if (!start) return;
+            const double ms = ClockMs() - start;
+            total += ms;
+            peak = std::max(peak, ms);
+            if (++samples >= 300)
+            {
+                Log("FG CPU %s over %u frames: %.3f ms average, %.3f ms maximum", label, samples, total / samples, peak);
+                *this = {};
+            }
+        }
+    };
+
     // Connection to the game
 
     struct Connection
@@ -174,7 +218,7 @@ namespace
                         return false;
                 if (FAILED(device->CreateCommandList(0, type, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list))))
                     return false;
-                list->Close();
+                if (FAILED(list->Close())) return false;
                 uint64_t frequency = 0;
                 if (SUCCEEDED(queue->GetTimestampFrequency(&frequency)) && frequency)
                     ticksPerMs = static_cast<double>(frequency) / 1000.0;
@@ -202,7 +246,7 @@ namespace
         struct GpuStats
         {
             uint32_t evaluates = 0, generates = 0, prepares = 0, asyncGenerates = 0;
-            double upscale = 0.0, prepare = 0.0, generate = 0.0, evaluateList = 0.0, generateList = 0.0;
+            double inputsMs = 0.0, upscale = 0.0, prepare = 0.0, generate = 0.0, evaluateList = 0.0, generateList = 0.0;
             double upscaleMax = 0.0, generateMax = 0.0;
         } gpuStats;
 
@@ -257,7 +301,7 @@ namespace
                     sizeof(uint64_t) * first);
         }
 
-        // The timestamps of a frame the GPU has finished: Evaluate has start, upscaled, prepared; Generate start, generated
+        // The timestamps of a frame the GPU has finished: Evaluate has start, inputs ready, upscaled, prepared; Generate start, generated
         void ReadStamps(Ring& r, uint32_t slot)
         {
             auto count = r.stampCounts[slot];
@@ -269,16 +313,17 @@ namespace
             auto t = queryData + r.stampBase + slot * StampsPerFrame;
             auto ms = [&](uint32_t from, uint32_t to) { return t[to] > t[from] ? static_cast<double>(t[to] - t[from]) / r.ticksPerMs : 0.0; };
             auto& g = gpuStats;
-            if (work == Work::Evaluate)
+            if (work == Work::Evaluate && count >= 3)
             {
                 ++g.evaluates;
-                auto upscale = ms(0, 1);
+                g.inputsMs += ms(0, 1);
+                auto upscale = ms(1, 2);
                 g.upscale += upscale;
                 g.upscaleMax = std::max(g.upscaleMax, upscale);
-                if (count >= 3)
+                if (count >= 4)
                 {
                     ++g.prepares;
-                    g.prepare += ms(1, 2);
+                    g.prepare += ms(2, 3);
                 }
                 g.evaluateList += ms(0, count - 1);
             }
@@ -294,8 +339,8 @@ namespace
 
             if (g.evaluates >= 300)
             {
-                Log("GPU milliseconds of the helper's work over %u frames: upscaler %.3f (%.3f at most), Evaluate's command list %.3f",
-                    g.evaluates, g.upscale / g.evaluates, g.upscaleMax, g.evaluateList / g.evaluates);
+                Log("GPU milliseconds of the helper's work over %u frames: DXR and inputs %.3f, upscaler %.3f (%.3f at most), Evaluate's command list %.3f",
+                    g.evaluates, g.inputsMs / g.evaluates, g.upscale / g.evaluates, g.upscaleMax, g.evaluateList / g.evaluates);
                 if (g.prepares)
                     Log("  frame generation: prepare %.3f over %u frames, generate %.3f (%.3f at most) over %u frames (%u on the compute queue), Generate's command list %.3f",
                         g.prepare / g.prepares, g.prepares, g.generates ? g.generate / g.generates : 0.0, g.generateMax, g.generates, g.asyncGenerates,
@@ -343,18 +388,20 @@ namespace
 
         bool WaitFence(ID3D12Fence* fence, uint64_t value, DWORD timeout)
         {
-            if (fence->GetCompletedValue() >= value)
-                return true;
-            fence->SetEventOnCompletion(value, fenceEvent);
-            return WaitForSingleObject(fenceEvent, timeout) == WAIT_OBJECT_0;
+            auto done = fence->GetCompletedValue();
+            if (done == UINT64_MAX) return false;
+            if (done >= value) return true;
+            if (FAILED(fence->SetEventOnCompletion(value, fenceEvent)) ||
+                WaitForSingleObject(fenceEvent, timeout) != WAIT_OBJECT_0) return false;
+            done = fence->GetCompletedValue();
+            return done != UINT64_MAX && done >= value;
         }
 
         // Command list for immediate work, e.g. feature creation, waited for on the CPU
         ID3D12GraphicsCommandList* BeginImmediate()
         {
-            WaitFence(localFence.Get(), localValue, 5000);
-            direct.allocators[0]->Reset();
-            list->Reset(direct.allocators[0].Get(), nullptr);
+            RequireGpu(WaitFence(localFence.Get(), localValue, 5000) && SUCCEEDED(direct.allocators[0]->Reset()) &&
+                SUCCEEDED(list->Reset(direct.allocators[0].Get(), nullptr)), "immediate allocator");
             return list.Get();
         }
 
@@ -364,7 +411,7 @@ namespace
                 return false;
             ID3D12CommandList* lists[] = { list.Get() };
             queue->ExecuteCommandLists(1, lists);
-            queue->Signal(localFence.Get(), ++localValue);
+            RequireGpu(SUCCEEDED(queue->Signal(localFence.Get(), ++localValue)), "queue submission");
             return WaitFence(localFence.Get(), localValue, 10000);
         }
 
@@ -376,14 +423,14 @@ namespace
             r.frame = (r.frame + 1) % Frames;
             auto fence = r.allocatorFences[r.frame] ? r.allocatorFences[r.frame] : FrameFence();
             if (fence)
-                WaitFence(fence, r.allocatorValues[r.frame], 1000);
+                RequireGpu(WaitFence(fence, r.allocatorValues[r.frame], 2000), "frame fence");
             // Timestamps the GPU wrote: only once it is past the frame
             if (r.stampCounts[r.frame] && fence && fence->GetCompletedValue() >= r.allocatorValues[r.frame])
                 ReadStamps(r, r.frame);
             r.stampCounts[r.frame] = 0;
             r.stampWork[r.frame] = work;
-            r.allocators[r.frame]->Reset();
-            r.list->Reset(r.allocators[r.frame].Get(), nullptr);
+            RequireGpu(SUCCEEDED(r.allocators[r.frame]->Reset()) &&
+                SUCCEEDED(r.list->Reset(r.allocators[r.frame].Get(), nullptr)), "frame allocator");
             return r.list.Get();
         }
 
@@ -402,18 +449,20 @@ namespace
                 return false;
             ID3D12CommandList* lists[] = { r.list.Get() };
             r.queue->ExecuteCommandLists(1, lists);
-            r.queue->Signal(localFence.Get(), ++localValue);
+            RequireGpu(SUCCEEDED(r.queue->Signal(localFence.Get(), ++localValue)), "queue submission");
             r.allocatorValues[r.frame] = localValue;
             r.allocatorFences[r.frame] = nullptr;
-            return WaitFence(localFence.Get(), localValue, 2000);
+            RequireGpu(WaitFence(localFence.Get(), localValue, 2000), "CPU sync");
+            return true;
         }
 
         void SubmitFrame(uint64_t waitValue, uint64_t signalValue, bool execute)
         {
             auto& r = *current;
             ResolveStamps();
-            r.list->Close();
-            r.queue->Wait(inputFence.Get(), waitValue);
+            RequireGpu(SUCCEEDED(r.list->Close()), "queue submission");
+            RequireGpu(SUCCEEDED(r.queue->Wait(inputFence.Get(), waitValue)), "queue submission");
+            if (!execute) r.stampCounts[r.frame] = 0;
             if (execute)
             {
                 ID3D12CommandList* lists[] = { r.list.Get() };
@@ -424,8 +473,8 @@ namespace
             // Only this process signals it, so the wait can't be passed by a value of the game's.
             auto& other = &r == &direct ? compute : direct;
             if (other.queue && other.lastSignal)
-                r.queue->Wait(outputFence.Get(), other.lastSignal);
-            r.queue->Signal(outputFence.Get(), signalValue);
+                RequireGpu(SUCCEEDED(r.queue->Wait(outputFence.Get(), other.lastSignal)), "queue submission");
+            RequireGpu(SUCCEEDED(r.queue->Signal(outputFence.Get(), signalValue)), "queue submission");
             r.lastSignal = signalValue;
             r.allocatorValues[r.frame] = signalValue;
             r.allocatorFences[r.frame] = nullptr;
@@ -437,14 +486,15 @@ namespace
         {
             auto& r = *current;
             ResolveStamps();
-            r.list->Close();
-            r.queue->Wait(inputFence.Get(), waitValue);
+            RequireGpu(SUCCEEDED(r.list->Close()), "queue submission");
+            RequireGpu(SUCCEEDED(r.queue->Wait(inputFence.Get(), waitValue)), "queue submission");
+            if (!execute) r.stampCounts[r.frame] = 0;
             if (execute)
             {
                 ID3D12CommandList* lists[] = { r.list.Get() };
                 r.queue->ExecuteCommandLists(1, lists);
             }
-            r.queue->Signal(generatedFence.Get(), ++generatedValue);
+            RequireGpu(SUCCEEDED(r.queue->Signal(generatedFence.Get(), ++generatedValue)), "queue submission");
             r.allocatorValues[r.frame] = generatedValue;
             r.allocatorFences[r.frame] = generatedFence.Get();
             return generatedValue;
@@ -453,9 +503,7 @@ namespace
         void ReleaseTextures()
         {
             // The game has already imported or dropped its duplicates
-            if (auto fence = FrameFence())
-                for (auto ring : { &direct, &compute })
-                    WaitFence(fence, *std::max_element(ring->allocatorValues.begin(), ring->allocatorValues.end()), 1000);
+            // Both queues were flushed by the caller. Generated and output fence values are unrelated.
             for (auto& texture : textures)
             {
                 if (texture.handle)
@@ -635,6 +683,9 @@ namespace
     struct FrameParams
     {
         ID3D12Resource* litColor = nullptr;
+        ID3D12Resource* motion = nullptr;
+        ID3D12Resource* mask = nullptr;
+        ID3D12Resource* composition = nullptr;
         uint32_t width = 0;           // render size
         uint32_t height = 0;
         uint32_t outputWidth = 0;
@@ -660,6 +711,8 @@ namespace
     };
 
     // -----------------------------------------------------------------------------------------------
+    #include "upscaleinputs.hpp"
+
     // NVIDIA DLSS
 
     class DLSS
@@ -781,7 +834,7 @@ namespace
             eval.Feature.pInColor = frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color);
             eval.Feature.pInOutput = d.Texture(Protocol::Texture::Output);
             eval.pInDepth = d.Texture(Protocol::Texture::Depth);
-            eval.pInMotionVectors = d.Texture(Protocol::Texture::Motion);
+            eval.pInMotionVectors = frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion);
             eval.InJitterOffsetX = frame.jitterX;
             eval.InJitterOffsetY = frame.jitterY;
             eval.InRenderSubrectDimensions = { frame.width, frame.height };
@@ -925,7 +978,7 @@ namespace
             return true;
         }
 
-        bool Create(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight)
+        bool Create(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, bool dynamic)
         {
             Release();
 
@@ -937,6 +990,10 @@ namespace
             create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
             create.header.pNext = &backend.header;
             create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+            // Dynamic resolution: the context is made for the largest render size and each dispatch reads the
+            // top-left renderSize part of the inputs, so a smaller frame needs no new context (no history reset)
+            if (dynamic)
+                create.flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
             create.maxRenderSize = { width, height };
             create.maxUpscaleSize = { outputWidth, outputHeight };
 
@@ -965,9 +1022,11 @@ namespace
             dispatch.commandList = cmd;
             dispatch.color = ffxApiGetResourceDX12(frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             dispatch.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.motionVectors = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            if (frame.reactive)
-                dispatch.reactive = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Reactive), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            dispatch.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            if (frame.mask || frame.reactive)
+                dispatch.reactive = ffxApiGetResourceDX12(frame.mask ? frame.mask : d.Texture(Protocol::Texture::Reactive), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            if (frame.composition)
+                dispatch.transparencyAndComposition = ffxApiGetResourceDX12(frame.composition, FFX_API_RESOURCE_STATE_COMPUTE_READ);
             dispatch.output = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Output), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
             dispatch.jitterOffset = { frame.jitterX, frame.jitterY };
             dispatch.motionVectorScale = { frame.motionScaleX, frame.motionScaleY };
@@ -1076,7 +1135,7 @@ namespace
             prepare.cameraFovAngleVertical = frame.cameraFovY;
             prepare.viewSpaceToMetersFactor = 1.0f;
             prepare.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            prepare.motionVectors = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            prepare.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             for (int i = 0; i < 3; ++i)
             {
                 prepare.cameraPosition[i] = frame.cameraPosition[i];
@@ -1350,6 +1409,8 @@ namespace
             uint64_t inputValue = 0;        // the game's copies into Present and HudLess, on the input fence
             uint64_t presentValue = 0;      // on the present fence once both are free
             uint64_t generatedValue = 0;    // Generate of the frame on generatedFence, 0 without
+            double preparedAt = 0.0;
+            bool reset = false;
             bool showGenerated = false;     // the generated frame is shown first
             uint32_t syncInterval = 1;
             float delay = 0.5f;
@@ -1367,6 +1428,7 @@ namespace
 
         // Pacing, the present thread's
         double frameMs = 0.0;               // smoothed time between two frames' jobs
+        CpuInterval untilShow;
         LARGE_INTEGER lastJob{};
         LARGE_INTEGER frequency{};
 
@@ -1417,17 +1479,16 @@ namespace
             return 0;
         }
 
-        double Now()
-        {
-            LARGE_INTEGER now;
-            QueryPerformanceCounter(&now);
-            return static_cast<double>(now.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart);
-        }
+        double Now() { return ClockMs(); }
 
         void WaitLocal(uint64_t value, DWORD timeout)
         {
-            if (value && fence->GetCompletedValue() < value && SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent)))
-                WaitForSingleObject(fenceEvent, timeout);
+            if (!value) return;
+            if (fence->GetCompletedValue() < value)
+                RequireGpu(SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent)) &&
+                    WaitForSingleObject(fenceEvent, timeout) == WAIT_OBJECT_0, "present fence");
+            const auto done = fence->GetCompletedValue();
+            RequireGpu(done != UINT64_MAX && done >= value, "present completion");
         }
 
         // The window follows the size of the game's window's client area; the swap chain stretches into it
@@ -1453,8 +1514,8 @@ namespace
             }
             allocatorIndex = (allocatorIndex + 1) % Lists;
             WaitLocal(allocatorValues[allocatorIndex], 1000);
-            allocators[allocatorIndex]->Reset();
-            list->Reset(allocators[allocatorIndex].Get(), nullptr);
+            RequireGpu(SUCCEEDED(allocators[allocatorIndex]->Reset()) &&
+                SUCCEEDED(list->Reset(allocators[allocatorIndex].Get(), nullptr)), "present allocator");
 
             auto back = buffers[swapChain->GetCurrentBackBufferIndex()].Get();
             D3D12_RESOURCE_BARRIER barriers[2]{};
@@ -1474,23 +1535,23 @@ namespace
             for (auto& barrier : barriers)
                 std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             list->ResourceBarrier(2, barriers);
-            list->Close();
+            RequireGpu(SUCCEEDED(list->Close()), "queue submission");
 
             auto q = amd ? gameQueue : queue.Get();
-            q->Wait(waitFence, waitValue);
+            RequireGpu(SUCCEEDED(q->Wait(waitFence, waitValue)), "queue submission");
             ID3D12CommandList* lists[] = { list.Get() };
             q->ExecuteCommandLists(1, lists);
             // AMD's swap chain still reads the frame before the HUD in its Present
             if (signalFence && !amd)
-                q->Signal(signalFence, signalValue);
-            q->Signal(fence.Get(), ++fenceValue);
+                RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
+            RequireGpu(SUCCEEDED(q->Signal(fence.Get(), ++fenceValue)), "queue submission");
             allocatorValues[allocatorIndex] = fenceValue;
             auto copied = fenceValue;
 
             auto start = Now();
             auto hr = swapChain->Present(syncInterval, syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (signalFence && amd)
-                q->Signal(signalFence, signalValue);
+                RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
             auto ms = Now() - start;
             stats.presentMs += ms;
             stats.presentMax = std::max(stats.presentMax, ms);
@@ -1511,27 +1572,30 @@ namespace
             // Without a swap chain the textures are let go all the same, or the game waits for them
             if (!swapChain || !presentTexture)
             {
-                queue->Wait(inputFence, job.inputValue);
+                RequireGpu(SUCCEEDED(queue->Wait(inputFence, job.inputValue)), "queue submission");
                 if (job.generatedValue)
-                    queue->Wait(generatedFence, job.generatedValue);
-                queue->Signal(presentFence, job.presentValue);
+                    RequireGpu(SUCCEEDED(queue->Wait(generatedFence, job.generatedValue)), "queue submission");
+                RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "queue submission");
                 return;
             }
             FollowParent();
 
-            if (lastJob.QuadPart)
+            if (job.reset) frameMs = 0.0;
+            else if (lastJob.QuadPart)
             {
                 auto frame = static_cast<double>(job.arrived.QuadPart - lastJob.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart);
                 if (frame > 0.0 && frame < 250.0)
                     frameMs = frameMs > 0.0 ? frameMs + (frame - frameMs) * 0.1 : frame;
+                else frameMs = 0.0;
             }
             lastJob = job.arrived;
 
+            untilShow.Record("Prepare to display processing", job.preparedAt);
             if (job.showGenerated && generatedTexture && frameMs > 0.0)
             {
                 auto copied = Show(generatedTexture, generatedFence, job.generatedValue, nullptr, 0, job.syncInterval);
                 // From when the generated frame reached the swap chain, cut short by the next frame
-                WaitLocal(copied, 100);
+                WaitLocal(copied, 2000);
                 auto shownAt = Now();
                 auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
                 bool cut = false;
@@ -1559,7 +1623,7 @@ namespace
             {
                 // The generation, when it ran, still read Present and HudLess
                 if (job.generatedValue)
-                    queue->Wait(generatedFence, job.generatedValue);
+                    RequireGpu(SUCCEEDED(queue->Wait(generatedFence, job.generatedValue)), "queue submission");
                 Show(presentTexture, inputFence, job.inputValue, presentFence, job.presentValue, job.syncInterval);
             }
 
@@ -1583,11 +1647,12 @@ namespace
         {
             if (!swapChain || !presentTexture)
             {
-                gameQueue->Wait(inputFence, job.inputValue);
-                gameQueue->Signal(presentFence, job.presentValue);
+                RequireGpu(SUCCEEDED(gameQueue->Wait(inputFence, job.inputValue)), "queue submission");
+                RequireGpu(SUCCEEDED(gameQueue->Signal(presentFence, job.presentValue)), "queue submission");
                 return;
             }
             FollowParent();
+            untilShow.Record("Prepare to AMD display processing", job.preparedAt);
             Show(presentTexture, inputFence, job.inputValue, presentFence, job.presentValue, job.syncInterval);
             stats.amdGenerated += generated;
             if (++stats.frames >= 300)
@@ -1644,7 +1709,7 @@ namespace
                     return false;
             if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list))))
                 return false;
-            list->Close();
+            if (FAILED(list->Close())) return false;
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
                 return false;
             fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1807,11 +1872,11 @@ namespace
                 return;
             {
                 std::unique_lock lock(mutex);
-                changed.wait_for(lock, std::chrono::seconds(2), [&] { return jobs.empty() && !busy; });
+                RequireGpu(changed.wait_for(lock, std::chrono::seconds(2), [&] { return jobs.empty() && !busy; }), "present drain");
             }
             if (amd)
                 amd->WaitForPresents();
-            (amd ? gameQueue : queue.Get())->Signal(fence.Get(), ++fenceValue);
+            RequireGpu(SUCCEEDED((amd ? gameQueue : queue.Get())->Signal(fence.Get(), ++fenceValue)), "queue submission");
             WaitLocal(fenceValue, 2000);
         }
 
@@ -1869,6 +1934,7 @@ namespace
     {
         Connection connection;
         Device device;
+        UpscaleInputs inputs;
         std::unique_ptr<DxrScene::Scene> rayTracingScene;
         DxrReflections::Pass<Device::Frames> rayTracingReflections;
         bool rayTracingFailed = false;
@@ -1881,6 +1947,8 @@ namespace
         uint32_t outputWidth = 0;
         uint32_t outputHeight = 0;
         uint32_t flags = 0;
+        uint32_t maxWidth = 0, maxHeight = 0;
+        bool dynamicResolution = false;
         bool logFirstDxrEvaluate = false;
 
         bool Duplicate(HANDLE source, uint64_t& target)
@@ -1937,16 +2005,19 @@ namespace
             fsr.StopSwapChainGeneration();
             display.Drain();
             display.Bind(nullptr, nullptr, nullptr, nullptr, nullptr);
-            device.Flush();
+            RequireGpu(device.Flush(), "queue drain");
             dlss.Release();
             fsr.Release();
             fsr.ReleaseFrameGeneration();
+            inputs = {};
             device.ReleaseTextures();
             backend = Protocol::Backend::None;
 
             width = shared.Width;
             height = shared.Height;
             flags = shared.Flags;
+            preparedFrame = false;
+            OpenGameFence();
             const auto releaseUnusedRayTracing = [&]
             {
                 if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
@@ -1960,19 +2031,28 @@ namespace
             releaseUnusedRayTracing();
             outputWidth = shared.OutputWidth ? shared.OutputWidth : width;
             outputHeight = shared.OutputHeight ? shared.OutputHeight : height;
-            Log("Configure %s at %ux%u -> %ux%u%s", shared.ConfigureBackend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height,
-                outputWidth, outputHeight, (flags & Protocol::ConfigureFlags::Wine) ? ", Wine" : "");
-            if (width == 0 || height == 0 || outputWidth > 16384 || outputHeight > 16384 || outputWidth < width || outputHeight < height)
+            // Dynamic resolution is FSR's: the inputs and the contexts are made for the largest render size and each
+            // frame reads its top-left part. DLSS is created for one render size, so the flag is cleared for it.
+            dynamicResolution = (flags & Protocol::ConfigureFlags::DynamicResolution) != 0 && shared.ConfigureBackend == Protocol::Backend::FSR;
+            if (!dynamicResolution)
+                flags &= ~Protocol::ConfigureFlags::DynamicResolution;
+            maxWidth = dynamicResolution && shared.MaxWidth >= width ? shared.MaxWidth : width;
+            maxHeight = dynamicResolution && shared.MaxHeight >= height ? shared.MaxHeight : height;
+            shared.Flags = flags;
+            Log("Configure %s at %ux%u -> %ux%u%s%s", shared.ConfigureBackend == Protocol::Backend::DLSS ? "DLSS" : "FSR", width, height,
+                outputWidth, outputHeight, (flags & Protocol::ConfigureFlags::Wine) ? ", Wine" : "",
+                dynamicResolution ? ", dynamic resolution" : "");
+            if (width == 0 || height == 0 || outputWidth > 16384 || outputHeight > 16384 || outputWidth < maxWidth || outputHeight < maxHeight ||
+                maxWidth > 16384 || maxHeight > 16384)
                 return false;
             device.wine = (flags & Protocol::ConfigureFlags::Wine) != 0;
-            OpenGameFence();
             device.cpuSync = device.wine && !(flags & Protocol::ConfigureFlags::GameFence);
 
             using T = Protocol::Texture;
-            if (!device.CreateTexture(T::Color, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, false) ||
-                !device.CreateTexture(T::Depth, width, height, DXGI_FORMAT_R32_FLOAT, false) ||
-                !device.CreateTexture(T::Motion, width, height, DXGI_FORMAT_R16G16_FLOAT, false) ||
-                !device.CreateTexture(T::Reactive, width, height, DXGI_FORMAT_R16_FLOAT, false) ||
+            if (!device.CreateTexture(T::Color, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, false) ||
+                !device.CreateTexture(T::Depth, maxWidth, maxHeight, DXGI_FORMAT_R32_FLOAT, false) ||
+                !device.CreateTexture(T::Motion, maxWidth, maxHeight, DXGI_FORMAT_R16G16_FLOAT, false) ||
+                !device.CreateTexture(T::Reactive, maxWidth, maxHeight, DXGI_FORMAT_R16_FLOAT, false) ||
                 !device.CreateTexture(T::Output, outputWidth, outputHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
                 (!device.wine && !device.CreateSharedFences()))
             {
@@ -1981,14 +2061,14 @@ namespace
             }
             if (flags & Protocol::ConfigureFlags::RayTracingReflections)
             {
-                const uint32_t ssrW = (std::max)(width / 2, 1u);
-                const uint32_t ssrH = (std::max)(height / 2, 1u);
-                if (!device.CreateTexture(T::RtNormal, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
-                    !device.CreateTexture(T::RtSpecular, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
-                    !device.CreateTexture(T::RtReflection, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
+                const uint32_t ssrW = (std::max)(maxWidth / 2, 1u);
+                const uint32_t ssrH = (std::max)(maxHeight / 2, 1u);
+                if (!device.CreateTexture(T::RtNormal, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
+                    !device.CreateTexture(T::RtSpecular, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
+                    !device.CreateTexture(T::RtReflection, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
                     !device.CreateTexture(T::RtSsr, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
                 {
-                    Log("DXR reflection shared textures could not be created at %ux%u", width, height);
+                    Log("DXR reflection shared textures could not be created at %ux%u", maxWidth, maxHeight);
                     device.ReleaseTexture(T::RtNormal);
                     device.ReleaseTexture(T::RtSpecular);
                     device.ReleaseTexture(T::RtReflection);
@@ -2000,7 +2080,7 @@ namespace
                 else
                 {
                     if ((flags & Protocol::ConfigureFlags::RayTracingDiffuse) &&
-                        !device.CreateTexture(T::RtDiffuse, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, false))
+                        !device.CreateTexture(T::RtDiffuse, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false))
                     {
                         device.ReleaseTexture(T::RtDiffuse);
                         Log("DXR diffuse texture unavailable, using HDR tint");
@@ -2010,12 +2090,17 @@ namespace
                         device.ReleaseTexture(T::RtGlassReflection);
                         Log("DXR storefront reflection texture could not be created at %ux%u", ssrW, ssrH);
                     }
-                    if (!device.CreateTexture(T::RtGlassSceneColor, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                    if (!device.CreateTexture(T::RtGlassSceneColor, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
                     {
                         device.ReleaseTexture(T::RtGlassSceneColor);
-                        Log("DXR pre-fog scene colour texture could not be created at %ux%u", width, height);
+                        Log("DXR pre-fog scene colour texture could not be created at %ux%u", maxWidth, maxHeight);
                     }
                 }
+            }
+            if (!inputs.Init(device, maxWidth, maxHeight, (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0))
+            {
+                connection.Message("Could not create the spatial fallback pipeline");
+                return false;
             }
             bool created = false;
             if (shared.ConfigureBackend == Protocol::Backend::DLSS && dlss.available)
@@ -2026,7 +2111,7 @@ namespace
             }
             else if (shared.ConfigureBackend == Protocol::Backend::FSR && fsr.available)
             {
-                created = fsr.Create(width, height, outputWidth, outputHeight);
+                created = fsr.Create(maxWidth, maxHeight, outputWidth, outputHeight, dynamicResolution);
             }
 
             if (!created)
@@ -2053,7 +2138,7 @@ namespace
                     shared.Flags = flags;
                 }
                 auto format = eightBit ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
-                bool generation = fsr.CreateFrameGeneration(width, height, outputWidth, outputHeight, hdr, eightBit) &&
+                bool generation = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit) &&
                     device.CreateTexture(T::Present, outputWidth, outputHeight, format, false) &&
                     device.CreateTexture(T::Generated, outputWidth, outputHeight, format, true) &&
                     device.CreateTexture(T::HudLess, outputWidth, outputHeight, format, false);
@@ -2151,11 +2236,9 @@ namespace
         void ReleaseFailedRayTracing()
         {
             rayTracingFailed = true;
-            if (device.Flush())
-            {
-                rayTracingReflections.Release();
-                rayTracingScene.reset();
-            }
+            RequireGpu(device.Flush(), "retire ray tracing");
+            rayTracingReflections.Release();
+            rayTracingScene.reset();
         }
 
         bool Evaluate()
@@ -2175,8 +2258,9 @@ namespace
             }
 
             FrameParams frame;
-            frame.width = width;
-            frame.height = height;
+            frame.width = dynamicResolution ? shared.RenderWidth : width;
+            frame.height = dynamicResolution ? shared.RenderHeight : height;
+            RequireGpu(frame.width && frame.height && frame.width <= maxWidth && frame.height <= maxHeight, "render dimensions");
             frame.outputWidth = outputWidth;
             frame.outputHeight = outputHeight;
             frame.jitterX = shared.JitterX;
@@ -2189,7 +2273,7 @@ namespace
             frame.frameTimeMs = shared.FrameTimeMs;
             frame.sharpness = shared.Sharpness;
             frame.reset = shared.Reset != 0;
-            frame.reactive = (flags & Protocol::ConfigureFlags::ReactiveMask) != 0;
+            frame.reactive = shared.HasReactive != 0;
             for (int i = 0; i < 3; ++i)
             {
                 frame.cameraPosition[i] = shared.CameraPosition[i];
@@ -2207,7 +2291,9 @@ namespace
             const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections;
             const auto beginFrameStart = logDxrEvaluate ? GetTickCount64() : 0;
             bool wroteGlass = false;
+            ID3D12Resource* reflected = nullptr;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
+            device.Stamp(cmd);
             const auto reflectionsStart = logDxrEvaluate ? GetTickCount64() : 0;
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
@@ -2229,22 +2315,33 @@ namespace
                     device.Transition(cmd, true, { T::RtDiffuse });
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
-                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, width, height, frame.litColor, Log);
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, frame.width, frame.height, frame.litColor, Log);
+                if (inputs.Available() && rayTracingReflections.MotionReady())
+                    reflected = rayTracingReflections.MotionTexture();
                 if (diffuse)
                     device.Transition(cmd, false, { T::RtDiffuse });
                 if (glassColor)
                     device.Transition(cmd, false, { T::RtGlassSceneColor });
                 if (glass)
                     device.Transition(cmd, false, { T::RtGlassReflection });
-                device.Transition(cmd, false, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
+                device.Transition(cmd, false, { T::RtNormal, T::RtReflection, T::RtSsr });
             }
+            if (inputs.Available())
+            {
+                if (reflected) rayTracingReflections.TransitionLighting(cmd, reflected, true);
+                inputs.Dispatch(device, cmd, frame, reflected, false);
+                if (reflected) rayTracingReflections.TransitionLighting(cmd, reflected, false);
+            }
+            if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
             const auto upscalerStart = logDxrEvaluate ? GetTickCount64() : 0;
             bool evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
-            preparedFrame = fsr.HasFrameGeneration() && fsr.PrepareFrame(cmd, device, frame) && evaluated;
+            preparedFrame = evaluated && fsr.HasFrameGeneration() && fsr.PrepareFrame(cmd, device, frame);
+            shared.Prepared = preparedFrame ? 1u : 0u;
+            preparedAt = preparedFrame ? ClockMs() : 0.0;
             if (fsr.HasFrameGeneration())
                 device.Stamp(cmd);
             if (fsr.HasFrameGeneration())
@@ -2255,18 +2352,30 @@ namespace
                 generationStats.prepareGaps += preparedFrameId != 0 && frame.frameId != preparedFrameId + 1;
                 generationStats.hudLess += frame.hudLess;
             }
+            if (frame.motion) inputs.Transition(cmd, false);
             if (frame.litColor)
                 rayTracingReflections.TransitionLighting(cmd, frame.litColor, false);
             preparedFrameId = frame.frameId;
             preparedHudLess = frame.hudLess;
             device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
 
+            if (!evaluated)
+            {
+                // Discard the failed SDK recording. The game's GPU may already be waiting for this output.
+                RequireGpu(SUCCEEDED(cmd->Close()), "discard evaluate");
+                device.direct.stampCounts[device.direct.frame] = 0;
+                cmd = device.BeginFrame(Device::Work::Evaluate);
+                frame.litColor = nullptr;
+                device.Transition(cmd, true, { T::Color, T::Output });
+                inputs.Dispatch(device, cmd, frame, nullptr, true);
+                device.Transition(cmd, false, { T::Color, T::Output });
+            }
             if (device.wine)
             {
                 device.CopyFromUav(cmd, T::Output);
-                if (runRtReflections)
+                if (evaluated && runRtReflections)
                     device.CopyFromUav(cmd, T::RtReflection);
-                if (wroteGlass)
+                if (evaluated && wroteGlass)
                     device.CopyFromUav(cmd, T::RtGlassReflection);
             }
 
@@ -2276,7 +2385,7 @@ namespace
                 evaluated = device.SubmitFrameAndWait() && evaluated;
             else
                 // The fence always advances, so the game can rely on the values it waits for
-                device.SubmitFrame(shared.WaitValue, shared.SignalValue, evaluated);
+                device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
             if (logDxrEvaluate)
             {
                 logFirstDxrEvaluate = false;
@@ -2284,6 +2393,11 @@ namespace
                 Log("DXR first Evaluate frame %llu: %llu ms total (scene %llu, begin frame %llu, reflections %llu, upscaler %llu, submit%s %llu)",
                     frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
                     upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
+            }
+            if (!evaluated && runRtReflections)
+            {
+                RequireGpu(device.Flush(), "discarded reflection history");
+                rayTracingReflections.Release();
             }
             if (runRtReflections && rayTracingReflections.Failed())
             {
@@ -2293,6 +2407,8 @@ namespace
             return evaluated;
         }
 
+        CpuInterval untilGenerate, untilPresent;
+        double preparedAt = 0.0;
         bool preparedFrame = false;
         uint64_t preparedFrameId = 0;
         bool preparedHudLess = false;
@@ -2314,6 +2430,7 @@ namespace
             // Only after the preparation of the same frame
             bool prepared = preparedFrame && preparedFrameId == shared.FrameId;
             preparedFrame = false;
+            if (prepared) untilGenerate.Record("Prepare to Generate request", preparedAt);
 
             auto& g = generationStats;
             ++g.generates;
@@ -2351,7 +2468,12 @@ namespace
             }
 
             if (device.cpuSync)
-                return device.SubmitFrameAndWait() && generated;
+            {
+                if (generated) return device.SubmitFrameAndWait();
+                device.current->stampCounts[device.current->frame] = 0;
+                RequireGpu(SUCCEEDED(cmd->Close()), "discard generation");
+                return false;
+            }
 
             device.SubmitFrame(shared.WaitValue, shared.SignalValue, generated);
             return generated;
@@ -2366,6 +2488,12 @@ namespace
                 return false;
 
             Display::Job job;
+            if (shared.PresentGenerate && preparedFrame && preparedFrameId == shared.FrameId)
+            {
+                job.preparedAt = preparedAt;
+                untilPresent.Record("Prepare to Present request", preparedAt);
+            }
+            job.reset = shared.GenerateReset != 0;
             job.inputValue = shared.WaitValue;
             job.presentValue = shared.SignalValue;
             job.syncInterval = std::min(shared.SyncInterval, 4u);
@@ -2396,6 +2524,7 @@ namespace
                     device.Stamp(cmd);
                     device.Transition(cmd, false, { T::Present, T::Generated, T::HudLess });
                     g.failed += !generated;
+                    shared.GenerationAccepted = generated;
                     ok = generated;
                     job.generatedValue = device.SubmitGenerated(shared.WaitValue, generated);
                     // Nothing to interpolate from after a reset: the rendered frame alone
@@ -2455,6 +2584,7 @@ namespace
                 generate = false;
                 fsr.ConfigureGeneration(false, shared.FrameId, nullptr);
             }
+            shared.GenerationAccepted = generate;
             display.ShowAmd(job, generate);
             return true;
         }
@@ -2569,9 +2699,10 @@ namespace
 
             // Both queues done before their work's resources go
             display.Release();
-            device.Flush();
+            RequireGpu(device.Flush(), "queue drain");
             dlss.Shutdown();
             fsr.Shutdown();
+            inputs = {};
             device.ReleaseTextures();
             Log("Helper stopped");
             if (gLog)

@@ -56,6 +56,7 @@ cbuffer Constants : register(b0)
 
 static const uint FlagFastChecker = 2u;
 static const uint FlagHistoryValid = 4u;
+static const uint FlagEnhancedInputs = 65536u;
 static const uint FlagHasSsrMask = 16u;
 static const uint FlagHasGlassSceneColor = 64u;
 static const uint FlagHasEmissive = 128u;
@@ -988,7 +989,7 @@ bool IsSsrSkipped(uint2 coord)
     ssrTrace.GetDimensions(ssrW, ssrH);
     if (ssrW == 0u || ssrH == 0u)
         return false;
-    const int2 maxP = int2(int(ssrW) - 1, int(ssrH) - 1);
+    const int2 maxP = int2(min(uint2(ssrW, ssrH), max(renderSize / 2u, 1u))) - 1;
     const int2 p = min(int2(coord >> 1), maxP);
     // Raw SSRTrace_PS alpha: -1 = no surface, 0 = miss, 0..1 = SSR hit confidence.
     // Skip DXR only where SSR has a solid hit (>= 0.85) both here and across the 4 half-res
@@ -1404,6 +1405,10 @@ void Filter(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
     const uint2 coord = id.xy;
+    // Temporal has consumed the rigid displacement. Reuse its texture for previous-current UV.
+    const bool enhanced = (flags & FlagEnhancedInputs) != 0u;
+    const float4 displacement = enhanced ? reflectionMotion[coord] : 0.0;
+    if (enhanced) reflectionMotion[coord] = 0.0;
     if (all(coord == 0u))
     {
         outputReflection[coord] = float4(frame & 2047u, (frame >> 11) & 2047u, frame >> 22, 0.0);
@@ -1427,6 +1432,20 @@ void Filter(uint3 id : SV_DispatchThreadID)
     const bool movingHit = guide.w < 0.0;
     guide.w = abs(guide.w);
     const float3 normal = UnpackOctNormal(guide.xy);
+    if (enhanced && (flags & FlagHistoryValid) && guide.z > 0.0 && guide.w < 0.25 && (!movingHit || displacement.w > 0.0))
+    {
+        bool valid;
+        const float3 position = WorldAt(int2(coord), valid);
+        const float3 virtualPos = position + normalize(position - EyePosition()) * guide.z + reflect(displacement.xyz, normal);
+        const float4 old = mul(previousWorldToClip, float4(virtualPos, 1.0));
+        if (valid && old.w > 0.01)
+        {
+            const float2 prevUv = old.xy / old.w * float2(0.5, -0.5) + 0.5;
+            const float2 nowUv = (float2(coord) + 0.5 - jitter) / float2(renderSize);
+            if (all(prevUv >= 0.0) && all(prevUv <= 1.0))
+                reflectionMotion[coord] = float4(prevUv - nowUv, 0.0, saturate(1.0 - guide.w * 4.0));
+        }
+    }
     const float spread = 0.5 + 0.75 * guide.w;
     const float tolerance = max(0.08, 0.02 * depthC);
     float3 sum = centre.rgb;

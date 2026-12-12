@@ -106,6 +106,12 @@ Rayons de soleil
 [Antialiasing]
 Anticrénelage
 
+[DynResolution]
+Dynamic Resolution
+
+[UpscaleInputs]
+Enhanced Motion and Masks
+
 [UpscalerQuality]
 Upscaling
 

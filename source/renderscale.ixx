@@ -7,6 +7,7 @@ module;
 #include <cstdio>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 #include "FusionLog.hpp"
 
@@ -15,6 +16,7 @@ export module renderscale;
 import common;
 import comvars;
 import hdr;
+import inireload;
 import settings;
 import upscaler;
 import vtablepatch;
@@ -43,6 +45,10 @@ export namespace RenderScale
     // For a trace (PostFX's SSR trace sets it): every depth buffer the hooks put in the game's place and every clear
     // of a depth buffer, with the depth buffer, the bound target 0 and the clear flags (0 for a swap).
     inline void (*TraceDepth)(const char* what, IDirect3DSurface9* depth, IDirect3DSurface9* target, DWORD flags) = nullptr;
+
+    // Dynamic resolution: called on the render thread after the scene's targets were resized, to recreate the temporal
+    // resources at the new size (set by the post processing, which owns them)
+    inline void (*OnDynamicResize)(uint32_t width, uint32_t height) = nullptr;
 }
 
 namespace
@@ -57,6 +63,47 @@ namespace
     uint32_t DisplayHeight = 0;
     uint32_t RenderWidth = 0;
     uint32_t RenderHeight = 0;
+
+    // Dynamic resolution (FSR): the scene's targets are made at the quality's render size (the max) and resized to a
+    // smaller one at runtime without a device reset, the upscaler keeping its context. The max stays for the whole
+    // session; RenderWidth/RenderHeight are the size of the moment.
+    bool bDynamic = false;             // [ANTIALIASING] DynamicResolution
+    uint32_t MaxRenderWidth = 0;
+    uint32_t MaxRenderHeight = 0;
+    float fDynamicScale = 1.0f;        // of the max, [ANTIALIASING] DynamicResolutionScale (1 = the max)
+    float dynamicLimit = 1.0f, dynamicFloor = 0.7f;
+    int targetFps = 0;
+    uint64_t resizeAfter = 0;
+    double averageMs = 0.0;
+    unsigned samples = 0;
+    struct Timer
+    {
+        IDirect3DQuery9 *start{}, *stop{}, *freq{};
+        bool pending{};
+        void Release()
+        {
+            if (start) start->Release();
+            if (stop) stop->Release();
+            if (freq) freq->Release();
+            *this = {};
+        }
+    };
+    Timer timers[6]{};
+    unsigned timerSlot = 0;
+    bool timing = false, timerUnsupported = false;
+    IDirect3DQuery9* retiredFence = nullptr;
+    std::vector<IDirect3DTexture9*> RetiredTextures;
+    std::vector<IDirect3DSurface9*> RetiredSurfaces;
+
+    void ReleaseRetired()
+    {
+        for (auto tex : RetiredTextures) tex->Release();
+        for (auto surf : RetiredSurfaces) surf->Release();
+        RetiredTextures.clear();
+        RetiredSurfaces.clear();
+        if (retiredFence) retiredFence->Release();
+        retiredFence = nullptr;
+    }
 
     // FullScreenCopy at the screen size, and the targets FullScreenCopy had at the render size. The game
     // leaves mD3DSurface of its targets empty at times, the scene's surface is taken from its texture.
@@ -156,6 +203,9 @@ namespace
         DisplayHeight = screenHeight;
         RenderWidth = Scaled(screenWidth);
         RenderHeight = Scaled(screenHeight);
+        // The largest render size of the session: dynamic resolution only goes below it
+        MaxRenderWidth = RenderWidth;
+        MaxRenderHeight = RenderHeight;
         width = RenderWidth;
         height = RenderHeight;
         if (!bActive || std::string_view(name) == "FullScreenCopy")
@@ -446,6 +496,135 @@ namespace
 
     // ---------------------------------------------------------------------------------------------
 
+    // [ANTIALIASING] DynamicResolution gates it; DynamicResolutionScale is the fraction of the max render size the
+    // scene renders at (1 = the max). Read at startup and on Ctrl+Shift+F10; the size itself is applied between frames.
+    void ReadSettings(CIniReader& iniReader)
+    {
+        dynamicLimit = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionScale", 1.0f), 0.5f, 1.0f);
+        dynamicFloor = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionMinimum", 0.7f), 0.5f, dynamicLimit);
+        targetFps = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DynamicResolutionTargetFPS", 60), 0, 240);
+        fDynamicScale = dynamicLimit;
+        averageMs = 0;
+        samples = 0;
+        resizeAfter = 0;
+    }
+
+    // Sample the scene through the upscale, before presentation. Never flush to obtain a timestamp.
+    void StartTimer()
+    {
+        if (!bDynamic || !targetFps || timerUnsupported || timing) return;
+        auto device = RageDirect3DDevice9::GetRuntimeDevice();
+        if (!device) return;
+        timerSlot = (timerSlot + 1) % std::size(timers);
+        auto& t = timers[timerSlot];
+        if (t.pending)
+        {
+            UINT64 hz{}, begin{}, end{};
+            if (t.stop->GetData(&end, sizeof(end), 0) != S_OK) return;
+            t.pending = false;
+            if (t.start->GetData(&begin, sizeof(begin), 0) == S_OK && t.freq->GetData(&hz, sizeof(hz), 0) == S_OK &&
+                hz && end > begin && GetTickCount64() >= resizeAfter)
+            {
+                const double ms = double(end - begin) * 1000.0 / double(hz);
+                if (ms > 0.1 && ms < 150.0)
+                {
+                    averageMs = samples ? averageMs * 0.9 + ms * 0.1 : ms;
+                    ++samples;
+                }
+            }
+        }
+        if ((!t.start && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &t.start))) ||
+            (!t.stop && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &t.stop))) ||
+            (!t.freq && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &t.freq))))
+        {
+            timerUnsupported = true;
+            LogOnce(11, "GPU timestamps unavailable, using fixed resolution scale");
+            return;
+        }
+        timing = SUCCEEDED(t.freq->Issue(D3DISSUE_END)) && SUCCEEDED(t.start->Issue(D3DISSUE_END));
+    }
+
+    // Prepare all replacements before changing any live target. Only one retired set may be outstanding.
+    void ResizeSceneTargets(uint32_t w, uint32_t h)
+    {
+        auto device = RageDirect3DDevice9::GetRuntimeDevice();
+        if (!device || !OnDynamicResize || retiredFence) return;
+        resizeAfter = GetTickCount64() + 1500;
+        samples = 0;
+        struct Replacement
+        {
+            rage::grcRenderTargetPC* rt{};
+            IDirect3DTexture9* texture{};
+            IDirect3DSurface9* surface{};
+            ~Replacement()
+            {
+                if (surface) surface->Release();
+                if (texture) texture->Release();
+            }
+        };
+        Replacement batch[std::size(ScaledTargets)]{};
+        size_t count = 0;
+        for (auto name : ScaledTargets)
+        {
+            auto rt = rage::grcTextureFactoryPC::GetRTByName(name);
+            if (!rt && name == "_DEFERRED_GBUFFER_1_COPY") continue;
+            if (!rt || rt->mWidth != RenderWidth || rt->mHeight != RenderHeight) return;
+            bool duplicate = false;
+            for (size_t j = 0; j < count; ++j) duplicate |= batch[j].rt == rt;
+            if (duplicate) continue;
+            auto& item = batch[count++];
+            item.rt = rt;
+            D3DSURFACE_DESC d{};
+            if (rt->mD3DTexture)
+            {
+                if (FAILED(rt->mD3DTexture->GetLevelDesc(0, &d)) ||
+                    FAILED(device->CreateTexture(w, h, 1, d.Usage, d.Format, D3DPOOL_DEFAULT, &item.texture, nullptr)) ||
+                    FAILED(item.texture->GetSurfaceLevel(0, &item.surface))) return;
+            }
+            else if (!rt->mD3DSurface || FAILED(rt->mD3DSurface->GetDesc(&d)) ||
+                FAILED(device->CreateDepthStencilSurface(w, h, d.Format, d.MultiSampleType, d.MultiSampleQuality,
+                    FALSE, &item.surface, nullptr))) return;
+        }
+        if (rage::grcDevice::IsDeviceLost() || FAILED(device->CreateQuery(D3DQUERYTYPE_EVENT, &retiredFence))) return;
+        RetiredTextures.reserve(count);
+        RetiredSurfaces.reserve(count);
+        for (size_t j = 0; j < count; ++j)
+        {
+            auto& item = batch[j];
+            auto rt = item.rt;
+            if (item.texture)
+            {
+                RetiredTextures.push_back(rt->mD3DTexture);
+                rt->mD3DTexture = item.texture;
+                item.texture = nullptr;
+                if (rt->mD3DSurface) rt->mD3DSurface = item.surface;
+            }
+            else
+            {
+                RetiredSurfaces.push_back(rt->mD3DSurface);
+                rt->mD3DSurface = item.surface;
+                item.surface = nullptr;
+            }
+            rt->mWidth = static_cast<uint16_t>(w);
+            rt->mHeight = static_cast<uint16_t>(h);
+        }
+        BoundTarget = {};
+        RenderWidth = w;
+        RenderHeight = h;
+        // The depth pairing derives the scene's depth again from the new sizes
+        SceneDepth = nullptr;
+        BoundDepth = {};
+        ApplyGlobalScreenSize(bInScene);
+        OnDynamicResize(w, h);
+        if (FAILED(retiredFence->Issue(D3DISSUE_END)))
+        {
+            // Keep the old references until reset when the driver cannot tell us they are idle.
+            resizeAfter = UINT64_MAX;
+            LogOnce(10, "Dynamic resolution retirement query failed");
+        }
+        Log("dynamic: render size %ux%u (max %ux%u)", w, h, MaxRenderWidth, MaxRenderHeight);
+    }
+
     void RestoreScene()
     {
         if (SwappedRT)
@@ -468,6 +647,12 @@ namespace
             OutputSurface->Release();
         if (OutputTexture)
             OutputTexture->Release();
+        ReleaseRetired();
+        for (auto& t : timers) t.Release();
+        timerUnsupported = timing = bDynamic = false;
+        averageMs = 0;
+        samples = 0;
+        resizeAfter = 0;
         {
             std::lock_guard lock(FullDepthMutex);
             if (FullDepth)
@@ -534,11 +719,57 @@ export namespace RenderScale
     uint32_t GetDisplayWidth() { return bActive ? DisplayWidth : 0; }
     uint32_t GetDisplayHeight() { return bActive ? DisplayHeight : 0; }
 
+    // Dynamic resolution: on, and the largest render size of the session (the quality's), which the upscaler's inputs
+    // are shared at while the frame renders at GetRenderWidth/Height
+    bool IsDynamic() { return bActive && bDynamic; }
+    uint32_t GetMaxRenderWidth() { return bActive ? MaxRenderWidth : 0; }
+    uint32_t GetMaxRenderHeight() { return bActive ? MaxRenderHeight : 0; }
+
+    // Render thread, between frames: the scene's targets to the dynamic render size when it changed. Only with FSR
+    // (DLSS is created for one size); without it, or turned off, the targets go back to the max.
+    void UpdateDynamic()
+    {
+        if (!bActive || bInPost || rage::grcDevice::IsDeviceLost())
+            return;
+        if (timing)
+        {
+            auto& t = timers[timerSlot];
+            t.pending = SUCCEEDED(t.stop->Issue(D3DISSUE_END));
+            timing = false;
+        }
+        static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
+        if (GetTickCount64() < resizeAfter) return;
+        if (retiredFence && retiredFence->GetData(nullptr, 0, 0) == S_OK) ReleaseRetired();
+        static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
+        bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
+            Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
+        bDynamic = fsr && dynamicPref && dynamicPref->get() != 0;
+        if (!bDynamic) samples = 0;
+        uint32_t w = MaxRenderWidth, h = MaxRenderHeight;
+        if (!w || !h) return;
+        if (bDynamic)
+        {
+            if (targetFps && samples >= 30)
+            {
+                const double targetMs = 1000.0 / targetFps;
+                const float step = averageMs > targetMs * 1.08 ? -0.05f : (averageMs < targetMs * 0.82 ? 0.05f : 0.0f);
+                fDynamicScale = std::clamp(fDynamicScale + step, dynamicFloor, dynamicLimit);
+                samples = 0;
+            }
+            w = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderWidth) * fDynamicScale)));
+            h = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderHeight) * fDynamicScale)));
+        }
+        if (w == RenderWidth && h == RenderHeight)
+            return;
+        ResizeSceneTargets(w, h);
+    }
+
     // Render thread, at the G-buffer pass of the main scene
     void BeginScene()
     {
         if (!bActive || bInScene)
             return;
+        StartTimer();
         bInScene = true;
         ApplyGlobalScreenSize(true);
     }
@@ -548,14 +779,14 @@ export namespace RenderScale
     {
         DecideScale();
         bool screen = rage::grcDevice::ms_nActiveWidth && width == static_cast<uint32_t>(*rage::grcDevice::ms_nActiveWidth);
-        return fScale < 1.0f && screen ? Scaled(width) : width;
+        return screen && bActive ? RenderWidth : (fScale < 1.0f && screen ? Scaled(width) : width);
     }
 
     uint32_t ToRenderHeight(uint32_t height)
     {
         DecideScale();
         bool screen = rage::grcDevice::ms_nActiveHeight && height == static_cast<uint32_t>(*rage::grcDevice::ms_nActiveHeight);
-        return fScale < 1.0f && screen ? Scaled(height) : height;
+        return screen && bActive ? RenderHeight : (fScale < 1.0f && screen ? Scaled(height) : height);
     }
 
     // Render thread, at the start of post processing: FullScreenCopy becomes a texture of the screen size
@@ -645,6 +876,10 @@ public:
 
         FusionFix::onInitEventAsync() += []()
         {
+            CIniReader iniReader("");
+            ReadSettings(iniReader);
+            IniReload::Add(ReadSettings);
+
             // globalScreenSize = (w, h, 1/w, 1/h) from the screen size, once a frame
             auto pattern = hook::pattern("8B 4C 24 04 F3 0F 10 05 ? ? ? ? F3 0F 10 09 0F 2E C1 9F F6 C4 44 7A 12 F3 0F 10 05 ? ? ? ? 0F 2E 41 04 9F F6 C4 44 7B ? F3 0F 11 0D");
             if (!pattern.empty())
@@ -672,6 +907,7 @@ public:
             {
                 InstallHooks();
                 EndFrame();
+                RenderScale::UpdateDynamic();
 
                 // The menu or the upscaler's availability changed the scale: once for each scale asked for
                 if (bScaleDecided)

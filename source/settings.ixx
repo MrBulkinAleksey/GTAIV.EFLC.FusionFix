@@ -2174,6 +2174,8 @@ public:
             { 0, "PREF_RT_EMISSIVE", "REFLECTIONS", "RayTracedEmissive", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_ADAPTIVE", "REFLECTIONS", "RayTracedAdaptive", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_ROUGH_RAYS", "REFLECTIONS", "RayTracedRoughRays", "", 0, nullptr, 0, 1 },
+            { 0, "PREF_DYNAMIC_RESOLUTION",      "ANTIALIASING", "DynamicResolution",               "", 0, nullptr, 0, 1 },
+            { 0, "PREF_UPSCALER_INPUTS",         "ANTIALIASING", "EnhancedUpscalerInputs",          "", 0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2390,6 +2392,8 @@ public:
             AddRow(category, "Antialiasing", "PREF_ANTIALIASING", 6, "MENU_DISPLAY_ANTIALIASING");
             // DLAA and FSR: the scene below the screen size, applied with a device reset
             AddRow(category, "UpscalerQuality", "PREF_UPSCALER_QUALITY", 5, "MENU_DISPLAY_UPSCALER_QUALITY");
+            AddRow(category, "DynResolution", "PREF_DYNAMIC_RESOLUTION", 2, toggle);
+            AddRow(category, "UpscaleInputs", "PREF_UPSCALER_INPUTS", 2, toggle);
             // AMD frame generation, with DLAA or FSR and AMD's frame generation library
             AddRow(category, "FrameGeneration", "PREF_FRAME_GENERATION", 2, toggle);
             AddEmptyLine(category);
@@ -2411,6 +2415,13 @@ public:
             return aa && (aa->get() == AntialiasingText.eDLAA || aa->get() == AntialiasingText.eFSR);
         };
         SetRowCondition("PREF_UPSCALER_QUALITY", upscalerAntialiasing);
+        SetRowCondition("PREF_UPSCALER_INPUTS", upscalerAntialiasing);
+        SetRowCondition("PREF_DYNAMIC_RESOLUTION", [this]() -> bool
+        {
+            static auto aa = GetRef("PREF_ANTIALIASING");
+            static auto quality = GetRef("PREF_UPSCALER_QUALITY");
+            return aa && aa->get() == AntialiasingText.eFSR && quality && quality->get() > 0;
+        });
         SetRowCondition("PREF_FRAME_GENERATION", upscalerAntialiasing);
 
         // Graphics: a Lighting category for the screen space effects and the reach of the night shadows

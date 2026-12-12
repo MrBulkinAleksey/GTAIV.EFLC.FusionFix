@@ -73,6 +73,8 @@ namespace DxrReflections
             cmd->ResourceBarrier(1, &barrier);
         }
 
+        bool MotionReady() const { return wroteMotion; }
+        ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
         bool Failed() const { return failed; }
 
         void Release()
@@ -111,6 +113,7 @@ namespace DxrReflections
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse,
             uint32_t width, uint32_t height, ID3D12Resource*& litColor, LogFunction log)
         {
+            wroteMotion = false;
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
                 return false;
             const auto* frame = scene.Frame();
@@ -122,13 +125,17 @@ namespace DxrReflections
                 slot = frameSlot;
                 if (!initialized)
                     Init(scene.Device5(), queue, log);
-                if (width != texWidth || height != texHeight)
+                const auto capacity = output->GetDesc();
+                if (width != activeWidth || height != activeHeight) hasHistory = false;
+                activeWidth = width;
+                activeHeight = height;
+                if (capacity.Width != texWidth || capacity.Height != texHeight)
                 {
                     const auto start = GetTickCount64();
-                    CreateSizeDependent(width, height);
+                    CreateSizeDependent(UINT(capacity.Width), capacity.Height);
                     log("DXR reflection buffers MiB (estimated): guide/motion/history %.1f, radiance cache %.1f",
-                        double(width) * height * 48 / 1048576.0, double(RadianceWidth) * RadianceHeight * 4 / 1048576.0);
-                    log("DXR reflection targets %ux%u allocated in %llu ms", width, height, GetTickCount64() - start);
+                        double(texWidth) * texHeight * 48 / 1048576.0, double(RadianceWidth) * RadianceHeight * 4 / 1048576.0);
+                    log("DXR reflection targets %ux%u allocated in %llu ms", texWidth, texHeight, GetTickCount64() - start);
                 }
 
                 ReadTimings(log);
@@ -155,9 +162,9 @@ namespace DxrReflections
                     {
                         if (!psoLighting) psoLighting = CreateComputePso(DxrTraceLightingShader, sizeof(DxrTraceLightingShader));
                         if (!psoResolve) psoResolve = CreateComputePso(DxrResolveLightingShader, sizeof(DxrResolveLightingShader));
-                        lightingDelta = CreateUavTexture((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        litComposite = CreateUavTexture(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        log("DXR lighting buffers allocated, %.1f MiB", double(width) * height * 10 / 1048576.0);
+                        lightingDelta = CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * 10 / 1048576.0);
                     }
                     catch (const std::exception& ex)
                     {
@@ -322,6 +329,7 @@ namespace DxrReflections
                     timingLighting[slot] = lighting;
                 }
 
+                wroteMotion = true;
                 parity ^= 1u;
                 hasHistory = true;
                 lastSampling = sampling;
@@ -368,7 +376,8 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> radianceCache;
 
         UINT descriptorSize = 0;
-        uint32_t texWidth = 0, texHeight = 0;
+        uint32_t texWidth = 0, texHeight = 0, activeWidth = 0, activeHeight = 0;
+        bool wroteMotion = false;
         uint32_t parity = 0;
         uint32_t sceneEpoch = 0;
         bool initialized = false;

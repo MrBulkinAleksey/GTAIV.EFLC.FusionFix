@@ -106,6 +106,12 @@ Logitech LightSync RGB
 [Antialiasing]
 Сглаживание
 
+[DynResolution]
+Динамическое разрешение
+
+[UpscaleInputs]
+Улучшенная обработка движения
+
 [UpscalerQuality]
 Апскейлинг
 
