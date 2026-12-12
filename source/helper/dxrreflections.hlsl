@@ -2391,26 +2391,65 @@ float3 WaterRelative(uint2 pixel, float depth)
     return valid ? v * (depth / max(1e-6, dot(worldToClip[3].xyz, v))) : 0.0;
 }
 
-// Estimate sun-ray concentration by comparing a patch of the surface with
-// its refracted footprint at the bottom hit's elevation.
-float WaterFocus(uint2 pixel, float3 relativePos, float3 n, float drop)
+// Project a point on the same water plane into the full-resolution guide.
+// Interpolate only valid water texels so a shoreline or a boat cannot bend the rays.
+float3 WaterSunSlope(float3 relativePos)
 {
-    if (drop < 0.06 || drop > 6.0 || any(pixel + 2u >= renderSize)) return 0.0;
-    const float4 gx = waterGuide[pixel + uint2(2,0)];
-    const float4 gy = waterGuide[pixel + uint2(0,2)];
-    if (min(gx.z, gy.z) <= 0.0) return 0.0;
-    const float3 dx = WaterRelative(pixel + uint2(2,0), gx.z) - relativePos;
-    const float3 dy = WaterRelative(pixel + uint2(0,2), gy.z) - relativePos;
-    if (max(abs(dx.z),abs(dy.z)) > 0.08 || max(length(dx),length(dy)) > 0.75) return 0.0;
-    const float3 l = refract(-sunDirection,n,0.7502);
-    const float3 lx = refract(-sunDirection,WaveNormal(gx.xy),0.7502);
-    const float3 ly = refract(-sunDirection,WaveNormal(gy.xy),0.7502);
-    if (max(l.z,max(lx.z,ly.z)) >= -0.05) return 0.0;
-    const float2 a = dx.xy + drop * (l.xy / l.z - lx.xy / lx.z);
-    const float2 b = dy.xy + drop * (l.xy / l.z - ly.xy / ly.z);
-    const float area = abs(dx.x * dy.y - dx.y * dy.x);
+    const float4 clip = mul(worldToClip, float4(relativePos, 0.0));
+    if (clip.w <= 0.01) return 0.0;
+    const float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
+    const float2 at = uv * float2(renderSize) + jitter - 0.5;
+    const int2 cell = int2(floor(at));
+    if (any(cell < 0) || any(cell + 1 >= int2(renderSize))) return 0.0;
+    const float2 f = frac(at);
+    float2 normalXY = 0.0;
+    float weight = 0.0;
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        const int2 corner = int2(k & 1,k >> 1);
+        const float4 g = waterGuide[cell + corner];
+        if (g.z <= 0.0 || !all(isfinite(g)) || abs(g.z - clip.w) > max(0.08,0.02 * clip.w)) continue;
+        const float2 w = lerp(1.0 - f,f,float2(corner));
+        weight += w.x * w.y;
+        normalXY += g.xy * (w.x * w.y);
+    }
+    if (weight < 0.5) return 0.0;
+    const float3 ray = refract(-sunDirection,WaveNormal(normalXY / weight),0.7502);
+    if (ray.z >= -0.05) return 0.0;
+    return float3(ray.xy / -ray.z, smoothstep(0.5,1.0,weight));
+}
+
+// The derivative of the game's bilinear wave map jumps at texel boundaries.
+// Estimate the Jacobian of the refracted footprint over a disk in metres.
+// Opposite samples cancel uniform tilt. The six axes have sum(axis * axis^T) = 3 I.
+float WaterFocus(float3 relativePos, float drop)
+{
+    if (drop < 0.06 || drop > 6.0) return 0.0;
+    const float radius = 0.12 + 0.06 * saturate(drop * 0.5);
+    float2 dx = 0.0, dy = 0.0;
+    float support = 0.0;
+    [loop]
+    for (int i = 0; i < 6; ++i)
+    {
+        const float angle = (i + 0.5) * 0.523598776;
+        const float2 axis = float2(cos(angle),sin(angle));
+        const float3 offset = float3(axis * radius,0.0);
+        const float3 plus = WaterSunSlope(relativePos + offset);
+        const float3 minus = WaterSunSlope(relativePos - offset);
+        const float w = min(plus.z,minus.z);
+        const float2 change = (plus.xy - minus.xy) * w;
+        dx += axis.x * change;
+        dy += axis.y * change;
+        support += w;
+    }
+    const float scale = drop / (6.0 * radius);
+    const float2 a = float2(1,0) + dx * scale;
+    const float2 b = float2(0,1) + dy * scale;
     const float projected = abs(a.x * b.y - a.y * b.x);
-    return saturate(area / max(projected, 1e-6) - 1.0) * (1.0 - smoothstep(2.0,6.0,drop));
+    // Compress the peak continuously near folds instead of clipping it to a flat patch.
+    const float focus = saturate((1.0 - projected) / (1.0 + 0.6 * projected));
+    return focus * smoothstep(2.0,5.5,support) * (1.0 - smoothstep(2.0,6.0,drop));
 }
 
 [numthreads(8,8,1)]
@@ -2514,7 +2553,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
             if (caustics)
             {
-                const float focus = WaterFocus(pixel,relativePos,n,-ray.Direction.z * bottom.t);
+                const float focus = WaterFocus(relativePos,-ray.Direction.z * bottom.t);
                 delta += transmission * bottom.albedo * sunColor * sunIntensity * (0.55 * nl * focus);
             }
         }
