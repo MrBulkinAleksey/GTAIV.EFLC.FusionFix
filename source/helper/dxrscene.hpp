@@ -208,10 +208,12 @@ namespace DxrScene
         {
             float center[3], radius;
             float extent[3], strength;
+            uint32_t draw, texture;
             bool night;
         };
         const std::vector<SignBounds>& Signs() const { return signs; }
 
+        const Protocol::EmissiveDraw* Emission() const { return shared->Emission; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
@@ -1301,6 +1303,8 @@ namespace DxrScene
                 {
                     SignBounds box{};
                     std::memcpy(&box.strength, &instance.Reserved, sizeof(float));
+                    box.draw = instance.MaterialSlots >> 16;
+                    box.texture = texSlot;
                     box.night = (instance.Flags & Protocol::InstanceFlags::EmissiveNight) != 0;
                     float r2 = 0;
                     for (int a = 0; a < 3; ++a)
@@ -1316,7 +1320,7 @@ namespace DxrScene
                         r2 += box.extent[a] * box.extent[a];
                     }
                     box.radius = std::sqrt(r2);
-                    if (box.radius >= 0.15f && box.radius <= 12.0f && std::isfinite(box.strength) && box.strength > 0)
+                    if (box.radius >= 0.15f && box.radius <= 12.0f && std::isfinite(box.strength) && (box.strength > 0 || box.draw))
                         signs.push_back(box);
                 }
                 meta.triangleOffset = bottom.triangleOffset;

@@ -69,6 +69,7 @@ cbuffer Constants : register(b0)
     float4 signCenters[32]; // xyz world centre, w bounding radius
     float4 signExtents[32]; // xyz world half extents, w active strength
     uint4 signMasks[64];
+    float4 emissionRows[1024]; // two rows per draw, w = strength / active state
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -370,6 +371,21 @@ float SampleTextureAlpha(uint slot, float2 uv)
     return float((packed >> 24) & 255u) * (1.0 / 255.0);
 }
 
+// Emissive materials reserve the upper half of materialSlots for the draw index.
+// Missing or ambiguous draws keep their original UVs and material multiplier.
+float2 EmissionUV(uint slots, float2 uv, inout float strength, out bool animated)
+{
+    animated = false;
+    const uint draw = slots >> 16;
+    if (draw == 0u || draw > 512u) return uv;
+    const float4 v = emissionRows[2u * draw - 1u];
+    if (v.w == 0.0) return uv;
+    const float4 u = emissionRows[2u * draw - 2u];
+    animated = v.w > 1.0;
+    strength = u.w;
+    return float2(dot(u.xyz, float3(uv, 1.0)), dot(v.xyz, float3(uv, 1.0)));
+}
+
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
 {
     const uint4 meta = instanceMeta.Load4(instanceId * 96u);
@@ -378,8 +394,14 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
         return true;
     const uint baseUV = instanceMeta.Load(instanceId * 96u + 16u);
     const uint3 packedUv = surfaceUvs.Load3(baseUV * 4u + primitiveId * 12u);
-    const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
+    float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
         UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
+    if ((meta.y >> 24) & 32u)
+    {
+        bool animated;
+        float unused = 0.0;
+        uv = EmissionUV(instanceMeta.Load(instanceId * 96u + 28u), uv, unused, animated);
+    }
     return SampleTextureAlpha(diffuseSlot, uv) >= 0.45;
 }
 
@@ -391,8 +413,9 @@ float4 UnpackRgba8(uint color)
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit)
 {
+    animatedHit = false;
     firstDistance = -1.0;
     if ((flags & FlagHasEmissive) == 0u) return float4(0.0, 0.0, 0.0, 1.0);
     ray.TMax = min(ray.TMax, solidDistance + 0.03);
@@ -413,19 +436,22 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
         if (meta.z == 0u)
             continue;
         const uint materialFlags = meta.y >> 24;
-        const float strength = asfloat(meta.w) * ((materialFlags & 128u) != 0u ? nightEmission : 1.0);
-        if (strength <= 0.0)
-            continue;
+        float strength = asfloat(meta.w);
         const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * 96u + 16u);
         const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
-        const float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
+        float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
         const float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
+        bool animated;
+        coord = EmissionUV(offsets.w, coord, strength, animated);
+        animatedHit = animatedHit || animated;
+        if (materialFlags & 128u) strength *= nightEmission;
+        if (strength <= 0.0) continue;
         // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.
-        const uint group = offsets.w;
+        const uint group = offsets.w & 65535u;
         const bool signal = group != 0u && group <= 4u && (materialFlags & 64u) != 0u;
         if (signal)
         {
@@ -471,11 +497,11 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance)
 
 // A deferred light illuminates surfaces but has no triangles of its own. Test only
 // apertures along the reflected segment, stopping at the first opaque surface.
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool flashHit)
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission)
 {
-    flashHit = false;
+    dynamicEmission = false;
     if (lightCount == 0u)
-        return TraceEmissive(ray, solidDistance, firstDistance);
+        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission);
 
     const float2 start = (ray.Origin.xy - gridOrigin.xy) / 24.0;
     int2 cell = int2(floor(start));
@@ -531,13 +557,15 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
             const float front = t - sqrt(radius2 - d2);
             if (front < ray.TMin || front >= nearest) continue;
             nearest = front;
-            flashHit = flash;
+            dynamicEmission = flash;
             // Preserve hue under the reflection composite's per-channel HDR ceiling.
             glow = lamp.color * (facing * min(1.0, 8.0 / max(RadiancePeak(lamp.color), 1e-4)) *
                 (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
         }
     }
-    const float4 layer = TraceEmissive(ray, nearest, firstDistance);
+    bool animated;
+    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated);
+    dynamicEmission = dynamicEmission || animated;
     if (nearest >= solidDistance) return layer;
     if (firstDistance < 0.0) firstDistance = nearest;
     return float4(layer.rgb + glow * layer.a, 0.0);
@@ -606,10 +634,17 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
         const uint4 material = instanceMeta.Load4(instanceId * 96u + 16u);
         const uint3 packedUv = surfaceUvs.Load3(material.x * 4u + primitiveId * 12u);
         const float2 bary = query.CommittedTriangleBarycentrics();
-        const float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
+        float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
             UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
         const uint normalSlot = material.w & 65535u;
-        const uint specSlot = material.w >> 16;
+        const bool emissive = ((meta.y >> 24) & 32u) != 0u;
+        const uint specSlot = emissive ? 0u : material.w >> 16;
+        if (emissive)
+        {
+            bool animated;
+            float unused = 0.0;
+            uv = EmissionUV(material.w, uv, unused, animated);
+        }
         if (!coarse && normalSlot && material.z)
         {
             const uint2 axes = surfaceUvs.Load2(material.z * 4u + primitiveId * 8u);
@@ -898,7 +933,8 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     if (nl <= 0.0) return 0.0;
     float t, blocker;
     bool solid = TraceDistance(ray, blocker);
-    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t).rgb;
+    bool animated;
+    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t, animated).rgb;
     if (t < 0.0) return 0.0;
     float c = saturate(dot(ray.Direction,axis));
     float ratio = nl * area * c*c*c / 3.14159265;
@@ -1277,8 +1313,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
         light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
     }
     float emissionDistance;
-    bool flashHit;
-    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, flashHit);
+    bool dynamicEmission;
+    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission);
     light = light * emission.a + emission.rgb;
     if (!solid && emissionDistance < 0.0) return 0.0;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
@@ -1568,9 +1604,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
             radiance = 0.0;
         }
         float emissionDistance;
-        bool flashHit;
-        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, flashHit);
-        if (flashHit)
+        bool dynamicEmission;
+        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission);
+        if (dynamicEmission)
         {
             movingHit = true;
             reflectionMotion[id.xy] = 0.0;
@@ -2457,7 +2493,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         {
             float t, diffuseWeight;
             float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight);
-            const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t);
+            bool animated;
+            const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t, animated);
             if (t >= 0.0)
                 indirect = indirect * emission.a + LimitRadiance(emission.rgb, 3.0) * (diffuseWeight * 0.5 / (1.0 + 0.05 * t * t));
             indirect += guided;
@@ -2680,9 +2717,9 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 moving = hit.dynamic;
             }
             float t;
-            bool flashHit;
-            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, flashHit);
-            moving = moving || flashHit;
+            bool dynamicEmission;
+            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission);
+            moving = moving || dynamicEmission;
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
             {

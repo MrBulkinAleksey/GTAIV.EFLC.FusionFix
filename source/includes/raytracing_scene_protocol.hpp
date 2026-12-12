@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 20;
+    constexpr uint32_t Version = 21;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -79,13 +79,22 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t EmissiveNight = 1u << 7;
     }
 
+    // Updated with FrameSerial, independently of mesh and transform uploads.
+    constexpr uint32_t MaxEmissiveDraws = 512;
+    struct EmissiveDraw
+    {
+        float U[3], Strength;
+        float V[3], Active; // 0 = original material, 1 = captured, 2 = recently changed
+    };
+    static_assert(sizeof(EmissiveDraw) == 32);
+
     struct Instance
     {
         uint64_t Id;
         float Transform[3][4];
         uint32_t Flags;
         uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
-        uint32_t MaterialSlots; // normal and specular slots, or traffic group 1..4 for emissive-only lenses
+        uint32_t MaterialSlots; // normal/specular slots, or traffic group (low) and 1-based emissive draw (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved; // emissive multiplier as float bits for emissive materials
@@ -226,6 +235,7 @@ namespace RayTracingSceneProtocol
         uint32_t MotionOnly;   // same instance order and materials as the last acknowledged packet
         MeshResult MeshResults[MaxNewMeshes];
         FrameData Frame;
+        EmissiveDraw Emission[MaxEmissiveDraws];
         Instance Instances[MaxInstances];
         uint8_t GeometryData[GeometryCapacity];
         uint8_t TextureData[TextureCapacity];

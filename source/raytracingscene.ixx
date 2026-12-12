@@ -65,6 +65,7 @@ namespace
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
         uintptr_t normalTexture = 0, specTexture = 0;
+        uintptr_t diffuseParameter = 0; // sampler pointer in the native material parameter array
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
         bool cutout = false;
         bool decal = false;
@@ -247,6 +248,39 @@ namespace
         }
     };
 
+    // Render-thread only. An atlas can be shared by different signs with independent phases.
+    struct SignKey
+    {
+        uintptr_t texture;
+        uint32_t primitives;
+        int x, y, z;
+        bool operator==(const SignKey&) const = default;
+    };
+    struct SignHash
+    {
+        size_t operator()(const SignKey& key) const
+        {
+            return (key.texture >> 4) ^ key.primitives * 16777619u ^ uint32_t(key.x) * 73856093u ^
+                uint32_t(key.y) * 19349663u ^ uint32_t(key.z) * 83492791u;
+        }
+    };
+    SignKey MakeSignKey(uintptr_t texture, uint32_t primitives, float x, float y, float z)
+    {
+        const auto quantize = [](float v) { return std::isfinite(v) && std::abs(v) < 100000.f ? int(std::round(v * 16.f)) : 0; };
+        return {texture, primitives, quantize(x), quantize(y), quantize(z)};
+    }
+    struct SignBinding
+    {
+        SignKey key;
+        uintptr_t parameter;
+    };
+    struct SignSample
+    {
+        Protocol::EmissiveDraw draw{};
+        uint32_t frame = 0, changed = 0;
+        bool ambiguous = false;
+    };
+
     struct Connection
     {
         static constexpr uint32_t StartupMeshBatchStep = 16;
@@ -277,6 +311,8 @@ namespace
         uint32_t newMeshLimit = StartupMeshBatchStep;
         std::shared_ptr<const Snapshot> sent;
         std::vector<uint32_t> dynamicSlots;
+        std::vector<SignBinding> signs;
+        std::unordered_map<SignKey, SignSample, SignHash> signSamples;
         uint64_t fastPackets = 0, fullPackets = 0;
         std::unordered_set<uint64_t> resident;
         TextureTier standardTextures;
@@ -295,6 +331,8 @@ namespace
             newMeshLimit = StartupMeshBatchStep;
             sent.reset();
             dynamicSlots.clear();
+            signs.clear();
+            signSamples.clear();
             resident.clear();
             standardTextures = {};
             detailedTextures = {};
@@ -724,7 +762,10 @@ namespace
             const auto hash = hashes ? Read<uint32_t>(hashes + size_t(i) * 4) : 0u;
             switch (hash)
             {
-            case 0xf1fe2b71u: mesh.grcTexture = resolved; continue; // DiffuseSampler
+            case 0xf1fe2b71u: // DiffuseSampler
+                mesh.grcTexture = resolved;
+                mesh.diffuseParameter = params + i * sizeof(uintptr_t);
+                continue;
             case 0x46b7c64fu: // BumpSampler
             case 0x8ac11cb0u: mesh.normalTexture = resolved; continue; // NormalSampler
             case 0x691b10c8u: // SpecularSampler
@@ -746,7 +787,10 @@ namespace
                 if (!mesh.specTexture) mesh.specTexture = resolved;
             }
             else if (!mesh.grcTexture && !has("envmap") && !has("reflect"))
+            {
                 mesh.grcTexture = resolved;
+                mesh.diffuseParameter = params + i * sizeof(uintptr_t);
+            }
         }
     }
 
@@ -2815,15 +2859,94 @@ namespace
             published.store(std::move(snapshot));
     }
 
-    // Only sample a forward night-emissive shader: other shaders may use c45 for another purpose. The capture is
-    // infrequent and restricted to the forward target; it keeps working when the particular reflected window is offscreen.
-    void ObserveNightEmission(IDirect3DDevice9* device, D3DPRIMITIVETYPE, UINT)
+    void ObserveSign(IDirect3DDevice9* real, UINT primitives, uint32_t frame)
+    {
+        IDirect3DBaseTexture9* texture = nullptr;
+        if (FAILED(real->GetTexture(0, &texture)) || !texture) return;
+        const auto address = reinterpret_cast<uintptr_t>(texture);
+        texture->Release();
+
+        // GTA computes UV as dot(globalAnimUV0/1.xyz, float3(uv, 1)).
+        // The unused fourth components can contain NaNs even on valid draws.
+        float world[4], uv[2][4], strength[4];
+        if (FAILED(real->GetVertexShaderConstantF(3, world, 1)) ||
+            FAILED(real->GetVertexShaderConstantF(208, uv[0], 2)) ||
+            FAILED(real->GetPixelShaderConstantF(66, strength, 1)) ||
+            !std::isfinite(strength[0]) || strength[0] < 0.f || strength[0] > 255.f) return;
+        for (int j = 0; j < 3; ++j)
+            if (!std::isfinite(world[j]) || !std::isfinite(uv[0][j]) || !std::isfinite(uv[1][j]) ||
+                std::abs(uv[0][j]) > 65536.f || std::abs(uv[1][j]) > 65536.f) return;
+
+        const auto key = MakeSignKey(address, primitives, world[0], world[1], world[2]);
+        const Protocol::EmissiveDraw draw{{uv[0][0], uv[0][1], uv[0][2]}, strength[0],
+            {uv[1][0], uv[1][1], uv[1][2]}, 1.f};
+        auto& sample = link.signSamples[key];
+        const bool different = std::memcmp(&sample.draw, &draw, sizeof(draw)) != 0;
+        if (sample.frame != frame)
+        {
+            // A reappearing texture can be a new frame of a cycling sampler.
+            if (sample.frame && (different || frame - sample.frame > 1u)) sample.changed = frame;
+            sample.draw = draw;
+            sample.frame = frame;
+            sample.ambiguous = false;
+        }
+        else if (different)
+            sample.ambiguous = true;
+    }
+
+    // A material can also replace s0 instead of scrolling an atlas. Follow a changed
+    // reference only when a live draw confirms the new texture at this exact placement.
+    uintptr_t SignTexture(SignKey key, uintptr_t parameter)
+    {
+        if (!parameter) return 0;
+        const auto texture = ResolveGrcTexture(Read<uintptr_t>(parameter));
+        if (!texture) return 0;
+        const auto d3d = Read<uintptr_t>(texture + 0x18);
+        if (!d3d || d3d == key.texture) return 0;
+        key.texture = d3d;
+        const auto it = link.signSamples.find(key);
+        return it != link.signSamples.end() && !it->second.ambiguous &&
+            FrameHistory::Frame() - it->second.frame <= 1u ? texture : 0;
+    }
+
+    void PublishSigns(Protocol::Shared& shared)
+    {
+        const auto frame = FrameHistory::Frame();
+        unsigned matched = 0, transformed = 0, changed = 0;
+        for (size_t j = 0; j < link.signs.size(); ++j)
+        {
+            auto& out = shared.Emission[j];
+            out = {};
+            const auto it = link.signSamples.find(link.signs[j].key);
+            if (it == link.signSamples.end() || it->second.ambiguous || frame - it->second.frame > 180u) continue;
+            out = it->second.draw;
+            ++matched;
+            if (it->second.changed && frame - it->second.changed <= 2u)
+            {
+                out.Active = 2.f;
+                ++changed;
+            }
+            if (out.U[0] != 1.f || out.U[1] || out.U[2] || out.V[0] || out.V[1] != 1.f || out.V[2])
+                ++transformed;
+        }
+        static uint32_t lastSweep = 0;
+        if (frame - lastSweep >= 120u)
+        {
+            std::erase_if(link.signSamples, [frame](const auto& pair) { return frame - pair.second.frame > 180u; });
+            if (debugSceneLog)
+                FusionLog::Write("RayTracing", "Signs", "%u of %zu matched, %u with UV transforms, %u changing\n", matched, link.signs.size(), transformed, changed);
+            lastSweep = frame;
+        }
+    }
+
+    // Capture animated draws every frame. Only the global night factor at c45 is shared and sampled infrequently.
+    void ObserveEmission(IDirect3DDevice9* device, D3DPRIMITIVETYPE, UINT primitives)
     {
         if (!reflectionsEnabled.load(std::memory_order_relaxed))
             return;
         const uint32_t frame = FrameHistory::Frame();
         static uint32_t sampledFrame = 0;
-        if (!frame || frame % 30 != 0 || sampledFrame == frame)
+        if (!frame || (link.signs.empty() && (frame % 30 != 0 || sampledFrame == frame)))
             return;
         const auto* target = RenderSkip::CurrentTarget();
         if (!target || std::strcmp(target, "FullScreenCopy") != 0)
@@ -2834,6 +2957,18 @@ namespace
             return;
         const auto number = DrawCapture::ShaderNumber(ps, true);
         ps->Release();
+        // Forward colour variants with TextureSampler at s0 and emissiveMultiplier at c66.
+        switch (number)
+        {
+        case 167: case 168: case 176: case 177:
+        case 179: case 180: case 188: case 189:
+        case 203: case 204: case 211: case 212:
+        case 214: case 215: case 222: case 223:
+        case 380: case 381: case 388: case 389:
+            ObserveSign(real, primitives, frame);
+            break;
+        }
+        if (frame % 30 != 0 || sampledFrame == frame) return;
         if (number != 167 && number != 168 && number != 176 && number != 177 && number != 203 && number != 204 &&
             number != 211 && number != 212 && number != 380 && number != 381 && number != 388 && number != 389)
             return;
@@ -3063,16 +3198,33 @@ namespace
             link.fastPackets = link.fullPackets = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
         }
+        // A sampler swap needs a new texture assignment. Ordinary UV animation keeps
+        // using the no-upload and motion-only paths.
+        if (!sceneChanged && !link.moreToSend && std::ranges::any_of(link.signs, [](const SignBinding& sign) {
+                const auto texture = SignTexture(sign.key, sign.parameter);
+                if (!texture) return false;
+                auto current = sign.key;
+                current.texture = Read<uintptr_t>(texture + 0x18);
+                if (auto it = link.signSamples.find(current); it != link.signSamples.end())
+                    it->second.changed = FrameHistory::Frame();
+                return true;
+            }))
+            link.moreToSend = true;
         if (!sceneChanged && snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
+        {
+            PublishSigns(shared);
             return;
+        }
 
         if (snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
             !sweepCaches && shared.SeenSerial == shared.Serial && PublishMotion(shared, *snapshot))
         {
             link.sent = std::move(snapshot);
+            PublishSigns(shared);
             return;
         }
         ++link.fullPackets;
+        link.signs.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
@@ -3174,12 +3326,26 @@ namespace
                     }
                 }
                 uint32_t diffuseSlot = 0;
+                uintptr_t diffuse = mesh.grcTexture;
+                SignKey sign{};
+                if (mesh.emissive && mesh.grcTexture && !mesh.IsSignal() && index >= snapshot->instances.size() &&
+                    !instance.overrideTexture && !mesh.uvs.empty() && link.signs.size() < Protocol::MaxEmissiveDraws)
+                {
+                    const auto& m = instance.objectToWorld;
+                    sign = MakeSignKey(Read<uintptr_t>(diffuse + 0x18), static_cast<uint32_t>(mesh.indices.size() / 3),
+                        m[0][3], m[1][3], m[2][3]);
+                    if (const auto current = SignTexture(sign, mesh.diffuseParameter))
+                    {
+                        diffuse = current;
+                        sign.texture = Read<uintptr_t>(current + 0x18);
+                    }
+                }
                 if (!mesh.storefront && !mesh.uvs.empty())
                 {
                     const bool detailed = instance.detailedTexture || (mesh.cutout && !mesh.decal);
                     diffuseSlot = PublishTexture(instance.overrideTexture, detailed, serial, now, decodeBudget, texBytes);
-                    if (!diffuseSlot && mesh.grcTexture != instance.overrideTexture)
-                        diffuseSlot = PublishTexture(mesh.grcTexture, detailed, serial, now, decodeBudget, texBytes);
+                    if (!diffuseSlot && diffuse != instance.overrideTexture)
+                        diffuseSlot = PublishTexture(diffuse, detailed, serial, now, decodeBudget, texBytes);
                 }
                 if (firstInstance)
                 {
@@ -3197,6 +3363,11 @@ namespace
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
+                if (diffuseSlot && sign.texture)
+                {
+                    link.signs.push_back({sign, mesh.diffuseParameter});
+                    out.MaterialSlots |= static_cast<uint32_t>(link.signs.size()) << 16;
+                }
                 if (diffuseSlot && !mesh.emissive && instance.detailedTexture)
                 {
                     if (!isDynamic && mesh.normalTexture)
@@ -3209,6 +3380,7 @@ namespace
             }
         if (sweepCaches)
             std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
+        PublishSigns(shared);
         shared.InstanceCount = instances;
         shared.MotionOnly = 0;
         shared.DynamicCount = static_cast<uint32_t>(std::ranges::count_if(link.dynamicSlots,
@@ -3258,7 +3430,7 @@ namespace
                         pDwdStoreGlobal = Read<uintptr_t>(target + 2);
                 }
 
-                DrawCapture::AddObserver(&ObserveNightEmission);
+                DrawCapture::AddObserver(&ObserveEmission);
                 Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
                     if (!reflectionsEnabled.load(std::memory_order_relaxed))

@@ -73,9 +73,11 @@ namespace DxrReflections
         float waterTime, waterPad[3];
         float signCenters[32][4], signExtents[32][4];
         uint32_t signMasks[256];
+        Protocol::EmissiveDraw emission[Protocol::MaxEmissiveDraws];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32);
+    static_assert(sizeof(Constants) <= 65536);
 
     template <UINT FrameSlots>
     class Pass
@@ -400,7 +402,10 @@ namespace DxrReflections
                 if (reuse && cb.cacheEpoch == lastLightingEpoch) cb.flags |= 1u << 31;
                 if (!diffuse) cb.flags &= ~Protocol::ReflectionFlags::HasDiffuse;
                 if (scene.HasEmissive())
+                {
                     cb.flags |= Protocol::ReflectionFlags::HasEmissive;
+                    std::memcpy(cb.emission, scene.Emission(), sizeof(cb.emission));
+                }
                 const auto sampling = cb.flags & (Protocol::ReflectionFlags::Adaptive | Protocol::ReflectionFlags::RoughRays |
                     Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget |
                     Protocol::ReflectionFlags::Reflections | Protocol::ReflectionFlags::Lighting |
@@ -426,11 +431,15 @@ namespace DxrReflections
                 {
                     // Rank by apparent size and active intensity. Unselected signs still use cosine sampling.
                     const auto& signs = scene.Signs();
+                    const auto signGain = [&](const auto& b) {
+                        const auto* draw = b.draw && b.draw <= Protocol::MaxEmissiveDraws ? &cb.emission[b.draw - 1] : nullptr;
+                        return (draw && draw->Active ? draw->Strength : b.strength) * (b.night ? cb.nightEmission : 1.0f);
+                    };
                     std::vector<std::pair<float, size_t>> ranked;
                     for (size_t j = 0; j < signs.size(); ++j)
                     {
                         const auto& b = signs[j];
-                        const float gain = b.strength * (b.night ? cb.nightEmission : 1.0f);
+                        const float gain = signGain(b);
                         float d2 = 0;
                         for (int a = 0; a < 3; ++a)
                         {
@@ -448,13 +457,31 @@ namespace DxrReflections
                         std::memcpy(cb.signCenters[j], b.center, sizeof(b.center));
                         std::memcpy(cb.signExtents[j], b.extent, sizeof(b.extent));
                         cb.signCenters[j][3] = b.radius;
-                        cb.signExtents[j][3] = (std::min)(8.0f, b.strength * (b.night ? cb.nightEmission : 1.0f));
+                        cb.signExtents[j][3] = (std::min)(8.0f, signGain(b));
                         auto edge = [&](int a, float side) {
                             return int(std::floor((b.center[a] + side * (16.0f + b.radius) - cb.gridOrigin[a]) / 24.0f));
                         };
+                        // Age cached indirect light locally as an animated atlas changes frames.
+                        uint32_t phase = 0;
+                        if (b.draw && b.draw <= Protocol::MaxEmissiveDraws && cb.emission[b.draw - 1].Active)
+                        {
+                            phase = b.texture;
+                            const auto& draw = cb.emission[b.draw - 1];
+                            auto hash = [&](float f) {
+                                uint32_t bits;
+                                std::memcpy(&bits, &f, sizeof(bits));
+                                phase = (phase ^ bits) * 16777619u;
+                            };
+                            for (float f : draw.U) hash(f);
+                            for (float f : draw.V) hash(f);
+                            hash(draw.Strength);
+                        }
                         for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(15, edge(1,1)); ++y)
                             for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(15, edge(0,1)); ++x)
+                            {
                                 cb.signMasks[y*16+x] |= 1u << j;
+                                cb.cellKeys[y*16+x] += phase;
+                            }
                     }
                 }
                 // Keep the closest visible apertures independent of the lighting spheres.
