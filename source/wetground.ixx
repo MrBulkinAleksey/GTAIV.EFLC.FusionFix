@@ -167,7 +167,7 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     const D3DXVECTOR4 wet(R.fWetness * R.fWetGround, R.fWetGroundPuddles, rain, float(std::fmod(seconds, 1000.0)));
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4Wet"), &wet);
     const float material[] = { 1.0f - R.fWetPuddleRoughness, R.fWetPuddleSpecular };
-    effect->SetFloatArray("puddleMaterial", material, 2);
+    effect->SetFloatArray(effect->GetParameterByName(nullptr, "puddleMaterial"), material, 2);
     const D3DXVECTOR4 shape(1.0f / R.fWetGroundPuddleSize, R.fWetGroundRipples, 15.0f, R.fWetGroundDarkening);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4Shape"), &shape);
     const int mask = R.nWetGroundMaterials;

@@ -880,6 +880,7 @@ public:
             return;
 
         auto entity = EntityStack.back();
+        if (!bCapturing && entity != PlayerShadowEntity) return;
 
         // What every draw is recorded with: most entities stand still, and the rest of the state is taken only for
         // the draws that moved
@@ -1067,7 +1068,7 @@ public:
         IDirect3DIndexBuffer9* indices = nullptr;
         IDirect3DBaseTexture9* texture0 = nullptr;
         IDirect3DBaseTexture9* vertexTexture0 = nullptr;
-        float vsConstants[21 * 4]{};
+        float vsConstants[22 * 4]{};
         float vsBones[BoneTexels * 4]{};
         float psConstants[7 * 4]{};
 
@@ -1104,7 +1105,7 @@ public:
             device->GetIndices(&indices);
             device->GetTexture(0, &texture0);
             device->GetTexture(D3DVERTEXTEXTURESAMPLER0, &vertexTexture0);
-            device->GetVertexShaderConstantF(0, vsConstants, 21);
+            device->GetVertexShaderConstantF(0, vsConstants, 22);
             device->GetVertexShaderConstantF(64, vsBones, BoneTexels);
             device->GetPixelShaderConstantF(0, psConstants, 7);
             for (size_t i = 0; i < std::size(RenderStates); ++i)
@@ -1133,7 +1134,7 @@ public:
             device->SetIndices(indices);
             device->SetTexture(0, texture0);
             device->SetTexture(D3DVERTEXTEXTURESAMPLER0, vertexTexture0);
-            device->SetVertexShaderConstantF(0, vsConstants, 21);
+            device->SetVertexShaderConstantF(0, vsConstants, 22);
             device->SetVertexShaderConstantF(64, vsBones, BoneTexels);
             device->SetPixelShaderConstantF(0, psConstants, 7);
             for (size_t i = 0; i < std::size(RenderStates); ++i)
@@ -1221,7 +1222,7 @@ public:
         using namespace TemporalAA;
 
         bool capturing = bCapturing;
-        bCapturing = false;
+        bCapturing = bCapturingPlayerShadow = false;
 
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (device && OnGBufferBeforeMotion)
@@ -1506,45 +1507,13 @@ public:
         if (FAILED(PlayerShadowTex->GetSurfaceLevel(0, &atlasSurf)) || !atlasSurf)
             return false;
 
-        // Save minimal D3D9 state touched by the pass
-        IDirect3DSurface9* savedRT = nullptr;
-        IDirect3DSurface9* savedDS = nullptr;
-        IDirect3DVertexShader9* savedVS = nullptr;
-        IDirect3DPixelShader9* savedPS = nullptr;
-        IDirect3DVertexDeclaration9* savedDecl = nullptr;
-        IDirect3DIndexBuffer9* savedIB = nullptr;
-        IDirect3DVertexBuffer9* savedVB0 = nullptr;
-        UINT savedOff0 = 0, savedStride0 = 0;
-        D3DVIEWPORT9 savedVP{};
-        DWORD savedZEnable = 0, savedZWrite = 0, savedZFunc = 0, savedAlpha = 0, savedATest = 0;
-        DWORD savedCull = 0, savedScissor = 0, savedColorWrite = 0, savedStencil = 0, savedFVF = 0;
-        float savedVSConsts[22 * 4]{};
-        float savedBones[BoneTexels * 4]{};
-
-        device->GetRenderTarget(0, &savedRT);
-        device->GetDepthStencilSurface(&savedDS);
-        device->GetViewport(&savedVP);
-        device->GetVertexShader(&savedVS);
-        device->GetPixelShader(&savedPS);
-        device->GetVertexShaderConstantF(0, savedVSConsts, 22);
-        device->GetVertexShaderConstantF(64, savedBones, BoneTexels);
-        device->GetVertexDeclaration(&savedDecl);
-        device->GetIndices(&savedIB);
-        device->GetStreamSource(0, &savedVB0, &savedOff0, &savedStride0);
-        device->GetFVF(&savedFVF);
-        device->GetRenderState(D3DRS_ZENABLE, &savedZEnable);
-        device->GetRenderState(D3DRS_ZWRITEENABLE, &savedZWrite);
-        device->GetRenderState(D3DRS_ZFUNC, &savedZFunc);
-        device->GetRenderState(D3DRS_ALPHABLENDENABLE, &savedAlpha);
-        device->GetRenderState(D3DRS_ALPHATESTENABLE, &savedATest);
-        device->GetRenderState(D3DRS_CULLMODE, &savedCull);
-        device->GetRenderState(D3DRS_SCISSORTESTENABLE, &savedScissor);
-        device->GetRenderState(D3DRS_COLORWRITEENABLE, &savedColorWrite);
-        device->GetRenderState(D3DRS_STENCILENABLE, &savedStencil);
-
-        bInternalDraw = true;
-        device->SetRenderTarget(0, atlasSurf);
-        device->SetDepthStencilSurface(PlayerShadowDS);
+        StateBackup backup(device);
+        for (DWORD i = 1; i < 4; ++i)
+            device->SetRenderTarget(i, nullptr);
+        const HRESULT bound = device->SetRenderTarget(0, atlasSurf);
+        atlasSurf->Release();
+        if (FAILED(bound) || FAILED(device->SetDepthStencilSurface(PlayerShadowDS)))
+            return false;
         D3DVIEWPORT9 fullVP{ 0, 0, AtlasW, AtlasH, 0.0f, 1.0f };
         device->SetViewport(&fullVP);
         device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
@@ -1555,7 +1524,9 @@ public:
         device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
         device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
         device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED);
-        device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        if (FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0)))
+            return false;
+        bInternalDraw = true;
         device->SetPixelShader(PlayerShadowPS);
 
         const uint32_t tileCount = std::min<uint32_t>(count, 8);
@@ -1689,38 +1660,6 @@ public:
 
         bInternalDraw = false;
 
-        // Restore D3D9 state
-        device->SetRenderTarget(0, savedRT);
-        device->SetDepthStencilSurface(savedDS);
-        device->SetViewport(&savedVP);
-        device->SetVertexShader(savedVS);
-        device->SetPixelShader(savedPS);
-        device->SetVertexShaderConstantF(0, savedVSConsts, 22);
-        device->SetVertexShaderConstantF(64, savedBones, BoneTexels);
-        if (savedDecl)
-            device->SetVertexDeclaration(savedDecl);
-        else
-            device->SetFVF(savedFVF);
-        device->SetIndices(savedIB);
-        device->SetStreamSource(0, savedVB0, savedOff0, savedStride0);
-        device->SetRenderState(D3DRS_ZENABLE, savedZEnable);
-        device->SetRenderState(D3DRS_ZWRITEENABLE, savedZWrite);
-        device->SetRenderState(D3DRS_ZFUNC, savedZFunc);
-        device->SetRenderState(D3DRS_ALPHABLENDENABLE, savedAlpha);
-        device->SetRenderState(D3DRS_ALPHATESTENABLE, savedATest);
-        device->SetRenderState(D3DRS_CULLMODE, savedCull);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, savedScissor);
-        device->SetRenderState(D3DRS_COLORWRITEENABLE, savedColorWrite);
-        device->SetRenderState(D3DRS_STENCILENABLE, savedStencil);
-
-        SAFE_RELEASE(savedRT);
-        SAFE_RELEASE(savedDS);
-        SAFE_RELEASE(savedVS);
-        SAFE_RELEASE(savedPS);
-        SAFE_RELEASE(savedDecl);
-        SAFE_RELEASE(savedIB);
-        SAFE_RELEASE(savedVB0);
-        atlasSurf->Release();
         return true;
     }
 

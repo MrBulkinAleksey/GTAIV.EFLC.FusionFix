@@ -60,7 +60,7 @@ index b0ac352..17e1062 100644
              endif
            endif
          endrep
-@@ -324,6 +357,204 @@
+@@ -324,5 +357,203 @@
          add r31.w, c157.y, -r18.w
        endif
      endif
@@ -264,7 +264,6 @@ index b0ac352..17e1062 100644
 +    endif
      mul r26.xyz, r26, r31.w
      mov oC0, r26
-     
 @@ -406,3 +637,171 @@
      mul r17.x, r17.x, r17.y
      mul r13.w, r13.w, r17.x

@@ -89,7 +89,14 @@ namespace DxrScene
                     ResetSceneContents(log);
                 sceneEpoch = shared->Frame.SceneEpoch;
                 const auto buildStart = firstBuild ? GetTickCount64() : 0;
+                LARGE_INTEGER begin{}, end{};
+                QueryPerformanceCounter(&begin);
                 const auto built = Build();
+                QueryPerformanceCounter(&end);
+                const uint64_t elapsed = end.QuadPart - begin.QuadPart;
+                buildTicks += elapsed;
+                maxBuildTicks = (std::max)(maxBuildTicks, elapsed);
+                ++buildCount;
                 ReportMemory(log);
                 if (firstBuild)
                     log("DXR scene startup CPU: allocate scene resources %llu ms, prepare and submit first build %llu ms (%u new meshes, %u KiB geometry, %u KiB textures)",
@@ -610,6 +617,8 @@ namespace DxrScene
         std::map<uint32_t, uint32_t> holes;
         uint64_t attributeUploads = 0, peakBytes = 0, sampleStart = 0;
         uint32_t evictions = 0, repacks = 0;
+        uint64_t buildTicks = 0, maxBuildTicks = 0;
+        uint32_t buildCount = 0;
 
         void FreeWords(uint32_t offset, uint32_t count)
         {
@@ -740,6 +749,11 @@ namespace DxrScene
             log("DXR scene buffers MiB (estimated, includes uploads): %.1f peak %.1f, BLAS %.1f textures %.1f attributes %.1f TLAS/meta %.1f scratch %.1f uploads %.1f transient %.1f, attribute copies %.1f MiB, repacks %u, evictions %.1f/s",
                 total/mib, peakBytes/mib, residentBytes/mib, bytes(texturePool)/mib, normalCapacityBytes/mib, tables/mib,
                 scratch/mib, uploads/mib, transient/mib, attributeUploads/mib, repacks, seconds > 0 ? evictions/seconds : 0.0);
+            LARGE_INTEGER hz{};
+            if (QueryPerformanceFrequency(&hz) && buildCount)
+                log("DXR scene CPU (including previous build fence): %u builds, avg %.3f ms, max %.3f ms",
+                    buildCount, 1000.0 * buildTicks / hz.QuadPart / buildCount, 1000.0 * maxBuildTicks / hz.QuadPart);
+            buildTicks = maxBuildTicks = buildCount = 0;
             sampleStart = now;
             attributeUploads = repacks = evictions = 0;
         }

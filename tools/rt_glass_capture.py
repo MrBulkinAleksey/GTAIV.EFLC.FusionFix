@@ -37,7 +37,7 @@ def main():
         rows.append(0)  # PNG filter: none
         for x in range(width):
             rgba = struct.unpack_from("<4e", data, 22 + (y * width + x) * 8)
-            if kind == "glass" and x == 0 and y == 0:
+            if x == 0 and y == 0 and (kind == "glass" or rgba[3] == 0 and any(rgba[:3])):
                 stamp = rgba
                 rows.append(0)  # the helper reserves this pixel for the frame stamp
                 continue
@@ -57,7 +57,9 @@ def main():
     header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     mask.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) +
                      png_chunk(b"IDAT", zlib.compress(bytes(rows))) + png_chunk(b"IEND", b""))
-    total = width * height - (kind == "glass")
+    total = width * height - (stamp is not None)
+    if stamp and all(math.isfinite(v) and v.is_integer() and 0 <= v < 2048 for v in stamp[:3]):
+        print("scene frame", int(stamp[0]) | int(stamp[1]) << 11 | int(stamp[2]) << 22)
     print(f"{kind} reflection {width}x{height}" + (f", frame stamp {stamp}" if stamp is not None else ""))
     print(f"reflected hits (positive depth): {covered}/{total} ({100 * covered / total if total else 0:.2f}%), non-finite: {nonfinite}")
     if kind == "world":

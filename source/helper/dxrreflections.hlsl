@@ -614,7 +614,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         }
     }
 
-    // Local lights: fill lights unshadowed, top-2 brightest shadowed + 1 RIS-sampled shadowed
+    // Keep the two brightest local lights and sample the rest for opaque reflections.
     uint best[2] = { 0xffffffffu, 0xffffffffu };
     float bestScore[2] = { 0.0, 0.0 };
     float bestAtten[2] = { 0.0, 0.0 };
@@ -772,24 +772,19 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
     const float tolerance = max(0.15, 0.025 * expected);
     if (mismatch > tolerance) return false;
 
-    if (storefront)
+    const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
+    confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, storefront ? 0.06 : 0.04, edge);
+    if (storefront && spread <= 0.0)
     {
-        const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
-        confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, 0.06, edge);
-        if (spread <= 0.0)
-        {
-            light = max(glassSceneColor[pixel].rgb, 0.0);
-            return true;
-        }
+        light = max(glassSceneColor[pixel].rgb, 0.0);
+        return true;
     }
-
-    else confidence = smoothstep(0.0, 0.04, 1.0 - max(abs(ndc.x), abs(ndc.y))) * (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch));
     // The pre-fog scene is the same colour source SSR stored for this frame. Fall back to the upscaler input only
     // when the optional pre-fog copy is unavailable.
     const bool hasPreFog = (flags & FlagHasGlassSceneColor) != 0u;
     light = clamp(hasPreFog ? glassSceneColor[pixel].rgb : sceneColor[pixel].rgb, 0.0, 8.0);
     if (spread <= 0.0) return true;
-    const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, 1.0, 8.0);
+    const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, storefront ? 0.0 : 1.0, 8.0);
     [branch]
     if (radius >= 0.75)
     {

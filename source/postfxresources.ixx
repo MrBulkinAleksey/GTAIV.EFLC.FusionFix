@@ -353,6 +353,7 @@ public:
         D3DXHANDLE SceneTex2D, SkinIDTex2D, SkinLightTex2D, vec4SkinStep, fSkinStrength;
         D3DXHANDLE techSkinLight, techSkinScatter, techSkinScatterFinal, techSkinDebug;
         D3DXHANDLE techGIContactDenoise, techGIContactTemporal, techGIContactUpsample, ContactInTex2D, ContactHistTex2D, fContactBlend;
+        D3DXHANDLE rayFrameStamp, WetMaskTex2D, wetReflectionScale;
         D3DXHANDLE RayReflectionsTex2D, fUseRayReflections, vec2RayReflectionInvSize;
     } SSREffectHandles = {};
 
@@ -1807,6 +1808,9 @@ public:
                 h.fGIMaxBrightness = SSREffect->GetParameterByName(nullptr, "fGIMaxBrightness");
                 h.techGIUpsample = SSREffect->GetTechniqueByName("GIUpsample");
                 h.techGIContactDenoise = SSREffect->GetTechniqueByName("GIContactDenoise");
+                h.rayFrameStamp = SSREffect->GetParameterByName(nullptr, "rayFrameStamp");
+                h.WetMaskTex2D = SSREffect->GetParameterByName(nullptr, "WetMaskTex2D");
+                h.wetReflectionScale = SSREffect->GetParameterByName(nullptr, "wetReflectionScale");
                 h.RayReflectionsTex2D = SSREffect->GetParameterByName(nullptr, "RayReflectionsTex2D");
                 h.fUseRayReflections = SSREffect->GetParameterByName(nullptr, "fUseRayReflections");
                 h.vec2RayReflectionInvSize = SSREffect->GetParameterByName(nullptr, "vec2RayReflectionInvSize");

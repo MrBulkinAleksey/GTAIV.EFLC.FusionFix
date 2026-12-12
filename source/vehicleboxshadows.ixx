@@ -1331,6 +1331,10 @@ export struct VehicleBoxShadows
     static inline int playerAtlasTileCount = 0;
     static inline uint32_t playerAtlasFrame = 0;
     static inline bool playerAtlasBound = false;
+    static constexpr D3DSAMPLERSTATETYPE atlasStates[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
+        D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
+    static inline DWORD savedAtlasStates[std::size(atlasStates)]{};
+    static inline IDirect3DBaseTexture9* savedAtlasTexture = nullptr;
     static inline float savedPlayerConsts[16]{};
     static inline bool playerConstsSaved = false;
 
@@ -1792,6 +1796,11 @@ export struct VehicleBoxShadows
         if (playerAtlasBound)
             if (auto pDevice = rage::grcDevice::GetD3DDevice())
                 RageDirect3DDevice9::SetTextureBoth(pDevice, 12, nullptr);
+        if (savedAtlasTexture)
+        {
+            savedAtlasTexture->Release();
+            savedAtlasTexture = nullptr;
+        }
         if (shapesTexture)
         {
             shapesTexture->Release();
@@ -2278,13 +2287,17 @@ export struct VehicleBoxShadows
             const auto& req = playerAtlasTiles[playerTile].req;
             if (!playerAtlasBound)
             {
+                auto* real = RageDirect3DDevice9::RealDevice(pDevice);
+                real->GetTexture(12, &savedAtlasTexture);
+                for (size_t i = 0; i < std::size(atlasStates); ++i)
+                    real->GetSamplerState(12, atlasStates[i], &savedAtlasStates[i]);
                 RageDirect3DDevice9::SetTextureBoth(pDevice, 12, TemporalAA::GetPlayerShadowAtlas());
-                pDevice->SetSamplerState(12, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-                pDevice->SetSamplerState(12, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-                pDevice->SetSamplerState(12, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-                pDevice->SetSamplerState(12, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                pDevice->SetSamplerState(12, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                pDevice->SetSamplerState(12, D3DSAMP_SRGBTEXTURE, FALSE);
+                RageDirect3DDevice9::SetSamplerStateBoth(pDevice, 12, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+                RageDirect3DDevice9::SetSamplerStateBoth(pDevice, 12, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+                RageDirect3DDevice9::SetSamplerStateBoth(pDevice, 12, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+                RageDirect3DDevice9::SetSamplerStateBoth(pDevice, 12, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+                RageDirect3DDevice9::SetSamplerStateBoth(pDevice, 12, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+                RageDirect3DDevice9::SetSamplerStateBoth(pDevice, 12, D3DSAMP_SRGBTEXTURE, FALSE);
                 playerAtlasBound = true;
             }
             const float tileParams[4] = {
@@ -2337,7 +2350,11 @@ export struct VehicleBoxShadows
         }
         if (playerAtlasBound)
         {
-            RageDirect3DDevice9::SetTextureBoth(pDevice, 12, nullptr);
+            RageDirect3DDevice9::SetTextureBoth(pDevice, 12, savedAtlasTexture);
+            if (savedAtlasTexture) savedAtlasTexture->Release();
+            savedAtlasTexture = nullptr;
+            for (size_t i = 0; i < std::size(atlasStates); ++i)
+                RageDirect3DDevice9::SetSamplerStateBoth(pDevice, 12, atlasStates[i], savedAtlasStates[i]);
             playerAtlasBound = false;
         }
         constantsOn = false;

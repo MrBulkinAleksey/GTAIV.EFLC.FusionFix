@@ -179,7 +179,7 @@ namespace DxrReflections
                 cb.flags = frame->Flags;
                 if (scene.HasEmissive())
                     cb.flags |= Protocol::ReflectionFlags::HasEmissive;
-                if (!hasHistory)
+                if (!hasHistory || lastFrame + 1u != frame->FrameIndex)
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 if (!ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
@@ -270,6 +270,7 @@ namespace DxrReflections
 
                 parity ^= 1u;
                 hasHistory = true;
+                lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 return traceGlass;
             }
@@ -318,6 +319,7 @@ namespace DxrReflections
         bool initialized = false;
         bool failed = false;
         bool hasHistory = false;
+        uint32_t lastFrame = 0;
         bool cacheCleared = false;
         bool glassFailed = false;
 
