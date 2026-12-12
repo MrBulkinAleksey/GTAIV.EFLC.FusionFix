@@ -167,8 +167,17 @@ namespace DxrReflections
                 activeHeight = height;
                 if (capacity.Width != texWidth || capacity.Height != texHeight)
                 {
+                    ReleaseSizeDependent();
+                    texWidth = UINT(capacity.Width);
+                    texHeight = capacity.Height;
+                }
+                // Lighting-only sessions need none of the six full-size reflection UAVs.
+                // Keep allocated targets alive across toggles for in-flight descriptor slices.
+                const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
+                if (reflections && !reflectionGuide)
+                {
                     const auto start = GetTickCount64();
-                    CreateSizeDependent(UINT(capacity.Width), capacity.Height);
+                    CreateReflectionTargets(texWidth, texHeight);
                     log("DXR reflection buffers MiB (estimated): guide/motion/history %.1f, radiance cache %.1f",
                         double(texWidth) * texHeight * 48 / 1048576.0, double(RadianceWidth) * RadianceHeight * 4 / 1048576.0);
                     log("DXR reflection targets %ux%u allocated in %llu ms", texWidth, texHeight, GetTickCount64() - start);
@@ -201,30 +210,35 @@ namespace DxrReflections
                 }
                 const bool traceGlass = glass && psoGlass;
                 bool lighting = !lightingFailed && (frame->Flags & Protocol::ReflectionFlags::Lighting);
-                if (lighting && !litComposite)
+                const bool surfaceLighting = lighting && (frame->Flags &
+                    (Protocol::ReflectionFlags::Lighting & ~Protocol::ReflectionFlags::Fog));
+                if (lighting && (!litComposite || (surfaceLighting && !lightingDelta)))
                 {
                     try
                     {
-                        if (!psoLighting) psoLighting = CreateComputePso(DxrTraceLightingShader, sizeof(DxrTraceLightingShader));
                         if (!psoResolve) psoResolve = CreateComputePso(DxrResolveLightingShader, sizeof(DxrResolveLightingShader));
-                        lightingDelta = CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        // History is optional on devices close to their memory budget.
-                        try
+                        if (!litComposite) litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        if (surfaceLighting)
                         {
-                            auto halfTarget = [&] { return CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT); };
-                            previousLighting = halfTarget();
-                            lightingSurface = halfTarget();
-                            previousSurface = halfTarget();
+                            if (!psoLighting) psoLighting = CreateComputePso(DxrTraceLightingShader, sizeof(DxrTraceLightingShader));
+                            lightingDelta = CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                            // History is optional on devices close to their memory budget.
+                            try
+                            {
+                                auto halfTarget = [&] { return CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT); };
+                                previousLighting = halfTarget();
+                                lightingSurface = halfTarget();
+                                previousSurface = halfTarget();
+                            }
+                            catch (const std::exception& ex)
+                            {
+                                previousLighting.Reset();
+                                lightingSurface.Reset();
+                                previousSurface.Reset();
+                                log("DXR lighting using spatial filtering only: %s", ex.what());
+                            }
                         }
-                        catch (const std::exception& ex)
-                        {
-                            previousLighting.Reset();
-                            lightingSurface.Reset();
-                            previousSurface.Reset();
-                            log("DXR lighting using spatial filtering only: %s", ex.what());
-                        }
-                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * (previousLighting ? 16 : 10) / 1048576.0);
+                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * (previousLighting ? 16 : (lightingDelta ? 10 : 8)) / 1048576.0);
                     }
                     catch (const std::exception& ex)
                     {
@@ -329,7 +343,6 @@ namespace DxrReflections
                 if (!counters) cb.flags &= ~Protocol::ReflectionFlags::Profile;
                 if (traceGlass && (cb.flags & Protocol::ReflectionFlags::GlassCull) && !scene.ProjectGlass(cb.glassDepth))
                     cb.flags &= ~Protocol::ReflectionFlags::GlassCull;
-                const bool reflections = (cb.flags & Protocol::ReflectionFlags::Reflections) != 0;
                 const bool tiled = reflections && (cb.flags & Protocol::ReflectionFlags::Tiles) != 0;
                 const bool profile = (cb.flags & Protocol::ReflectionFlags::Profile) != 0;
                 const float sharedPressure = frame->EffectPressure;
@@ -481,12 +494,15 @@ namespace DxrReflections
                         cmd->Dispatch(20, 12, 1);
                         UavBarrier(cmd, froxels.Get());
                     }
-                    cmd->SetPipelineState(psoLighting.Get());
-                    cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
-                    UavBarrier(cmd, lightingDelta.Get());
+                    if (surfaceLighting)
+                    {
+                        cmd->SetPipelineState(psoLighting.Get());
+                        cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+                        UavBarrier(cmd, lightingDelta.Get());
+                    }
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
-                    if (previousLighting)
+                    if (surfaceLighting && previousLighting)
                     {
                         // Each command list owns its descriptor slice until its fence completes.
                         lightingDelta.Swap(previousLighting);
@@ -902,9 +918,8 @@ namespace DxrReflections
             cmd->ResourceBarrier(1, &b);
         }
 
-        void CreateSizeDependent(uint32_t w, uint32_t h)
+        void CreateReflectionTargets(uint32_t w, uint32_t h)
         {
-            ReleaseSizeDependent();
             reflectionMotion = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             reflectionGuide = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             historyA = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -924,8 +939,6 @@ namespace DxrReflections
                     dispatchArgs.Reset();
                 }
             }
-            texWidth = w;
-            texHeight = h;
             hasHistory = false;
         }
 
