@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 13;
+    constexpr uint32_t Version = 14;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -141,7 +141,9 @@ namespace RayTracingSceneProtocol
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
-        float ClipToWorld[4][4];
+        float ClipToRelativeWorld[4][4]; // inverse of the translation-free view-projection
+        float EyePosition[3];
+        float EyePad;
         float WorldToClip[4][4];
         float PreviousWorldToClip[4][4];
         float Jitter[2];

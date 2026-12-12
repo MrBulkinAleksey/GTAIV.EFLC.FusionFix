@@ -2272,7 +2272,15 @@ public:
         if (wantRt)
         {
             RayTracingSceneProtocol::FrameData rtInput{};
-            const auto invVp = CurrentCamera.ViewProjectionNoJitter.Inverse();
+            // Keep the large world translation out of the inverse before converting to float.
+            // At distance, cancellation in homogeneous XYZ can move a receiver behind its own wall.
+            auto relativeView = CurrentCamera.View;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                relativeView.m[3][axis] = 0.0;
+                rtInput.EyePosition[axis] = frame.CameraPosition[axis];
+            }
+            const auto invVp = (relativeView * CurrentCamera.ProjectionNoJitter).Inverse();
             const auto& prevVp = PreviousCamera.Valid ? PreviousCamera.ViewProjectionNoJitter : CurrentCamera.ViewProjectionNoJitter;
             for (int row = 0; row < 4; ++row)
             {
@@ -2280,7 +2288,7 @@ public:
                 {
                     // Transpose from D3D row-vector convention to HLSL column-vector mul(M, v)
                     rtInput.WorldToClip[row][col] = static_cast<float>(CurrentCamera.ViewProjectionNoJitter.m[col][row]);
-                    rtInput.ClipToWorld[row][col] = static_cast<float>(invVp.m[col][row]);
+                    rtInput.ClipToRelativeWorld[row][col] = static_cast<float>(invVp.m[col][row]);
                     rtInput.PreviousWorldToClip[row][col] = static_cast<float>(prevVp.m[col][row]);
                 }
             }

@@ -27,7 +27,8 @@ namespace DxrReflections
 
     struct alignas(16) Constants
     {
-        float clipToWorld[4][4];
+        float clipToRelativeWorld[4][4];
+        float eyePosition[4];
         float worldToClip[4][4];
         float previousWorldToClip[4][4];
         uint32_t renderSize[2];
@@ -61,8 +62,8 @@ namespace DxrReflections
         uint32_t cacheEpoch, padding[2];
         uint32_t cellKeys[256];
     };
-    static_assert(offsetof(Constants, lights) == 336);
-    static_assert(sizeof(Constants) == 336 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024);
+    static_assert(offsetof(Constants, lights) == 352);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024);
 
     template <UINT FrameSlots>
     class Pass
@@ -232,7 +233,8 @@ namespace DxrReflections
 
                 // Update constants
                 Constants cb{};
-                std::memcpy(cb.clipToWorld, frame->ClipToWorld, sizeof(cb.clipToWorld));
+                std::memcpy(cb.clipToRelativeWorld, frame->ClipToRelativeWorld, sizeof(cb.clipToRelativeWorld));
+                std::memcpy(cb.eyePosition, frame->EyePosition, sizeof(frame->EyePosition));
                 std::memcpy(cb.worldToClip, frame->WorldToClip, sizeof(cb.worldToClip));
                 std::memcpy(cb.previousWorldToClip, frame->PreviousWorldToClip, sizeof(cb.previousWorldToClip));
                 cb.renderSize[0] = width;
@@ -295,11 +297,7 @@ namespace DxrReflections
                 cb.glassRoughness = frame->GlassRoughness;
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
-                {
-                    const float w = cb.clipToWorld[3][2];
-                    const float eye = std::abs(w) > 1e-8f ? cb.clipToWorld[axis][2] / w : 0.0f;
-                    cb.gridOrigin[axis] = std::floor(eye / 24.0f) * 24.0f - 192.0f;
-                }
+                    cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
                     const auto& l = frame->Lights[i];

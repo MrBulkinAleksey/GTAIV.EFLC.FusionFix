@@ -851,10 +851,9 @@ namespace
     PriorityCamera MakePriorityCamera(const Protocol::FrameData& frame)
     {
         PriorityCamera camera{};
-        const float eyeW = frame.ClipToWorld[3][2];
-        if (!(frame.Flags & Protocol::ReflectionFlags::Enabled) || !std::isfinite(eyeW) || std::abs(eyeW) <= 1e-8f)
+        if (!(frame.Flags & Protocol::ReflectionFlags::Enabled))
             return camera;
-        camera.eye = { frame.ClipToWorld[0][2] / eyeW, frame.ClipToWorld[1][2] / eyeW, frame.ClipToWorld[2][2] / eyeW };
+        camera.eye = { frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2] };
         if (!std::isfinite(Dot(camera.eye, camera.eye)))
             return {};
         camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;

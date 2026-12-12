@@ -23,7 +23,8 @@ struct LocalLight
 
 cbuffer Constants : register(b0)
 {
-    row_major float4x4 clipToWorld;
+    row_major float4x4 clipToRelativeWorld;
+    float4 eyePosition;
     row_major float4x4 worldToClip;
     row_major float4x4 previousWorldToClip;
     uint2 renderSize;
@@ -199,17 +200,16 @@ float3 DecodeGBufferNormal(float4 g)
 
 float3 EyePosition()
 {
-    const float4 eye = mul(clipToWorld, float4(0.0, 0.0, 1.0, 0.0));
-    return abs(eye.w) > 1e-8 ? eye.xyz / eye.w : 0.0;
+    return eyePosition.xyz;
 }
 
 float3 Unproject(float2 samplePosition, float z, out bool valid)
 {
     const float2 shifted = samplePosition - jitter;
     const float2 ndc = float2(shifted.x * (2.0 / float(renderSize.x)) - 1.0, 1.0 - shifted.y * (2.0 / float(renderSize.y)));
-    const float4 world = mul(clipToWorld, float4(ndc, z, 1.0));
-    valid = abs(world.w) > 1e-8 && all(isfinite(world));
-    return valid ? world.xyz / world.w : 0.0;
+    const float4 relative = mul(clipToRelativeWorld, float4(ndc, z, 1.0));
+    valid = abs(relative.w) > 1e-8 && all(isfinite(relative));
+    return valid ? EyePosition() + relative.xyz / relative.w : 0.0;
 }
 
 float3 WorldAt(int2 pixel, out bool valid)
