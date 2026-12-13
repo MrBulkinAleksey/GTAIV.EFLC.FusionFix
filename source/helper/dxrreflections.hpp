@@ -75,7 +75,7 @@ namespace DxrReflections
         uint32_t lampIndices[64];
         uint32_t lampMasks[256][2]; // two 32-bit masks per 24 m cell
         float waterTime;
-        uint32_t flashWords, waterPad[2];
+        uint32_t flashWords, giMode, rippleCount;
         float signCenters[32][4], signExtents[32][4];
         uint32_t signMasks[256];
         Protocol::EmissiveDraw emission[Protocol::MaxEmissiveDraws];
@@ -387,6 +387,30 @@ namespace DxrReflections
                     previousReservoirs = make();
                     reservoirs.Swap(first);
                 });
+                // Each half-resolution GI reservoir occupies eight R32 words. Fall back
+                // to the original cosine estimator independently of direct-light reuse.
+                if (surfaceLighting && previousLighting && (cb.flags & F::DiffuseGI) && !giFailed)
+                {
+                    if (!giReservoirs)
+                    {
+                        const UINT w = (texWidth + 1) / 2, h = (texHeight + 1) / 2;
+                        try
+                        {
+                            if (w > 4096 || uint64_t(w) * h * 64 > 160ull * 1024 * 1024)
+                                throw std::runtime_error("history exceeds 160 MiB or texture width limit");
+                            auto first = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
+                            oldGiReservoirs = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
+                            giReservoirs.Swap(first);
+                            log("DXR GI reservoirs: %.1f MiB", double(w) * h * 64 / 1048576.0);
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            giFailed = true;
+                            log("DXR GI reservoir fallback: %s", ex.what());
+                        }
+                    }
+                    if (giReservoirs) cb.giMode = lastGi ? 2u : 1u;
+                }
                 cb.eyePosition[3] = frame->FogDensity;
                 cb.gridOrigin[2] = frame->CloudCover;
                 cb.gridOrigin[3] = frame->ScreenGIIntensity;
@@ -544,7 +568,7 @@ namespace DxrReflections
                     const int y0 = (std::max)(0, cell(l, 1, -r)), y1 = (std::min)(15, cell(l, 1, r));
                     uint32_t lightKey = quantize(l.InverseRadius) ^ l.Flags ^
                         (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
-                    if (reuse || reflections || traceWater)
+                    if (reuse || reflections || traceWater || cb.giMode)
                         for (int j = 0; j < 3; ++j)
                             lightKey = lightKey * 16777619u + quantize(l.Position[j]) + quantize(l.Color[j]) * 257u +
                                 quantize(l.Direction[j]) * 65537u;
@@ -553,7 +577,7 @@ namespace DxrReflections
                         {
                             const int index = y * 16 + x;
                             cb.masks[index][i / 32] |= 1u << (i % 32);
-                            if (reuse || reflections || traceWater) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
+                            if (reuse || reflections || traceWater || cb.giMode) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
                         }
                 }
                 if (lampCount > 64)
@@ -572,7 +596,7 @@ namespace DxrReflections
                         for (int x = (std::max)(0, cell(l, 0, -margin)); x <= x1; ++x)
                             cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
-                if (reuse) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
+                if (reuse || cb.giMode) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 // Advance only alongside the reservoir ping-pong, never for a fog/water-only frame.
@@ -672,7 +696,7 @@ namespace DxrReflections
                     {
                         cmd->SetPipelineState(psoLighting.Get());
                         cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
-                        UavBarrier(cmd, lightingDelta.Get());
+                        UavBarrier(cmd, nullptr);
                     }
                     if (traceWater)
                     {
@@ -689,6 +713,7 @@ namespace DxrReflections
                         lightingDelta.Swap(previousLighting);
                         lightingSurface.Swap(previousSurface);
                         if (useReservoirs) reservoirs.Swap(previousReservoirs);
+                        if (cb.giMode) giReservoirs.Swap(oldGiReservoirs);
                     }
                     if (traceWater)
                     {
@@ -722,6 +747,7 @@ namespace DxrReflections
                 wroteMotion = reflections;
                 parity ^= 1u;
                 hasHistory = true;
+                lastGi = cb.giMode != 0;
                 lastWater = cb.waterFlags;
                 lastSampling = sampling;
                 lastLightingEpoch = cb.cacheEpoch;
@@ -743,7 +769,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 16;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 24;
+        static constexpr UINT UavCount = 26;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 7;
@@ -759,7 +785,7 @@ namespace DxrReflections
         bool counterReady[FrameSlots]{};
         LightHistory lightHistory;
         NeeCache nee;
-        static constexpr UINT EventCount = 24; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 27; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         uint64_t events[EventCount]{};
         uint32_t profiles = 0;
@@ -789,6 +815,8 @@ namespace DxrReflections
         UINT descriptorSize = 0;
         uint32_t texWidth = 0, texHeight = 0, activeWidth = 0, activeHeight = 0;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
+        ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
+        bool giFailed = false, lastGi = false;
         ComPtr<ID3D12Resource> probes, froxels, reservoirs, previousReservoirs;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog;
         ComPtr<ID3D12PipelineState> psoWater;
@@ -890,6 +918,9 @@ namespace DxrReflections
             if (events[16])
                 log("DXR light history per frame: %llu candidates, %llu unmatched, %llu merged (%llu after reordering)",
                     events[16]/profiles, events[17]/profiles, events[18]/profiles, events[19]/profiles);
+            if (events[24])
+                log("DXR GI per frame: %llu fresh paths, %llu history candidates, %llu reused after visibility",
+                    events[24]/profiles, events[25]/profiles, events[26]/profiles);
             if (events[20] || events[22])
                 log("DXR sign sampling per frame: %llu triangle rays (%llu lit), %llu bounds rays (%llu lit)",
                     events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles);
@@ -966,7 +997,7 @@ namespace DxrReflections
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-            // Root signature: b0 CBV + t0..t14 SRV table + u0..u23 UAV table
+            // Root signature: b0/b1 CBVs + SRV and UAV tables
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             srvRange.NumDescriptors = SrvCount;
@@ -1109,6 +1140,9 @@ namespace DxrReflections
             lastWater = 0;
             reservoirs.Reset();
             previousReservoirs.Reset();
+            giReservoirs.Reset();
+            oldGiReservoirs.Reset();
+            giFailed = lastGi = false;
             unavailable = 0;
             historyA.Reset();
             historyB.Reset();
@@ -1263,6 +1297,8 @@ namespace DxrReflections
             makeTexUav(UavBase + 21, previousWater.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 22, waterNormals.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 23, previousWaterNormals.Get(), DXGI_FORMAT_R32_UINT);
+            makeTexUav(UavBase + 24, giReservoirs.Get(), DXGI_FORMAT_R32_UINT);
+            makeTexUav(UavBase + 25, oldGiReservoirs.Get(), DXGI_FORMAT_R32_UINT);
         }
     };
 }

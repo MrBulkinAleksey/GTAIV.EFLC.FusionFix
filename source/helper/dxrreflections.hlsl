@@ -85,7 +85,8 @@ cbuffer Constants : register(b0)
     uint4 lampMasks[128];
     float waterTime;
     uint flashWords;
-    uint2 waterPad;
+    uint giMode; // 0 disabled, 1 seed, 2 reuse
+    uint rippleCount;
     float4 signCenters[32]; // xyz world centre, w bounding radius
     float4 signExtents[32]; // xyz world half extents, w active strength
     uint4 signMasks[64];
@@ -164,7 +165,8 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // water samples, reflected rays, sun tests, refracted rays and bottom hits,
 // reservoir candidates, unmatched candidates, merged samples, reordered merges,
 // triangle rays, lit triangle proposals, bounds rays and lit bounds proposals.
-#define WORK_LIST_HEADER 24
+// Fresh GI paths, compatible candidates and verified reuse.
+#define WORK_LIST_HEADER 27
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -355,6 +357,7 @@ struct HitInfo
     bool frontFace;
     bool dynamic;
     bool ticker;
+    bool foliage;
     float4 motion;
 };
 
@@ -753,6 +756,29 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
     const uint address = instanceId * 96u;
     const uint4 stamp = instanceMeta.Load4(address + 80u);
     info.ticker = (stamp.w & 256u) != 0u; // InstanceFlags::Ticker
+    // Restrict material overrides to known shader families. Keep the texture
+    // response within each family, including the coarse fallback without maps.
+    info.foliage = (stamp.w & 1024u) != 0u;
+    if (info.foliage)
+    {
+        info.specular = min(info.specular, 0.035);
+        info.roughness = max(info.roughness, 0.62);
+    }
+    else if (stamp.w & 2048u)
+    {
+        info.specular = clamp(info.specular, 0.045, 0.09);
+        info.roughness = clamp(info.roughness * 0.65, 0.16, 0.44);
+    }
+    else if (stamp.w & 512u)
+    {
+        info.specular = 0.04;
+        info.roughness = min(info.roughness, 0.16);
+    }
+    else if ((meta.y >> 24) & 8u)
+    {
+        info.specular = min(info.specular, 0.055);
+        info.roughness = max(info.roughness, 0.38);
+    }
     if (stamp.y != 0u && stamp.x == frame)
     {
         const float3 world = ray.Origin + ray.Direction * info.t;
@@ -1118,6 +1144,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             diffuse += albedo * sunLight * nl;
             highlight += sunLight * GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness);
         }
+        else if (hit.foliage && nl < 0.0 &&
+                 !TraceShadowAny(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0), true))
+        {
+            // Thin cutout leaves transmit tinted backlight without changing alpha.
+            diffuse += albedo * sunColor * sunIntensity * (-nl * 0.28);
+        }
     }
 
 #ifndef DXR_COMPACT_TRACE
@@ -1271,7 +1303,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
     const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
     const float3 ibl = environment * fresnel * (1.0 - 0.75 * rough);
-    return max(diffuse + highlight + ibl, 0.0);
+    return max(diffuse * (1.0 - f0) + highlight + ibl, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence)
@@ -2916,11 +2948,121 @@ uint2 LightingPixel(uint2 cell)
     return min(cell * 2u + uint2(frame & 1u, (frame >> 1) & 1u), renderSize - 1u);
 }
 
+// One fresh cosine sample plus reprojected temporal and spatial reservoirs.
+// Each path stores a static secondary vertex. Its original projected solid
+// angle converts the old proposal to the current receiver's cosine measure.
+RWTexture2D<uint> giReservoirs : register(u24);
+RWTexture2D<uint> oldGiReservoirs : register(u25);
+
+struct GiPath
+{
+    float3 position;
+    float3 normal;
+    float3 radiance;
+    float geometry;
+    uint age;
+};
+
+float GiGeometry(float3 n, float3 direction, float3 hitNormal, float d2)
+{
+    return saturate(dot(n,direction)) * saturate(dot(hitNormal,-direction)) / max(d2,0.01);
+}
+
+float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction)
+{
+    CountEvent(24);
+    reuseFraction = 0.0;
+    if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24 || receiverReactive[pixel] > 0.2) return fresh;
+    GiPath chosen;
+    chosen.position = origin + ray.Direction * hit.t;
+    chosen.normal = hit.worldNormal;
+    chosen.radiance = fresh;
+    chosen.geometry = GiGeometry(n, ray.Direction, chosen.normal, hit.t * hit.t);
+    chosen.age = 0;
+    if (chosen.geometry < 1e-5 || !all(isfinite(fresh))) return fresh;
+    float sum = RadiancePeak(fresh);
+    uint samples = 1;
+    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
+    if (giMode == 2u && (flags & FlagHistoryValid) && prev.w > 0.01)
+    {
+        const float2 projected = PreviousReceiver(pixel, prev);
+        const int2 center = PreviousCell(projected);
+        const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
+        const int2 offset = (frame & 2u) ? side : -side;
+        [loop] for (uint j = 0; j < (budgetPressure > 0.5 ? 1u : 2u); ++j)
+        {
+            int2 tap = center + (j == 0 ? int2(0,0) : offset);
+            if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
+            float4 guide = previousSurface[tap];
+            if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.06,0.012 * prev.w) ||
+                dot(n,UnpackOctNormal(guide.xy)) < 0.95) continue;
+            int2 a = tap * int2(4,2);
+            uint tag = oldGiReservoirs[a + int2(3,0)];
+            uint count = min(tag >> 24u, j == 0 ? 4u : 1u);
+            uint age = (tag >> 20u) & 15u;
+            if (!count || age >= 4u) continue;
+            GiPath candidate;
+            candidate.position = asfloat(uint3(oldGiReservoirs[a], oldGiReservoirs[a + int2(1,0)],
+                oldGiReservoirs[a + int2(2,0)]));
+            if (ScreenSlot(candidate.position, 0u) != oldGiReservoirs[a + int2(3,1)]) continue;
+            float3 d = candidate.position - origin;
+            float d2 = dot(d,d);
+            if (d2 < 0.0225 || d2 > 256.0) continue;
+            candidate.normal = UnpackOctNormal(float2(tag & 1023u, (tag >> 10u) & 1023u) * (2.0/1023.0) - 1.0);
+            candidate.geometry = GiGeometry(n, d * rsqrt(d2), candidate.normal, d2);
+            float oldGeometry = asfloat(oldGiReservoirs[a + int2(2,1)]);
+            float jacobian = candidate.geometry / max(oldGeometry, 1e-5);
+            if (jacobian < 0.33 || jacobian > 3.0) continue;
+            uint rg = oldGiReservoirs[a + int2(0,1)];
+            uint bw = oldGiReservoirs[a + int2(1,1)];
+            candidate.radiance = f16tof32(uint3(rg & 65535u, rg >> 16u, bw & 65535u));
+            candidate.age = age + 1u;
+            float weight = RadiancePeak(candidate.radiance) * f16tof32(bw >> 16u) * jacobian * count;
+            if (!(weight > 0.0) || !isfinite(weight)) continue;
+            CountEvent(25);
+            samples += count;
+            sum += weight;
+            if (Random(state) * sum < weight) chosen = candidate;
+        }
+    }
+    if (sum < 1e-5) return fresh;
+    if (chosen.age)
+    {
+        // Verify both the connection and the continued presence of the endpoint.
+        float3 delta = chosen.position - origin;
+        float distanceToHit = length(delta);
+        RayDesc testRay;
+        testRay.Origin = origin;
+        testRay.Direction = delta / distanceToHit;
+        testRay.TMin = 0.035;
+        testRay.TMax = distanceToHit + 0.025;
+        float t;
+        if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > 0.024) return fresh;
+        CountEvent(26);
+    }
+    float normalization = min(4.0, sum / (samples * max(1e-6,RadiancePeak(chosen.radiance))));
+    uint2 dest = cell * uint2(4,2);
+    uint2 oct = uint2(round(saturate(PackOctNormal(chosen.normal)*0.5+0.5)*1023.0));
+    uint3 rgb = f32tof16(chosen.radiance);
+    giReservoirs[dest] = asuint(chosen.position.x);
+    giReservoirs[dest + uint2(1,0)] = asuint(chosen.position.y);
+    giReservoirs[dest + uint2(2,0)] = asuint(chosen.position.z);
+    giReservoirs[dest + uint2(3,0)] = oct.x | (oct.y << 10u) | (chosen.age << 20u) | (samples << 24u);
+    giReservoirs[dest + uint2(0,1)] = rgb.x | (rgb.y << 16u);
+    giReservoirs[dest + uint2(1,1)] = rgb.z | (f32tof16(normalization) << 16u);
+    giReservoirs[dest + uint2(2,1)] = asuint(chosen.geometry);
+    giReservoirs[dest + uint2(3,1)] = ScreenSlot(chosen.position,0u);
+    reuseFraction = 1.0 - 1.0 / samples;
+    return LimitRadiance(chosen.radiance * normalization, 0.48);
+}
+
 [numthreads(8, 8, 1)]
 void TraceLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
     lightingDelta[id.xy] = 0.0;
+    if (giMode) giReservoirs[id.xy * uint2(4,2) + uint2(3,0)] = 0u;
     if (flags & FlagLightingHistory) lightingSurface[id.xy] = 0.0;
     if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
     const uint2 pixel = LightingPixel(id.xy);
@@ -2955,6 +3097,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, shop);
 
     float3 indirect = 0.0;
+    float giReuse = 0.0;
     if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
     {
         uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
@@ -2991,7 +3134,9 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
                 bounce *= 1.0 - coverage * saturate(gridOrigin.w) * confidence * (1.0 - range * range);
             }
             indirect = LimitRadiance(bounce, 1.5) * (0.32 / (1.0 + 0.08 * hit.t * hit.t));
+
         }
+        float3 directEmission = 0.0;
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
             float t, diffuseWeight;
@@ -3006,8 +3151,13 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             // The same pane may already have contributed through either ray.
             // Use the area estimate as a floor instead of summing it twice.
             const float3 direct = shop.area + WindowLight(origin, n, state, shop.covered);
-            indirect += max(guided, direct) - shop.nativeFill;
+            directEmission = max(guided, direct) - shop.nativeFill;
         }
+        // Only the diffuse bounce participates. Emissive sampling and native
+        // storefront corrections stay current even when the bounce is reused.
+        if (giMode && solid)
+            indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse);
+        indirect += directEmission;
     }
     if (flags & FlagProbes)
     {
@@ -3015,7 +3165,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         // Keep short-range path detail when the per-pixel integrator is also enabled.
         const float screenWeight = (flags & FlagScreenGI) ? saturate(gridOrigin.w) : 0.0;
         const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);
-        indirect += probes * gain;
+        indirect += probes * gain * (1.0 - giReuse);
     }
     const float shadow = shop.shadow + (1.0 - shop.shadow) * min(occlusion, 0.65);
     const float4 result = float4(indirect, shadow) * fade;

@@ -79,6 +79,8 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t EmissiveNight = 1u << 7;
         // Higher flags travel in the last word of the helper's 96-byte instance metadata.
         constexpr uint32_t Ticker = 1u << 8;
+        constexpr uint32_t Foliage = 1u << 10;
+        constexpr uint32_t CarPaint = 1u << 11;
         constexpr uint32_t WindowPane = 1u << 9; // already sampled by the dedicated glass area lights
     }
 

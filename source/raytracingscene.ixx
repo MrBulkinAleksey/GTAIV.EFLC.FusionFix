@@ -76,6 +76,7 @@ namespace
         bool emissive = false;
         bool emissiveNight = false;
         bool window = false;
+        uint32_t materialFlags = 0;
         bool emissiveOnly = false;
         uint32_t additiveBlend = 0;
         float emissiveMultiplier = 1.0f;
@@ -1327,6 +1328,13 @@ namespace
             }
         }
         mesh->cutout = source.cutout;
+        if (source.cutout && (EffectNamed(source.shader, "gta_trees", true) ||
+            EffectNamed(source.shader, "gta_trees_extended", true)))
+            mesh->materialFlags = Protocol::InstanceFlags::Foliage;
+        else if (EffectNamed(source.shader, "gta_vehicle_paint1", true) ||
+            EffectNamed(source.shader, "gta_vehicle_paint2", true) ||
+            EffectNamed(source.shader, "gta_vehicle_paint3", true))
+            mesh->materialFlags = Protocol::InstanceFlags::CarPaint;
         mesh->decal = source.decal;
         mesh->storefront = source.storefront;
         mesh->emissive = source.emissive;
@@ -3773,7 +3781,7 @@ namespace
                     (mesh.emissive ? Protocol::InstanceFlags::Emissive : 0u) |
                     (mesh.emissiveOnly ? Protocol::InstanceFlags::EmissiveOnly : 0u) |
                     (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u) |
-                    (mesh.window ? Protocol::InstanceFlags::WindowPane : 0u) |
+                    mesh.materialFlags | (mesh.window ? Protocol::InstanceFlags::WindowPane : 0u) |
                     (mesh.ticker && !instance.overrideTexture ? Protocol::InstanceFlags::Ticker : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
