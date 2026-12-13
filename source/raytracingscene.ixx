@@ -199,6 +199,8 @@ namespace
     };
     std::mutex priorityCameraMutex;
     PriorityCamera priorityCamera;
+    struct CasterRegion { float center[3], radiusSquared; };
+    std::vector<CasterRegion> priorityCasters;
     std::array<PriorityFrustum, 2> priorityReflections{};
 
     // The main-view draw loop and DXR publication both run on the render thread.
@@ -2454,6 +2456,7 @@ namespace
         {
             std::lock_guard lock(priorityCameraMutex);
             priorityReflections = {};
+            priorityCasters.clear();
         }
         auto empty = std::make_shared<Snapshot>();
         empty->sceneEpoch = ++sceneEpoch;
@@ -2606,9 +2609,11 @@ namespace
         const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle, candidates); });
         CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped, candidates); });
         PriorityCamera camera;
+        std::vector<CasterRegion> casters;
         {
             std::lock_guard lock(priorityCameraMutex);
             camera = priorityCamera;
+            if (camera.adaptive) casters = priorityCasters;
         }
         const auto reflections = ReflectedPriorityFrusta(camera);
         {
@@ -2619,10 +2624,17 @@ namespace
         {
             return std::ranges::any_of(reflections, [&](const auto& frustum) { return bounds.Intersects(frustum); });
         };
+        const auto affectsLighting = [&](const WorldBox& bounds) {
+            return std::ranges::any_of(casters, [&](const auto& region) {
+                return bounds.DistanceSquared(region.center) <= region.radiusSquared;
+            });
+        };
         const float reflectedPedDistance = (std::min)(nonBuildingRadius, Protocol::StorefrontRange);
         for (auto& candidate : candidates)
         {
             candidate.priorityDistanceSquared = candidate.distanceSquared;
+            if (candidate.distanceSquared > 20.f * 20.f && affectsLighting(candidate.bounds))
+                candidate.priorityDistanceSquared = (std::max)(400.f, candidate.distanceSquared * 0.6f);
             if ((candidate.flags & Protocol::InstanceFlags::Ped) == 0)
                 continue;
             if (candidate.entity == playerPed)
@@ -2728,7 +2740,8 @@ namespace
                 candidate.priorityDistanceSquared = candidate.distanceSquared;
                 if (candidate.distanceSquared <= nearDistanceSquared)
                     continue;
-                const bool visible = candidate.bounds.Intersects(camera.frustum) || visibleInGlass(candidate.bounds);
+                const bool visible = candidate.bounds.Intersects(camera.frustum) || visibleInGlass(candidate.bounds) ||
+                    affectsLighting(candidate.bounds);
                 if (visible)
                     staticCache.visibleUntil[candidate.entity] = now + visibilityGraceMs;
                 const float weight = visible ? 0.5f : staticCache.visibleUntil.contains(candidate.entity) ? 0.7f : 1.0f;
@@ -3392,6 +3405,27 @@ namespace
             }
         }
         FillLights(out);
+        // Retain off-screen casters of visible lights across the next collection.
+        std::lock_guard lock(priorityCameraMutex);
+        priorityCasters.clear();
+        if (priorityCamera.adaptive && (out.Flags & Protocol::ReflectionFlags::LocalShadows))
+        {
+            for (uint32_t i = 0; i < out.LightCount && priorityCasters.size() < 48; ++i)
+            {
+                const auto& l = out.Lights[i];
+                if (!(l.InverseRadius > 0) || !(l.Flags & (Protocol::LightFlags::Lamp |
+                    Protocol::LightFlags::Vehicle | Protocol::LightFlags::Window | Protocol::LightFlags::Spot))) continue;
+                const float r = (std::min)(32.f, 1.f / l.InverseRadius);
+                WorldBox volume{};
+                for (int a = 0; a < 3; ++a)
+                {
+                    volume.min[a] = l.Position[a] - r;
+                    volume.max[a] = l.Position[a] + r;
+                }
+                if (volume.Intersects(priorityCamera.frustum))
+                    priorityCasters.push_back({{l.Position[0], l.Position[1], l.Position[2]}, r*r});
+            }
+        }
     }
 
     // Retain the acknowledged instance table and texture assignments while only transforms

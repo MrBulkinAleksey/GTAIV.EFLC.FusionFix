@@ -122,6 +122,7 @@ namespace DxrScene
             }
             catch (const std::exception& failure)
             {
+                residentMeta.clear();
                 shared->Result = Protocol::Status::Failed;
                 log("DXR scene: %s", failure.what());
             }
@@ -395,6 +396,8 @@ namespace DxrScene
         bool pressure = false;
         using TransformKey = std::pair<uint64_t, uint32_t>;
         std::vector<Protocol::Instance> lastTransforms;
+        // Mirrors the single GPU metadata table, independent of upload packet rotation.
+        std::vector<InstanceMeta> residentMeta;
         uint32_t lastMotionFrame = 0;
 
         static void Check(HRESULT hr, const char* message)
@@ -1046,6 +1049,7 @@ namespace DxrScene
             buildTick = refits = 0;
             pressure = false;
             lastTransforms.clear();
+            residentMeta.clear();
         }
 
         uint32_t Build()
@@ -1235,7 +1239,7 @@ namespace DxrScene
             const D3D12_RANGE noRead{ 0, 0 };
             Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
             // A packet may predate the last change of membership. Restore its static tail once.
-            const bool motion = shared->MotionOnly && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
+            const bool motion = shared->MotionOnly && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
                 shared->InstanceCount == placedInstances && previousDescs.size() == placedInstances;
             if (!motion)
             {
@@ -1263,6 +1267,9 @@ namespace DxrScene
                 for (size_t j = 0; j < lastTransforms.size(); ++j)
                     if (lastTransforms[j].Owner)
                         previousSlots.emplace(TransformKey{lastTransforms[j].Id, lastTransforms[j].Owner}, j);
+            const size_t known = residentMeta.size();
+            if (known < shared->InstanceCount) residentMeta.resize(shared->InstanceCount);
+            uint32_t firstDirty = shared->InstanceCount, endDirty = 0;
             Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
             auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
             auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
@@ -1406,24 +1413,32 @@ namespace DxrScene
                         meta.valid = 1;
                     }
                 }
-                metaDst[placed] = meta;
+                if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)
+                {
+                    residentMeta[placed] = meta;
+                    firstDirty = (std::min)(firstDirty, placed);
+                    endDirty = placed + 1;
+                }
                 ++placed;
             }
             lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
             lastMotionFrame = shared->Frame.FrameIndex;
             instances->Unmap(0, nullptr);
+            // Coalesce changes into one copy, including unchanged gaps from the CPU mirror.
+            const uint64_t offsetBytes = uint64_t(firstDirty) * sizeof(InstanceMeta);
+            const uint64_t dirtyBytes = endDirty > firstDirty ? uint64_t(endDirty - firstDirty) * sizeof(InstanceMeta) : 0;
+            if (dirtyBytes) std::memcpy(metaDst + firstDirty, residentMeta.data() + firstDirty, dirtyBytes);
             metaUpload->Unmap(0, nullptr);
-            const auto metaCount = placed;
             if (motion)
             {
                 placed = placedInstances;
                 storefronts = placedStorefronts;
                 emissives = placedEmissive;
             }
-            if (metaCount)
+            if (dirtyBytes)
             {
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyBufferRegion(metaBuffer.Get(), 0, metaUpload.Get(), 0, uint64_t(metaCount) * sizeof(InstanceMeta));
+                list->CopyBufferRegion(metaBuffer.Get(), offsetBytes, metaUpload.Get(), offsetBytes, dirtyBytes);
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
@@ -1464,7 +1479,7 @@ namespace DxrScene
                 list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
             }
             Check(list->Close(), "could not close scene build");
-            if ((placed && dirty) || metaCount || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            if ((placed && dirty) || dirtyBytes || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);

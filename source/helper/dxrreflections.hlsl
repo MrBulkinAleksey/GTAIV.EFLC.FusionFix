@@ -1759,7 +1759,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
         const float strength = max(budgetPressure, (flags & FlagAdaptive) ? 0.5 : 0.0);
         const float4 material = gbufferSpecular[pixel];
         const float contribution = min(material.r, material.b) * (1.0 - rough);
-        if (!stable || rough < 0.10 || speed > 8.0 || variance > 0.45)
+        const bool urgent = !stable || rough < 0.10 || speed > 8.0 || variance > 0.45;
+        if (urgent)
         {
             if (flags & FlagAdaptive) skip = 0;
         }
@@ -1768,8 +1769,24 @@ void Trace(uint3 id : SV_DispatchThreadID)
             skip = any(id.xy & 3u) ? 4 : 0;
         else if (viewDepth > 25.0 && contribution < strength * 0.45 && rough > 0.18 && !IsAnchor(id.xy))
             skip = 2;
-        // Rotate a fine sample through the sparse lattice while retaining the fixed
-        // anchor needed for reconstruction. Never thin a newly exposed receiver.
+
+        if (flags & FlagAdaptive)
+        {
+            // Reserve anchors and disocclusions. Redistribute the remaining fine rays
+            // within this wave without increasing the number chosen by the coarse policy.
+            const bool eligible = !urgent && !IsAnchor(id.xy);
+            const uint budget = WaveActiveCountBits(eligible && skip == 0);
+            const float need = max(variance * 2.0, max(speed * 0.1, contribution));
+            const bool important = eligible && need > 0.3;
+            const uint high = WaveActiveCountBits(important);
+            const uint low = WaveActiveCountBits(eligible && !important);
+            const uint highRank = WavePrefixCountBits(important);
+            const uint lowRank = WavePrefixCountBits(eligible && !important);
+            const uint rank = important ? (highRank + frame) % max(high,1u) :
+                high + (lowRank + frame) % max(low,1u);
+            if (eligible) skip = rank < budget ? 0 : (skip == 0 ? 2 : skip);
+        }
+        // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
         if (skip == 4 && ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u)) skip = 0;
     }
     if (skip != 0)
