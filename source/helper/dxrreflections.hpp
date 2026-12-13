@@ -6,6 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 #include "dxrscene.hpp"
+#include "dxrlighthistory.hpp"
 
 // Compiled from dxrreflections.hlsl (cs_6_5) by premake5 prebuildcommands into build/
 #include "dxr_ResetTiles.h"
@@ -81,9 +82,10 @@ namespace DxrReflections
         Protocol::TickerData tickers;
         Protocol::WindowEmitter windows[Protocol::MaxWindows];
         uint32_t windowMasks[256];
+        uint32_t previousToCurrent[Protocol::MaxLights / 2];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks));
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent));
     static_assert(sizeof(Constants) <= 65536);
 
     template <UINT FrameSlots>
@@ -121,7 +123,7 @@ namespace DxrReflections
             counters.Reset();
             std::fill_n(counterReady, FrameSlots, false);
             std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
-            std::fill_n(events, 16, 0ull);
+            std::fill_n(events, EventCount, 0ull);
             timingSamples = profiles = budgetSamples = 0;
             budgetSum = pressure = target = 0;
             activeWidth = activeHeight = 0;
@@ -568,6 +570,10 @@ namespace DxrReflections
                 if (reuse) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
+                // Advance only alongside the reservoir ping-pong, never for a fog/water-only frame.
+                const bool useReservoirs = lighting && surfaceLighting && previousLighting && (cb.flags & F::Reservoirs);
+                if (!useReservoirs || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
+                if (useReservoirs) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
 
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, motion, reactive, nativeOutput);
@@ -674,7 +680,7 @@ namespace DxrReflections
                         // Each command list owns its descriptor slice until its fence completes.
                         lightingDelta.Swap(previousLighting);
                         lightingSurface.Swap(previousSurface);
-                        if (cb.flags & F::Reservoirs) reservoirs.Swap(previousReservoirs);
+                        if (useReservoirs) reservoirs.Swap(previousReservoirs);
                     }
                     if (traceWater)
                     {
@@ -700,7 +706,7 @@ namespace DxrReflections
                 if (profile)
                 {
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, false);
-                    cmd->CopyBufferRegion(counters.Get(), slot * 64ull, workList.Get(), 0, 64);
+                    cmd->CopyBufferRegion(counters.Get(), slot * EventBytes, workList.Get(), 0, EventBytes);
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, true);
                     counterReady[slot] = true;
                 }
@@ -741,7 +747,10 @@ namespace DxrReflections
         ComPtr<ID3D12CommandSignature> indirect;
         ComPtr<ID3D12Resource> workList, dispatchArgs, counters;
         bool counterReady[FrameSlots]{};
-        uint64_t events[16]{};
+        LightHistory lightHistory;
+        static constexpr UINT EventCount = 20; // workList header, matches ResetTiles
+        static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
+        uint64_t events[EventCount]{};
         uint32_t profiles = 0;
         double gpuMs[300]{}, budgetSum = 0;
         unsigned budgetSamples = 0;
@@ -853,12 +862,12 @@ namespace DxrReflections
         {
             if (!counterReady[slot]) return;
             counterReady[slot] = false;
-            const size_t offset = slot * 64;
-            D3D12_RANGE range{ offset, offset + 64 };
+            const size_t offset = slot * EventBytes;
+            D3D12_RANGE range{ offset, offset + EventBytes };
             void* data{};
             if (FAILED(counters->Map(0, &range, &data))) return;
-            const auto* words = static_cast<const uint32_t*>(data) + slot * 16;
-            for (int i = 0; i < 16; ++i) events[i] += words[i];
+            const auto* words = static_cast<const uint32_t*>(data) + slot * EventCount;
+            for (UINT i = 0; i < EventCount; ++i) events[i] += words[i];
             const D3D12_RANGE none{};
             counters->Unmap(0, &none);
             if (++profiles < 300) return;
@@ -867,10 +876,13 @@ namespace DxrReflections
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
                 events[2]/profiles, events[3]/profiles, events[10]/profiles, events[4]/profiles, events[5]/profiles,
                 events[8]/profiles, events[7] ? events[6]*100.0/events[7] : 0.0, events[7]/profiles);
+            if (events[16])
+                log("DXR light history per frame: %llu candidates, %llu unmatched, %llu merged (%llu after reordering)",
+                    events[16]/profiles, events[17]/profiles, events[18]/profiles, events[19]/profiles);
             if (events[11])
                 log("DXR water per frame: %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
                     events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
-            std::fill_n(events, 16, 0ull);
+            std::fill_n(events, EventCount, 0ull);
             profiles = 0;
         }
 
@@ -979,7 +991,7 @@ namespace DxrReflections
                 arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
                 D3D12_COMMAND_SIGNATURE_DESC sig{ sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg, 0 };
                 Check(device->CreateCommandSignature(&sig, nullptr, IID_PPV_ARGS(&indirect)), "DXR indirect dispatch");
-                counters = MakeBuffer(64 * FrameSlots, true);
+                counters = MakeBuffer(EventBytes * FrameSlots, true);
             }
             catch (const std::exception& e) { log("Optional DXR tile pipeline: %s", e.what()); }
             try
@@ -1131,14 +1143,14 @@ namespace DxrReflections
             hasHistory = false;
         }
 
-        // The first 16 words are profiling counters even in water-only mode.
+        // The first EventCount words are profiling counters even in water-only mode.
         void CreateTileBuffers(uint32_t w, uint32_t h)
         {
             if (indirect)
             {
                 try
                 {
-                    workList = MakeBuffer(4 * (16 + 2 * ((w + 7) / 8) * ((h + 7) / 8)));
+                    workList = MakeBuffer(4 * (EventCount + 2 * ((w + 7) / 8) * ((h + 7) / 8)));
                     dispatchArgs = MakeBuffer(sizeof(D3D12_DISPATCH_ARGUMENTS));
                 }
                 catch (const std::exception&)

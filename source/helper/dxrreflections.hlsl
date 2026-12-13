@@ -19,7 +19,7 @@ struct LocalLight
     float outerCos;
     float innerCos;
     float halfSpacing;
-    float2 pad;
+    float2 pad;          // x: window half-height, y: helper reservoir light identity
 };
 
 struct TickerRun
@@ -96,6 +96,7 @@ cbuffer Constants : register(b0)
     uint4 tickerMasks[256]; // 16 columns per vector
     WindowEmitter windows[16];
     uint4 windowMasks[64];
+    uint4 previousToCurrent[32]; // eight one-based indices per vector, zero expires a sample
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -160,7 +161,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 
 // Header: occupied tiles, SSR skips, reflection, glass, indirect, shadow rays,
 // cache hits and probes, emissive rays, eligible pixels, storefront reflections,
-// water samples, reflected rays, sun tests, refracted rays and bottom hits.
+// water samples, reflected rays, sun tests, refracted rays and bottom hits,
+// reservoir candidates, unmatched candidates, merged samples, reordered merges.
+#define WORK_LIST_HEADER 20
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -1476,7 +1479,7 @@ bool IsSsrSkipped(uint2 coord)
     return minNeighbor >= 0.85;
 }
 
-[numthreads(16, 1, 1)]
+[numthreads(WORK_LIST_HEADER, 1, 1)]
 void ResetTiles(uint index : SV_GroupIndex)
 {
     workList[index] = 0;
@@ -1486,7 +1489,7 @@ void ResetTiles(uint index : SV_GroupIndex)
 uint AgeAddress(uint2 tile)
 {
     const uint2 grid = (renderSize + 7u) / 8u;
-    return 16u + grid.x * grid.y + tile.y * grid.x + tile.x;
+    return WORK_LIST_HEADER + grid.x * grid.y + tile.y * grid.x + tile.x;
 }
 
 groupshared uint occupied;
@@ -1530,7 +1533,7 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
         {
             uint offset;
             InterlockedAdd(workList[0], 1u, offset);
-            workList[16u + offset] = group.x | (group.y << 16);
+            workList[WORK_LIST_HEADER + offset] = group.x | (group.y << 16);
         }
     }
     else if (inside)
@@ -1566,7 +1569,7 @@ bool RemapTile(inout uint3 id)
     if ((flags & FlagTiles) == 0u) return true;
     const uint index = (id.y >> 3) * 256u + (id.x >> 3);
     if (index >= workList[0]) return false;
-    const uint tile = workList[16u + index];
+    const uint tile = workList[WORK_LIST_HEADER + index];
     id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
     return true;
 }
@@ -2463,12 +2466,11 @@ float4 FogAt(uint2 pixel, float distanceToEye)
     return sum;
 }
 
-// The light list is rebuilt every frame. Verify both the index and a quantized
-// position/radius tag before accepting a previous sample.
-uint LampTag(LocalLight lamp)
+// The previous buffer uses last frame's ranking. Zero decodes to UINT_MAX.
+uint CurrentLightIndex(uint oldIndex)
 {
-    const uint3 q = uint3(int3(round(lamp.position * 4.0)));
-    return Hash(q.x ^ Hash(q.y) ^ Hash(q.z) ^ asuint(lamp.inverseRadius) ^ lamp.flags) & 0xffffu;
+    const uint pair = previousToCurrent[oldIndex >> 3u][(oldIndex >> 1u) & 3u];
+    return ((pair >> ((oldIndex & 1u) * 16u)) & 0xffffu) - 1u;
 }
 
 float LampPower(LocalLight lamp, float3 position, float3 n)
@@ -2686,15 +2688,29 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
                 dot(n,UnpackOctNormal(guide.xy)) < 0.92) continue;
             const int2 address = int2(tap.x * 2,tap.y);
             const uint packed = oldReservoirs[address];
-            const uint candidate = packed & 255u;
             const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);
-            if (!count || candidate >= lightCount || any(candidate == best)) continue;
+            if (!count) continue;
+            CountEvent(16);
+            const uint oldIndex = packed & 255u;
+            const uint candidate = CurrentLightIndex(oldIndex);
+            if (candidate >= lightCount)
+            {
+                CountEvent(17);
+                continue;
+            }
             const LocalLight lamp = lights[candidate];
-            if ((lamp.flags & LightFlagEmergency) || (packed >> 16u) != LampTag(lamp)) continue;
+            if ((packed >> 16u) != uint(lamp.pad.y))
+            {
+                CountEvent(17);
+                continue;
+            }
+            if (any(candidate == best) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) continue;
             const float power = LampPower(lamp,position,n);
             const float oldWeight = asfloat(oldReservoirs[address + int2(1,0)]);
             if (power <= 0.0 || !isfinite(oldWeight) || oldWeight <= 0.0) continue;
             const float weight = min(power * oldWeight, total * 2.0) * float(count);
+            CountEvent(18);
+            if (candidate != oldIndex) CountEvent(19);
             sum += weight;
             samples += count;
             if (Random(state) * sum < weight)
@@ -2706,7 +2722,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     }
     const uint2 dest = uint2(cell.x * 2u,cell.y);
     const float estimate = sum / float(samples);
-    reservoirs[dest] = chosen | (samples << 8u) | (LampTag(lights[chosen]) << 16u);
+    reservoirs[dest] = chosen | (samples << 8u) | (uint(lights[chosen].pad.y) << 16u);
     reservoirs[dest + uint2(1,0)] = asuint(estimate / max(1e-6, chosenPower));
     // Visibility is always refreshed, including for a reused lamp.
     blocked += BlockedPower(origin, lights[chosen].position, min(total, estimate));
