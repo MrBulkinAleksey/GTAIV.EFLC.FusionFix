@@ -1,0 +1,1052 @@
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS2.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS2.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS2.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS2.asm
+@@ -24,2 +24,3 @@
+     vs_3_0
++    def c31, 1e-12, 0, 0, 0
+     def c230, 1.8395173895e+25, 3.9938258725e+24, 4.5435787456e+30, 3.0632384430e-42 // 2186
+@@ -33,2 +34,3 @@
+     dcl_color o2
++    dcl_texcoord3 o3.xyz
+     mad r0.xyz, v2.xyxw, c0.xxyw, c0.yyxw
+@@ -40,2 +42,18 @@
+     add r0, r0, c11
++    // FusionFix window parallax: supply view-space position to unlit glass
++    mov r6.xyw, c8
++    mul r7.xyw, r6, r6
++    mov r6.xyw, c9
++    mad r7.xyw, r6, r6, r7
++    mov r6.xyw, c10
++    mad r7.xyw, r6, r6, r7
++    max r7.xy, r7, c31.x
++    rsq r6.x, r7.x
++    rsq r6.y, r7.y
++    max r7.w, r7.w, c31.x
++    rsq r6.z, r7.w
++    rcp r6.z, r6.z
++    mul r6.xy, r6, r6.z
++    mul o3.xy, r0, r6
++    mov o3.z, r0.w
+     mul r1.x, r0.w, c0.z
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS3.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS3.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS3.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS3.asm
+@@ -26,2 +26,3 @@
+     vs_3_0
++    def c31, 1e-12, 0, 0, 0
+     def c230, 1.8395173895e+25, 3.9938258725e+24, 4.5435787456e+30, 3.0646397415e-42 // 2187
+@@ -37,2 +38,3 @@
+     dcl_color o2
++    dcl_texcoord3 o3.xyz
+     mad r0.xyz, v3.xyxw, c0.yyzw, c0.zzyw
+@@ -62,2 +64,18 @@
+     add r0, r0, c11
++    // FusionFix window parallax: supply view-space position to unlit glass
++    mov r6.xyw, c8
++    mul r7.xyw, r6, r6
++    mov r6.xyw, c9
++    mad r7.xyw, r6, r6, r7
++    mov r6.xyw, c10
++    mad r7.xyw, r6, r6, r7
++    max r7.xy, r7, c31.x
++    rsq r6.x, r7.x
++    rsq r6.y, r7.y
++    max r7.w, r7.w, c31.x
++    rsq r6.z, r7.w
++    rcp r6.z, r6.z
++    mul r6.xy, r6, r6.z
++    mul o3.xy, r0, r6
++    mov o3.z, r0.w
+     mul r1.x, r0.w, c0.w
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS11.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS11.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS11.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS11.asm
+@@ -24,2 +24,3 @@
+     vs_3_0
++    def c31, 1e-12, 0, 0, 0
+     def c230, 1.8395173895e+25, 3.9938258725e+24, 4.5435787456e+30, 3.0758501292e-42 // 2195
+@@ -36,2 +37,3 @@
+     dcl_color o2
++    dcl_texcoord3 o3.xyz
+     mad r0.xyz, v1.xyxw, c0.xxyw, c0.yyxw
+@@ -51,2 +53,18 @@
+     add r0, r0, c11
++    // FusionFix window parallax: supply view-space position to unlit glass
++    mov r6.xyw, c8
++    mul r7.xyw, r6, r6
++    mov r6.xyw, c9
++    mad r7.xyw, r6, r6, r7
++    mov r6.xyw, c10
++    mad r7.xyw, r6, r6, r7
++    max r7.xy, r7, c31.x
++    rsq r6.x, r7.x
++    rsq r6.y, r7.y
++    max r7.w, r7.w, c31.x
++    rsq r6.z, r7.w
++    rcp r6.z, r6.z
++    mul r6.xy, r6, r6.z
++    mul o3.xy, r0, r6
++    mov o3.z, r0.w
+     mul r1.x, r0.w, c0.z
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
+@@ -28,4 +28,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -35,2 +37,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
+@@ -28,4 +28,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -35,2 +37,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
+@@ -43,2 +43,3 @@
+     def c2, 0, -1, -0, 1
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -67,2 +68,45 @@
+     texld r1, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r1.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r1.xyz, r18.w, r18, r1
++    endif
+     add r0.zw, r0.xyxy, c0.x
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
+@@ -40,2 +40,3 @@
+     def c2, 0, -1, -0, 1
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -57,2 +58,45 @@
+     texld r1, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r1.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r1.xyz, r18.w, r18, r1
++    endif
+     add r0.zw, r0.xyxy, c0.x
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
+@@ -43,2 +43,3 @@
+     def c3, 0.25, 0, -1, -0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -55,2 +56,45 @@
+     nrm r2.xyz, r1
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r1, r0, v3
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
+@@ -50,2 +50,3 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -62,2 +63,45 @@
+     nrm r2.xyz, r1
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r1, r0, v3
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
+@@ -28,4 +28,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -35,2 +37,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
+diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
+--- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
++++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
+@@ -28,4 +28,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -35,2 +37,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS2.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS2.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS2.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS2.asm
+@@ -24,2 +24,3 @@
+     vs_3_0
++    def c31, 1e-12, 0, 0, 0
+     def c230, 1.8395173895e+25, 3.9938258725e+24, 4.5435787456e+30, 3.0464228614e-42 // 2174
+@@ -33,2 +34,3 @@
+     dcl_color o2
++    dcl_texcoord3 o3.xyz
+     mad r0.xyz, v2.xyxw, c0.xxyw, c0.yyxw
+@@ -40,2 +42,18 @@
+     add r0, r0, c11
++    // FusionFix window parallax: supply view-space position to unlit glass
++    mov r6.xyw, c8
++    mul r7.xyw, r6, r6
++    mov r6.xyw, c9
++    mad r7.xyw, r6, r6, r7
++    mov r6.xyw, c10
++    mad r7.xyw, r6, r6, r7
++    max r7.xy, r7, c31.x
++    rsq r6.x, r7.x
++    rsq r6.y, r7.y
++    max r7.w, r7.w, c31.x
++    rsq r6.z, r7.w
++    rcp r6.z, r6.z
++    mul r6.xy, r6, r6.z
++    mul o3.xy, r0, r6
++    mov o3.z, r0.w
+     mul r1.x, r0.w, c0.z
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS3.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS3.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS3.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS3.asm
+@@ -26,2 +26,3 @@
+     vs_3_0
++    def c31, 1e-12, 0, 0, 0
+     def c230, 1.8395173895e+25, 3.9938258725e+24, 4.5435787456e+30, 3.0478241599e-42 // 2175
+@@ -37,2 +38,3 @@
+     dcl_color o2
++    dcl_texcoord3 o3.xyz
+     mad r0.xyz, v3.xyxw, c0.yyzw, c0.zzyw
+@@ -62,2 +64,18 @@
+     add r0, r0, c11
++    // FusionFix window parallax: supply view-space position to unlit glass
++    mov r6.xyw, c8
++    mul r7.xyw, r6, r6
++    mov r6.xyw, c9
++    mad r7.xyw, r6, r6, r7
++    mov r6.xyw, c10
++    mad r7.xyw, r6, r6, r7
++    max r7.xy, r7, c31.x
++    rsq r6.x, r7.x
++    rsq r6.y, r7.y
++    max r7.w, r7.w, c31.x
++    rsq r6.z, r7.w
++    rcp r6.z, r6.z
++    mul r6.xy, r6, r6.z
++    mul o3.xy, r0, r6
++    mov o3.z, r0.w
+     mul r1.x, r0.w, c0.w
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS11.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS11.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS11.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS11.asm
+@@ -24,2 +24,3 @@
+     vs_3_0
++    def c31, 1e-12, 0, 0, 0
+     def c230, 1.8395173895e+25, 3.9938258725e+24, 4.5435787456e+30, 3.0590345476e-42 // 2183
+@@ -36,2 +37,3 @@
+     dcl_color o2
++    dcl_texcoord3 o3.xyz
+     mad r0.xyz, v1.xyxw, c0.xxyw, c0.yyxw
+@@ -51,2 +53,18 @@
+     add r0, r0, c11
++    // FusionFix window parallax: supply view-space position to unlit glass
++    mov r6.xyw, c8
++    mul r7.xyw, r6, r6
++    mov r6.xyw, c9
++    mad r7.xyw, r6, r6, r7
++    mov r6.xyw, c10
++    mad r7.xyw, r6, r6, r7
++    max r7.xy, r7, c31.x
++    rsq r6.x, r7.x
++    rsq r6.y, r7.y
++    max r7.w, r7.w, c31.x
++    rsq r6.z, r7.w
++    rcp r6.z, r6.z
++    mul r6.xy, r6, r6.z
++    mul o3.xy, r0, r6
++    mov o3.z, r0.w
+     mul r1.x, r0.w, c0.z
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
+@@ -30,4 +30,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -37,2 +39,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
+@@ -30,4 +30,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -37,2 +39,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
+@@ -43,2 +43,3 @@
+     def c2, 0, -1, -0, 1
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -67,2 +68,45 @@
+     texld r1, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r1.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r1.xyz, r18.w, r18, r1
++    endif
+     add r0.zw, r0.xyxy, c0.x
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
+@@ -40,2 +40,3 @@
+     def c2, 0, -1, -0, 1
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -57,2 +58,45 @@
+     texld r1, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r1.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r1.xyz, r18.w, r18, r1
++    endif
+     add r0.zw, r0.xyxy, c0.x
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
+@@ -45,2 +45,3 @@
+     def c3, 0.25, 0, -1, -0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -57,2 +58,45 @@
+     nrm r2.xyz, r1
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r1, r0, v3
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
+@@ -52,2 +52,3 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+@@ -64,2 +65,45 @@
+     nrm r2.xyz, r1
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r1, r0, v3
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
+@@ -30,4 +30,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -37,2 +39,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
+diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
+--- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
++++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
+@@ -30,4 +30,6 @@
+     def c11, 0.99, 0, 0, 0
++    def c181, 0.05, 1.5, 20, 6
+     dcl_texcoord v0.xy
+     dcl_color v1
++    dcl_texcoord3 v2.xyz
+     dcl vPos.xy
+@@ -37,2 +39,45 @@
+     texld r0, v0, s0
++    // FusionFix window parallax: projected ray step in the original UV chart
++    dsx r10.xyz, v2
++    dsy r11.xyz, v2
++    dsx r12.xy, v0
++    dsy r13.xy, v0
++    if_gt c180.x, c180.w
++      crs r14.xyz, r10, r11
++      dp3 r14.w, r14, r14
++      max r14.w, r14.w, c180.w
++      rcp r14.w, r14.w
++      crs r15.xyz, v2, r11
++      dp3 r16.x, r15, r14
++      crs r15.xyz, r10, v2
++      dp3 r16.y, r15, r14
++      mul r16.xy, r16, r14.w
++      mul r15.xy, r12, r16.x
++      mad r15.xy, r13, r16.y, r15
++      dp3 r16.z, v2, v2
++      max r16.z, r16.z, c180.w
++      rsq r16.w, r16.z
++      mul r16.z, r16.z, r16.w
++      mad_sat r16.z, -r16.z, c181.x, c181.y
++      mul r16.w, r16.w, c180.x
++      mul r15.xy, r15, r16.w
++      // Bound the offset without changing its direction, pin UV tile borders.
++      max r16.x, r15_abs.x, r15_abs.y
++      max r16.x, r16.x, c180.y
++      rcp r16.x, r16.x
++      mul r16.x, r16.x, c180.y
++      frc r17.xy, v0
++      add r17.zw, c180.z, -r17.xyxy
++      min r17.xy, r17, r17.zwzw
++      min r17.x, r17.x, r17.y
++      mul_sat r17.x, r17.x, c181.z
++      mul r16.x, r16.x, r17.x
++      mul r16.x, r16.x, r16.z
++      mad r15.xy, r15, r16.x, v0
++      texldd r18, r15, s0, r12, r13
++      add r18.w, r18.w, -r0.w
++      mul r18.w, r18_abs.w, c181.w
++      add_sat r18.w, c180.z, -r18.w
++      lrp r0.xyz, r18.w, r18, r0
++    endif
+     mul r0, r0, v1
