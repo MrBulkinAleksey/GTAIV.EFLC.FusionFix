@@ -93,8 +93,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
 @@ -28,4 +28,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -107,7 +107,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +46,350 @@
+@@ -35,2 +46,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -146,7 +146,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -205,7 +204,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -248,20 +247,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -397,6 +418,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -463,8 +485,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
 @@ -28,4 +28,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -477,7 +499,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +46,350 @@
+@@ -35,2 +46,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -516,7 +538,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -575,7 +596,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -618,20 +639,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -767,6 +810,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -833,8 +877,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
 @@ -43,2 +43,12 @@
      def c2, 0, -1, -0, 1
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -844,7 +888,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -67,2 +77,350 @@
+@@ -67,2 +77,372 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -883,7 +927,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -942,7 +985,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -985,20 +1028,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -1134,6 +1199,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -1200,8 +1266,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
 @@ -40,2 +40,12 @@
      def c2, 0, -1, -0, 1
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -1211,7 +1277,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -57,2 +67,350 @@
+@@ -57,2 +67,372 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1250,7 +1316,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -1309,7 +1374,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -1352,20 +1417,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -1501,6 +1588,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -1567,8 +1655,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
 @@ -43,2 +43,12 @@
      def c3, 0.25, 0, -1, -0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -1578,7 +1666,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -55,2 +65,350 @@
+@@ -55,2 +65,372 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1617,7 +1705,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -1676,7 +1763,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -1719,20 +1806,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -1868,6 +1977,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -1934,8 +2044,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
 @@ -50,2 +50,12 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -1945,7 +2055,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -62,2 +72,350 @@
+@@ -62,2 +72,372 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1984,7 +2094,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -2043,7 +2152,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -2086,20 +2195,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -2235,6 +2366,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -2301,8 +2433,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
 @@ -28,4 +28,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -2315,7 +2447,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +46,350 @@
+@@ -35,2 +46,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -2354,7 +2486,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -2413,7 +2544,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -2456,20 +2587,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -2605,6 +2758,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -2671,8 +2825,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
 @@ -28,4 +28,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -2685,7 +2839,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +46,350 @@
+@@ -35,2 +46,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -2724,7 +2878,6 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -2783,7 +2936,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -2826,20 +2979,42 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -2975,6 +3150,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -3131,8 +3307,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 @@ -30,4 +30,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -3145,7 +3321,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +48,350 @@
+@@ -37,2 +48,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -3184,7 +3360,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -3243,7 +3418,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -3286,20 +3461,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -3435,6 +3632,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -3501,8 +3699,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 @@ -30,4 +30,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -3515,7 +3713,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +48,350 @@
+@@ -37,2 +48,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -3554,7 +3752,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -3613,7 +3810,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -3656,20 +3853,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -3805,6 +4024,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -3871,8 +4091,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 @@ -43,2 +43,12 @@
      def c2, 0, -1, -0, 1
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -3882,7 +4102,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -67,2 +77,350 @@
+@@ -67,2 +77,372 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -3921,7 +4141,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -3980,7 +4199,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -4023,20 +4242,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -4172,6 +4413,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -4238,8 +4480,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 @@ -40,2 +40,12 @@
      def c2, 0, -1, -0, 1
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -4249,7 +4491,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -57,2 +67,350 @@
+@@ -57,2 +67,372 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -4288,7 +4530,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -4347,7 +4588,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -4390,20 +4631,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -4539,6 +4802,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -4605,8 +4869,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 @@ -45,2 +45,12 @@
      def c3, 0.25, 0, -1, -0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -4616,7 +4880,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -57,2 +67,350 @@
+@@ -57,2 +67,372 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -4655,7 +4919,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -4714,7 +4977,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -4757,20 +5020,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -4906,6 +5191,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -4972,8 +5258,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 @@ -52,2 +52,12 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -4983,7 +5269,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -64,2 +74,350 @@
+@@ -64,2 +74,372 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -5022,7 +5308,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -5081,7 +5366,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -5124,20 +5409,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -5273,6 +5580,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -5339,8 +5647,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 @@ -30,4 +30,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -5353,7 +5661,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +48,350 @@
+@@ -37,2 +48,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -5392,7 +5700,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -5451,7 +5758,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -5494,20 +5801,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -5643,6 +5972,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x
@@ -5709,8 +6039,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
 @@ -30,4 +30,15 @@
      def c11, 0.99, 0, 0, 0
-+    def c151, 2.5, 0.0009765625, 3.5, 0
-+    def c156, 0.85, 0.40, 2.0, 0.48
++    def c151, 2.5, 0.0009765625, 3.5, 4
++    def c156, 0.32, 0.40, 2.0, 0.48
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -5723,7 +6053,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +48,350 @@
+@@ -37,2 +48,372 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -5762,7 +6092,6 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r15.xy, r15, r16.w
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
 +      min r18.xy, r17, r17.zwzw
@@ -5821,7 +6150,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +          max r28.z, r28.x, r28.y
 +          cmp r26, -r28.z, r25, r27
 +          if_gt r28.w, c151.z
-+            mov r19.xy, c156
++            mov r19.x, c156.x
 +            mov r19.z, c160.w
 +            if_gt r19.z, c186.w
 +              // Keep the glass mask in its original pane even though the
@@ -5864,20 +6193,42 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +        rsq r23.x, r23.x
 +        mul r23.x, r23.x, r19.x
 +        min r23.x, r23.x, c180.x
-+        // Smoothly limit travel instead of letting the side fill the
-+        // entire pane at grazing angles. Keep the ray's UV direction.
 +        dp3 r20.x, v2, r14
 +        mul r20.x, r20_abs.x, r20.y
-+        mul r20.x, r20.x, r16.w
-+        max r20.x, r20.x, c185.z
-+        mul r15.xy, r15, r23.x
-+        mul r23.xy, r15, r15
-+        add r23.x, r23.x, r23.y
-+        mul r20.x, r20.x, r19.y
-+        mad r23.x, r20.x, r20.x, r23.x
-+        rsq r23.x, r23.x
-+        mul r23.x, r23.x, r19.y
-+        mul r15.xy, r15, r23.x
++        if_gt r28.w, c151.z
++          // The rear plane is parallel to the glass. Its intersection is
++          // UV + projected eye-to-glass displacement * depth / plane distance.
++          // This ratio is constant across the pane. Let the box clip the ray
++          // instead of compressing each pixel differently with view angle.
++          max r20.x, r20.x, c182.x
++          rcp r20.x, r20.x
++          mul r20.x, r20.x, r23.x
++          mul r15.xy, r15, r20.x
++          // The same affine projection expands a screen pixel on the rear
++          // photograph. Match both mip selection and sharpening to it.
++          add r20.x, r20.x, c180.z
++          mul r20.x, r20.x, c183.y
++          mul r29.xy, r29, r20.x
++          mul r30.xy, r30, r20.x
++          mul r12.xy, r12, r20.x
++          mul r13.xy, r13, r20.x
++          // Keep the original frame stationary with a narrow edge blend.
++          // A broad crossfade superimposes a second copy of the interior.
++          mul r18.x, r18.x, c151.w
++        else
++          // Retain the soft travel limit for the original room modes.
++          mul r15.xy, r15, r16.w
++          mul r20.x, r20.x, r16.w
++          max r20.x, r20.x, c185.z
++          mul r15.xy, r15, r23.x
++          mul r23.xy, r15, r15
++          add r23.x, r23.x, r23.y
++          mul r20.x, r20.x, r19.y
++          mad r23.x, r20.x, r20.x, r23.x
++          rsq r23.x, r23.x
++          mul r23.x, r23.x, r19.y
++          mul r15.xy, r15, r23.x
++        endif
 +        // Distance to the first of four sides in units of room depth.
 +        // A ray reaching t=1 first hits the back wall.
 +        cmp r20.xy, r15, r17.zwzw, r17
@@ -6013,6 +6364,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +        endif
 +      else
 +        // Single plane, bounded without changing the UV direction.
++        mul r15.xy, r15, r16.w
 +        mul r15.xy, r15, c180.x
 +        max r16.x, r15_abs.x, r15_abs.y
 +        max r16.x, r16.x, c182.x

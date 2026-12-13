@@ -99,7 +99,6 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
       rsq r16.w, r16.z
       mul r16.z, r16.z, r16.w
       mad_sat r16.z, -r16.z, c181.x, c181.y
-      mul r15.xy, r15, r16.w
       frc r17.xy, v0
       add r17.zw, c180.z, -r17.xyxy
       min r18.xy, r17, r17.zwzw
@@ -114,7 +113,7 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         if_gt r28.w, c151.x
           mov r26, c186.w
 PANE_SELECTION          if_gt r28.w, c151.z
-            mov r19.xy, c156
+            mov r19.x, c156.x
             mov r19.z, c160.w
             if_gt r19.z, c186.w
               // Keep the glass mask in its original pane even though the
@@ -157,20 +156,42 @@ PANE_SELECTION          if_gt r28.w, c151.z
         rsq r23.x, r23.x
         mul r23.x, r23.x, r19.x
         min r23.x, r23.x, c180.x
-        // Smoothly limit travel instead of letting the side fill the
-        // entire pane at grazing angles. Keep the ray's UV direction.
         dp3 r20.x, v2, r14
         mul r20.x, r20_abs.x, r20.y
-        mul r20.x, r20.x, r16.w
-        max r20.x, r20.x, c185.z
-        mul r15.xy, r15, r23.x
-        mul r23.xy, r15, r15
-        add r23.x, r23.x, r23.y
-        mul r20.x, r20.x, r19.y
-        mad r23.x, r20.x, r20.x, r23.x
-        rsq r23.x, r23.x
-        mul r23.x, r23.x, r19.y
-        mul r15.xy, r15, r23.x
+        if_gt r28.w, c151.z
+          // The rear plane is parallel to the glass. Its intersection is
+          // UV + projected eye-to-glass displacement * depth / plane distance.
+          // This ratio is constant across the pane. Let the box clip the ray
+          // instead of compressing each pixel differently with view angle.
+          max r20.x, r20.x, c182.x
+          rcp r20.x, r20.x
+          mul r20.x, r20.x, r23.x
+          mul r15.xy, r15, r20.x
+          // The same affine projection expands a screen pixel on the rear
+          // photograph. Match both mip selection and sharpening to it.
+          add r20.x, r20.x, c180.z
+          mul r20.x, r20.x, c183.y
+          mul r29.xy, r29, r20.x
+          mul r30.xy, r30, r20.x
+          mul r12.xy, r12, r20.x
+          mul r13.xy, r13, r20.x
+          // Keep the original frame stationary with a narrow edge blend.
+          // A broad crossfade superimposes a second copy of the interior.
+          mul r18.x, r18.x, c151.w
+        else
+          // Retain the soft travel limit for the original room modes.
+          mul r15.xy, r15, r16.w
+          mul r20.x, r20.x, r16.w
+          max r20.x, r20.x, c185.z
+          mul r15.xy, r15, r23.x
+          mul r23.xy, r15, r15
+          add r23.x, r23.x, r23.y
+          mul r20.x, r20.x, r19.y
+          mad r23.x, r20.x, r20.x, r23.x
+          rsq r23.x, r23.x
+          mul r23.x, r23.x, r19.y
+          mul r15.xy, r15, r23.x
+        endif
         // Distance to the first of four sides in units of room depth.
         // A ray reaching t=1 first hits the back wall.
         cmp r20.xy, r15, r17.zwzw, r17
@@ -306,6 +327,7 @@ PANE_SELECTION          if_gt r28.w, c151.z
         endif
       else
         // Single plane, bounded without changing the UV direction.
+        mul r15.xy, r15, r16.w
         mul r15.xy, r15, c180.x
         max r16.x, r15_abs.x, r15_abs.y
         max r16.x, r16.x, c182.x
@@ -376,8 +398,8 @@ def edit(src, stage, num):
                 .replace('    add r0, r0, c11\n', '    add r0, r0, c11\n' + POSITION))
     if num in (1, 2, 9, 10):
         src = src.replace('    dcl_color v1\n', '    dcl_color v1\n    dcl_texcoord3 v2.xyz\n')
-    src = src.replace('    dcl_texcoord v0.xy\n', """    def c151, 2.5, 0.0009765625, 3.5, 0
-    def c156, 0.85, 0.40, 2.0, 0.48
+    src = src.replace('    dcl_texcoord v0.xy\n', """    def c151, 2.5, 0.0009765625, 3.5, 4
+    def c156, 0.32, 0.40, 2.0, 0.48
     def c181, 0.05, 1.5, 20, 6
     def c182, 0.035, 0.16, 0.000001, 0.5
     def c183, 0.24, 0.96, 12, 0.70
