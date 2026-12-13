@@ -680,7 +680,13 @@ private:
             cuts[count] = FindPaneSplit(luma, w, h, rects[count]);
             ++count;
         }
-        if (count == 1) return result; // no reliable separator, leave the photo still
+        if (count == 1)
+        {
+            // No divider on a readable texture: use the entire UV tile, including
+            // the trim skipped during detection. The integer slot can encode 1.0 exactly.
+            result.packed[0][2] = result.packed[0][3] = 1024.f;
+            return result;
+        }
         for (int i = 0; i < count; ++i)
             for (int axis = 0; axis < 2; ++axis)
             {
