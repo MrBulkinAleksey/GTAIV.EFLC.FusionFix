@@ -2545,14 +2545,14 @@ float3 WindowLight(float3 origin, float3 n, uint seed)
     return LimitRadiance(sum * (0.25 * min(pane.strength,8.0)), 1.5);
 }
 
-// Only matched map fills have an emitting rectangle. Retain the game's
-// wrapped diffuse and range at the original point, sample visibility on glass.
+// The pane identifies a storefront fill and its side of the facade. The native
+// deferred pass lights the pavement from the actual bulb, often under an awning.
 float WindowPower(LocalLight lamp, float3 position, float3 n)
 {
     const float3 delta = lamp.position - position;
     const float d2 = dot(delta, delta);
     const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
-    if (range <= 0.0 || dot(n, lamp.direction - position) <= 0.0) return 0.0;
+    if (range <= 0.0 || dot(n, delta) <= 0.0) return 0.0;
     const float2 normal = normalize(float2(-lamp.innerCos, lamp.outerCos));
     const float side = dot(position.xy - lamp.direction.xy, normal);
     const float sourceSide = dot(lamp.position.xy - lamp.direction.xy, normal);
@@ -2563,6 +2563,11 @@ float WindowPower(LocalLight lamp, float3 position, float3 n)
 
 float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed)
 {
+    // WindowLight already integrates the whole pane. Keep the native source
+    // compact so its penumbra does not wash out a pedestrian's silhouette.
+    const float2 axis = float2(lamp.outerCos, lamp.innerCos);
+    const float2 halfAxis = axis * min(1.0, 0.18 / max(length(axis), 0.001));
+    const float halfHeight = min(lamp.pad.x, 0.18);
     float blocked = 0.0;
     [loop]
     for (uint i = 0; i < 4; ++i)
@@ -2573,7 +2578,7 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed)
             uv.x += Random(seed) - 0.5;
             uv.y += Random(seed) - 0.5;
         }
-        const float3 target = lamp.direction + float3(float2(lamp.outerCos, lamp.innerCos) * uv.x, lamp.pad.x * uv.y);
+        const float3 target = lamp.position + float3(halfAxis * uv.x, halfHeight * uv.y);
         const float3 delta = target - origin;
         const float dist = length(delta);
         if (dist <= 0.2 || dot(n, delta) <= 0.0) continue;
@@ -2584,8 +2589,9 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed)
 
 // Keep the two dominant lamps out of both the fresh and reused reservoirs.
 // Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
-float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state)
+float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state, out float windowShadow)
 {
+    windowShadow = 0.0;
     const float3 position = EyePosition() + relativePos;
     LightIterator iter = BeginLights(position);
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
@@ -2637,14 +2643,17 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     }
     // Bound the cost to one area light per receiver, outside lamp reservoirs.
     if (powerPair.x < 0.002 && windowPower < 0.002) return 0.0;
-    float blocked = 0.0;
+    const float incident = powerPair.x + powerPair.y + total + windowSum + RadiancePeak(ambientColor) * ambientScale + 0.05;
+    // A matched fill can dominate HDR by an order of magnitude. Remove its
+    // blocked share separately from the conservative generic lamp correction.
     if (windowPower >= 0.002)
-        blocked = windowPower * WindowOcclusion(lights[windowIndex], origin, n, state);
+        windowShadow = 0.9 * (windowPower / incident) * WindowOcclusion(lights[windowIndex], origin, n, state);
+    float blocked = 0.0;
     if (powerPair.x >= 0.002)
         blocked += BlockedPower(origin, lights[best.x].position, powerPair.x);
     if (powerPair.y >= 0.002)
         blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
-    const float scale = 0.45 / (powerPair.x + powerPair.y + total + windowSum + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    const float scale = 0.45 / incident;
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     float sum = total;
     uint samples = 1;
@@ -2729,8 +2738,9 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
+    float windowShadow = 0.0;
     if (flags & (FlagLocalShadows | FlagReservoirs))
-        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState);
+        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, windowShadow);
 
     float3 indirect = 0.0;
     if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
@@ -2794,7 +2804,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);
         indirect += probes * gain;
     }
-    const float4 result = float4(indirect, min(occlusion, 0.65)) * fade;
+    const float shadow = windowShadow + (1.0 - windowShadow) * min(occlusion, 0.65);
+    const float4 result = float4(indirect, shadow) * fade;
     if (!all(isfinite(result))) return;
     float4 filtered = result;
     if (flags & FlagLightingHistory)
