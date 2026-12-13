@@ -814,7 +814,7 @@ private:
         fDetailNormal = std::clamp(iniReader.ReadFloat("TEXTURES", "DetailTexturesNormal", 0.5f), 0.0f, 2.0f);
         fSpecularAAStrength = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingStrength", 1.0f), 0.0f, 4.0f);
         fSpecularAAMax = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingMax", 0.18f), 0.0f, 1.0f);
-        const int windowMode = std::clamp(iniReader.ReadInteger("MISC", "WindowParallaxMode", 4), 0, 4);
+        const int windowMode = std::clamp(iniReader.ReadInteger("MISC", "WindowParallaxMode", 0), 0, 4);
         const float paneDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowParallaxDepth", 0.18f), 0.0f, 0.5f);
         const float roomDepth = std::clamp(windowMode == 4
             ? iniReader.ReadFloat("MISC", "WindowSharedDepth", 3.5f)
