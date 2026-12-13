@@ -33,7 +33,13 @@ POSITION = """    // FusionFix window parallax: supply view-space position to un
 # the step in UV using the dual basis of the position derivatives. Bounded
 # displacement avoids the singularity of an infinite plane at grazing angles.
 # c180 = depth (m), mode, one, determinant floor. c181 = distance fade,
-# UV border fade and alpha disagreement rejection. Do not shift mip gradients.
+# UV border fade and alpha disagreement rejection. Mode 2 treats a UV tile
+# as a pane. Estimate its shorter dimension from the surface gradients of
+# U and V. This works with rotated/mirrored UVs and needs no tangent input.
+# c185 = depth fraction, soft UV travel limit, minimum cosine, one
+# c186 = border colour footprint, tile inset, blur offset, zero
+# c187 = frame probes in UV, contrast floor, contrast ramp
+# c188 = luminance and contact shading strength
 PARALLAX = """    // FusionFix window parallax: projected ray step in the original UV chart
     dsx r10.xyz, v2
     dsy r11.xyz, v2
@@ -58,20 +64,38 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
       mul r16.z, r16.z, r16.w
       mad_sat r16.z, -r16.z, c181.x, c181.y
       mul r15.xy, r15, r16.w
-      mul r15.xy, r15, c180.x
       frc r17.xy, v0
       add r17.zw, c180.z, -r17.xyxy
       min r18.xy, r17, r17.zwzw
       min r18.x, r18.x, r18.y
       if_gt c180.y, c180.z
-        // Room depth is perpendicular to the pane. Convert the view-ray
-        // step by 1/abs(N.V), limiting the stretch at grazing angles.
+        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
+        mul r23.xyz, r10, r13.x
+        mad r23.xyz, -r11, r12.x, r23
+        mul r24.xyz, r10, r13.y
+        mad r24.xyz, -r11, r12.y, r24
+        dp3 r23.x, r23, r23
+        dp3 r23.y, r24, r24
+        max r23.x, r23.x, r23.y
+        mul r23.x, r23.x, r14.w
+        max r23.x, r23.x, c182.z
+        rsq r23.x, r23.x
+        mul r23.x, r23.x, c185.x
+        min r23.x, r23.x, c180.x
+        // Smoothly limit travel instead of letting the side fill the
+        // entire pane at grazing angles. Keep the ray's UV direction.
         dp3 r20.x, v2, r14
         mul r20.x, r20_abs.x, r20.y
         mul r20.x, r20.x, r16.w
-        max r20.x, r20.x, c182.y
-        rcp r20.x, r20.x
-        mul r15.xy, r15, r20.x
+        max r20.x, r20.x, c185.z
+        mul r15.xy, r15, r23.x
+        mul r23.xy, r15, r15
+        add r23.x, r23.x, r23.y
+        mul r20.x, r20.x, c185.y
+        mad r23.x, r20.x, r20.x, r23.x
+        rsq r23.x, r23.x
+        mul r23.x, r23.x, c185.y
+        mul r15.xy, r15, r23.x
         // Distance to the first of four sides in units of room depth.
         // A ray reaching t=1 first hits the back wall.
         cmp r20.xy, r15, r17.zwzw, r17
@@ -81,13 +105,19 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         mul r20.xy, r20, r21
         min_sat r20.z, r20.x, r20.y
         mad_sat r21.xy, r15, r20.z, r17
-        // Fold the outer strips of this UV tile onto the four sides.
-        // All five faces agree at their seams. Keep a small filter inset.
+        // Keep the rear photograph almost full size. The four returns
+        // use low-frequency edge colour, with a wider inset for filtering.
         add r22.xy, r21, -c182.w
-        mad r22.z, -r20.z, c183.x, c183.y
-        mad r22.xy, r22, r22.z, c182.w
+        mul r22.xy, r22, c183.y
+        add r22.xy, r22, c182.w
         add r15.xy, v0, -r17
         add r15.xy, r15, r22
+        max r23.xy, r21, c186.y
+        mov r23.z, c185.w
+        add r23.z, r23.z, -c186.y
+        min r23.xy, r23, r23.z
+        add r23.xy, r23, v0
+        add r23.xy, r23, -r17
         // On the back wall darken edges, on the sides darken corners
         // and the ceiling/floor junction. Fade to a common corner value.
         add r21.zw, c180.z, -r21.xyxy
@@ -103,10 +133,65 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         add_sat r22.w, c180.z, -r20.z
         mul_sat r22.w, r22.w, c183.z
         lrp r21.z, r22.w, r22.y, r22.x
+        // Darken the reveal at the glass, fading back to the original
+        // pixels right on the tile boundary.
         mul_sat r18.x, r18.x, c181.z
+        add r24.x, c180.z, -r18.x
+        mul r24.x, r24.x, c188.w
+        add r24.x, c185.w, -r24.x
+        mul r21.z, r21.z, r24.x
         mul r21.w, r18.x, r16.z
+        if_gt r21.w, c186.w
+          // Test both mullions and transoms. A dark line stays dark along
+          // its axis and has brighter neighbours on both sides across it.
+          min r28.xy, r17, r17.zwzw
+          min r28.xy, r28, c187
+          add r24.x, v0.x, -r28.x
+          mov r24.y, v0.y
+          add r25.x, v0.x, r28.x
+          mov r25.y, v0.y
+          texldd r26, r24, s0, r12, r13
+          texldd r27, r25, s0, r12, r13
+          dp3 r24.x, r26, c188
+          dp3 r24.y, r27, c188
+          min r24.z, r24.x, r24.y
+          max r28.z, r24.x, r24.y
+          mov r25.x, v0.x
+          add r25.y, v0.y, -r28.y
+          texldd r26, r25, s0, r12, r13
+          add r25.y, v0.y, r28.y
+          texldd r27, r25, s0, r12, r13
+          dp3 r24.x, r26, c188
+          dp3 r24.y, r27, c188
+          dp3 r24.w, BASE, c188
+          min r28.w, r24.x, r24.y
+          max r24.x, r24.x, r24.y
+          max r24.x, r24.x, r24.w
+          max r28.z, r28.z, r24.w
+          add r28.w, r28.w, -r28.z
+          add r24.z, r24.z, -r24.x
+          max r24.z, r24.z, r28.w
+          add r24.z, r24.z, -c187.z
+          mul_sat r24.z, r24.z, c187.w
+          mad r21.w, -r24.z, r21.w, r21.w
+        endif
+        texldd r18, r15, s0, r12, r13
+        if_gt r22.w, c186.w
+          // Broad mip footprint and two inset taps for single-mip textures.
+          mov r24.xy, c186.xwww
+          mov r25.xy, c186.wxxx
+          add r26.xy, r23, c186.z
+          add r27.xy, r23, -c186.z
+          texldd r10, r26, s0, r24, r25
+          texldd r11, r27, s0, r24, r25
+          add r26.xyz, r10, r11
+          mul r26.xyz, r26, c182.w
+          lrp r27.xyz, r22.w, r26, r18
+          mov r18.xyz, r27
+        endif
       else
         // Single plane, bounded without changing the UV direction.
+        mul r15.xy, r15, c180.x
         max r16.x, r15_abs.x, r15_abs.y
         max r16.x, r16.x, c182.x
         rcp r16.x, r16.x
@@ -116,8 +201,8 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         mul r16.x, r16.x, r16.z
         mad r15.xy, r15, r16.x, v0
         mov r21.zw, c180.z
+        texldd r18, r15, s0, r12, r13
       endif
-      texldd r18, r15, s0, r12, r13
       mul r18.xyz, r18, r21.z
       add r18.w, r18.w, -BASE.w
       mul r18.w, r18_abs.w, c181.w
@@ -139,8 +224,12 @@ def edit(src, stage, num):
         src = src.replace('    dcl_color v1\n', '    dcl_color v1\n    dcl_texcoord3 v2.xyz\n')
     src = src.replace('    dcl_texcoord v0.xy\n', """    def c181, 0.05, 1.5, 20, 6
     def c182, 0.035, 0.16, 0.000001, 0.5
-    def c183, 0.24, 0.994, 12, 0.76
-    def c184, 0.23, 0.33, 0.46, 0.24
+    def c183, 0.24, 0.96, 12, 0.70
+    def c184, 0.23, 0.33, 0.46, 0.30
+    def c185, 0.38, 0.23, 0.35, 1
+    def c186, 0.0625, 0.075, 0.024, 0
+    def c187, 0.021, 0.036, 0.035, 9
+    def c188, 0.299, 0.587, 0.114, 0.35
     dcl_texcoord v0.xy
 """)
     base = 'r1' if num in (3, 4) else 'r0'

@@ -200,7 +200,7 @@ public:
 
             const int windowMode = std::clamp(iniReader.ReadInteger("MISC", "WindowParallaxMode", 2), 0, 2);
             const float paneDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowParallaxDepth", 0.18f), 0.0f, 0.5f);
-            const float roomDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowInteriorDepth", 2.5f), 0.0f, 5.0f);
+            const float roomDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowInteriorDepth", 1.2f), 0.0f, 5.0f);
             // Preserve the original depth-zero opt-out when upgrading an existing INI.
             windowParallax[0] = windowMode == 2 ? roomDepth : windowMode == 1 ? paneDepth : 0.0f;
             if (paneDepth == 0.0f) windowParallax[0] = 0.0f;
