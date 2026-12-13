@@ -9,7 +9,7 @@
 // rows, so the wind bends it; CardTex (gpugrass.ixx MakeCardTexture) holds four clumps side by side: two of grass, one
 // of weeds and broad leaves, one of grass with a few flowers. Its texels are not colours but what the pixel shader
 // colours them by: each blade's own shade (r; heads of flowers at the top of it), how far up the blade (g), where
-// across it (b, the blade's rounding), coverage (a, clipped at a half; the mips keep the coverage of the full size).
+// across it (b, the blade's rounding), coverage (a, centred on 0.5 for the coverage-preserving mips).
 //
 // Each card is one of three kinds, picked at random by the piece's mix of them, which is the mix of the props
 // procedural.dat puts on its surface: grass (proc_grass*), weeds (*weed*), small plants with broad leaves
@@ -171,7 +171,7 @@ struct Card
     float3 across, facing;
     float isGrass, isWeed, isPlant, isFlower;
     float patch, clump, dry, second, distant;
-    float fade;     // 0..1: a card fading in as it appears, by a dither the temporal AA smooths (ClipFade)
+    float fade;     // 0..1: a card fading in as it appears, by a dither the temporal AA smooths (ClipGrass)
 };
 
 Card MakeCard(VSInput input, float3 root, float edge, float distance, float keep)
@@ -357,22 +357,21 @@ MotionOutput MotionVS(VSInput input)
     return output;
 }
 
-float fDitherFrame;     // the frame's turn of the fade's dither (0..63), so the temporal AA averages it out
+float fDitherFrame;     // 0..63 with temporal AA, negative for a stable cutout
 
-// Fading in: pixels left out by interleaved gradient noise, other ones each frame
-void ClipFade(float fade, float2 vPos)
+// Use one coverage test for both the blade edge and the clump fade. Only the narrow
+// band around the mip coverage threshold varies over time. Solid interiors stay solid.
+void ClipGrass(float alpha, float fade, float2 vPos)
 {
-    [branch] if (fade < 1.0)
-    {
-        float2 p = vPos + fDitherFrame * 5.588238;
-        clip(fade - frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))));
-    }
+    float coverage = fDitherFrame < 0.0 ? step(0.5, alpha) : saturate((alpha - 0.35) / 0.30);
+    float2 p = vPos + max(fDitherFrame, 0.0) * 5.588238;
+    float threshold = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+    clip(coverage * fade - max(threshold, 1e-5));
 }
 
 float4 MotionPS(MotionOutput input, float2 vPos : VPOS) : COLOR0
 {
-    clip(tex2D(CardTex, input.uv).a - 0.5);
-    ClipFade(input.current.w, vPos);
+    ClipGrass(tex2D(CardTex, input.uv).a, input.current.w, vPos);
     float2 current = input.current.xy / input.current.z;
     float2 previous = input.previous.xy / input.previous.z;
     return float4((previous - current) * float2(0.5, -0.5), 0.0, 1.0);
@@ -390,8 +389,7 @@ PSOutput GrassPS(VSOutput input, float2 vPos : VPOS)
     PSOutput output;
     // The blade under the pixel: its shade (r), how far up it (g), across it (b), coverage (a)
     float4 card = tex2D(CardTex, input.uv.xy);
-    clip(card.a - 0.5);
-    ClipFade(input.normal.w, vPos);
+    ClipGrass(card.a, input.normal.w, vPos);
     float up = card.g;
     float shade = card.r;
     // The ground's colour under the root, kept no brighter than a lawn so pavement doesn't bleach the weeds on it

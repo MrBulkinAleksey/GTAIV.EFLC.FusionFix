@@ -813,9 +813,8 @@ namespace GpuGrass
         uint32_t state = 0x2545F491u;
         const auto next = [&]() { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return (state & 0xFFFFFF) / float(0x1000000); };
         // One blade: its root across the column (0..1), height (0..1 of the card), how far its tip goes across, its
-        // width at the root (texels), its shade; leaves widest in the middle. A blade of grass keeps nearly its width
-        // most of the way up, then narrows to its point along curved sides, as a real one does (a straight taper from
-        // the root made each blade a long triangle)
+        // width at the root (texels), its shade; leaves widest in the middle. Grass keeps a broad base and tapers along a curve
+        // from the lower third, avoiding the straight sides of a triangular blade.
         const auto blade = [&](int column, float root, float height, float lean, float rootWidth, float shade, bool leaf)
         {
             const int rows = (std::max)(int(height * kCardHeight), 2);
@@ -823,7 +822,7 @@ namespace GpuGrass
             {
                 const float t = float(row) / float(rows - 1);
                 const float centre = (root + lean * std::pow(t, 1.6f)) * kCardColumn;
-                const float point = t < 0.55f ? 1.0f : 1.0f - std::pow((t - 0.55f) / 0.45f, 1.6f);
+                const float point = t < 0.35f ? 1.0f : 1.0f - std::pow((t - 0.35f) / 0.65f, 1.6f);
                 const float half = 0.5f * (leaf ? rootWidth * (0.25f + std::sin(t * 3.1415927f) * 0.9f) * (1.0f - t * 0.5f)
                                                 : rootWidth * (1.0f - 0.2f * t) * point + 0.3f);
                 const int y = kCardHeight - 1 - row;
@@ -851,21 +850,22 @@ namespace GpuGrass
         // Roots gathered towards the middle, tips spreading out (as a clump grows)
         const auto clump = [&](int column, int count, float minHeight, float spread, float rootWidth, bool leaves)
         {
+            const float variation = leaves ? 0.25f : 0.40f;
             for (int i = 0; i < count; ++i)
             {
                 const float root = 0.5f + (next() + next() - 1.0f) * 0.3f;
                 const float height = minHeight + (1.0f - minHeight) * std::sqrt(next());
                 const float lean = (root - 0.5f) * spread + (next() - 0.5f) * 0.25f;
                 const float tipAt = std::clamp(root + lean, 0.06f, 0.94f);
-                blade(column, root, height, tipAt - root, rootWidth * (0.75f + 0.5f * next()), next() * 0.9f, leaves);
+                blade(column, root, height, tipAt - root, rootWidth * (1.0f + variation * (2.0f * next() - 1.0f)), next() * 0.9f, leaves);
             }
         };
-        // Widths in texels of the 512 column: blades about a third thinner than at 256 and more of them
-        clump(0, 70, 0.45f, 0.9f, 7.0f, false);
-        clump(1, 46, 0.6f, 1.3f, 8.0f, false);
+        // Root widths in texels per 512-wide column. Keep the clump counts and broad leaves intact.
+        clump(0, 70, 0.45f, 0.9f, 5.0f, false);
+        clump(1, 46, 0.6f, 1.3f, 6.0f, false);
         clump(2, 9, 0.5f, 1.4f, 52.0f, true);
-        clump(2, 15, 0.4f, 1.0f, 8.0f, false);
-        clump(3, 48, 0.4f, 0.9f, 7.0f, false);
+        clump(2, 15, 0.4f, 1.0f, 6.0f, false);
+        clump(3, 48, 0.4f, 0.9f, 5.0f, false);
         // Flowers: a thin stalk, its head a disc at the top (shade 1)
         for (int i = 0; i < 4; ++i)
         {
@@ -1511,9 +1511,10 @@ export namespace GpuGrass
         effect->SetVector(h.green, &greenVector);
         effect->SetVector(h.tip, &tipVector);
         effect->SetVector(h.dry, &dryVector);
-        // The fade's dither moves on each frame (the motion pass draws in this frame's)
-        static uint32_t ditherFrame = 0;
-        effect->SetFloat(h.ditherFrame, float(ditherFrame++ & 63));
+        // Both passes use the same phase. A selected AA mode can still have no jitter during startup or in menus.
+        const auto& jitter = TemporalAA::CurrentCamera.JitterPixels;
+        const bool temporal = TemporalAA::GetMode() != TemporalAA::Mode::Off && (jitter[0] != 0.0f || jitter[1] != 0.0f);
+        effect->SetFloat(h.ditherFrame, temporal ? float(FrameHistory::Frame() & 63) : -1.0f);
         // The edge grid: its origin, 1 / its side, whether EdgeTex holds it
         const D3DXVECTOR4 edgeGrid(edgeOrigin[0], edgeOrigin[1], 1.0f / (kEdgeCell * kEdgeSide), edgeTextureReady ? 1.0f : 0.0f);
         effect->SetVector(h.edgeGrid, &edgeGrid);
