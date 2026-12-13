@@ -123,6 +123,9 @@ namespace
         Vector center, tangent;
         float halfWidth, halfHeight;
         bool night;
+        uint64_t meshId;
+        float strength, verticalSign;
+        uint32_t cornerUV, acrossUV, verticalUV;
     };
 
     using WindowList = std::vector<WindowPanel>;
@@ -349,6 +352,7 @@ namespace
         size_t textureBytes = 0;
         uint64_t nextTextureRetry = 0;
         std::unordered_map<uint64_t, MeshCost> meshCosts;
+        std::unordered_map<uint64_t, uint32_t> windowSlots;
         uint64_t nextCacheSweep = 0;
         bool moreToSend = false;
         bool reported = false;
@@ -360,6 +364,7 @@ namespace
             sent.reset();
             dynamicSlots.clear();
             signs.clear();
+            windowSlots.clear();
             signSamples.clear();
             resident.clear();
             standardTextures = {};
@@ -2234,7 +2239,12 @@ namespace
                     const auto d = panels.back().center - center;
                     if (Dot(d,d) < 0.0001f && panels.back().night == mesh.emissiveNight) break;
                 }
-                panels.push_back({center, across * (1.f/w), w*0.5f, h*0.5f, mesh.emissiveNight});
+                // Base UV at the right-angle corner, then two adjacent corners.
+                const bool baseA = std::abs(c.z-a.z) < std::abs(c.z-b.z);
+                const auto uv = [&](int k) { return mesh.uvs.empty() ? 0u : mesh.uvs[mesh.indices[i + k%3]]; };
+                panels.push_back({center, across * (1.f/w), w*0.5f, h*0.5f, mesh.emissiveNight,
+                    mesh.id, mesh.emissiveMultiplier, (baseA ? edge.z : -edge.z) > 0.f ? 1.f : -1.f,
+                    uv(baseA ? j : j+1), uv(j+2), uv(baseA ? j+1 : j)});
                 break;
             }
         }
@@ -3108,8 +3118,40 @@ namespace
             FrameHistory::Frame() - it->second.frame <= 1u ? texture : 0;
     }
 
-    void PublishSigns(Protocol::Shared& shared)
+    // Keep panel texture handles in sync with the current upload, including
+    // motion-only frames. These emitters do not consume native light slots.
+    unsigned PublishWindows(Protocol::FrameData& frame, const Snapshot* snapshot)
     {
+        if (!snapshot || !snapshot->windows || link.windowSlots.empty()) return 0;
+        const Vector eye{frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2]};
+        float distance[Protocol::MaxWindows]{};
+        unsigned count = 0;
+        for (const auto& pane : *snapshot->windows)
+        {
+            const float gain = pane.strength * (pane.night ? frame.NightEmission : 1.f);
+            const auto delta = pane.center - eye;
+            const float d2 = Dot(delta, delta);
+            if (!(gain > 0.01f && d2 < 40.f*40.f)) continue;
+            const auto slot = link.windowSlots.find(pane.meshId);
+            if (slot == link.windowSlots.end()) continue;
+            unsigned index = count;
+            if (count == Protocol::MaxWindows)
+            {
+                index = unsigned(std::max_element(distance, distance + count) - distance);
+                if (d2 >= distance[index]) continue;
+            }
+            else ++count;
+            distance[index] = d2;
+            frame.Windows[index] = { {pane.center.x, pane.center.y, pane.center.z}, pane.halfHeight,
+                {pane.tangent.x * pane.halfWidth, pane.tangent.y * pane.halfWidth},
+                gain, pane.verticalSign, slot->second, pane.cornerUV, pane.acrossUV, pane.verticalUV };
+        }
+        return count;
+    }
+
+    void PublishSigns(Protocol::Shared& shared, const Snapshot* snapshot)
+    {
+        const auto windows = PublishWindows(shared.Frame, snapshot);
         const auto frame = FrameHistory::Frame();
         unsigned matched = 0, transformed = 0, changed = 0;
         for (size_t j = 0; j < link.signs.size(); ++j)
@@ -3133,7 +3175,7 @@ namespace
         {
             std::erase_if(link.signSamples, [frame](const auto& pair) { return frame - pair.second.frame > 180u; });
             if (debugSceneLog)
-                FusionLog::Write("RayTracing", "Signs", "%u of %zu matched, %u with UV transforms, %u changing\n", matched, link.signs.size(), transformed, changed);
+                FusionLog::Write("RayTracing", "Signs", "%u of %zu matched, %u with UV transforms, %u changing, %u window emitters\n", matched, link.signs.size(), transformed, changed, windows);
             lastSweep = frame;
         }
     }
@@ -3513,19 +3555,20 @@ namespace
             link.moreToSend = true;
         if (!sceneChanged && snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
         {
-            PublishSigns(shared);
+            PublishSigns(shared, snapshot.get());
             return;
         }
 
         if (snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
             !sweepCaches && shared.SeenSerial == shared.Serial && PublishMotion(shared, *snapshot))
         {
+            PublishSigns(shared, snapshot.get());
             link.sent = std::move(snapshot);
-            PublishSigns(shared);
             return;
         }
         ++link.fullPackets;
         link.signs.clear();
+        link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
@@ -3664,6 +3707,8 @@ namespace
                     (mesh.ticker && !instance.overrideTexture ? Protocol::InstanceFlags::Ticker : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
+                if (mesh.window && diffuseSlot && index >= snapshot->instances.size())
+                    link.windowSlots[mesh.id] = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
                 out.MaterialSlots |= mesh.additiveBlend;
                 if (diffuseSlot && sign.texture)
@@ -3683,7 +3728,7 @@ namespace
             }
         if (sweepCaches)
             std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
-        PublishSigns(shared);
+        PublishSigns(shared, snapshot.get());
         shared.InstanceCount = instances;
         shared.MotionOnly = 0;
         shared.DynamicCount = static_cast<uint32_t>(std::ranges::count_if(link.dynamicSlots,
@@ -3856,6 +3901,22 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             flags |= inst.Flags;
         }
     }
-    return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {}",
-        packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count, packet.Frame.Tickers.Dots);
+    unsigned emitters = 0;
+    float nearest = 1e9f, gain = 0.f;
+    for (const auto& pane : packet.Frame.Windows)
+    {
+        if (!pane.TextureSlot) break;
+        ++emitters;
+        float d2 = 0.f;
+        for (int i = 0; i < 3; ++i)
+        {
+            const float d = packet.Frame.EyePosition[i] - pane.Center[i];
+            d2 += d*d;
+        }
+        if (d2 < nearest) { nearest = d2; gain = pane.Strength; }
+    }
+    return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
+        "scene window emitters {} nearest {:.2f} m gain {:.2f}",
+        packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
+        packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain);
 }

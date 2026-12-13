@@ -30,6 +30,17 @@ struct TickerRun
     uint range;
 };
 
+struct WindowEmitter
+{
+    float3 center;
+    float halfHeight;
+    float2 axis;
+    float strength;
+    float verticalSign;
+    uint slot;
+    uint cornerUV, acrossUV, verticalUV;
+};
+
 cbuffer Constants : register(b0)
 {
     row_major float4x4 clipToRelativeWorld;
@@ -83,6 +94,8 @@ cbuffer Constants : register(b0)
     uint4 tickerInfo; // runs, columns, dots, padding
     TickerRun tickerRuns[96];
     uint4 tickerMasks[256]; // 16 columns per vector
+    WindowEmitter windows[16];
+    uint4 windowMasks[64];
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -2468,6 +2481,70 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
 }
 
+// A native fill is optional. Estimate direct irradiance from the visible
+// rectangle even when the diffuse GI ray misses it or stops at its backing.
+float3 WindowLight(float3 origin, float3 n, uint seed)
+{
+    const int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
+    if (any(cell < 0) || any(cell >= 16)) return 0.0;
+    const uint index = cell.y * 16 + cell.x;
+    uint mask = windowMasks[index >> 2u][index & 3u];
+    float best = 0.0;
+    uint selected = 0u;
+    [loop]
+    while (mask != 0u)
+    {
+        const uint j = firstbitlow(mask);
+        mask &= mask - 1u;
+        const WindowEmitter w = windows[j];
+        const float3 d = w.center - origin;
+        const float width = length(w.axis);
+        const float2 tangent = w.axis / width;
+        const float plane = abs(dot(d.xy, float2(-tangent.y, tangent.x)));
+        if (plane < 0.12 || plane >= 8.0) continue;
+        const float2 excess = max(abs(float2(dot(d.xy,tangent),d.z)) - float2(width,w.halfHeight), 0.0);
+        const float nearestSq = plane*plane + dot(excess,excess);
+        if (nearestSq >= 64.0) continue;
+        const float area = 4.0 * width * w.halfHeight;
+        const float facing = dot(n,d) + abs(dot(n.xy,w.axis)) + abs(n.z)*w.halfHeight;
+        const float score = saturate(facing * rsqrt(nearestSq)) * min(w.strength, 8.0) *
+            area / (area + nearestSq) * (1.0 - nearestSq / 64.0);
+        if (score > best) { best = score; selected = j; }
+    }
+    if (best < 0.002) return 0.0;
+    const WindowEmitter pane = windows[selected];
+    const float width = length(pane.axis);
+    const float2 lateral = float2(-pane.axis.y,pane.axis.x) / width;
+    const float area = 4.0 * width * pane.halfHeight;
+    const float2 corner = UnpackHalf2(pane.cornerUV);
+    const float2 du = UnpackHalf2(pane.acrossUV) - corner;
+    const float2 dv = UnpackHalf2(pane.verticalUV) - corner;
+    float3 sum = 0.0;
+    [loop]
+    for (uint k = 0; k < 4; ++k)
+    {
+        float2 q = float2(k & 1u,k >> 1u) - 0.5;
+        if (flags & FlagLightingHistory)
+        {
+            q.x += (Random(seed) - 0.5) * 0.8;
+            q.y += (Random(seed) - 0.5) * 0.8;
+        }
+        const float3 delta = pane.center - origin + float3(pane.axis*q.x,pane.halfHeight*q.y);
+        const float dist = length(delta);
+        if (dist <= 0.15 || dist >= 8.0) continue;
+        const float3 dir = delta / dist;
+        const float cosine = saturate(dot(n,dir)) * abs(dot(dir.xy,lateral));
+        if (cosine <= 0.001) continue;
+        // Emissive transport needs visibility even with native lamp shadows disabled.
+        if (TraceShadowAny(origin,dir,dist - 0.12,true)) continue;
+        const float2 uv = corner + du*(0.5 + 0.5*q.x) + dv*(0.5 + 0.5*q.y*pane.verticalSign);
+        const float4 texel = SampleTextureRGBA(pane.slot,uv);
+        const float weight = cosine * area / (3.141593*dist*dist + area*0.25);
+        sum += texel.rgb * texel.a * weight * (1.0 - smoothstep(5.0,8.0,dist));
+    }
+    return LimitRadiance(sum * (0.25 * min(pane.strength,8.0)), 1.5);
+}
+
 // Only matched map fills have an emitting rectangle. Retain the game's
 // wrapped diffuse and range at the original point, sample visibility on glass.
 float WindowPower(LocalLight lamp, float3 position, float3 n)
@@ -2700,8 +2777,13 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             bool animated;
             const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t, animated, true);
             if (t >= 0.0)
-                indirect = indirect * emission.a + emission.rgb * diffuseWeight;
-            indirect += guided;
+            {
+                indirect *= emission.a;
+                guided += emission.rgb * diffuseWeight;
+            }
+            // The same pane may already have contributed through either ray.
+            // Use the area estimate as a floor instead of summing it twice.
+            indirect += max(guided, WindowLight(origin, n, state));
         }
     }
     if (flags & FlagProbes)

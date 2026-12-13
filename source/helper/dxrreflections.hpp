@@ -79,9 +79,11 @@ namespace DxrReflections
         Protocol::EmissiveDraw emission[Protocol::MaxEmissiveDraws];
         uint32_t flashMasks[8];
         Protocol::TickerData tickers;
+        Protocol::WindowEmitter windows[Protocol::MaxWindows];
+        uint32_t windowMasks[256];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData));
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks));
     static_assert(sizeof(Constants) <= 65536);
 
     template <UINT FrameSlots>
@@ -433,6 +435,22 @@ namespace DxrReflections
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
+                if (lighting && (cb.flags & F::Emissive))
+                {
+                    for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
+                    {
+                        const auto& w = frame->Windows[j];
+                        if (!w.TextureSlot) break;
+                        cb.windows[j] = w;
+                        auto edge = [&](int axis, float sign) {
+                            const float radius = std::abs(w.Axis[axis]) + 8.0f;
+                            return int(std::floor((w.Center[axis] + sign*radius - cb.gridOrigin[axis]) / 24.0f));
+                        };
+                        for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(15, edge(1,1)); ++y)
+                            for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(15, edge(0,1)); ++x)
+                                cb.windowMasks[y*16+x] |= 1u << j;
+                    }
+                }
                 if ((cb.flags & F::Emissive) && scene.HasEmissive())
                 {
                     // Rank by apparent size and active intensity. Unselected signs still use cosine sampling.
