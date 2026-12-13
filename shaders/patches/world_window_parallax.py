@@ -95,8 +95,8 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         mul_sat r21.xy, r21, c183.z
         mul r22.x, r21.x, r21.y
         max r22.y, r21.x, r21.y
-        add r22.z, r20.x, -r20.y
-        cmp r22.z, r22.z, c184.x, c184.y
+        add r20.w, r20.x, -r20.y
+        cmp r22.z, r20.w, c184.x, c184.y
         mad r22.y, r22.y, r22.z, c184.z
         mul r22.x, r22.x, c184.w
         add r22.x, r22.x, c183.w
@@ -123,7 +123,9 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
       mul r18.w, r18_abs.w, c181.w
       add_sat r18.w, c180.z, -r18.w
       mul r18.w, r18.w, r21.w
-      lrp BASE.xyz, r18.w, r18, BASE
+      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
+      lrp r17.xyz, r18.w, r18, BASE
+      mov BASE.xyz, r17
     endif
 """
 

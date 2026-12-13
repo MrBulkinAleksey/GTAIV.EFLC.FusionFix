@@ -101,7 +101,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +40,93 @@
+@@ -35,2 +40,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -164,8 +164,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -192,7 +192,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
@@ -208,7 +210,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +40,93 @@
+@@ -35,2 +40,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -271,8 +273,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -299,7 +301,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
@@ -312,7 +316,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -67,2 +71,93 @@
+@@ -67,2 +71,95 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -375,8 +379,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -403,7 +407,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r1.xyz, r18.w, r18, r1
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r1
++      mov r1.xyz, r17
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
@@ -416,7 +422,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -57,2 +61,93 @@
+@@ -57,2 +61,95 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -479,8 +485,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -507,7 +513,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r1.xyz, r18.w, r18, r1
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r1
++      mov r1.xyz, r17
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
@@ -520,7 +528,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -55,2 +59,93 @@
+@@ -55,2 +59,95 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -583,8 +591,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -611,7 +619,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
@@ -624,7 +634,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -62,2 +66,93 @@
+@@ -62,2 +66,95 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -687,8 +697,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -715,7 +725,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
@@ -731,7 +743,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +40,93 @@
+@@ -35,2 +40,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -794,8 +806,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -822,7 +834,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
@@ -838,7 +852,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +40,93 @@
+@@ -35,2 +40,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -901,8 +915,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -929,7 +943,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS2.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS2.asm
@@ -1035,7 +1051,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +42,93 @@
+@@ -37,2 +42,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1098,8 +1114,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1126,7 +1142,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
@@ -1142,7 +1160,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +42,93 @@
+@@ -37,2 +42,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1205,8 +1223,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1233,7 +1251,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
@@ -1246,7 +1266,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -67,2 +71,93 @@
+@@ -67,2 +71,95 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1309,8 +1329,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1337,7 +1357,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r1.xyz, r18.w, r18, r1
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r1
++      mov r1.xyz, r17
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
@@ -1350,7 +1372,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -57,2 +61,93 @@
+@@ -57,2 +61,95 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1413,8 +1435,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1441,7 +1463,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r1.xyz, r18.w, r18, r1
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r1
++      mov r1.xyz, r17
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
@@ -1454,7 +1478,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -57,2 +61,93 @@
+@@ -57,2 +61,95 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1517,8 +1541,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1545,7 +1569,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
@@ -1558,7 +1584,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +    def c183, 0.24, 0.994, 12, 0.76
 +    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -64,2 +68,93 @@
+@@ -64,2 +68,95 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1621,8 +1647,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1649,7 +1675,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
@@ -1665,7 +1693,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +42,93 @@
+@@ -37,2 +42,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1728,8 +1756,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1756,7 +1784,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
@@ -1772,7 +1802,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +42,93 @@
+@@ -37,2 +42,95 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1835,8 +1865,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +        mul_sat r21.xy, r21, c183.z
 +        mul r22.x, r21.x, r21.y
 +        max r22.y, r21.x, r21.y
-+        add r22.z, r20.x, -r20.y
-+        cmp r22.z, r22.z, c184.x, c184.y
++        add r20.w, r20.x, -r20.y
++        cmp r22.z, r20.w, c184.x, c184.y
 +        mad r22.y, r22.y, r22.z, c184.z
 +        mul r22.x, r22.x, c184.w
 +        add r22.x, r22.x, c183.w
@@ -1863,6 +1893,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
 +      mul r18.w, r18.w, r21.w
-+      lrp r0.xyz, r18.w, r18, r0
++      // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
++      lrp r17.xyz, r18.w, r18, r0
++      mov r0.xyz, r17
 +    endif
      mul r0, r0, v1
