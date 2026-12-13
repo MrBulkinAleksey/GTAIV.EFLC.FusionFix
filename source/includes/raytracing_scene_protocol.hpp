@@ -128,6 +128,7 @@ namespace RayTracingSceneProtocol
         float OuterCos;      // cos(outerCone)
         float InnerCos;      // cos(innerCone)
         float HalfSpacing; // shared headlight beam, zero for single lamps
+        // Window Pad[1] is the one-based published pane for a drawn fill, zero for shadow-only.
         // Vehicle spots instead use Pad[0] for an exactly representable pool reference
         // and beam channel. Zero means no verified owner (including older senders).
         float Pad[2];

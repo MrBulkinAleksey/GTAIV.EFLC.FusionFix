@@ -19,7 +19,7 @@ struct LocalLight
     float outerCos;
     float innerCos;
     float halfSpacing;
-    float2 pad;          // x: window half-height, y: helper reservoir light identity
+    float2 pad;          // window: half-height and pane index + 1, ordinary lamp: pad.y = history identity
 };
 
 struct TickerRun
@@ -2254,7 +2254,14 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         weight += k;
     }
     const float keepGI = trust * smoothstep(0.25, 0.85, weight) * lerp(0.94, 0.46, smoothstep(1.5, 14.0, velocity));
-    if (weight > 0.25 && isfinite(keepGI)) result.rgb = lerp(sampleValue.rgb, sum / weight, keepGI);
+    if (weight > 0.25 && isfinite(keepGI))
+    {
+        const float3 prior = sum / weight;
+        // A signed direct-light correction can follow a moving shadow on
+        // otherwise stationary pavement. Do not retain it for the full GI history.
+        const bool subtractive = any(min(prior, sampleValue.rgb) < 0.0);
+        result.rgb = lerp(sampleValue.rgb, prior, subtractive ? min(keepGI, 0.72) : keepGI);
+    }
     return result;
 }
 
@@ -2483,14 +2490,55 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
 }
 
+// One stratified rectangle sample determines the incident direction, projected
+// solid angle, texture colour and visibility. Two overlapping lamps share four rays.
+float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool split)
+{
+    const float width = length(pane.axis);
+    const float2 lateral = float2(-pane.axis.y,pane.axis.x) / width;
+    const float area = 4.0 * width * pane.halfHeight;
+    const float2 corner = UnpackHalf2(pane.cornerUV);
+    const float2 du = UnpackHalf2(pane.acrossUV) - corner;
+    const float2 dv = UnpackHalf2(pane.verticalUV) - corner;
+    float4 sum = 0.0;
+    [loop]
+    for (uint k = 0; k < (split ? 2u : 4u); ++k)
+    {
+        float2 q = float2(k & 1u,k >> 1u) - 0.5;
+        if (split) q.y = 0.0;
+        if (flags & FlagLightingHistory)
+        {
+            q.x += (Random(seed) - 0.5) * 0.8;
+            q.y += (Random(seed) - 0.5) * (split ? 1.6 : 0.8);
+        }
+        const float3 delta = pane.center - origin + float3(pane.axis*q.x,pane.halfHeight*q.y);
+        const float dist = length(delta);
+        if (dist <= 0.15 || dist >= 8.0) continue;
+        const float3 dir = delta / dist;
+        const float cosine = saturate(dot(n,dir)) * abs(dot(dir.xy,lateral));
+        if (cosine <= 0.001) continue;
+        // Emissive transport needs visibility even with native lamp shadows disabled.
+        if (TraceShadowAny(origin,dir,dist - 0.12,true))
+        {
+            sum.w += 1.0; // visibility-only fallback during the distance transition
+            continue;
+        }
+        const float2 uv = corner + du*(0.5 + 0.5*q.x) + dv*(0.5 + 0.5*q.y*pane.verticalSign);
+        const float4 texel = SampleTextureRGBA(pane.slot,uv);
+        const float weight = cosine * area / (3.141593*dist*dist + area*0.25);
+        sum.rgb += texel.rgb * texel.a * weight * (1.0 - smoothstep(5.0,8.0,dist));
+    }
+    return sum * (split ? 0.5 : 0.25);
+}
+
 // A native fill is optional. Estimate direct irradiance from the visible
 // rectangle even when the diffuse GI ray misses it or stops at its backing.
-float3 WindowLight(float3 origin, float3 n, uint seed)
+float3 WindowLight(float3 origin, float3 n, uint seed, uint covered)
 {
     const int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
     if (any(cell < 0) || any(cell >= 16)) return 0.0;
     const uint index = cell.y * 16 + cell.x;
-    uint mask = windowMasks[index >> 2u][index & 3u];
+    uint mask = windowMasks[index >> 2u][index & 3u] & ~covered;
     float best = 0.0;
     uint selected = 0u;
     [loop]
@@ -2515,36 +2563,7 @@ float3 WindowLight(float3 origin, float3 n, uint seed)
     }
     if (best < 0.002) return 0.0;
     const WindowEmitter pane = windows[selected];
-    const float width = length(pane.axis);
-    const float2 lateral = float2(-pane.axis.y,pane.axis.x) / width;
-    const float area = 4.0 * width * pane.halfHeight;
-    const float2 corner = UnpackHalf2(pane.cornerUV);
-    const float2 du = UnpackHalf2(pane.acrossUV) - corner;
-    const float2 dv = UnpackHalf2(pane.verticalUV) - corner;
-    float3 sum = 0.0;
-    [loop]
-    for (uint k = 0; k < 4; ++k)
-    {
-        float2 q = float2(k & 1u,k >> 1u) - 0.5;
-        if (flags & FlagLightingHistory)
-        {
-            q.x += (Random(seed) - 0.5) * 0.8;
-            q.y += (Random(seed) - 0.5) * 0.8;
-        }
-        const float3 delta = pane.center - origin + float3(pane.axis*q.x,pane.halfHeight*q.y);
-        const float dist = length(delta);
-        if (dist <= 0.15 || dist >= 8.0) continue;
-        const float3 dir = delta / dist;
-        const float cosine = saturate(dot(n,dir)) * abs(dot(dir.xy,lateral));
-        if (cosine <= 0.001) continue;
-        // Emissive transport needs visibility even with native lamp shadows disabled.
-        if (TraceShadowAny(origin,dir,dist - 0.12,true)) continue;
-        const float2 uv = corner + du*(0.5 + 0.5*q.x) + dv*(0.5 + 0.5*q.y*pane.verticalSign);
-        const float4 texel = SampleTextureRGBA(pane.slot,uv);
-        const float weight = cosine * area / (3.141593*dist*dist + area*0.25);
-        sum += texel.rgb * texel.a * weight * (1.0 - smoothstep(5.0,8.0,dist));
-    }
-    return LimitRadiance(sum * (0.25 * min(pane.strength,8.0)), 1.5);
+    return LimitRadiance(SamplePane(pane, origin, n, seed, false).rgb * min(pane.strength, 8.0), 1.5);
 }
 
 // Keep the range of the native fill already in the HDR buffer. Its bulb can
@@ -2591,11 +2610,60 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
     return blocked;
 }
 
+struct StorefrontLighting
+{
+    float shadow;
+    float3 nativeFill;
+    float3 area;
+    uint covered;
+};
+
+// Replace only the diffuse term of a drawn exterior filler with a resident
+// textured rectangle. Other fills retain the visibility-only correction.
+void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 origin, float3 n,
+    uint seed, bool split, inout StorefrontLighting result)
+{
+    const uint required = FlagHasDiffuse | FlagEmissive | FlagHasEmissive;
+    const uint paneIndex = uint(lamp.pad.y) - 1u;
+    if ((flags & required) == required && paneIndex < 16u)
+    {
+        const WindowEmitter pane = windows[paneIndex];
+        const float3 toPane = pane.center - position;
+        const float3 toLamp = lamp.position - position;
+        const float d2 = dot(toLamp, toLamp);
+        // Fade back to shadow-only before the eight metre emitter cutoff.
+        const float range = saturate(1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius);
+        const float blend = (1.0 - smoothstep(5.0, 7.5, length(toPane))) *
+            saturate(pane.strength) * smoothstep(0.0, 0.3, range);
+        if (pane.slot != 0u && blend > 0.0)
+        {
+            const uint2 dimensions = texturePool.Load2((pane.slot - 1u) * 16u + 4u);
+            if (all(dimensions > 0u))
+            {
+                // Approximate deferred_lighting PS11/12's cone-free diffuse lobe.
+                // Keep specular, other lamps and the ambient floor in the native frame.
+                const float falloff = max(0.0, 1.5 * range * range - 0.5);
+                const float diffuse = saturate((dot(n, toLamp) * rsqrt(max(d2, 0.01)) - 0.2) * 1.25);
+                const float3 nativeFill = lamp.color * (falloff * diffuse);
+                const float4 irradiance = SamplePane(pane, origin, n, seed, split);
+                const float3 emission = irradiance.rgb * min(pane.strength, 8.0);
+                const float3 area = LimitRadiance(emission * lamp.color, RadiancePeak(lamp.color));
+                result.nativeFill += nativeFill * blend;
+                result.area += lerp(LimitRadiance(emission, 1.5), area, blend);
+                result.shadow += power * irradiance.w * (1.0 - blend);
+                result.covered |= 1u << paneIndex;
+                return;
+            }
+        }
+    }
+    result.shadow += power * WindowOcclusion(lamp, origin, n, seed, split);
+}
+
 // Keep the two dominant lamps out of both the fresh and reused reservoirs.
 // Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
-float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state, out float windowShadow)
+float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state, out StorefrontLighting shop)
 {
-    windowShadow = 0.0;
+    shop = (StorefrontLighting)0;
     const float3 position = EyePosition() + relativePos;
     LightIterator iter = BeginLights(position);
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
@@ -2659,10 +2727,10 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     {
         // Keep four rays per receiver even where two shops overlap.
         const bool split = windowPower.y >= max(0.002, 0.05 * windowPower.x);
-        float occluded = windowPower.x * WindowOcclusion(lights[windowIndex.x], origin, n, state, split);
+        EvaluateStorefront(lights[windowIndex.x], windowPower.x, position, origin, n, state, split, shop);
         if (split)
-            occluded += windowPower.y * WindowOcclusion(lights[windowIndex.y], origin, n, Hash(state), true);
-        windowShadow = 0.9 * occluded / incident;
+            EvaluateStorefront(lights[windowIndex.y], windowPower.y, position, origin, n, Hash(state), true, shop);
+        shop.shadow *= 0.9 / incident;
     }
     float blocked = 0.0;
     if (powerPair.x >= 0.002)
@@ -2768,9 +2836,9 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
     }
-    float windowShadow = 0.0;
+    StorefrontLighting shop = (StorefrontLighting)0;
     if (flags & (FlagLocalShadows | FlagReservoirs))
-        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, windowShadow);
+        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, shop);
 
     float3 indirect = 0.0;
     if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
@@ -2823,7 +2891,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             }
             // The same pane may already have contributed through either ray.
             // Use the area estimate as a floor instead of summing it twice.
-            indirect += max(guided, WindowLight(origin, n, state));
+            const float3 direct = shop.area + WindowLight(origin, n, state, shop.covered);
+            indirect += max(guided, direct) - shop.nativeFill;
         }
     }
     if (flags & FlagProbes)
@@ -2834,7 +2903,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);
         indirect += probes * gain;
     }
-    const float shadow = windowShadow + (1.0 - windowShadow) * min(occlusion, 0.65);
+    const float shadow = shop.shadow + (1.0 - shop.shadow) * min(occlusion, 0.65);
     const float4 result = float4(indirect, shadow) * fade;
     if (!all(isfinite(result))) return;
     float4 filtered = result;
@@ -3265,6 +3334,10 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     float3 flashShadow = 0.0;
     if (flashWords != 0u && (flags & FlagLocalShadows))
         flashShadow = FlashShadow(relativePos, n, tint, source.rgb, max(0.0, shadowable));
-    const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + tint * correction.rgb;
+    // Signed storefront corrections share the bilateral lighting resolve. Never
+    // remove ambient light or energy already taken by flash and generic shadows.
+    const float3 remaining = max(0.0, shadowable - flashShadow) * (1.0 - correction.w);
+    const float3 adjustment = max(tint * correction.rgb, -0.9 * remaining);
+    const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + adjustment;
     litComposite[id.xy] = float4(lit * fog.a + fog.rgb, source.a);
 }

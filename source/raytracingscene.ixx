@@ -2256,7 +2256,9 @@ namespace
         }
     }
 
-    void BindWindowLights(Protocol::FrameData& frame, const WindowList* panels)
+    using PublishedPanes = std::array<const WindowPanel*, Protocol::MaxWindows>;
+
+    void BindWindowLights(Protocol::FrameData& frame, const WindowList* panels, const PublishedPanes& publishedPanes)
     {
         unsigned matched = 0;
         const Vector eye{frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2]};
@@ -2265,6 +2267,10 @@ namespace
             auto& light = frame.Lights[i];
             if (!(light.Flags & Protocol::LightFlags::Window)) continue;
             light.Flags &= ~Protocol::LightFlags::Window;
+            // Only a fill seen in the deferred light loop can already be in HDR.
+            const bool drawn = light.Pad[1] < 0.f;
+            light.Pad[1] = 0.f;
+            const WindowPanel* selected = nullptr;
             const Vector pos{light.Position[0], light.Position[1], light.Position[2]};
             if (!panels || Dot(pos-eye,pos-eye) > 45.f*45.f) continue;
             float best = 1e9f;
@@ -2293,6 +2299,7 @@ namespace
                 const float score = distance2 + 0.01f*(u*u + d.z*d.z);
                 if (score >= best) continue;
                 best = score;
+                selected = &pane;
                 const float width = (std::min)(pane.halfWidth, 2.5f);
                 const float height = (std::min)(pane.halfHeight, 1.6f);
                 const auto center = pane.center + t * std::clamp(u, width-pane.halfWidth, pane.halfWidth-width);
@@ -2304,7 +2311,13 @@ namespace
                 light.Pad[0] = height;
                 light.Flags |= Protocol::LightFlags::Window;
             }
-            if (light.Flags & Protocol::LightFlags::Window) ++matched;
+            if (!selected) continue;
+            ++matched;
+            if (drawn)
+            {
+                const auto it = std::find(publishedPanes.begin(), publishedPanes.end(), selected);
+                if (it != publishedPanes.end()) light.Pad[1] = float(1 + (it - publishedPanes.begin()));
+            }
         }
         static uint64_t nextLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLog)
@@ -3140,7 +3153,7 @@ namespace
 
     // Keep panel texture handles in sync with the current upload, including
     // motion-only frames. These emitters do not consume native light slots.
-    unsigned PublishWindows(Protocol::FrameData& frame, const Snapshot* snapshot)
+    unsigned PublishWindows(Protocol::FrameData& frame, const Snapshot* snapshot, PublishedPanes& publishedPanes)
     {
         if (!snapshot || !snapshot->windows || link.windowSlots.empty()) return 0;
         const Vector eye{frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2]};
@@ -3162,6 +3175,7 @@ namespace
             }
             else ++count;
             distance[index] = d2;
+            publishedPanes[index] = &pane;
             frame.Windows[index] = { {pane.center.x, pane.center.y, pane.center.z}, pane.halfHeight,
                 {pane.tangent.x * pane.halfWidth, pane.tangent.y * pane.halfWidth},
                 gain, pane.verticalSign, slot->second, pane.cornerUV, pane.acrossUV, pane.verticalUV };
@@ -3171,7 +3185,9 @@ namespace
 
     void PublishSigns(Protocol::Shared& shared, const Snapshot* snapshot)
     {
-        const auto windows = PublishWindows(shared.Frame, snapshot);
+        PublishedPanes publishedPanes{};
+        const auto windows = PublishWindows(shared.Frame, snapshot, publishedPanes);
+        BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr, publishedPanes);
         const auto frame = FrameHistory::Frame();
         unsigned matched = 0, transformed = 0, changed = 0;
         for (size_t j = 0; j < link.signs.size(); ++j)
@@ -3514,7 +3530,6 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
-        BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr);
         shared.Frame.TargetMs = targetMs.load();
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
@@ -3826,6 +3841,7 @@ namespace
                     {
                         if ((source.mFlags & rage::LF_VEHICLE) && source.mRadius >= 8.0f && source.mProjTexHash)
                             light.HalfSpacing = spacing;
+                        if (light.Flags & Protocol::LightFlags::Window) light.Pad[1] = -1.f;
                         drawnLights.push_back(light);
                     }
                 };
@@ -3921,7 +3937,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             flags |= inst.Flags;
         }
     }
-    unsigned fills = 0, beams = 0, ownedBeams = 0;
+    unsigned fills = 0, textured = 0, beams = 0, ownedBeams = 0;
     float nearestFill = 1e9f;
     for (uint32_t i = 0; i < packet.Frame.LightCount && i < RayTracingSceneProtocol::MaxLights; ++i)
     {
@@ -3934,6 +3950,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         }
         if (!(light.Flags & L::Window)) continue;
         ++fills;
+        if (light.Pad[1] > 0.f) ++textured;
         float d2 = 0.f;
         for (int j = 0; j < 3; ++j)
         {
@@ -3957,8 +3974,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         if (d2 < nearest) { nearest = d2; gain = pane.Strength; }
     }
     return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m owned beams {}/{}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} owned beams {}/{}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
-        fills, fills ? std::sqrt(nearestFill) : -1.f, ownedBeams, beams);
+        fills, fills ? std::sqrt(nearestFill) : -1.f, textured, ownedBeams, beams);
 }
