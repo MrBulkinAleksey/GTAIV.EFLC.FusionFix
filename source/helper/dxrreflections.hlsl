@@ -993,6 +993,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         }
     }
 
+#ifndef DXR_COMPACT_TRACE
     // Keep the two brightest local lights and sample the rest for opaque reflections.
     uint best[2] = { 0xffffffffu, 0xffffffffu };
     float bestScore[2] = { 0.0, 0.0 };
@@ -1002,6 +1003,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     float chosenScore = 0.0;
     float chosenAtten = 0.0;
     uint chosen = 0xffffffffu;
+#endif
 
     LightIterator iter = BeginLights(worldPos);
     uint i;
@@ -1029,6 +1031,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 
         const float atten = DirectAttenuation(light, normal, dir, attenDist);
         if (atten <= 0.0) continue;
+#ifdef DXR_COMPACT_TRACE
+        // Driver fallback. Keep direct lighting without the extra local shadow and sign rays.
+        diffuse += albedo * light.color * atten;
+#else
         // A brief flash must not depend on which weaker lights the reservoir picked.
         if (light.flags & LightFlagEmergency)
         {
@@ -1080,8 +1086,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 chosenAtten = aVal;
             }
         }
+#endif
     }
 
+#ifndef DXR_COMPACT_TRACE
     // Shadow only the single brightest local light (when close enough to matter); add secondary/RIS lights unshadowed.
     if (best[0] != 0xffffffffu && bestScore[0] > 0.002)
     {
@@ -1119,6 +1127,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         float unused;
         diffuse += albedo * SampleSign(worldPos + normal * 0.04, normal, 0.0, state, unused);
     }
+
+#endif
 
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     highlight *= 0.15;

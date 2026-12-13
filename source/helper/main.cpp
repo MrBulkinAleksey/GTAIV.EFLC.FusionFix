@@ -2366,6 +2366,7 @@ namespace
             }
             if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
+            if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
             const auto upscalerStart = logDxrEvaluate ? GetTickCount64() : 0;
             bool evaluated = true;
             if (native)
@@ -2421,6 +2422,7 @@ namespace
                     device.CopyFromUav(cmd, T::RtGlassReflection);
             }
 
+            if (logDxrEvaluate) Log("DXR first Evaluate: backend result %d, submitting frame", int(evaluated));
             const auto submitStart = logDxrEvaluate ? GetTickCount64() : 0;
             // Answered once the output is in the shared texture
             if (device.cpuSync)
@@ -2436,15 +2438,16 @@ namespace
                     frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
                     upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
             }
-            if (!evaluated && runRtReflections)
-            {
-                RequireGpu(device.Flush(), "discarded reflection history");
-                rayTracingReflections.Release();
-            }
+            // Release() clears Failed(). Retire a failed DXR pass even if the upscaler also failed.
             if (runRtReflections && rayTracingReflections.Failed())
             {
                 rayTracingScene->MarkFailed();
                 ReleaseFailedRayTracing();
+            }
+            else if (!evaluated && runRtReflections)
+            {
+                RequireGpu(device.Flush(), "discarded reflection history");
+                rayTracingReflections.Release();
             }
             return evaluated;
         }

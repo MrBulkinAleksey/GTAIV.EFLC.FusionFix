@@ -1669,6 +1669,11 @@ namespace
     uint32_t configuredFlags = 0;
     HWND configuredWindow = nullptr;
     bool suppressRt = false;
+    // Survives Lost(), which clears configuredBackend and thus resets suppressRt.
+    bool retryWithoutDxr = false;
+    bool firstEvaluation = false;
+    bool firstDxrPending = false;
+    constexpr DWORD StartupEvaluateTimeout = 8000;
     bool lastPrepared = false;
     bool rtGlassCopySubmitted = false;
     bool rtCopySubmitted = false;
@@ -1731,6 +1736,13 @@ namespace
         {
             state = State::Retiring;
             return;
+        }
+        // Apply this only after a confirmed exit, for both CPU and GPU synchronization.
+        if (firstDxrPending)
+        {
+            retryWithoutDxr = true;
+            firstDxrPending = false;
+            Log("Helper lost during initial DXR Evaluate. Restarting without DXR for this session");
         }
         generatedValue = 0;
         presentWindow = nullptr;
@@ -1808,6 +1820,7 @@ namespace
 
     void EvaluationSucceeded()
     {
+        firstEvaluation = firstDxrPending = false;
         if (!helper.shared->DXRAvailable) dxrAvailable = false;
         lastPrepared = helper.shared->Prepared != 0;
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
@@ -1836,7 +1849,8 @@ namespace
             return true;
 
         Timing::Scope timed(Upscaler::TimingPart::Collect);
-        auto answer = helper.Collect(500);
+        const bool starting = firstEvaluation && pendingCommand == Protocol::Command::Evaluate;
+        auto answer = helper.Collect(starting ? StartupEvaluateTimeout - 2000 : 500);
         if (answer == HelperProcess::Answer::Ok)
         {
             CommandSucceeded();
@@ -1860,6 +1874,7 @@ namespace
             auto late = helper.Collect(2000);
             if (late == HelperProcess::Answer::None)
             {
+                Log("%s timed out after %lu ms", CommandName(pendingCommand), starting ? StartupEvaluateTimeout : 2500ul);
                 if (WaitForSingleObject(helper.process, 0) != WAIT_OBJECT_0)
                     TerminateProcess(helper.process, ERROR_TIMEOUT);
                 state = State::Retiring;
@@ -1874,6 +1889,7 @@ namespace
         }
         successfulEvaluations = 0;
         // A failed Generate leaves the upscaler working, a failed Hide too
+        firstDxrPending = false;
         if (pendingCommand == Protocol::Command::Hide)
             ;
         else if (pendingCommand == Protocol::Command::Generate)
@@ -1956,6 +1972,8 @@ namespace
         configureFailed = false;
         generationFailed = false;
         retryConfigureAt = 0;
+        firstDxrPending = false;
+        firstEvaluation = retryWithoutDxr || (shared.Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
         fenceValue = 0;
     }
 
@@ -2123,7 +2141,7 @@ export namespace Upscaler
             Log("Helper started in %llu ms: %s", GetTickCount64() - startedAt, helper.shared->Message);
             dlssAvailable = helper.shared->DLSSAvailable != 0;
             fsrAvailable = helper.shared->FSRAvailable != 0;
-            dxrAvailable = helper.shared->DXRAvailable != 0;
+            dxrAvailable = !retryWithoutDxr && helper.shared->DXRAvailable != 0;
             frameGenerationAvailable = helper.shared->FrameGenerationAvailable != 0;
             state = State::Ready;
             ++generation;
@@ -2148,9 +2166,9 @@ export namespace Upscaler
         if (frame.DynamicResolution && backend == Backend::FSR)
             flags |= Protocol::ConfigureFlags::DynamicResolution;
         const auto publishScene = publishRayTracingScene.load();
-        const bool wantRtReflections = publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
+        const bool wantRtReflections = dxrAvailable.load() && publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
         if (backend == Backend::Native && !wantRtReflections) return false;
-        if (publishScene && debugRayTracingScene.load())
+        if (!retryWithoutDxr && publishScene && debugRayTracingScene.load())
             flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
         if (!wantRtReflections || configuredBackend != backendId || frame.Width > configuredMaxWidth || frame.Height > configuredMaxHeight)
             suppressRt = false;
@@ -2362,6 +2380,7 @@ export namespace Upscaler
 
         // Synchronized on the GPU: the copy of the output waits there for outputValue, and the answer is collected
         // next time
+        firstDxrPending = firstEvaluation && rtActive;
         if (!bridge->WaitOnCpu())
         {
             Post(Protocol::Command::Evaluate);
@@ -2371,10 +2390,10 @@ export namespace Upscaler
         }
 
         // On the CPU: the helper answers once its GPU work, which signals outputValue, has finished; it waits up to
-        // CpuSyncTimeout for it
+        // CpuSyncTimeout for it. Allow extra startup time for driver pipeline creation.
         auto waitStart = Timing::Start();
         helper.Post(Protocol::Command::Evaluate);
-        const auto answer = helper.Collect(CpuSyncTimeout);
+        const auto answer = helper.Collect(firstEvaluation ? StartupEvaluateTimeout : CpuSyncTimeout);
         bool answered = answer == HelperProcess::Answer::Ok;
         Timing::Add(TimingPart::CpuWait, waitStart);
         if (!answered)
