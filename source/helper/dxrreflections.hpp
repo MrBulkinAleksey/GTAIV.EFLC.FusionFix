@@ -8,6 +8,7 @@
 #include "dxrscene.hpp"
 #include "dxrlighthistory.hpp"
 #include "dxrneecache.hpp"
+#include "dxrripples.hpp"
 
 // Compiled from dxrreflections.hlsl (cs_6_5) by premake5 prebuildcommands into build/
 #include "dxr_ResetTiles.h"
@@ -462,6 +463,9 @@ namespace DxrReflections
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
+                if (cb.waterFlags)
+                    cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
+                        !cb.waterHistory || !(cb.flags & F::HistoryValid));
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
@@ -606,6 +610,8 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
 
+                if (cb.rippleCount)
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, motion, reactive, nativeOutput);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
@@ -774,7 +780,9 @@ namespace DxrReflections
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 7;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
-        static constexpr UINT64 ConstantStride = NeeOffset + sizeof(NeeCache::Data);
+        static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
+        static constexpr UINT64 ConstantStride = RippleOffset + sizeof(Ripples::Data);
+        static_assert(ConstantStride - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);
 
         ID3D12Device5* device = nullptr;
@@ -785,6 +793,7 @@ namespace DxrReflections
         bool counterReady[FrameSlots]{};
         LightHistory lightHistory;
         NeeCache nee;
+        Ripples ripples;
         static constexpr UINT EventCount = 27; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         uint64_t events[EventCount]{};

@@ -3777,7 +3777,8 @@ namespace
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
                 out.Owner = uint32_t(instance.owner) ^ (instance.part * 2654435761u);
-                out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u) |
+                out.Flags = instance.flags | (instance.part ? Protocol::InstanceFlags::VehiclePart : 0u) |
+                    (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u) |
                     (mesh.emissive ? Protocol::InstanceFlags::Emissive : 0u) |
                     (mesh.emissiveOnly ? Protocol::InstanceFlags::EmissiveOnly : 0u) |
                     (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u) |

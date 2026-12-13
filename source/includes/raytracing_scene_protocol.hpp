@@ -81,6 +81,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Ticker = 1u << 8;
         constexpr uint32_t Foliage = 1u << 10;
         constexpr uint32_t CarPaint = 1u << 11;
+        constexpr uint32_t VehiclePart = 1u << 12;
         constexpr uint32_t WindowPane = 1u << 9; // already sampled by the dedicated glass area lights
     }
 

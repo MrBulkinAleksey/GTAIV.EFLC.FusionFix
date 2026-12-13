@@ -189,6 +189,8 @@ namespace DxrScene
 
         // Quantized moving casters invalidate nearby reconstructed lighting, including
         // their previous cells when they leave. The grid moves in whole world cells.
+        const std::vector<Protocol::Instance>& MovingInstances() const { return lastTransforms; }
+
         void HashCasters(const float* origin, uint32_t (&keys)[256]) const
         {
             for (const auto& inst : lastTransforms)

@@ -1039,6 +1039,9 @@ cbuffer NeeGuides : register(b1)
 {
     NeeTriangle neeTriangles[768];
     uint4 neeCells[1024];
+    float4 rippleSources[32];
+    float4 ripplePower[8];
+    uint4 rippleCells[256];
 };
 
 // Convert the area density to solid angle for every proposal covering this
@@ -3185,6 +3188,31 @@ RWTexture2D<uint> previousWaterNormals : register(u23);
 
 static const uint WaterReflection = 1u, WaterShadow = 2u, WaterRefraction = 4u, WaterCaustics = 8u;
 
+float2 RippleSlope(float3 pos)
+{
+    int2 cell = int2(floor((pos.xy - gridOrigin.xy - 64.0) / 8.0));
+    if (!rippleCount || any(cell < 0) || any(cell >= 32)) return 0.0;
+    uint address = cell.y * 32 + cell.x;
+    uint mask = rippleCells[address >> 2u][address & 3u];
+    float2 slope = 0.0;
+    [loop] while (mask)
+    {
+        uint j = firstbitlow(mask);
+        mask &= mask - 1u;
+        float4 src = rippleSources[j];
+        const float dz = src.z - pos.z;
+        if (dz < -0.85 || dz > (src.w < 0.0 ? 1.05 : 0.85)) continue;
+        const float age = abs(src.w);
+        const float2 delta = pos.xy - src.xy;
+        const float r = length(delta);
+        const float phase = r - age * (src.w < 0.0 ? 1.7 : 3.2);
+        if (abs(phase) >= 1.25) continue;
+        const float envelope = (1.0 - smoothstep(0.0,1.25,abs(phase))) * saturate(1.0 - age / 1.4);
+        slope += delta / max(0.1,r) * (sin(phase * 9.0) * envelope * ripplePower[j >> 2u][j & 3u]);
+    }
+    return clamp(slope, -0.12, 0.12);
+}
+
 float3 WaveNormal(float2 xy)
 {
     return float3(xy, sqrt(saturate(1.0 - dot(xy,xy))));
@@ -3327,7 +3355,8 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     if (dist < 0.05 || dist >= reach) return;
     const float3 pos = EyePosition() + relativePos;
     const float3 view = relativePos / dist;
-    const float3 n = WaveNormal(g.xy);
+    const float2 ripple = RippleSlope(pos);
+    const float3 n = normalize(WaveNormal(g.xy) + float3(ripple,0.0));
     const float cosine = saturate(dot(-view,n));
     if (cosine <= 0.0) return;
     CountEvent(11);
@@ -3335,7 +3364,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     const float3 base = max(sceneColor[pixel].rgb,0.0);
     const float transmitted = (1.0 - fresnel) * (1.0 - g.w);
     float3 delta = 0.0;
-    bool moving = false;
+    bool moving = dot(ripple,ripple) > 0.000025;
     uint kind = 0u;
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u + 1u);
     const float3 above = pos + float3(0,0,0.045);
@@ -3374,7 +3403,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             {
                 float confidence;
                 radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction,EyePosition(),-ray.Direction,rough,false,confidence);
-                moving = hit.dynamic;
+                moving = moving || hit.dynamic;
             }
             float t;
             bool dynamicEmission;
