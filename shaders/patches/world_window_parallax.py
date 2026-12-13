@@ -55,6 +55,8 @@ def select_panes():
 # UV border fade and alpha disagreement rejection. Mode 2 treats a UV tile
 # as a pane. Estimate its shorter dimension from the surface gradients of
 # U and V. This works with rotated/mirrored UVs and needs no tangent input.
+# Mode 4 keeps the pane mask but can project a whole row onto one rear wall.
+# c157..160 = common opening, divider centres, radii, tile-space light xy/gain/join
 # c185 = depth fraction, soft UV travel limit, minimum cosine, one
 # c186 = border colour footprint, tile inset, blur offset, zero
 # c187 = frame probes in UV, contrast floor, contrast ramp
@@ -107,10 +109,24 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         add r31.xy, v0, -r17
         mov r31.zw, c180.z
         mov r28.xy, c180.z
+        mov r19, c185
         mov r28.w, c180.y
         if_gt r28.w, c151.x
           mov r26, c186.w
-PANE_SELECTION          add r31.xy, r31, r26
+PANE_SELECTION          if_gt r28.w, c151.z
+            mov r19.xy, c156
+            mov r19.z, c160.w
+            if_gt r19.z, c186.w
+              // Keep the glass mask in its original pane even though the
+              // projected ray can now pass behind a frame into the next pane.
+              add r23.xy, r17, -r26
+              add r24.xy, r26.zwzw, -r17
+              min r23.xy, r23, r24
+              min_sat r19.w, r23.x, r23.y
+              mov r26, c157
+            endif
+          endif
+          add r31.xy, r31, r26
           add r31.zw, r26, -r26.xyxy
           max r31.zw, r31, c151.y
           rcp r28.x, r31.z
@@ -123,6 +139,7 @@ PANE_SELECTION          add r31.xy, r31, r26
           // Zero bounds mean a frame or no detection. Never move those pixels.
           mul_sat r28.z, r26.z, c181.z
           mul r18.x, r18.x, r28.z
+          min r18.x, r18.x, r19.w
           mul r15.xy, r15, r28
         endif
         // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
@@ -138,7 +155,7 @@ PANE_SELECTION          add r31.xy, r31, r26
         mul r23.x, r23.x, r14.w
         max r23.x, r23.x, c182.z
         rsq r23.x, r23.x
-        mul r23.x, r23.x, c185.x
+        mul r23.x, r23.x, r19.x
         min r23.x, r23.x, c180.x
         // Smoothly limit travel instead of letting the side fill the
         // entire pane at grazing angles. Keep the ray's UV direction.
@@ -149,10 +166,10 @@ PANE_SELECTION          add r31.xy, r31, r26
         mul r15.xy, r15, r23.x
         mul r23.xy, r15, r15
         add r23.x, r23.x, r23.y
-        mul r20.x, r20.x, c185.y
+        mul r20.x, r20.x, r19.y
         mad r23.x, r20.x, r20.x, r23.x
         rsq r23.x, r23.x
-        mul r23.x, r23.x, c185.y
+        mul r23.x, r23.x, r19.y
         mul r15.xy, r15, r23.x
         // Distance to the first of four sides in units of room depth.
         // A ray reaching t=1 first hits the back wall.
@@ -168,12 +185,42 @@ PANE_SELECTION          add r31.xy, r31, r26
         add r22.xy, r21, -c182.w
         mul r22.xy, r22, c183.y
         add r22.xy, r22, c182.w
-        mad r15.xy, r22, r31.zwzw, r31
         max r23.xy, r21, c186.y
         mov r23.z, c185.w
         add r23.z, r23.z, -c186.y
         min r23.xy, r23, r23.z
+        if_gt r28.w, c151.z
+          // Sample the nearest clear texel instead of projecting a second
+          // moving copy of a painted mullion onto the back wall.
+          add r24, r22.x, -c158
+          add r25, -r24_abs, c159
+          max r25, r25, c186.w
+          cmp r26, r24, r25, -r25
+          dp4 r24.x, r26, c180.z
+          add_sat r22.x, r22.x, r24.x
+          // Light falls off from the bright region of the original tile.
+          // Evaluate at the wall intersection, before folding the edge UVs.
+          mad r24.xy, r21, r31.zwzw, r31
+          frc r24.xy, r24
+          add r24.xy, r24, -c160
+          mul r24.xy, r24, r24
+          add r24.x, r24.x, r24.y
+          mov r24.y, c180.z
+          mad_sat r24.x, -r24.x, c156.z, r24.y
+          mul r24.x, r24.x, r24.x
+          mad r19.z, r24.x, c160.z, r24.y
+          // The old edge sample was constant along the depth axis. Run a
+          // blurred strip of the photo into each return, widening towards
+          // the viewer. Keep all four corners continuous.
+          add_sat r24.x, c180.z, -r20.z
+          mul r24.x, r24.x, c156.w
+          lrp r25.xy, r24.x, c182.w, r23
+          mov r23.xy, r25
+        endif
+        mad r15.xy, r22, r31.zwzw, r31
         mad r23.xy, r23, r31.zwzw, r31
+        // Preserve the vertical hit coordinate to distinguish floor and ceiling.
+        mov r19.y, r21.y
         // On the back wall darken edges, on the sides darken corners
         // and the ceiling/floor junction. Fade to a common corner value.
         add r21.zw, c180.z, -r21.xyxy
@@ -189,6 +236,16 @@ PANE_SELECTION          add r31.xy, r31, r26
         add_sat r22.w, c180.z, -r20.z
         mul_sat r22.w, r22.w, c183.z
         lrp r21.z, r22.w, r22.y, r22.x
+        if_gt r28.w, c151.z
+          // Softer ceiling, brighter floor. Fade the difference at corners
+          // and into the back wall. Concentrate the light on the returns.
+          add r24.x, r19.y, -c182.w
+          mul r24.x, r24.x, r21.x
+          mul r24.x, r24.x, r22.w
+          mad r24.x, r24.x, c156.y, r21.z
+          lrp r24.y, r22.w, r19.z, c180.z
+          mul_sat r21.z, r24.x, r24.y
+        endif
         // Darken the reveal at the glass, fading back to the original
         // pixels right on the tile boundary.
         mul_sat r18.x, r18.x, c181.z
@@ -319,7 +376,8 @@ def edit(src, stage, num):
                 .replace('    add r0, r0, c11\n', '    add r0, r0, c11\n' + POSITION))
     if num in (1, 2, 9, 10):
         src = src.replace('    dcl_color v1\n', '    dcl_color v1\n    dcl_texcoord3 v2.xyz\n')
-    src = src.replace('    dcl_texcoord v0.xy\n', """    def c151, 2.5, 0.0009765625, 0, 0
+    src = src.replace('    dcl_texcoord v0.xy\n', """    def c151, 2.5, 0.0009765625, 3.5, 0
+    def c156, 0.85, 0.40, 2.0, 0.48
     def c181, 0.05, 1.5, 20, 6
     def c182, 0.035, 0.16, 0.000001, 0.5
     def c183, 0.24, 0.96, 12, 0.70

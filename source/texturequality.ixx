@@ -577,7 +577,13 @@ private:
 
     // Each component of c161..164 packs two UV bounds as integer + fraction.
     // 10 bits per coordinate keep all 8 rectangles exact on 512 px glass.
-    struct PaneLayout { float packed[4][4]; };
+    struct PaneLayout
+    {
+        // c157: common opening, c158/159: four divider centres and radii
+        // in opening UVs, c160: light UV, contrast and shared-room flag.
+        float room[4][4];
+        float packed[4][4];
+    };
     struct PaneRect { int lo[2], hi[2]; };
     struct PaneSplit
     {
@@ -645,6 +651,56 @@ private:
         return best;
     }
 
+    static void DescribeRoom(PaneLayout& layout, const PaneRect* rects, int count,
+                             const std::vector<float>& luma, int width, int height)
+    {
+        // A broad bright region should matter more than a single white pixel.
+        // Keep the centroid in tile space, including for independent openings.
+        float energy = 0.f, u = 0.f, v = 0.f;
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+            {
+                const float bright = (std::max)(0.f, luma[y*width+x] - 0.55f);
+                const float weight = bright * bright;
+                energy += weight;
+                u += (x + 0.5f) * weight;
+                v += (y + 0.5f) * weight;
+            }
+        auto& light = layout.room[3];
+        if (energy > 0.f)
+        {
+            light[0] = u / (energy * width);
+            light[1] = v / (energy * height);
+            light[2] = (std::min)(0.42f, 4.f * std::sqrt(energy / (width * height)));
+        }
+
+        // Join only one uninterrupted row. Never merge across a transom or
+        // skip a divider we cannot mask. Preserve the mode 3 packing order.
+        if (count < 2 || count > 5) return;
+        PaneRect row[5];
+        std::copy_n(rects, count, row);
+        std::sort(row, row + count, [](const PaneRect& a, const PaneRect& b) { return a.lo[0] < b.lo[0]; });
+        const int left = row[0].lo[0], right = row[count-1].hi[0];
+        for (int i = 1; i < count; ++i)
+        {
+            const int a = row[i-1].hi[0], b = row[i].lo[0];
+            if (row[i].lo[1] != row[0].lo[1] || row[i].hi[1] != row[0].hi[1] ||
+                b <= a || b-a > width * 0.10f) return;
+        }
+        auto& bounds = layout.room[0];
+        bounds[0] = float(left) / width;
+        bounds[1] = float(row[0].lo[1]) / height;
+        bounds[2] = float(right) / width;
+        bounds[3] = float(row[0].hi[1]) / height;
+        for (int i = 1; i < count; ++i)
+        {
+            const int a = row[i-1].hi[0], b = row[i].lo[0];
+            layout.room[1][i-1] = (0.5f * (a+b) - left) / (right-left);
+            layout.room[2][i-1] = (0.5f * (b-a) + 0.5f) / (right-left);
+        }
+        light[3] = 1.f;
+    }
+
     static PaneLayout DetectPanes(IDirect3DTexture9* texture)
     {
         PaneLayout result{};
@@ -680,6 +736,7 @@ private:
             cuts[count] = FindPaneSplit(luma, w, h, rects[count]);
             ++count;
         }
+        DescribeRoom(result, rects, count, luma, w, h);
         if (count == 1)
         {
             // No divider on a readable texture: use the entire UV tile, including
@@ -702,7 +759,7 @@ private:
 
     static void BindWindowPanes(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT)
     {
-        if (windowParallax[1] != 3.f || windowParallax[0] <= 0.f || type != D3DPT_TRIANGLELIST) return;
+        if (windowParallax[1] < 3.f || windowParallax[0] <= 0.f || type != D3DPT_TRIANGLELIST) return;
         auto* real = RageDirect3DDevice9::RealDevice(device);
         IDirect3DPixelShader9* shader = nullptr;
         if (!real || FAILED(real->GetPixelShader(&shader)) || !shader) return;
@@ -731,6 +788,7 @@ private:
             }
             base->Release();
         }
+        if (windowParallax[1] == 4.f) real->SetPixelShaderConstantF(157, layout.room[0], 4);
         real->SetPixelShaderConstantF(161, layout.packed[0], 4);
     }
 
@@ -756,9 +814,11 @@ private:
         fDetailNormal = std::clamp(iniReader.ReadFloat("TEXTURES", "DetailTexturesNormal", 0.5f), 0.0f, 2.0f);
         fSpecularAAStrength = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingStrength", 1.0f), 0.0f, 4.0f);
         fSpecularAAMax = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingMax", 0.18f), 0.0f, 1.0f);
-        const int windowMode = std::clamp(iniReader.ReadInteger("MISC", "WindowParallaxMode", 3), 0, 3);
+        const int windowMode = std::clamp(iniReader.ReadInteger("MISC", "WindowParallaxMode", 4), 0, 4);
         const float paneDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowParallaxDepth", 0.18f), 0.0f, 0.5f);
-        const float roomDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowInteriorDepth", 1.2f), 0.0f, 5.0f);
+        const float roomDepth = std::clamp(windowMode == 4
+            ? iniReader.ReadFloat("MISC", "WindowSharedDepth", 3.5f)
+            : iniReader.ReadFloat("MISC", "WindowInteriorDepth", 1.2f), 0.0f, 5.0f);
         // Preserve the original depth-zero opt-out when upgrading an existing INI.
         windowParallax[0] = windowMode >= 2 ? roomDepth : windowMode == 1 ? paneDepth : 0.0f;
         if (paneDepth == 0.0f) windowParallax[0] = 0.0f;
