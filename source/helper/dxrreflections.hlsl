@@ -2545,26 +2545,26 @@ float3 WindowLight(float3 origin, float3 n, uint seed)
     return LimitRadiance(sum * (0.25 * min(pane.strength,8.0)), 1.5);
 }
 
-// The pane identifies a storefront fill and its side of the facade. The native
-// deferred pass lights the pavement from the actual bulb, often under an awning.
+// Keep the range of the native fill already in the HDR buffer. Its bulb can
+// be metres out over the pavement, so use the pane for both facing and rays.
 float WindowPower(LocalLight lamp, float3 position, float3 n)
 {
-    const float3 delta = lamp.position - position;
-    const float d2 = dot(delta, delta);
-    const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
-    if (range <= 0.0 || dot(n, delta) <= 0.0) return 0.0;
+    const float3 toBulb = lamp.position - position;
+    const float range = 1.0 - dot(toBulb, toBulb) * lamp.inverseRadius * lamp.inverseRadius;
+    const float3 toPane = lamp.direction - position;
+    if (range <= 0.0 || dot(n, toPane) <= 0.0) return 0.0;
     const float2 normal = normalize(float2(-lamp.innerCos, lamp.outerCos));
-    const float side = dot(position.xy - lamp.direction.xy, normal);
+    const float side = -dot(toPane.xy, normal);
     const float sourceSide = dot(lamp.position.xy - lamp.direction.xy, normal);
     if (abs(side) < 0.12 || (abs(sourceSide) > 0.2 && side * sourceSide < 0.0)) return 0.0;
-    const float wrap = saturate(dot(n, delta) * rsqrt(max(d2, 0.01)) * 0.5 + 0.5);
+    const float wrap = saturate(dot(n, normalize(toPane)) * 0.5 + 0.5);
     return RadiancePeak(lamp.color) * RangeAttenuation(lamp, range) * wrap * wrap * 0.5;
 }
 
 float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool split)
 {
-    // WindowLight already integrates the whole pane. Keep the native source
-    // compact so its penumbra does not wash out a pedestrian's silhouette.
+    // Sample a compact patch in the glass plane. Full-pane emission is
+    // integrated separately by WindowLight. Never offset towards the bulb.
     const float2 axis = float2(lamp.outerCos, lamp.innerCos);
     const float2 halfAxis = axis * min(1.0, 0.18 / max(length(axis), 0.001));
     const float halfHeight = min(lamp.pad.x, 0.18);
@@ -2580,7 +2580,7 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
             uv.x += Random(seed) - 0.5;
             uv.y += (Random(seed) - 0.5) * (split ? 2.0 : 1.0);
         }
-        const float3 target = lamp.position + float3(halfAxis * uv.x, halfHeight * uv.y);
+        const float3 target = lamp.direction + float3(halfAxis * uv.x, halfHeight * uv.y);
         const float3 delta = target - origin;
         const float dist = length(delta);
         if (dist <= 0.2 || dot(n, delta) <= 0.0) continue;
