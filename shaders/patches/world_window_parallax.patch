@@ -91,8 +91,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS11.asm b/win32_
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
-@@ -28,4 +28,13 @@
+@@ -28,4 +28,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -105,7 +106,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +44,227 @@
+@@ -35,2 +45,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -150,6 +151,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -157,6 +224,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -191,14 +260,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -222,7 +289,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -261,8 +328,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -336,8 +405,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
-@@ -28,4 +28,13 @@
+@@ -28,4 +28,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -350,7 +420,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +44,227 @@
+@@ -35,2 +45,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -395,6 +465,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -402,6 +538,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -436,14 +574,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -467,7 +603,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -506,8 +642,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -581,8 +719,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
-@@ -43,2 +43,10 @@
+@@ -43,2 +43,11 @@
      def c2, 0, -1, -0, 1
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -592,7 +731,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -67,2 +75,227 @@
+@@ -67,2 +76,295 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -637,6 +776,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -644,6 +849,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -678,14 +885,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -709,7 +914,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -748,8 +953,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -823,8 +1030,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
-@@ -40,2 +40,10 @@
+@@ -40,2 +40,11 @@
      def c2, 0, -1, -0, 1
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -834,7 +1042,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -57,2 +65,227 @@
+@@ -57,2 +66,295 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -879,6 +1087,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -886,6 +1160,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -920,14 +1196,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -951,7 +1225,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -990,8 +1264,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -1065,8 +1341,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
-@@ -43,2 +43,10 @@
+@@ -43,2 +43,11 @@
      def c3, 0.25, 0, -1, -0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -1076,7 +1353,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -55,2 +63,227 @@
+@@ -55,2 +64,295 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1121,6 +1398,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -1128,6 +1471,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -1162,14 +1507,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -1193,7 +1536,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -1232,8 +1575,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -1307,8 +1652,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
-@@ -50,2 +50,10 @@
+@@ -50,2 +50,11 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -1318,7 +1664,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -62,2 +70,227 @@
+@@ -62,2 +71,295 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1363,6 +1709,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -1370,6 +1782,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -1404,14 +1818,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -1435,7 +1847,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -1474,8 +1886,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -1549,8 +1963,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
-@@ -28,4 +28,13 @@
+@@ -28,4 +28,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -1563,7 +1978,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +44,227 @@
+@@ -35,2 +45,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1608,6 +2023,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -1615,6 +2096,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -1649,14 +2132,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -1680,7 +2161,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -1719,8 +2200,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -1794,8 +2277,9 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
-@@ -28,4 +28,13 @@
+@@ -28,4 +28,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -1808,7 +2292,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +44,227 @@
+@@ -35,2 +45,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1853,6 +2337,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -1860,6 +2410,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -1894,14 +2446,12 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -1925,7 +2475,7 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -1964,8 +2514,10 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -2129,8 +2681,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS11.as
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
-@@ -30,4 +30,13 @@
+@@ -30,4 +30,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -2143,7 +2696,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +46,227 @@
+@@ -37,2 +47,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -2188,6 +2741,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -2195,6 +2814,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -2229,14 +2850,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -2260,7 +2879,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -2299,8 +2918,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -2374,8 +2995,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
-@@ -30,4 +30,13 @@
+@@ -30,4 +30,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -2388,7 +3010,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +46,227 @@
+@@ -37,2 +47,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -2433,6 +3055,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -2440,6 +3128,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -2474,14 +3164,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -2505,7 +3193,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -2544,8 +3232,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -2619,8 +3309,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
-@@ -43,2 +43,10 @@
+@@ -43,2 +43,11 @@
      def c2, 0, -1, -0, 1
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -2630,7 +3321,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -67,2 +75,227 @@
+@@ -67,2 +76,295 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -2675,6 +3366,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -2682,6 +3439,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -2716,14 +3475,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -2747,7 +3504,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -2786,8 +3543,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -2861,8 +3620,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
-@@ -40,2 +40,10 @@
+@@ -40,2 +40,11 @@
      def c2, 0, -1, -0, 1
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -2872,7 +3632,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -57,2 +65,227 @@
+@@ -57,2 +66,295 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -2917,6 +3677,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -2924,6 +3750,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -2958,14 +3786,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -2989,7 +3815,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -3028,8 +3854,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -3103,8 +3931,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
-@@ -45,2 +45,10 @@
+@@ -45,2 +45,11 @@
      def c3, 0.25, 0, -1, -0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -3114,7 +3943,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -57,2 +65,227 @@
+@@ -57,2 +66,295 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -3159,6 +3988,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -3166,6 +4061,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -3200,14 +4097,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -3231,7 +4126,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -3270,8 +4165,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -3345,8 +4242,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
-@@ -52,2 +52,10 @@
+@@ -52,2 +52,11 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -3356,7 +4254,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +    def c187, 0.021, 0.036, 0.035, 9
 +    def c188, 0.299, 0.587, 0.114, 0.35
      dcl_texcoord v0.xy
-@@ -64,2 +72,227 @@
+@@ -64,2 +73,295 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -3401,6 +4299,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -3408,6 +4372,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -3442,14 +4408,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -3473,7 +4437,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -3512,8 +4476,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -3587,8 +4553,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
-@@ -30,4 +30,13 @@
+@@ -30,4 +30,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -3601,7 +4568,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +46,227 @@
+@@ -37,2 +47,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -3646,6 +4613,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -3653,6 +4686,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -3687,14 +4722,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -3718,7 +4751,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -3757,8 +4790,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11
@@ -3832,8 +4867,9 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
-@@ -30,4 +30,13 @@
+@@ -30,4 +30,14 @@
      def c11, 0.99, 0, 0, 0
++    def c151, 2.5, 0.0009765625, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
 +    def c182, 0.035, 0.16, 0.000001, 0.5
 +    def c183, 0.24, 0.96, 12, 0.70
@@ -3846,7 +4882,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +46,227 @@
+@@ -37,2 +47,295 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -3891,6 +4927,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +      min r18.xy, r17, r17.zwzw
 +      min r18.x, r18.x, r18.y
 +      if_gt c180.y, c180.z
++        // Local pane coordinates for projection, original UVs for all lookups.
++        add r31.xy, v0, -r17
++        mov r31.zw, c180.z
++        mov r28.xy, c180.z
++        mov r28.w, c180.y
++        if_gt r28.w, c151.x
++          mov r26, c186.w
++          frc r25, c161
++          add r24, c161, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c162
++          add r24, c162, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c163
++          add r24, c163, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          frc r25, c164
++          add r24, c164, -r25
++          mul r24, r24, c151.y
++          add r23, r17.xyxy, -r24
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r27, -r28.z, r24, r26
++          add r23, r17.xyxy, -r25
++          mul r28.xy, r23, r23.zwzw
++          max r28.z, r28.x, r28.y
++          cmp r26, -r28.z, r25, r27
++          add r31.xy, r31, r26
++          add r31.zw, r26, -r26.xyxy
++          max r31.zw, r31, c151.y
++          rcp r28.x, r31.z
++          rcp r28.y, r31.w
++          add r17.xy, r17, -r26
++          mul_sat r17.xy, r17, r28
++          add r17.zw, c180.z, -r17.xyxy
++          min r18.xy, r17, r17.zwzw
++          min r18.x, r18.x, r18.y
++          // Zero bounds mean a frame or no detection. Never move those pixels.
++          mul_sat r28.z, r26.z, c181.z
++          mul r18.x, r18.x, r28.z
++          mul r15.xy, r15, r28
++        endif
 +        // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
 +        mul r23.xyz, r10, r13.x
 +        mad r23.xyz, -r11, r12.x, r23
@@ -3898,6 +5000,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +        mad r24.xyz, -r11, r12.y, r24
 +        dp3 r23.x, r23, r23
 +        dp3 r23.y, r24, r24
++        mul r23.xy, r23, r28
++        mul r23.xy, r23, r28
 +        max r23.x, r23.x, r23.y
 +        mul r23.x, r23.x, r14.w
 +        max r23.x, r23.x, c182.z
@@ -3932,14 +5036,12 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +        add r22.xy, r21, -c182.w
 +        mul r22.xy, r22, c183.y
 +        add r22.xy, r22, c182.w
-+        add r15.xy, v0, -r17
-+        add r15.xy, r15, r22
++        mad r15.xy, r22, r31.zwzw, r31
 +        max r23.xy, r21, c186.y
 +        mov r23.z, c185.w
 +        add r23.z, r23.z, -c186.y
 +        min r23.xy, r23, r23.z
-+        add r23.xy, r23, v0
-+        add r23.xy, r23, -r17
++        mad r23.xy, r23, r31.zwzw, r31
 +        // On the back wall darken edges, on the sides darken corners
 +        // and the ceiling/floor junction. Fade to a common corner value.
 +        add r21.zw, c180.z, -r21.xyxy
@@ -3963,7 +5065,7 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +        add r24.x, c185.w, -r24.x
 +        mul r21.z, r21.z, r24.x
 +        mul r21.w, r18.x, r16.z
-+        if_gt r21.w, c186.w
++        if_lt r28.w, c151.x
 +          // Test both mullions and transoms. A dark line stays dark along
 +          // its axis and has brighter neighbours on both sides across it.
 +          min r28.xy, r17, r17.zwzw
@@ -4002,8 +5104,10 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +          // Broad mip footprint and two inset taps for single-mip textures.
 +          mov r24.xy, c186.xwww
 +          mov r25.xy, c186.wxxx
-+          add r26.xy, r23, c186.z
-+          add r27.xy, r23, -c186.z
++          mul r24.xy, r24, r31.zwzw
++          mul r25.xy, r25, r31.zwzw
++          mad r26.xy, r31.zwzw, c186.z, r23
++          mad r27.xy, -r31.zwzw, c186.z, r23
 +          texldd r10, r26, s0, r24, r25
 +          texldd r11, r27, s0, r24, r25
 +          add r26.xyz, r10, r11

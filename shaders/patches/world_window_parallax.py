@@ -29,6 +29,25 @@ POSITION = """    // FusionFix window parallax: supply view-space position to un
     mov o3.z, r0.w
 """
 
+# c161..164 contain pairs of 10-bit UV rectangles. A point between the
+# opposite corners has (p-lo)*(p-hi) <= 0 on both axes. Empty entries are
+# zero and can match only the tile origin, which is stationary anyway.
+def select_panes():
+    code = []
+    for reg in range(161, 165):
+        code.append(f"""          frc r25, c{reg}
+          add r24, c{reg}, -r25
+          mul r24, r24, c151.y
+""")
+        for box, dest, prev in [('r24', 'r27', 'r26'), ('r25', 'r26', 'r27')]:
+            code.append(f"""          add r23, r17.xyxy, -{box}
+          mul r28.xy, r23, r23.zwzw
+          max r28.z, r28.x, r28.y
+          cmp {dest}, -r28.z, {box}, {prev}
+""")
+    return ''.join(code)
+
+
 # Project a short step along the viewing ray into the surface, then express
 # the step in UV using the dual basis of the position derivatives. Bounded
 # displacement avoids the singularity of an infinite plane at grazing angles.
@@ -84,6 +103,28 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
       min r18.xy, r17, r17.zwzw
       min r18.x, r18.x, r18.y
       if_gt c180.y, c180.z
+        // Local pane coordinates for projection, original UVs for all lookups.
+        add r31.xy, v0, -r17
+        mov r31.zw, c180.z
+        mov r28.xy, c180.z
+        mov r28.w, c180.y
+        if_gt r28.w, c151.x
+          mov r26, c186.w
+PANE_SELECTION          add r31.xy, r31, r26
+          add r31.zw, r26, -r26.xyxy
+          max r31.zw, r31, c151.y
+          rcp r28.x, r31.z
+          rcp r28.y, r31.w
+          add r17.xy, r17, -r26
+          mul_sat r17.xy, r17, r28
+          add r17.zw, c180.z, -r17.xyxy
+          min r18.xy, r17, r17.zwzw
+          min r18.x, r18.x, r18.y
+          // Zero bounds mean a frame or no detection. Never move those pixels.
+          mul_sat r28.z, r26.z, c181.z
+          mul r18.x, r18.x, r28.z
+          mul r15.xy, r15, r28
+        endif
         // |grad U| = |dPdx*dUdy - dPdy*dUdx| / |dPdx x dPdy|.
         mul r23.xyz, r10, r13.x
         mad r23.xyz, -r11, r12.x, r23
@@ -91,6 +132,8 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         mad r24.xyz, -r11, r12.y, r24
         dp3 r23.x, r23, r23
         dp3 r23.y, r24, r24
+        mul r23.xy, r23, r28
+        mul r23.xy, r23, r28
         max r23.x, r23.x, r23.y
         mul r23.x, r23.x, r14.w
         max r23.x, r23.x, c182.z
@@ -125,14 +168,12 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         add r22.xy, r21, -c182.w
         mul r22.xy, r22, c183.y
         add r22.xy, r22, c182.w
-        add r15.xy, v0, -r17
-        add r15.xy, r15, r22
+        mad r15.xy, r22, r31.zwzw, r31
         max r23.xy, r21, c186.y
         mov r23.z, c185.w
         add r23.z, r23.z, -c186.y
         min r23.xy, r23, r23.z
-        add r23.xy, r23, v0
-        add r23.xy, r23, -r17
+        mad r23.xy, r23, r31.zwzw, r31
         // On the back wall darken edges, on the sides darken corners
         // and the ceiling/floor junction. Fade to a common corner value.
         add r21.zw, c180.z, -r21.xyxy
@@ -156,7 +197,7 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         add r24.x, c185.w, -r24.x
         mul r21.z, r21.z, r24.x
         mul r21.w, r18.x, r16.z
-        if_gt r21.w, c186.w
+        if_lt r28.w, c151.x
           // Test both mullions and transoms. A dark line stays dark along
           // its axis and has brighter neighbours on both sides across it.
           min r28.xy, r17, r17.zwzw
@@ -195,8 +236,10 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
           // Broad mip footprint and two inset taps for single-mip textures.
           mov r24.xy, c186.xwww
           mov r25.xy, c186.wxxx
-          add r26.xy, r23, c186.z
-          add r27.xy, r23, -c186.z
+          mul r24.xy, r24, r31.zwzw
+          mul r25.xy, r25, r31.zwzw
+          mad r26.xy, r31.zwzw, c186.z, r23
+          mad r27.xy, -r31.zwzw, c186.z, r23
           texldd r10, r26, s0, r24, r25
           texldd r11, r27, s0, r24, r25
           add r26.xyz, r10, r11
@@ -276,7 +319,8 @@ def edit(src, stage, num):
                 .replace('    add r0, r0, c11\n', '    add r0, r0, c11\n' + POSITION))
     if num in (1, 2, 9, 10):
         src = src.replace('    dcl_color v1\n', '    dcl_color v1\n    dcl_texcoord3 v2.xyz\n')
-    src = src.replace('    dcl_texcoord v0.xy\n', """    def c181, 0.05, 1.5, 20, 6
+    src = src.replace('    dcl_texcoord v0.xy\n', """    def c151, 2.5, 0.0009765625, 0, 0
+    def c181, 0.05, 1.5, 20, 6
     def c182, 0.035, 0.16, 0.000001, 0.5
     def c183, 0.24, 0.96, 12, 0.70
     def c184, 0.23, 0.33, 0.46, 0.30
@@ -289,7 +333,7 @@ def edit(src, stage, num):
     base = 'r1' if num in (3, 4) else 'r0'
     # Leave the first three instructions intact for zz_aerial_perspective.
     anchor = '    nrm r2.xyz, r1\n' if num in (7, 8) else f'    texld {base}, v0, s0\n'
-    return src.replace(anchor, anchor + PARALLAX.replace('BASE', base), 1)
+    return src.replace(anchor, anchor + PARALLAX.replace('PANE_SELECTION', select_panes()).replace('BASE', base), 1)
 
 
 for effect in ('gta_glass_emissive', 'gta_glass_emissivenight'):

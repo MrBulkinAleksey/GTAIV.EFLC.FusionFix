@@ -168,7 +168,6 @@ public:
         static float fSunFlare = 1.0f;
 
         static float fCascadeBlendSize = 0.1f;
-        static float windowParallax[4] = { 0.0f, 0.0f, 1.0f, 1e-16f };
 
         static float fMaxPQValue = 100.0f;
 
@@ -198,13 +197,6 @@ public:
             fSSDensity = std::clamp(iniReader.ReadFloat("SUNSHAFTS", "SunShaftsDensity", 0.9f), 0.0f, 1.0f);
             fSSDecay = std::clamp(iniReader.ReadFloat("SUNSHAFTS", "SunShaftsDecay", 0.95f), 0.0f, 1.0f);
 
-            const int windowMode = std::clamp(iniReader.ReadInteger("MISC", "WindowParallaxMode", 2), 0, 2);
-            const float paneDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowParallaxDepth", 0.18f), 0.0f, 0.5f);
-            const float roomDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowInteriorDepth", 1.2f), 0.0f, 5.0f);
-            // Preserve the original depth-zero opt-out when upgrading an existing INI.
-            windowParallax[0] = windowMode == 2 ? roomDepth : windowMode == 1 ? paneDepth : 0.0f;
-            if (paneDepth == 0.0f) windowParallax[0] = 0.0f;
-            windowParallax[1] = static_cast<float>(windowMode);
             fCascadeBlendSize = std::clamp(iniReader.ReadFloat("SHADOWS", "CascadeBlendSize", 0.1f), 0.0f, 1.0f);
             nForceShadowFilter = std::clamp(iniReader.ReadInteger("SHADOWS", "ForceShadowFilter", 0), 0, 2);
             bool bConsoleCarReflectionsAndDirt = iniReader.ReadInteger("MISC", "ConsoleCarReflectionsAndDirt", 1) != 0;
@@ -420,9 +412,6 @@ public:
 
                 if (*dw103E49C && !bLoadscreenActive)
                 {
-                    // Shared by deferred glass and the additive overlay (world_window_parallax.patch).
-                    pDevice->SetPixelShaderConstantF(180, windowParallax, 1);
-
                     // DynamicShadowsForTrees wind sway
                     {
                         static float arr2[4];

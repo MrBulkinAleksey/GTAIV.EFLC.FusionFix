@@ -21,6 +21,7 @@ import renderscale;
 import settings;
 import inireload;
 import entityclass;
+import drawcapture;
 
 // Texture quality options for the G-buffer pass, each turned on and off on its own in the
 // graphics menu ([TEXTURES] in the ini has their tuning):
@@ -574,6 +575,159 @@ private:
         return shSetTexture && shSetSamplerState;
     }
 
+    // Each component of c161..164 packs two UV bounds as integer + fraction.
+    // 10 bits per coordinate keep all 8 rectangles exact on 512 px glass.
+    struct PaneLayout { float packed[4][4]; };
+    struct PaneRect { int lo[2], hi[2]; };
+    struct PaneSplit
+    {
+        float score = 0;
+        int axis = 0, left = 0, right = 0;
+    };
+
+    // Score lines over the current opening, so a transom may end at a mullion.
+    // Prefer long, uniformly dark bars with contrast on both sides. Horizontal
+    // candidates need greater continuity to avoid shelves and merchandise.
+    static PaneSplit FindPaneSplit(const std::vector<float>& luma, int width, int height, const PaneRect& rect)
+    {
+        PaneSplit best;
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            const int size = axis ? height : width, length = axis ? width : height;
+            const int lo = rect.lo[axis], hi = rect.hi[axis];
+            const int start = rect.lo[1-axis], end = rect.hi[1-axis], span = end-start;
+            const int margin = std::max(6, int(std::round(size * (axis ? 0.10f : 0.065f))));
+            if (hi-lo < 2*margin || span < length*0.18f) continue;
+            const int across = axis ? width : 1, along = axis ? 1 : width;
+            float profile[512];
+            for (int i = lo; i < hi; ++i)
+            {
+                float sum = 0, squares = 0;
+                for (int k = start; k < end; ++k)
+                {
+                    const float x = luma[i*across + k*along];
+                    sum += x;
+                    squares += x*x;
+                }
+                const float mean = sum/span;
+                profile[i] = mean + 0.75f * std::sqrt(std::max(0.f, squares/span - mean*mean));
+            }
+            const int offset = int(std::ceil(size*0.022f));
+            const int maxBar = int(size*0.091f);
+            for (int i = lo+margin; i < hi-margin; ++i)
+            {
+                if (profile[i] > 0.29f) continue;
+                const float cut = std::min(0.29f, profile[i]+0.078f);
+                int left = i, right = i+1;
+                while (left > lo && right-left <= maxBar && profile[left-1] < cut) --left;
+                while (right < hi && right-left <= maxBar && profile[right] < cut) ++right;
+                if (right-left > maxBar || right-left < size*0.003f ||
+                    left-lo < margin || hi-right < margin) continue;
+                float contrast = 0;
+                int support = 0;
+                for (int k = start; k < end; ++k)
+                {
+                    const auto* line = luma.data() + k*along;
+                    const float center = line[i*across];
+                    const float x = line[(left-offset)*across] - center;
+                    const float y = line[(right+offset-1)*across] - center;
+                    const float high = std::max(x,y), low = std::min(x,y);
+                    if (high > 0.055f && low > -0.045f) ++support;
+                    contrast += std::min(0.30f,high) + 0.65f*std::min(0.20f,low);
+                }
+                const float coverage = float(support)/span;
+                if (coverage < (axis ? 0.95f : 0.60f) || contrast/span < 0.115f) continue;
+                const float score = (contrast/span + 0.20f*coverage - 0.36f*profile[i]) *
+                    std::sqrt(float(span)/length) * (axis ? 0.55f : 1.f);
+                if (score > best.score) best = { score, axis, left, right };
+            }
+        }
+        return best;
+    }
+
+    static PaneLayout DetectPanes(IDirect3DTexture9* texture)
+    {
+        PaneLayout result{};
+        D3DSURFACE_DESC desc{};
+        UINT level = 0;
+        while (SUCCEEDED(texture->GetLevelDesc(level, &desc)) && (desc.Width > 512 || desc.Height > 512))
+            if (++level >= texture->GetLevelCount()) return result;
+        if (desc.Width < 64 || desc.Height < 64 || desc.Width > 512 || desc.Height > 512 ||
+            (desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC))) return result;
+        UINT w = 0, h = 0;
+        std::vector<float> rgb;
+        if (!ReadLevel(texture, level, rgb, w, h) || w > 512 || h > 512) return result;
+        std::vector<float> luma(w*h);
+        for (size_t i = 0; i < luma.size(); ++i) luma[i] = Luma(rgb.data() + i*3);
+
+        // Reserve the outer trim and sill. Re-evaluate only the two children.
+        PaneRect rects[8]{};
+        rects[0] = {{int(std::ceil(w*0.014f)),int(std::ceil(h*0.04f))}, {int(w*0.962f),int(h*0.923f)}};
+        PaneSplit cuts[8]{};
+        cuts[0] = FindPaneSplit(luma, w, h, rects[0]);
+        int count = 1;
+        while (count < 8)
+        {
+            int j = 0;
+            for (int i = 1; i < count; ++i)
+                if (cuts[i].score > cuts[j].score) j = i;
+            const auto cut = cuts[j];
+            if (cut.score < 0.05f) break;
+            rects[count] = rects[j];
+            rects[j].hi[cut.axis] = cut.left-1;
+            rects[count].lo[cut.axis] = cut.right+1;
+            cuts[j] = FindPaneSplit(luma, w, h, rects[j]);
+            cuts[count] = FindPaneSplit(luma, w, h, rects[count]);
+            ++count;
+        }
+        if (count == 1) return result; // no reliable separator, leave the photo still
+        for (int i = 0; i < count; ++i)
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                const float scale = 1024.f / (axis ? h : w);
+                const float weight = i < 4 ? 1.f : 1.f/1024.f;
+                result.packed[i%4][axis] += std::ceil(rects[i].lo[axis]*scale) * weight;
+                result.packed[i%4][axis+2] += std::floor(rects[i].hi[axis]*scale) * weight;
+            }
+        return result;
+    }
+
+    static inline float windowParallax[4] = { 0.f, 0.f, 1.f, 1e-16f };
+
+    static void BindWindowPanes(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT)
+    {
+        if (windowParallax[1] != 3.f || windowParallax[0] <= 0.f || type != D3DPT_TRIANGLELIST) return;
+        auto* real = RageDirect3DDevice9::RealDevice(device);
+        IDirect3DPixelShader9* shader = nullptr;
+        if (!real || FAILED(real->GetPixelShader(&shader)) || !shader) return;
+        const auto id = DrawCapture::ShaderNumber(shader, true);
+        shader->Release();
+        // Only variants patched by world_window_parallax.py, including additive draws.
+        switch (id)
+        {
+        case 203: case 204: case 205: case 206: case 209: case 210: case 211: case 212:
+        case 214: case 215: case 216: case 217: case 220: case 221: case 222: case 223:
+            break;
+        default: return;
+        }
+        PaneLayout layout{};
+        IDirect3DBaseTexture9* base = nullptr;
+        if (SUCCEEDED(real->GetTexture(0, &base)) && base)
+        {
+            // Attach the result to the resource itself so streaming and device
+            // resets cannot leave stale UV bounds on a recycled pointer.
+            static constexpr GUID key{0xd0365121,0x972d,0x45b2,{0xa2,0x72,0x01,0x5c,0x81,0xd7,0x59,0x21}};
+            DWORD size = sizeof(layout);
+            if (base->GetType() == D3DRTYPE_TEXTURE && FAILED(base->GetPrivateData(key, &layout, &size)))
+            {
+                layout = DetectPanes(static_cast<IDirect3DTexture9*>(base));
+                base->SetPrivateData(key, &layout, sizeof(layout), 0);
+            }
+            base->Release();
+        }
+        real->SetPixelShaderConstantF(161, layout.packed[0], 4);
+    }
+
     // UpscalerLodBias in [TEMPORAL]: with DLAA or FSR the textures' mips go this much further below the render scale's,
     // as AMD and NVIDIA advise: the upscaler resolves the detail over the jittered frames that one frame would alias
     static inline float fUpscalerLodBias = -1.0f;
@@ -596,6 +750,13 @@ private:
         fDetailNormal = std::clamp(iniReader.ReadFloat("TEXTURES", "DetailTexturesNormal", 0.5f), 0.0f, 2.0f);
         fSpecularAAStrength = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingStrength", 1.0f), 0.0f, 4.0f);
         fSpecularAAMax = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingMax", 0.18f), 0.0f, 1.0f);
+        const int windowMode = std::clamp(iniReader.ReadInteger("MISC", "WindowParallaxMode", 3), 0, 3);
+        const float paneDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowParallaxDepth", 0.18f), 0.0f, 0.5f);
+        const float roomDepth = std::clamp(iniReader.ReadFloat("MISC", "WindowInteriorDepth", 1.2f), 0.0f, 5.0f);
+        // Preserve the original depth-zero opt-out when upgrading an existing INI.
+        windowParallax[0] = windowMode >= 2 ? roomDepth : windowMode == 1 ? paneDepth : 0.0f;
+        if (paneDepth == 0.0f) windowParallax[0] = 0.0f;
+        windowParallax[1] = static_cast<float>(windowMode);
         fWindowSharpness = std::clamp(iniReader.ReadFloat("MISC", "WindowSharpness", 0.45f), 0.0f, 1.0f);
         fUpscalerLodBias = std::clamp(iniReader.ReadFloat("ANTIALIASING", "UpscalerLodBias", -1.0f), -2.0f, 0.0f);
         fGroundHeightBlend = std::clamp(iniReader.ReadFloat("TEXTURES", "GroundHeightBlend", 1.0f), 0.0f, 1.0f);
@@ -775,6 +936,7 @@ private:
         // and FSR keep through the upscale, and UpscalerLodBias more with them
         const float scaleBias = std::log2(RenderScale::GetScale()) + (RenderScale::IsUpscalerAntialiasing() ? fUpscalerLodBias : 0.0f);
         const float bias = -0.25f * Pref(lodBiasPref) + scaleBias;
+        pDevice->SetPixelShaderConstantF(180, windowParallax, 1);
         SetWindowFilter(pDevice, 1.0f);
         windowGradientScale = 1.0f;
         if (bias < 0.0f)
@@ -959,6 +1121,7 @@ public:
         // at its start (the reflection mips) runs before the bias and the flags are set.
         FusionFix::onGameInitEvent() += []()
         {
+            DrawCapture::AddObserver(&BindWindowPanes);
             CRenderPhaseDeferredLighting_SceneToGBuffer::OnBuildRenderList() += []()
             {
                 auto cb = new T_CB_Generic_NoArgs(BeginGBuffer);
