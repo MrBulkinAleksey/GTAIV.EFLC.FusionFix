@@ -75,6 +75,7 @@ namespace
         bool storefront = false;
         bool emissive = false;
         bool emissiveNight = false;
+        bool window = false;
         bool emissiveOnly = false;
         uint32_t additiveBlend = 0;
         float emissiveMultiplier = 1.0f;
@@ -97,6 +98,17 @@ namespace
         bool detailedTexture = false;
         uint16_t modelIndex = UINT16_MAX; // CPU only, for the material inspector
 
+        Vector WorldVertex(uint32_t index) const
+        {
+            const auto& p = mesh->positions[index];
+            const auto& m = objectToWorld;
+            return Vector{
+                p[0] * m[0][0] + p[1] * m[0][1] + p[2] * m[0][2] + m[0][3],
+                p[0] * m[1][0] + p[1] * m[1][1] + p[2] * m[1][2] + m[1][3],
+                p[0] * m[2][0] + p[1] * m[2][1] + p[2] * m[2][2] + m[2][3]
+            };
+        }
+
         bool operator==(const Instance& other) const
         {
             return owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
@@ -106,9 +118,19 @@ namespace
         }
     };
 
+    struct WindowPanel
+    {
+        Vector center, tangent;
+        float halfWidth, halfHeight;
+        bool night;
+    };
+
+    using WindowList = std::vector<WindowPanel>;
+
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
+        std::shared_ptr<const WindowList> windows;
         size_t worldCount = 0;
         size_t Size() const { return instances.size() + worldCount; }
         const Instance& At(size_t i) const
@@ -203,6 +225,7 @@ namespace
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
         std::shared_ptr<const std::vector<Instance>> filtered;
+        std::shared_ptr<const WindowList> windows;
         std::unordered_set<uintptr_t> replacements;
         std::unordered_map<uintptr_t, uint64_t> visibleUntil;
         float centre[3]{};
@@ -959,18 +982,8 @@ namespace
         size_t count = 0;
         for (const auto& inst : staticCache.storefronts)
         {
-            auto worldVertex = [&](uint32_t index)
-            {
-                const auto& p = inst.mesh->positions[index];
-                const auto& m = inst.objectToWorld;
-                return Vector{
-                    p[0] * m[0][0] + p[1] * m[0][1] + p[2] * m[0][2] + m[0][3],
-                    p[0] * m[1][0] + p[1] * m[1][1] + p[2] * m[1][2] + m[1][3],
-                    p[0] * m[2][0] + p[1] * m[2][1] + p[2] * m[2][2] + m[2][3]
-                };
-            };
             const auto& indices = inst.mesh->storefrontTriangle;
-            const auto a = worldVertex(indices[0]), b = worldVertex(indices[1]), c = worldVertex(indices[2]);
+            const auto a = inst.WorldVertex(indices[0]), b = inst.WorldVertex(indices[1]), c = inst.WorldVertex(indices[2]);
             const auto toEye = camera.eye - (a + b + c) * (1.0f / 3.0f);
             if (Dot(toEye, toEye) > Protocol::StorefrontRange * Protocol::StorefrontRange)
                 continue;
@@ -1158,6 +1171,8 @@ namespace
         return MeshStatus::Layout;
     }
 
+    bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha);
+
     std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut)
     {
         std::vector<uint16_t> indices(source.indexCount);
@@ -1319,6 +1334,8 @@ namespace
         }
         if (source.emissive)
         {
+            mesh->window = EffectNamed(source.shader, "gta_glass_emissivenight", true) ||
+                EffectNamed(source.shader, "gta_glass_emissive", true);
             // grmShaderFx +0x34 holds hashes in the same order as the material parameter pointers at +0x14.
             constexpr uint32_t emissiveMultiplierHash = 0x5eebed48u;
             const auto hashes = Read<uintptr_t>(source.shader + 0x34);
@@ -2103,6 +2120,11 @@ namespace
             entry.Flags |= Protocol::LightFlags::Fill;
         if (light->mFlags & rage::LF_VEHICLE)
             entry.Flags |= Protocol::LightFlags::Vehicle;
+        // Provisional until matched against the static glass in this snapshot.
+        constexpr auto required = rage::LF_MAP | rage::LF_EXTERIOR | rage::LF_FILLER;
+        constexpr auto exclude = rage::LF_VEHICLE | rage::LF_TRAFFIC | rage::LF_STATIC_SHADOW | rage::LF_DYNAMIC_SHADOW;
+        if (light->mType == rage::LT_POINT && (light->mFlags & (required | exclude)) == required)
+            entry.Flags |= Protocol::LightFlags::Window;
         // Fill volumes have no luminous surface. Traffic signals have their own phased lens meshes.
         if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC)) &&
             ((light->mFlags & rage::LF_VEHICLE) ||
@@ -2184,6 +2206,84 @@ namespace
             submittedLights.clear();
     }
 
+    // A single material can span a row of unrelated shops. Recover each upright
+    // rectangle from a triangle with a vertical edge instead of using mesh bounds.
+    void CollectWindows(const Instance& inst, WindowList& panels)
+    {
+        const auto& mesh = *inst.mesh;
+        if (!mesh.window || mesh.emissiveMultiplier <= 0.0f) return;
+        for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3)
+        {
+            const Vector v[] = { inst.WorldVertex(mesh.indices[i]), inst.WorldVertex(mesh.indices[i+1]),
+                inst.WorldVertex(mesh.indices[i+2]) };
+            for (int j = 0; j < 3; ++j)
+            {
+                const auto& a = v[j];
+                const auto& b = v[(j+1)%3];
+                const auto& c = v[(j+2)%3];
+                const auto edge = b - a;
+                if (edge.x*edge.x + edge.y*edge.y > 0.01f) continue;
+                const float h = std::abs(edge.z);
+                const Vector across{ c.x-a.x, c.y-a.y, 0.0f };
+                const float w = std::sqrt(Dot(across, across));
+                if (!(h >= 0.6f && h <= 6.f && w >= 0.5f && w <= 16.f) ||
+                    (std::min)(std::abs(c.z-a.z), std::abs(c.z-b.z)) > 0.15f) continue;
+                const auto center = (a + b + across) * 0.5f;
+                if (!panels.empty())
+                {
+                    const auto d = panels.back().center - center;
+                    if (Dot(d,d) < 0.0001f && panels.back().night == mesh.emissiveNight) break;
+                }
+                panels.push_back({center, across * (1.f/w), w*0.5f, h*0.5f, mesh.emissiveNight});
+                break;
+            }
+        }
+    }
+
+    void BindWindowLights(Protocol::FrameData& frame, const WindowList* panels)
+    {
+        unsigned matched = 0;
+        const Vector eye{frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2]};
+        for (uint32_t i = 0; i < frame.LightCount; ++i)
+        {
+            auto& light = frame.Lights[i];
+            if (!(light.Flags & Protocol::LightFlags::Window)) continue;
+            light.Flags &= ~Protocol::LightFlags::Window;
+            const Vector pos{light.Position[0], light.Position[1], light.Position[2]};
+            if (!panels || Dot(pos-eye,pos-eye) > 45.f*45.f) continue;
+            float best = 1e9f;
+            for (const auto& pane : *panels)
+            {
+                if (pane.night && frame.NightEmission < 0.05f) continue;
+                const auto d = pos - pane.center;
+                const auto& t = pane.tangent;
+                const float u = Dot(d,t), depth = d.x*t.y - d.y*t.x;
+                if (std::abs(depth) > 2.75f || std::abs(depth)*light.InverseRadius >= 1.f ||
+                    std::abs(u) > pane.halfWidth + 0.5f || std::abs(d.z) > pane.halfHeight + 0.5f) continue;
+                const float score = depth*depth + 0.1f*(u*u + d.z*d.z);
+                if (score >= best) continue;
+                best = score;
+                const float width = (std::min)(pane.halfWidth, 2.5f);
+                const float height = (std::min)(pane.halfHeight, 1.6f);
+                const auto center = pane.center + t * std::clamp(u, width-pane.halfWidth, pane.halfWidth-width);
+                light.Direction[0] = center.x;
+                light.Direction[1] = center.y;
+                light.Direction[2] = center.z + std::clamp(d.z, height-pane.halfHeight, pane.halfHeight-height);
+                light.OuterCos = t.x * width;
+                light.InnerCos = t.y * width;
+                light.Pad[0] = height;
+                light.Flags |= Protocol::LightFlags::Window;
+            }
+            if (light.Flags & Protocol::LightFlags::Window) ++matched;
+        }
+        static uint64_t nextLog = 0;
+        if (debugSceneLog && GetTickCount64() >= nextLog)
+        {
+            FusionLog::Write("RayTracing", "Windows", "%zu panes, %u matched fills\n", panels ? panels->size() : 0, matched);
+            nextLog = GetTickCount64() + 3000;
+        }
+    }
+
     void FillLights(Protocol::FrameData& out)
     {
         // The CopyLight callbacks left the main view with an empty list. Use the actual drawn lights,
@@ -2219,7 +2319,7 @@ namespace
         auto sameSource = [](const Protocol::Light& a, const Protocol::Light& b)
         {
             return a.Position[0] == b.Position[0] && a.Position[1] == b.Position[1] && a.Position[2] == b.Position[2] &&
-                a.InverseRadius == b.InverseRadius && a.Flags == b.Flags &&
+                a.InverseRadius == b.InverseRadius && ((a.Flags ^ b.Flags) & ~Protocol::LightFlags::Window) == 0 &&
                 (!(a.Flags & Protocol::LightFlags::Spot) ||
                     (a.Direction[0] == b.Direction[0] && a.Direction[1] == b.Direction[1] && a.Direction[2] == b.Direction[2]));
         };
@@ -2899,7 +2999,13 @@ namespace
                     filtered->push_back(inst);
             staticCache.replacements = std::move(activeDummyObjects);
             if (!staticCache.filtered || *filtered != *staticCache.filtered)
+            {
+                auto windows = std::make_shared<WindowList>();
+                for (const auto& inst : *filtered)
+                    CollectWindows(inst, *windows);
+                staticCache.windows = std::move(windows);
                 staticCache.filtered = std::move(filtered);
+            }
         }
         auto split = snapshot->instances.begin() + worldInstanceCount;
         if (poses.valid())
@@ -2911,6 +3017,7 @@ namespace
         }
         std::rotate(snapshot->instances.begin(), split, snapshot->instances.end());
         snapshot->world = staticCache.filtered;
+        snapshot->windows = staticCache.windows;
         snapshot->worldCount = (std::min)(snapshot->world->size(), Protocol::MaxInstances - snapshot->instances.size());
 
         if (debugSceneLog && now >= nextLog)
@@ -3345,6 +3452,7 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
+        BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr);
         shared.Frame.TargetMs = targetMs.load();
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);

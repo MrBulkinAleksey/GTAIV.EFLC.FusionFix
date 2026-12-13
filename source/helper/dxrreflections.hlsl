@@ -14,7 +14,7 @@ struct LocalLight
     float3 position;
     float inverseRadius;
     float3 color;
-    uint flags;          // 1: spot, 2: fill, 4: vehicle, 8: lamp, 16: emergency
+    uint flags;          // 1: spot, 2: fill, 4: vehicle, 8: lamp, 16: emergency, 32: window
     float3 direction;
     float outerCos;
     float innerCos;
@@ -111,6 +111,7 @@ static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 static const uint LightFlagVehicle = 4u;
 static const uint LightFlagEmergency = 16u;
+static const uint LightFlagWindow = 32u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
@@ -2467,6 +2468,43 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
 }
 
+// Only matched map fills have an emitting rectangle. Retain the game's
+// wrapped diffuse and range at the original point, sample visibility on glass.
+float WindowPower(LocalLight lamp, float3 position, float3 n)
+{
+    const float3 delta = lamp.position - position;
+    const float d2 = dot(delta, delta);
+    const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
+    if (range <= 0.0 || dot(n, lamp.direction - position) <= 0.0) return 0.0;
+    const float2 normal = normalize(float2(-lamp.innerCos, lamp.outerCos));
+    const float side = dot(position.xy - lamp.direction.xy, normal);
+    const float sourceSide = dot(lamp.position.xy - lamp.direction.xy, normal);
+    if (abs(side) < 0.12 || (abs(sourceSide) > 0.2 && side * sourceSide < 0.0)) return 0.0;
+    const float wrap = saturate(dot(n, delta) * rsqrt(max(d2, 0.01)) * 0.5 + 0.5);
+    return RadiancePeak(lamp.color) * RangeAttenuation(lamp, range) * wrap * wrap * 0.5;
+}
+
+float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed)
+{
+    float blocked = 0.0;
+    [loop]
+    for (uint i = 0; i < 4; ++i)
+    {
+        float2 uv = float2(i & 1u, i >> 1u) - 0.5;
+        if (flags & FlagLightingHistory)
+        {
+            uv.x += Random(seed) - 0.5;
+            uv.y += Random(seed) - 0.5;
+        }
+        const float3 target = lamp.direction + float3(float2(lamp.outerCos, lamp.innerCos) * uv.x, lamp.pad.x * uv.y);
+        const float3 delta = target - origin;
+        const float dist = length(delta);
+        if (dist <= 0.2 || dot(n, delta) <= 0.0) continue;
+        if (TraceShadowAny(origin, delta / dist, dist - 0.12, true)) blocked += 0.25;
+    }
+    return blocked;
+}
+
 // Keep the two dominant lamps out of both the fresh and reused reservoirs.
 // Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
 float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state)
@@ -2477,10 +2515,23 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     float2 powerPair = 0.0;
     float total = 0.0, chosenPower = 0.0;
     uint chosen = 0, index;
+    uint windowIndex = 0;
+    float windowPower = 0.0, windowSum = 0.0;
     [loop]
     while (NextLight(iter,index))
     {
         if (lights[index].flags & LightFlagEmergency) continue;
+        if ((flags & FlagLocalShadows) && (lights[index].flags & LightFlagWindow))
+        {
+            const float fill = WindowPower(lights[index], position, n);
+            windowSum += fill;
+            if (fill > windowPower)
+            {
+                windowIndex = index;
+                windowPower = fill;
+            }
+            continue;
+        }
         float power = LampPower(lights[index], position, n);
         if (power <= 0.0) continue;
         uint candidate = index;
@@ -2507,11 +2558,16 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             chosenPower = power;
         }
     }
-    if (powerPair.x < 0.002) return 0.0;
-    float blocked = BlockedPower(origin, lights[best.x].position, powerPair.x);
+    // Bound the cost to one area light per receiver, outside lamp reservoirs.
+    if (powerPair.x < 0.002 && windowPower < 0.002) return 0.0;
+    float blocked = 0.0;
+    if (windowPower >= 0.002)
+        blocked = windowPower * WindowOcclusion(lights[windowIndex], origin, n, state);
+    if (powerPair.x >= 0.002)
+        blocked += BlockedPower(origin, lights[best.x].position, powerPair.x);
     if (powerPair.y >= 0.002)
         blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
-    const float scale = 0.45 / (powerPair.x + powerPair.y + total + RadiancePeak(ambientColor) * ambientScale + 0.05);
+    const float scale = 0.45 / (powerPair.x + powerPair.y + total + windowSum + RadiancePeak(ambientColor) * ambientScale + 0.05);
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     float sum = total;
     uint samples = 1;

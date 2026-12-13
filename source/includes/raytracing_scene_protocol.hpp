@@ -113,6 +113,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
         constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
+        constexpr uint32_t Window = 1u << 5; // fill with area shadow geometry
     }
 
     struct Light
@@ -121,6 +122,8 @@ namespace RayTracingSceneProtocol
         float InverseRadius;
         float Color[3];      // linear RGB * intensity
         uint32_t Flags;      // LightFlags
+        // Window point fills reuse Direction for the pane center, OuterCos/InnerCos
+        // for its horizontal half-axis and Pad[0] for its vertical half-height.
         float Direction[3];  // unit direction for spot lights
         float OuterCos;      // cos(outerCone)
         float InnerCos;      // cos(innerCone)
