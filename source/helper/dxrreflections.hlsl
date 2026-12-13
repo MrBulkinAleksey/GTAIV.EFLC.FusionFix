@@ -2561,7 +2561,7 @@ float WindowPower(LocalLight lamp, float3 position, float3 n)
     return RadiancePeak(lamp.color) * RangeAttenuation(lamp, range) * wrap * wrap * 0.5;
 }
 
-float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed)
+float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool split)
 {
     // WindowLight already integrates the whole pane. Keep the native source
     // compact so its penumbra does not wash out a pedestrian's silhouette.
@@ -2570,19 +2570,21 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed)
     const float halfHeight = min(lamp.pad.x, 0.18);
     float blocked = 0.0;
     [loop]
-    for (uint i = 0; i < 4; ++i)
+    for (uint i = 0; i < (split ? 2u : 4u); ++i)
     {
+        // For two sources, stratify horizontally and sample the full height.
         float2 uv = float2(i & 1u, i >> 1u) - 0.5;
+        if (split) uv.y = 0.0;
         if (flags & FlagLightingHistory)
         {
             uv.x += Random(seed) - 0.5;
-            uv.y += Random(seed) - 0.5;
+            uv.y += (Random(seed) - 0.5) * (split ? 2.0 : 1.0);
         }
         const float3 target = lamp.position + float3(halfAxis * uv.x, halfHeight * uv.y);
         const float3 delta = target - origin;
         const float dist = length(delta);
         if (dist <= 0.2 || dot(n, delta) <= 0.0) continue;
-        if (TraceShadowAny(origin, delta / dist, dist - 0.12, true)) blocked += 0.25;
+        if (TraceShadowAny(origin, delta / dist, dist - 0.12, true)) blocked += split ? 0.5 : 0.25;
     }
     return blocked;
 }
@@ -2598,8 +2600,9 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     float2 powerPair = 0.0;
     float total = 0.0, chosenPower = 0.0;
     uint chosen = 0, index;
-    uint windowIndex = 0;
-    float windowPower = 0.0, windowSum = 0.0;
+    uint2 windowIndex = 0;
+    float2 windowPower = 0.0;
+    float windowSum = 0.0;
     [loop]
     while (NextLight(iter,index))
     {
@@ -2608,10 +2611,15 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
         {
             const float fill = WindowPower(lights[index], position, n);
             windowSum += fill;
-            if (fill > windowPower)
+            if (fill > windowPower.x)
             {
-                windowIndex = index;
-                windowPower = fill;
+                windowIndex = uint2(index, windowIndex.x);
+                windowPower = float2(fill, windowPower.x);
+            }
+            else if (fill > windowPower.y)
+            {
+                windowIndex.y = index;
+                windowPower.y = fill;
             }
             continue;
         }
@@ -2641,13 +2649,19 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             chosenPower = power;
         }
     }
-    // Bound the cost to one area light per receiver, outside lamp reservoirs.
-    if (powerPair.x < 0.002 && windowPower < 0.002) return 0.0;
+    if (powerPair.x < 0.002 && windowPower.x < 0.002) return 0.0;
     const float incident = powerPair.x + powerPair.y + total + windowSum + RadiancePeak(ambientColor) * ambientScale + 0.05;
     // A matched fill can dominate HDR by an order of magnitude. Remove its
     // blocked share separately from the conservative generic lamp correction.
-    if (windowPower >= 0.002)
-        windowShadow = 0.9 * (windowPower / incident) * WindowOcclusion(lights[windowIndex], origin, n, state);
+    if (windowPower.x >= 0.002)
+    {
+        // Keep four rays per receiver even where two shops overlap.
+        const bool split = windowPower.y >= max(0.002, 0.05 * windowPower.x);
+        float occluded = windowPower.x * WindowOcclusion(lights[windowIndex.x], origin, n, state, split);
+        if (split)
+            occluded += windowPower.y * WindowOcclusion(lights[windowIndex.y], origin, n, Hash(state), true);
+        windowShadow = 0.9 * occluded / incident;
+    }
     float blocked = 0.0;
     if (powerPair.x >= 0.002)
         blocked += BlockedPower(origin, lights[best.x].position, powerPair.x);

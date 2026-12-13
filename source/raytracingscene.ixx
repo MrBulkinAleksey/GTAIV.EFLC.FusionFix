@@ -2268,9 +2268,23 @@ namespace
                 const auto d = pos - pane.center;
                 const auto& t = pane.tangent;
                 const float u = Dot(d,t), depth = d.x*t.y - d.y*t.x;
-                if (std::abs(depth) > 2.75f || std::abs(depth)*light.InverseRadius >= 1.f ||
-                    std::abs(u) > pane.halfWidth + 0.5f || std::abs(d.z) > pane.halfHeight + 0.5f) continue;
-                const float score = depth*depth + 0.1f*(u*u + d.z*d.z);
+                if (std::abs(depth) > 2.75f) continue;
+                // Fascia lights can sit above the transom and beyond the last
+                // pane. Measure to the nearest point of glass, not its centre.
+                const float over = (std::max)(0.f, std::abs(u) - pane.halfWidth);
+                const float above = d.z - pane.halfHeight;
+                const float vertical = (std::max)(0.f, std::abs(d.z) - pane.halfHeight);
+                const float edge2 = over*over + vertical*vertical;
+                const float distance2 = depth*depth + edge2;
+                if (distance2 * light.InverseRadius * light.InverseRadius >= 1.f) continue;
+                // Extend the old half-metre bounds only above the opening,
+                // within 15% of the light radius and close to this facade.
+                if (over > 0.5f || vertical > 0.5f)
+                {
+                    if (above <= 0.f || distance2 > 2.75f*2.75f || edge2 > 1.5f*1.5f ||
+                        edge2 * light.InverseRadius * light.InverseRadius > 0.15f*0.15f) continue;
+                }
+                const float score = distance2 + 0.01f*(u*u + d.z*d.z);
                 if (score >= best) continue;
                 best = score;
                 const float width = (std::min)(pane.halfWidth, 2.5f);
@@ -3901,6 +3915,21 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             flags |= inst.Flags;
         }
     }
+    unsigned fills = 0;
+    float nearestFill = 1e9f;
+    for (uint32_t i = 0; i < packet.Frame.LightCount && i < RayTracingSceneProtocol::MaxLights; ++i)
+    {
+        const auto& light = packet.Frame.Lights[i];
+        if (!(light.Flags & RayTracingSceneProtocol::LightFlags::Window)) continue;
+        ++fills;
+        float d2 = 0.f;
+        for (int j = 0; j < 3; ++j)
+        {
+            const float d = packet.Frame.EyePosition[j] - light.Position[j];
+            d2 += d*d;
+        }
+        nearestFill = (std::min)(nearestFill, d2);
+    }
     unsigned emitters = 0;
     float nearest = 1e9f, gain = 0.f;
     for (const auto& pane : packet.Frame.Windows)
@@ -3916,7 +3945,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         if (d2 < nearest) { nearest = d2; gain = pane.Strength; }
     }
     return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
-        packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain);
+        packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
+        fills, fills ? std::sqrt(nearestFill) : -1.f);
 }
