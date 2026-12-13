@@ -85,6 +85,8 @@ export namespace RenderSkip
     int64_t WaterPixelsSeen();
     // Render thread: called before each device draw that is not dropped (carmirrors.ixx's frame capture); set once at init
     void (*pDrawObserver)(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives) = nullptr;
+    // One-shot callback armed by the material inspector for the draw just observed.
+    void (*pAfterDraw)(HRESULT result) = nullptr;
     // Render thread: called as the water's reflection target is unlocked, before the game resolves it, with whether its
     // draws were left out (Water Far Layer's composite); set once at init
     void (*pBeforeWaterUnlock)(bool leftOut) = nullptr;
@@ -981,13 +983,23 @@ namespace RenderSkip
         return true;
     }
 
+    inline HRESULT FinishDraw(HRESULT result)
+    {
+        if (auto after = pAfterDraw)
+        {
+            pAfterDraw = nullptr;
+            after(result);
+        }
+        return result;
+    }
+
     HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
     {
         if (DropDraw())
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
-        return RealDrawPrimitive(device, type, start, count);
+        return FinishDraw(RealDrawPrimitive(device, type, start, count));
     }
 
     HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start, UINT count)
@@ -996,7 +1008,7 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
-        return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
+        return FinishDraw(RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count));
     }
 
     HRESULT __stdcall DrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT count, const void* data, UINT stride)
@@ -1005,7 +1017,7 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
-        return RealDrawPrimitiveUP(device, type, count, data, stride);
+        return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
 
     HRESULT __stdcall DrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT minIndex, UINT vertices, UINT count, const void* indices,
@@ -1015,7 +1027,7 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
-        return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride);
+        return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }
 
     HRESULT __stdcall Clear(IDirect3DDevice9* device, DWORD count, const D3DRECT* rects, DWORD flags, D3DCOLOR colour, float z, DWORD stencil)

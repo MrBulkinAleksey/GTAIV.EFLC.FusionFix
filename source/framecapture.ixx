@@ -5,6 +5,7 @@ module;
 #include <algorithm>
 #include <atomic>
 #include <format>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -21,6 +22,8 @@ import framehistory;
 import inireload;
 import postfxresources;
 import renderskip;
+import raytracingscene;
+import shadows;
 import upscaler;
 
 // Frame Capture: one whole scene frame (from the first draw after the scene begins to the next scene) to
@@ -59,6 +62,7 @@ export namespace FrameCapture
         uint32_t model = 0, ps = 0, vs = 0;
         std::string target;
         uint32_t lines = 3000, pictures = 128, drawPictures = 24, constants = 4;
+        bool inspect = false;
         bool stretchPictures = true;
         bool rtGlass = false;
         bool rtReflection = false;
@@ -76,6 +80,8 @@ export namespace FrameCapture
     // The last capture written: its number (0 for none), its stretches in short and the pictures it wrote
     uint32_t Done();
     std::string Summary();
+    std::string Inspection(uint32_t number, std::map<uint16_t, uint32_t>& models);
+    void CancelInspection(uint32_t number);
     std::vector<std::string> Pictures();
 }
 
@@ -88,6 +94,16 @@ namespace FrameCapture
     static std::atomic<bool> armed = false;
     static std::atomic<uint32_t> asked = 0, done = 0;
     static std::string lastSummary;
+    static uint32_t lastNumber = 0;
+    static std::map<uint16_t, uint32_t> inspectedModels, lastModels;
+
+    std::string Inspection(uint32_t number, std::map<uint16_t, uint32_t>& models)
+    {
+        std::lock_guard lock(mutex);
+        if (number != lastNumber) throw std::runtime_error("inspection interrupted by reset or another capture");
+        models = lastModels;
+        return lastSummary;
+    }
     static std::vector<std::string> lastPictures;
 
     // Render thread only
@@ -195,9 +211,17 @@ namespace FrameCapture
     uint32_t Arm(const Options& o)
     {
         std::lock_guard lock(mutex);
+        if (o.inspect && o.probes.size() != 1) throw std::runtime_error("material inspection requires one point");
         armedOptions = o;
         armed = true;
         return ++asked;
+    }
+
+    void CancelInspection(uint32_t number)
+    {
+        std::lock_guard lock(mutex);
+        if (armed && asked == number && armedOptions.inspect)
+            armed = false;
     }
 
     uint32_t Done()
@@ -289,13 +313,18 @@ namespace FrameCapture
         stretch = {};
     }
 
+#include "MaterialInspector.inl"
+
     static void Begin(IDirect3DDevice9* real, uint32_t frame)
     {
         capturing = true;
         captureFrame = frame;
         draws = matches = pictures = drawPictures = dumps = stretches = pendingDraw = 0;
         pictureNames.clear();
+        inspectedModels.clear();
         summary.clear();
+        if (options.inspect)
+            summary = std::format("scene frame {} at {:.7f},{:.7f}\n", frame, options.probes.front().x, options.probes.front().y);
         std::string kinds;
         for (size_t i = 0; i < std::size(kKindNames); ++i)
             if (options.kinds & (1u << i))
@@ -356,6 +385,11 @@ namespace FrameCapture
 
     static void End(IDirect3DDevice9* real)
     {
+        if (options.inspect)
+        {
+            Inspector::Finish(real);
+            text += summary;
+        }
         CloseStretch(real);
         const auto totals = std::format("capture {}: {} draws in {} stretches, {} matching, {} pictures\n", captureNumber, draws, stretches, matches, pictures);
         text += totals;
@@ -365,6 +399,8 @@ namespace FrameCapture
         text.shrink_to_fit();
         {
             std::lock_guard lock(mutex);
+            lastNumber = captureNumber;
+            lastModels = std::move(inspectedModels);
             lastSummary = std::move(summary);
             lastPictures = std::move(pictureNames);
         }
@@ -449,6 +485,7 @@ namespace FrameCapture
                 return;
             {
                 std::lock_guard lock(mutex);
+                if (!armed) { armedFrame = 0; return; }
                 options = armedOptions;
                 captureNumber = asked;
                 armed = false;
@@ -459,6 +496,12 @@ namespace FrameCapture
         else if (frame != captureFrame || draws >= 200000)
         {
             End(real);
+            return;
+        }
+        if (options.inspect)
+        {
+            ++draws;
+            Inspector::Observe(real);
             return;
         }
         // The last matching draw is done by now: rt0 as it left it
@@ -620,6 +663,15 @@ public:
         {
             CIniReader iniReader("");
             FrameCapture::ReadIni(iniReader);
+            FusionFix::onBeforeReset() += []()
+            {
+                if (FrameCapture::capturing && FrameCapture::options.inspect)
+                {
+                    FrameCapture::Inspector::Clear();
+                    FrameCapture::capturing = false;
+                    FrameCapture::done = FrameCapture::captureNumber;
+                }
+            };
             IniReload::Add(FrameCapture::ReadIni);
             FusionFix::onGameProcessEvent() += FrameCapture::PollKey;
             DrawCapture::AddObserver(&FrameCapture::DrawObserver);

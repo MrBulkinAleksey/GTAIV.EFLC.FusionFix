@@ -9,6 +9,7 @@ module;
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <format>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -92,6 +93,7 @@ namespace
         uint32_t flags = 0;
         uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
         bool detailedTexture = false;
+        uint16_t modelIndex = UINT16_MAX; // CPU only, for the material inspector
 
         bool operator==(const Instance& other) const
         {
@@ -1736,6 +1738,7 @@ namespace
             if (bm[3][0] * bm[3][0] + bm[3][1] * bm[3][1] + bm[3][2] * bm[3][2] < 0.04f)
                 continue;
             auto& inst = snapshot.instances.emplace_back();
+            inst.modelIndex = modelIndex;
             inst.owner = vehicle;
             inst.part = wb.boneIndex + 1u;
             inst.mesh = wheelMesh;
@@ -2667,6 +2670,7 @@ namespace
                     if (instances.size() == Protocol::MaxInstances)
                         continue;
                     auto& instance = instances.emplace_back();
+                    instance.modelIndex = candidate.model;
                     instance.mesh = mesh;
                     instance.sourceEntity = isDummy ? candidate.entity : 0;
                     instance.flags = candidate.flags;
@@ -2772,6 +2776,7 @@ namespace
                         break;
                     auto& instance = snapshot->instances.emplace_back();
                     instance.owner = candidate.entity;
+                    instance.modelIndex = candidate.model;
                     instance.mesh = pm.mesh;
                     instance.overrideTexture = pm.diffuseTexture;
                     instance.flags = candidate.flags;
@@ -2816,6 +2821,7 @@ namespace
                 if (instances.size() == Protocol::MaxInstances)
                     continue;
                 auto& instance = instances.emplace_back();
+                instance.modelIndex = candidate.model;
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
                 instance.owner = candidate.entity;
@@ -3595,4 +3601,39 @@ namespace
             };
         }
     } init;
+}
+
+// Render thread only. Compare the submitted packet, including its admission budget, with
+// the source snapshot. A placement match does not establish a ray hit on this triangle.
+export std::string InspectRayPlacement(uint16_t model, const float* position)
+{
+    if (!reflectionsEnabled.load() || !link.shared || !link.sent)
+        return "DXR packet unavailable";
+    const auto& packet = *link.shared;
+    const auto& scene = *link.sent;
+    std::unordered_set<uint64_t> meshes;
+    auto nearOrigin = [&](const float (&m)[3][4]) {
+        for (int i = 0; i < 3; ++i)
+            if (!(std::abs(m[i][3] - position[i]) <= 0.05f)) return false;
+        return true;
+    };
+    for (size_t i = 0; i < scene.Size(); ++i)
+    {
+        const auto& inst = scene.At(i);
+        if (inst.modelIndex != model || !nearOrigin(inst.objectToWorld)) continue;
+        meshes.insert(inst.mesh->id);
+        if (inst.dynamicMeshId) meshes.insert(inst.dynamicMeshId);
+    }
+    uint32_t matches = 0, flags = 0;
+    for (size_t i = 0; !meshes.empty() && i < packet.InstanceCount && i < RayTracingSceneProtocol::MaxInstances; ++i)
+    {
+        const auto& inst = packet.Instances[i];
+        if (meshes.contains(inst.Id) && nearOrigin(inst.Transform))
+        {
+            ++matches;
+            flags |= inst.Flags;
+        }
+    }
+    return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x}",
+        packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags);
 }

@@ -508,21 +508,52 @@ namespace DebugServer
 
     // ---- frame capture (framecapture.ixx): the next whole scene frame with the request's options, answered once written
 
-    std::string FrameCaptureRequest(const Request& request)
+    std::string InspectionResponse(uint32_t number);
+
+    std::string FrameCaptureRequest(const Request& request, bool inspect = false)
     {
         FrameCapture::Options options;
-        for (const char* key : { "kinds", "model", "ps", "vs", "target", "lines", "pictures", "draw_pictures", "constants", "stretch_pictures", "probes", "raw", "raw_ps", "rtglass", "rtreflection" })
-            if (request.Has(key))
-                FrameCapture::SetOption(options, key, request.Get(key));
+        if (inspect)
+        {
+            // Pixel centres in the supplied screenshot, or normalized coordinates.
+            auto coordinate = [&](const char* axis, const char* extent)
+            {
+                if (request.Has("width") || request.Has("height"))
+                {
+                    const auto size = request.Number(extent), pixel = request.Number(axis);
+                    if (size == 0 || size > 65536 || pixel >= size)
+                        throw std::runtime_error("invalid screenshot dimensions or pixel outside image");
+                    return (float(pixel) + 0.5f) / float(size);
+                }
+                const auto text = request.Get(axis);
+                size_t used = 0;
+                const float value = std::stof(text, &used);
+                if (used != text.size() || !(value >= 0 && value <= 1))
+                    throw std::runtime_error("expected x,y in [0,1] or pixel coordinates with width,height");
+                return value;
+            };
+            options.inspect = true;
+            options.probes.push_back({coordinate("x", "width"), coordinate("y", "height")});
+        }
+        else
+        {
+            for (const char* key : { "kinds", "model", "ps", "vs", "target", "lines", "pictures", "draw_pictures", "constants", "stretch_pictures", "probes", "raw", "raw_ps", "rtglass", "rtreflection" })
+                if (request.Has(key))
+                    FrameCapture::SetOption(options, key, request.Get(key));
+        }
         const int seconds = std::clamp(int(request.Number("timeout", 30)), 1, 120);
         const uint32_t number = FrameCapture::Arm(options);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
         while (FrameCapture::Done() < number)
         {
             if (std::chrono::steady_clock::now() > deadline)
+            {
+                if (inspect) FrameCapture::CancelInspection(number);
                 throw std::runtime_error("no scene frame was captured within " + std::to_string(seconds) + " s (is the game minimized or in a menu?)");
+            }
             Sleep(20);
         }
+        if (inspect) return InspectionResponse(number);
         std::vector<std::string> pictures;
         for (const auto& name : FrameCapture::Pictures())
             pictures.push_back(Quote(name));
@@ -2285,6 +2316,24 @@ namespace DebugServer
         return shaders;
     }
 
+    std::string InspectionResponse(uint32_t number)
+    {
+        std::map<uint16_t, uint32_t> models;
+        const auto summary = FrameCapture::Inspection(number, models);
+        std::vector<std::string> items;
+        for (auto [index, hash] : models)
+        {
+            // Same CE table as Nearby. Recheck the hash after the render thread has moved on.
+            uint32_t info = 0, current = 0;
+            std::vector<std::string> shaders;
+            if (index < 31000 && ReadValue(GameBase() + 0xE95CD8 + uintptr_t(index) * 4, info) &&
+                info >= 0x10000 && ReadValue(info + 0x3C, current) && current == hash)
+                for (const auto& shader : ModelShaders(info)) shaders.push_back(Quote(shader));
+            items.push_back(Object({{"index", std::to_string(index)}, {"hash", Hex32(hash)}, {"model_shaders", Array(shaders)}}));
+        }
+        return Object({{"capture", std::to_string(number)}, {"summary", Quote(summary)}, {"models", Array(items)}});
+    }
+
     std::string Lower(std::string text)
     {
         for (auto& c : text)
@@ -2500,6 +2549,7 @@ namespace DebugServer
         if (command == "profiler") return GpuProfiler(request);
         if (command == "cpu_profile") return CpuProfile(request);
         if (command == "cpu_scopes") return CpuScopesRequest(request);
+        if (command == "material_inspect") return FrameCaptureRequest(request, true);
         if (command == "frame_capture") return FrameCaptureRequest(request);
         throw std::runtime_error("unknown command '" + command + "'");
     }

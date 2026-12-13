@@ -36,6 +36,9 @@ export namespace DrawCapture
     // A point on a surface as a share of its width and height (0 to 1)
     struct Point { float x = 0.5f, y = 0.5f; };
 
+    bool Decode(D3DFORMAT format, const uint8_t* p, float (&out)[4]);
+    UINT BytesPerPixel(D3DFORMAT format);
+
     // The surface as a picture named fileName next to the logs (half size, 24-bit BMP; 8 and 10 bit colour as it is,
     // float formats through x / (1 + x) and gamma 2.2, one or two channels as grey or red-green); says its size and
     // format, its brightest pixel, how many are over 1, its mean, the file, and the raw values (all four channels, as
@@ -147,7 +150,7 @@ namespace DrawCapture
     }
 
     // One pixel's four channels as floats; false for a format not read
-    static bool Decode(D3DFORMAT format, const uint8_t* p, float (&out)[4])
+    bool Decode(D3DFORMAT format, const uint8_t* p, float (&out)[4])
     {
         auto u32 = [&](size_t at) { uint32_t v; std::memcpy(&v, p + at, 4); return v; };
         auto f32 = [&](size_t at) { float v; std::memcpy(&v, p + at, 4); return v; };
@@ -202,7 +205,7 @@ namespace DrawCapture
         }
     }
 
-    static UINT BytesPerPixel(D3DFORMAT format)
+    UINT BytesPerPixel(D3DFORMAT format)
     {
         switch (format)
         {

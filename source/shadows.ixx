@@ -1,6 +1,8 @@
 module;
 
 #include <common.hxx>
+#include <mutex>
+#include <unordered_map>
 
 export module shadows;
 
@@ -17,11 +19,32 @@ injector::memory_pointer_raw CBaseModelInfo__setFlags = nullptr;
 
 int32_t bExtraDynamicShadows;
 
+// Only retain names for the debug server, using the existing IDE allocation hooks.
+static bool rememberNames = false;
+static std::mutex namesMutex;
+static std::unordered_map<uint32_t, std::string> loadedNames;
+
+static void RememberModel(const std::string& name)
+{
+    if (!rememberNames) return;
+    std::lock_guard lock(namesMutex);
+    auto [it, added] = loadedNames.try_emplace(hashStringLowercaseFromSeed(name.c_str(), 0), name);
+    if (!added && it->second != name) it->second.clear(); // ambiguous hash
+}
+
+export std::string LoadedModelName(uint32_t hash)
+{
+    std::lock_guard lock(namesMutex);
+    auto it = loadedNames.find(hash);
+    return it == loadedNames.end() ? std::string{} : it->second;
+}
+
 std::string curModelName;
 void* __cdecl CModelInfoStore__allocateBaseModelHook(char* modelName)
 {
     curModelName = modelName;
     std::transform(curModelName.begin(), curModelName.end(), curModelName.begin(), [](unsigned char c) { return std::tolower(c); });
+    RememberModel(curModelName);
     return injector::cstd<void* (char*)>::call(CModelInfoStore__allocateBaseModel, modelName);
 }
 
@@ -29,6 +52,7 @@ void* __cdecl CModelInfoStore__allocateInstanceModelHook(char* modelName)
 {
     curModelName = modelName;
     std::transform(curModelName.begin(), curModelName.end(), curModelName.begin(), [](unsigned char c) { return std::tolower(c); });
+    RememberModel(curModelName);
 
     static std::vector<std::string> treeNames = {
         "ag_bigandbushy", "ag_bigandbushygrn", "ag_tree00", "ag_tree02", "ag_tree06", "azalea_md_ingame",
@@ -91,6 +115,7 @@ public:
         {
             CIniReader iniReader("");
 
+            rememberNames = iniReader.ReadInteger("DEBUG", "DebugServerPort", 0) > 0;
             // [SHADOWS]
             bExtraDynamicShadows    = iniReader.ReadInteger("SHADOWS", "ExtraDynamicShadows",    2);
             bDynamicShadowsForTrees = iniReader.ReadInteger("SHADOWS", "DynamicShadowsForTrees", 1) != 0;
