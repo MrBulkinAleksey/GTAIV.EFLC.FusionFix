@@ -204,15 +204,27 @@ namespace DxrScene
         }
 
         // Sampling guides only. The ray query evaluates the actual textured triangles.
+        struct EmitterTriangle
+        {
+            float p[3], u[3], v[3]; // vertex and two edges
+            float Area() const
+            {
+                const float x = u[1]*v[2] - u[2]*v[1], y = u[2]*v[0] - u[0]*v[2], z = u[0]*v[1] - u[1]*v[0];
+                return 0.5f * std::sqrt(x*x + y*y + z*z);
+            }
+        };
         struct SignBounds
         {
             float center[3], radius;
             float extent[3], strength;
             uint32_t draw, texture;
+            size_t firstTriangle, triangleCount;
             bool night;
         };
         const std::vector<SignBounds>& Signs() const { return signs; }
 
+        const std::vector<EmitterTriangle>& EmitterTriangles() const { return emitters; }
+        uint64_t EmitterRevision() const { return emitterRevision; }
         const Protocol::EmissiveDraw* Emission() const { return shared->Emission; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
@@ -230,6 +242,8 @@ namespace DxrScene
         };
         std::vector<GlassBounds> glassBounds;
         std::vector<SignBounds> signs;
+        std::vector<EmitterTriangle> emitters;
+        uint64_t emitterRevision = 0;
         bool movingGlass = false;
         struct Bottom
         {
@@ -249,6 +263,7 @@ namespace DxrScene
             uint32_t vertices = 0;
             uint32_t indices = 0;
             std::vector<uint32_t> indexData;
+            std::vector<EmitterTriangle> emitters;
             ComPtr<ID3D12Resource> vertexBuffer;
             ComPtr<ID3D12Resource> indexBuffer;
             uint64_t updateScratchBytes = 0;
@@ -620,6 +635,10 @@ namespace DxrScene
                 (hasUvs ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0)) : nullptr;
             const uint32_t triCount = mesh.Indices / 3;
             std::vector<uint32_t> normals(triCount);
+            // Bound sampling metadata independently of the BLAS size. The full
+            // mesh remains visible to all rays, including the cosine estimator.
+            std::vector<EmitterTriangle> guides;
+            float guideAreas[8]{};
             const bool tangents = hasUvs && !dynamic && (mesh.Flags & Protocol::GeometryFlags::Tangents);
             const uint32_t tangentBase = triCount * (hasColors ? 6u : 3u);
             std::vector<uint32_t> uvs(tangentBase + (tangents ? triCount * 2u : 0u), 0u);
@@ -636,6 +655,19 @@ namespace DxrScene
                     const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
                     const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
                     normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                    if (emissive && !dynamic && !storefront && hasUvs)
+                    {
+                        const EmitterTriangle tri{ {p0[0],p0[1],p0[2]}, {ux,uy,uz}, {vx,vy,vz} };
+                        const float area = tri.Area();
+                        const auto smallest = std::min_element(std::begin(guideAreas), std::end(guideAreas));
+                        if (std::isfinite(area) && area > *smallest)
+                        {
+                            const auto at = size_t(smallest - guideAreas);
+                            if (at == guides.size()) guides.push_back(tri);
+                            else guides[at] = tri;
+                            *smallest = area;
+                        }
+                    }
                     if (vertUvs)
                     {
                         uvs[t * 3 + 0] = vertUvs[i0];
@@ -717,6 +749,7 @@ namespace DxrScene
             entry.result = std::move(result);
             entry.bytes = bytes;
             entry.normals = std::move(normals);
+            entry.emitters = std::move(guides);
             entry.uvs = std::move(uvs);
             entry.colors = hasColors;
             entry.tangents = tangents;
@@ -1208,6 +1241,8 @@ namespace DxrScene
             {
                 glassBounds.clear();
                 signs.clear();
+                emitters.clear();
+                ++emitterRevision;
                 movingGlass = false;
                 ++revision;
                 previousDescs.resize(shared->InstanceCount);
@@ -1299,7 +1334,7 @@ namespace DxrScene
                 // The static tail survives motion packets. Exclude traffic lenses and moving lights.
                 if (!motion && i >= shared->DynamicCount && !bottom.dynamic && emissive && texSlot && !storefront &&
                     !(instance.Flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) &&
-                    !(emissiveOnly && instance.MaterialSlots >= 1 && instance.MaterialSlots <= 4))
+                    !(emissiveOnly && (instance.MaterialSlots & 65535u) >= 1 && (instance.MaterialSlots & 65535u) <= 4))
                 {
                     SignBounds box{};
                     std::memcpy(&box.strength, &instance.Reserved, sizeof(float));
@@ -1321,7 +1356,31 @@ namespace DxrScene
                     }
                     box.radius = std::sqrt(r2);
                     if (box.radius >= 0.15f && box.radius <= 12.0f && std::isfinite(box.strength) && (box.strength > 0 || box.draw))
+                    {
+                        box.firstTriangle = emitters.size();
+                        if (!(instance.Flags & (Protocol::InstanceFlags::WindowPane | Protocol::InstanceFlags::Ticker)))
+                        {
+                            for (const auto& local : bottom.emitters)
+                            {
+                                EmitterTriangle world{};
+                                for (int a = 0; a < 3; ++a)
+                                {
+                                    const auto& m = desc.Transform[a];
+                                    world.p[a] = m[3];
+                                    for (int k = 0; k < 3; ++k)
+                                    {
+                                        world.p[a] += m[k] * local.p[k];
+                                        world.u[a] += m[k] * local.u[k];
+                                        world.v[a] += m[k] * local.v[k];
+                                    }
+                                }
+                                const float area = world.Area();
+                                if (std::isfinite(area) && area > 0.001f) emitters.push_back(world);
+                            }
+                        }
+                        box.triangleCount = emitters.size() - box.firstTriangle;
                         signs.push_back(box);
+                    }
                 }
                 meta.triangleOffset = bottom.triangleOffset;
                 meta.uvOffset = meta.triangleOffset + tris;

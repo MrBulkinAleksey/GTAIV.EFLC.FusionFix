@@ -162,8 +162,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Header: occupied tiles, SSR skips, reflection, glass, indirect, shadow rays,
 // cache hits and probes, emissive rays, eligible pixels, storefront reflections,
 // water samples, reflected rays, sun tests, refracted rays and bottom hits,
-// reservoir candidates, unmatched candidates, merged samples, reordered merges.
-#define WORK_LIST_HEADER 20
+// reservoir candidates, unmatched candidates, merged samples, reordered merges,
+// triangle rays, lit triangle proposals, bounds rays and lit bounds proposals.
+#define WORK_LIST_HEADER 24
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -936,7 +937,7 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
 
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
-float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight)
+float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight)
 {
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
@@ -987,16 +988,112 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     ray.TMax = 16.0;
     float nl = dot(n,ray.Direction);
     if (nl <= 0.0) return 0.0;
+    CountEvent(22);
     float t, blocker;
     bool solid = TraceDistance(ray, blocker);
     bool animated;
     float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t, animated, true).rgb;
     if (t < 0.0) return 0.0;
+    if (any(emitted > 0.0)) CountEvent(23);
     float c = saturate(dot(ray.Direction,axis));
     float ratio = nl * area * c*c*c / 3.14159265;
     // Secondary hits have no companion cosine ray. Bound their grazing weights.
     float weight = any(diffuseDir != 0.0) ? ratio / (1.0 + ratio) : min(1.0, ratio);
     return emitted * weight;
+}
+
+struct NeeTriangle
+{
+    float3 p; float gain;
+    float3 u; float area;
+    float3 v; float radius;
+};
+
+cbuffer NeeGuides : register(b1)
+{
+    NeeTriangle neeTriangles[768];
+    uint4 neeCells[1024];
+};
+
+// Convert the area density to solid angle for every proposal covering this
+// direction, including overlapping triangles. Visibility is evaluated separately.
+float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
+{
+    float pdf = 0.0;
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        if (probabilities[i] <= 0.0) continue;
+        NeeTriangle tri = neeTriangles[max(1u, ids[i]) - 1u];
+        float3 h = cross(dir, tri.v);
+        float det = dot(tri.u, h);
+        if (abs(det) < 1e-8) continue;
+        float3 s = origin - tri.p;
+        float3 q = cross(s, tri.u);
+        float3 uvt = float3(dot(s,h), dot(dir,q), dot(tri.v,q)) / det;
+        if (all(uvt.xy >= -1e-6) && uvt.x + uvt.y <= 1.000001 && uvt.z > 0.0)
+            pdf += probabilities[i] * 2.0 * uvt.z * uvt.z / abs(det);
+    }
+    return pdf;
+}
+
+float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight)
+{
+    diffuseWeight = 1.0;
+    int2 cell = int2(floor((origin.xy - gridOrigin.xy - 64.0) / 8.0));
+    uint4 ids = 0;
+    if (all(cell >= 0) && all(cell < 32)) ids = neeCells[cell.y * 32 + cell.x];
+    float4 weights = 0.0;
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        if (!ids[i]) continue;
+        NeeTriangle tri = neeTriangles[max(1u, ids[i]) - 1u];
+        float3 d = tri.p - origin + (tri.u + tri.v) / 3.0;
+        float d2 = dot(d,d);
+        float reach = 16.0 + tri.radius;
+        if (d2 < 0.0001 || d2 > reach * reach) continue;
+        float projected = 0.5 * abs(dot(cross(tri.u,tri.v), d)) * rsqrt(d2);
+        float facing = saturate((dot(n,d) + tri.radius) * rsqrt(d2));
+        weights[i] = tri.gain * projected * facing / (d2 + tri.area);
+    }
+    float total = dot(weights, float4(1,1,1,1));
+    if (total <= 1e-6) return SampleSignBounds(origin, n, diffuseDir, state, diffuseWeight);
+
+    weights /= total;
+    float pick = Random(state);
+    uint selected = 0;
+    [unroll] for (uint j = 0; j < 4; ++j)
+    {
+        if (weights[j] > 0.0 && pick >= 0.0) selected = j;
+        pick -= weights[j];
+    }
+    NeeTriangle target = neeTriangles[max(1u, ids[selected]) - 1u];
+    float radial = sqrt(Random(state));
+    float edge = Random(state);
+    float3 delta = target.p - origin + radial * lerp(target.u, target.v, edge);
+    bool companion = any(diffuseDir != 0.0);
+    if (companion)
+    {
+        float cosine = saturate(dot(n,diffuseDir)) / 3.14159265;
+        diffuseWeight = cosine / max(1e-8, cosine + NeePdf(ids, weights, origin, diffuseDir));
+    }
+
+    if (dot(n,delta) <= 0.0) return 0.0;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = normalize(delta);
+    ray.TMin = 0.035;
+    ray.TMax = 16.0;
+    CountEvent(20);
+    float t, blocker;
+    bool solid = TraceDistance(ray, blocker);
+    bool animated;
+    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t, animated, true).rgb;
+    if (t < 0.0 || !any(emitted > 0.0)) return 0.0;
+    CountEvent(21);
+    float density = NeePdf(ids, weights, origin, ray.Direction);
+    if (density <= 0.0) return 0.0;
+    float cosine = saturate(dot(n,ray.Direction)) / 3.14159265;
+    return emitted * min(1.0, cosine / (density + (companion ? cosine : 0.0)));
 }
 
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront)

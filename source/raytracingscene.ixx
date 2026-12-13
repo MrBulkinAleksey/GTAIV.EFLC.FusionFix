@@ -3739,6 +3739,7 @@ namespace
                     (mesh.emissive ? Protocol::InstanceFlags::Emissive : 0u) |
                     (mesh.emissiveOnly ? Protocol::InstanceFlags::EmissiveOnly : 0u) |
                     (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u) |
+                    (mesh.window ? Protocol::InstanceFlags::WindowPane : 0u) |
                     (mesh.ticker && !instance.overrideTexture ? Protocol::InstanceFlags::Ticker : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;

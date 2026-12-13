@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include "dxrscene.hpp"
 #include "dxrlighthistory.hpp"
+#include "dxrneecache.hpp"
 
 // Compiled from dxrreflections.hlsl (cs_6_5) by premake5 prebuildcommands into build/
 #include "dxr_ResetTiles.h"
@@ -461,7 +462,16 @@ namespace DxrReflections
                         const auto* draw = b.draw && b.draw <= Protocol::MaxEmissiveDraws ? &cb.emission[b.draw - 1] : nullptr;
                         return (draw && draw->Active ? draw->Strength : b.strength) * (b.night ? cb.nightEmission : 1.0f);
                     };
+                    nee.Prepare(scene, cb.gridOrigin, cb.eyePosition[2], signGain);
                     std::vector<std::pair<float, size_t>> ranked;
+                    auto visitCells = [&](const auto& b, auto visit) {
+                        auto edge = [&](int a, float side) {
+                            return int(std::floor((b.center[a] + side * (16.0f + b.radius) - cb.gridOrigin[a]) / 24.0f));
+                        };
+                        for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(15, edge(1,1)); ++y)
+                            for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(15, edge(0,1)); ++x)
+                                visit(y*16+x);
+                    };
                     for (size_t j = 0; j < signs.size(); ++j)
                     {
                         const auto& b = signs[j];
@@ -474,19 +484,7 @@ namespace DxrReflections
                         }
                         if (gain > 0 && d2 < 125.0f * 125.0f)
                             ranked.emplace_back(-(std::min)(gain, 8.0f) * b.radius*b.radius / (1.0f + d2), j);
-                    }
-                    const auto count = std::min<size_t>(32, ranked.size());
-                    std::partial_sort(ranked.begin(), ranked.begin() + count, ranked.end());
-                    for (size_t j = 0; j < count; ++j)
-                    {
-                        const auto& b = signs[ranked[j].second];
-                        std::memcpy(cb.signCenters[j], b.center, sizeof(b.center));
-                        std::memcpy(cb.signExtents[j], b.extent, sizeof(b.extent));
-                        cb.signCenters[j][3] = b.radius;
-                        cb.signExtents[j][3] = (std::min)(8.0f, signGain(b));
-                        auto edge = [&](int a, float side) {
-                            return int(std::floor((b.center[a] + side * (16.0f + b.radius) - cb.gridOrigin[a]) / 24.0f));
-                        };
+                        if (!(gain > 0) || !b.draw) continue;
                         // Age cached indirect light locally as an animated atlas changes frames.
                         uint32_t phase = 0;
                         if (b.draw && b.draw <= Protocol::MaxEmissiveDraws && cb.emission[b.draw - 1].Active)
@@ -502,14 +500,21 @@ namespace DxrReflections
                             for (float f : draw.V) hash(f);
                             hash(draw.Strength);
                         }
-                        for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(15, edge(1,1)); ++y)
-                            for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(15, edge(0,1)); ++x)
-                            {
-                                cb.signMasks[y*16+x] |= 1u << j;
-                                cb.cellKeys[y*16+x] += phase;
-                            }
+                        if (phase) visitCells(b, [&](int cell) { cb.cellKeys[cell] += phase; });
+                    }
+                    const auto count = std::min<size_t>(32, ranked.size());
+                    std::partial_sort(ranked.begin(), ranked.begin() + count, ranked.end());
+                    for (size_t j = 0; j < count; ++j)
+                    {
+                        const auto& b = signs[ranked[j].second];
+                        std::memcpy(cb.signCenters[j], b.center, sizeof(b.center));
+                        std::memcpy(cb.signExtents[j], b.extent, sizeof(b.extent));
+                        cb.signCenters[j][3] = b.radius;
+                        cb.signExtents[j][3] = (std::min)(8.0f, signGain(b));
+                        visitCells(b, [&](int cell) { cb.signMasks[cell] |= 1u << j; });
                     }
                 }
+                else nee.Clear();
                 // Keep the closest visible apertures independent of the lighting spheres.
                 // A fill or a huge distant floodlight must not crowd out nearby headlights.
                 std::pair<float, uint32_t> lamps[Protocol::MaxLights];
@@ -575,11 +580,14 @@ namespace DxrReflections
                 if (!useReservoirs || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
                 if (useReservoirs) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
 
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, motion, reactive, nativeOutput);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
-                cmd->SetComputeRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride);
+                const auto address = constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride;
+                cmd->SetComputeRootConstantBufferView(0, address);
+                cmd->SetComputeRootConstantBufferView(3, address + NeeOffset);
                 cmd->SetComputeRootDescriptorTable(1, GpuHandle(0));
                 cmd->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
 
@@ -739,7 +747,9 @@ namespace DxrReflections
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 7;
-        static constexpr UINT64 ConstantStride = (sizeof(Constants) + 255) & ~UINT64(255);
+        static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
+        static constexpr UINT64 ConstantStride = NeeOffset + sizeof(NeeCache::Data);
+        static_assert(ConstantStride % 256 == 0);
 
         ID3D12Device5* device = nullptr;
         ComPtr<ID3D12RootSignature> rootSig;
@@ -748,7 +758,8 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> workList, dispatchArgs, counters;
         bool counterReady[FrameSlots]{};
         LightHistory lightHistory;
-        static constexpr UINT EventCount = 20; // workList header, matches ResetTiles
+        NeeCache nee;
+        static constexpr UINT EventCount = 24; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         uint64_t events[EventCount]{};
         uint32_t profiles = 0;
@@ -879,6 +890,9 @@ namespace DxrReflections
             if (events[16])
                 log("DXR light history per frame: %llu candidates, %llu unmatched, %llu merged (%llu after reordering)",
                     events[16]/profiles, events[17]/profiles, events[18]/profiles, events[19]/profiles);
+            if (events[20] || events[22])
+                log("DXR sign sampling per frame: %llu triangle rays (%llu lit), %llu bounds rays (%llu lit)",
+                    events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles);
             if (events[11])
                 log("DXR water per frame: %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
                     events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
@@ -963,7 +977,7 @@ namespace DxrReflections
             uavRange.NumDescriptors = UavCount;
             uavRange.BaseShaderRegister = 0;
 
-            D3D12_ROOT_PARAMETER params[3]{};
+            D3D12_ROOT_PARAMETER params[4]{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             params[0].Descriptor.ShaderRegister = 0;
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -975,7 +989,9 @@ namespace DxrReflections
             params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
             D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-            rsDesc.NumParameters = 3;
+            params[3] = params[0];
+            params[3].Descriptor.ShaderRegister = 1;
+            rsDesc.NumParameters = 4;
             rsDesc.pParameters = params;
             ComPtr<ID3DBlob> blob, err;
             Check(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "could not serialize DXR root signature");
