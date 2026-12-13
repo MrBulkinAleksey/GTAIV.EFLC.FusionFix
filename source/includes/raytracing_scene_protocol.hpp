@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 21;
+    constexpr uint32_t Version = 22;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -77,6 +77,8 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Emissive = 1u << 5;
         constexpr uint32_t EmissiveOnly = 1u << 6;
         constexpr uint32_t EmissiveNight = 1u << 7;
+        // Higher flags travel in the last word of the helper's 96-byte instance metadata.
+        constexpr uint32_t Ticker = 1u << 8;
     }
 
     // Updated with FrameSerial, independently of mesh and transform uploads.
@@ -168,6 +170,24 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Caustics = 8u;
     }
 
+    // Five rows of native billboard dots, one byte per column. Each straight
+    // run has its own world origin and column step, including around corners.
+    constexpr uint32_t MaxTickerRuns = 96;
+    constexpr uint32_t MaxTickerColumns = 4096;
+    struct TickerRun
+    {
+        float Origin[3], RowPitch;
+        float Step[3];
+        uint32_t Range; // low word first column, high word count
+    };
+    struct TickerData
+    {
+        uint32_t Count, Columns, Dots, Pad;
+        TickerRun Runs[MaxTickerRuns];
+        uint8_t Masks[MaxTickerColumns];
+    };
+    static_assert(sizeof(TickerData) == 16 + 96 * 32 + 4096);
+
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
@@ -209,6 +229,7 @@ namespace RayTracingSceneProtocol
         uint32_t SignalRows; // two bits per traffic group, refreshed even on motion-only frames
         uint32_t WaterTimeMs; // game clock for shoreline foam, formerly padding
         Light Lights[MaxLights];
+        TickerData Tickers;
     };
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };

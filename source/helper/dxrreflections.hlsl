@@ -22,6 +22,14 @@ struct LocalLight
     float2 pad;
 };
 
+struct TickerRun
+{
+    float3 origin;
+    float pitch;
+    float3 columnStep;
+    uint range;
+};
+
 cbuffer Constants : register(b0)
 {
     row_major float4x4 clipToRelativeWorld;
@@ -72,6 +80,9 @@ cbuffer Constants : register(b0)
     uint4 signMasks[64];
     float4 emissionRows[1024]; // two rows per draw, w = strength / active state
     uint4 flashMasks[2];
+    uint4 tickerInfo; // runs, columns, dots, padding
+    TickerRun tickerRuns[96];
+    uint4 tickerMasks[256]; // 16 columns per vector
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -325,6 +336,7 @@ struct HitInfo
     float roughness;
     bool frontFace;
     bool dynamic;
+    bool ticker;
     float4 motion;
 };
 
@@ -721,7 +733,8 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
         info.albedo = float3(0.45, 0.45, 0.46);
     }
     const uint address = instanceId * 96u;
-    const uint2 stamp = instanceMeta.Load2(address + 80u);
+    const uint4 stamp = instanceMeta.Load4(address + 80u);
+    info.ticker = (stamp.w & 256u) != 0u; // InstanceFlags::Ticker
     if (stamp.y != 0u && stamp.x == frame)
     {
         const float3 world = ray.Origin + ray.Direction * info.t;
@@ -732,7 +745,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
         if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
     }
     info.slot = meta.w;
-    info.dynamic = ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
+    info.dynamic = info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
 }
 
@@ -1147,11 +1160,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     return max(diffuse + highlight + ibl, 0.0);
 }
 
-bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, out float3 light, out float confidence)
+bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence)
 {
     light = 0.0;
     confidence = 0.0;
-    if (storefront && (flags & FlagHasGlassSceneColor) == 0u) return false;
+    if (!ticker && storefront && (flags & FlagHasGlassSceneColor) == 0u) return false;
     // Only XY and W are needed for perspective projection. Omit the view translation.
     const float3 relativeHit = worldPos - eye;
     const float4 clip = mul(worldToClip, float4(relativeHit, 0.0));
@@ -1172,6 +1185,14 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, o
 
     const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
     confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, storefront ? 0.06 : 0.04, edge);
+    // The ticker's dots are drawn after the pre-fog copy. Use the current HDR
+    // image only on the depth-tested backing. Do not cache moving letters or
+    // smear their one-pixel strokes with the normal rough-surface prefilter.
+    if (ticker)
+    {
+        light = clamp(sceneColor[pixel].rgb, 0.0, 16.0);
+        return true;
+    }
     if (storefront && spread <= 0.0)
     {
         light = max(glassSceneColor[pixel].rgb, 0.0);
@@ -1212,10 +1233,58 @@ uint ScreenSlot(float3 position, uint slot)
     return slot ^ cacheEpoch ^ (grid.inGrid ? cellKeys[i / 4u][i & 3u] : 0u);
 }
 
+// Intersect the live grid just in front of the solid ticker backing. The
+// native draw uses orange (0xffff8000) corona sprites, five rows per column.
+// Match its observed HDR peak and soften the edge of each reflected dot.
+bool TickerAt(float3 hitPos, float3 viewDir, out float intensity)
+{
+    intensity = 0.0;
+    [loop]
+    for (uint i = 0u; i < min(tickerInfo.x, 96u); ++i)
+    {
+        const TickerRun run = tickerRuns[i];
+        const float3 relative = hitPos - run.origin;
+        const uint columns = run.range >> 16;
+        const float2 axis = run.columnStep.xy;
+        const float2 normal = float2(-axis.y, axis.x);
+        const float facing = dot(viewDir.xy, normal);
+        if (abs(facing) < 1e-5) continue;
+        const float t = -dot(relative.xy, normal) / facing;
+        if (abs(t) > max(0.5, 3.0 * run.pitch)) continue;
+        const float3 local = relative + t * viewDir;
+        const float u = dot(local.xy, axis) / dot(axis, axis);
+        const float v = (u * run.columnStep.z - local.z) / run.pitch;
+        const int2 cell = int2(floor(float2(u, v) + 0.5));
+        if (cell.x < 0 || cell.x >= int(columns) || cell.y < 0 || cell.y >= 5) continue;
+        const uint col = (run.range & 65535u) + uint(cell.x);
+        if (col >= min(tickerInfo.y, 4096u)) continue;
+        const uint bits = tickerMasks[col >> 4][(col >> 2) & 3u];
+        if ((bits >> ((col & 3u) * 8u + uint(cell.y))) & 1u)
+        {
+            const float2 d = float2(u, v) - float2(cell);
+            intensity = exp2(-12.0 * dot(d, d));
+        }
+        return true;
+    }
+    return false;
+}
+
 float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence)
 {
+#ifndef DXR_COMPACT_TRACE
+    [branch]
+    if (hit.ticker && tickerInfo.x != 0u)
+    {
+        float intensity;
+        if (TickerAt(hitPos, viewDir, intensity))
+        {
+            confidence = 1.0;
+            return hit.albedo * ambientColor * ambientScale + float3(8.38, 4.21, 0.0) * intensity;
+        }
+    }
+#endif
     float3 screenLight;
-    if (ScreenLightAt(hitPos, eye, spread, storefront, screenLight, confidence))
+    if (ScreenLightAt(hitPos, eye, spread, storefront, hit.ticker, screenLight, confidence))
     {
         if (confidence < 1.0)
             return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), screenLight, confidence);

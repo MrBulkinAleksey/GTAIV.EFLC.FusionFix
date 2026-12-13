@@ -78,9 +78,10 @@ namespace DxrReflections
         uint32_t signMasks[256];
         Protocol::EmissiveDraw emission[Protocol::MaxEmissiveDraws];
         uint32_t flashMasks[8];
+        Protocol::TickerData tickers;
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData));
     static_assert(sizeof(Constants) <= 65536);
 
     template <UINT FrameSlots>
@@ -317,6 +318,7 @@ namespace DxrReflections
                 cb.renderSize[0] = width;
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;
+                if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
                 cb.waterHistory = cb.waterFlags && lastWater == cb.waterFlags;
                 cb.waterIntensity = frame->WaterIntensity;

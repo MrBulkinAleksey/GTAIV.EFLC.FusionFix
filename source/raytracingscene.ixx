@@ -22,6 +22,7 @@ module;
 #include <vector>
 #include "FusionLog.hpp"
 #include "nightshadows/ShadowAllocationCE.hpp"
+#include "nightshadows/ShadowFloatingPointState.hpp"
 
 export module raytracingscene;
 
@@ -68,6 +69,7 @@ namespace
         uintptr_t normalTexture = 0, specTexture = 0;
         uintptr_t diffuseParameter = 0; // sampler pointer in the native material parameter array
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
+        bool ticker = false;
         bool cutout = false;
         bool decal = false;
         bool storefront = false;
@@ -744,6 +746,18 @@ namespace
         return PublishTextureTier(key, width, height, false, serial, now, budget, bytes);
     }
 
+    // The moving dots are a separate additive draw without an entity. Tag only the
+    // blank backing, never the entire building or every draw using pixel shader 11B.
+    bool TickerBacking(uintptr_t texture)
+    {
+        char name[96]{};
+        if (!texture || !Copy(name, Read<uintptr_t>(texture + 0x14), sizeof(name) - 1)) return false;
+        const char* base = name;
+        for (const char* c = name; *c; ++c)
+            if (*c == '/' || *c == '\\') base = c + 1;
+        return !_stricmp(base, "dc_tickertape_off") || !_stricmp(base, "dc_tickertape_off.dds");
+    }
+
     void FindMaterialTextures(uintptr_t shader, Mesh& mesh)
     {
         const auto params = Read<uintptr_t>(shader + 0x14);
@@ -1284,6 +1298,11 @@ namespace
         if (source.uvType && source.shader)
         {
             FindMaterialTextures(source.shader, *mesh);
+            if (!source.emissive && !source.storefront && mesh->diffuseParameter)
+            {
+                const auto sampler = Read<uintptr_t>(mesh->diffuseParameter);
+                mesh->ticker = TickerBacking(sampler) || (sampler != mesh->grcTexture && TickerBacking(mesh->grcTexture));
+            }
         }
         mesh->cutout = source.cutout;
         mesh->decal = source.decal;
@@ -3087,11 +3106,94 @@ namespace
         return (std::max)(dusk, dawn);
     }
 
+    // CE scrollbars.dat renderer. At 0xC85946 the game has emitted one straight
+    // run of dots and has not advanced its polyline cursor yet. The same stack
+    // buffer accumulates dots until 0xD670B0 draws the board or flushes at 1820.
+    // Copy only the live column masks. Never retain pointers into the draw.
+    struct TickerCapture
+    {
+        Protocol::TickerData data{};
+        uint32_t frame{}, nextRun{}, previousCount{};
+        uintptr_t board{};
+    };
+    thread_local TickerCapture tickers;
+
+    void CaptureTickerRun(uintptr_t sp, TickerCapture& capture) noexcept
+    {
+        const auto runIndex = Read<uint32_t>(sp + 0x44);
+        const auto board = Read<uintptr_t>(sp + 0x34);
+        const auto columns = Read<uint32_t>(sp + 0x48);
+        const auto count = Read<uint32_t>(sp + 0x50);
+        auto& data = capture.data;
+        if (!board || runIndex >= 32 || !columns || columns > Protocol::MaxTickerColumns - data.Columns ||
+            count > 0x71c || data.Count >= Protocol::MaxTickerRuns ||
+            Read<uintptr_t>(sp + 0x20) != sp + 0xc4 + runIndex * 16)
+            return;
+
+        const auto first = runIndex && runIndex == capture.nextRun && board == capture.board &&
+            count >= capture.previousCount ? capture.previousCount : 0u;
+        capture.previousCount = count;
+        capture.nextRun = runIndex + 1;
+        capture.board = board;
+
+        Protocol::TickerRun run{};
+        const uintptr_t start = sp + 0xc0 + runIndex * 16;
+        float end[3];
+        if (!Copy(run.Origin, start, sizeof(run.Origin)) || !Copy(end, start + 16, sizeof(end)))
+            return;
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!(std::abs(run.Origin[i]) < 10000.f && std::abs(end[i]) < 10000.f)) return;
+            run.Step[i] = (end[i] - run.Origin[i]) / float(columns);
+        }
+        run.RowPitch = Read<float>(board + 0x20) * 0.2f;
+        const float dx = run.Step[0], dy = run.Step[1];
+        const float length2 = dx * dx + dy * dy;
+        if (!(run.RowPitch > 0.005f && run.RowPitch < 10.f && length2 > 1e-6f && length2 < 100.f)) return;
+        run.Range = data.Columns | (columns << 16);
+        // CE interpolates the top edge by column, then subtracts row * pitch
+        // from Z. Preserve the game's glyphs, gaps, scrolling phase and blink.
+        uint32_t dots = 0;
+        for (uint32_t i = first; i < count; ++i)
+        {
+            float dot[3];
+            if (!Copy(dot, sp + 0x2d0 + i * 16, sizeof(dot))) return;
+            const float x = dot[0] - run.Origin[0], y = dot[1] - run.Origin[1];
+            const float u = (x * dx + y * dy) / length2;
+            if (!(u > -0.5f && u < float(columns) - 0.5f)) continue;
+            const auto col = uint32_t(u + 0.5f);
+            const float v = (run.Origin[2] + col * run.Step[2] - dot[2]) / run.RowPitch;
+            if (!(v > -0.5f && v < 4.5f)) continue;
+            data.Masks[data.Columns + col] |= uint8_t(1u << uint32_t(v + 0.5f));
+            ++dots;
+        }
+        data.Dots += dots;
+        data.Runs[data.Count++] = run;
+        data.Columns += columns;
+    }
+
+    void ObserveTicker(SafetyHookContext& regs) noexcept
+    {
+        if (!reflectionsEnabled.load(std::memory_order_relaxed)) return;
+        const fusionfix::shadows::FloatingPointState fp;
+        const auto frame = FrameHistory::Frame();
+        if (tickers.frame != frame)
+        {
+            tickers.data.Count = tickers.data.Columns = tickers.data.Dots = 0;
+            std::memset(tickers.data.Masks, 0, sizeof(tickers.data.Masks));
+            tickers.nextRun = 0;
+            tickers.frame = frame;
+        }
+        CaptureTickerRun(regs.esp, tickers);
+    }
+
     void FillFrameData(Protocol::FrameData& out)
     {
         out = currentFrame;
         out.NightEmission = NightEmission();
         out.SignalRows = SignalRows();
+        if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
+            out.Tickers = tickers.data;
         if (debugSceneLog)
         {
             static uint64_t nextEmissionLog = 0;
@@ -3450,7 +3552,8 @@ namespace
                 out.Flags = instance.flags | (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u) |
                     (mesh.emissive ? Protocol::InstanceFlags::Emissive : 0u) |
                     (mesh.emissiveOnly ? Protocol::InstanceFlags::EmissiveOnly : 0u) |
-                    (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u);
+                    (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u) |
+                    (mesh.ticker && !instance.overrideTexture ? Protocol::InstanceFlags::Ticker : 0u);
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
@@ -3522,6 +3625,17 @@ namespace
                         pDwdStoreGlobal = Read<uintptr_t>(target + 2);
                 }
 
+                // Match the native dot append, segment loop and batch draw before relying on CE locals.
+                auto runs = hook::pattern("8B 4C 24 20 8B 54 24 44 8B 44 24 34 42 0F BE 80 A4 00 00 00 83 C1 10 89 54 24 44");
+                if (runs.size() == 1)
+                {
+                    const auto site = runs.get_first<uint8_t>();
+                    if (!std::memcmp(site - 0x6e, "\xe8\x13\x1f\x0e\x00", 5) &&
+                        !std::memcmp(site + 0x4c, "\xe8\x19\x17\x0e\x00", 5))
+                    {
+                        static auto tickerHook = safetyhook::create_mid(site, ObserveTicker);
+                    }
+                }
                 DrawCapture::AddObserver(&ObserveEmission);
                 Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
@@ -3634,6 +3748,6 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             flags |= inst.Flags;
         }
     }
-    return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x}",
-        packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags);
+    return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {}",
+        packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count, packet.Frame.Tickers.Dots);
 }
