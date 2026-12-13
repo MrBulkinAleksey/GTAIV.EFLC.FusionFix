@@ -84,9 +84,10 @@ namespace DxrReflections
             {
                 const auto& l = lights[i];
                 if (!Eligible(l)) continue;
-                // No vehicle owner in the light packet. Trust only unambiguous mutual
-                // nearest neighbours. Static map lights must stay fixed within 1 cm.
-                const float radius = (l.Flags & F::Vehicle) ? 1.f : 0.01f;
+                // A verified beam can move several metres between frames. The distance
+                // bound still rejects teleports. Unkeyed vehicles only match each other.
+                const bool vehicle = (l.Flags & F::Vehicle) != 0;
+                const float radius = vehicle ? (l.Pad[0] != 0.f ? 6.f : 1.f) : 0.01f;
                 const auto first = std::lower_bound(order, order + size, l.Position[0] - radius,
                     [&](uint32_t j, float x) { return previous[j].Position[0] < x; });
                 for (auto it = first; it != order + size; ++it)
@@ -95,6 +96,7 @@ namespace DxrReflections
                     const auto& p = previous[j];
                     const float x = p.Position[0] - l.Position[0];
                     if (x > radius) break;
+                    if (vehicle && l.Pad[0] != p.Pad[0]) continue;
                     const float y = p.Position[1] - l.Position[1], z = p.Position[2] - l.Position[2];
                     const float d2 = x*x + y*y + z*z;
                     if (d2 > radius*radius || !Compatible(l, p)) continue;

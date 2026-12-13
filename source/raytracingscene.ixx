@@ -2083,6 +2083,8 @@ namespace
         return posed;
     }
 
+    uintptr_t SceneCEBase();
+
     bool ConvertLight(const rage::CLightSource* light, Protocol::Light& entry)
     {
         if (light->mType != rage::LT_POINT && light->mType != rage::LT_SPOT)
@@ -2124,7 +2126,11 @@ namespace
         if (light->mFlags & rage::LF_FILLER)
             entry.Flags |= Protocol::LightFlags::Fill;
         if (light->mFlags & rage::LF_VEHICLE)
+        {
             entry.Flags |= Protocol::LightFlags::Vehicle;
+            if (light->mType == rage::LT_SPOT && !(light->mFlags & rage::LF_FILLER) && SceneCEBase())
+                entry.Pad[0] = float(HeadlightHistoryKey(uint32_t(light->mCastShadows)));
+        }
         // Provisional until matched against the static glass in this snapshot.
         constexpr auto required = rage::LF_MAP | rage::LF_EXTERIOR | rage::LF_FILLER;
         constexpr auto exclude = rage::LF_VEHICLE | rage::LF_TRAFFIC | rage::LF_STATIC_SHADOW | rage::LF_DYNAMIC_SHADOW;
@@ -3915,12 +3921,18 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             flags |= inst.Flags;
         }
     }
-    unsigned fills = 0;
+    unsigned fills = 0, beams = 0, ownedBeams = 0;
     float nearestFill = 1e9f;
     for (uint32_t i = 0; i < packet.Frame.LightCount && i < RayTracingSceneProtocol::MaxLights; ++i)
     {
         const auto& light = packet.Frame.Lights[i];
-        if (!(light.Flags & RayTracingSceneProtocol::LightFlags::Window)) continue;
+        namespace L = RayTracingSceneProtocol::LightFlags;
+        if ((light.Flags & (L::Spot | L::Vehicle | L::Fill)) == (L::Spot | L::Vehicle))
+        {
+            ++beams;
+            if (light.Pad[0] != 0.f) ++ownedBeams;
+        }
+        if (!(light.Flags & L::Window)) continue;
         ++fills;
         float d2 = 0.f;
         for (int j = 0; j < 3; ++j)
@@ -3945,8 +3957,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         if (d2 < nearest) { nearest = d2; gain = pane.Strength; }
     }
     return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m owned beams {}/{}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
-        fills, fills ? std::sqrt(nearestFill) : -1.f);
+        fills, fills ? std::sqrt(nearestFill) : -1.f, ownedBeams, beams);
 }
