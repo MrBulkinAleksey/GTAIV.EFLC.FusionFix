@@ -91,14 +91,17 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissiveVS11.asm b/win32_
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm
-@@ -28,4 +28,6 @@
+@@ -28,4 +28,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +37,45 @@
+@@ -35,2 +40,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -109,7 +112,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -122,39 +126,89 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS1.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm
-@@ -28,4 +28,6 @@
+@@ -28,4 +28,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +37,45 @@
+@@ -35,2 +40,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -165,7 +219,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -178,36 +233,86 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS2.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm
-@@ -43,2 +43,3 @@
+@@ -43,2 +43,6 @@
      def c2, 0, -1, -0, 1
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -67,2 +68,45 @@
+@@ -67,2 +71,93 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -218,7 +323,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -231,36 +337,86 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS3.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r1.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r1.xyz, r18.w, r18, r1
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm
-@@ -40,2 +40,3 @@
+@@ -40,2 +40,6 @@
      def c2, 0, -1, -0, 1
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -57,2 +58,45 @@
+@@ -57,2 +61,93 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -271,7 +427,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -284,36 +441,86 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS4.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r1.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r1.xyz, r18.w, r18, r1
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm
-@@ -43,2 +43,3 @@
+@@ -43,2 +43,6 @@
      def c3, 0.25, 0, -1, -0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -55,2 +56,45 @@
+@@ -55,2 +59,93 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -324,7 +531,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -337,36 +545,86 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS7.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm
-@@ -50,2 +50,3 @@
+@@ -50,2 +50,6 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -62,2 +63,45 @@
+@@ -62,2 +66,93 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -377,7 +635,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -390,39 +649,89 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS8.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm
-@@ -28,4 +28,6 @@
+@@ -28,4 +28,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +37,45 @@
+@@ -35,2 +40,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -433,7 +742,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -446,39 +756,89 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS9.asm b/win32_3
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
 --- a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
 +++ b/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm
-@@ -28,4 +28,6 @@
+@@ -28,4 +28,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -35,2 +37,45 @@
+@@ -35,2 +40,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -489,7 +849,8 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -502,25 +863,72 @@ diff --git a/win32_30_nv8/gta_glass_emissive/gta_glass_emissivePS10.asm b/win32_
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
@@ -617,14 +1025,17 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightVS11.as
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
-@@ -30,4 +30,6 @@
+@@ -30,4 +30,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +39,45 @@
+@@ -37,2 +42,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -635,7 +1046,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -648,39 +1060,89 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS1.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
-@@ -30,4 +30,6 @@
+@@ -30,4 +30,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +39,45 @@
+@@ -37,2 +42,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -691,7 +1153,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -704,36 +1167,86 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS2.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
-@@ -43,2 +43,3 @@
+@@ -43,2 +43,6 @@
      def c2, 0, -1, -0, 1
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -67,2 +68,45 @@
+@@ -67,2 +71,93 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -744,7 +1257,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -757,36 +1271,86 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS3.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r1.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r1.xyz, r18.w, r18, r1
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
-@@ -40,2 +40,3 @@
+@@ -40,2 +40,6 @@
      def c2, 0, -1, -0, 1
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -57,2 +58,45 @@
+@@ -57,2 +61,93 @@
      texld r1, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -797,7 +1361,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -810,36 +1375,86 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS4.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r1.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r1.xyz, r18.w, r18, r1
 +    endif
      add r0.zw, r0.xyxy, c0.x
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
-@@ -45,2 +45,3 @@
+@@ -45,2 +45,6 @@
      def c3, 0.25, 0, -1, -0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -57,2 +58,45 @@
+@@ -57,2 +61,93 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -850,7 +1465,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -863,36 +1479,86 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS7.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
-@@ -52,2 +52,3 @@
+@@ -52,2 +52,6 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
-@@ -64,2 +65,45 @@
+@@ -64,2 +68,93 @@
      nrm r2.xyz, r1
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -903,7 +1569,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -916,39 +1583,89 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS8.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r1, r0, v3
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
-@@ -30,4 +30,6 @@
+@@ -30,4 +30,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +39,45 @@
+@@ -37,2 +42,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -959,7 +1676,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -972,39 +1690,89 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS9.asm
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
 diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
 --- a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
 +++ b/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.asm
-@@ -30,4 +30,6 @@
+@@ -30,4 +30,9 @@
      def c11, 0.99, 0, 0, 0
 +    def c181, 0.05, 1.5, 20, 6
++    def c182, 0.035, 0.16, 0.000001, 0.5
++    def c183, 0.24, 0.994, 12, 0.76
++    def c184, 0.23, 0.33, 0.46, 0.24
      dcl_texcoord v0.xy
      dcl_color v1
 +    dcl_texcoord3 v2.xyz
      dcl vPos.xy
-@@ -37,2 +39,45 @@
+@@ -37,2 +42,93 @@
      texld r0, v0, s0
 +    // FusionFix window parallax: projected ray step in the original UV chart
 +    dsx r10.xyz, v2
@@ -1015,7 +1783,8 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +      crs r14.xyz, r10, r11
 +      dp3 r14.w, r14, r14
 +      max r14.w, r14.w, c180.w
-+      rcp r14.w, r14.w
++      rsq r20.y, r14.w
++      mul r14.w, r20.y, r20.y
 +      crs r15.xyz, v2, r11
 +      dp3 r16.x, r15, r14
 +      crs r15.xyz, r10, v2
@@ -1028,25 +1797,72 @@ diff --git a/win32_30_nv8/gta_glass_emissivenight/gta_glass_emissivenightPS10.as
 +      rsq r16.w, r16.z
 +      mul r16.z, r16.z, r16.w
 +      mad_sat r16.z, -r16.z, c181.x, c181.y
-+      mul r16.w, r16.w, c180.x
 +      mul r15.xy, r15, r16.w
-+      // Bound the offset without changing its direction, pin UV tile borders.
-+      max r16.x, r15_abs.x, r15_abs.y
-+      max r16.x, r16.x, c180.y
-+      rcp r16.x, r16.x
-+      mul r16.x, r16.x, c180.y
++      mul r15.xy, r15, c180.x
 +      frc r17.xy, v0
 +      add r17.zw, c180.z, -r17.xyxy
-+      min r17.xy, r17, r17.zwzw
-+      min r17.x, r17.x, r17.y
-+      mul_sat r17.x, r17.x, c181.z
-+      mul r16.x, r16.x, r17.x
-+      mul r16.x, r16.x, r16.z
-+      mad r15.xy, r15, r16.x, v0
++      min r18.xy, r17, r17.zwzw
++      min r18.x, r18.x, r18.y
++      if_gt c180.y, c180.z
++        // Room depth is perpendicular to the pane. Convert the view-ray
++        // step by 1/abs(N.V), limiting the stretch at grazing angles.
++        dp3 r20.x, v2, r14
++        mul r20.x, r20_abs.x, r20.y
++        mul r20.x, r20.x, r16.w
++        max r20.x, r20.x, c182.y
++        rcp r20.x, r20.x
++        mul r15.xy, r15, r20.x
++        // Distance to the first of four sides in units of room depth.
++        // A ray reaching t=1 first hits the back wall.
++        cmp r20.xy, r15, r17.zwzw, r17
++        max r21.xy, r15_abs, c182.z
++        rcp r21.x, r21.x
++        rcp r21.y, r21.y
++        mul r20.xy, r20, r21
++        min_sat r20.z, r20.x, r20.y
++        mad_sat r21.xy, r15, r20.z, r17
++        // Fold the outer strips of this UV tile onto the four sides.
++        // All five faces agree at their seams. Keep a small filter inset.
++        add r22.xy, r21, -c182.w
++        mad r22.z, -r20.z, c183.x, c183.y
++        mad r22.xy, r22, r22.z, c182.w
++        add r15.xy, v0, -r17
++        add r15.xy, r15, r22
++        // On the back wall darken edges, on the sides darken corners
++        // and the ceiling/floor junction. Fade to a common corner value.
++        add r21.zw, c180.z, -r21.xyxy
++        min r21.xy, r21, r21.zwzw
++        mul_sat r21.xy, r21, c183.z
++        mul r22.x, r21.x, r21.y
++        max r22.y, r21.x, r21.y
++        add r22.z, r20.x, -r20.y
++        cmp r22.z, r22.z, c184.x, c184.y
++        mad r22.y, r22.y, r22.z, c184.z
++        mul r22.x, r22.x, c184.w
++        add r22.x, r22.x, c183.w
++        add_sat r22.w, c180.z, -r20.z
++        mul_sat r22.w, r22.w, c183.z
++        lrp r21.z, r22.w, r22.y, r22.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r21.w, r18.x, r16.z
++      else
++        // Single plane, bounded without changing the UV direction.
++        max r16.x, r15_abs.x, r15_abs.y
++        max r16.x, r16.x, c182.x
++        rcp r16.x, r16.x
++        mul r16.x, r16.x, c182.x
++        mul_sat r18.x, r18.x, c181.z
++        mul r16.x, r16.x, r18.x
++        mul r16.x, r16.x, r16.z
++        mad r15.xy, r15, r16.x, v0
++        mov r21.zw, c180.z
++      endif
 +      texldd r18, r15, s0, r12, r13
++      mul r18.xyz, r18, r21.z
 +      add r18.w, r18.w, -r0.w
 +      mul r18.w, r18_abs.w, c181.w
 +      add_sat r18.w, c180.z, -r18.w
++      mul r18.w, r18.w, r21.w
 +      lrp r0.xyz, r18.w, r18, r0
 +    endif
      mul r0, r0, v1
