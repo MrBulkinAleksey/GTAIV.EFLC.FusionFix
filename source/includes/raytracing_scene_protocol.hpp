@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 23;
+    constexpr uint32_t Version = 24;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -41,7 +41,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
         constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
         constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
-        constexpr uint32_t VertexUpdate = 1u << 3; // payload has Vertices * float3 positions only (no indices/UVs) to refit existing Dynamic BLAS
+        constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
         constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 after UVs
         constexpr uint32_t Tangents = 1u << 7;
@@ -57,6 +57,17 @@ namespace RayTracingSceneProtocol
         uint32_t Flags;
         uint32_t Reserved;
     };
+
+    // Dynamic meshes append 8 bytes of weights and bone indices per vertex on first
+    // use, then Reserved float4x3 matrices. Refits only publish those matrices.
+    inline uint64_t GeometryPayload(const Geometry& g)
+    {
+        const uint64_t bones = uint64_t(g.Reserved) * 48;
+        if (g.Flags & GeometryFlags::VertexUpdate) return bones;
+        const uint64_t stride = 12 + ((g.Flags & GeometryFlags::HasUvs) ? 4 : 0) +
+            ((g.Flags & GeometryFlags::HasColors) ? 4 : 0) + ((g.Flags & GeometryFlags::Dynamic) ? 8 : 0);
+        return stride * g.Vertices + uint64_t(g.Indices) * 4 + bones;
+    }
 
     struct TextureRecord
     {

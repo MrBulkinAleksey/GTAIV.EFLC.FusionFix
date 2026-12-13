@@ -317,6 +317,8 @@ project "GTAIV.EFLC.FusionFix.Helper"
 
    prebuildcommands {
       "set \"DXC=dxc.exe\" & for /d %%d in (\"$(WindowsSdkDir)bin\\10.*\") do if exist \"%%~fd\\x64\\dxc.exe\" set \"DXC=%%~fd\\x64\\dxc.exe\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E Skin -O3 -WX -Vn DxrSkinShader -Fh \"../build/dxr_Skin.h\" \"../source/helper/dxrskin.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E Faces -O3 -WX -Vn DxrFacesShader -Fh \"../build/dxr_Faces.h\" \"../source/helper/dxrskin.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ResetTiles -O3 -WX -Vn DxrResetTilesShader -Fh \"../build/dxr_ResetTiles.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E Classify -O3 -WX -Vn DxrClassifyShader -Fh \"../build/dxr_Classify.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TileArgs -O3 -WX -Vn DxrTileArgsShader -Fh \"../build/dxr_TileArgs.h\" \"../source/helper/dxrreflections.hlsl\"",

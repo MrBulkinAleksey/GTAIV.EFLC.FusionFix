@@ -8,7 +8,6 @@ module;
 #include <cctype>
 #include <cmath>
 #include <cstring>
-#include <future>
 #include <format>
 #include <list>
 #include <memory>
@@ -56,6 +55,9 @@ namespace
         uint8_t bones[4]; // resolved crSkeleton bone indices
     };
 
+    struct SkinMatrix { float m[4][3]{}; };
+    static_assert(sizeof(SkinVertex) == 8 && sizeof(SkinMatrix) == 48);
+
     struct Mesh
     {
         uint64_t id = 0;
@@ -87,7 +89,7 @@ namespace
     struct Instance
     {
         std::shared_ptr<const Mesh> mesh;
-        std::shared_ptr<const std::vector<std::array<float, 3>>> posedPositions; // non-null for live-skinned peds
+        std::shared_ptr<const std::vector<SkinMatrix>> palette;
         uint64_t dynamicMeshId = 0;
         uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
         uintptr_t owner = 0;
@@ -113,7 +115,7 @@ namespace
         bool operator==(const Instance& other) const
         {
             return owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
-                posedPositions == other.posedPositions && overrideTexture == other.overrideTexture &&
+                palette == other.palette && overrideTexture == other.overrideTexture &&
                 flags == other.flags && colorRgb8 == other.colorRgb8 && detailedTexture == other.detailedTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
@@ -1985,11 +1987,6 @@ namespace
     }
 
     // Row-vector 4x3 affine skinning matrix (rows 0..2 = linear 3x3, row 3 = translation).
-    struct SkinMatrix
-    {
-        float m[4][3]{};
-    };
-
     // Read live world-space skinning matrices (relative to pedWorldPos for FP32 precision) from CPed's crSkeleton:
     // CPed +0x7B4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
     // crSkeleton +0x04 -> crSkeletonData (+0x00 = crBoneData stride 0xE0, +0x60 = defaultPos; +0x0C = invBindRot stride 0x40),
@@ -2055,42 +2052,6 @@ namespace
                     }
         }
         return true;
-    }
-
-    std::shared_ptr<const std::vector<std::array<float, 3>>> SkinMeshPositions(
-        const Mesh& mesh, const std::vector<SkinMatrix>& skinMats)
-    {
-        const size_t n = mesh.positions.size();
-        if (n == 0 || mesh.skin.size() != n || skinMats.empty())
-            return {};
-        auto posed = std::make_shared<std::vector<std::array<float, 3>>>(n);
-        const size_t boneCount = skinMats.size();
-        constexpr float kInv255 = 1.0f / 255.0f;
-        for (size_t i = 0; i < n; ++i)
-        {
-            const auto& p = mesh.positions[i];
-            const auto& sv = mesh.skin[i];
-            float sx = 0.0f, sy = 0.0f, sz = 0.0f, wSum = 0.0f;
-            for (int j = 0; j < 4; ++j)
-            {
-                if (!sv.weights[j])
-                    continue;
-                const size_t b = sv.bones[j];
-                if (b >= boneCount)
-                    continue;
-                const float w = float(sv.weights[j]) * kInv255;
-                const auto& m = skinMats[b].m;
-                sx += w * (p[0] * m[0][0] + p[1] * m[1][0] + p[2] * m[2][0] + m[3][0]);
-                sy += w * (p[0] * m[0][1] + p[1] * m[1][1] + p[2] * m[2][1] + m[3][1]);
-                sz += w * (p[0] * m[0][2] + p[1] * m[1][2] + p[2] * m[2][2] + m[3][2]);
-                wSum += w;
-            }
-            if (wSum > 0.01f && std::isfinite(sx) && std::isfinite(sy) && std::isfinite(sz))
-                (*posed)[i] = { sx / wSum, sy / wSum, sz / wSum };
-            else
-                (*posed)[i] = p;
-        }
-        return posed;
     }
 
     uintptr_t SceneCEBase();
@@ -2904,18 +2865,10 @@ namespace
             if (candidate.parent && hasWorldGeometry(meshes))
                 lodParents.insert(candidate.parent);
         }
-        constexpr uint32_t MaxAnimatedPeds = 16;
-        constexpr float MaxAnimatedDistSq = 60.0f * 60.0f;
+        constexpr uint32_t MaxAnimatedPeds = 24;
+        constexpr float MaxAnimatedDistSq = 75.0f * 75.0f;
         uint32_t animatedPeds = 0;
-        struct PoseJob
-        {
-            size_t index;
-            std::shared_ptr<const Mesh> mesh;
-            std::shared_ptr<const std::vector<SkinMatrix>> bones;
-        };
-        std::vector<PoseJob> jobs;
-        // A permanent excess of vertex updates would starve new BLAS uploads. Admit whole
-        // skeletons in priority order and use the normal rigid fallback beyond the budget.
+        // Leave packet space for new static meshes.
         size_t poseBudget = Protocol::GeometryCapacity * 3 / 4;
         std::vector<SkinMatrix> skinMats;
         for (const auto& candidate : candidates)
@@ -2944,7 +2897,7 @@ namespace
                     size_t poseBytes = 0;
                     for (const auto& pm : pedMeshes)
                         if (!pm.mesh->skin.empty())
-                            poseBytes += sizeof(Protocol::Geometry) + pm.mesh->positions.size() * sizeof(pm.mesh->positions.front());
+                            poseBytes += sizeof(Protocol::Geometry) + 192 * sizeof(SkinMatrix);
                     if (poseBytes <= poseBudget && ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
                     {
                         poseBudget -= poseBytes;
@@ -2976,7 +2929,7 @@ namespace
                                 it->second.id = ++nextMeshId;
                             it->second.lastUsed = now;
                             instance.dynamicMeshId = it->second.id;
-                            jobs.push_back({ snapshot->instances.size() - 1, pm.mesh, bones });
+                            instance.palette = bones;
                             skinnedInstance = true;
                         }
                     }
@@ -3037,18 +2990,6 @@ namespace
                 snapshot->instances.push_back(inst);
             }
         };
-        // Only immutable copies cross threads. Overlap skinning with storefront and world filtering.
-        auto skin = [&jobs]()
-        {
-            std::vector<decltype(Instance::posedPositions)> results;
-            results.reserve(jobs.size());
-            for (const auto& job : jobs)
-                results.push_back(SkinMeshPositions(*job.mesh, *job.bones));
-            return results;
-        };
-        std::future<decltype(skin())> poses;
-        if (!jobs.empty())
-            poses = std::async(std::launch::async | std::launch::deferred, skin);
         const auto worldInstanceCount = snapshot->instances.size();
         appendInstances(storefronts, false);
         appendInstances(staticCache.storefronts, true);
@@ -3072,13 +3013,8 @@ namespace
             }
         }
         auto split = snapshot->instances.begin() + worldInstanceCount;
-        if (poses.valid())
-        {
-            const auto results = poses.get();
-            for (size_t i = 0; i < jobs.size(); ++i)
-                snapshot->instances[jobs[i].index].posedPositions = results[i];
+        if (animatedPeds)
             std::stable_partition(snapshot->instances.begin(), split, [](const Instance& inst) { return inst.dynamicMeshId != 0; });
-        }
         std::rotate(snapshot->instances.begin(), split, snapshot->instances.end());
         snapshot->world = staticCache.filtered;
         snapshot->windows = staticCache.windows;
@@ -3480,10 +3416,10 @@ namespace
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.colorRgb8 != b.colorRgb8)
                 return false;
             if (link.dynamicSlots[j] == UINT32_MAX || !a.dynamicMeshId) continue;
-            if (!a.posedPositions || a.posedPositions->size() != a.mesh->positions.size() ||
+            if (!a.palette || a.palette->empty() ||
                 !posed.insert(a.dynamicMeshId).second)
                 return false;
-            bytes += sizeof(Protocol::Geometry) + a.posedPositions->size() * sizeof(a.posedPositions->front());
+            bytes += sizeof(Protocol::Geometry) + a.palette->size() * sizeof(SkinMatrix);
             if (bytes > Protocol::GeometryCapacity) return false;
         }
         if (!sameOrder) link.dynamicSlots.swap(remapped);
@@ -3496,13 +3432,13 @@ namespace
             if (std::memcmp(out.Transform, inst.objectToWorld, sizeof(out.Transform)))
                 std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
             if (!inst.dynamicMeshId) continue;
-            const auto& vertices = *inst.posedPositions;
-            const Protocol::Geometry record{ inst.dynamicMeshId, static_cast<uint32_t>(vertices.size()),
-                static_cast<uint32_t>(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate, 0 };
+            const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
+                uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate,
+                uint32_t(inst.palette->size()) };
             std::memcpy(dst, &record, sizeof(record));
             dst += sizeof(record);
-            std::memcpy(dst, vertices.data(), vertices.size() * sizeof(vertices.front()));
-            dst += vertices.size() * sizeof(vertices.front());
+            std::memcpy(dst, inst.palette->data(), Protocol::GeometryPayload(record));
+            dst += Protocol::GeometryPayload(record);
         }
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = 0;
@@ -3665,10 +3601,11 @@ namespace
             {
                 const auto& instance = snapshot->At(index);
                 const auto& mesh = *instance.mesh;
-                const bool isDynamic = instance.dynamicMeshId != 0 && instance.posedPositions &&
-                    instance.posedPositions->size() == mesh.positions.size();
+                const bool isDynamic = instance.dynamicMeshId && instance.palette && !instance.palette->empty() &&
+                    mesh.skin.size() == mesh.positions.size();
+                const uint32_t boneCount = isDynamic ? uint32_t(instance.palette->size()) : 0u;
                 const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
-                const auto& posVec = isDynamic ? *instance.posedPositions : mesh.positions;
+                const auto& posVec = mesh.positions;
                 const bool firstInstance = !used.contains(meshId);
                 auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
                 uint32_t requiredBytes = 0;
@@ -3700,13 +3637,13 @@ namespace
                         (mesh.storefront ? Protocol::GeometryFlags::Storefront : 0u);
                     const Protocol::Geometry record{
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
-                        geomFlags, 0u
+                        geomFlags, boneCount
                     };
                     const size_t vertices = posVec.size() * sizeof(posVec.front());
                     const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
                     const size_t uvBytes = hasUvs ? mesh.uvs.size() * sizeof(uint32_t) : 0;
                     const size_t colorBytes = hasColors ? mesh.colors.size() * sizeof(uint32_t) : 0;
-                    const size_t payload = sizeof(record) + vertices + indices + uvBytes + colorBytes;
+                    const size_t payload = sizeof(record) + size_t(Protocol::GeometryPayload(record));
                     if (payload > Protocol::GeometryCapacity)
                         continue;
                     if (newMeshes == link.newMeshLimit || payload > Protocol::GeometryCapacity - bytes)
@@ -3722,6 +3659,12 @@ namespace
                         std::memcpy(data + sizeof(record) + vertices + indices, mesh.uvs.data(), uvBytes);
                     if (hasColors)
                         std::memcpy(data + sizeof(record) + vertices + indices + uvBytes, mesh.colors.data(), colorBytes);
+                    if (isDynamic)
+                    {
+                        auto* skin = data + sizeof(record) + vertices + indices + uvBytes + colorBytes;
+                        std::memcpy(skin, mesh.skin.data(), mesh.skin.size() * sizeof(SkinVertex));
+                        std::memcpy(skin + mesh.skin.size() * sizeof(SkinVertex), instance.palette->data(), boneCount * sizeof(SkinMatrix));
+                    }
                     bytes += payload;
                     ++newMeshes;
                 }
@@ -3729,14 +3672,14 @@ namespace
                 {
                     const Protocol::Geometry record{
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
-                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate, 0u
+                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate, boneCount
                     };
-                    const size_t vertices = posVec.size() * sizeof(posVec.front());
+                    const size_t vertices = boneCount * sizeof(SkinMatrix);
                     if (sizeof(record) + vertices <= Protocol::GeometryCapacity - bytes)
                     {
                         auto* data = shared.GeometryData + bytes;
                         std::memcpy(data, &record, sizeof(record));
-                        std::memcpy(data + sizeof(record), posVec.data(), vertices);
+                        std::memcpy(data + sizeof(record), instance.palette->data(), vertices);
                         bytes += sizeof(record) + vertices;
                     }
                     else

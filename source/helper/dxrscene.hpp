@@ -1,6 +1,8 @@
 #pragma once
 
 #include <d3d12.h>
+#include "dxr_Skin.h"
+#include "dxr_Faces.h"
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -265,7 +267,6 @@ namespace DxrScene
             bool storefront = false;
             uint32_t vertices = 0;
             uint32_t indices = 0;
-            std::vector<uint32_t> indexData;
             std::vector<EmitterTriangle> emitters;
             ComPtr<ID3D12Resource> vertexBuffer;
             ComPtr<ID3D12Resource> indexBuffer;
@@ -582,6 +583,51 @@ namespace DxrScene
             }
         }
 
+        ComPtr<ID3D12RootSignature> skinRoot;
+        ComPtr<ID3D12PipelineState> skinVertices, skinFaces;
+
+        void Skin(ID3D12Resource* input, ID3D12Resource* output, D3D12_GPU_VIRTUAL_ADDRESS palette,
+            uint32_t vertices, uint32_t indices, uint32_t bones, D3D12_RESOURCE_STATES before)
+        {
+            if (!skinFaces)
+            {
+                D3D12_ROOT_PARAMETER params[4]{};
+                params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                params[1].Descriptor.ShaderRegister = 1;
+                params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                params[3].Constants.Num32BitValues = 3;
+                D3D12_ROOT_SIGNATURE_DESC desc{};
+                desc.NumParameters = 4;
+                desc.pParameters = params;
+                ComPtr<ID3DBlob> blob;
+                Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "skin root layout");
+                Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                    IID_PPV_ARGS(skinRoot.ReleaseAndGetAddressOf())), "skin root");
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+                pso.pRootSignature = skinRoot.Get();
+                pso.CS = { DxrSkinShader, sizeof(DxrSkinShader) };
+                Check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(skinVertices.ReleaseAndGetAddressOf())), "skin vertices");
+                pso.CS = { DxrFacesShader, sizeof(DxrFacesShader) };
+                Check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(skinFaces.ReleaseAndGetAddressOf())), "skin faces");
+            }
+            if (before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                Transition(output, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->SetComputeRootSignature(skinRoot.Get());
+            list->SetComputeRootShaderResourceView(0, input->GetGPUVirtualAddress());
+            list->SetComputeRootShaderResourceView(1, palette);
+            list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
+            const uint32_t counts[]{ vertices, indices, bones };
+            list->SetComputeRoot32BitConstants(3, 3, counts, 0);
+            list->SetPipelineState(skinVertices.Get());
+            list->Dispatch((vertices + 63) / 64, 1, 1);
+            Barrier(output);
+            list->SetPipelineState(skinFaces.Get());
+            list->Dispatch((indices / 3 + 63) / 64, 1, 1);
+            Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+
         bool BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data, uint32_t& requiredBytes)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
@@ -621,8 +667,10 @@ namespace DxrScene
                 constexpr uint64_t alignMask = Protocol::BlasAlignment - 1;
                 return (size + alignMask) & ~alignMask;
             };
+            const auto bindBytes = indexBytes + vertexBytes + uint64_t(mesh.Vertices)*8;
+            const auto posedBytes = vertexBytes + uint64_t(mesh.Indices / 3)*4;
             const auto bytes = allocationBytes(sizes.ResultDataMaxSizeInBytes) +
-                (dynamic ? allocationBytes(vertexBytes) + allocationBytes(indexBytes) : 0u);
+                (dynamic ? allocationBytes(posedBytes) + allocationBytes(bindBytes) : 0u);
             const uint32_t worldBudget = (blasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
             const uint64_t limit = storefront ? Protocol::StorefrontBlasBudgetBytes : worldBudget;
             const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
@@ -709,26 +757,34 @@ namespace DxrScene
                 }
             }
 
-            auto upload = Buffer(vertexBytes + indexBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            const UINT64 paletteOffset = (bindBytes + 15) & ~UINT64(15);
+            auto upload = Buffer(dynamic ? paletteOffset + mesh.Reserved * 48 : vertexBytes + indexBytes,
+                true, D3D12_RESOURCE_STATE_GENERIC_READ);
             void* mapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(upload->Map(0, &noRead, &mapped), "could not map geometry upload");
-            std::memcpy(mapped, data, vertexBytes + indexBytes);
-            upload->Unmap(0, nullptr);
-            ComPtr<ID3D12Resource> persistentVb;
-            ComPtr<ID3D12Resource> persistentIb;
-            std::vector<uint32_t> savedIndices;
+            auto dst = static_cast<uint8_t*>(mapped);
             if (dynamic)
             {
-                persistentVb = Buffer(vertexBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
-                persistentIb = Buffer(indexBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
-                list->CopyBufferRegion(persistentVb.Get(), 0, upload.Get(), 0, vertexBytes);
-                list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), vertexBytes, indexBytes);
-                Transition(persistentVb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                const auto weights = data + vertexBytes + indexBytes + uint64_t(mesh.Vertices) * 4 * (int(hasUvs) + int(hasColors));
+                std::memcpy(dst, idx, indexBytes);
+                std::memcpy(dst + indexBytes, data, vertexBytes);
+                std::memcpy(dst + indexBytes + vertexBytes, weights, uint64_t(mesh.Vertices)*8);
+                std::memcpy(dst + paletteOffset, weights + uint64_t(mesh.Vertices)*8, mesh.Reserved * 48);
+            }
+            else std::memcpy(dst, data, vertexBytes + indexBytes);
+            upload->Unmap(0, nullptr);
+            ComPtr<ID3D12Resource> persistentVb, persistentIb;
+            if (dynamic)
+            {
+                persistentVb = Buffer(posedBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                persistentIb = Buffer(bindBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), 0, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,
+                    mesh.Vertices, mesh.Indices, mesh.Reserved, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 geometry.Triangles.VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
                 geometry.Triangles.IndexBuffer = persistentIb->GetGPUVirtualAddress();
-                savedIndices.assign(idx, idx + mesh.Indices);
             }
             else
             {
@@ -778,7 +834,6 @@ namespace DxrScene
             }
             entry.vertices = mesh.Vertices;
             entry.indices = mesh.Indices;
-            entry.indexData = std::move(savedIndices);
             entry.vertexBuffer = std::move(persistentVb);
             entry.indexBuffer = std::move(persistentIb);
             entry.updateScratchBytes = (std::max)(sizes.UpdateScratchDataSizeInBytes, UINT64(256));
@@ -789,33 +844,14 @@ namespace DxrScene
             return true;
         }
 
-        void UpdateBottom(Bottom& bottom, const float* verts, uint8_t* dynMapped, uint64_t& dynUploadCursor, uint64_t& dynScratchCursor)
+        void UpdateBottom(Bottom& bottom, const uint8_t* palette, uint32_t bones, uint8_t* dynMapped,
+            uint64_t& dynUploadCursor, uint64_t& dynScratchCursor)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
-            const auto vertexBytes = uint64_t(bottom.vertices) * PositionSize;
-            const uint64_t uploadOffset = dynUploadCursor;
-            std::memcpy(dynMapped + uploadOffset, verts, vertexBytes);
-            dynUploadCursor = (uploadOffset + vertexBytes + 15) & ~uint64_t(15);
-            Transition(bottom.vertexBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyBufferRegion(bottom.vertexBuffer.Get(), 0, dynamicUpload.Get(), uploadOffset, vertexBytes);
-            Transition(bottom.vertexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-            const uint32_t triCount = bottom.indices / 3;
-            for (uint32_t t = 0; t < triCount; ++t)
-            {
-                const uint32_t i0 = bottom.indexData[t * 3 + 0];
-                const uint32_t i1 = bottom.indexData[t * 3 + 1];
-                const uint32_t i2 = bottom.indexData[t * 3 + 2];
-                if (i0 < bottom.vertices && i1 < bottom.vertices && i2 < bottom.vertices)
-                {
-                    const float* p0 = verts + i0 * 3;
-                    const float* p1 = verts + i1 * 3;
-                    const float* p2 = verts + i2 * 3;
-                    const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
-                    const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
-                    bottom.normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
-                }
-            }
+            std::memcpy(dynMapped + dynUploadCursor, palette, bones * 48);
+            Skin(bottom.indexBuffer.Get(), bottom.vertexBuffer.Get(), dynamicUpload->GetGPUVirtualAddress() + dynUploadCursor,
+                bottom.vertices, bottom.indices, bones, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            dynUploadCursor += bones * 48;
 
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
             geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
@@ -959,9 +995,19 @@ namespace DxrScene
                 auto dst = static_cast<uint8_t*>(mapped) + cursor;
                 const auto normalBytes = mesh.normals.size() * 4;
                 const auto uvBytes = full ? mesh.uvs.size() * 4 : 0;
-                std::memcpy(dst, mesh.normals.data(), normalBytes);
+                const UINT64 offset = mesh.triangleOffset * 4ull;
+                if (mesh.dynamic)
+                {
+                    auto* vb = mesh.vertexBuffer.Get();
+                    Transition(vb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    list->CopyBufferRegion(normalBuffer.Get(), offset, vb, UINT64(mesh.vertices) * 12, normalBytes);
+                    Transition(vb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                }
+                else std::memcpy(dst, mesh.normals.data(), normalBytes);
                 if (uvBytes) std::memcpy(dst + normalBytes, mesh.uvs.data(), uvBytes);
-                list->CopyBufferRegion(normalBuffer.Get(), mesh.triangleOffset * 4ull, normalPatchUpload.Get(), cursor, normalBytes + uvBytes);
+                const auto skip = mesh.dynamic ? normalBytes : 0;
+                if (normalBytes + uvBytes > skip)
+                    list->CopyBufferRegion(normalBuffer.Get(), offset + skip, normalPatchUpload.Get(), cursor + skip, normalBytes + uvBytes - skip);
                 cursor += normalBytes + uvBytes;
             };
             for (auto* mesh : added) write(*mesh, true);
@@ -1073,20 +1119,17 @@ namespace DxrScene
                         throw std::runtime_error("truncated scene mesh header");
                     std::memcpy(&mesh, shared->GeometryData + scan, sizeof(mesh));
                     const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
-                    const uint64_t uvBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasUvs))
-                        ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
-                    const uint64_t indexBytes = isVertexUpdate ? 0 : uint64_t(mesh.Indices) * sizeof(uint32_t);
-                    const uint64_t colorBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasColors))
-                        ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
-                    const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes + colorBytes;
-                    if (!mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
+                    const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
+                    const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
+                    if ((dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
+                        !mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
                         throw std::runtime_error("invalid scene mesh counts");
                     if (isVertexUpdate)
                     {
                         if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
                             it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
                         {
-                            totalDynUploadBytes = (totalDynUploadBytes + uint64_t(mesh.Vertices) * 12 + 15) & ~uint64_t(15);
+                            totalDynUploadBytes = totalDynUploadBytes + mesh.Reserved * 48;
                             totalDynScratchBytes = ((totalDynScratchBytes + 255) & ~uint64_t(255)) + it->second.updateScratchBytes;
                         }
                     }
@@ -1190,12 +1233,7 @@ namespace DxrScene
                 const auto* data = shared->GeometryData + offset;
                 std::memcpy(&mesh, data, sizeof(mesh));
                 const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
-                const uint64_t uvBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasUvs))
-                    ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
-                const uint64_t indexBytes = isVertexUpdate ? 0 : uint64_t(mesh.Indices) * sizeof(uint32_t);
-                const uint64_t colorBytes = (!isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasColors))
-                    ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0;
-                const uint64_t bytes = sizeof(mesh) + uint64_t(mesh.Vertices) * (3 * sizeof(float)) + indexBytes + uvBytes + colorBytes;
+                const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
                 if (isVertexUpdate)
                 {
                     if (dynMapped)
@@ -1203,7 +1241,7 @@ namespace DxrScene
                         if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
                             it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
                         {
-                            UpdateBottom(it->second, reinterpret_cast<const float*>(data + sizeof(mesh)), dynMapped, dynUploadCursor, dynScratchCursor);
+                            UpdateBottom(it->second, data + sizeof(mesh), mesh.Reserved, dynMapped, dynUploadCursor, dynScratchCursor);
                             updatedBottoms.push_back(&it->second);
                         }
                     }
