@@ -66,24 +66,17 @@ namespace PlayerShadowAllocation
     static bool interiorLightsFirst = true;
     static std::atomic<int32_t> playerInterior{0};
     static std::atomic<uint32_t> roomLightsFirst{0};
-    // The ped's interior and room (+0xB0, +0xB8) and the handle GET_INTERIOR_FROM_CHAR (0xBA71F0) makes of it: the
-    // CInteriorInst pool's slot << 8 plus that slot's flag byte, the pool's address read where that native loads it.
-    static int32_t PlayerInteriorHandle() noexcept
+    static uintptr_t InteriorPoolGlobal() noexcept
     {
-        static uintptr_t poolGlobal = 0;
-        static bool checked = false;
-        if (!checked) {
-            checked = true;
-            const auto at = reinterpret_cast<const uint8_t*>(gameBase + 0x7A721E);
-            if (at[0] == 0x8B && at[1] == 0x0D && *reinterpret_cast<const uint32_t*>(at + 2) == gameBase + 0xEFB214)
-                poolGlobal = gameBase + 0xEFB214;
-        }
-        if (!poolGlobal || !CPlayer::getLocalPlayerPed) return 0;
-        const uintptr_t ped = CPlayer::getLocalPlayerPed();
-        if (!ped) return 0;
+        const auto at = reinterpret_cast<const uint8_t*>(gameBase + 0x7A721E);
+        if (at[0] == 0x8B && at[1] == 0x0D && *reinterpret_cast<const uint32_t*>(at + 2) == gameBase + 0xEFB214)
+            return gameBase + 0xEFB214;
+        return 0;
+    }
+
+    static int32_t InteriorHandle(uintptr_t object, uintptr_t poolGlobal) noexcept
+    {
         __try {
-            const auto object = *reinterpret_cast<const uintptr_t*>(ped + 0xB0);
-            if (!object || *reinterpret_cast<const int32_t*>(ped + 0xB8) <= 0) return 0;
             const auto pool = *reinterpret_cast<const uintptr_t*>(poolGlobal);
             if (!pool) return 0;
             const auto storage = *reinterpret_cast<const uintptr_t*>(pool);
@@ -96,12 +89,28 @@ namespace PlayerShadowAllocation
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
     }
+    // The ped's interior and room (+0xB0, +0xB8) and the handle GET_INTERIOR_FROM_CHAR (0xBA71F0) makes of it: the
+    // CInteriorInst pool's slot << 8 plus that slot's flag byte, the pool's address read where that native loads it.
+    static int32_t PlayerInteriorHandle() noexcept
+    {
+        static const uintptr_t poolGlobal = InteriorPoolGlobal();
+        if (!poolGlobal || !CPlayer::getLocalPlayerPed) return 0;
+        const uintptr_t ped = CPlayer::getLocalPlayerPed();
+        if (!ped) return 0;
+        __try {
+            const auto object = *reinterpret_cast<const uintptr_t*>(ped + 0xB0);
+            if (!object || *reinterpret_cast<const int32_t*>(ped + 0xB8) <= 0) return 0;
+            return InteriorHandle(object, poolGlobal);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    }
     // Copied on the game-process callback, read by selection on the render side.
     static std::atomic_flag castersLock = ATOMIC_FLAG_INIT;
     static fusionfix::shadows::ShadowCasterPresence casters{};
     static std::atomic<uint32_t> casterCaptures{0}, lampsWithoutCasters{0}, lightsOffScreen{0}, cachedLampsInView{0}, carsLeftToBoxes{0}, pedsLeftOut{0};
     // NightShadowsSlotLog: filled by selection, written out from the game's thread.
     static fusionfix::shadows::ShadowSlotTrace slotTrace;
+    #include "InteriorPortalTrace.inl"
     // LampSpacing: lamps beside a nearer one in view give way to lamps further along
     static fusionfix::shadows::ShadowLampSpacing lampSpacing;
     static std::atomic<uint32_t> lampsSpacedOut{0};
@@ -109,6 +118,7 @@ namespace PlayerShadowAllocation
     {
         // A mark in the trace where something was seen: Ctrl+Shift+F7, or F12, the usual screenshot key.
         if (slotTrace.enabled && CTimer::m_snTimeInMilliseconds && CTimer::m_frameCount) {
+            InteriorPortalTrace::Drain(*CTimer::m_frameCount);
             static bool markWasDown = false, shotWasDown = false;
             const bool mark = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
                 (GetAsyncKeyState(VK_F7) & 0x8000);
@@ -1312,6 +1322,7 @@ namespace PlayerShadowAllocation
                     std::array<fusionfix::shadows::ShadowSlotTrace::Selected,7> traced{};
                     for(unsigned i=0;i<7;++i) if(selection.validMask&(1u<<i))
                         traced[i]={static_cast<uint32_t>(selection.slots[i].key),static_cast<int>(selection.slots[i].index)};
+                    InteriorPortalTrace::Selection(state.frame, traced);
                     try { slotTrace.Commit(traced); } catch(...) { slotTrace.enabled=false; }
                 }
                 NoteSlotAcquires(selection);

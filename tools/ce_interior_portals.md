@@ -45,8 +45,15 @@ The trace handle 13061 and positions match slot 51, generation 5, model hash 0x3
 
 Portal 2 spans X -963.06 to -960.75 and Y 883.14 to 889.80. A lower-level lamp may reach through it. The historical trace lacks a camera room and clipped portal results, so it cannot establish that the winning lamp was hidden.
 
-## Next measurement
+## Recording a doorway
 
-Record the main-view traversal with a frame stamp, interior handle, room, parent, depth and clipping outcome. Distinguish normal visits, special fallback visits and missing data. Correlate with SlotTrace in the same frame at the doorway, facing away, and across the vertical opening. Preserve current behaviour for incomplete data. Compare losing in-view casters with winning lights of no gain before changing priority. Prefer removing a priority bonus over dropping a light.
+Enable `NightShadowsPortalLog = 1` under `[DEBUG]` and restart with `SlotAllocation = 2` and `LampViewPriority = 1`. This also enables the slot log. Check `GTAIV.EFLC.FusionFix.NightShadows.SlotTrace.log` for `S portals install=enabled`. Stand at the doorway, turn away, then look across the vertical opening. Mark each view with Ctrl+Shift+F7 or F12. Allow a few more frames and a second for flushing.
+
+The three CE probes record the main view only. At `0xA104EB` the room passed the depth and instance checks. At `0xA10A4C` AL holds the clip result. At `0xA10E5D` the engine enters the all-room path. No probe changes priority. Read `S portals f=` by game frame, since reports arrive two to three frames later. Unchanged reports repeat every 60 frames. A gap can also mean no relevant activity or missed frames.
+
+- `camera=handle:room` starts a root. `visit=handle:room@depth` records a visit. `from=` and `clip=` use the source handle, room and #ordinal **within that room**, not the MLO portal index. Clip success alone does not establish a visit.
+- `lamp=key,handle:room,state` covers observed interior lamps. Origin 0 is game, 1 model light, 2 corona, 3 headlight and 4 tail light. Slot -1 means no selected slot. Compare raw and final gain, caster and the existing + and W lines. Check for a winning lamp with no gain and a losing in-view caster.
+- `visited` includes roots and ordinary recursive visits. `fallback` means only special visits at depth 11 or higher. `unseen` means traversal was recorded for that interior without a visit to this room. None proves whether light reaches the camera. Keep `all`, `limbo`, `special` and `unknown` separate.
+- Only compare frames with one selection and complete data. Multiple selections retain the last lamp list. A failed read or overflow (128 events or 64 lamps) sets `incomplete=true`. Missing traversal for a lamp's interior yields unknown. Never infer invisibility from missing records.
 
 For DXR, `source/raytracingscene.ixx` retains static instances across frames and updates the candidate set by bounds, distance and LOD. Camera-hidden rooms can still contribute to reflections, indirect lighting and shadow rays. Measure room membership and admitted mesh cost first. Camera visibility alone is insufficient for excluding geometry.

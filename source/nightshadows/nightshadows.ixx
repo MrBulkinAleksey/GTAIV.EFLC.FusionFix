@@ -609,7 +609,8 @@ public:
                 PlayerShadowAllocation::cameraPriority = iniReader.ReadInteger("NIGHTSHADOWS", "CameraAwarePriority", 0) != 0;
                 if (PlayerShadowAllocation::cameraPriority)
                     PlayerShadowAllocation::cameraPriority = PlayerShadowAllocation::InstallCameraCapture();
-                PlayerShadowAllocation::slotTrace.enabled = iniReader.ReadInteger("DEBUG", "NightShadowsSlotLog", 0) != 0;
+                const bool portalLog = iniReader.ReadInteger("DEBUG", "NightShadowsPortalLog", 0) != 0;
+                PlayerShadowAllocation::slotTrace.enabled = portalLog || iniReader.ReadInteger("DEBUG", "NightShadowsSlotLog", 0) != 0;
                 PlayerShadowAllocation::slotTrace.describeOwner = PlayerShadowAllocation::DescribeKeyOwner;
                 PlayerShadowAllocation::CacheLog::enabled = iniReader.ReadInteger("DEBUG", "NightShadowsCacheLog", 0) != 0;
                 if (PlayerShadowAllocation::CacheLog::enabled)
@@ -629,6 +630,8 @@ public:
                     if (!PlayerShadowAllocation::Install(allocationMode == 2))
                         OutputDebugStringW(L"FusionFix experimental shadows: allocation adapter unavailable; original engine selection retained.\n");
                 }
+                if (portalLog)
+                    PlayerShadowAllocation::InteriorPortalTrace::Install(allocationMode);
                 // After the allocation adapter, which checks the selection's bytes this hooks.
                 HeadlightEnhancement::InstallShadowOrigin(
                     std::clamp(iniReader.ReadFloat("HEADLIGHTS", "ShadowBehindLamps", 0.8f), 0.0f, 2.0f),

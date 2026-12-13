@@ -162,6 +162,9 @@ public:
     }
 
     // After the pass's seven are final: who came in, who went out, and a summary.
+    // Selection thread only, valid until the next Begin.
+    const std::vector<Light>& Observations() const noexcept { return lights_; }
+
     void Commit(const std::array<Selected, 7>& selection) {
         bool changed = false;
         for (unsigned slot = 0; slot < 7; ++slot) {
