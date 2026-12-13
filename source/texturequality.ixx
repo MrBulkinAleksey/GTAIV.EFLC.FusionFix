@@ -577,6 +577,16 @@ private:
     // UpscalerLodBias in [TEMPORAL]: with DLAA or FSR the textures' mips go this much further below the render scale's,
     // as AMD and NVIDIA advise: the upscaler resolves the detail over the jittered frames that one frame would alias
     static inline float fUpscalerLodBias = -1.0f;
+    static inline float fWindowSharpness = 0.45f;
+    static inline float windowGradientScale = 1.0f;
+
+    // c189 is private to the glass shaders. Leave the geometry derivatives
+    // intact and scale only the texture gradients of the later emission pass.
+    static void SetWindowFilter(IDirect3DDevice9* device, float gradientScale)
+    {
+        const float filter[] = { fWindowSharpness, gradientScale, 0.25f, 0.045f };
+        device->SetPixelShaderConstantF(189, filter, 1);
+    }
 
     // At startup and on Ctrl+Shift+F10 (IniReload): all of these go to the shaders every frame.
     static void ReadIni(CIniReader& iniReader)
@@ -586,6 +596,7 @@ private:
         fDetailNormal = std::clamp(iniReader.ReadFloat("TEXTURES", "DetailTexturesNormal", 0.5f), 0.0f, 2.0f);
         fSpecularAAStrength = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingStrength", 1.0f), 0.0f, 4.0f);
         fSpecularAAMax = std::clamp(iniReader.ReadFloat("TEXTURES", "SpecularAntiAliasingMax", 0.18f), 0.0f, 1.0f);
+        fWindowSharpness = std::clamp(iniReader.ReadFloat("MISC", "WindowSharpness", 0.45f), 0.0f, 1.0f);
         fUpscalerLodBias = std::clamp(iniReader.ReadFloat("ANTIALIASING", "UpscalerLodBias", -1.0f), -2.0f, 0.0f);
         fGroundHeightBlend = std::clamp(iniReader.ReadFloat("TEXTURES", "GroundHeightBlend", 1.0f), 0.0f, 1.0f);
         fGroundHeightBlendDepth = std::clamp(iniReader.ReadFloat("TEXTURES", "GroundHeightBlendDepth", 0.2f), 0.01f, 1.0f);
@@ -764,6 +775,8 @@ private:
         // and FSR keep through the upscale, and UpscalerLodBias more with them
         const float scaleBias = std::log2(RenderScale::GetScale()) + (RenderScale::IsUpscalerAntialiasing() ? fUpscalerLodBias : 0.0f);
         const float bias = -0.25f * Pref(lodBiasPref) + scaleBias;
+        SetWindowFilter(pDevice, 1.0f);
+        windowGradientScale = 1.0f;
         if (bias < 0.0f)
         {
             for (DWORD i = 0; i < kMaterialStages; ++i)
@@ -772,6 +785,10 @@ private:
                 pDevice->GetSamplerState(i, D3DSAMP_MIPMAPLODBIAS, &savedLodBias[i]);
                 pDevice->SetSamplerState(i, D3DSAMP_MIPMAPLODBIAS, std::bit_cast<DWORD>(bias));
             }
+            // Account for the bias restored on s0 after the G-buffer.
+            const float previous = std::bit_cast<float>(savedLodBias[0]);
+            if (fWindowSharpness > 0.0f && std::isfinite(previous))
+                windowGradientScale = std::exp2(std::clamp(bias - previous, -2.0f, 0.0f));
             bLodBiasSet = true;
         }
 
@@ -904,6 +921,7 @@ private:
         if (!pDevice || !bInGBuffer)
             return;
         bInGBuffer = false;
+        SetWindowFilter(pDevice, windowGradientScale);
 
         if (bLodBiasSet)
         {

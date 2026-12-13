@@ -40,11 +40,26 @@ POSITION = """    // FusionFix window parallax: supply view-space position to un
 # c186 = border colour footprint, tile inset, blur offset, zero
 # c187 = frame probes in UV, contrast floor, contrast ramp
 # c188 = luminance and contact shading strength
+# c189 = detail strength, emission gradient scale, quarter, maximum luma change
 PARALLAX = """    // FusionFix window parallax: projected ray step in the original UV chart
     dsx r10.xyz, v2
     dsy r11.xyz, v2
     dsx r12.xy, v0
     dsy r13.xy, v0
+    mov r29.xy, r12
+    mov r30.xy, r13
+    mov r29.z, c189.x
+    mov r29.w, c189.y
+    if_gt r29.z, c186.w
+      mul r29.xy, r12, c189.y
+      mul r30.xy, r13, c189.y
+      // Match the unshifted frame and the rear layer in the forward pass.
+      if_gt c180.z, r29.w
+        texldd r23, v0, s0, r29, r30
+        mov BASE.xyz, r23
+      endif
+    endif
+    mov r22.w, c186.w
     if_gt c180.x, c180.w
       crs r14.xyz, r10, r11
       dp3 r14.w, r14, r14
@@ -150,17 +165,17 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
           mov r24.y, v0.y
           add r25.x, v0.x, r28.x
           mov r25.y, v0.y
-          texldd r26, r24, s0, r12, r13
-          texldd r27, r25, s0, r12, r13
+          texldd r26, r24, s0, r29, r30
+          texldd r27, r25, s0, r29, r30
           dp3 r24.x, r26, c188
           dp3 r24.y, r27, c188
           min r24.z, r24.x, r24.y
           max r28.z, r24.x, r24.y
           mov r25.x, v0.x
           add r25.y, v0.y, -r28.y
-          texldd r26, r25, s0, r12, r13
+          texldd r26, r25, s0, r29, r30
           add r25.y, v0.y, r28.y
-          texldd r27, r25, s0, r12, r13
+          texldd r27, r25, s0, r29, r30
           dp3 r24.x, r26, c188
           dp3 r24.y, r27, c188
           dp3 r24.w, BASE, c188
@@ -175,7 +190,7 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
           mul_sat r24.z, r24.z, c187.w
           mad r21.w, -r24.z, r21.w, r21.w
         endif
-        texldd r18, r15, s0, r12, r13
+        texldd r18, r15, s0, r29, r30
         if_gt r22.w, c186.w
           // Broad mip footprint and two inset taps for single-mip textures.
           mov r24.xy, c186.xwww
@@ -201,8 +216,45 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
         mul r16.x, r16.x, r16.z
         mad r15.xy, r15, r16.x, v0
         mov r21.zw, c180.z
-        texldd r18, r15, s0, r12, r13
+        texldd r18, r15, s0, r29, r30
       endif
+    else
+      mov r15.xy, v0
+      mov r21.zw, c180.z
+      mov r18, BASE
+    endif
+    // One screen pixel on each side in the same UV chart. Keep the
+    // broad side-wall filter, emissive multiplier and original coverage.
+    add_sat r23.w, c180.z, -r22.w
+    mul r23.w, r23.w, r29.z
+    if_gt r23.w, c186.w
+      add r23.xy, r15, r12
+      add r24.xy, r15, -r12
+      add r25.xy, r15, r13
+      add r26.xy, r15, -r13
+      texldd r10, r23, s0, r29, r30
+      texldd r11, r24, s0, r29, r30
+      texldd r27, r25, s0, r29, r30
+      texldd r28, r26, s0, r29, r30
+      add r10, r10, r11
+      add r27, r27, r28
+      add r10, r10, r27
+      mad r11, -r10, c189.z, r18
+      dp3 r23.x, r11, c188
+      mul r23.x, r23.x, r23.w
+      // Limit halos near blown highlights, dark frames and cutouts.
+      dp3 r23.y, r18, c188
+      add r23.z, c180.z, -r23.y
+      min r23.y, r23.y, r23.z
+      mul r23.y, r23.y, c189.z
+      min r23.y, r23.y, c189.w
+      max r23.x, r23.x, -r23.y
+      min r23.x, r23.x, r23.y
+      mul r23.z, r11_abs.w, c181.w
+      add_sat r23.z, c180.z, -r23.z
+      mad_sat r18.xyz, r23.x, r23.z, r18
+    endif
+    if_gt c180.x, c180.w
       mul r18.xyz, r18, r21.z
       add r18.w, r18.w, -BASE.w
       mul r18.w, r18_abs.w, c181.w
@@ -211,6 +263,8 @@ PARALLAX = """    // FusionFix window parallax: projected ray step in the origin
       // SM3 LRP cannot overwrite its third input. The tile scratch is free here.
       lrp r17.xyz, r18.w, r18, BASE
       mov BASE.xyz, r17
+    else
+      mov BASE.xyz, r18
     endif
 """
 
