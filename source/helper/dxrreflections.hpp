@@ -228,13 +228,13 @@ namespace DxrReflections
                 }
 
                 const float requested = (frame->Flags & Protocol::ReflectionFlags::Budget) ? frame->TargetMs : 0.f;
-                if (requested != target || frame->SceneEpoch != sceneEpoch || !hasHistory)
+                if ((requested > 0) != (target > 0) || frame->SceneEpoch != sceneEpoch || !hasHistory)
                 {
                     if (requested != target || frame->SceneEpoch != sceneEpoch) pressure = 0;
-                    target = requested;
                     budgetSum = 0;
                     budgetSamples = 0;
                 }
+                target = requested;
                 ReadCounters(log);
                 ReadTimings(log);
 
@@ -1161,15 +1161,15 @@ namespace DxrReflections
             const D3D12_RANGE noWrite{ 0, 0 };
             queryReadback->Unmap(0, &noWrite);
             // Measure actual DXR submissions, never generated frames or presentation waits.
-            // Ignore the old in-flight samples after a resize or target change.
-            if (target > 0 && targetAtSubmit[slot] == target && widthAtSubmit[slot] == activeWidth &&
+            // Normalize each sample by its submitted budget so moving targets cannot starve this window.
+            if (target > 0 && targetAtSubmit[slot] > 0 && widthAtSubmit[slot] == activeWidth &&
                 heightAtSubmit[slot] == activeHeight && total > 0 && total < 150)
             {
-                budgetSum += total;
+                budgetSum += total / targetAtSubmit[slot];
                 if (++budgetSamples >= 30)
                 {
-                    const double ratio = budgetSum / (budgetSamples * target);
-                    pressure = std::clamp(pressure + (ratio > 1.08 ? 0.125f : ratio < 0.82 ? -0.125f : 0.f), 0.f, 1.f);
+                    const double ratio = budgetSum / budgetSamples;
+                    pressure = std::clamp(pressure + (ratio > 1.08 ? 0.125f : ratio < 0.92 ? -0.125f : 0.f), 0.f, 1.f);
                     budgetSum = 0;
                     budgetSamples = 0;
                 }

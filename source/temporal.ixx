@@ -2214,6 +2214,7 @@ public:
     static inline bool PublishedRT = false;
     static void ClearRayTracing()
     {
+        RenderScale::RayTargetMs(false);
         if (Upscaler::SetRayTracingFrame)
             Upscaler::SetRayTracingFrame({}, 0.0f);
         if (Upscaler::NotifyRayTracingEvaluated)
@@ -2406,6 +2407,7 @@ public:
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
+            rtInput.TargetMs = RenderScale::RayTargetMs((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Budget) != 0);
             rtInput.EffectPressure = RenderScale::EffectPressure();
             rtInput.FogDensity = rtTargets.FogDensity;
             frame.EnableWater = rtTargets.WaterFlags != 0;

@@ -190,7 +190,6 @@ namespace
     std::atomic<bool> helperUnavailable{ false };
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
-    std::atomic<float> targetMs{ 3.0f };
     std::atomic<bool> profileRays{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
@@ -4828,7 +4827,6 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
-        shared.Frame.TargetMs = targetMs.load();
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
@@ -5156,8 +5154,6 @@ namespace
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
-                    const float ms = reader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 3.0f);
-                    targetMs = std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.0f) : 3.0f;
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, 7));
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,

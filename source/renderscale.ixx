@@ -74,6 +74,8 @@ namespace
     float dynamicLimit = 1.0f, dynamicFloor = 0.7f;
     int targetFps = 0;
     bool adaptiveEffects = false;
+    bool rayTimingRequested = false;
+    float configuredRayMs = 3.f, adaptiveRayMs = 3.f;
     float effectPressure = 0.0f;
     uint64_t resizeAfter = 0;
     double averageMs = 0.0;
@@ -505,7 +507,11 @@ namespace
         dynamicLimit = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionScale", 1.0f), 0.5f, 1.0f);
         dynamicFloor = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionMinimum", 0.7f), 0.5f, dynamicLimit);
         targetFps = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DynamicResolutionTargetFPS", 60), 0, 240);
+        const float ms = iniReader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 0.f);
+        configuredRayMs = ms == 0.f ? 0.f : std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.f) : 3.f;
         fDynamicScale = dynamicLimit;
+        adaptiveRayMs = 3.f;
+        rayTimingRequested = false;
         averageMs = 0;
         effectPressure = 0;
         samples = 0;
@@ -515,7 +521,7 @@ namespace
     // Sample the scene through the upscale, before presentation. Never flush to obtain a timestamp.
     void StartTimer()
     {
-        if ((!bDynamic && !adaptiveEffects) || !targetFps || timerUnsupported || timing) return;
+        if ((!bDynamic && !adaptiveEffects && !rayTimingRequested) || !targetFps || timerUnsupported || timing) return;
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
         timerSlot = (timerSlot + 1) % std::size(timers);
@@ -653,6 +659,8 @@ namespace
         ReleaseRetired();
         for (auto& t : timers) t.Release();
         timerUnsupported = timing = bDynamic = false;
+        adaptiveRayMs = 3.f;
+        rayTimingRequested = false;
         averageMs = 0;
         effectPressure = 0;
         samples = 0;
@@ -727,6 +735,11 @@ export namespace RenderScale
     // are shared at while the frame renders at GetRenderWidth/Height
     bool IsDynamic() { return bActive && bDynamic; }
     float EffectPressure() { return effectPressure; }
+    float RayTargetMs(bool enabled)
+    {
+        rayTimingRequested = enabled && !configuredRayMs && targetFps && !timerUnsupported;
+        return rayTimingRequested ? adaptiveRayMs : configuredRayMs > 0.f ? configuredRayMs : 3.f;
+    }
     uint32_t GetMaxRenderWidth() { return bActive ? MaxRenderWidth : 0; }
     uint32_t GetMaxRenderHeight() { return bActive ? MaxRenderHeight : 0; }
 
@@ -745,7 +758,9 @@ export namespace RenderScale
         static auto adaptive = FusionFixSettings.GetRef("PREF_EFFECT_BUDGET");
         adaptiveEffects = adaptive && adaptive->get() && targetFps && !timerUnsupported;
         if (!adaptiveEffects) effectPressure = 0;
-        if (!bActive && !adaptiveEffects) { samples = 0; return; }
+        const bool adjustRays = rayTimingRequested && !timerUnsupported;
+        if (!adjustRays) adaptiveRayMs = 3.f;
+        if (!bActive && !adaptiveEffects && !adjustRays) { samples = 0; return; }
         static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
         if (GetTickCount64() < resizeAfter) return;
         if (retiredFence && retiredFence->GetData(nullptr, 0, 0) == S_OK) ReleaseRetired();
@@ -753,11 +768,21 @@ export namespace RenderScale
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
         bDynamic = bActive && fsr && dynamicPref && dynamicPref->get() != 0;
-        if (!bDynamic && !adaptiveEffects) samples = 0;
+        if (!bDynamic && !adaptiveEffects && !adjustRays) samples = 0;
         if (targetFps && samples >= 30)
         {
             // Spend effect quality first. Restore resolution before increasing ray counts.
             const double ratio = averageMs * targetFps / 1000.0;
+            // Use the scene GPU interval, including upscale and interop. Leave
+            // headroom for the rest of the frame and restore resolution first.
+            if (adjustRays)
+            {
+                const float ceiling = (std::max)(3.f, 850.f / targetFps);
+                if (ratio > 1.0)
+                    adaptiveRayMs = (std::max)(3.f, adaptiveRayMs - 2.f);
+                else if (ratio < 0.90 && !effectPressure && (!bDynamic || fDynamicScale >= dynamicLimit))
+                    adaptiveRayMs = (std::min)(ceiling, adaptiveRayMs + 1.f);
+            }
             const bool over = ratio > 1.08, spare = ratio < 0.82;
             if (adaptiveEffects && over && effectPressure < 1.0f)
                 effectPressure += 0.25f;
