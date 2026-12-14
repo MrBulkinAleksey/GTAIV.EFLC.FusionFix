@@ -1949,18 +1949,23 @@ private:
         // Only the main scene's water gets reflections, once a frame.
         // Nor while the last answer of RenderSkip's water query (WaterReflectionWhenSeen, a frame or few old) saw no
         // water: the game draws it whenever it is near, behind the houses too, and the copies and the pass over the
-        // whole screen took 1-1.5 ms on an iGPU in a street with no water in sight. With no answer known it runs.
+        // whole screen took 1-1.5 ms on an iGPU in a street with no water in sight.
         const bool rtWater = TemporalAA::UsesRayTracingBridge() && R.RTWaterFlags();
         const bool mainScene = !bDeviceLost && ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
-                               !R.bWaterDoneThisFrame && RenderSkip::WaterPixelsSeen() != 0 && RenderTargetIsScreenSized();
+                               !R.bWaterDoneThisFrame &&
+                               (rtWater ? RenderSkip::ShouldCaptureWater() : RenderSkip::WaterPixelsSeen() != 0) &&
+                               RenderTargetIsScreenSized();
         R.bWaterMaskCaptured = mainScene && CopyRenderTargetToWaterMask(0);
         ProfilerMark(pProfileDevice, kProfWaterGame, true);
         // The water seen, for WaterReflectionWhenSeen: the game's own draws alone
+        const uint32_t beforeWater = RenderSkip::DrawCount();
         RenderSkip::BeginWaterQuery();
         shWaterRender.unsafe_ccall<void>(a1);
         RenderSkip::EndWaterQuery();
         ProfilerMark(pProfileDevice, kProfWaterGame, false);
-        if (mainScene)
+        // Visibility can lag a camera cut. If this call submitted no draws,
+        // skip the second copy and leave a later water call eligible.
+        if (mainScene && (!rtWater || !beforeWater || RenderSkip::DrawCount() != beforeWater))
         {
             auto pDevice = rage::grcDevice::GetD3DDevice();
             ProfilerMark(pDevice, kProfWater, true);

@@ -209,7 +209,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // triangle rays, lit triangle proposals, bounds rays and lit bounds proposals.
 // Fresh GI paths, compatible candidates and verified reuse.
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
-#define WORK_LIST_HEADER 36
+// The final counter counts occupied water tiles even without profiling.
+#define WATER_TILE_COUNT 36
+#define WORK_LIST_HEADER 37
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -2230,6 +2232,10 @@ void TileArgs()
     dispatchArgs[0] = min(count, 256u);
     dispatchArgs[1] = (count + 255u) / 256u;
     dispatchArgs[2] = 1u;
+    const uint wet = workList[WATER_TILE_COUNT];
+    dispatchArgs[3] = min(wet, 256u);
+    dispatchArgs[4] = (wet + 255u) / 256u;
+    dispatchArgs[5] = 1u;
 }
 
 bool RemapTile(inout uint3 id)
@@ -4187,15 +4193,60 @@ float ShoreFoam(float3 relativePos, float2 slope, float dist)
     return 0.78 * band * smoothstep(0.16,0.72,bubbles + band * 0.24) * (1.0 - smoothstep(22.0,42.0,dist));
 }
 
+// Water tiles follow the two full-resolution reflection lists.
+uint WaterTileBase()
+{
+    const uint2 grid = (renderSize + 7u) / 8u;
+    return WORK_LIST_HEADER + 2u * grid.x * grid.y;
+}
+
+bool WaterSample(float4 g)
+{
+    const float reach = min(maxRayDistance, 160.0) * (1.0 - 0.45 * budgetPressure);
+    return g.z > 0.0 && g.z < reach && all(isfinite(g));
+}
+
+[numthreads(8,8,1)]
+void ClassifyWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (lane == 0u) occupied = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    const bool inside = all(id.xy * 2u < renderSize);
+    const bool wet = inside && WaterSample(waterGuide[LightingPixel(id.xy)]);
+    if (WaveActiveAnyTrue(wet) && WaveIsFirstLane()) InterlockedOr(occupied, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (occupied)
+    {
+        if (lane == 0u)
+        {
+            uint index;
+            InterlockedAdd(workList[WATER_TILE_COUNT], 1u, index);
+            workList[WaterTileBase() + index] = group.x | (group.y << 16);
+        }
+    }
+    else if (inside && waterFlags)
+    {
+        // Resolve and the next history lookup both reject zero depth.
+        waterDelta[id.xy] = 0.0;
+    }
+}
+
 [numthreads(8,8,1)]
 void TraceWater(uint3 id : SV_DispatchThreadID)
 {
+    if (waterHistory & 2u)
+    {
+        const uint index = (id.y >> 3) * 256u + (id.x >> 3);
+        if (index >= workList[WATER_TILE_COUNT]) return;
+        const uint tile = workList[WaterTileBase() + index];
+        id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
+    }
     if (any(id.xy * 2u >= renderSize)) return;
     waterDelta[id.xy] = 0.0;
     waterNormals[id.xy] = 0u;
     const uint2 pixel = LightingPixel(id.xy);
     const float4 g = waterGuide[pixel];
-    if (g.z <= 0.0 || !all(isfinite(g))) return;
+    if (!WaterSample(g)) return;
     const float3 relativePos = WaterRelative(pixel,g.z);
     const float dist = length(relativePos);
     const float reach = min(maxRayDistance, 160.0) * (1.0 - 0.45 * budgetPressure);
@@ -4327,7 +4378,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     const uint stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
         (kind << 28u) | (moving ? 0x80000000u : 0u);
     waterNormals[id.xy] = stamp;
-    if (waterHistory && (flags & FlagHistoryValid) && !moving)
+    if ((waterHistory & 1u) && (flags & FlagHistoryValid) && !moving)
     {
         // Project the virtual object for reflection-dominated pixels. Keep
         // receiver depth for validation, as the target stores water depth.

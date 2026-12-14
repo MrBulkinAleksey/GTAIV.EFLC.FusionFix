@@ -83,6 +83,7 @@ export namespace RenderSkip
     void EndWaterQuery();
     // The water's pixels seen by the latest query answered (a frame or few old), -1 while none is known
     int64_t WaterPixelsSeen();
+    bool ShouldCaptureWater();
     // Render thread: called before each device draw that is not dropped (carmirrors.ixx's frame capture); set once at init
     void (*pDrawObserver)(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives) = nullptr;
     void (*pBufferedSpriteObserver)(IDirect3DDevice9*, INT, UINT, UINT, UINT) = nullptr;
@@ -161,6 +162,7 @@ namespace RenderSkip
     int waterSlot = 0;
     bool bWaterQueryOpen = false;
     bool bWaterQueriesFailed = false;
+    uint32_t firstWaterCaptureQuery = ~0u;
     uint32_t waterAnswerFrame = ~0u;    // the scene frame of the latest query answered
     uint64_t waterAnswerPixels = 0;
     uint32_t waterDecided = ~0u;
@@ -183,7 +185,7 @@ namespace RenderSkip
             w = {};
         }
         bWaterQueryOpen = false;
-        waterAnswerFrame = ~0u;
+        firstWaterCaptureQuery = waterAnswerFrame = ~0u;
     }
 
     // A device reset gives the queries back on the render thread, which uses them: the game resets on the main thread
@@ -1300,6 +1302,24 @@ namespace RenderSkip
         w.queries[w.issued++]->Issue(D3DISSUE_END);
         w.pending = true;
         nWaterQueries++;
+    }
+
+    bool ShouldCaptureWater()
+    {
+        DropStaleWaterQueries();
+        if (!bWaterReflectionWhenSeen || bWaterQueriesFailed || !bLockHooked) return true;
+        const uint32_t frame = TemporalAA::SceneFrame;
+        if (waterQueries[waterSlot].frame != frame) PollWaterQueries();
+        const auto seen = WaterPixelsSeen();
+        if (seen >= 0)
+        {
+            firstWaterCaptureQuery = ~0u;
+            return seen > 0;
+        }
+        // Keep drawing native water while the first query is in flight.
+        // Fall back to the mask if the driver never supplies a result.
+        if (firstWaterCaptureQuery == ~0u) firstWaterCaptureQuery = frame;
+        return frame - firstWaterCaptureQuery >= WaterAnswerMaxAge;
     }
 
     int64_t WaterPixelsSeen()

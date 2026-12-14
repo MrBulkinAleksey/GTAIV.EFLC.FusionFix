@@ -24,6 +24,7 @@
 #include "dxr_TraceGlass.h"
 #include "dxr_UpdateProbes.h"
 #include "dxr_IntegrateFog.h"
+#include "dxr_ClassifyWater.h"
 #include "dxr_TraceWater.h"
 #include "dxr_TraceLighting.h"
 #include "dxr_ResolveLighting.h"
@@ -145,6 +146,9 @@ namespace DxrReflections
             psoProbes.Reset();
             psoFog.Reset();
             psoWater.Reset();
+            classifyWater.Reset();
+            waterTilesFailed = waterDetected = false;
+            std::fill_n(waterProbeReady, FrameSlots, false);
             psoResolve.Reset();
             lightingFailed = false;
             rootSig.Reset();
@@ -265,7 +269,25 @@ namespace DxrReflections
                 const bool traceGlass = glass && psoGlass && glassHitDistance;
                 namespace F = Protocol::ReflectionFlags;
                 bool traceWater = water && frame->Water && !waterFailed && !lightingFailed;
-                bool lighting = !lightingFailed && (traceWater || (frame->Flags & F::Lighting));
+                bool waterTiles = traceWater && workList && !waterTilesFailed;
+                if (waterTiles)
+                {
+                    try
+                    {
+                        if (!Pipeline(classifyWater, log, "ClassifyWater", DxrClassifyWaterShader))
+                            waterTiles = traceWater = false;
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        waterTilesFailed = true;
+                        waterTiles = false;
+                        log("DXR water using direct dispatch: %s", ex.what());
+                    }
+                }
+                // During discovery the classifier only reads the guide. Never
+                // wait for its result or allocate history for an empty mask.
+                const bool detectWater = waterTiles && counters && !waterDetected && !psoWater;
+                bool lighting = !lightingFailed && ((traceWater && !detectWater) || (frame->Flags & F::Lighting));
                 const bool wantsSurface = (frame->Flags & (F::Lighting & ~F::Fog)) != 0;
                 if (lighting)
                 {
@@ -282,6 +304,7 @@ namespace DxrReflections
                         log("DXR lighting disabled: %s", ex.what());
                     }
                 }
+                if (detectWater) traceWater = false;
                 if (traceWater)
                 {
                     try { traceWater = Pipeline(psoWater, log, "TraceWater", DxrTraceWaterShader); }
@@ -390,6 +413,8 @@ namespace DxrReflections
                     alignment += cb.worldToClip[3][k] * waterForward[k];
                 }
                 cb.waterHistory = cb.waterFlags && lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f;
+                const bool tiledWater = cb.waterFlags && waterTiles;
+                if (tiledWater) cb.waterHistory |= 2u;
                 cb.waterIntensity = frame->WaterIntensity;
                 cb.waterTime = float(frame->WaterTimeMs % 1000000u) * 0.001f;
                 cb.parity = parity;
@@ -542,7 +567,7 @@ namespace DxrReflections
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
                 if (cb.waterFlags)
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
-                        !cb.waterHistory || !(cb.flags & F::HistoryValid), frame->Fx);
+                        !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
@@ -753,17 +778,25 @@ namespace DxrReflections
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 0);
 
-                if (tiled || profile)
+                if (tiled || profile || tiledWater || detectWater)
                 {
-                    UavBarrier(cmd, workList.Get());
+                    UavBarrier(cmd, tiledWater ? nullptr : workList.Get());
                     cmd->SetPipelineState(resetTiles.Get());
                     cmd->Dispatch(1, 1, 1);
                     UavBarrier(cmd, workList.Get());
+                }
+                if (tiledWater || detectWater)
+                {
+                    cmd->SetPipelineState(classifyWater.Get());
+                    cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                 }
                 if (tiled)
                 {
                     cmd->SetPipelineState(classify.Get());
                     cmd->Dispatch(gx, gy, 1);
+                }
+                if (tiled || tiledWater)
+                {
                     UavBarrier(cmd, nullptr);
                     cmd->SetPipelineState(tileArgs.Get());
                     cmd->Dispatch(1, 1, 1);
@@ -792,7 +825,7 @@ namespace DxrReflections
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 3);
 
                 dispatch(psoFilter.Get(), output);
-                if (tiled) BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
+                if (tiled && !tiledWater) BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 4);
 
@@ -834,7 +867,12 @@ namespace DxrReflections
                     if (traceWater)
                     {
                         cmd->SetPipelineState(psoWater.Get());
-                        cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+                        if (tiledWater)
+                        {
+                            cmd->ExecuteIndirect(indirect.Get(), 1, dispatchArgs.Get(), sizeof(D3D12_DISPATCH_ARGUMENTS), nullptr, 0);
+                            BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
+                        }
+                        else cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                         UavBarrier(cmd, nullptr);
                     }
                     if (queryHeap)
@@ -871,12 +909,13 @@ namespace DxrReflections
                     timingLighting[slot] = lighting;
                 }
 
-                if (profile)
+                if (profile || detectWater)
                 {
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, false);
                     cmd->CopyBufferRegion(counters.Get(), slot * EventBytes, workList.Get(), 0, EventBytes);
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, true);
-                    counterReady[slot] = true;
+                    counterReady[slot] = profile;
+                    waterProbeReady[slot] = detectWater;
                 }
                 previousGlass = traceGlass;
                 wroteMotion = reflections;
@@ -938,7 +977,7 @@ namespace DxrReflections
         LightHistory lightHistory;
         NeeCache nee;
         Ripples ripples;
-        static constexpr UINT EventCount = 36; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 37; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         uint64_t events[EventCount]{};
         uint32_t profiles = 0;
@@ -972,7 +1011,9 @@ namespace DxrReflections
         bool giFailed = false, lastGi = false;
         ComPtr<ID3D12Resource> probes, froxels, reservoirs, previousReservoirs;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog;
-        ComPtr<ID3D12PipelineState> psoWater;
+        ComPtr<ID3D12PipelineState> psoWater, classifyWater;
+        bool waterProbeReady[FrameSlots]{};
+        bool waterTilesFailed = false, waterDetected = false;
         ComPtr<ID3D12Resource> waterDelta, previousWater, waterNormals, previousWaterNormals;
         bool waterFailed = false;
         uint32_t lastWater = 0;
@@ -1096,17 +1137,28 @@ namespace DxrReflections
 
         void ReadCounters(LogFunction log)
         {
-            if (!counterReady[slot]) return;
-            counterReady[slot] = false;
+            const bool probe = waterProbeReady[slot], profile = counterReady[slot];
+            if (!profile && !probe) return;
+            waterProbeReady[slot] = counterReady[slot] = false;
             const size_t offset = slot * EventBytes;
             D3D12_RANGE range{ offset, offset + EventBytes };
             void* data{};
-            if (FAILED(counters->Map(0, &range, &data))) return;
+            if (FAILED(counters->Map(0, &range, &data)))
+            {
+                if (probe) waterDetected = true; // direct warmup if readback is unavailable
+                return;
+            }
             const auto* words = static_cast<const uint32_t*>(data) + slot * EventCount;
-            for (UINT i = 0; i < EventCount; ++i) events[i] += words[i];
+            if (probe && !waterDetected && words[EventCount - 1])
+            {
+                waterDetected = true;
+                log("DXR water detected in %u tiles", words[EventCount - 1]);
+            }
+            if (profile)
+                for (UINT i = 0; i < EventCount; ++i) events[i] += words[i];
             const D3D12_RANGE none{};
             counters->Unmap(0, &none);
-            if (++profiles < 300) return;
+            if (!profile || ++profiles < 300) return;
             log("DXR per frame: %llu compacted tiles, %llu receivers, %.1f%% covered by SSR, rays %llu primary, "
                 "%llu glass visibility, %llu glass reflection, %llu diffuse/AO, %llu shadows, %llu emissive, %.1f%% cache hits (%llu probes)",
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
@@ -1128,9 +1180,9 @@ namespace DxrReflections
                 log("DXR sign sampling per frame: %llu triangle rays (%llu lit), %llu bounds rays (%llu lit), %llu visibility queries, %llu avoided",
                     events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles,
                     events[32]/profiles, (events[20] + events[22] - events[32])/profiles);
-            if (events[11])
-                log("DXR water per frame: %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
-                    events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
+            if (events[11] || events[EventCount - 1])
+                log("DXR water per frame: %.1f occupied tiles, %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
+                    double(events[EventCount - 1])/profiles, events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
             std::fill_n(events, EventCount, 0ull);
             profiles = 0;
         }
@@ -1398,8 +1450,9 @@ namespace DxrReflections
             {
                 try
                 {
-                    workList = MakeBuffer(4 * (EventCount + 2 * ((w + 7) / 8) * ((h + 7) / 8)));
-                    dispatchArgs = MakeBuffer(sizeof(D3D12_DISPATCH_ARGUMENTS));
+                    const UINT waterTiles = ((w + 15) / 16) * ((h + 15) / 16);
+                    workList = MakeBuffer(4 * (EventCount + 2 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
+                    dispatchArgs = MakeBuffer(2 * sizeof(D3D12_DISPATCH_ARGUMENTS));
                 }
                 catch (const std::exception&)
                 {
