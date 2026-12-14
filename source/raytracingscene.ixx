@@ -69,6 +69,16 @@ namespace
 
     using BoneMask = std::bitset<192>;
 
+    struct SignMaterial
+    {
+        uintptr_t shader = 0, params = 0;
+        uint8_t u = 0xff, v = 0xff, gain = 0xff;
+        bool Bound() const
+        {
+            return shader && params && u < 32 && v < 32 && gain < 32;
+        }
+    };
+
     struct Mesh
     {
         uint64_t id = 0;
@@ -100,6 +110,7 @@ namespace
         bool signalDisc = false;
         uint32_t additiveBlend = 0;
         float emissiveMultiplier = 1.0f;
+        SignMaterial signMaterial;
         std::array<float, 3> signalAxis{}; // local X of a traffic head in model space
         bool IsSignal() const { return emissiveOnly && signalAxis != std::array<float, 3>{}; }
     };
@@ -122,6 +133,7 @@ namespace
         uint32_t surfaceOverride = 0;
         bool detailedTexture = false;
         bool closeTexture = false;
+        uint16_t signTrack = 0;
         uint16_t modelIndex = UINT16_MAX; // CPU only, for the material inspector
 
         Vector WorldVertex(uint32_t index) const
@@ -137,7 +149,7 @@ namespace
 
         bool operator==(const Instance& other) const
         {
-            return owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
+            return signTrack == other.signTrack && owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
                 surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
                 detailedTexture == other.detailedTexture && closeTexture == other.closeTexture &&
@@ -166,6 +178,8 @@ namespace
         bool operator==(const VehicleDimmers&) const = default;
     };
 
+    using SignUV = std::array<float, 6>;
+
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
@@ -178,6 +192,7 @@ namespace
         }
         std::vector<Instance> instances;
         std::vector<VehicleDimmers> dimmers;
+        std::vector<SignUV> signUV;
         uint64_t geometrySerial = 0;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
@@ -347,6 +362,12 @@ namespace
     // Pointer to g_DwdStore (CPool<pgDictionary<rmcDrawable>*>**), resolved at init from RenderPed.
     uintptr_t pDwdStoreGlobal = 0;
 
+    struct SignTrack
+    {
+        uintptr_t entity, controller, shader;
+        uint16_t model, slot;
+    };
+
     struct BuildingPart
     {
         Instance instance;
@@ -359,6 +380,7 @@ namespace
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
         std::vector<BuildingPart> movingParts;
+        std::vector<SignTrack> signTracks;
         std::shared_ptr<const std::vector<Instance>> filtered;
         std::shared_ptr<const WindowList> windows;
         std::unordered_set<uintptr_t> replacements;
@@ -437,6 +459,8 @@ namespace
     {
         SignKey key;
         uintptr_t parameter;
+        SignMaterial material;
+        uint16_t track;
     };
     struct SignSample
     {
@@ -479,6 +503,7 @@ namespace
         std::shared_ptr<const Snapshot> sent;
         std::vector<uint32_t> dynamicSlots;
         std::vector<SignBinding> signs;
+        std::array<uintptr_t, Protocol::MaxEmissiveDraws> signTextures{};
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
         uint64_t fastPackets = 0, fullPackets = 0;
         std::unordered_set<uint64_t> resident;
@@ -499,6 +524,7 @@ namespace
             sent.reset();
             dynamicSlots.clear();
             signs.clear();
+            signTextures.fill(0);
             windowSlots.clear();
             signSamples.clear();
             resident.clear();
@@ -1804,15 +1830,23 @@ namespace
             const auto hashes = Read<uintptr_t>(source.shader + 0x34);
             const auto params = Read<uintptr_t>(source.shader + 0x14);
             const auto count = Read<uint8_t>(source.shader + 0x1c);
+            auto& sign = mesh->signMaterial;
+            sign.shader = source.shader;
+            sign.params = params;
             for (uint8_t i = 0; hashes && params && i < count && i < 32; ++i)
-                if (Read<uint32_t>(hashes + size_t(i) * 4) == emissiveMultiplierHash)
+            {
+                const auto hash = Read<uint32_t>(hashes + size_t(i) * 4);
+                if (hash == 0xd79bfc1eu) sign.u = i; // globalAnimUV0
+                if (hash == 0xba54c190u) sign.v = i; // globalAnimUV1
+                if (hash == emissiveMultiplierHash)
                 {
+                    sign.gain = i;
                     float value{};
                     if (Copy(&value, Read<uintptr_t>(params + size_t(i) * 4), sizeof(value)) &&
                         std::isfinite(value) && value >= 0.0f && value <= 255.0f)
                         mesh->emissiveMultiplier = value;
-                    break;
                 }
+            }
         }
         if (source.trafficSignal && EffectNamed(source.shader, "gta_normal_spec_reflect_emissive", true))
         {
@@ -2993,6 +3027,82 @@ namespace
         return base;
     }
 
+    // A UV controller belongs to a placement. Several signs sharing the same
+    // shader can have different clip clocks. Resolve the matching 64-byte
+    // channel while collecting static geometry, before the render thread
+    // overwrites the shared shader parameters with another placement.
+    uint16_t BindSignTrack(uintptr_t entity, uint16_t model, uintptr_t shader)
+    {
+        auto& tracks = staticCache.signTracks;
+        const auto base = SceneCEBase();
+        if (!base || tracks.size() >= Protocol::MaxEmissiveDraws) return 0;
+        const auto handler = Read<uintptr_t>(entity + 0x34);
+        const auto controller = handler ? Read<uintptr_t>(handler + 4) : 0;
+        if (!controller || Read<uintptr_t>(controller) != base + 0xaf9b54) return 0;
+        const auto count = Read<uint16_t>(controller + 8);
+        if (!count || count > 256 || Read<uint16_t>(controller + 4) < 16 + 64 * count) return 0;
+        for (uint16_t i = 0; i < count; ++i)
+        {
+            const auto channel = controller + 16 + 64 * i;
+            if (Read<uintptr_t>(channel + 48) != shader || !Read<uintptr_t>(channel + 4)) continue;
+            const auto existing = std::ranges::find_if(tracks, [&](const SignTrack& t) {
+                return t.entity == entity && t.shader == shader;
+            });
+            if (existing != tracks.end()) return uint16_t(1 + (existing - tracks.begin()));
+            tracks.push_back({entity, controller, shader, model, i});
+            return uint16_t(tracks.size());
+        }
+        return 0;
+    }
+
+    // CE's UV evaluator only writes the controller's clock and two rows.
+    // Evaluate a one-channel copy on the game thread. No draw or mutation
+    // of the native material is needed for an offscreen reflection.
+    bool SampleSignTrack(const SignTrack& track, SignUV& uv)
+    {
+        const auto base = SceneCEBase();
+        const auto handler = Read<uintptr_t>(track.entity + 0x34);
+        const auto controller = track.controller;
+        if (!base || !handler || Read<uint16_t>(track.entity + 0x2e) != track.model ||
+            Read<uintptr_t>(handler + 4) != controller || Read<uintptr_t>(controller) != base + 0xaf9b54 ||
+            Read<uint16_t>(controller + 8) <= track.slot ||
+            Read<uintptr_t>(base + 0xaf9b54 + 12) != base + 0x9cedb0) return false;
+        struct alignas(16) Channel
+        {
+            uint32_t vtable, size, count, dictionary;
+            uint32_t start, clip, uTrack, vTrack;
+            float u[4], v[4];
+            uint32_t shader, uSlot, vSlot, pad;
+        } item{};
+        static_assert(sizeof(Channel) == 80);
+        if (!Copy(&item, controller, 16) ||
+            !Copy(&item.start, controller + 16 + 64 * track.slot, 64) || item.shader != track.shader ||
+            !item.clip || (!item.uTrack && !item.vTrack)) return false;
+        const float duration = Read<float>(item.clip + 12);
+        if (!(duration > 0.f && duration <= 3600.f)) return false;
+        item.count = 1;
+        item.size = sizeof(item);
+        // CE resets after the last key. A culled controller can be many
+        // cycles behind. Advance only the copy, using the same game clock.
+        const auto now = Read<uint32_t>(base + 0xd735b4);
+        const float keys = duration * 30.f + 1.f;
+        const auto period = uint32_t(std::ceil(duration * 1000.f * (std::floor(keys) + 1.f) / keys));
+        if (period && now > item.start) item.start += ((now - item.start) / period) * period;
+        __try
+        {
+            using Evaluate = void (__thiscall*)(void*, uintptr_t);
+            reinterpret_cast<Evaluate>(base + 0x9cedb0)(&item, track.entity);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!(std::abs(item.u[i]) <= 65536.f && std::abs(item.v[i]) <= 65536.f)) return false;
+            uv[i] = item.u[i];
+            uv[3+i] = item.v[i];
+        }
+        return true;
+    }
+
     // CE 0xAF9050 selects the longer cycle by the pole position. 0xD21040 classifies
     // the head's world X axis by heading (60..150 or 240..330 degrees).
     uint32_t SignalGroup(const Instance& instance)
@@ -4139,6 +4249,7 @@ namespace
             }
             staticCache.instances.clear();
             staticCache.movingParts.clear();
+            staticCache.signTracks.clear();
             staticCache.storefronts.clear();
             staticCache.instances.reserve(staticCandidates.size() * 2);
             uint32_t omittedLod = 0;
@@ -4177,6 +4288,8 @@ namespace
                             instance.surfaceOverride = group->second.transition;
                     }
                     instance.surfaceOverride |= candidate.surface;
+                    if (!isDummy && mesh->emissive && mesh->signMaterial.Bound() && !mesh->IsSignal())
+                        instance.signTrack = BindSignTrack(candidate.entity, candidate.model, mesh->signMaterial.shader);
                     instance.sourceEntity = isDummy ? candidate.entity : 0;
                     instance.flags = candidate.flags;
                     instance.colorRgb8 = 0;
@@ -4213,6 +4326,10 @@ namespace
 
         auto snapshot = std::make_shared<Snapshot>();
         snapshot->sceneEpoch = sceneEpoch;
+        snapshot->signUV.resize(staticCache.signTracks.size());
+        for (size_t j = 0; j < staticCache.signTracks.size(); ++j)
+            if (!SampleSignTrack(staticCache.signTracks[j], snapshot->signUV[j]))
+                snapshot->signUV[j] = {};
         snapshot->includeBuildings = includeBuildings;
         const bool readDimmers = SceneCEBase() != 0;
         if (readDimmers) snapshot->dimmers.reserve(stats.vehicles);
@@ -4501,7 +4618,7 @@ namespace
         const bool geometryChanged = !previous || previous->sceneEpoch != snapshot->sceneEpoch ||
             previous->includeBuildings != snapshot->includeBuildings || previous->world != snapshot->world ||
             previous->worldCount != snapshot->worldCount || previous->instances != snapshot->instances;
-        if (geometryChanged || previous->dimmers != snapshot->dimmers)
+        if (geometryChanged || previous->dimmers != snapshot->dimmers || previous->signUV != snapshot->signUV)
         {
             // A switch changes frame constants only. Retain the geometry revision
             // even across multiple channel updates between two render frames.
@@ -4562,15 +4679,41 @@ namespace
             sample.ambiguous = true;
     }
 
-    // A material can also replace s0 instead of scrolling an atlas. Follow a changed
-    // reference only when a live draw confirms the new texture at this exact placement.
-    uintptr_t SignTexture(SignKey key, uintptr_t parameter)
+    // Animated map materials keep advancing outside the camera. Read the
+    // parameter slots again, since the game can change their backing storage.
+    bool LiveSignMaterial(const SignMaterial& m, uintptr_t sampler)
+    {
+        return m.Bound() && sampler >= m.params && (sampler - m.params) / sizeof(uintptr_t) < 32 &&
+            Read<uintptr_t>(m.shader + 0x14) == m.params;
+    }
+
+    bool ReadSignDraw(const SignBinding& sign, Protocol::EmissiveDraw& out)
+    {
+        const auto& m = sign.material;
+        if (!LiveSignMaterial(m, sign.parameter)) return false;
+        const auto texture = ResolveGrcTexture(Read<uintptr_t>(sign.parameter));
+        if (!texture || Read<uintptr_t>(texture + 0x18) != sign.key.texture) return false;
+        auto value = [&](uint8_t slot) { return Read<uintptr_t>(m.params + slot * sizeof(uintptr_t)); };
+        Protocol::EmissiveDraw draw{};
+        if (!Copy(draw.U, value(m.u), sizeof(draw.U)) || !Copy(draw.V, value(m.v), sizeof(draw.V)) ||
+            !Copy(&draw.Strength, value(m.gain), sizeof(draw.Strength)) ||
+            !(draw.Strength >= 0.f && draw.Strength <= 255.f)) return false;
+        for (int i = 0; i < 3; ++i)
+            if (!(std::abs(draw.U[i]) <= 65536.f && std::abs(draw.V[i]) <= 65536.f)) return false;
+        draw.Active = 1.f;
+        out = draw;
+        return true;
+    }
+
+    // Follow a sampler swap on a bound material even before its next camera draw.
+    uintptr_t SignTexture(SignKey key, uintptr_t parameter, const SignMaterial& material)
     {
         if (!parameter) return 0;
         const auto texture = ResolveGrcTexture(Read<uintptr_t>(parameter));
         if (!texture) return 0;
         const auto d3d = Read<uintptr_t>(texture + 0x18);
         if (!d3d || d3d == key.texture) return 0;
+        if (LiveSignMaterial(material, parameter)) return texture;
         key.texture = d3d;
         const auto it = link.signSamples.find(key);
         return it != link.signSamples.end() && !it->second.ambiguous &&
@@ -4839,16 +4982,42 @@ namespace
         const auto windows = PublishWindows(shared.Frame, snapshot, publishedPanes);
         BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr, publishedPanes);
         const auto frame = FrameHistory::Frame();
-        unsigned matched = 0, transformed = 0, changed = 0;
+        unsigned matched = 0, transformed = 0, changed = 0, offscreenTracks = 0;
         for (size_t j = 0; j < link.signs.size(); ++j)
         {
             auto& out = shared.Emission[j];
+            const auto previous = out;
             out = {};
-            const auto it = link.signSamples.find(link.signs[j].key);
-            if (it == link.signSamples.end() || it->second.ambiguous || frame - it->second.frame > 180u) continue;
-            out = it->second.draw;
+            const auto& sign = link.signs[j];
+            const auto it = link.signSamples.find(sign.key);
+            const bool captured = it != link.signSamples.end() && !it->second.ambiguous;
+            const bool visible = captured && it->second.frame == frame;
+            // Keep the exact visible draw. Offscreen, publish current UVs and
+            // gain even on motion-only frames. The helper compares both rows.
+            if (visible)
+                out = it->second.draw;
+            else if (!ReadSignDraw(sign, out))
+            {
+                if (!captured || frame - it->second.frame > 180u) continue;
+                out = it->second.draw;
+            }
+            if (!visible && snapshot && sign.track && sign.track <= snapshot->signUV.size())
+            {
+                const auto& uv = snapshot->signUV[sign.track - 1];
+                if (uv != SignUV{})
+                {
+                    ++offscreenTracks;
+                    std::copy_n(uv.begin(), 3, out.U);
+                    std::copy_n(uv.begin() + 3, 3, out.V);
+                }
+            }
             ++matched;
-            if (it->second.changed && frame - it->second.changed <= 2u)
+            // Sampler animation can replace the image without changing either UV row.
+            auto& texture = link.signTextures[j];
+            const bool swapped = texture && texture != sign.key.texture;
+            texture = sign.key.texture;
+            if (swapped || (captured && it->second.changed && frame - it->second.changed <= 2u) ||
+                std::memcmp(&previous, &out, offsetof(Protocol::EmissiveDraw, Active)) != 0)
             {
                 out.Active = 2.f;
                 ++changed;
@@ -4861,7 +5030,8 @@ namespace
         {
             std::erase_if(link.signSamples, [frame](const auto& pair) { return frame - pair.second.frame > 180u; });
             if (debugSceneLog)
-                FusionLog::Write("RayTracing", "Signs", "%u of %zu matched, %u with UV transforms, %u changing, %u window emitters\n", matched, link.signs.size(), transformed, changed, windows);
+                FusionLog::Write("RayTracing", "Signs", "%u of %zu matched, %u with UV transforms, %u changing, %u offscreen tracks, %u window emitters\n",
+                    matched, link.signs.size(), transformed, changed, offscreenTracks, windows);
             lastSweep = frame;
         }
     }
@@ -5003,7 +5173,47 @@ namespace
         uint32_t frame{}, nextRun{}, previousCount{};
         uintptr_t board{};
     };
-    thread_local TickerCapture tickers;
+    thread_local TickerCapture tickers, reflectedTickers;
+    thread_local bool reflectionOnlyBoard = false;
+
+    // CE tests the board sphere before generating the current glyphs. Let
+    // nearby rejected boards run through the native text formatter for DXR.
+    void SelectReflectedTicker(SafetyHookContext& regs) noexcept
+    {
+        reflectionOnlyBoard = false;
+        if (regs.eax || !reflectionsEnabled.load(std::memory_order_relaxed)) return;
+        const fusionfix::shadows::FloatingPointState fp;
+        float origin[3];
+        if (!Copy(origin, regs.edi + 0x30, sizeof(origin)) || !(Read<float>(regs.edi + 0x44) > 0.f)) return;
+        const auto& eye = currentFrame.EyePosition;
+        const float dx = origin[0]-eye[0], dy = origin[1]-eye[1], dz = origin[2]-eye[2];
+        const float radius = activeRadius.load(std::memory_order_relaxed);
+        if (dx*dx + dy*dy + dz*dz <= radius*radius)
+        {
+            reflectionOnlyBoard = true;
+            regs.eax = 1;
+        }
+    }
+
+    // Visible runs get first use of the fixed shader buffers. Keep each
+    // offscreen segment intact when relocating its column mask.
+    void AppendReflectedTickers(Protocol::TickerData& dst, const Protocol::TickerData& src)
+    {
+        for (uint32_t i = 0; i < src.Count && dst.Count < Protocol::MaxTickerRuns; ++i)
+        {
+            auto run = src.Runs[i];
+            const uint32_t first = run.Range & 0xffffu, count = run.Range >> 16;
+            if (count > Protocol::MaxTickerColumns - dst.Columns) continue;
+            run.Range = dst.Columns | (count << 16);
+            dst.Runs[dst.Count++] = run;
+            for (uint32_t j = 0; j < count; ++j)
+            {
+                const auto mask = src.Masks[first + j];
+                dst.Masks[dst.Columns++] = mask;
+                dst.Dots += std::popcount(unsigned(mask));
+            }
+        }
+    }
 
     void CaptureTickerRun(uintptr_t sp, TickerCapture& capture) noexcept
     {
@@ -5066,6 +5276,12 @@ namespace
 
     void __cdecl DrawTickerWithHistory(void* dots, void* colors, uint32_t* count, void* right, void* up)
     {
+        if (reflectionOnlyBoard)
+        {
+            reflectionOnlyBoard = false;
+            if (count) *count = 0;
+            return;
+        }
         auto* saved = RenderSkip::tickerHistory;
         RenderSkip::tickerHistory = count && *count && RenderSkip::pReflectionHistory ? RenderSkip::pReflectionHistory(false) : nullptr;
         drawTickerBatch(dots, colors, count, right, up);
@@ -5077,14 +5293,15 @@ namespace
         if (!reflectionsEnabled.load(std::memory_order_relaxed)) return;
         const fusionfix::shadows::FloatingPointState fp;
         const auto frame = FrameHistory::Frame();
-        if (tickers.frame != frame)
+        auto& capture = reflectionOnlyBoard ? reflectedTickers : tickers;
+        if (capture.frame != frame)
         {
-            tickers.data.Count = tickers.data.Columns = tickers.data.Dots = 0;
-            std::memset(tickers.data.Masks, 0, sizeof(tickers.data.Masks));
-            tickers.nextRun = 0;
-            tickers.frame = frame;
+            capture.data.Count = capture.data.Columns = capture.data.Dots = 0;
+            std::memset(capture.data.Masks, 0, sizeof(capture.data.Masks));
+            capture.nextRun = 0;
+            capture.frame = frame;
         }
-        CaptureTickerRun(regs.esp, tickers);
+        CaptureTickerRun(regs.esp, capture);
     }
 
     void FillFrameData(Protocol::FrameData& out)
@@ -5131,6 +5348,8 @@ namespace
         out.SignalRows = HasSubmission(out.FrameIndex) ? renderedScene.signals : SignalRows();
         if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
             out.Tickers = tickers.data;
+        if (reflectedTickers.frame == FrameHistory::Frame() && reflectedTickers.data.Count)
+            AppendReflectedTickers(out.Tickers, reflectedTickers.data);
         out.Tickers.LensReplayMask = (RenderSkip::lensReplays ? 1u : 0u) | (RenderSkip::signalReplays ? 2u : 0u) |
             (RenderSkip::sirenReplays ? 4u : 0u);
         if (debugSceneLog)
@@ -5209,7 +5428,8 @@ namespace
             if (!sameOrder) remapped[i] = link.dynamicSlots[j];
             const auto& a = next.instances[i];
             const auto& b = old.instances[j];
-            if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId || a.deform != b.deform ||
+            if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
+                a.signTrack != b.signTrack || a.deform != b.deform ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.closeTexture != b.closeTexture ||
                 a.surfaceOverride != b.surfaceOverride || a.colorRgb8 != b.colorRgb8)
                 return false;
@@ -5370,7 +5590,7 @@ namespace
         // A sampler swap needs a new texture assignment. Ordinary UV animation keeps
         // using the no-upload and motion-only paths.
         if (!sceneChanged && !link.moreToSend && std::ranges::any_of(link.signs, [](const SignBinding& sign) {
-                const auto texture = SignTexture(sign.key, sign.parameter);
+                const auto texture = SignTexture(sign.key, sign.parameter, sign.material);
                 if (!texture) return false;
                 auto current = sign.key;
                 current.texture = Read<uintptr_t>(texture + 0x18);
@@ -5519,13 +5739,13 @@ namespace
                 uint32_t diffuseSlot = 0;
                 uintptr_t diffuse = mesh.grcTexture;
                 SignKey sign{};
-                if (mesh.emissive && mesh.grcTexture && !mesh.IsSignal() && index >= snapshot->instances.size() &&
+                if (mesh.emissive && mesh.grcTexture && !mesh.IsSignal() && (index >= snapshot->instances.size() || mesh.buildingBone) &&
                     !instance.overrideTexture && !mesh.uvs.empty() && link.signs.size() < Protocol::MaxEmissiveDraws)
                 {
                     const auto& m = instance.objectToWorld;
                     sign = MakeSignKey(Read<uintptr_t>(diffuse + 0x18), static_cast<uint32_t>(mesh.indices.size() / 3),
                         m[0][3], m[1][3], m[2][3]);
-                    if (const auto current = SignTexture(sign, mesh.diffuseParameter))
+                    if (const auto current = SignTexture(sign, mesh.diffuseParameter, mesh.signMaterial))
                     {
                         diffuse = current;
                         sign.texture = Read<uintptr_t>(current + 0x18);
@@ -5607,7 +5827,7 @@ namespace
                 out.MaterialSlots |= mesh.additiveBlend;
                 if (diffuseSlot && sign.texture)
                 {
-                    link.signs.push_back({sign, mesh.diffuseParameter});
+                    link.signs.push_back({sign, mesh.diffuseParameter, mesh.signMaterial, instance.signTrack});
                     out.MaterialSlots |= static_cast<uint32_t>(link.signs.size()) << 16;
                 }
                 if (diffuseSlot && !mesh.emissive && instance.detailedTexture)
@@ -5695,6 +5915,13 @@ namespace
                     {
                         static auto tickerHook = safetyhook::create_mid(site, ObserveTicker);
                         drawTickerBatch = injector::MakeCALL(site + 0x4c, DrawTickerWithHistory).get();
+                        // CE 0xC85264 test eax,eax / je next board, after
+                        // the sphere test and before the text lookup.
+                        if (SceneCEBase() && tickerHook && drawTickerBatch &&
+                            !std::memcmp(site - 0x6e2, "\x85\xc0\x0f\x84\x32\x07\x00\x00\x8a\x8e\xa5\x00\x00\x00", 14))
+                        {
+                            static auto visibility = safetyhook::create_mid(site - 0x6e2, SelectReflectedTicker);
+                        }
                     }
                 }
                 if (const auto base = SceneCEBase())

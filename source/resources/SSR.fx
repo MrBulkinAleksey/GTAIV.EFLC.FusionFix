@@ -1251,7 +1251,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // On wet ground the game's reflection strength, which deferred_lighting multiplies SSR by,
     // is that of dry asphalt, so the reflection is drawn brighter there.
     float wetPeak = max(r.r, max(r.g, r.b));
-    r.rgb *= 1.0 + (fWetGroundBoost - 1.0) * wetOnly;
+    float wetBoost = (fWetGroundBoost - 1.0) * wetOnly;
     // Car bodies (material category 2: the ID less its 128 and 8 bits): deferred_lighting scales the reflection by
     // 10 x max(c39.w, c155.y), which SSR's scene light does not need. With Vehicle Paint's gloss SSR
     // shows in full on clean paint, and at night lamp-lit poles and walls turned roofs white.
@@ -1272,13 +1272,17 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         float3 view = normalize(float3((vPos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0));
         float grazing = 1.0 - saturate(abs(dot(view, GBufferNormal(uv))));
         float fresnel = grazing * grazing * grazing * grazing * grazing;
-        // Ease off for HDR highlights without changing their hue. Measure
-        // before the wet film boost so it cannot promote itself to a highlight.
-        float highlight = smoothstep(1.0, 3.0, wetPeak);
-        float attenuation = (1.0 - 0.25 * fresnel) * (1.0 - highlight);
-        float2 gain = wetReflectionScale.xy * (1.0 - float2(0.20, 0.40) * attenuation);
-        r.rgb *= lerp(lerp(1.0, gain.y, mask.y), gain.x, mask.x);
+        // The film keeps its original response. Puddles already have
+        // specular gain in deferred lighting. Roll off the combined SSR/DXR
+        // peak with one RGB scale to keep neon colours and relative contrast.
+        float film = wetReflectionScale.y * (1.0 - 0.40 * (1.0 - 0.25 * fresnel) *
+            (1.0 - smoothstep(1.0, 3.0, wetPeak)));
+        float puddle = wetReflectionScale.x * (0.62 + 0.16 * fresnel) /
+            (1.0 + 0.35 * max(wetPeak - 0.6, 0.0));
+        r.rgb *= lerp((1.0 + wetBoost) * lerp(1.0, film, mask.y), puddle, mask.x);
     }
+    else
+        r.rgb *= 1.0 + wetBoost;
     r.rgb *= max(fIntensity, 1.0);
     // Apply strengths below one after the gloss weight is clamped. Gloss boost can make surfaceWeight exceed one;
     // multiplying before the clamp let bright puddles and paint reach full reflection even at a reduced intensity.

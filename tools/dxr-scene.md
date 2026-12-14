@@ -29,6 +29,12 @@ Press **Ctrl+Shift+F1** to start with depth comparison or advance through the ta
 
 Depth comparison allows 5 cm or 0.5% of the camera distance, whichever is larger. Blue marks visible water in all diagnostics except normals. Compare depth with the mesh and texture views before concluding that a model is missing. LOD transitions, alpha cutouts, material differences and the DXR collection radius can also produce mismatches.
 
+## Wet reflections and animated signs
+
+In the normal view at night, use the Burger Shot corner near (-198, 275, 14) during rain. Compare the neon in a puddle, on the surrounding wet film and on the car. Tilt the camera down until only the reflection remains. Check the cycling neon on model 17242 and the video wall on 17236. With `RayTracingSceneLog` enabled, the Signs log reports how many placements used their own animation tracks outside a captured draw. Changes in animation alone should leave the geometry revision intact.
+
+For scrolling LEDs, face the boards near (-269, 421, 39), then turn away while keeping a reflective surface in view. Check the ticker run and dot counts in the material inspector. Visible boards get first use of the column budget. Offscreen boards must still be submitted by the game and within the DXR scene radius.
+
 ## Intact fragment props
 
 DXR places each rigid child in the root drawable's bind pose. On Complete Edition, the child at `fragType+0xD4[i]` stores its drawable at `+0x90` and its skeleton index in the word at `+0x0E`. The game reads that word at `0x8DE966` and `0x8DE565` for the matrix and bone tables. The byte at `+0x0C` selects a bit at `0x5F8B3E`. Coinciding values can hide a binding error.
