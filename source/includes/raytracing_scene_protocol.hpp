@@ -152,7 +152,7 @@ namespace RayTracingSceneProtocol
         uint32_t MaterialSlots; // normal/specular slots, or traffic group (low) and 1-based emissive draw (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
-        uint32_t Reserved; // emissive multiplier as float bits for emissive materials
+        uint32_t Reserved; // emissive multiplier as float bits, -1 for a lens with no material gain
         uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
@@ -276,7 +276,7 @@ namespace RayTracingSceneProtocol
     {
         float Rain[4]; // road, paint, cloth, falling rain
         uint32_t Debug, Areas, Distant, Particles;
-        float Dimmers[64][16]; // 15 channels and gain
+        float Dimmers[64][16]; // 15 channels and fallback draw gain
         AreaEmitter Area[8];
         Sprite Far[128];
         Sprite Particle[64];

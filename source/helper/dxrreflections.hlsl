@@ -621,7 +621,10 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             if (table == 0u || table > 64u) continue;
             base = (table - 1u) * 4u;
             animatedHit = true;
-            if (dimmers[base + 3u].w <= 0.0) continue;
+            // c208..c222 belong to the car. PS c72 belongs to this lens
+            // material and can differ between draws of the same vehicle.
+            if (strength < 0.0) strength = dimmers[base + 3u].w;
+            if (strength <= 0.0) continue;
         }
         const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
         float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
@@ -642,10 +645,12 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
-        bool animated;
-        coord = EmissionUV(offsets.w, coord, strength, animated);
-        animatedHit = animatedHit || animated;
-        if (vehicleLamp) strength = dimmers[base + 3u].w;
+        if (!vehicleLamp)
+        {
+            bool animated;
+            coord = EmissionUV(offsets.w, coord, strength, animated);
+            animatedHit = animatedHit || animated;
+        }
         if (materialFlags & 128u) strength *= nightEmission;
         if (strength <= 0.0) continue;
         // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.

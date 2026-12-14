@@ -28,6 +28,14 @@ The file has 56 bones. The running model has 58, including platelight and platel
 
 Channels are model-dependent. FXT has no separate 9/10 pair on LOD 0. Its channels 3 and 4 reached 15 in the live inspector. Channel 11 can feed a centre brake lamp. Some materials also use 0 and 14 for extras. Read all 15 native VS registers from c208 through c222. Multipliers control radiance. Lens geometry, UVs and texture coverage control the shape.
 
+## Native dimmers and material gain
+
+On Complete Edition (PE timestamp `0x63D3E735`), follow `CVehicle + 0x34` to the draw handler, then `+0x04` to `CCustomShaderEffectVehicle`. The 15 floats at `+0x90..+0xC8` are packed with stride 4. The vertex shader sees the same sequence in the X components of c208 through c222. Copy the full block on the game thread. The effect pointer can change as a pool slot is reused.
+
+In the December 14 capture of the pre-fix build, the same stopped car kept channels 9 and 10 at 15 in memory. DXR packets 14654, 14743, 14811 and 14870 contained zeros for both channels despite a valid lens texture and a 3.5 material multiplier. The row changed from 6 to 5 to 4 as traffic moved. Compare by entity and model across packets. In packet 25377 a car behind the camera had channels 1 through 4 at 12 in memory and zero in the packet. These reads are asynchronous. Avoid inferring missing channels from a snapshot with every row empty during publication.
+
+Frame 12565, pixel shader 0x29F, showed three draws of model 0xC703DB5F at one placement. The 122, 160 and 325 triangle draws used c72 values 3.5, 0.8 and 1.5. The vehicle supplies the 15 channels. Each lens instance supplies its own material gain in `Reserved`. Use the observed draw gain only when that parameter is unavailable.
+
 ## Remaining limits
 
 The observed Habanero had its tailgate shut and matching matrices for the 12 lens slots. An omitted skeleton explains missing articulation but cannot account for all intermittent loss in that pose. Its rear indicator vertices span 5.42 cm vertically on LOD 0. At 30 m this subtends about 0.0018 radians. The optional rough-ray path can displace a sample by up to 0.0035 radians at coat roughness 0.10. This comparison alone does not establish a miss. View 7 includes only traced samples. A black pixel can also mean SSR coverage, a skipped sample, occlusion, or an inactive channel. A full diagnosis needs the reflected vehicle, its channel values and ray hit information for the same pixel and frame.

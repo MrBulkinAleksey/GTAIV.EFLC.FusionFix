@@ -1687,6 +1687,9 @@ namespace
             mesh->facade = !mesh->ticker && (EffectNamed(source.shader,"gta_emissive",true) ||
                 EffectNamed(source.shader,"gta_emissivenight",true));
             // grmShaderFx +0x34 holds hashes in the same order as the material parameter pointers at +0x14.
+            // A missing parameter can use the observed draw gain. An explicit
+            // zero is a valid unlit material, even if a sibling lens is lit.
+            if (mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp) mesh->emissiveMultiplier = -1.f;
             constexpr uint32_t emissiveMultiplierHash = 0x5eebed48u;
             const auto hashes = Read<uintptr_t>(source.shader + 0x34);
             const auto params = Read<uintptr_t>(source.shader + 0x14);
@@ -1694,8 +1697,9 @@ namespace
             for (uint8_t i = 0; hashes && params && i < count && i < 32; ++i)
                 if (Read<uint32_t>(hashes + size_t(i) * 4) == emissiveMultiplierHash)
                 {
-                    const float value = Read<float>(Read<uintptr_t>(params + size_t(i) * 4));
-                    if (std::isfinite(value) && value >= 0.0f && value <= 255.0f)
+                    float value{};
+                    if (Copy(&value, Read<uintptr_t>(params + size_t(i) * 4), sizeof(value)) &&
+                        std::isfinite(value) && value >= 0.0f && value <= 255.0f)
                         mesh->emissiveMultiplier = value;
                     break;
                 }
@@ -4369,7 +4373,7 @@ namespace
                 if (it != snapshot->dimmers.end() && it->model == owner.model)
                 {
                     std::copy(it->channels.begin(), it->channels.end(), values);
-                    values[15] = std::bit_cast<float>(shared.Instances[owner.slot].Reserved);
+                    values[15] = draw && !draw->materialGain ? draw->values[15] : 0.f;
                     ++fromVehicle;
                     continue;
                 }
@@ -4383,8 +4387,6 @@ namespace
             else if (draw->secondary) ++secondaryDraws;
             else ++mainDraws;
             std::memcpy(values, draw->values, sizeof(values));
-            if (draw->materialGain)
-                values[15] = std::bit_cast<float>(shared.Instances[lampOwners[j].slot].Reserved);
         }
         if (frame - lastReport >= 120u)
         {
@@ -5381,6 +5383,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             }
     }
     uint32_t matches = 0, flags = 0, missing = 0, refits = 0, lampRow = 0;
+    std::string lensMaterials;
     uint32_t surfaces = 0, liveries = 0, dirtMasks = 0, damageMaps = 0, activeDamage = 0;
     for (size_t i = 0; !meshes.empty() && i < packet.InstanceCount && i < RayTracingSceneProtocol::MaxInstances; ++i)
     {
@@ -5390,7 +5393,12 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             ++matches;
             flags |= inst.Flags;
             if ((inst.Flags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp) && (inst.Flags >> 24))
+            {
                 lampRow = inst.Flags >> 24;
+                const auto gain = std::bit_cast<float>(inst.Reserved);
+                lensMaterials += std::format(" tex {} gain {:.2f}", inst.DiffuseTextureSlot,
+                    gain < 0 && lampRow <= std::size(packet.Frame.Fx.Dimmers) ? packet.Frame.Fx.Dimmers[lampRow - 1][15] : gain);
+            }
             surfaces |= inst.Surface;
             liveries += (inst.Layers >> 16) != 0;
             dirtMasks += (inst.Layers & 65535u) != 0;
@@ -5460,7 +5468,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     if (lampRow && lampRow <= std::size(packet.Frame.Fx.Dimmers))
     {
         const auto& values = packet.Frame.Fx.Dimmers[lampRow - 1];
-        families += std::format(" row {} gain {:.2f} lens channels", lampRow, values[15]);
+        families += std::format(" row {}{} lens channels", lampRow, lensMaterials);
         for (unsigned channel = 0; channel < 15; ++channel)
             if (lensChannels & (1u << channel))
                 families += std::format(" {}={:.2f}", channel, values[channel]);
