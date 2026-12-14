@@ -38,6 +38,7 @@ import comvars;
 import cpuscopes;
 import d3dx9_43;
 import framecapture;
+import raytracingscene;
 import inireload;
 import natives;
 import postfxprofiler;
@@ -2549,6 +2550,21 @@ namespace DebugServer
         if (command == "profiler") return GpuProfiler(request);
         if (command == "cpu_profile") return CpuProfile(request);
         if (command == "cpu_scopes") return CpuScopesRequest(request);
+        if (command == "dxr_view")
+        {
+            SetRayView(uint32_t(request.Number("mode")));
+            return Object({{"updated","true"}});
+        }
+        if (command == "dxr_light")
+        {
+            const auto param = [&](const char* key, float fallback) {
+                return request.Has(key) ? std::stof(request.Get(key)) : fallback;
+            };
+            EditRayLight(uint32_t(request.Number("slot")), uint32_t(request.Number("shape")),
+                param("x",0),param("y",0),param("z",0),param("dx",0),param("dy",0),param("dz",-1),
+                param("r",1),param("g",1),param("b",1),param("width",1),param("height",1),param("range",10));
+            return Object({{"updated","true"}});
+        }
         if (command == "material_inspect") return FrameCaptureRequest(request, true);
         if (command == "frame_capture") return FrameCaptureRequest(request);
         throw std::runtime_error("unknown command '" + command + "'");

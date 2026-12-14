@@ -612,12 +612,14 @@ namespace DxrReflections
 
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset, &frame->Fx, sizeof(frame->Fx));
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, motion, reactive, nativeOutput);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
                 const auto address = constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride;
                 cmd->SetComputeRootConstantBufferView(0, address);
                 cmd->SetComputeRootConstantBufferView(3, address + NeeOffset);
+                cmd->SetComputeRootConstantBufferView(4, address + EffectsOffset);
                 cmd->SetComputeRootDescriptorTable(1, GpuHandle(0));
                 cmd->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
 
@@ -781,8 +783,10 @@ namespace DxrReflections
         static constexpr UINT TimestampsPerFrame = 7;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
-        static constexpr UINT64 ConstantStride = RippleOffset + sizeof(Ripples::Data);
-        static_assert(ConstantStride - NeeOffset <= 65536);
+        static constexpr UINT64 EffectsOffset = RippleOffset + sizeof(Ripples::Data);
+        static constexpr UINT64 ConstantStride = EffectsOffset + ((sizeof(Protocol::Effects) + 255) & ~UINT64(255));
+        static_assert(sizeof(Protocol::Effects) <= 65536);
+        static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);
 
         ID3D12Device5* device = nullptr;
@@ -1006,7 +1010,7 @@ namespace DxrReflections
             device = dev;
             descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-            // Root signature: b0/b1 CBVs + SRV and UAV tables
+            // Root signature: b0/b1/b2 CBVs + SRV and UAV tables
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             srvRange.NumDescriptors = SrvCount;
@@ -1017,7 +1021,7 @@ namespace DxrReflections
             uavRange.NumDescriptors = UavCount;
             uavRange.BaseShaderRegister = 0;
 
-            D3D12_ROOT_PARAMETER params[4]{};
+            D3D12_ROOT_PARAMETER params[5]{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             params[0].Descriptor.ShaderRegister = 0;
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1031,7 +1035,9 @@ namespace DxrReflections
             D3D12_ROOT_SIGNATURE_DESC rsDesc{};
             params[3] = params[0];
             params[3].Descriptor.ShaderRegister = 1;
-            rsDesc.NumParameters = 4;
+            params[4] = params[0];
+            params[4].Descriptor.ShaderRegister = 2;
+            rsDesc.NumParameters = 5;
             rsDesc.pParameters = params;
             ComPtr<ID3DBlob> blob, err;
             Check(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "could not serialize DXR root signature");

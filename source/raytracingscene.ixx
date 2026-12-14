@@ -15,6 +15,7 @@ module;
 #include <numeric>
 #include <raytracing_scene_protocol.hpp>
 #include <string>
+#include <stdexcept>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -1183,6 +1184,36 @@ namespace
 
     bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha);
 
+    // Name hints apply only to unambiguous texture families. The real normal
+    // and gloss maps stay authoritative for mixed and unclassified surfaces.
+    uint32_t MaterialFamily(uintptr_t shader, uintptr_t texture, bool cutout)
+    {
+        namespace I = Protocol::InstanceFlags;
+        if (EffectNamed(shader, "gta_vehicle_lightsemissive", true)) return I::VehicleLamp;
+        if (EffectNamed(shader, "gta_vehicle_paint1", true) || EffectNamed(shader, "gta_vehicle_paint2", true) ||
+            EffectNamed(shader, "gta_vehicle_paint3", true)) return I::CarPaint;
+        if (EffectNamed(shader, "gta_glass", true) || EffectNamed(shader, "gta_vehicle_vehglass", true) ||
+            EffectNamed(shader, "gta_glass_spec", true) || EffectNamed(shader, "gta_glass_normal_spec_reflect", true))
+            return I::ThinGlass;
+        if (EffectNamed(shader, "gta_hair_sorted_alpha", true) || EffectNamed(shader, "gta_hair_sorted_alpha_exp", true)) return I::Hair;
+        if (EffectNamed(shader, "gta_cutout_fence", true)) return I::Fence;
+        if (EffectNamed(shader, "gta_grass", true)) return I::Grass;
+        if (cutout && (EffectNamed(shader, "gta_trees", true) || EffectNamed(shader, "gta_trees_extended", true))) return I::Foliage;
+        char name[96]{};
+        if (!texture || !Copy(name, Read<uintptr_t>(texture + 0x14), sizeof(name)-1)) return 0;
+        for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        auto has = [&](const char* key) { return std::strstr(name, key) != nullptr; };
+        if (cutout && (has("grass") || has("weed"))) return I::Grass;
+        if (cutout && (has("leaf") || has("leaves") || has("bush"))) return I::Foliage;
+        if (cutout && (has("fence") || has("chainlink"))) return I::Fence;
+        if (has("chrome") || has("steel") || has("metal") || has("alumin")) return I::Metal;
+        if (has("brick") || has("concrete") || has("stonewall")) return I::Masonry;
+        if (has("cloth") || has("fabric") || has("denim")) return I::Fabric;
+        if (has("plastic") || has("rubber")) return I::Plastic;
+        if (has("asphalt") || has("tarmac") || has("road")) return I::Road;
+        return 0;
+    }
+
     std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut)
     {
         std::vector<uint16_t> indices(source.indexCount);
@@ -1330,13 +1361,10 @@ namespace
             }
         }
         mesh->cutout = source.cutout;
-        if (source.cutout && (EffectNamed(source.shader, "gta_trees", true) ||
-            EffectNamed(source.shader, "gta_trees_extended", true)))
-            mesh->materialFlags = Protocol::InstanceFlags::Foliage;
-        else if (EffectNamed(source.shader, "gta_vehicle_paint1", true) ||
-            EffectNamed(source.shader, "gta_vehicle_paint2", true) ||
-            EffectNamed(source.shader, "gta_vehicle_paint3", true))
-            mesh->materialFlags = Protocol::InstanceFlags::CarPaint;
+        mesh->materialFlags = MaterialFamily(source.shader, mesh->grcTexture, source.cutout);
+        if (source.decal) mesh->materialFlags |= Protocol::InstanceFlags::Layer;
+        if (mesh->materialFlags & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair |
+            Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Fence)) mesh->cutout = true;
         mesh->decal = source.decal;
         mesh->storefront = source.storefront;
         mesh->emissive = source.emissive;
@@ -1527,12 +1555,15 @@ namespace
                     uint32_t additiveBlend = !signal && !storefront && (forward || bucket == 2 || bucket == 3) ?
                         ObservedBlend(modelId, geometry, shader) : 0u;
                     if (strong && !additiveBlend) additiveBlend = Protocol::Additive;
+                    const bool vehicleLamp = EffectNamed(shader, "gta_vehicle_lightsemissive", true);
+                    if (vehicleLamp) additiveBlend = Protocol::UnscaledAdditive;
                     const bool emissive = signal || additiveBlend || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
                         EffectNamed(shader, "gta_glass_emissive", true);
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture;
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
-                    if (forward && !storefront && !opaqueFragment && !emissive)
+                    if (forward && !storefront && !opaqueFragment && !emissive &&
+                        !(MaterialFamily(shader, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
                     {
                         ++skipped;
                         continue;
@@ -3140,8 +3171,73 @@ namespace
         return count;
     }
 
+    struct LampDraw
+    {
+        float position[3], values[16];
+        uint32_t frame;
+        uint16_t model;
+    };
+    std::vector<LampDraw> lampDraws;
+    std::vector<std::pair<uint32_t, uint16_t>> lampOwners;
+    std::atomic<uint32_t> debugView{0};
+    std::mutex editorMutex;
+    Protocol::AreaEmitter editedLights[8]{};
+    uint32_t editSerial = 0;
+
+    void CaptureDimmers(IDirect3DDevice9* real, uint32_t frame)
+    {
+        LampDraw sample{};
+        const float* place = nullptr;
+        float origin[4], gain[4], channels[15][4];
+        if (!EntityClass::CurrentModel(sample.model, place) ||
+            FAILED(real->GetVertexShaderConstantF(3, origin, 1)) ||
+            FAILED(real->GetVertexShaderConstantF(208, channels[0], 15)) ||
+            FAILED(real->GetPixelShaderConstantF(72, gain, 1))) return;
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!std::isfinite(origin[i])) return;
+            sample.position[i] = origin[i];
+        }
+        if (!(gain[0] >= 0 && gain[0] <= 255)) return;
+        sample.values[15] = gain[0];
+        for (int i = 0; i < 15; ++i)
+        {
+            if (!(channels[i][0] >= 0 && channels[i][0] <= 255)) return;
+            sample.values[i] = (std::min)(channels[i][0], 4.f);
+        }
+        sample.frame = frame;
+        if (lampDraws.size() < 512) lampDraws.push_back(sample);
+    }
+
+    void PublishDimmers(Protocol::Shared& shared)
+    {
+        const auto frame = FrameHistory::Frame();
+        std::erase_if(lampDraws, [frame](const auto& d) { return frame - d.frame > 2u; });
+        for (size_t j = 0; j < lampOwners.size(); ++j)
+        {
+            const auto [slot, model] = lampOwners[j];
+            if (slot >= Protocol::MaxInstances) continue;
+            const auto& inst = shared.Instances[slot];
+            float best = 2.25f;
+            for (const auto& d : lampDraws)
+            {
+                if (d.model != model) continue;
+                float score = float(frame - d.frame) * 0.3f;
+                for (int a = 0; a < 3; ++a)
+                {
+                    const float distance = d.position[a] - inst.Transform[a][3];
+                    score += distance * distance;
+                }
+                if (score >= best) continue;
+                best = score;
+                std::memcpy(shared.Frame.Fx.Dimmers[j], d.values, sizeof(d.values));
+            }
+        }
+    }
+
     void PublishSigns(Protocol::Shared& shared, const Snapshot* snapshot)
     {
+        PublishDimmers(shared);
         PublishedPanes publishedPanes{};
         const auto windows = PublishWindows(shared.Frame, snapshot, publishedPanes);
         BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr, publishedPanes);
@@ -3191,6 +3287,11 @@ namespace
             return;
         const auto number = DrawCapture::ShaderNumber(ps, true);
         ps->Release();
+        if (number >= 670 && number <= 672)
+        {
+            CaptureDimmers(real, frame);
+            return;
+        }
         // Forward colour variants with TextureSampler at s0 and emissiveMultiplier at c66.
         bool knownShader = true;
         switch (number)
@@ -3333,6 +3434,36 @@ namespace
     {
         out = currentFrame;
         out.NightEmission = NightEmission();
+        out.Fx = {};
+        out.Fx.Debug = debugView.load();
+        {
+            std::lock_guard lock(editorMutex);
+            static uint32_t serial = 0;
+            static uint32_t view = 0;
+            if (serial != editSerial || view != out.Fx.Debug)
+            {
+                out.Flags |= Protocol::ReflectionFlags::ResetCache;
+                out.Flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                serial = editSerial;
+                view = out.Fx.Debug;
+            }
+            for (const auto& light : editedLights)
+                if (light.Shape) out.Fx.Area[out.Fx.Areas++] = light;
+        }
+        const auto time = out.WaterTimeMs;
+        static uint32_t lastTime = 0;
+        static float retained[3]{};
+        const float rain = std::clamp(out.Wetness, 0.f, 1.f);
+        const float dt = float(time - lastTime) * 0.001f;
+        const float drySeconds[] = {85.f, 38.f, 60.f};
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!lastTime || dt > 5.f || !(out.Flags & Protocol::ReflectionFlags::HistoryValid)) retained[i] = rain;
+            retained[i] = (std::max)(rain, retained[i] - dt / drySeconds[i]);
+            out.Fx.Rain[i] = retained[i];
+        }
+        out.Fx.Rain[3] = rain;
+        lastTime = time;
         out.SignalRows = SignalRows();
         if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
             out.Tickers = tickers.data;
@@ -3502,6 +3633,8 @@ namespace
         if (sceneChanged)
         {
             link.ResetTransfers();
+            lampDraws.clear();
+            lampOwners.clear();
             link.acknowledged = shared.SeenSerial;
             link.sceneEpoch = epoch;
         }
@@ -3580,6 +3713,7 @@ namespace
             return;
         }
         ++link.fullPackets;
+        lampOwners.clear();
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
@@ -3727,6 +3861,11 @@ namespace
                     (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u) |
                     mesh.materialFlags | (mesh.window ? Protocol::InstanceFlags::WindowPane : 0u) |
                     (mesh.ticker && !instance.overrideTexture ? Protocol::InstanceFlags::Ticker : 0u);
+                if ((mesh.materialFlags & Protocol::InstanceFlags::VehicleLamp) && lampOwners.size() < 64)
+                {
+                    lampOwners.emplace_back(instances-1, instance.modelIndex);
+                    out.Flags |= uint32_t(lampOwners.size()) << 24;
+                }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
                 if (mesh.window && diffuseSlot && index >= snapshot->instances.size())
@@ -3777,6 +3916,7 @@ namespace
                 {
                     const float ms = reader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 3.0f);
                     targetMs = std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.0f) : 3.0f;
+                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, 5));
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);
@@ -3914,7 +4054,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         meshes.insert(inst.mesh->id);
         if (inst.dynamicMeshId) meshes.insert(inst.dynamicMeshId);
     }
-    uint32_t matches = 0, flags = 0;
+    uint32_t matches = 0, flags = 0, missing = 0, refits = 0;
     for (size_t i = 0; !meshes.empty() && i < packet.InstanceCount && i < RayTracingSceneProtocol::MaxInstances; ++i)
     {
         const auto& inst = packet.Instances[i];
@@ -3922,6 +4062,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         {
             ++matches;
             flags |= inst.Flags;
+            missing += inst.DiffuseTextureSlot == 0;
+            refits += (inst.Flags & RayTracingSceneProtocol::InstanceFlags::Ped) && inst.Owner != 0;
         }
     }
     unsigned fills = 0, textured = 0, beams = 0, ownedBeams = 0;
@@ -3960,9 +4102,38 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         }
         if (d2 < nearest) { nearest = d2; gain = pane.Strength; }
     }
-    return std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
+    std::string families;
+    namespace I = RayTracingSceneProtocol::InstanceFlags;
+    auto family = [&](uint32_t flag, const char* text) { if (flags & flag) families += text; };
+    family(I::Foliage," leaf"); family(I::Grass," grass"); family(I::Hair," hair"); family(I::ThinGlass," glass");
+    family(I::Fence," fence"); family(I::Metal," metal"); family(I::Masonry," masonry"); family(I::Fabric," cloth");
+    family(I::Plastic," plastic"); family(I::Road," road"); family(I::Layer," decal"); family(I::CarPaint," paint");
+    family(I::VehicleLamp," lamp"); family(I::Storefront," pane");
+    return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
+        std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
         "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} owned beams {}/{}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, ownedBeams, beams);
+}
+
+// Session-only lights, edited through the existing localhost debug server.
+export void SetRayView(uint32_t mode)
+{
+    if (mode > 5) throw std::runtime_error("invalid DXR view");
+    debugView = mode;
+}
+
+export void EditRayLight(uint32_t slot, uint32_t shape, float x, float y, float z, float dx, float dy, float dz,
+    float red, float green, float blue, float width, float height, float range)
+{
+    for (float v : {x,y,z,dx,dy,dz,red,green,blue,width,height,range})
+        if (!std::isfinite(v) || std::abs(v) > 50000.f) throw std::runtime_error("invalid DXR light parameter");
+    const float len = std::sqrt(dx*dx+dy*dy+dz*dz);
+    if (slot >= 8 || shape > 3 || len < 0.001f || width <= 0 || height <= 0 || width > 25 || height > 25 ||
+        range < 0.1f || range > 100 || (std::min)({red,green,blue}) < 0 || (std::max)({red,green,blue}) > 256)
+        throw std::runtime_error("DXR light parameter out of range");
+    std::lock_guard lock(editorMutex);
+    editedLights[slot] = {{x,y,z},float(shape),{dx/len,dy/len,dz/len},width,{red,green,blue},height,range,{}};
+    ++editSerial;
 }

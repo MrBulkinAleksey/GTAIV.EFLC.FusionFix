@@ -41,6 +41,28 @@ struct WindowEmitter
     uint cornerUV, acrossUV, verticalUV;
 };
 
+struct AreaEmitter
+{
+    float3 center; float shape;
+    float3 axis; float width;
+    float3 color; float height;
+    float reach; float3 pad;
+};
+struct SceneSprite
+{
+    float3 position; float radius;
+    float3 color; float opacity;
+};
+cbuffer SceneEffects : register(b2)
+{
+    float4 surfaceWetness;
+    uint debugView, areaCount, distantCount, particleCount;
+    float4 dimmers[256];
+    AreaEmitter areaLights[8];
+    SceneSprite farLights[128];
+    SceneSprite particles[32];
+};
+
 cbuffer Constants : register(b0)
 {
     row_major float4x4 clipToRelativeWorld;
@@ -358,6 +380,8 @@ struct HitInfo
     bool dynamic;
     bool ticker;
     bool foliage;
+    bool textured;
+    uint family;
     float4 motion;
 };
 
@@ -448,6 +472,21 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
         float unused = 0.0;
         uv = EmissionUV(instanceMeta.Load(instanceId * 96u + 28u), uv, unused, animated);
     }
+    uint family = instanceMeta.Load(instanceId * 96u + 92u);
+    // Filter sub-texel coverage for cards. Use the same threshold for all rays
+    // through one texel in a frame, then rotate it for temporal accumulation.
+    if (family & (1024u | 16384u | 32768u | 65536u))
+    {
+        float cutoff = (family & 65536u) ? 0.60 : (family & 16384u) ? 0.32 : (family & 32768u) ? 0.43 : 0.51;
+        float coverage = SampleTextureRGBA(diffuseSlot,uv).a;
+        if ((flags & FlagHistoryValid) && !(family & 32768u))
+        {
+            uint2 texel = uint2(frac(uv) * 256.0);
+            uint seed = Hash(texel.x + texel.y*256u + primitiveId*65537u + frame*131u);
+            cutoff += (float(seed & 255u)/255.0 - 0.5) * 0.28;
+        }
+        return coverage >= cutoff;
+    }
     return SampleTextureAlpha(diffuseSlot, uv) >= 0.45;
 }
 
@@ -500,6 +539,16 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         bool animated;
         coord = EmissionUV(offsets.w, coord, strength, animated);
         animatedHit = animatedHit || animated;
+        const uint family = instanceMeta.Load(query.CandidateInstanceID()*96u + 92u);
+        if (family & 8192u)
+        {
+            uint table = family >> 24u;
+            uint channel = color.x >> 24u;
+            if (table == 0u || table > 64u || channel >= 15u) continue;
+            uint base = (table-1u)*4u;
+            strength = dimmers[base + (channel >> 2u)][channel & 3u] * dimmers[base+3u].w;
+            animatedHit = true;
+        }
         if (materialFlags & 128u) strength *= nightEmission;
         if (strength <= 0.0) continue;
         // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.
@@ -758,7 +807,9 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
     info.ticker = (stamp.w & 256u) != 0u; // InstanceFlags::Ticker
     // Restrict material overrides to known shader families. Keep the texture
     // response within each family, including the coarse fallback without maps.
-    info.foliage = (stamp.w & 1024u) != 0u;
+    info.textured = diffuseSlot != 0u;
+    info.family = stamp.w & 0x00ffffffu;
+    info.foliage = (stamp.w & (1024u | 65536u)) != 0u;
     if (info.foliage)
     {
         info.specular = min(info.specular, 0.035);
@@ -779,6 +830,19 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
         info.specular = min(info.specular, 0.055);
         info.roughness = max(info.roughness, 0.38);
     }
+    if (stamp.w & 262144u)
+    {
+        info.specular = max(info.specular, 0.24);
+        info.roughness = clamp(info.roughness, 0.19, 0.56);
+    }
+    if (stamp.w & (524288u | 1048576u)) info.roughness = max(info.roughness, 0.67);
+    if (stamp.w & 2097152u) info.specular = clamp(info.specular,0.035,0.06);
+    const bool cloth = ((meta.y >> 24) & 8u) || (stamp.w & 1048576u);
+    float damp = isVehicle ? surfaceWetness.y : cloth ? surfaceWetness.z : surfaceWetness.x;
+    damp *= smoothstep(isVehicle || cloth ? -0.5 : 0.35, 0.95, info.worldNormal.z);
+    if (stamp.w & (512u | 16384u)) damp = 0.0;
+    info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : 0.14), damp);
+    info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
     if (stamp.y != 0u && stamp.x == frame)
     {
         const float3 world = ray.Origin + ray.Direction * info.t;
@@ -791,6 +855,45 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
     info.slot = meta.w;
     info.dynamic = info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
+}
+
+// Thin panes have their own TLAS mask. Multiplicative absorption is independent
+// of candidate order. A pane behind the first opaque surface cannot colour it.
+float3 PaneTransmission(RayDesc ray, float limit)
+{
+    ray.TMax = min(ray.TMax, limit);
+    if (ray.TMax <= ray.TMin) return 1.0;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 8u, ray);
+    float3 through = 1.0;
+    uint layers = 0;
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint address = q.CandidateInstanceID() * 96u;
+        uint slot = instanceMeta.Load(address + 8u);
+        float4 texel = float4(0.7,0.83,0.88,0.22);
+        if (slot)
+        {
+            uint uvBase = instanceMeta.Load(address + 16u);
+            uint3 uv = surfaceUvs.Load3(uvBase*4u + q.CandidatePrimitiveIndex()*12u);
+            float2 b = q.CandidateTriangleBarycentrics();
+            texel = SampleTextureRGBA(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+        }
+        through *= lerp(1.0, 0.35 + 0.58 * saturate(texel.rgb), saturate(texel.a));
+        if (++layers >= 6u) break;
+    }
+    return through;
+}
+
+float3 InspectHit(HitInfo hit, float3 shaded)
+{
+    if (debugView == 1u) return hit.albedo;
+    if (debugView == 2u) return hit.worldNormal * 0.5 + 0.5;
+    if (debugView == 3u) return float3(hit.roughness, hit.specular * 4.0, hit.dynamic ? 1.0 : 0.0);
+    if (debugView == 4u) return hit.textured ? float3(0.08,0.7,0.2) : float3(1,0,0.6);
+    if (debugView == 5u) return frac(float3(0.31,0.53,0.73) * float(firstbithigh(hit.family | 1u) + 1));
+    return shaded;
 }
 
 bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, bool alphaTest, out bool building)
@@ -1125,6 +1228,45 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     return emitted * min(1.0, cosine / (density + (companion ? cosine : 0.0)));
 }
 
+// Pick a point on each bounded editor light. Axis is the outward normal of
+// the panel or the long axis of the tube. Width and height are half extents.
+float3 EditedLight(float3 pos, float3 n, inout uint seed)
+{
+    float3 result = 0.0;
+    [loop] for (uint j = 0; j < areaCount; ++j)
+    {
+        AreaEmitter source = areaLights[j];
+        float3 d = source.center - pos;
+        if (source.shape < 0.5 || dot(d,d) >= source.reach * source.reach) continue;
+        float3 u = normalize(cross(source.axis,abs(source.axis.z) < 0.95 ? float3(0,0,1) : float3(0,1,0)));
+        float3 v = cross(source.axis,u);
+        float a = Random(seed);
+        float b = Random(seed);
+        float3 outward = source.axis;
+        if (source.shape < 1.5)
+            d += (2.0*a-1.0)*source.width*u + (2.0*b-1.0)*source.height*v;
+        else
+        {
+            float angle = a * 6.2831853;
+            if (source.shape < 2.5)
+                d += sqrt(b)*(source.width*cos(angle)*u + source.height*sin(angle)*v);
+            else
+            {
+                outward = cos(angle)*u + sin(angle)*v;
+                d += outward*source.width + source.axis*(2.0*b-1.0)*source.height;
+            }
+        }
+        float dist = length(d);
+        if (dist < 0.09 || dist >= source.reach) continue;
+        float3 dir = d / dist;
+        float power = saturate(dot(n,dir))*saturate(dot(outward,-dir));
+        if (power <= 0.0 || TraceShadowAny(pos,dir,dist-0.04,true)) continue;
+        float fade = 1.0 - dist*dist/(source.reach*source.reach);
+        result += source.color * (power * fade * fade / (1.0 + dist*dist));
+    }
+    return result;
+}
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront)
 {
     const float3 normal = hit.worldNormal;
@@ -1292,6 +1434,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 
 #endif
 
+    if (areaCount && (flags & FlagEmissive))
+    {
+        uint areaSeed = Hash(asuint(worldPos.x) ^ asuint(worldPos.y) ^ frame);
+        diffuse += albedo * EditedLight(worldPos + normal*0.04, normal, areaSeed);
+    }
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     highlight *= 0.15;
     highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
@@ -1565,11 +1712,13 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
         const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
         float confidence;
         light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
+        light = InspectHit(hit, light);
     }
     float emissionDistance;
     bool dynamicEmission;
     const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission);
-    light = light * emission.a + emission.rgb;
+    if (!debugView)
+        light = (light * emission.a + emission.rgb) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
     if (!solid && emissionDistance < 0.0) return 0.0;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
 }
@@ -1872,6 +2021,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             const float3 hitPos = ray.Origin + reflDir * hit.t;
             float confidence;
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence);
+            radiance = InspectHit(hit, radiance);
         }
         else
         {
@@ -1888,7 +2038,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             movingHit = true;
             reflectionMotion[id.xy] = 0.0;
         }
-        if (emissionDistance >= 0.0)
+        if (!debugView && emissionDistance >= 0.0)
         {
             if (hitDist < 0.0)
             {
@@ -1902,6 +2052,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             }
             radiance = radiance * emission.a + emission.rgb;
         }
+        if (hitDist > 0.0 && !debugView) radiance *= PaneTransmission(ray, hitDist);
     }
 
     outputReflection[id.xy] = float4(radiance, viewDepth);
@@ -3080,6 +3231,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(n, relativePos) > 0.0) n = -n;
     const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
+    float3 windowAbsorption = 0.0;
     float occlusion = 0.0;
     bool building = false;
     uint shadowState = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x85ebca6bu + 1u);
@@ -3094,6 +3246,16 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             blocked = TraceShadowCaster(origin, direction, min(120.0, maxRayDistance), true, building);
         if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
+        else if (budgetPressure < 0.75)
+        {
+            RayDesc paneRay;
+            paneRay.Origin = origin;
+            paneRay.Direction = direction;
+            paneRay.TMin = 0.04;
+            paneRay.TMax = min(maxRayDistance, 45.0);
+            windowAbsorption = (1.0 - PaneTransmission(paneRay,paneRay.TMax)) * sunColor *
+                (0.32 * sunIntensity * saturate(dot(n,direction)));
+        }
     }
     StorefrontLighting shop = (StorefrontLighting)0;
     if (flags & (FlagLocalShadows | FlagReservoirs))
@@ -3161,6 +3323,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         if (giMode && solid)
             indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse);
         indirect += directEmission;
+        if (areaCount && (flags & FlagEmissive))
+            indirect += EditedLight(origin,n,state);
     }
     if (flags & FlagProbes)
     {
@@ -3171,7 +3335,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         indirect += probes * gain * (1.0 - giReuse);
     }
     const float shadow = shop.shadow + (1.0 - shop.shadow) * min(occlusion, 0.65);
-    const float4 result = float4(indirect, shadow) * fade;
+    const float4 result = float4(indirect - windowAbsorption, shadow) * fade;
     if (!all(isfinite(result))) return;
     float4 filtered = result;
     if (flags & FlagLightingHistory)

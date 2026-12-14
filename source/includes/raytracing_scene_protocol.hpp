@@ -93,6 +93,19 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Foliage = 1u << 10;
         constexpr uint32_t CarPaint = 1u << 11;
         constexpr uint32_t VehiclePart = 1u << 12;
+        constexpr uint32_t VehicleLamp = 1u << 13;
+        constexpr uint32_t Hair = 1u << 14;
+        constexpr uint32_t Fence = 1u << 15;
+        constexpr uint32_t Grass = 1u << 16;
+        constexpr uint32_t ThinGlass = 1u << 17;
+        constexpr uint32_t Metal = 1u << 18;
+        constexpr uint32_t Masonry = 1u << 19;
+        constexpr uint32_t Fabric = 1u << 20;
+        constexpr uint32_t Plastic = 1u << 21;
+        constexpr uint32_t Layer = 1u << 22;
+        constexpr uint32_t Road = 1u << 23;
+        // Upper byte indexes the vehicle dimmer table (one based).
+
         constexpr uint32_t WindowPane = 1u << 9; // already sampled by the dedicated glass area lights
     }
 
@@ -218,6 +231,30 @@ namespace RayTracingSceneProtocol
     };
     static_assert(sizeof(WindowEmitter) == 48);
 
+    // Scene parameters that vary independently of the BLAS. Mirrored by SceneEffects (b2).
+    struct AreaEmitter
+    {
+        float Center[3], Shape; // 0 off, 1 rectangle, 2 disc, 3 cylinder
+        float Axis[3], Width;
+        float Color[3], Height;
+        float Reach, Pad[3];
+    };
+    struct Sprite
+    {
+        float Position[3], Radius;
+        float Color[3], Opacity;
+    };
+    struct Effects
+    {
+        float Rain[4]; // road, paint, cloth, falling rain
+        uint32_t Debug, Areas, Distant, Particles;
+        float Dimmers[64][16]; // 15 channels and gain
+        AreaEmitter Area[8];
+        Sprite Far[128];
+        Sprite Particle[32];
+    };
+    static_assert(sizeof(Effects) == 9760);
+
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
@@ -261,6 +298,7 @@ namespace RayTracingSceneProtocol
         Light Lights[MaxLights];
         TickerData Tickers;
         WindowEmitter Windows[MaxWindows];
+        Effects Fx;
     };
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
