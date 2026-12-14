@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 25;
+    constexpr uint32_t Version = 26;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -41,13 +41,17 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
         constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
         constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
-        constexpr uint32_t Deform = 1u << 7; // three matrices containing a model-space displacement field
+        constexpr uint32_t Deform = 1u << 8; // three matrices containing a model-space displacement field
         constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
         constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 after UVs
         constexpr uint32_t Tangents = 1u << 7;
         constexpr uint32_t Emissive = 1u << 6; // non-opaque candidates must not be reported twice
     }
+
+    static_assert(!(GeometryFlags::Deform & (GeometryFlags::HasUvs | GeometryFlags::Cutout |
+        GeometryFlags::Dynamic | GeometryFlags::VertexUpdate | GeometryFlags::Storefront |
+        GeometryFlags::HasColors | GeometryFlags::Tangents | GeometryFlags::Emissive)));
 
     // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
     struct Geometry
