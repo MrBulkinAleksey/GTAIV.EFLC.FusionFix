@@ -47,6 +47,7 @@ namespace DxrReflections
         static bool Compatible(const Light& a, const Light& b)
         {
             namespace F = RayTracingSceneProtocol::LightFlags;
+            if ((a.Flags & F::Cinematic) && a.Pad[0] != b.Pad[0]) return false;
             if (a.Flags != b.Flags || a.InverseRadius != b.InverseRadius ||
                 a.OuterCos != b.OuterCos || a.InnerCos != b.InnerCos || a.HalfSpacing != b.HalfSpacing)
                 return false;
@@ -87,7 +88,7 @@ namespace DxrReflections
                 // A verified beam can move several metres between frames. The distance
                 // bound still rejects teleports. Unkeyed vehicles only match each other.
                 const bool vehicle = (l.Flags & F::Vehicle) != 0;
-                const float radius = vehicle ? (l.Pad[0] != 0.f ? 6.f : 1.f) : 0.01f;
+                const float radius = vehicle ? (l.Pad[0] != 0.f ? 6.f : 1.f) : ((l.Flags & F::Cinematic) ? 1.5f : 0.01f);
                 const auto first = std::lower_bound(order, order + size, l.Position[0] - radius,
                     [&](uint32_t j, float x) { return previous[j].Position[0] < x; });
                 for (auto it = first; it != order + size; ++it)

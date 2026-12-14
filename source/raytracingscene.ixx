@@ -248,6 +248,7 @@ namespace
         uint32_t buildings = 0;
         uint32_t dummyObjects = 0;
         uint32_t lodParents = 0;
+        std::unordered_set<uintptr_t> coarseGroups;
         uint32_t buildingsReplacedByLod = 0;
         bool includeBuildings = true;
         bool valid = false;
@@ -338,10 +339,13 @@ namespace
             uint32_t lastUsedSerial;
             size_t bytes;
             std::list<TextureKey>::iterator age;
+            uint32_t signature;
         };
         struct TextureTier
         {
             std::list<TextureKey> age;
+            size_t probe = 0;
+            uint32_t lastFull = 0;
             std::unordered_map<TextureKey, TextureSlot, TextureKeyHash> slots;
         };
 
@@ -662,6 +666,39 @@ namespace
         }
     }
 
+    // A stream-in can reuse the resource and pixel addresses. Sample the CPU
+    // backing only, never lock a GPU texture just to test for changes.
+    uint32_t Signature(const TextureKey& key)
+    {
+        const auto size = Read<uint32_t>(key.texture + 0x1c);
+        const auto format = Read<uint32_t>(key.texture + 0x20);
+        uint32_t hash = size * 16777619u ^ format;
+        const uint32_t w = size & 65535, h = size >> 16;
+        if (!key.pixels || !w || !h || w > 16384 || h > 16384) return hash;
+        const uint32_t words = (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5)
+            ? ((w+3)/4)*((h+3)/4)*(format == FmtDxt1 ? 2 : 4) : w*h;
+        for (uint32_t i = 0; i < 7; ++i)
+            hash = (hash ^ Read<uint32_t>(key.pixels + ((words-1)*i/6)*4)) * 16777619u;
+        return hash;
+    }
+
+    bool TextureChanged(Connection::TextureTier& tier)
+    {
+        if (tier.slots.empty()) return false;
+        for (size_t i = 0; i < 16; ++i)
+        {
+            const size_t bucket = tier.probe++ % tier.slots.bucket_count();
+            for (auto it = tier.slots.begin(bucket); it != tier.slots.end(bucket); ++it)
+            {
+                const auto& key = it->first;
+                if (it->second.lastUsedSerial == tier.lastFull &&
+                    Read<uintptr_t>(key.texture + 0x48) == key.pixels && Read<uintptr_t>(key.texture + 0x18) == key.d3d &&
+                    Signature(key) != it->second.signature) return true;
+            }
+        }
+        return false;
+    }
+
     uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, bool detailed,
         uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
     {
@@ -669,6 +706,7 @@ namespace
         const uint32_t maxSlots = Protocol::TextureSlots(blasBudgetMiB.load(std::memory_order_relaxed), detailed);
         const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
 
+        auto recycle = tier.slots.end();
         if (const auto found = tier.slots.find(key); found != tier.slots.end())
         {
             auto& slot = found->second;
@@ -677,11 +715,11 @@ namespace
                 slot.lastUsedSerial = serial;
                 tier.age.splice(tier.age.end(), tier.age, slot.age);
             }
-            return slot.index;
+            else return slot.index;
+            if (Signature(key) == slot.signature) return slot.index;
+            recycle = found;
         }
-
-        auto recycle = tier.slots.end();
-        if (tier.slots.size() == maxSlots)
+        else if (tier.slots.size() == maxSlots)
         {
             recycle = tier.slots.find(tier.age.front());
             // Every slot is already referenced by an earlier instance in this snapshot.
@@ -743,11 +781,12 @@ namespace
         {
             slot = recycle->second.index;
             link.textureBytes -= recycle->second.bytes;
-            tier.age.pop_front();
+            if (recycle->first == key) link.shared->Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
+            tier.age.erase(recycle->second.age);
             tier.slots.erase(recycle);
         }
         const auto age = tier.age.insert(tier.age.end(), key);
-        tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, pixelBytes, age });
+        tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, pixelBytes, age, Signature(key) });
         link.textureBytes += pixelBytes;
 
         // The game's G-buffer albedo is used directly by deferred_lighting, so no sRGB decode here.
@@ -1369,7 +1408,9 @@ namespace
         }
         mesh->cutout = source.cutout;
         mesh->materialFlags = MaterialFamily(source.shader, mesh->grcTexture, source.cutout);
-        if (source.decal) mesh->materialFlags |= Protocol::InstanceFlags::Layer;
+        if (source.decal && !source.emissive && source.uvType && source.shader &&
+            (EffectNamed(source.shader, "gta_decal", true) || EffectNamed(source.shader, "gta_decal_dirt", true)))
+            mesh->materialFlags |= Protocol::InstanceFlags::Layer;
         if (mesh->materialFlags & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair |
             Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Fence)) mesh->cutout = true;
         mesh->decal = source.decal;
@@ -2398,6 +2439,54 @@ namespace
         }
     }
 
+    std::atomic<uint32_t> cinematicKey{0};
+    std::mutex coronaLock;
+    Protocol::Sprite coronas[96]{};
+    uint32_t coronaCount = 0;
+    uint64_t coronaTime = 0;
+
+    void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted)
+    {
+        auto& fx = out.Fx;
+        const auto append = [&](const Protocol::Sprite& sprite) {
+            if (fx.Distant >= 128) return;
+            const float dx = sprite.Position[0]-out.EyePosition[0], dy = sprite.Position[1]-out.EyePosition[1];
+            if (!(dx*dx + dy*dy > 55.f*55.f && dx*dx + dy*dy < 500.f*500.f)) return;
+            const int sector = int(std::floor(std::atan2(dy,dx)*(32.f/3.14159265f)));
+            const unsigned id = fx.Distant++;
+            fx.Far[id] = sprite;
+            for (int j = -6; j <= 6; ++j)
+                fx.Sectors[(sector+j+64)&63][id/32] |= 1u << (id&31);
+        };
+        for (const auto& source : submitted)
+        {
+            constexpr auto fire = rage::LF_TRAFFIC | rage::LF_MAP;
+            const bool particle = (source.mFlags & fire) == fire && !(source.mFlags & rage::LF_VEHICLE);
+            if (particle ? fx.Particles >= 32 : (!(source.mFlags & rage::LF_VEHICLE) ||
+                source.mType != rage::LT_SPOT || fx.Distant >= 32)) continue;
+            Protocol::Light light{};
+            if (!ConvertLight(&source,light)) continue;
+            Protocol::Sprite s{};
+            std::copy_n(light.Position,3,s.Position);
+            std::copy_n(light.Color,3,s.Color);
+            if (particle)
+            {
+                s.Radius = std::clamp(source.mRadius * 0.085f,0.12f,2.4f);
+                s.Opacity = 0.42f;
+                fx.Particle[fx.Particles++] = s;
+            }
+            else
+            {
+                s.Radius = 0.26f;
+                s.Opacity = 0.65f;
+                append(s);
+            }
+        }
+        std::lock_guard lock(coronaLock);
+        if (GetTickCount64() - coronaTime < 150)
+            for (unsigned i = 0; i < coronaCount; ++i) append(coronas[i]);
+    }
+
     void FillLights(Protocol::FrameData& out)
     {
         // The CopyLight callbacks left the main view with an empty list. Use the actual drawn lights,
@@ -2460,6 +2549,17 @@ namespace
                     light.HalfSpacing = 0.0f;
                     ++emergency;
                 }
+        FillSprites(out, submitted);
+        if (const auto key = cinematicKey.load())
+        {
+            namespace F = Protocol::LightFlags;
+            for (auto& light : lights)
+                if (!(light.Flags & (F::Emergency | F::Vehicle | F::Fill | F::Lamp)))
+                {
+                    light.Flags |= F::Cinematic;
+                    light.Pad[0] = float(key);
+                }
+        }
         out.LightCount = uint32_t((std::min)(lights.size(), size_t(Protocol::MaxLights)));
         static uint64_t nextLightLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLightLog)
@@ -2534,6 +2634,13 @@ namespace
 
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
+        static uint32_t sequence = 0;
+        if (SceneCEBase() && Natives::HasCutsceneLoaded() && !Natives::HasCutsceneFinished())
+        {
+            if (!cinematicKey.load()) sequence = sequence % 65534u + 1u;
+            cinematicKey.store((sequence << 8) | (uint32_t(Natives::GetCutsceneSectionPlaying()) & 255u));
+        }
+        else cinematicKey.store(0);
         const float radius = activeRadius.load();
         const bool includeBuildings = traceBuildings.load(std::memory_order_relaxed);
         const float dxC = centre[0] - staticCache.centre[0];
@@ -2843,23 +2950,28 @@ namespace
                 bool keepDetail = false;
                 bool useParent = false;
             };
-            const auto isDistantBuilding = [](const Candidate& candidate)
+            const auto isDistantBuilding = [](const Candidate& candidate, uintptr_t group)
             {
+                // Keep siblings together. Stagger transitions across city blocks and
+                // avoid switching back on the next small camera movement.
+                const float offset = float(((group >> 4) * 2654435761u) >> 28) - 7.5f;
+                const float limit = std::sqrt(DetailedBuildingRadiusSquared) + offset +
+                    (staticCache.coarseGroups.contains(group) ? -5.f : 5.f);
                 return (candidate.flags & Protocol::InstanceFlags::Building) != 0 &&
-                    candidate.distanceSquared > DetailedBuildingRadiusSquared;
+                    candidate.distanceSquared > limit * limit;
             };
             std::unordered_map<uintptr_t, BuildingLodGroup> lodGroups;
             for (const auto& candidate : staticCandidates)
             {
                 if (candidate.parent)
-                    lodGroups[candidate.parent].keepDetail |= !isDistantBuilding(candidate);
+                    lodGroups[candidate.parent].keepDetail |= !isDistantBuilding(candidate, candidate.parent);
             }
             for (const auto& candidate : staticCandidates)
             {
                 const auto group = lodGroups.find(candidate.entity);
                 if (group == lodGroups.end())
                     continue;
-                if (isDistantBuilding(candidate))
+                if (isDistantBuilding(candidate, candidate.entity))
                     group->second.parent = &candidate;
                 // A higher LOD may cover several groups. Only replace groups of leaf buildings.
                 if (candidate.parent)
@@ -2887,6 +2999,9 @@ namespace
                 if (candidate.parent && hasWorldGeometry(meshes))
                     staticLodParents.insert(candidate.parent);
             }
+            staticCache.coarseGroups.clear();
+            for (const auto& [id, group] : lodGroups)
+                if (group.useParent) staticCache.coarseGroups.insert(id);
             staticCache.instances.clear();
             staticCache.storefronts.clear();
             staticCache.instances.reserve(staticCandidates.size() * 2);
@@ -3819,6 +3934,8 @@ namespace
             link.fastPackets = link.fullPackets = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
         }
+        if (!link.moreToSend && (TextureChanged(link.standardTextures) || TextureChanged(link.detailedTextures)))
+            link.moreToSend = true;
         // A sampler swap needs a new texture assignment. Ordinary UV animation keeps
         // using the no-upload and motion-only paths.
         if (!sceneChanged && !link.moreToSend && std::ranges::any_of(link.signs, [](const SignBinding& sign) {
@@ -3913,7 +4030,11 @@ namespace
                     const size_t payload = sizeof(record) + size_t(Protocol::GeometryPayload(record));
                     if (payload > Protocol::GeometryCapacity)
                         continue;
-                    if (newMeshes == link.newMeshLimit || payload > Protocol::GeometryCapacity - bytes)
+                    const float pressure = std::clamp(shared.Frame.EffectPressure, 0.f, 1.f);
+                    const auto meshLimit = uint32_t(link.newMeshLimit * (1.f - pressure * 0.75f));
+                    const auto byteLimit = size_t(Protocol::GeometryCapacity * (1.f - pressure * 0.75f));
+                    if (newMeshes >= meshLimit || (newMeshes && bytes + payload > byteLimit) ||
+                        payload > Protocol::GeometryCapacity - bytes)
                     {
                         link.moreToSend = true;
                         continue;
@@ -4035,6 +4156,7 @@ namespace
         shared.SkippedByBudget = skippedByBudget;
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);
+        link.standardTextures.lastFull = link.detailedTextures.lastFull = serial;
         shared.Serial = serial;
         link.sent = std::move(snapshot);
         link.resident = std::move(used);
@@ -4173,6 +4295,14 @@ namespace
 
 // Render thread only. Compare the submitted packet, including its admission budget, with
 // the source snapshot. A placement match does not establish a ray hit on this triangle.
+export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
+{
+    std::lock_guard lock(coronaLock);
+    coronaCount = (std::min)(count,96u);
+    std::memcpy(coronas,batch,coronaCount * sizeof(coronas[0]));
+    coronaTime = GetTickCount64();
+}
+
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)

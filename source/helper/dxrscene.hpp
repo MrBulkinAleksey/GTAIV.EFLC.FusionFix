@@ -1331,7 +1331,8 @@ namespace DxrScene
                 const bool emissive = (instance.Flags & Protocol::InstanceFlags::Emissive) != 0;
                 const bool emissiveOnly = (instance.Flags & Protocol::InstanceFlags::EmissiveOnly) != 0;
                 emissives += emissive;
-                desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
+                desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
+                    (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
                 storefronts += storefront;
                 if (storefront)
                 {

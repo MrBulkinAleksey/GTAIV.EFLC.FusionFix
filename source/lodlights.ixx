@@ -6,6 +6,7 @@ module;
 export module lodlights;
 
 import common;
+import raytracingscene;
 import cpuscopes;
 import comvars;
 import coronas;
@@ -528,6 +529,8 @@ void RegisterLODLights()
         return testHidden && CoronaRender::BehindWorld(points, &lamppost.vecPos.x, 1.5f * size * 0.0005f + 0.5f, 0.0f);
     };
 
+    float batch[96][8];
+    uint32_t countDXR = 0;
     for (const auto& lamppost : m_Lampposts)
     {
         // Check height bounds
@@ -576,6 +579,13 @@ void RegisterLODLights()
             baseAlpha *= alphaFade;
         }
 
+        const auto submit = [&](float alpha) {
+            if (countDXR >= 96 || !(alpha > 0) || distance < 85.f || distance > 500.f) return;
+            const float data[8] = {lamppost.vecPos.x, lamppost.vecPos.y, lamppost.vecPos.z,
+                std::clamp(distance * 0.0025f, 0.26f, 0.95f), lamppost.colour.r/85.f,
+                lamppost.colour.g/85.f, lamppost.colour.b/85.f, std::clamp(alpha/100.f,0.f,1.f)};
+            memcpy(batch[countDXR++], data, sizeof(data));
+        };
         if (lamppost.fCustomSizeMult != 0.45f)
         {
             // Regular lamppost
@@ -596,6 +606,7 @@ void RegisterLODLights()
                 finalSize = fRadius * lamppost.fCustomSizeMult * fCoronaRadiusMultiplier * 1270.5f;
             }
 
+            submit(finalAlpha);
             if (hidden(lamppost, finalSize))
                 continue;
 
@@ -639,6 +650,7 @@ void RegisterLODLights()
                 (isRed && redPhase) ||
                 ((isGreen || isGreenAlt) && greenPhase);
 
+            if (shouldDraw) submit(baseAlpha);
             if (shouldDraw && !hidden(lamppost, finalSize))
             {
                 DrawCorona2(reinterpret_cast<unsigned int>(&lamppost),
@@ -650,6 +662,7 @@ void RegisterLODLights()
             }
         }
     }
+    PublishRayCoronas(batch,countDXR);
 }
 
 class LODLights

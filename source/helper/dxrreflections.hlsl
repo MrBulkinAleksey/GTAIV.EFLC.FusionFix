@@ -61,6 +61,7 @@ cbuffer SceneEffects : register(b2)
     AreaEmitter areaLights[8];
     SceneSprite farLights[128];
     SceneSprite particles[32];
+    uint4 farSectors[64];
     float4 wakeGrid;
     uint4 wakeSlopes[1152];
 };
@@ -613,7 +614,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
 
 // A deferred light illuminates surfaces but has no triangles of its own. Test only
 // apertures along the reflected segment, stopping at the first opaque surface.
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission)
+float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission)
 {
     dynamicEmission = false;
     if (lightCount == 0u)
@@ -687,6 +688,54 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     return float4(layer.rgb + glow * layer.a, 0.0);
 }
 
+// Only extend a miss beyond the resident geometry. The proxy describes
+// radiance, never another contribution to the direct-light reservoir.
+void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inout float depth)
+{
+    float3 offset = s.position - ray.Origin;
+    float t = dot(offset,ray.Direction);
+    if (t <= ray.TMin || t >= limit) return;
+    float3 delta = offset - ray.Direction*t;
+    float falloff = saturate(1.0 - dot(delta,delta) / max(0.001,s.radius*s.radius));
+    if (falloff <= 0.0) return;
+    glow += min(s.color, 6.0) * (falloff*falloff*s.opacity);
+    depth = min(depth,t);
+}
+
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission)
+{
+    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission);
+    if (debugView || result.a < 0.001 || (!particleCount && !distantCount)) return result;
+    float3 glow = 0;
+    float nearest = 1e6;
+    [loop] for (uint j = 0; j < particleCount; ++j)
+        SpriteGlow(particles[j],ray,solidDistance,glow,nearest);
+    float2 offset = ray.Origin.xy - EyePosition().xy;
+    if (distantCount && solidDistance >= ray.TMax && dot(offset,offset) < 625.0 &&
+        dot(ray.Direction.xy,ray.Direction.xy) > 0.01)
+    {
+        int sector = int(floor(atan2(ray.Direction.y,ray.Direction.x)*10.18591636));
+        uint4 mask = farSectors[(sector+64)&63];
+        [loop] for (uint k = 0; k < 4; ++k)
+        {
+            uint bits = mask[k];
+            [loop] while (bits)
+            {
+                uint idx = k*32u + firstbitlow(bits);
+                bits &= bits-1u;
+                SpriteGlow(farLights[idx],ray,500.0,glow,nearest);
+            }
+        }
+    }
+    if (nearest < 1e6)
+    {
+        result.rgb += glow * result.a;
+        dynamicEmission = true;
+        firstDistance = firstDistance < 0.0 ? nearest : min(firstDistance,nearest);
+    }
+    return result;
+}
+
 float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction)
 {
     const float3 objectNormal = UnpackOctUint(surfaceNormals.Load(triangleIndex * 4u));
@@ -713,6 +762,30 @@ bool TraceDistance(RayDesc ray, out float distanceHit)
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     distanceHit = q.CommittedRayT();
     return true;
+}
+
+float3 ApplyDecal(RayDesc ray, float depth, float3 base)
+{
+    ray.TMin = max(ray.TMin, depth - 0.065);
+    ray.TMax = min(ray.TMax, depth + 0.012);
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 16u, ray);
+    float4 overlay = 0;
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint address = q.CandidateInstanceID() * 96u;
+        uint slot = instanceMeta.Load(address + 8u);
+        if (!slot) continue;
+        uint offset = instanceMeta.Load(address + 16u);
+        uint3 uv = surfaceUvs.Load3(offset*4u + q.CandidatePrimitiveIndex()*12u);
+        float2 b = q.CandidateTriangleBarycentrics();
+        float4 tint = SampleTextureRGBA(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+        if (tint.a < 0.02) continue;
+        q.CommitNonOpaqueTriangleHit();
+        overlay = tint;
+    }
+    return lerp(base, overlay.rgb, saturate(overlay.a));
 }
 
 bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
@@ -844,6 +917,8 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
     damp *= smoothstep(isVehicle || cloth ? -0.5 : 0.35, 0.95, info.worldNormal.z);
     if (stamp.w & (512u | 16384u)) damp = 0.0;
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : 0.14), damp);
+    if (!coarse && info.t < 35.0 && budgetPressure < 0.75)
+        info.albedo = ApplyDecal(ray, info.t, info.albedo);
     info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
     if (isVehicle && !(stamp.w & 8192u) && (stamp.w >> 24u))
     {

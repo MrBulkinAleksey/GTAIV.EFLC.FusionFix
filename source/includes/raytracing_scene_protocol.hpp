@@ -144,6 +144,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
         constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
+        constexpr uint32_t Cinematic = 1u << 6;
         constexpr uint32_t Window = 1u << 5; // fill with area shadow geometry
     }
 
@@ -255,8 +256,9 @@ namespace RayTracingSceneProtocol
         AreaEmitter Area[8];
         Sprite Far[128];
         Sprite Particle[32];
+        uint32_t Sectors[64][4];
     };
-    static_assert(sizeof(Effects) == 9760);
+    static_assert(sizeof(Effects) == 10784);
 
     struct FrameData
     {
