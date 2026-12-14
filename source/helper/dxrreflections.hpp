@@ -127,6 +127,9 @@ namespace DxrReflections
         void Release()
         {
             previousLenses = {};
+            previousLampCount = 0;
+            previousSigns = {};
+            previousNight = 0.f;
             compiler.Cancel();
             pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
             compactTrace = coreReady = clearedReflection = wroteMotion = false;
@@ -723,12 +726,13 @@ namespace DxrReflections
                 if (cb.waterFlags)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
-                LensMap lensMap{};
+                EmissionHistory changes{};
+                MapEmitters(cb, lampCount, changes);
                 if (reflections && scene.HasEmissive())
-                    MapLenses(scene.MovingInstances(), frame->Fx, (cb.flags & F::HistoryValid) != 0, lensMap);
+                    MapLenses(scene.MovingInstances(), frame->Fx, (cb.flags & F::HistoryValid) != 0, changes.lenses);
                 else
                     previousLenses = {};
-                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + LensOffset, lensMap, sizeof(lensMap));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HistoryOffset, &changes, sizeof(changes));
                 if (cb.environment[3] > 0.f)
                 {
                     // A sky miss or distant wall from last frame cannot rule out a
@@ -971,9 +975,17 @@ namespace DxrReflections
         static constexpr UINT64 TickerOffset = EffectsOffset + sizeof(Protocol::Effects) + sizeof(Ripples::Surface);
         using TrafficHeights = float[32][32];
         static constexpr UINT64 TrafficOffset = TickerOffset + sizeof(TickerCells);
-        static constexpr UINT64 LensOffset = TrafficOffset + sizeof(TrafficHeights);
+        static constexpr UINT64 HistoryOffset = TrafficOffset + sizeof(TrafficHeights);
         using LensMap = uint32_t[64];
-        static constexpr UINT64 ConstantStride = (LensOffset + sizeof(LensMap) + 255) & ~UINT64(255);
+        struct EmissionHistory
+        {
+            LensMap lenses;
+            uint32_t lamps[64];
+            uint32_t signs[16];
+            uint32_t night;
+        };
+        static_assert(Protocol::MaxEmissiveDraws == 512);
+        static constexpr UINT64 ConstantStride = (HistoryOffset + sizeof(EmissionHistory) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);
@@ -1048,6 +1060,48 @@ namespace DxrReflections
                 }
             }
             previousLenses = current;
+        }
+
+        std::array<Protocol::Light, 64> previousLamps{};
+        uint32_t previousLampCount = 0;
+        std::array<Protocol::EmissiveDraw, Protocol::MaxEmissiveDraws> previousSigns{};
+        float previousNight = 0.f;
+
+        void MapEmitters(const Constants& cb, uint32_t count, EmissionHistory& changes)
+        {
+            // The nearest 64 apertures reorder independently of the shadow
+            // reservoirs. Compare the rendered light, excluding reservoir IDs.
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const auto& lamp = cb.lights[cb.lampIndices[i]];
+                if (lamp.Flags & (Protocol::LightFlags::Emergency | Protocol::LightFlags::Vehicle)) continue;
+                for (uint32_t j = 0; j < previousLampCount; ++j)
+                    if (std::memcmp(&lamp, &previousLamps[j], offsetof(Protocol::Light, Pad)) == 0)
+                    {
+                        changes.lamps[i] = j + 1u;
+                        break;
+                    }
+            }
+            for (uint32_t i = 0; i < count; ++i)
+                previousLamps[i] = cb.lights[cb.lampIndices[i]];
+            previousLampCount = count;
+
+            // Include transitions back to the original material when a draw
+            // expires or becomes ambiguous. Keep the game-side sampler hint.
+            for (size_t i = 0; i < previousSigns.size(); ++i)
+            {
+                const auto& draw = cb.emission[i];
+                auto& old = previousSigns[i];
+                if (!draw.Active && !old.Active) continue;
+                if (draw.Active > 1.f || !draw.Active || !old.Active ||
+                    std::memcmp(&draw, &old, offsetof(Protocol::EmissiveDraw, Active)) != 0)
+                    changes.signs[i / 32] |= 1u << (i % 32);
+                old = draw;
+            }
+            // Preserve smooth dusk fades. Reject jumps and the on/off edge.
+            changes.night = (cb.nightEmission > 0.f) != (previousNight > 0.f) ||
+                std::abs(cb.nightEmission - previousNight) > 0.03f;
+            previousNight = cb.nightEmission;
         }
 
         void* mappedConstants = nullptr;

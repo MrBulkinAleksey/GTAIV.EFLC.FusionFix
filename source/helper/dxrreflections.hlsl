@@ -73,6 +73,9 @@ cbuffer SceneEffects : register(b2)
     uint4 tickerCells[256]; // three 32-bit run masks per light-grid cell
     float4 trafficHeights[256];
     uint4 lensHistory[16]; // previous 1-based vehicle row in high half, changed channels in low half
+    uint4 lampHistory[16]; // previous one-based aperture index, zero on a change
+    uint4 signChanges[4];
+    uint nightChanged;
 };
 
 cbuffer Constants : register(b0)
@@ -404,6 +407,7 @@ struct HitInfo
     bool frontFace;
     bool dynamic;
     bool ticker;
+    bool emissionChanged;
     bool staticBuilding;
     bool foliage;
     bool textured;
@@ -472,9 +476,10 @@ float2 EmissionUV(uint slots, float2 uv, inout float strength, out bool animated
     const uint draw = slots >> 16;
     if (draw == 0u || draw > 512u) return uv;
     const float4 v = emissionRows[2u * draw - 1u];
+    const uint index = draw - 1u;
+    animated = (signChanges[index >> 7u][(index >> 5u) & 3u] & (1u << (index & 31u))) != 0u;
     if (v.w == 0.0) return uv;
     const float4 u = emissionRows[2u * draw - 2u];
-    animated = v.w > 1.0;
     strength = u.w;
     return float2(dot(u.xyz, float3(uv, 1.0)), dot(v.xyz, float3(uv, 1.0)));
 }
@@ -576,6 +581,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit)
 // Record dark lenses too, before any rejection on brightness or phase.
 static const uint FirstVehicleTag = 2u;
 static const uint FirstSignalTag = 1025u;
+static const uint FirstLampTag = FirstSignalTag + 4u * 3u * 3u;
 uint MergeEmissionTag(uint prior, uint tag)
 {
     return prior == 0u || prior == tag ? tag : 1u;
@@ -662,7 +668,11 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             coord = EmissionUV(offsets.w, coord, strength, animated);
             if (animated) animatedHit = 1u;
         }
-        if (materialFlags & 128u) strength *= nightEmission;
+        if (materialFlags & 128u)
+        {
+            if (nightChanged) animatedHit = 1u;
+            strength *= nightEmission;
+        }
         if (strength <= 0.0) continue;
         // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.
         const uint group = offsets.w & 65535u;
@@ -799,7 +809,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
             const float front = t - sqrt(radius2 - d2);
             if (front < ray.TMin || front >= nearest) continue;
             nearest = front;
-            dynamicEmission = (flash || (lamp.flags & LightFlagVehicle) != 0u) ? 1u : 0u;
+            dynamicEmission = (flash || (lamp.flags & LightFlagVehicle) != 0u) ? 1u : FirstLampTag + bit;
             // Preserve hue under the reflection composite's per-channel HDR ceiling.
             glow = lamp.color * (facing * min(1.0, 8.0 / max(RadiancePeak(lamp.color), 1e-4)) *
                 (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
@@ -807,7 +817,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
     }
     uint animated;
     const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false, nearest < solidDistance ? 0u : vehicleOwner);
-    dynamicEmission = dynamicEmission != 0u ? 1u : animated;
+    if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission, animated);
     if (nearest >= solidDistance || debugView == 7u) return layer;
     if (firstDistance < 0.0) firstDistance = nearest;
     return float4(layer.rgb + glow * layer.a, 0.0);
@@ -1039,6 +1049,8 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
             bool animated;
             float unused = 0.0;
             uv = EmissionUV(material.w, uv, unused, animated);
+            info.emissionChanged = animated || (nightChanged != 0u && ((meta.y >> 24) & 128u) != 0u);
+            info.dynamic = info.dynamic || info.emissionChanged;
         }
         if (!coarse && normalSlot && material.z)
         {
@@ -1959,6 +1971,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         if (TickerAt(hitPos, viewDir, hit.ticker, hit.worldNormal, intensity))
         {
             hit.dynamic = true;
+            hit.ticker = true;
             confidence = 1.0;
             return hit.albedo * ambientColor * ambientScale + float3(8.38, 4.21, 0.0) * intensity;
         }
@@ -2613,6 +2626,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
         }
         float emissionDistance;
         const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
+        // A scrolling dot can switch on stationary backing, including
+        // ordinary facade geometry matched by TickerAt.
+        if (solid && (hit.ticker || hit.emissionChanged)) dynamicEmission = 1u;
         if (dynamicEmission)
         {
             movingHit = true;
@@ -2812,7 +2828,13 @@ void Temporal(uint3 id : SV_DispatchThreadID)
             {
                 const uint tag = uint(objectMotion.x);
                 geometry.w = -1.0 - float(tag);
-                if (tag >= FirstSignalTag)
+                if (tag >= FirstLampTag)
+                {
+                    const uint lamp = tag - FirstLampTag;
+                    const uint oldLamp = lampHistory[lamp >> 2u][lamp & 3u];
+                    if (oldLamp != 0u) expectedTag = -1.0 - float(FirstLampTag + oldLamp - 1u);
+                }
+                else if (tag >= FirstSignalTag)
                     expectedTag = geometry.w; // group, lens and current phase must all match
                 else
                 {
@@ -4371,7 +4393,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             float t;
             uint dynamicEmission;
             const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, hit.vehicleOwner);
-            moving = moving || dynamicEmission != 0u;
+            moving = moving || dynamicEmission != 0u || (solid && (hit.ticker || hit.emissionChanged));
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
             {
