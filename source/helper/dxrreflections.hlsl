@@ -72,6 +72,7 @@ cbuffer SceneEffects : register(b2)
     uint4 swellSlopes[1152];
     uint4 tickerCells[256]; // three 32-bit run masks per light-grid cell
     float4 trafficHeights[256];
+    uint4 lensHistory[16]; // previous 1-based vehicle row in high half, changed channels in low half
 };
 
 cbuffer Constants : register(b0)
@@ -160,7 +161,7 @@ static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 static const uint LightFlagVehicle = 4u;
-// Geometry history W stores positive hit distance, -1 for sky or this marker.
+// Geometry history W stores distance, -1 for sky, -2 for mixed emission or -(tag+1).
 static const float TransientEmission = -2.0;
 static const uint LightFlagEmergency = 16u;
 static const uint LightFlagWindow = 32u;
@@ -571,12 +572,21 @@ bool TraceDistance(RayDesc ray, out float distanceHit)
     return true;
 }
 
+// Tags fit exactly in half precision. Zero is static, one is ambiguous.
+// Record dark lenses too, before any rejection on brightness or phase.
+static const uint FirstVehicleTag = 2u;
+static const uint FirstSignalTag = 1025u;
+uint MergeEmissionTag(uint prior, uint tag)
+{
+    return prior == 0u || prior == tag ? tag : 1u;
+}
+
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit, bool lighting, uint vehicleOwner = 0u, bool guided = false)
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out uint animatedHit, bool lighting, uint vehicleOwner = 0u, bool guided = false)
 {
-    animatedHit = false;
+    animatedHit = 0u;
     firstDistance = -1.0;
     if ((flags & FlagHasEmissive) == 0u) return float4(0.0, 0.0, 0.0, 1.0);
     // Only the struck car's own recessed lenses may sit behind its housing.
@@ -620,11 +630,10 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             const uint table = family >> 24u;
             if (table == 0u || table > 64u) continue;
             base = (table - 1u) * 4u;
-            animatedHit = true;
             // c208..c222 belong to the car. PS c72 belongs to this lens
             // material and can differ between draws of the same vehicle.
             if (strength < 0.0) strength = dimmers[base + 3u].w;
-            if (strength <= 0.0) continue;
+            if (strength <= 0.0) { animatedHit = 1u; continue; }
         }
         const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
         float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
@@ -633,7 +642,9 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             // The native VS applies the dimmer before interpolation. Alpha
             // indexes a channel per vertex and never attenuates the lens.
             const uint channel = color.x >> 24u;
-            if (channel < 15u && all((color.yz >> 24u) == channel))
+            const bool singleChannel = channel < 15u && all((color.yz >> 24u) == channel);
+            animatedHit = MergeEmissionTag(animatedHit, singleChannel ? FirstVehicleTag + base * 4u + channel : 1u);
+            if (singleChannel)
                 vertex.rgb *= dimmers[base + (channel >> 2u)][channel & 3u];
             else
                 vertex.rgb = VehicleLampVertex(color.x, base) * weights.x +
@@ -649,7 +660,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         {
             bool animated;
             coord = EmissionUV(offsets.w, coord, strength, animated);
-            animatedHit = animatedHit || animated;
+            if (animated) animatedHit = 1u;
         }
         if (materialFlags & 128u) strength *= nightEmission;
         if (strength <= 0.0) continue;
@@ -660,7 +671,10 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         {
             // Use the triangle centre so all pixels of a lens switch together at atlas seams.
             const float row = UnpackHalf2(uv.x).y + UnpackHalf2(uv.y).y + UnpackHalf2(uv.z).y;
-            if ((uint)clamp(row, 0.0, 2.0) != ((signalRows >> (2u * (group - 1u))) & 3u))
+            const uint lens = (uint)clamp(row, 0.0, 2.0);
+            const uint activeRow = (signalRows >> (2u * (group - 1u))) & 3u;
+            animatedHit = MergeEmissionTag(animatedHit, FirstSignalTag + (group - 1u) * 9u + lens * 3u + activeRow);
+            if (lens != activeRow)
                 continue;
         }
         // Filter colour and coverage at the same UV so narrow strokes do not
@@ -725,9 +739,9 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
 
 // A deferred light illuminates surfaces but has no triangles of its own. Test only
 // apertures along the reflected segment, stopping at the first opaque surface.
-float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission, uint vehicleOwner)
+float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner)
 {
-    dynamicEmission = false;
+    dynamicEmission = 0u;
     if (lightCount == 0u)
         return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false, vehicleOwner);
 
@@ -785,15 +799,15 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
             const float front = t - sqrt(radius2 - d2);
             if (front < ray.TMin || front >= nearest) continue;
             nearest = front;
-            dynamicEmission = flash || (lamp.flags & LightFlagVehicle) != 0u;
+            dynamicEmission = (flash || (lamp.flags & LightFlagVehicle) != 0u) ? 1u : 0u;
             // Preserve hue under the reflection composite's per-channel HDR ceiling.
             glow = lamp.color * (facing * min(1.0, 8.0 / max(RadiancePeak(lamp.color), 1e-4)) *
                 (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
         }
     }
-    bool animated;
+    uint animated;
     const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false, nearest < solidDistance ? 0u : vehicleOwner);
-    dynamicEmission = dynamicEmission || animated;
+    dynamicEmission = dynamicEmission != 0u ? 1u : animated;
     if (nearest >= solidDistance || debugView == 7u) return layer;
     if (firstDistance < 0.0) firstDistance = nearest;
     return float4(layer.rgb + glow * layer.a, 0.0);
@@ -838,7 +852,7 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     depth = min(depth,t);
 }
 
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission, uint vehicleOwner)
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner)
 {
     float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner);
     if ((debugView && debugView != 6u) || result.a < 0.001 || (!particleCount && !distantCount)) return result;
@@ -870,7 +884,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
         float3 scatter = blended.rgb * ((1.0-transmission)/max(0.0001,blended.a));
         result.rgb += (glow * transmission + scatter) * result.a;
         result.a *= transmission;
-        dynamicEmission = true;
+        dynamicEmission = 1u;
         firstDistance = firstDistance < 0.0 ? nearest : min(firstDistance,nearest);
     }
     return result;
@@ -1465,7 +1479,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     if (nl <= 0.0) return 0.0;
     CountEvent(22);
     float t;
-    bool animated;
+    uint animated;
     float3 emitted = TraceEmissive(ray, ray.TMax, t, animated, true, 0u, true).rgb;
     if (t < 0.0) return 0.0;
     if (any(emitted > 0.0)) CountEvent(23);
@@ -1562,7 +1576,7 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     ray.TMax = 16.0;
     CountEvent(20);
     float t;
-    bool animated;
+    uint animated;
     float3 emitted = TraceEmissive(ray, ray.TMax, t, animated, true, 0u, true).rgb;
     if (t < 0.0 || !any(emitted > 0.0)) return 0.0;
     CountEvent(21);
@@ -2105,7 +2119,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
         light = InspectHit(hit, light);
     }
     float emissionDistance;
-    bool dynamicEmission;
+    uint dynamicEmission;
     const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
     if (!debugView)
@@ -2444,7 +2458,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         {
             const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
             const bool sameSurface = abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
-            followEmitter = sameSurface && old.w == TransientEmission;
+            followEmitter = sameSurface && old.w <= TransientEmission;
             stable = sameSurface && !followEmitter;
             if (stable)
             {
@@ -2489,6 +2503,15 @@ void Trace(uint3 id : SV_DispatchThreadID)
         // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
         if (skip == 4 && ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u)) skip = 0;
     }
+    else if (skip != 0 && (flags & FlagHistoryValid))
+    {
+        // Fixed checkerboard has no receiver reprojection. Give a known
+        // lens a fresh sample instead of filling it from adjacent bodywork.
+        const float4 old = parity == 0u ? reflectionGeometryA[id.xy] : reflectionGeometryB[id.xy];
+        followEmitter = old.w < TransientEmission && abs(old.z - viewDepth) < max(0.08, viewDepth * 0.02) &&
+            dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+        if (followEmitter) skip = 0;
+    }
     if (skip != 0)
     {
         reflectionMotion[id.xy] = float4(0, 0, 0, -float(skip));
@@ -2509,7 +2532,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         const uint category = uint(materialId[pixel] * 255.0 + 0.5) & 7u;
         const float coat = category == 2u ? smoothstep(0.50, 0.60, gbufferSpecular[pixel].g) : 0.0;
         // Periodically sample the centre of the coat lobe to find narrow
-        // lenses. Re-test that direction after a transient hit, never its RGB.
+        // lenses. Re-test that direction even when a lens was dark.
         const uint phase = (flags & FlagFastChecker) ? frame >> 1u : frame;
         const bool centre = followEmitter || ((id.x + 2u * id.y + phase) & 3u) == 0u;
         const float rayRoughness = lerp(rough, centre ? 0.0 : min(rough, 0.10), coat);
@@ -2520,7 +2543,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
     float hitDist = -1.0;
     bool movingHit = false;
-    bool dynamicEmission = false;
+    uint dynamicEmission = 0u;
     float3 radiance = 0.0;
 
     if (dot(reflDir, shading) > 0.0)
@@ -2593,7 +2616,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
         if (dynamicEmission)
         {
             movingHit = true;
-            reflectionMotion[id.xy] = 0.0;
+            // w = 0 keeps this out of the rigid displacement path.
+            reflectionMotion[id.xy] = float4(float(dynamicEmission), 0, 0, 0);
         }
         if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {
@@ -2620,7 +2644,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
 
     outputReflection[id.xy] = float4(radiance, viewDepth);
-    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, PackGuideRoughness(rough, movingHit, dynamicEmission));
+    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, PackGuideRoughness(rough, movingHit, dynamicEmission != 0u));
 }
 
 void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
@@ -2756,7 +2780,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         geometry = float4(guide.xy, current.a, guide.z);
 
         // Mirror-image reprojection for smooth receivers, surface reprojection for rough receivers (FEAR ResolveReflection)
-        const bool virtualImage = guide.z > 0.0 && guide.w < 0.2;
+        const bool virtualImage = !transientHit && guide.z > 0.0 && guide.w < 0.2;
         float4 objectMotion = reflectionMotion[coord];
         const bool interpolated = objectMotion.w < 0.0;
         // Fill never writes the motion UAV. Follow a matching traced neighbour for checkerboard car hits.
@@ -2778,13 +2802,34 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 }
             }
         }
-        // Emissive overlays have no rigid correspondence. Keep their current
-        // depth for filtering, but never reproject a lit pixel onto a dark body.
-        if (transientHit) geometry.w = TransientEmission;
+        // A negative hit distance stores the source tag instead of depth.
+        // Mixed layers, checker fills and debug colours have no unique source.
+        float expectedTag = 0.0;
+        if (transientHit)
+        {
+            geometry.w = TransientEmission;
+            if (!debugView && objectMotion.w == 0.0 && objectMotion.x >= FirstVehicleTag && guide.z > 0.0)
+            {
+                const uint tag = uint(objectMotion.x);
+                geometry.w = -1.0 - float(tag);
+                if (tag >= FirstSignalTag)
+                    expectedTag = geometry.w; // group, lens and current phase must all match
+                else
+                {
+                    const uint index = tag - FirstVehicleTag;
+                    const uint row = index >> 4u;
+                    const uint channel = index & 15u;
+                    const uint mapping = lensHistory[row >> 2u][row & 3u];
+                    const uint oldRow = mapping >> 16u;
+                    if (oldRow != 0u && (mapping & (1u << channel)) == 0u)
+                        expectedTag = -1.0 - float(FirstVehicleTag + (oldRow - 1u) * 16u + channel);
+                }
+            }
+        }
         const float3 mirrored = objectMotion.w > 0.0 ? reflect(objectMotion.xyz, UnpackOctNormal(guide.xy)) : 0.0;
         const float3 followed = virtualImage ? relativePos + normalize(relativePos) * guide.z + mirrored : relativePos;
 
-        if ((flags & FlagHistoryValid) != 0u && valid && !transientHit)
+        if ((flags & FlagHistoryValid) != 0u && valid && (!transientHit || expectedTag < TransientEmission))
         {
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
             if (previous.w > 0.01)
@@ -2803,10 +2848,10 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                     const int2 tap = base + corner;
                     if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
                     const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-                    if (old.w == TransientEmission || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
+                    if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
                         dot(normal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
-                    if (movingHit || guide.w < 0.2)
+                    if (!transientHit && (movingHit || guide.w < 0.2))
                     {
                         if (currentHit && oldHit)
                         {
@@ -2815,6 +2860,9 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                         else if (currentHit != oldHit) continue;
                     }
                     const float4 oldColor = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
+                    // A car can move across the receiver with unchanged lights.
+                    if (transientHit && (oldColor.a < 0.9 ||
+                        RadiancePeak(abs(oldColor.rgb - current.rgb)) > 0.02 + 0.2 * RadiancePeak(current.rgb))) continue;
                     const float2 weights = lerp(1.0 - f, f, float2(corner));
                     const float weight = weights.x * weights.y;
                     history += oldColor * weight;
@@ -3979,7 +4027,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         {
             float t, diffuseWeight;
             float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight);
-            bool animated;
+            uint animated;
             const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t, animated, true);
             if (t >= 0.0)
             {
@@ -4321,9 +4369,9 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 moving = moving || (hit.dynamic && (hit.motion.w<=0.0 || fresnel<=0.45));
             }
             float t;
-            bool dynamicEmission;
+            uint dynamicEmission;
             const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, hit.vehicleOwner);
-            moving = moving || dynamicEmission;
+            moving = moving || dynamicEmission != 0u;
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
             {

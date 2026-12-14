@@ -3,6 +3,8 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
+#include <vector>
 #include <cstring>
 #include <stdexcept>
 #include "dxrscene.hpp"
@@ -124,6 +126,7 @@ namespace DxrReflections
 
         void Release()
         {
+            previousLenses = {};
             compiler.Cancel();
             pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
             compactTrace = coreReady = clearedReflection = wroteMotion = false;
@@ -720,6 +723,12 @@ namespace DxrReflections
                 if (cb.waterFlags)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
+                LensMap lensMap{};
+                if (reflections && scene.HasEmissive())
+                    MapLenses(scene.MovingInstances(), frame->Fx, (cb.flags & F::HistoryValid) != 0, lensMap);
+                else
+                    previousLenses = {};
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + LensOffset, lensMap, sizeof(lensMap));
                 if (cb.environment[3] > 0.f)
                 {
                     // A sky miss or distant wall from last frame cannot rule out a
@@ -962,7 +971,9 @@ namespace DxrReflections
         static constexpr UINT64 TickerOffset = EffectsOffset + sizeof(Protocol::Effects) + sizeof(Ripples::Surface);
         using TrafficHeights = float[32][32];
         static constexpr UINT64 TrafficOffset = TickerOffset + sizeof(TickerCells);
-        static constexpr UINT64 ConstantStride = (TrafficOffset + sizeof(TrafficHeights) + 255) & ~UINT64(255);
+        static constexpr UINT64 LensOffset = TrafficOffset + sizeof(TrafficHeights);
+        using LensMap = uint32_t[64];
+        static constexpr UINT64 ConstantStride = (LensOffset + sizeof(LensMap) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);
@@ -993,6 +1004,52 @@ namespace DxrReflections
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
         ComPtr<ID3D12Resource> constantBuffer;
+        // Match the actual reflection frames. Game updates can be skipped and
+        // the compact dimmer table can be reordered on every scene upload.
+        struct LensRow
+        {
+            uint32_t owner = 0;
+            uint64_t materials = 0;
+            bool fallback = false;
+            float values[16]{};
+        };
+        std::array<LensRow, 64> previousLenses{};
+
+        void MapLenses(const std::vector<Protocol::Instance>& instances, const Protocol::Effects& fx,
+            bool valid, LensMap& mapping)
+        {
+            std::array<LensRow, 64> current{};
+            for (const auto& inst : instances)
+            {
+                const uint32_t index = (inst.Flags >> 24) - 1u;
+                if (!(inst.Flags & Protocol::InstanceFlags::VehicleLamp) || index >= current.size()) continue;
+                auto& row = current[index];
+                row.owner = inst.Owner;
+                row.materials = (row.materials ^ inst.Id) * 1099511628211ull;
+                row.materials = (row.materials ^ inst.Reserved) * 1099511628211ull;
+                row.fallback |= inst.Reserved == 0xbf800000u; // -1.f
+            }
+            for (size_t i = 0; i < current.size(); ++i)
+            {
+                auto& row = current[i];
+                if (!row.owner) continue;
+                std::memcpy(row.values, fx.Dimmers[i], sizeof(row.values));
+                if (!valid) continue;
+                for (uint32_t j = 0; j < previousLenses.size(); ++j)
+                {
+                    const auto& old = previousLenses[j];
+                    if (old.owner != row.owner || old.materials != row.materials) continue;
+                    if (row.fallback && old.values[15] != row.values[15]) break;
+                    uint32_t changed = 0;
+                    for (unsigned c = 0; c < 15; ++c)
+                        if (row.values[c] != old.values[c]) changed |= 1u << c;
+                    mapping[i] = ((j + 1u) << 16) | changed;
+                    break;
+                }
+            }
+            previousLenses = current;
+        }
+
         void* mappedConstants = nullptr;
         uint64_t timestampFreq = 0;
         UINT slot = 0;

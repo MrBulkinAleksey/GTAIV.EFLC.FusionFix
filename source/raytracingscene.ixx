@@ -177,6 +177,7 @@ namespace
         }
         std::vector<Instance> instances;
         std::vector<VehicleDimmers> dimmers;
+        uint64_t geometrySerial = 0;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
     };
@@ -4072,10 +4073,17 @@ namespace
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
         const auto previous = published.load();
-        if (!previous || previous->sceneEpoch != snapshot->sceneEpoch || previous->includeBuildings != snapshot->includeBuildings ||
-            previous->world != snapshot->world || previous->instances != snapshot->instances ||
-            previous->dimmers != snapshot->dimmers)
+        const bool geometryChanged = !previous || previous->sceneEpoch != snapshot->sceneEpoch ||
+            previous->includeBuildings != snapshot->includeBuildings || previous->world != snapshot->world ||
+            previous->worldCount != snapshot->worldCount || previous->instances != snapshot->instances;
+        if (geometryChanged || previous->dimmers != snapshot->dimmers)
+        {
+            // A switch changes frame constants only. Retain the geometry revision
+            // even across multiple channel updates between two render frames.
+            static uint64_t nextGeometrySerial = 0;
+            snapshot->geometrySerial = geometryChanged ? ++nextGeometrySerial : previous->geometrySerial;
             published.store(std::move(snapshot));
+        }
     }
 
     void ObserveSign(IDirect3DDevice9* real, UINT primitives, uint32_t frame, bool knownShader, uint32_t blend)
@@ -4925,9 +4933,12 @@ namespace
                 return true;
             }))
             link.moreToSend = true;
-        if (!sceneChanged && snapshot == link.sent && !link.moreToSend && !costsChanged && !retryTexture)
+        const bool sameGeometry = snapshot == link.sent || (snapshot && link.sent && snapshot->geometrySerial &&
+            snapshot->geometrySerial == link.sent->geometrySerial);
+        if (!sceneChanged && sameGeometry && !link.moreToSend && !costsChanged && !retryTexture)
         {
             PublishSigns(shared, snapshot.get());
+            link.sent = std::move(snapshot);
             return;
         }
 
