@@ -36,6 +36,7 @@ import drawcapture;
 import framehistory;
 import nightshadows;
 import renderskip;
+import vtablepatch;
 
 namespace
 {
@@ -106,6 +107,7 @@ namespace
         float objectToWorld[3][4]{}; // rows as used by D3D12_RAYTRACING_INSTANCE_DESC
         uint32_t flags = 0;
         uint32_t colorRgb8 = 0; // non-zero overrides mesh albedo (e.g. CVehicle primary paint color)
+        uint32_t surfaceOverride = 0;
         bool detailedTexture = false;
         uint16_t modelIndex = UINT16_MAX; // CPU only, for the material inspector
 
@@ -120,11 +122,16 @@ namespace
             };
         }
 
+        bool DistantCar() const
+        {
+            return !owner && modelIndex==UINT16_MAX && (flags & RayTracingSceneProtocol::InstanceFlags::Vehicle);
+        }
+
         bool operator==(const Instance& other) const
         {
             return owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
-                flags == other.flags && colorRgb8 == other.colorRgb8 && detailedTexture == other.detailedTexture &&
+                surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 && detailedTexture == other.detailedTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
     };
@@ -223,6 +230,53 @@ namespace
     // The game thread snapshots the pre-cull list while building its draw commands.
     std::mutex lightMutex;
     std::vector<rage::CLightSource> submittedLights;
+    std::array<Vector,16> fireSamples{};
+    unsigned fireCount=0;
+    float blastEvents[8][4]{};
+    unsigned blastSerial=0;
+    std::mutex blastMutex;
+
+    void CollectWaterBlasts(uint64_t now,const float* centre)
+    {
+        static uint64_t next=0;
+        if (now<next) return;
+        next=now+65;
+        std::array<Vector,16> samples;
+        unsigned count;
+        {
+            std::lock_guard lock(lightMutex);
+            samples=fireSamples;
+            count=fireCount;
+            fireCount=0;
+        }
+        static uint64_t seen[8]{};
+        for (unsigned i=0;i<count;++i)
+        {
+            const auto& p=samples[i];
+            const float dx=p.x-centre[0], dy=p.y-centre[1];
+            if (!(dx*dx+dy*dy<105*105 && std::abs(p.z)<200)) continue;
+            float z=0;
+            if (!Natives::GetWaterHeightNoWaves(p.x,p.y,p.z,&z) || !(std::abs(p.z-z)<5.f)) continue;
+            bool matched=false;
+            for (int type=0;type<=12 && !matched;++type)
+                matched=Natives::IsExplosionInSphere(type,p.x,p.y,p.z,5.f);
+            if (!matched) continue;
+            std::lock_guard lock(blastMutex);
+            bool duplicate=false;
+            for (int j=0;j<8;++j)
+            {
+                const float x=p.x-blastEvents[j][0],y=p.y-blastEvents[j][1];
+                if (now-seen[j]<900 && x*x+y*y<9.f) duplicate=true;
+            }
+            if (duplicate) continue;
+            const auto slot=blastSerial%8;
+            blastSerial=blastSerial%16777208u+1;
+            auto& e=blastEvents[slot];
+            e[0]=p.x; e[1]=p.y; e[2]=z; e[3]=float(blastSerial);
+            seen[slot]=now;
+        }
+    }
+
     struct EmergencyLights
     {
         float positions[128][3];
@@ -252,7 +306,6 @@ namespace
         uint32_t buildings = 0;
         uint32_t dummyObjects = 0;
         uint32_t lodParents = 0;
-        std::unordered_set<uintptr_t> coarseGroups;
         uint32_t buildingsReplacedByLod = 0;
         bool includeBuildings = true;
         bool valid = false;
@@ -985,6 +1038,7 @@ namespace
         float distanceSquared;
         WorldBox bounds;
         float priorityDistanceSquared = 0.0f;
+        uint32_t surface = 0;
     };
 
     // Conservative bounds of scaled entities and long map sections whose origin is outside the collection radius.
@@ -1304,6 +1358,7 @@ namespace
         read("Fence",I::Fence,0);
         read("Dry",0,S::Dry);
         read("IgnoreAlpha",0,S::Opaque);
+        read("RemoveBake",0,S::RemoveBake);
     }
 
     void SurfaceProperties(uintptr_t shader, Mesh& mesh)
@@ -2505,6 +2560,11 @@ namespace
         submittedLights.resize(address > 0x10000 && count <= 4096 ? count : 0);
         if (!submittedLights.empty() && !Copy(submittedLights.data(), address, count * sizeof(rage::CLightSource)))
             submittedLights.clear();
+        constexpr auto fire = rage::LF_TRAFFIC | rage::LF_MAP;
+        fireCount=0;
+        for (const auto& source:submittedLights)
+            if ((source.mFlags & fire)==fire && !(source.mFlags & rage::LF_VEHICLE) && fireCount<fireSamples.size())
+                fireSamples[fireCount++]={source.mPosition.x,source.mPosition.y,source.mPosition.z};
     }
 
     // A single material can span a row of unrelated shops. Recover each upright
@@ -2634,11 +2694,17 @@ namespace
     {
         Protocol::Sprite sprite;
         uint32_t frame;
+        float width,height;
     };
     std::vector<CapturedSprite> spriteDraws;
     uint32_t capturedSpriteCount = 0;
 
-    // CPU-supplied lit billboard quads only. Never map a device vertex buffer here.
+    bool IsSpriteShader(uint32_t id)
+    {
+        return id==2536 || id==2537 || id==2538 || id==2540 || id==2541;
+    }
+
+    // Consume a CPU copy only. Never read a mapped device buffer here.
     void ObserveSprites(IDirect3DDevice9* device, UINT first, UINT vertices, UINT triangles,
         const void* indices, D3DFORMAT format, const void* data, UINT stride)
     {
@@ -2650,7 +2716,7 @@ namespace
         if (!real || FAILED(real->GetVertexShader(&vs)) || !vs) return;
         const auto id = DrawCapture::ShaderNumber(vs,false);
         vs->Release();
-        if (id != 2536 && id != 2537 && id != 2538 && id != 2540 && id != 2541) return;
+        if (!IsSpriteShader(id)) return;
         DWORD dst = 0;
         float world[4][4];
         if (FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) ||
@@ -2676,7 +2742,7 @@ namespace
         const auto frame = FrameHistory::Frame();
         for (UINT i = 0; i < triangles*3 && i < 1536 && spriteDraws.size() < 256; i += 6)
         {
-            UINT index = i;
+            UINT index = !indices && vertices==triangles*2 ? (i/6)*4 : i;
             if (indices)
             {
                 const UINT bytes = format == D3DFMT_INDEX16 ? 2 : 4;
@@ -2700,9 +2766,17 @@ namespace
             }
             if (!std::ranges::all_of(s.Position,[](float v){ return std::abs(v) < 20000.f; })) continue;
             s.Opacity = (dst == D3DBLEND_ONE ? 1.f : -1.f)*float(argb >> 24)/255.f;
-            spriteDraws.push_back({s,frame});
+            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1])});
         }
     }
+
+#include "dxrparticles.inl"
+
+    struct FarCar { float values[20]; };
+    std::mutex trafficMutex;
+    std::array<FarCar,512> traffic{};
+    uint32_t trafficCount = 0, trafficFrame = 0;
+    uint64_t trafficTime = 0;
 
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted)
     {
@@ -2713,14 +2787,25 @@ namespace
             float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
             return x*x + y*y + z*z;
         };
-        for (auto it = spriteDraws.rbegin(); it != spriteDraws.rend() && fx.Particles < 24; ++it)
+        std::sort(spriteDraws.begin(),spriteDraws.end(),[&](const auto& a, const auto& b) {
+            const auto weight=[&](const auto& s) {
+                return std::abs(s.Opacity)*s.Radius*s.Radius/(1.f+distance2(s.Position,out.EyePosition));
+            };
+            return weight(a.sprite)<weight(b.sprite);
+        });
+        for (auto it = spriteDraws.rbegin(); it != spriteDraws.rend() && fx.Particles < 56; ++it)
         {
             const auto& s = it->sprite;
             if (distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
             for (uint32_t j = 0; j < fx.Particles; ++j)
                 duplicate |= distance2(s.Position,fx.Particle[j].Position) < 0.01f*s.Radius*s.Radius;
-            if (!duplicate) fx.Particle[fx.Particles++] = s;
+            if (!duplicate)
+            {
+                fx.ParticleShape[fx.Particles][0]=it->width;
+                fx.ParticleShape[fx.Particles][1]=it->height;
+                fx.Particle[fx.Particles++]=s;
+            }
         }
         spriteDraws.clear();
         const auto captured = fx.Particles;
@@ -2739,7 +2824,7 @@ namespace
         {
             constexpr auto fire = rage::LF_TRAFFIC | rage::LF_MAP;
             const bool particle = (source.mFlags & fire) == fire && !(source.mFlags & rage::LF_VEHICLE);
-            if (particle ? fx.Particles >= 32 : (!(source.mFlags & rage::LF_VEHICLE) ||
+            if (particle ? fx.Particles >= 64 : (!(source.mFlags & rage::LF_VEHICLE) ||
                 source.mType != rage::LT_SPOT || fx.Distant >= 32)) continue;
             Protocol::Light light{};
             if (!ConvertLight(&source,light)) continue;
@@ -2763,9 +2848,137 @@ namespace
                 append(s);
             }
         }
+        if (out.NightEmission>0.1f)
+        {
+            std::lock_guard lock(trafficMutex);
+            if (GetTickCount64()-trafficTime<150)
+                for (uint32_t j=0;j<trafficCount && fx.Distant<80;++j)
+                {
+                    const auto& a=traffic[j].values;
+                    if (!(a[19]>0) || !std::ranges::all_of(a,[](float v){return std::isfinite(v) && std::abs(v)<10000;})) continue;
+                    for (float side:{-0.65f,0.65f})
+                    {
+                        Protocol::Sprite lamp{};
+                        for (unsigned k=0;k<3;++k)
+                        {
+                            lamp.Position[k]=a[12+k]+side*a[k]+2.18f*a[4+k]+0.62f*a[8+k];
+                            lamp.Color[k]=std::clamp(a[16+k],0.f,1.f)*4.f;
+                        }
+                        lamp.Radius=0.46f;
+                        lamp.Opacity=std::clamp(a[19]*out.NightEmission,0.f,1.f);
+                        append(lamp);
+                    }
+                }
+        }
         std::lock_guard lock(coronaLock);
         if (GetTickCount64() - coronaTime < 150)
             for (unsigned i = 0; i < coronaCount; ++i) append(coronas[i]);
+    }
+
+    struct NamedSource { float xyz[3]; uint32_t key; uint64_t time; };
+    std::mutex namesMutex;
+    std::array<NamedSource,64> namedSources{};
+    uintptr_t sectionArray = 0, sectionIndex = 0;
+
+    uint32_t NameKey(const char* name, uint32_t hash = 2166136261u)
+    {
+        for (; *name; ++name)
+            hash = (hash ^ uint32_t(std::tolower(static_cast<unsigned char>(*name)))) * 16777619u;
+        return hash;
+    }
+
+#include "dxrsceneeditor.inl"
+
+    void RecordCutLight(SafetyHookContext& regs) noexcept
+    {
+        if (!reflectionsEnabled.load() || !pszCurrentCutsceneName) return;
+        const auto section = Read<uint32_t>(sectionIndex);
+        if (section >= 256 || regs.esi > 0x100000) return;
+        const auto base = Read<uintptr_t>(sectionArray + section*4);
+        char scene[33]{}, label[33]{};
+        NamedSource sample{};
+        if (!base || !Copy(scene,uintptr_t(pszCurrentCutsceneName),32) || !*scene ||
+            !Copy(label,base + regs.esi + 4,32) || !*label ||
+            !Copy(sample.xyz,Read<uintptr_t>(regs.esp + 20),12)) return;
+        sample.key = 1u + NameKey(label,NameKey("/",NameKey(scene))) % 0xffffffu;
+        sample.time = GetTickCount64();
+        std::lock_guard lock(namesMutex);
+        auto* slot = &namedSources.front();
+        for (auto& s : namedSources)
+        {
+            if (s.key == sample.key) { slot = &s; break; }
+            if (s.time < slot->time) slot = &s;
+        }
+        *slot = sample;
+    }
+
+    void RecordTraffic(SafetyHookContext& regs) noexcept
+    {
+        if (!reflectionsEnabled.load()) return;
+        const auto n = Read<uint32_t>(Read<uintptr_t>(regs.esp+8));
+        if (!n || n > 1820) return;
+        std::lock_guard lock(trafficMutex);
+        const auto frame = FrameHistory::Frame();
+        if (frame != trafficFrame) trafficCount = 0;
+        trafficFrame = frame;
+        auto count = (std::min)(n,uint32_t(traffic.size())-trafficCount);
+        if (count && Copy(traffic.data()+trafficCount,Read<uintptr_t>(regs.esp+4),count*sizeof(FarCar)))
+        {
+            trafficCount += count;
+            trafficTime = GetTickCount64();
+        }
+    }
+
+    void AddTraffic(Snapshot& snapshot, const float* centre)
+    {
+        // Use the native instance basis and fade with one reusable low-poly shell.
+        // The distant pass has no CPU copy of the bound vehicle vertex buffer.
+        static auto shell = [] {
+            auto m = std::make_shared<Mesh>();
+            m->id = ++nextMeshId;
+            for (int level=0; level<3; ++level)
+            {
+                const float w = level == 2 ? 0.68f : 0.91f;
+                const float l = level == 2 ? 1.05f : 2.15f;
+                const float h = level == 2 ? 1.46f : level ? 0.83f : 0.15f;
+                for (int k=0;k<4;++k)
+                    m->positions.push_back({k==0 || k==3 ? -w:w,k<2 ? -l:l,h});
+            }
+            for (uint32_t j=0;j<8;++j)
+            {
+                uint32_t k = (j&~3u) | ((j+1)&3u);
+                m->indices.insert(m->indices.end(),{j,k,j+4,k,k+4,j+4});
+            }
+            m->indices.insert(m->indices.end(),{8,9,10,8,10,11,0,2,1,0,3,2});
+            return m;
+        }();
+        std::lock_guard lock(trafficMutex);
+        if (GetTickCount64()-trafficTime > 150) return;
+        for (uint32_t i=0;i<trafficCount && snapshot.instances.size()<Protocol::MaxInstances;++i)
+        {
+            const auto& a = traffic[i].values;
+            if (!std::ranges::all_of(a,[](float f){ return std::isfinite(f) && std::abs(f)<10000; })) continue;
+            const float dx=a[12]-centre[0], dy=a[13]-centre[1];
+            if (dx*dx+dy*dy<200*200 || dx*dx+dy*dy>500*500 || a[19]<=0) continue;
+            bool valid=true;
+            for (int j=0;j<12;j+=4)
+            {
+                const float length2=a[j]*a[j]+a[j+1]*a[j+1]+a[j+2]*a[j+2];
+                valid &= length2>0.01f && length2<100.f;
+            }
+            if (!valid) continue;
+            auto& car=snapshot.instances.emplace_back();
+            car.mesh=shell;
+            car.flags=Protocol::InstanceFlags::Vehicle;
+            car.colorRgb8=0x010101;
+            for (unsigned r=0;r<3;++r)
+            {
+                for (int c=0;c<4;++c) car.objectToWorld[r][c]=a[c*4+r];
+                car.colorRgb8 |= uint32_t(std::clamp(a[16+r],0.f,1.f)*255.f)<<(8*r);
+            }
+            if (a[19]<1.f) car.surfaceOverride=Protocol::SurfaceFlags::LodTransition |
+                (uint32_t(255*a[19])<<16) | ((i*2654435761u)&0xff000000u);
+        }
     }
 
     void FillLights(Protocol::FrameData& out)
@@ -2834,13 +3047,24 @@ namespace
         if (const auto key = cinematicKey.load())
         {
             namespace F = Protocol::LightFlags;
+            std::lock_guard lock(namesMutex);
+            const auto now = GetTickCount64();
             for (auto& light : lights)
                 if (!(light.Flags & (F::Emergency | F::Vehicle | F::Fill | F::Lamp)))
                 {
                     light.Flags |= F::Cinematic;
                     light.Pad[0] = float(key);
+                    float best = 0.01f;
+                    for (const auto& s : namedSources)
+                    {
+                        if (!s.key || now-s.time>120) continue;
+                        const float x=s.xyz[0]-light.Position[0], y=s.xyz[1]-light.Position[1], z=s.xyz[2]-light.Position[2];
+                        const float d=x*x+y*y+z*z;
+                        if (d<best) { best=d; light.Pad[0]=float(s.key); }
+                    }
                 }
         }
+        ApplyLightRules(out,lights);
         out.LightCount = uint32_t((std::min)(lights.size(), size_t(Protocol::MaxLights)));
         static uint64_t nextLightLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLightLog)
@@ -2927,7 +3151,14 @@ namespace
         const float dxC = centre[0] - staticCache.centre[0];
         const float dyC = centre[1] - staticCache.centre[1];
         const float dzC = centre[2] - staticCache.centre[2];
-        const bool refreshStatic = !staticCache.valid ||
+        static std::shared_ptr<const SceneRules> previousRules;
+        static int previousHour = -1;
+        const auto rules=sceneRules.load();
+        const int hourNow=CClock::ms_nGameClockHours ? CClock::GetHours() : 0;
+        const bool rulesChanged=previousRules!=rules || (hourNow!=previousHour && rules && !rules->empty());
+        previousRules=rules;
+        previousHour=hourNow;
+        const bool refreshStatic = rulesChanged || !staticCache.valid ||
             staticCache.includeBuildings != includeBuildings ||
             (now - staticCache.lastRefresh >= 500) ||
             (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
@@ -3038,7 +3269,19 @@ namespace
             {
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
                 const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
-                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds });
+                uint32_t surface = 0;
+                if (!dynamic && rules)
+                    for (const auto& r:*rules)
+                    {
+                        if (r.model!=int(index) || !r.Active(hourNow) || !r.Contains(placement.rows[0][3],
+                            placement.rows[1][3],placement.rows[2][3])) continue;
+                        if (r.hide) return;
+                        if (r.family) surface=(surface&~(7u<<Protocol::SurfaceFlags::FamilyShift)) |
+                            (r.family<<Protocol::SurfaceFlags::FamilyShift);
+                        if (r.dry) surface|=Protocol::SurfaceFlags::Dry;
+                        if (r.removeBake) surface|=Protocol::SurfaceFlags::RemoveBake;
+                    }
+                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds, 0.f, surface });
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
                 else if (flags & Protocol::InstanceFlags::Vehicle)
@@ -3072,6 +3315,7 @@ namespace
             camera = priorityCamera;
             if (camera.adaptive) casters = priorityCasters;
         }
+        if (camera.water) CollectWaterBlasts(now,centre);
         const auto reflections = ReflectedPriorityFrusta(camera);
         {
             std::lock_guard lock(priorityCameraMutex);
@@ -3230,30 +3474,42 @@ namespace
                 const Candidate* parent = nullptr;
                 bool keepDetail = false;
                 bool useParent = false;
-            };
-            const auto isDistantBuilding = [](const Candidate& candidate, uintptr_t group)
-            {
-                // Keep siblings together. Stagger transitions across city blocks and
-                // avoid switching back on the next small camera movement.
-                const float offset = float(((group >> 4) * 2654435761u) >> 28) - 7.5f;
-                const float limit = std::sqrt(DetailedBuildingRadiusSquared) + offset +
-                    (staticCache.coarseGroups.contains(group) ? -5.f : 5.f);
-                return (candidate.flags & Protocol::InstanceFlags::Building) != 0 &&
-                    candidate.distanceSquared > limit * limit;
+                uint32_t transition = 0;
+                uint8_t nativeAlpha = 0;
+                float nearest = 1.e9f;
             };
             std::unordered_map<uintptr_t, BuildingLodGroup> lodGroups;
             for (const auto& candidate : staticCandidates)
             {
                 if (candidate.parent)
-                    lodGroups[candidate.parent].keepDetail |= !isDistantBuilding(candidate, candidate.parent);
+                {
+                    auto& g = lodGroups[candidate.parent];
+                    g.keepDetail |= !(candidate.flags & Protocol::InstanceFlags::Building);
+                    g.nearest = (std::min)(g.nearest, candidate.distanceSquared);
+                    const auto alpha = SceneCEBase() ? Read<uint8_t>(candidate.entity + 0x63) : uint8_t(255);
+                    g.nativeAlpha = (std::max)(g.nativeAlpha, alpha);
+                }
             }
             for (const auto& candidate : staticCandidates)
             {
                 const auto group = lodGroups.find(candidate.entity);
                 if (group == lodGroups.end())
                     continue;
-                if (isDistantBuilding(candidate, candidate.entity))
-                    group->second.parent = &candidate;
+                auto& g = group->second;
+                if (candidate.flags & Protocol::InstanceFlags::Building)
+                {
+                    const float distance = std::sqrt((std::min)(candidate.distanceSquared,g.nearest));
+                    const float radiusHD = std::sqrt(DetailedBuildingRadiusSquared);
+                    const bool native = g.nativeAlpha > 0 && g.nativeAlpha < 239;
+                    const int detail = native ? g.nativeAlpha :
+                        int(255.f * std::clamp((radiusHD+18.f-distance)/36.f,0.f,1.f));
+                    if (detail < 255)
+                    {
+                        g.parent = &candidate;
+                        if (detail) g.transition = Protocol::SurfaceFlags::LodTransition |
+                            (uint32_t(detail)<<16) | (((candidate.entity>>4)*2654435761u)&0xff000000u);
+                    }
+                }
                 // A higher LOD may cover several groups. Only replace groups of leaf buildings.
                 if (candidate.parent)
                     lodGroups.at(candidate.parent).keepDetail = true;
@@ -3273,16 +3529,15 @@ namespace
                             [](const auto& mesh) { return !mesh->decal && !mesh->storefront; });
                         group->second.keepDetail = !group->second.useParent;
                     }
-                    if (group->second.useParent)
+                    if (group->second.useParent && !group->second.transition)
                         continue;
                 }
                 const auto& meshes = resolveModelMeshes(candidate);
                 if (candidate.parent && hasWorldGeometry(meshes))
                     staticLodParents.insert(candidate.parent);
+                else if (group!=lodGroups.end() && group->second.useParent)
+                    group->second.transition=0; // keep the parent solid if a child failed to stream
             }
-            staticCache.coarseGroups.clear();
-            for (const auto& [id, group] : lodGroups)
-                if (group.useParent) staticCache.coarseGroups.insert(id);
             staticCache.instances.clear();
             staticCache.storefronts.clear();
             staticCache.instances.reserve(staticCandidates.size() * 2);
@@ -3290,12 +3545,14 @@ namespace
             for (const auto& candidate : staticCandidates)
             {
                 const auto group = lodGroups.find(candidate.parent);
-                if (group != lodGroups.end() && group->second.useParent)
+                if (group != lodGroups.end() && group->second.useParent && !group->second.transition)
                 {
                     ++stats.buildingsReplacedByLod;
                     continue;
                 }
-                if (staticLodParents.contains(candidate.entity))
+                const auto root = lodGroups.find(candidate.entity);
+                const bool blending = root != lodGroups.end() && root->second.useParent && root->second.transition;
+                if ((root==lodGroups.end() || !root->second.useParent) && staticLodParents.contains(candidate.entity))
                 {
                     ++omittedLod;
                     continue;
@@ -3312,6 +3569,13 @@ namespace
                     auto& instance = instances.emplace_back();
                     instance.modelIndex = candidate.model;
                     instance.mesh = mesh;
+                    if (!mesh->storefront && !mesh->decal)
+                    {
+                        if (blending) instance.surfaceOverride = root->second.transition | Protocol::SurfaceFlags::LodParent;
+                        else if (group != lodGroups.end() && group->second.useParent)
+                            instance.surfaceOverride = group->second.transition;
+                    }
+                    instance.surfaceOverride |= candidate.surface;
                     instance.sourceEntity = isDummy ? candidate.entity : 0;
                     instance.flags = candidate.flags;
                     instance.colorRgb8 = 0;
@@ -3496,6 +3760,7 @@ namespace
                 instance.mesh = mesh;
                 instance.flags = candidate.flags;
                 instance.owner = candidate.entity;
+                instance.surfaceOverride = candidate.surface;
                 instance.colorRgb8 = vehiclePaint;
                 instance.contact = contact;
                 instance.waterZ = waterZ;
@@ -3551,6 +3816,7 @@ namespace
                 snapshot->instances.push_back(inst);
             }
         };
+        AddTraffic(*snapshot,centre);
         const auto worldInstanceCount = snapshot->instances.size();
         appendInstances(storefronts, false);
         appendInstances(staticCache.storefronts, true);
@@ -3714,9 +3980,7 @@ namespace
     std::vector<LampDraw> lampDraws;
     std::vector<std::pair<uint32_t, uint16_t>> lampOwners;
     std::atomic<uint32_t> debugView{0};
-    std::mutex editorMutex;
-    Protocol::AreaEmitter editedLights[8]{};
-    uint32_t editSerial = 0;
+
 
     struct DamageOwner
     {
@@ -4061,6 +4325,14 @@ namespace
         out.Fx.WaterWind[0] = 0.93f;
         out.Fx.WaterWind[1] = 0.37f;
         out.Fx.WaterWind[2] = currentFrame.Fx.WaterWind[2];
+        {
+            std::lock_guard lock(trafficMutex);
+            out.Fx.WaterWind[3] = trafficCount && GetTickCount64()-trafficTime<150 ? 1.f : 0.f;
+        }
+        {
+            std::lock_guard lock(blastMutex);
+            std::memcpy(out.Fx.Blasts,blastEvents,sizeof(blastEvents));
+        }
         out.Fx.Debug = debugView.load();
         {
             std::lock_guard lock(editorMutex);
@@ -4170,7 +4442,8 @@ namespace
             const auto& a = next.instances[i];
             const auto& b = old.instances[j];
             if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId || a.deform != b.deform ||
-                a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.colorRgb8 != b.colorRgb8)
+                a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture ||
+                ((a.surfaceOverride!=b.surfaceOverride || a.colorRgb8!=b.colorRgb8) && !(a.DistantCar() && b.DistantCar())))
                 return false;
             if (link.dynamicSlots[j] == UINT32_MAX || !a.dynamicMeshId) continue;
             if (!a.palette || a.palette->empty() ||
@@ -4190,6 +4463,11 @@ namespace
                 std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
             out.Contact = inst.contact;
             out.WaterZ = inst.waterZ;
+            if (inst.DistantCar())
+            {
+                out.Surface=inst.surfaceOverride;
+                out.AlbedoRgb8=inst.colorRgb8;
+            }
             if (!inst.dynamicMeshId) continue;
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
                 uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
@@ -4513,7 +4791,14 @@ namespace
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
-                out.Surface = mesh.surface;
+                out.Surface = mesh.surface | instance.surfaceOverride;
+                const auto family=(out.Surface>>Protocol::SurfaceFlags::FamilyShift)&7u;
+                if (family && family<=5 && !mesh.storefront && !mesh.decal && !mesh.emissive)
+                {
+                    namespace I=Protocol::InstanceFlags;
+                    constexpr uint32_t families[]={0,I::Metal,I::Masonry,I::Fabric,I::Plastic,I::Road};
+                    out.Flags=(out.Flags & ~(I::Metal|I::Masonry|I::Fabric|I::Plastic|I::Road)) | families[family];
+                }
                 out.Tint = mesh.tint;
                 out.Layers = out.Damage = 0;
                 if ((out.Flags & Protocol::InstanceFlags::Ped) && diffuseSlot && mesh.damageTexture &&
@@ -4579,6 +4864,8 @@ namespace
             {
                 CIniReader ini("");
                 ReadMaterialRules(ini);
+                ReadSceneRules(ini);
+                IniReload::Add(ReadSceneRules);
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
@@ -4619,7 +4906,25 @@ namespace
                         static auto tickerHook = safetyhook::create_mid(site, ObserveTicker);
                     }
                 }
+                if (const auto base = SceneCEBase())
+                {
+                    const auto flush=base+0x966ce0;
+                    if (Read<uint32_t>(flush)==0x83ec8b55 && Read<uint32_t>(flush+11)==0x830c7d8b)
+                    {
+                        static auto trafficHook=safetyhook::create_mid(reinterpret_cast<void*>(flush),RecordTraffic);
+                    }
+                    const auto cut=base+0x5ca7e0;
+                    if (Read<uint32_t>(cut)==0x83ec8b55 && Read<uint8_t>(cut+6)==0xa1 &&
+                        Read<uint8_t>(cut+0x2d3)==0xe8)
+                    {
+                        sectionArray=Read<uintptr_t>(cut+17);
+                        sectionIndex=Read<uintptr_t>(cut+7);
+                        static auto namedHook=safetyhook::create_mid(reinterpret_cast<void*>(cut+0x2d3),RecordCutLight);
+                    }
+                }
                 RenderSkip::pSpriteObserver = &ObserveSprites;
+                if (ini.ReadInteger("REFLECTIONS","RayTracingParticleStreams",1))
+                    RenderSkip::pBufferedSpriteObserver = &ObserveBufferedSprites;
                 DrawCapture::AddObserver(&ObserveEmission);
                 Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
@@ -4678,6 +4983,7 @@ namespace
                     lastPlayer = player;
                     lastGameTime = gameTime;
                     std::memcpy(lastCameraPos, centre, sizeof(centre));
+                    SceneEditor();
                     Collect(now, centre, player);
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish, debugSceneLog);
@@ -4753,6 +5059,13 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             refits += (inst.Flags & RayTracingSceneProtocol::InstanceFlags::Ped) && inst.Owner != 0;
         }
     }
+    unsigned fades=0,farCars=0,cinematic=0;
+    for (size_t i=0;i<packet.InstanceCount && i<RayTracingSceneProtocol::MaxInstances;++i)
+    {
+        const auto& inst=packet.Instances[i];
+        fades+=(inst.Surface&RayTracingSceneProtocol::SurfaceFlags::LodTransition)!=0;
+        farCars+=(inst.Flags&RayTracingSceneProtocol::InstanceFlags::Vehicle) && !inst.Owner;
+    }
     unsigned fallbackFills = 0, fills = 0, textured = 0, beams = 0, ownedBeams = 0;
     float nearestFill = 1e9f;
     for (uint32_t i = 0; i < packet.Frame.LightCount && i < RayTracingSceneProtocol::MaxLights; ++i)
@@ -4764,6 +5077,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             ++beams;
             if (light.Pad[0] != 0.f) ++ownedBeams;
         }
+        if (light.Flags & L::Cinematic) ++cinematic;
         if (light.Flags & L::OutdoorFill) ++fallbackFills;
         if (!(light.Flags & L::Window)) continue;
         ++fills;
@@ -4800,6 +5114,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
+        std::format("transition meshes {} distant cars {} cinematic lights {} ",fades,farCars,cinematic) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
         "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,

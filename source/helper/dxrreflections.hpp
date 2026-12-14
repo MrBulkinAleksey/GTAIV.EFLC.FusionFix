@@ -232,7 +232,19 @@ namespace DxrReflections
                         log("DXR storefront reflections disabled: %s", ex.what());
                     }
                 }
-                const bool traceGlass = glass && psoGlass;
+                if (glass && psoGlass && !glassHitDistance && !glassFailed)
+                {
+                    try
+                    {
+                        glassHitDistance=CreateUavTexture((texWidth+1)/2,(texHeight+1)/2,DXGI_FORMAT_R32_FLOAT);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        glassFailed=true;
+                        log("DXR glass history allocation failed: %s",e.what());
+                    }
+                }
+                const bool traceGlass = glass && psoGlass && glassHitDistance;
                 bool traceWater = water && frame->Water && !waterFailed && !lightingFailed;
                 bool lighting = !lightingFailed && (traceWater || (frame->Flags & Protocol::ReflectionFlags::Lighting));
                 const bool surfaceLighting = lighting && (frame->Flags &
@@ -472,7 +484,7 @@ namespace DxrReflections
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
                 if (cb.waterFlags)
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
-                        !cb.waterHistory || !(cb.flags & F::HistoryValid));
+                        !cb.waterHistory || !(cb.flags & F::HistoryValid), frame->Fx);
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
@@ -789,7 +801,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 16;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 26;
+        static constexpr UINT UavCount = 27;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 7;
@@ -850,6 +862,7 @@ namespace DxrReflections
         uint32_t lastWater = 0;
         float waterEye[3]{}, waterForward[3]{};
         uint32_t unavailable = 0;
+        ComPtr<ID3D12Resource> glassHitDistance;
         bool wroteMotion = false, previousGlass = false;
         uint32_t parity = 0;
         uint32_t sceneEpoch = 0;
@@ -911,6 +924,10 @@ namespace DxrReflections
             D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
             desc.pRootSignature = rootSig.Get();
             desc.CS = { bytecode, size };
+#ifdef FF_DXR_OMM
+            if (DxrScene::SupportsOpacityMaps(device))
+                desc.Flags=D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS;
+#endif
             ComPtr<ID3D12PipelineState> pso;
             const HRESULT result = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso));
             if (FAILED(result))
@@ -1172,6 +1189,8 @@ namespace DxrReflections
             oldGiReservoirs.Reset();
             giFailed = lastGi = false;
             unavailable = 0;
+            glassHitDistance.Reset();
+            previousGlass=false;
             historyA.Reset();
             historyB.Reset();
             geometryA.Reset();
@@ -1300,6 +1319,7 @@ namespace DxrReflections
             makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 26, glassHitDistance.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 7, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 8, reflectionMotion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 9, lightingDelta.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

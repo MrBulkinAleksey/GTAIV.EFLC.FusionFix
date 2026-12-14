@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <climits>
 #include <map>
 #include <iterator>
 #include <cstring>
@@ -38,10 +39,22 @@ namespace DxrScene
     };
     static_assert(sizeof(InstanceMeta) == 112 && offsetof(InstanceMeta, surface) == 96);
 
+#if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT) && D3D12_SDK_VERSION >= 619
+    inline bool SupportsOpacityMaps(ID3D12Device* device)
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+        return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,&options,sizeof(options))) &&
+            options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_2;
+    }
+#define FF_DXR_OMM 1
+#endif
+
     class Scene
     {
     public:
-        static constexpr uint64_t TextureTableBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
+        static constexpr uint64_t TextureHeaderBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
+        static constexpr uint64_t TextureTableBytes = TextureHeaderBytes * 2;
+        static_assert(Protocol::MaxTextureSlots == 4608); // shader opacity table offset
 
         ~Scene()
         {
@@ -102,6 +115,7 @@ namespace DxrScene
                 const auto buildStart = firstBuild ? GetTickCount64() : 0;
                 LARGE_INTEGER begin{}, end{};
                 QueryPerformanceCounter(&begin);
+                if (firstBuild) log("DXR opacity maps: %s",hardwareOpacity ? "hardware + shader" : "shader");
                 const auto built = Build();
                 QueryPerformanceCounter(&end);
                 const uint64_t elapsed = end.QuadPart - begin.QuadPart;
@@ -117,6 +131,9 @@ namespace DxrScene
                 if (GetTickCount64() >= nextLog)
                 {
                     nextLog = GetTickCount64() + 3000;
+                    if (hardwareOpacity)
+                        log("DXR uniform opacity maps: %zu resident meshes",size_t(std::count_if(bottoms.begin(),bottoms.end(),
+                            [](const auto& pair){ return pair.second.opacitySlot!=0; })));
                     log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, signs.size(), shared->ResidentMeshes, built, rejectedMeshes,
                         residentTextures, residentTextureBytes / 1048576.0, texturePoolBytes / 1048576.0,
@@ -264,6 +281,7 @@ namespace DxrScene
             uint32_t triangleOffset = 0;
             bool dynamic = false;
             bool cutout = false;
+            uint32_t opacitySlot = 0, opacityVersion = 0;
             bool emissive = false;
             bool storefront = false;
             uint32_t vertices = 0;
@@ -294,6 +312,10 @@ namespace DxrScene
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
         std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
+        struct Coverage { uint32_t words[4]{}, version=0; };
+        std::vector<Coverage> coverage=std::vector<Coverage>(Protocol::MaxTextureSlots);
+        bool hardwareOpacity=false;
+        std::unordered_map<uint64_t,uint32_t> opacitySlots;
         uint32_t residentTextures = 0;
         uint64_t residentTextureBytes = 0;
         uint32_t standardTexturePoolBytes = 0;
@@ -501,6 +523,9 @@ namespace DxrScene
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
             standardTexturePoolBytes = Protocol::TextureSlots(blasBudgetMiB, false) * Protocol::StandardTextureSlotBytes;
             texturePoolBytes = standardTexturePoolBytes + Protocol::TextureSlots(blasBudgetMiB, true) * Protocol::DetailedTextureSlotBytes;
+#ifdef FF_DXR_OMM
+            hardwareOpacity=SupportsOpacityMaps(device.Get());
+#endif
             texturePool = Buffer(TextureTableBytes + texturePoolBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             return true;
         }
@@ -529,7 +554,9 @@ namespace DxrScene
             if (shared->TextureBytes == 0 || shared->TextureBytes > Protocol::TextureCapacity)
                 return;
 
-            auto upload = Buffer(shared->TextureBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            // One 8x8, two-bit opacity map per slot. Each cell covers the full
+            // bilinear footprint, including wrap, so mixed cells always fall back.
+            auto upload = Buffer(shared->TextureBytes + TextureHeaderBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
             void* mapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(upload->Map(0, &noRead, &mapped), "could not map texture upload");
@@ -565,6 +592,26 @@ namespace DxrScene
                 residentTextureBytes += pixelBytes;
                 textureSizes[index] = pixelBytes;
 
+                uint32_t opacity[4]{};
+                const auto* pixels = shared->TextureData + pixelsOffset;
+                for (unsigned y=0;y<8;++y)
+                    for (unsigned x=0;x<8;++x)
+                    {
+                        unsigned state=3;
+                        for (int j=int(y*record.Height/8)-1;state && j<=int(((y+1)*record.Height+7)/8);++j)
+                            for (int i=int(x*record.Width/8)-1;state && i<=int(((x+1)*record.Width+7)/8);++i)
+                            {
+                                const auto u=(i+int(record.Width))%int(record.Width);
+                                const auto v=(j+int(record.Height))%int(record.Height);
+                                const auto alpha=pixels[4*(v*record.Width+u)+3];
+                                state &= alpha==0 ? 1u : alpha==255 ? 2u : 0u;
+                            }
+                        opacity[y/2] |= state << (2*(x+8*(y&1)));
+                    }
+                std::memcpy(coverage[index].words,opacity,sizeof(opacity));
+                ++coverage[index].version;
+                const uint64_t mapOffset = uint64_t(index)*16;
+                std::memcpy(dst+shared->TextureBytes+mapOffset,opacity,sizeof(opacity));
                 const uint32_t header[4] = { byteOffset, record.Width, record.Height, record.Flags };
                 std::memcpy(dst + offset, header, sizeof(header));
                 if (!transitioned)
@@ -572,6 +619,8 @@ namespace DxrScene
                     Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                     transitioned = true;
                 }
+                list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes+mapOffset,upload.Get(),
+                    shared->TextureBytes+mapOffset,sizeof(opacity));
                 list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), offset, sizeof(header));
                 list->CopyBufferRegion(texturePool.Get(), byteOffset, upload.Get(), pixelsOffset, pixelBytes);
                 offset = pixelsOffset + pixelBytes;
@@ -629,6 +678,63 @@ namespace DxrScene
             Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
+        static float halfValue(uint32_t bits)
+        {
+            const int exponent = (bits >> 10) & 31;
+            const float m = float(bits & 1023) + (exponent ? 1024.0f : 0.0f);
+            return std::ldexp((bits & 32768) ? -m : m, (exponent ? exponent : 1) - 25);
+        }
+
+#ifdef FF_DXR_OMM
+        // Uniform OMM indices need no persistent OMM array. Bound the entire UV
+        // triangle, including every touched cell, and leave all mixed triangles
+        // to the shader. Unknown-opaque preserves the full alpha test.
+        ComPtr<ID3D12Resource> UniformOpacity(const Protocol::Geometry& mesh,const uint8_t* data,uint32_t slot)
+        {
+            const auto* indices=reinterpret_cast<const uint32_t*>(data+mesh.Vertices*12);
+            const auto* uv=indices+mesh.Indices;
+            const auto& map=coverage[slot-1];
+            const unsigned count=mesh.Indices/3;
+            std::vector<uint32_t> values(count,uint32_t(D3D12_RAYTRACING_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE));
+            unsigned known=0;
+            for (unsigned i=0;i<count;++i)
+            {
+                int lo[2]={INT_MAX,INT_MAX},hi[2]={INT_MIN,INT_MIN};
+                bool valid=true;
+                for (unsigned j=0;j<3;++j)
+                {
+                    const auto ix=indices[i*3+j];
+                    if (ix>=mesh.Vertices) return {};
+                    for (int axis=0;axis<2;++axis)
+                    {
+                        const auto bits=uv[ix]>>(axis*16);
+                        if ((bits&0x7c00)==0x7c00) valid=false;
+                        int v=int(std::floor(halfValue(bits)*8.f));
+                        lo[axis]=(std::min)(lo[axis],v);
+                        hi[axis]=(std::max)(hi[axis],v);
+                    }
+                }
+                if (!valid || hi[0]-lo[0]>=8 || hi[1]-lo[1]>=8) continue;
+                unsigned state=3;
+                for (int y=lo[1];state && y<=hi[1];++y)
+                    for (int x=lo[0];state && x<=hi[0];++x)
+                        state &= map.words[(y&7)/2] >> (2*((x&7)+8*(y&1)));
+                if (state!=1 && state!=2) continue;
+                values[i]=state==1 ? uint32_t(D3D12_RAYTRACING_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_TRANSPARENT) :
+                    uint32_t(D3D12_RAYTRACING_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE);
+                ++known;
+            }
+            if (!known) return {};
+            auto upload=Buffer(count*4,true,D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* ptr=nullptr;
+            const D3D12_RANGE empty{0,0};
+            Check(upload->Map(0,&empty,&ptr),"could not map opacity indices");
+            std::memcpy(ptr,values.data(),count*4);
+            upload->Unmap(0,nullptr);
+            return upload;
+        }
+#endif
+
         bool BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data, uint32_t& requiredBytes)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
@@ -658,6 +764,25 @@ namespace DxrScene
             build.Inputs.NumDescs = 1;
             build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             build.Inputs.pGeometryDescs = &geometry;
+            uint32_t opacitySlot=0;
+            auto* inputs=&geometry.Triangles;
+#ifdef FF_DXR_OMM
+            auto triangles=geometry.Triangles;
+            D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC linkage{};
+            if (hardwareOpacity && cutout && !dynamic && !emissive && !storefront && hasUvs)
+                if (const auto it=opacitySlots.find(mesh.Id);it!=opacitySlots.end())
+                    if (auto indices=UniformOpacity(mesh,data,it->second))
+                    {
+                        opacitySlot=it->second;
+                        inputs=&triangles;
+                        linkage.OpacityMicromapIndexFormat=DXGI_FORMAT_R32_UINT;
+                        linkage.OpacityMicromapIndexBuffer={indices->GetGPUVirtualAddress(),4};
+                        staging.push_back(std::move(indices));
+                        geometry.Type=D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES;
+                        geometry.OmmTriangles={&triangles,&linkage};
+                        build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS;
+                    }
+#endif
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
             device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
             requiredBytes = UINT32_MAX;
@@ -737,12 +862,6 @@ namespace DxrScene
                     }
                     if (tangents)
                     {
-                        const auto halfValue = [](uint32_t bits)
-                        {
-                            const int exponent = (bits >> 10) & 31;
-                            const float m = float(bits & 1023) + (exponent ? 1024.0f : 0.0f);
-                            return std::ldexp((bits & 32768) ? -m : m, (exponent ? exponent : 1) - 25);
-                        };
                         const float du = halfValue(vertUvs[i1]) - halfValue(vertUvs[i0]);
                         const float dv = halfValue(vertUvs[i1] >> 16) - halfValue(vertUvs[i0] >> 16);
                         const float eu = halfValue(vertUvs[i2]) - halfValue(vertUvs[i0]);
@@ -784,13 +903,13 @@ namespace DxrScene
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,
                     mesh.Vertices, mesh.Indices, (mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                geometry.Triangles.VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
-                geometry.Triangles.IndexBuffer = persistentIb->GetGPUVirtualAddress();
+                inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
+                inputs->IndexBuffer = persistentIb->GetGPUVirtualAddress();
             }
             else
             {
-                geometry.Triangles.VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
-                geometry.Triangles.IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
+                inputs->VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
+                inputs->IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
             }
 
             const uint64_t scratchCapacity = bottomScratch ? bottomScratch->GetDesc().Width : 0;
@@ -817,6 +936,8 @@ namespace DxrScene
             entry.tangents = tangents;
             entry.dynamic = dynamic;
             entry.cutout = cutout;
+            entry.opacitySlot=opacitySlot;
+            if (opacitySlot) entry.opacityVersion=coverage[opacitySlot-1].version;
             entry.emissive = emissive;
             entry.storefront = storefront;
             if ((storefront || emissive) && mesh.Vertices)
@@ -1198,6 +1319,17 @@ namespace DxrScene
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
             Barrier(nullptr);
             UploadTextures();
+            opacitySlots.clear();
+            if (hardwareOpacity && hasNewMeshes)
+                for (uint32_t i=shared->DynamicCount;i<shared->InstanceCount;++i)
+                {
+                    const auto& inst=shared->Instances[i];
+                    const uint32_t slot=inst.DiffuseTextureSlot;
+                    if (slot && slot<=Protocol::MaxTextureSlots && textureSizes[slot-1] &&
+                        !(inst.Surface & (Protocol::SurfaceFlags::Opaque|Protocol::SurfaceFlags::LodTransition)) &&
+                        !(inst.Flags & (Protocol::InstanceFlags::Layer|Protocol::InstanceFlags::ThinGlass)))
+                        opacitySlots.try_emplace(inst.Id,slot);
+                }
 
             uint8_t* dynMapped = nullptr;
             uint64_t dynUploadCursor = 0;
@@ -1281,7 +1413,7 @@ namespace DxrScene
             const D3D12_RANGE noRead{ 0, 0 };
             Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
             // A packet may predate the last change of membership. Restore its static tail once.
-            const bool motion = shared->MotionOnly && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
+            const bool motion = shared->MotionOnly && !(hardwareOpacity && shared->TextureBytes) && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
                 shared->InstanceCount == placedInstances && previousDescs.size() == placedInstances;
             if (!motion)
             {
@@ -1366,6 +1498,15 @@ namespace DxrScene
                     if (determinant < 0.0f)
                         desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
                 }
+                if (instance.Surface & Protocol::SurfaceFlags::LodTransition)
+                    desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+#ifdef FF_DXR_OMM
+                const auto omm=found->second.opacitySlot;
+                if (omm && (instance.DiffuseTextureSlot!=omm || coverage[omm-1].version!=found->second.opacityVersion ||
+                    (instance.Surface & (Protocol::SurfaceFlags::Opaque|Protocol::SurfaceFlags::LodTransition)) ||
+                    (instance.Flags & (Protocol::InstanceFlags::Layer|Protocol::InstanceFlags::ThinGlass))))
+                    desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_DISABLE_OMMS;
+#endif
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
                 if (motion && std::memcmp(&previousDescs[placed], &desc, sizeof(desc)))
@@ -1438,6 +1579,8 @@ namespace DxrScene
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
                 meta.materialSlots = instance.MaterialSlots;
                 meta.surface = instance.Surface;
+                if (!bottom.cutout && !bottom.emissive && (meta.surface & Protocol::SurfaceFlags::LodTransition))
+                    meta.surface |= Protocol::SurfaceFlags::Opaque;
                 meta.layers = instance.Layers;
                 meta.tint = instance.Tint;
                 meta.damage = instance.Damage;

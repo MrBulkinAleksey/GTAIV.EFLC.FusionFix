@@ -27,7 +27,7 @@ namespace DxrReflections
         };
         std::unordered_map<uint32_t, Source> previous;
         std::vector<Impulse> waves;
-        uint32_t last = 0;
+        uint32_t last = 0, consumed[8]{};
 
         // Double-buffered, 0.75 m water-height grid. Shift by whole cells
         // when the eye moves, retaining world-aligned wakes in the overlap.
@@ -105,7 +105,7 @@ namespace DxrReflections
         } data{};
         static_assert(sizeof(Data) == 4864);
 
-        uint32_t Prepare(const DxrScene::Scene& scene, const float* eye, const float* grid, uint32_t time, bool reset)
+        uint32_t Prepare(const DxrScene::Scene& scene, const float* eye, const float* grid, uint32_t time, bool reset, const RayTracingSceneProtocol::Effects& effects)
         {
             if (!field || reset || time-last > 500u)
             {
@@ -118,6 +118,25 @@ namespace DxrReflections
             }
             for (auto* layer : {field.get(),swell.get()})
                 layer->Move(int(std::floor(eye[0]/layer->cell))-Side/2,int(std::floor(eye[1]/layer->cell))-Side/2);
+            for (unsigned i=0;i<8;++i)
+            {
+                const auto& b=effects.Blasts[i];
+                const auto serial=uint32_t(b[3]);
+                if (!serial || consumed[i]==serial) continue;
+                consumed[i]=serial;
+                if (reset || !last) continue;
+                Source contact{b[0],b[1],b[2],time,0.f,8u};
+                waves.push_back({contact,0.16f});
+                for (auto layer:{field.get(),swell.get()})
+                {
+                    layer->Push(b[0],b[1],-0.1f);
+                    for (int j=0;j<12;++j)
+                    {
+                        const float angle=j*0.5235988f;
+                        layer->Push(b[0]+2.f*layer->cell*std::cos(angle),b[1]+2.f*layer->cell*std::sin(angle),0.042f);
+                    }
+                }
+            }
             if (time - last >= 100u || previous.empty())
             {
                 last = time;

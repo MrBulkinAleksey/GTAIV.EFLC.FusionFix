@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 30;
+    constexpr uint32_t Version = 31;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -137,6 +137,10 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Interior = 32u;
         constexpr uint32_t Tint = 64u;
         constexpr uint32_t DamageWeights = 128u;
+        constexpr uint32_t RemoveBake = 256u;
+        constexpr uint32_t LodParent = 512u;
+        constexpr uint32_t FamilyShift = 11; // 3 bits for map placement overrides
+        constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 
     struct Instance
@@ -274,12 +278,14 @@ namespace RayTracingSceneProtocol
         float Dimmers[64][16]; // 15 channels and gain
         AreaEmitter Area[8];
         Sprite Far[128];
-        Sprite Particle[32];
+        Sprite Particle[64];
         uint32_t Sectors[64][4];
-        float WaterWind[4]; // direction XY, weather strength, reserved
+        float WaterWind[4]; // direction XY, weather strength, distant traffic active
+        float ParticleShape[64][4]; // billboard half extents, reserved ZW
+        float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
         uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
     };
-    static_assert(sizeof(Effects) == 14896);
+    static_assert(sizeof(Effects) == 17072);
 
     struct FrameData
     {
@@ -352,7 +358,7 @@ namespace RayTracingSceneProtocol
         uint32_t FrameSerial;
         uint32_t SkippedByBudget;
         uint32_t DynamicCount; // prefix before the immutable world instances
-        uint32_t MotionOnly;   // same instance order and materials as the last acknowledged packet
+        uint32_t MotionOnly;   // same instance order and textures, dynamic traffic tint and coverage may change
         MeshResult MeshResults[MaxNewMeshes];
         FrameData Frame;
         EmissiveDraw Emission[MaxEmissiveDraws];

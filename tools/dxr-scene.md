@@ -1,0 +1,36 @@
+# DXR scene editing and validation
+
+Use the ASI and helper from the same package (scene protocol 31). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
+
+## Live editor
+
+Toggle with Ctrl+Shift+F4. Aim the center mark at a light or object and press the middle mouse button or Enter. Picking ranks projected placement origins within 150 m, so a large building may be easier to select from farther away. The controls do not suspend gameplay.
+
+| Key | Action |
+| --- | --- |
+| Tab | Switch between light and model selection |
+| Numpad + / − | Adjust a light's intensity multiplier in steps of 0.25 |
+| M | Cycle the surface family |
+| H | Toggle model visibility |
+| D | Toggle rain exclusion |
+| B | Toggle removal of painted lighting |
+| Insert | Save the selection into an editor-owned DXRZONE section |
+| Backspace | Reload zones from disk, discarding unsaved edits |
+| Ctrl+Shift+F10 | Reload zones and other live INI settings |
+
+Saving uses zones 2–64 and a 0.5 m radius. Multiple fixtures in that radius share the change. Model selection operates on a placement, including the meshes attached to it. Moving a prop outside its zone releases the override. Use the existing external editor in dxr_editor.py to place extra area lights.
+
+## Manual rules
+
+Use DXRZONE1 through DXRZONE64 in the plugin INI. A positive Radius activates the sphere centered at X, Y, Z. Equal StartHour and EndHour select all hours. The interval 20 to 6 includes midnight. Model = -1 applies Gain to lights. CutLight optionally filters by a case-insensitive scene/light name when a named cutscene source was matched. A nonnegative Model selects a map model by index. The Family values are documented in the INI. Reserve Editor = 1 for the live editor.
+
+RemoveBake estimates a local illumination factor from four neighbouring diffuse samples. It can flatten intentional broad colour changes. Use it selectively. The same key under DXRMATERIALS takes exact comma-separated texture names at startup.
+
+## Checks for a packaged build
+
+1. Walk and drive across a building switch distance. Compare a storefront reflection with the native view. Inspect transition counts and watch for missing siblings under streaming pressure.
+2. Check distant traffic by day and night. Native records supply poses, colour and coverage for a shared low-poly shell. Distant lamps are approximations. Check for light leaking through unloaded buildings.
+3. Pick one source and one model, change them, save each, reload and verify persistence. Check an overnight interval and replay a named cutscene twice.
+4. Compare smoke and sparks in reflections with their native draws. Captured lit sprite batches use geometric billboard extents and procedural falloff. Dynamic buffers require a warm-up draw and a bounded streaming write. Other effects can still use light proxies. Set RayTracingParticleStreams to 0 under REFLECTIONS and restart to isolate buffer capture issues.
+5. Check water impulses, wakes and the reflection of a moving vehicle. Inspect windows while strafing. The two targets track reflected hit depth separately from receiver depth.
+6. Check the helper's opacity map log and the scene inspector. With recent headers and DXR 1.2 the helper can use uniform triangle indices. Mixed coverage uses shader evaluation. Compare foliage silhouettes, frame time and mesh rejection counts with a DXR 1.1 device.

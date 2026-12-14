@@ -85,6 +85,7 @@ export namespace RenderSkip
     int64_t WaterPixelsSeen();
     // Render thread: called before each device draw that is not dropped (carmirrors.ixx's frame capture); set once at init
     void (*pDrawObserver)(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives) = nullptr;
+    void (*pBufferedSpriteObserver)(IDirect3DDevice9*, INT, UINT, UINT, UINT) = nullptr;
     // User-memory draws only. The pointers expire when the original draw returns.
     void (*pSpriteObserver)(IDirect3DDevice9*, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT) = nullptr;
     // One-shot callback armed by the material inspector for the draw just observed.
@@ -1001,6 +1002,8 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
+        if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
+            pBufferedSpriteObserver(device,0,start,count*3,count);
         return FinishDraw(RealDrawPrimitive(device, type, start, count));
     }
 
@@ -1010,6 +1013,8 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
+        if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
+            pBufferedSpriteObserver(device,base,minIndex,vertices,count);
         return FinishDraw(RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count));
     }
 
@@ -1021,6 +1026,8 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pSpriteObserver && type == D3DPT_TRIANGLELIST && count <= 65536)
             pSpriteObserver(device,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
+        if (pSpriteObserver && (type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)
+            pSpriteObserver(device,0,4,2,nullptr,D3DFMT_UNKNOWN,data,stride);
         return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
 
@@ -1031,7 +1038,7 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
-        if (pSpriteObserver && type == D3DPT_TRIANGLELIST && indices)
+        if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)) && indices)
             pSpriteObserver(device,minIndex,vertices,count,indices,format,data,stride);
         return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }

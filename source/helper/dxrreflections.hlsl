@@ -60,9 +60,11 @@ cbuffer SceneEffects : register(b2)
     float4 dimmers[256];
     AreaEmitter areaLights[8];
     SceneSprite farLights[128];
-    SceneSprite particles[32];
+    SceneSprite particles[64];
     uint4 farSectors[64];
     float4 waterWind;
+    float4 particleShape[64];
+    float4 blastEvents[8];
     uint4 damageTable[256];
     float4 wakeGrid;
     uint4 wakeSlopes[1152];
@@ -188,6 +190,7 @@ RWTexture2D<float4> reflectionGeometryA : register(u4);
 RWTexture2D<float4> reflectionGeometryB : register(u5);
 RWTexture2D<uint> radianceCache : register(u6);
 RWTexture2D<float4> outputGlassReflection : register(u7);
+RWTexture2D<float> glassHitDistance : register(u26);
 // xyz is previous minus current hit position. Negative w marks an untraced checker/2x2/4x4 pixel.
 RWTexture2D<float4> reflectionMotion : register(u8);
 
@@ -462,11 +465,24 @@ float2 EmissionUV(uint slots, float2 uv, inout float strength, out bool animated
     return float2(dot(u.xyz, float3(uv, 1.0)), dot(v.xyz, float3(uv, 1.0)));
 }
 
-bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
+// Complementary stochastic coverage. All siblings and their parent see
+// the same random variable for a given world ray, independent of hit order.
+bool KeepLod(uint surface, float3 direction)
+{
+    if (!(surface & 1024u)) return true;
+    uint3 bits = asuint(direction);
+    uint seed = Hash(bits.x ^ Hash(bits.y) ^ Hash(bits.z) ^ (surface >> 24u) ^ (frame*131u));
+    bool detail = (seed % 255u) < ((surface >> 16u) & 255u);
+    return (surface & 512u) ? !detail : detail;
+}
+
+bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction)
 {
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint diffuseSlot = meta.z;
-    if (diffuseSlot == 0u || (instanceMeta.Load(instanceId * MetaStride + 96u) & 2u))
+    uint surfaceBits = instanceMeta.Load(instanceId * MetaStride + 96u);
+    if (!KeepLod(surfaceBits,direction)) return false;
+    if (diffuseSlot == 0u || (surfaceBits & 2u))
         return true;
     // A solid fixture can also have an additive pass. Its glow mask must
     // not cut holes into the underlying housing for world and shadow rays.
@@ -482,6 +498,12 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
         float unused = 0.0;
         uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + 28u), uv, unused, animated);
     }
+    // Software opacity micromap for inline queries. 00 is unknown.
+    uint2 cell = min(uint2(frac(uv)*8.0),7u);
+    uint packedMap = texturePool.Load(4608u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
+    uint opacityState = (packedMap >> (2u*(cell.x+8u*(cell.y&1u)))) & 3u;
+    if (opacityState==1u) return false;
+    if (opacityState==2u) return true;
     uint family = instanceMeta.Load(instanceId * MetaStride + 92u);
     // Filter sub-texel coverage for cards. Use the same threshold for all rays
     // through one texel in a frame, then rotate it for temporal accumulation.
@@ -534,7 +556,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
         const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
-        if (meta.z == 0u)
+        if (meta.z == 0u || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
             continue;
         const uint materialFlags = meta.y >> 24;
         float strength = asfloat(meta.w);
@@ -698,7 +720,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
 // Only extend a miss beyond the resident geometry. The proxy describes
 // radiance, never another contribution to the direct-light reservoir.
 void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inout float depth,
-    inout float4 blended, inout float transmission)
+    inout float4 blended, inout float transmission, float2 extents)
 {
     float3 offset = s.position - ray.Origin;
     float t = dot(offset,ray.Direction);
@@ -706,6 +728,21 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     float3 delta = offset - ray.Direction*t;
     float falloff = saturate(1.0 - dot(delta,delta) / max(0.001,s.radius*s.radius));
     if (falloff <= 0.0) return;
+    if (all(extents > 0.001))
+    {
+        float3 front=EyePosition()-s.position;
+        if (dot(front,front)<0.001) return;
+        front=normalize(front);
+        float denom=dot(front,ray.Direction);
+        if (abs(denom)<0.001) return;
+        t=dot(front,offset)/denom;
+        if (t<=ray.TMin || t>=limit) return;
+        float3 right=normalize(cross(abs(front.z)<0.99 ? float3(0,0,1) : float3(0,1,0),front));
+        float3 v=ray.Direction*t-offset;
+        float2 coord=float2(dot(v,right),dot(v,cross(front,right)))/extents;
+        if (any(abs(coord)>1.0)) return;
+        falloff=saturate(1.0-dot(coord,coord));
+    }
     // Negative opacity marks alpha-blended game sprites. Accumulate their
     // weighted colour and transmittance independently of submission order.
     float alpha = falloff*falloff*abs(s.opacity);
@@ -728,9 +765,9 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     float4 blended = 0;
     float transmission = 1.0;
     [loop] for (uint j = 0; j < particleCount; ++j)
-        SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission);
+        SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission,particleShape[j].xy);
     float2 offset = ray.Origin.xy - EyePosition().xy;
-    if (distantCount && solidDistance >= ray.TMax && dot(offset,offset) < 625.0 &&
+    if (distantCount && (solidDistance >= ray.TMax || solidDistance > 200.0) && dot(offset,offset) < 625.0 &&
         dot(ray.Direction.xy,ray.Direction.xy) > 0.01)
     {
         int sector = int(floor(atan2(ray.Direction.y,ray.Direction.x)*10.18591636));
@@ -742,7 +779,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
             {
                 uint idx = k*32u + firstbitlow(bits);
                 bits &= bits-1u;
-                SpriteGlow(farLights[idx],ray,500.0,glow,nearest,blended,transmission);
+                SpriteGlow(farLights[idx],ray,(solidDistance>=ray.TMax ? 500.0 : min(500.0,solidDistance+0.5)),glow,nearest,blended,transmission,float2(0,0));
             }
         }
     }
@@ -776,7 +813,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit)
     while (q.Proceed())
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+            AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection()))
             q.CommitNonOpaqueTriangleHit();
     }
     distanceHit = -1.0;
@@ -873,7 +910,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
                 (thickness * smoothstep(0.02,0.28,coverage) / max(0.65,-dot(normal,inside)));
             continue;
         }
-        if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+        if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
             query.CommitNonOpaqueTriangleHit();
     }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
@@ -886,7 +923,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
         query.TraceRayInline(scene, rayFlags, WorldMask, ray);
         while (query.Proceed())
             if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+                AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
                 query.CommitNonOpaqueTriangleHit();
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     }
@@ -986,6 +1023,18 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
                 float4 layer = SampleTextureRGBA(surface.w & 65535u,uv);
                 tex = lerp(tex,layer.rgb,layer.a*coverage);
             }
+        }
+        // Opt-in inverse illumination for diffuse maps with painted shadows.
+        // Estimate the low-frequency light field without changing chromaticity.
+        if (surface.x & 256u)
+        {
+            float3 base = 0;
+            [unroll] for (int k = 0; k < 4; ++k)
+            {
+                float2 offset = float2((k&1) ? 0.055 : -0.055, (k&2) ? 0.055 : -0.055);
+                base += SampleTextureRGBA(diffuseSlot,uv + offset).rgb * 0.25;
+            }
+            tex *= clamp(0.35 / max(0.04,dot(base,float3(0.2126,0.7152,0.0722))),0.5,2.0);
         }
         info.albedo = clamp(tex, 0.02, 0.92);
     }
@@ -1134,14 +1183,15 @@ bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, bool alphaTest,
     ray.Direction = dir;
     ray.TMin = 0.04;
     ray.TMax = maxDist;
-    if (alphaTest)
+    // Long rays can encounter both sides of a building transition.
+    if (alphaTest || maxDist>75.0)
     {
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
         masked.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
         while (masked.Proceed())
         {
             if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics()))
+                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection()))
                 masked.CommitNonOpaqueTriangleHit();
         }
         if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
@@ -1880,8 +1930,9 @@ float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float sp
     return RebuiltLight(hit, hitPos, viewDir, storefront);
 }
 
-float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
+float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remoteDepth)
 {
+    remoteDepth=0.0;
     float nearest = 0.0;
     if (flags & FlagGlassCull)
     {
@@ -1922,14 +1973,21 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
     // stationary panes on alternating texels for at most one rendered frame.
     if ((flags & FlagReuseGlass) && depthGlass > 42.0 && ((texel.x ^ texel.y ^ frame) & 1u))
     {
-        const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
-        if (prev.w > 0.01)
+        // The reflection target tracks the virtual hit beyond the plane.
+        // Validate both its screen motion and the depth of the pane itself.
+        const float remote=glassHitDistance[texel];
+        const float4 prev=mul(relativeWorldToPreviousClip,float4(relativePos+viewRay.Direction*remote,1.0));
+        const float4 pane=mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
+        if (remote>0.0 && prev.w>0.01 && pane.w>0.01)
         {
             const float2 oldPixel = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize);
             const float2 motion = oldPixel - (samplePosition - jitter);
             const float4 last = outputGlassReflection[texel];
-            if (dot(motion, motion) < 0.25 && abs(last.w - prev.w) < 0.08 && last.w > 0.0)
+            if (dot(motion, motion) < 0.25 && abs(last.w - pane.w) < 0.08 && last.w > 0.0)
+            {
+                remoteDepth=remote;
                 return float4(last.rgb, depthGlass);
+            }
         }
     }
     const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * MetaStride) + receiver.CommittedPrimitiveIndex();
@@ -1938,7 +1996,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
     reflected.Origin = eye + (relativePos + normal * 0.03);
     reflected.Direction = reflect(viewRay.Direction, normal);
     reflected.TMin = 0.03;
-    reflected.TMax = maxRayDistance;
+    reflected.TMax = waterWind.w>0.0 && abs(reflected.Direction.z)<0.28 && budgetPressure<0.5 ?
+        max(maxRayDistance,500.0) : maxRayDistance;
 
     HitInfo hit;
     CountEvent(10);
@@ -1957,6 +2016,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
     if (!debugView)
         light = (light * emission.a + emission.rgb) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
     if (!solid && emissionDistance < 0.0) return 0.0;
+    if (solid && !hit.dynamic && !dynamicEmission && emissionDistance<0.0) remoteDepth=hit.t;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
 }
 
@@ -1972,7 +2032,9 @@ void TraceGlass(uint3 id : SV_DispatchThreadID)
         return;
     }
     const float2 samplePosition = (float2(id.xy) + 0.5) * float2(renderSize) / float2(size);
-    outputGlassReflection[id.xy] = TraceStorefrontPixel(samplePosition, id.xy);
+    float remoteDepth;
+    outputGlassReflection[id.xy] = TraceStorefrontPixel(samplePosition,id.xy,remoteDepth);
+    glassHitDistance[id.xy]=remoteDepth;
 }
 
 bool IsSsrSkipped(uint2 coord)
@@ -2248,6 +2310,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
         const float savings = max(budgetPressure, (flags & FlagAdaptive) ? 0.45 : 0.0) *
             smoothstep(25.0, 85.0, dist) * smoothstep(0.18, 0.5, rough);
         ray.TMax = maxRayDistance * (1.0 - 0.65 * savings);
+        if (waterWind.w > 0 && rough < 0.28 && abs(reflDir.z)<0.28 && budgetPressure<0.5)
+            ray.TMax = max(ray.TMax,500.0);
         HitInfo hit;
         CountEvent(2);
         if (TraceMaterial(ray, RAY_FLAG_NONE, savings > 0.25, hit, rough < 0.3))
@@ -3854,6 +3918,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     const float3 base = max(sceneColor[pixel].rgb,0.0);
     const float transmitted = (1.0 - fresnel) * (1.0 - g.w);
     float3 delta = 0.0;
+    float3 virtualWaterHit = relativePos;
     bool moving = dot(ripple,ripple) > 0.000025;
     uint kind = 0u;
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u + 1u);
@@ -3893,7 +3958,10 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             {
                 float confidence;
                 radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,EyePosition(),-ray.Direction,rough,false,confidence);
-                moving = moving || hit.dynamic;
+                // Reflect the remote hit through the tangent plane. A moving
+                // object can reuse the previous target only with known motion.
+                virtualWaterHit += reflect(hit.t*ray.Direction + hit.paneOffset + hit.motion.xyz,n);
+                moving = moving || (hit.dynamic && (hit.motion.w<=0.0 || fresnel<=0.45));
             }
             float t;
             bool dynamicEmission;
@@ -3960,8 +4028,11 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     waterNormals[id.xy] = stamp;
     if (waterHistory && (flags & FlagHistoryValid) && !moving)
     {
-        // Water has its own surface depth. Opaque motion would follow the riverbed.
-        const float4 prev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
+        // Project the virtual object for reflection-dominated pixels. Keep
+        // receiver depth for validation, as the target stores water depth.
+        const float4 receiverPrev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
+        const bool remote = kind==2u && fresnel>0.45 && foam<0.01;
+        const float4 prev = remote ? mul(relativeWorldToPreviousClip,float4(virtualWaterHit,1.0)) : receiverPrev;
         if (prev.w > 0.01)
         {
             const float2 q = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
@@ -3970,7 +4041,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             {
                 const float4 old = previousWater[tap];
                 const uint tag = previousWaterNormals[tap];
-                if ((tag >> 28u) == kind && old.w > 0.0 && abs(old.w - prev.w) < max(0.08,0.025 * prev.w))
+                if ((tag >> 28u) == kind && old.w > 0.0 && abs(old.w - receiverPrev.w) < max(0.08,0.025 * receiverPrev.w))
                 {
                     const float2 oldXY = float2(tag & 1023u,(tag >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0;
                     const float oldSSR = float((tag >> 20u) & 255u) / 255.0;
