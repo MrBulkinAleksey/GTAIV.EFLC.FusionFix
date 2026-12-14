@@ -1095,6 +1095,9 @@ namespace
         uint32_t indexCount;
         uint16_t model;
         uint16_t positionOffset;
+        uint16_t morphOffset;
+        uint32_t morphHash;
+        bool damageWeights;
         uint16_t colorOffset;
         uint16_t uvOffset, uv1Offset;
         uint8_t uv1Type;
@@ -1121,7 +1124,7 @@ namespace
         size_t Bytes() const
         {
             const size_t vertexBytes = 3 * sizeof(float) + (uvType ? sizeof(uint32_t) : 0) +
-                (hasSkinning ? sizeof(SkinVertex) : 0) + (uv1Type || ((emissive || decal) && hasColor) ? sizeof(uint32_t) : 0);
+                (hasSkinning ? sizeof(SkinVertex) : 0) + (damageWeights || uv1Type || ((emissive || decal) && hasColor) ? sizeof(uint32_t) : 0);
             return size_t(vertexCount) * vertexBytes + size_t(indexCount) * sizeof(uint32_t);
         }
     };
@@ -1130,7 +1133,7 @@ namespace
     {
         size_t operator()(const MeshSource& m) const
         {
-            return (m.geometry >> 4) ^ (m.shader * 2654435761u) ^ (m.vertices * 16777619u) ^ m.indices;
+            return (m.geometry >> 4) ^ (m.shader * 2654435761u) ^ (m.vertices * 16777619u) ^ m.indices ^ m.morphHash;
         }
     };
 
@@ -1220,6 +1223,9 @@ namespace
                 mesh.hasColor = true;
                 mesh.colorOffset = element.Offset;
             }
+            else if (allowSkinned && element.Usage == D3DDECLUSAGE_POSITION && element.UsageIndex == 1 &&
+                (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4) && element.Offset + 12u <= mesh.stride)
+                mesh.morphOffset = element.Offset;
             else if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == 1 && allowSkinned)
             {
                 if (element.Type == D3DDECLTYPE_FLOAT2 && element.Offset + 8u <= mesh.stride) mesh.uv1Type = 1;
@@ -1371,7 +1377,7 @@ namespace
         return 0;
     }
 
-    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut)
+    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut, const std::vector<std::array<float,3>>& morph)
     {
         std::vector<uint16_t> indices(source.indexCount);
         if (!Copy(indices.data(), source.indices, indices.size() * sizeof(uint16_t)))
@@ -1387,7 +1393,8 @@ namespace
             (EffectNamed(source.shader,"gta_vehicle_paint1",true) || EffectNamed(source.shader,"gta_vehicle_paint2",true) ||
              EffectNamed(source.shader,"gta_vehicle_paint3",true) || EffectNamed(source.shader,"gta_vehicle_mesh",true));
         if (secondUV) mesh->surface |= Protocol::SurfaceFlags::SecondUV;
-        if (secondUV || ((source.emissive || source.decal) && source.hasColor))
+        if (source.damageWeights) mesh->surface |= Protocol::SurfaceFlags::DamageWeights;
+        if (secondUV || source.damageWeights || ((source.emissive || source.decal) && source.hasColor))
             mesh->colors.resize(source.vertexCount);
         std::vector<uint16_t> boneMap;
         if (source.hasSkinning)
@@ -1410,6 +1417,8 @@ namespace
             if (!Copy(position.data(), vAddr + source.positionOffset, sizeof(position)) ||
                 !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
                 return {};
+            if (!morph.empty())
+                for (int axis = 0; axis < 3; ++axis) position[axis] += morph[i][axis];
             if (source.hasFragmentTransform)
             {
                 const auto p = position;
@@ -1430,7 +1439,7 @@ namespace
                     if (Copy(uv,vAddr + source.uv1Offset,sizeof(uv))) mesh->colors[i] = PackHalf2(uv[0],uv[1]);
                 }
             }
-            else if (!mesh->colors.empty())
+            else if (!source.damageWeights && !mesh->colors.empty())
             {
                 uint32_t argb = 0xffffffffu;
                 Copy(&argb, vAddr + source.colorOffset, sizeof(argb));
@@ -1454,6 +1463,16 @@ namespace
                 uint8_t bw[4]{255}, bi[4]{};
                 if ((source.weightOffset == UINT16_MAX || Copy(bw, vAddr + source.weightOffset, 4)) && Copy(bi, vAddr + source.indexOffset, 4))
                 {
+                    if (source.damageWeights)
+                    {
+                        // Retain the two strongest local influences before skeleton remapping.
+                        int a = 0, b = 1;
+                        if (bw[b] > bw[a]) std::swap(a,b);
+                        for (int j = 2; j < 4; ++j)
+                            if (bw[j] > bw[a]) { b = a; a = j; }
+                            else if (bw[j] > bw[b]) b = j;
+                        mesh->colors[i] = bi[a] | (uint32_t(bi[b]) << 8) | (uint32_t(bw[a]) << 16) | (uint32_t(bw[b]) << 24);
+                    }
                     auto& sv = mesh->skin[i];
                     for (int j = 0; j < 4; ++j)
                     {
@@ -2054,6 +2073,30 @@ namespace
             {
                 if (source.storefront)
                     source.uvType = 0;
+                source.damageWeights = source.hasSkinning && source.uvType && !source.emissive && !source.decal &&
+                    (EffectNamed(source.shader,"gta_ped",true) || EffectNamed(source.shader,"gta_ped_skin",true) ||
+                     EffectNamed(source.shader,"gta_ped_reflect",true) || EffectNamed(source.shader,"gta_ped_skin_blendshape",true));
+                // Hash a bounded snapshot of POSITION1. Use that same snapshot for copying
+                // so a live morph update cannot put a different pose under this key.
+                std::vector<std::array<float,3>> morph;
+                if (source.morphOffset && source.hasSkinning && source.vertexCount <= 8192 &&
+                    EffectNamed(source.shader,"gta_ped_skin_blendshape",true))
+                {
+                    uint32_t hash = 2166136261u;
+                    morph.resize(source.vertexCount);
+                    for (size_t i = 0; i < morph.size(); ++i)
+                    {
+                        const auto offset = uint64_t(source.vertices) + i * uint64_t(source.stride) + source.morphOffset;
+                        if (offset > UINTPTR_MAX - 12 || !Copy(morph[i].data(),uintptr_t(offset),12) ||
+                            !std::ranges::all_of(morph[i],[](float v){ return std::abs(v) <= 0.25f; }))
+                        {
+                            morph.clear();
+                            break;
+                        }
+                        for (float v : morph[i]) hash = (hash ^ std::bit_cast<uint32_t>(v)) * 16777619u;
+                    }
+                    if (!morph.empty()) source.morphHash = hash | 1u;
+                }
                 const auto entry = cache.find(source);
                 if (entry != cache.end())
                 {
@@ -2068,7 +2111,7 @@ namespace
                 {
                     stats.bytes += source.Bytes();
                     bool groundFilteredOut = false;
-                    if (auto mesh = CopyMesh(source, groundFilteredOut))
+                    if (auto mesh = CopyMesh(source, groundFilteredOut, morph))
                     {
                         cache.emplace(source, CachedMesh{ mesh, now });
                         cachedBytes += source.Bytes();
@@ -3579,6 +3622,88 @@ namespace
     Protocol::AreaEmitter editedLights[8]{};
     uint32_t editSerial = 0;
 
+    struct DamageOwner
+    {
+        uint32_t slot, triangles;
+        uintptr_t texture;
+        uint16_t model;
+    };
+    struct DamageDraw
+    {
+        uint32_t frame, triangles;
+        uintptr_t texture;
+        uint16_t model;
+        float position[3];
+        uint8_t values[56];
+    };
+    std::vector<DamageOwner> damageOwners;
+    std::vector<DamageDraw> damageDraws;
+
+    void CaptureDamage(IDirect3DDevice9* real, uint32_t frame, UINT primitives)
+    {
+        if (!real || damageOwners.empty() || damageDraws.size() >= 256) return;
+        DamageDraw draw{};
+        const float* place = nullptr;
+        if (!EntityClass::CurrentModel(draw.model,place) ||
+            !std::ranges::any_of(damageOwners,[&](const DamageOwner& o) {
+                return o.model == draw.model && o.triangles == primitives;
+            })) return;
+        IDirect3DVertexShader9* vs = nullptr;
+        if (FAILED(real->GetVertexShader(&vs)) || !vs) return;
+        const auto number = DrawCapture::ShaderNumber(vs,false);
+        vs->Release();
+        switch (number)
+        {
+        case 2459: case 2461: case 2465: case 2467: case 2469: case 2471:
+        case 2475: case 2477: case 2481: case 2483: break;
+        default: return;
+        }
+        BOOL enabled = FALSE;
+        float weights[56]{};
+        if (FAILED(real->GetVertexShaderConstantB(11,&enabled,1)) || !enabled ||
+            FAILED(real->GetVertexShaderConstantF(208,weights,14))) return;
+        IDirect3DBaseTexture9* texture = nullptr;
+        if (FAILED(real->GetTexture(1,&texture)) || !texture) return;
+        draw.texture = reinterpret_cast<uintptr_t>(texture);
+        texture->Release();
+        for (int i = 0; i < 56; ++i)
+        {
+            if (!std::isfinite(weights[i])) return;
+            draw.values[i] = uint8_t(std::clamp(weights[i],0.f,1.f)*255.f + 0.5f);
+        }
+        draw.frame = frame;
+        draw.triangles = primitives;
+        std::copy_n(place,3,draw.position);
+        damageDraws.push_back(draw);
+    }
+
+    void PublishDamage(Protocol::Shared& shared)
+    {
+        const auto frame = FrameHistory::Frame();
+        std::erase_if(damageDraws,[frame](const DamageDraw& draw){ return frame - draw.frame > 1u; });
+        auto& table = shared.Frame.Fx.Damage;
+        std::memset(table,0,sizeof(table));
+        for (size_t j = 0; j < damageOwners.size(); ++j)
+        {
+            const auto& owner = damageOwners[j];
+            const auto& inst = shared.Instances[owner.slot];
+            float best = 0.36f;
+            for (const auto& draw : damageDraws)
+            {
+                if (owner.model != draw.model || owner.texture != draw.texture || owner.triangles != draw.triangles) continue;
+                float score = float(frame - draw.frame)*0.08f;
+                for (int a = 0; a < 3; ++a)
+                {
+                    float d = draw.position[a] - inst.Transform[a][3];
+                    score += d*d;
+                }
+                if (!(score < best)) continue;
+                best = score;
+                std::memcpy(table[j],draw.values,sizeof(draw.values));
+            }
+        }
+    }
+
     void CaptureDimmers(IDirect3DDevice9* real, uint32_t frame)
     {
         LampDraw sample{};
@@ -3633,6 +3758,7 @@ namespace
     void PublishSigns(Protocol::Shared& shared, const Snapshot* snapshot)
     {
         PublishDimmers(shared);
+        PublishDamage(shared);
         PublishedPanes publishedPanes{};
         const auto windows = PublishWindows(shared.Frame, snapshot, publishedPanes);
         BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr, publishedPanes);
@@ -3674,6 +3800,11 @@ namespace
         if (!frame || type != D3DPT_TRIANGLELIST)
             return;
         const auto* target = RenderSkip::CurrentTarget();
+        if (target && !damageOwners.empty() && std::strcmp(target,"_DEFERRED_GBUFFER_0_") == 0)
+        {
+            CaptureDamage(RageDirect3DDevice9::RealDevice(device),frame,primitives);
+            return;
+        }
         if (!target || std::strcmp(target, "FullScreenCopy") != 0)
             return;
         auto* real = RageDirect3DDevice9::RealDevice(device);
@@ -4033,6 +4164,8 @@ namespace
         if (sceneChanged)
         {
             link.ResetTransfers();
+            damageOwners.clear();
+            damageDraws.clear();
             lampDraws.clear();
             lampOwners.clear();
             link.acknowledged = shared.SeenSerial;
@@ -4116,6 +4249,7 @@ namespace
         }
         ++link.fullPackets;
         lampOwners.clear();
+        damageOwners.clear();
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
@@ -4283,6 +4417,16 @@ namespace
                 out.Surface = mesh.surface;
                 out.Tint = mesh.tint;
                 out.Layers = out.Damage = 0;
+                if ((out.Flags & Protocol::InstanceFlags::Ped) && diffuseSlot && mesh.damageTexture &&
+                    (mesh.surface & Protocol::SurfaceFlags::DamageWeights) && damageOwners.size() < 64)
+                {
+                    const auto texture = Read<uintptr_t>(mesh.damageTexture + 0x18);
+                    if (texture && (out.Damage = PublishTexture(mesh.damageTexture,false,serial,now,decodeBudget,texBytes)))
+                    {
+                        damageOwners.push_back({uint32_t(instances-1),uint32_t(mesh.indices.size()/3),texture,instance.modelIndex});
+                        out.Damage |= uint32_t(damageOwners.size()) << 16;
+                    }
+                }
                 if ((out.Flags & Protocol::InstanceFlags::Vehicle) && !mesh.emissive && diffuseSlot)
                 {
                     if ((mesh.surface & Protocol::SurfaceFlags::Livery) && mesh.liveryTexture)

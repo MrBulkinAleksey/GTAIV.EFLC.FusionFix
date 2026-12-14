@@ -63,6 +63,7 @@ cbuffer SceneEffects : register(b2)
     SceneSprite particles[32];
     uint4 farSectors[64];
     float4 waterWind;
+    uint4 damageTable[256];
     float4 wakeGrid;
     uint4 wakeSlopes[1152];
     float4 swellGrid;
@@ -801,6 +802,19 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 base)
     return lerp(base, overlay.rgb, saturate(overlay.a));
 }
 
+float BoneCoverage(uint row, uint bone)
+{
+    if (bone >= 56u) return 0;
+    uint word = damageTable[row*4u + (bone >> 4u)][(bone >> 2u)&3u];
+    return float((word >> ((bone&3u)*8u)) & 255u) / 255.0;
+}
+
+float VertexDamage(uint row, uint data)
+{
+    float2 w = float2((data >> 16u)&255u,data >> 24u);
+    return dot(w,float2(BoneCoverage(row,data&255u),BoneCoverage(row,(data >> 8u)&255u))) / max(1.0,w.x+w.y);
+}
+
 bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest);
 
 bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false)
@@ -945,6 +959,18 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
             }
             if (surface.y & 65535u)
                 dirtMask = SampleTexturePool(surface.y & 65535u, (surface.x & 8u) ? uv : uv1).r;
+        }
+        if (surface.w && material.y && (surface.x & 128u))
+        {
+            uint row = (surface.w >> 16u) - 1u;
+            uint3 data = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
+            float coverage = dot(float3(1.0-bary.x-bary.y,bary),
+                float3(VertexDamage(row,data.x),VertexDamage(row,data.y),VertexDamage(row,data.z)));
+            if (coverage > 0.001)
+            {
+                float4 layer = SampleTextureRGBA(surface.w & 65535u,uv);
+                tex = lerp(tex,layer.rgb,layer.a*coverage);
+            }
         }
         info.albedo = clamp(tex, 0.02, 0.92);
     }

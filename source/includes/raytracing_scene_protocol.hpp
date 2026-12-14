@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 29;
+    constexpr uint32_t Version = 30;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -136,6 +136,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Skin = 16u;
         constexpr uint32_t Interior = 32u;
         constexpr uint32_t Tint = 64u;
+        constexpr uint32_t DamageWeights = 128u;
     }
 
     struct Instance
@@ -276,8 +277,9 @@ namespace RayTracingSceneProtocol
         Sprite Particle[32];
         uint32_t Sectors[64][4];
         float WaterWind[4]; // direction XY, weather strength, reserved
+        uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
     };
-    static_assert(sizeof(Effects) == 10800);
+    static_assert(sizeof(Effects) == 14896);
 
     struct FrameData
     {
