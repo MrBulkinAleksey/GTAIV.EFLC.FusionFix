@@ -157,6 +157,14 @@ namespace
 
     using WindowList = std::vector<WindowPanel>;
 
+    struct VehicleDimmers
+    {
+        uintptr_t entity;
+        uint16_t model;
+        std::array<float, 15> channels;
+        bool operator==(const VehicleDimmers&) const = default;
+    };
+
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
@@ -168,6 +176,7 @@ namespace
             return i < instances.size() ? instances[i] : (*world)[i - instances.size()];
         }
         std::vector<Instance> instances;
+        std::vector<VehicleDimmers> dimmers;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
     };
@@ -2056,7 +2065,7 @@ namespace
 
     // Read CVehicle's primary paint color from CCustomShaderEffectVehicle:
     // entity +0x34 -> drawHandler, +0x04 -> CCustomShaderEffectVehicle, +0x10 -> float[3] RGB in [0..1].
-    uint32_t ReadVehiclePaintRgb8(uintptr_t vehicle)
+    uint32_t ReadVehicleShader(uintptr_t vehicle, uint16_t model, Snapshot& snapshot, bool readDimmers)
     {
         const auto drawHandler = Read<uintptr_t>(vehicle + 0x34);
         if (!drawHandler)
@@ -2064,6 +2073,16 @@ namespace
         const auto shaderEffect = Read<uintptr_t>(drawHandler + 0x04);
         if (!shaderEffect)
             return 0;
+        // CE keeps the 15 scalars used for VS c208..c222 packed at +0x90.
+        // Copy them on the game thread, including cars culled from the main view.
+        // Never retain an effect pointer across vehicle destruction or pool reuse.
+        if (readDimmers)
+        {
+            VehicleDimmers sample{vehicle, model, {}};
+            if (Copy(sample.channels.data(), shaderEffect + 0x90, sizeof(sample.channels)) &&
+                std::ranges::all_of(sample.channels, [](float v) { return v >= 0.f && v <= 255.f; }))
+                snapshot.dimmers.push_back(sample);
+        }
         float rgb[3]{};
         if (!Copy(rgb, shaderEffect + 0x10, sizeof(rgb)))
             return 0;
@@ -3790,6 +3809,8 @@ namespace
         auto snapshot = std::make_shared<Snapshot>();
         snapshot->sceneEpoch = sceneEpoch;
         snapshot->includeBuildings = includeBuildings;
+        const bool readDimmers = SceneCEBase() != 0;
+        if (readDimmers) snapshot->dimmers.reserve(stats.vehicles);
         snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.storefronts.size(),
             size_t(Protocol::MaxInstances)));
         std::vector<Instance> storefronts;
@@ -3851,8 +3872,8 @@ namespace
                     }
                 }
             }
-            const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
-                ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
+            const uint32_t vehiclePaint = isCar
+                ? ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers) : 0u;
             if (isPed)
             {
                 const auto& pedMeshes = byPed.at(candidate.entity);
@@ -4048,7 +4069,8 @@ namespace
         }
         const auto previous = published.load();
         if (!previous || previous->sceneEpoch != snapshot->sceneEpoch || previous->includeBuildings != snapshot->includeBuildings ||
-            previous->world != snapshot->world || previous->instances != snapshot->instances)
+            previous->world != snapshot->world || previous->instances != snapshot->instances ||
+            previous->dimmers != snapshot->dimmers)
             published.store(std::move(snapshot));
     }
 
@@ -4332,10 +4354,26 @@ namespace
                 m = {&draw, best};
         }
         static uint32_t lastReport = 0;
-        static unsigned mainDraws = 0, secondaryDraws = 0, missing = 0, cached = 0;
+        static unsigned mainDraws = 0, secondaryDraws = 0, missing = 0, cached = 0, fromVehicle = 0;
         for (size_t j = 0; j < lampOwners.size(); ++j)
         {
             const auto* draw = matches[j].draw;
+            auto& values = data.Fx.Dimmers[j];
+            const auto& owner = lampOwners[j];
+            // Use this frame's main draw when present. A reflection-only vehicle
+            // can go indefinitely without one. Never freeze a previous blink
+            // over a newer entity sample, including an all-dark set.
+            if (!draw || draw->secondary || draw->frame != frame)
+            {
+                const auto it = std::ranges::find(snapshot->dimmers, owner.entity, &VehicleDimmers::entity);
+                if (it != snapshot->dimmers.end() && it->model == owner.model)
+                {
+                    std::copy(it->channels.begin(), it->channels.end(), values);
+                    values[15] = std::bit_cast<float>(shared.Instances[owner.slot].Reserved);
+                    ++fromVehicle;
+                    continue;
+                }
+            }
             if (!draw)
             {
                 ++missing;
@@ -4344,17 +4382,16 @@ namespace
             if (frame != draw->frame) ++cached;
             else if (draw->secondary) ++secondaryDraws;
             else ++mainDraws;
-            auto& values = data.Fx.Dimmers[j];
             std::memcpy(values, draw->values, sizeof(values));
             if (draw->materialGain)
                 values[15] = std::bit_cast<float>(shared.Instances[lampOwners[j].slot].Reserved);
         }
         if (frame - lastReport >= 120u)
         {
-            if ((debugSceneLog || debugView.load() == 7u) && (mainDraws || secondaryDraws || cached || missing))
-                FusionLog::Write("RayTracing", "Lenses", "vehicle samples: %u main, %u reflection, %u cached, %u missing\n",
-                    mainDraws, secondaryDraws, cached, missing);
-            mainDraws = secondaryDraws = missing = cached = 0;
+            if ((debugSceneLog || debugView.load() == 7u) && (mainDraws || fromVehicle || secondaryDraws || cached || missing))
+                FusionLog::Write("RayTracing", "Lenses", "vehicle samples: %u main, %u entity, %u reflection, %u cached, %u missing\n",
+                    mainDraws, fromVehicle, secondaryDraws, cached, missing);
+            mainDraws = fromVehicle = secondaryDraws = missing = cached = 0;
             lastReport = frame;
         }
     }
