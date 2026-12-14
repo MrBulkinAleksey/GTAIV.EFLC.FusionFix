@@ -129,7 +129,7 @@ cbuffer Constants : register(b0)
     uint4 signMasks[64];
     float4 emissionRows[1024]; // two rows per draw, w = strength / active state
     uint4 flashMasks[2];
-    uint4 tickerInfo; // runs, columns, dots, native lens replays
+    uint4 tickerInfo; // runs, columns, dots, native lens replay mask
     TickerRun tickerRuns[96];
     uint4 tickerMasks[256]; // 16 columns per vector
     WindowEmitter windows[16];
@@ -2073,7 +2073,9 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWeight)
 {
     const float3 background = base * emission.a;
-    if (tickerInfo.w && (flags & FlagHasGlassSceneColor) && tag >= FirstVehicleTag && tag < FirstSignalTag && screenWeight > 0.0)
+    const uint replay = tag >= FirstSignalTag && tag < FirstLampTag ? 2u :
+                        tag >= FirstVehicleTag && tag < FirstSignalTag ? 1u : 0u;
+    if ((tickerInfo.w & replay) && (flags & FlagHasGlassSceneColor) && screenWeight > 0.0)
         return background + emission.rgb - min(background, emission.rgb * screenWeight);
     return background + emission.rgb;
 }

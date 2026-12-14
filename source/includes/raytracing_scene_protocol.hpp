@@ -244,7 +244,7 @@ namespace RayTracingSceneProtocol
     };
     struct TickerData
     {
-        uint32_t Count, Columns, Dots, LensReplays; // late forward draws in the shared scene colour (formerly padding)
+        uint32_t Count, Columns, Dots, LensReplayMask; // shared scene colour includes vehicle lenses (1), traffic signals (2)
         TickerRun Runs[MaxTickerRuns];
         uint8_t Masks[MaxTickerColumns];
     };

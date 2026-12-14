@@ -413,7 +413,7 @@ namespace DxrReflections
                 if (reflections && environment && material && environmentView[3] > 0.f && environmentView[3] <= 3.f)
                     std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
-                else cb.tickers.LensReplays = frame->Tickers.LensReplays;
+                else cb.tickers.LensReplayMask = frame->Tickers.LensReplayMask;
                 cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
                 float travel = 0, alignment = 0;
                 for (int k = 0; k < 3; ++k)

@@ -4448,10 +4448,13 @@ namespace
         if (!dxr && !RenderSkip::pReflectionHistory) return;
         const uint32_t frame = FrameHistory::Frame();
         static uint32_t sampledFrame = 0;
-        if (!frame || type != D3DPT_TRIANGLELIST)
+        // The active traffic light is a 22-vertex disc drawn after fog.
+        // The same shaders also draw textured quads and large additive batches.
+        const bool signal = type == D3DPT_TRIANGLEFAN && primitives == 20;
+        if (!frame || (!signal && type != D3DPT_TRIANGLELIST))
             return;
         const auto* target = RenderSkip::CurrentTarget();
-        if (dxr && target && !damageOwners.empty() && std::strcmp(target,"_DEFERRED_GBUFFER_0_") == 0)
+        if (!signal && dxr && target && !damageOwners.empty() && std::strcmp(target,"_DEFERRED_GBUFFER_0_") == 0)
         {
             CaptureDamage(RageDirect3DDevice9::RealDevice(device),frame,primitives);
             return;
@@ -4459,7 +4462,7 @@ namespace
         if (!target) return;
         const bool mainPass = std::strcmp(target, "FullScreenCopy") == 0;
         auto* history = mainPass && RenderSkip::pReflectionHistory ? RenderSkip::pReflectionHistory(true) : nullptr;
-        if (!dxr && !history) return;
+        if (!history && (signal || !dxr)) return;
         if (!mainPass)
         {
             if (lampOwners.empty() || (std::strcmp(target, "REFLECTION_MAP_COLOUR") != 0 &&
@@ -4475,6 +4478,19 @@ namespace
             return;
         const auto number = DrawCapture::ShaderNumber(ps, true);
         ps->Release();
+        if (signal)
+        {
+            if (number != 0x11B) return;
+            IDirect3DVertexShader9* vs = nullptr;
+            if (FAILED(real->GetVertexShader(&vs)) || !vs) return;
+            const auto vertex = DrawCapture::ShaderNumber(vs, false);
+            vs->Release();
+            DWORD write = 0, test = 0;
+            if (vertex == 0x8D3 && SUCCEEDED(real->GetRenderState(D3DRS_ZWRITEENABLE, &write)) && write &&
+                SUCCEEDED(real->GetRenderState(D3DRS_ALPHATESTENABLE, &test)) && test)
+                RenderSkip::lensHistory = history;
+            return;
+        }
         if (number >= 670 && number <= 672)
         {
             RenderSkip::lensHistory = history;
@@ -4694,7 +4710,7 @@ namespace
         out.SignalRows = SignalRows();
         if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
             out.Tickers = tickers.data;
-        out.Tickers.LensReplays = RenderSkip::lensReplays;
+        out.Tickers.LensReplayMask = (RenderSkip::lensReplays ? 1u : 0u) | (RenderSkip::signalReplays ? 2u : 0u);
         if (debugSceneLog)
         {
             static uint64_t nextEmissionLog = 0;
@@ -5378,7 +5394,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return std::format("DXR packet unavailable, ticker replays {} lens replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays);
+        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -5497,11 +5513,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("transition meshes {} distant cars {} cinematic lights {} ",fades,farCars,cinematic) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.
