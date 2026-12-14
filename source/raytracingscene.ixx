@@ -2106,20 +2106,26 @@ namespace
         std::array<uint32_t, 6> meshes{};
     };
 
-    uintptr_t LookupDwd(int32_t dwdIndex)
+    uintptr_t DictionaryEntry(uintptr_t store, int32_t index)
     {
-        if (!pDwdStoreGlobal || dwdIndex < 0)
+        if (!store || index < 0)
             return 0;
-        const auto pool = Read<uintptr_t>(pDwdStoreGlobal);
+        const auto pool = Read<uintptr_t>(store);
         if (!pool)
             return 0;
         struct { uintptr_t storage, flags; int32_t size, stride; } hdr{};
         if (!Copy(&hdr, pool, sizeof(hdr)) || !hdr.storage || !hdr.flags ||
-            dwdIndex >= hdr.size || hdr.stride < 4 || hdr.stride > 0x1000)
+            index >= hdr.size || hdr.stride < 4 || hdr.stride > 0x1000)
             return 0;
-        if (Read<uint8_t>(hdr.flags + dwdIndex) & 0x80u)
+        if (Read<uint8_t>(hdr.flags + index) & 0x80u)
             return 0;
-        return Read<uintptr_t>(hdr.storage + size_t(dwdIndex) * size_t(hdr.stride));
+        return hdr.storage + size_t(index) * size_t(hdr.stride);
+    }
+
+    uintptr_t LookupDwd(int32_t dwdIndex)
+    {
+        const auto entry = DictionaryEntry(pDwdStoreGlobal, dwdIndex);
+        return entry ? Read<uintptr_t>(entry) : 0;
     }
 
     // pgDictionary<rmcDrawable>::Lookup (CE 0x451c20): binary search sorted hashes at +0x10 (count uint16 at +0x14),
@@ -2956,13 +2962,114 @@ namespace
         return meshes;
     }
 
+    uintptr_t SceneCEBase();
+
+    struct PedPose
+    {
+        uintptr_t worldMatrices = 0;
+        uint32_t count = 0;
+        float origin[3]{};
+    };
+
+    // CDrawPedPropsDC (CE 0x9e3194, 0xaba790) submits two rigid props
+    // separately from the eleven skinned components, including on seated peds.
+    void AddPedProps(const Candidate& ped, uintptr_t info, const PedPose& pose, const Placement& posed,
+        Snapshot& snapshot, Stats& stats, uint64_t now, uint32_t contact, float waterZ)
+    {
+        const auto base = SceneCEBase();
+        if (!base || !pDwdStoreGlobal) return;
+        const auto data = Read<uintptr_t>(ped.entity + 0x21c);
+        if (!info || data <= 0x10000 || !pose.count) return;
+        struct Slot
+        {
+            uint32_t anchor, index, variation, drawable, texture, overrideAnchor, padding[2];
+            float offset[4], rotation[4];
+        };
+        static_assert(sizeof(Slot) == 0x40);
+        struct { Slot slots[2]; uint8_t flags; } props{};
+        if (!Copy(&props, data + 0x80, sizeof(props)) || (props.flags & 4) ||
+            (props.slots[0].index == UINT32_MAX && props.slots[1].index == UINT32_MAX)) return;
+
+        // RenderPedProp (CE 0xaba6b0) uses model vtable +0x30, not the
+        // clothing dictionary at +0x34. The matching TXD belongs to this DWD.
+        int32_t dwd = -1;
+        if (!Copy(&dwd, info + 0x70, sizeof(dwd))) return;
+        const auto entry = DictionaryEntry(pDwdStoreGlobal, dwd);
+        const auto anchors = Read<uintptr_t>(info + 0x12c);
+        if (!entry || anchors <= 0x10000) return;
+        const auto dict = Read<uintptr_t>(entry);
+        int32_t txd = -1;
+        const auto textures = Copy(&txd, entry + 0xc, sizeof(txd))
+            ? DictionaryEntry(base + 0xd764c0, txd) : 0;
+        for (const auto& slot : props.slots)
+        {
+            if (slot.index == UINT32_MAX) continue;
+            const bool adjusted = slot.overrideAnchor != UINT32_MAX;
+            const auto anchor = adjusted ? slot.overrideAnchor : slot.anchor;
+            uint32_t bone{};
+            if (anchor >= 11 || !Copy(&bone, anchors + 4 * anchor, sizeof(bone)) || bone >= pose.count) continue;
+            float wm[4][4]{};
+            if (!Copy(wm, pose.worldMatrices + bone * 0x40, sizeof(wm))) continue;
+            // Keep the same origin and vehicle correction as the wearer's skin.
+            Placement transform{};
+            for (int r = 0; r < 3; ++r)
+            {
+                transform.rows[r][3] = posed.rows[r][3];
+                for (int k = 0; k < 3; ++k)
+                {
+                    transform.rows[r][3] += posed.rows[r][k] * (wm[3][k] - pose.origin[k]);
+                    for (int c = 0; c < 3; ++c)
+                        transform.rows[r][c] += posed.rows[r][k] * wm[c][k];
+                }
+            }
+            // CE 0xab9bc0 only applies the local quaternion and offset when
+            // the game overrides the attachment point.
+            if (adjusted)
+            {
+                const auto& [x,y,z,w] = slot.rotation;
+                if (!(std::abs(x*x+y*y+z*z+w*w-1.f) < 0.01f)) continue;
+                const auto original = transform;
+                for (int r = 0; r < 3; ++r)
+                {
+                    const auto& a = original.rows[r];
+                    auto& b = transform.rows[r];
+                    b[0] = a[0]*(1-2*(y*y+z*z)) + a[1]*2*(x*y+w*z) + a[2]*2*(x*z-w*y);
+                    b[1] = a[0]*2*(x*y-w*z) + a[1]*(1-2*(x*x+z*z)) + a[2]*2*(y*z+w*x);
+                    b[2] = a[0]*2*(x*z+w*y) + a[1]*2*(y*z-w*x) + a[2]*(1-2*(x*x+y*y));
+                    for (int c = 0; c < 3; ++c) b[3] += a[c] * slot.offset[c];
+                }
+            }
+            if (!ValidPlacement(transform)) continue;
+            const auto drawable = LookupInDictionary(dict, slot.drawable);
+            if (!drawable) continue;
+            const auto texture = textures ? LookupInDictionary(Read<uintptr_t>(textures), slot.texture) : 0;
+            const auto diffuse = texture ? ResolveGrcTexture(texture) : 0;
+            for (auto& mesh : ReadMeshes(drawable, ped.model, now, stats, false))
+            {
+                if (snapshot.instances.size() >= Protocol::MaxInstances) return;
+                auto& instance = snapshot.instances.emplace_back();
+                instance.owner = ped.entity;
+                instance.modelIndex = ped.model;
+                instance.flags = ped.flags;
+                instance.contact = contact;
+                instance.waterZ = waterZ;
+                instance.mesh = std::move(mesh);
+                instance.overrideTexture = diffuse;
+                instance.detailedTexture = true;
+                instance.closeTexture = ped.distanceSquared <= CloseTextureRadiusSquared;
+                std::memcpy(instance.objectToWorld, transform.rows, sizeof(instance.objectToWorld));
+                stats.triangles += instance.mesh->indices.size() / 3;
+            }
+        }
+    }
+
     // Row-vector 4x3 affine skinning matrix (rows 0..2 = linear 3x3, row 3 = translation).
     // Read live world-space skinning matrices (relative to the entity for FP32 precision).
     // CPed +0x7B4 or CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
     // crSkeleton +0x04 -> crSkeletonData (+0x00 = crBoneData stride 0xE0, +0x60 = defaultPos; +0x0C = invBindRot stride 0x40),
     // crSkeleton +0x14 -> m_pWorldMatrices (stride 0x40, world-space bone matrices), +0x10 -> boneCount.
     // p_world = ((p_bind - defaultPos[b]) * invBindRot[b]) * worldMat[b]
-    bool ReadSkinMatrices(uintptr_t entity, const float position[3], std::vector<SkinMatrix>& out, BoneMask* movingParts = nullptr)
+    bool ReadSkinMatrices(uintptr_t entity, const float position[3], std::vector<SkinMatrix>& out, BoneMask* movingParts = nullptr, PedPose* pedPose = nullptr)
     {
         const bool vehicle = movingParts != nullptr;
         out.clear();
@@ -2998,6 +3105,12 @@ namespace
         constexpr float maxRootOffsetSquared = 4.0f * 4.0f;
         const auto* poseOrigin = vehicle || rootDistanceSquared > maxRootOffsetSquared ? root : position;
 
+        if (pedPose)
+        {
+            pedPose->worldMatrices = worldMats;
+            pedPose->count = boneCount;
+            std::memcpy(pedPose->origin, poseOrigin, sizeof(pedPose->origin));
+        }
         out.resize(boneCount);
         for (uint32_t b = 0; b < boneCount; ++b)
         {
@@ -3059,8 +3172,6 @@ namespace
         }
         return true;
     }
-
-    uintptr_t SceneCEBase();
 
     // Game thread only. Pool references include the slot generation. Cache the
     // expensive deformation queries independently of animation and lamp updates.
@@ -4590,6 +4701,7 @@ namespace
                     candidate.placement.rows[1][3],
                     candidate.placement.rows[2][3]
                 };
+                PedPose pedPose{};
                 bool skinThisPed = false;
                 if (animatedPeds < MaxAnimatedPeds &&
                     (candidate.priorityDistanceSquared < 0.0f || candidate.distanceSquared <= MaxAnimatedDistSq) &&
@@ -4599,7 +4711,7 @@ namespace
                     for (const auto& pm : pedMeshes)
                         if (!pm.mesh->skin.empty())
                             poseBytes += sizeof(Protocol::Geometry) + 192 * sizeof(SkinMatrix);
-                    if (poseBytes <= poseBudget && ReadSkinMatrices(candidate.entity, pedPos, skinMats))
+                    if (poseBytes <= poseBudget && ReadSkinMatrices(candidate.entity, pedPos, skinMats, nullptr, &pedPose))
                     {
                         poseBudget -= poseBytes;
                         skinThisPed = true;
@@ -4652,6 +4764,8 @@ namespace
                     std::memcpy(instance.objectToWorld, transform.rows, sizeof(instance.objectToWorld));
                     stats.triangles += pm.mesh->indices.size() / 3;
                 }
+                if (skinThisPed)
+                    AddPedProps(candidate, models[candidate.model].info, pedPose, posed, *snapshot, stats, now, contact, waterZ);
                 continue;
             }
             BoneMask movingParts;

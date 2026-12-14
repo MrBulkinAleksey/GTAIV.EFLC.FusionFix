@@ -1031,7 +1031,7 @@ float VertexDamage(uint row, uint data)
     return dot(w,float2(BoneCoverage(row,data&255u),BoneCoverage(row,(data >> 8u)&255u))) / max(1.0,w.x+w.y);
 }
 
-bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest);
+bool TraceShadowAny(float3 origin, float3 dir, float maxDist);
 
 bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false)
 {
@@ -1295,7 +1295,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     if (damp > 0.01 && info.t < (coarse ? 8.0 : 28.0))
     {
         float3 origin = ray.Origin + ray.Direction * info.t + info.worldNormal * 0.04;
-        if (TraceShadowAny(origin,float3(0,0,1),24.0,true)) damp = 0.0;
+        if (TraceShadowAny(origin,float3(0,0,1),24.0)) damp = 0.0;
     }
 #endif
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : wetLimit), damp);
@@ -1373,7 +1373,7 @@ float3 InspectHit(HitInfo hit, float3 shaded)
     return shaded;
 }
 
-bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, bool alphaTest, out bool building)
+bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, out bool building)
 {
     building = false;
     if (maxDist <= 0.05) return false;
@@ -1383,32 +1383,25 @@ bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, bool alphaTest,
     ray.Direction = dir;
     ray.TMin = 0.04;
     ray.TMax = maxDist;
-    // Long rays can encounter both sides of a building transition.
-    if (alphaTest || maxDist>75.0)
+    // Only non-opaque candidates need a texture lookup. Even a short
+    // headlight ray can cross a chain-link fence or an LOD transition.
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
+    masked.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+    while (masked.Proceed())
     {
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
-        masked.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
-        while (masked.Proceed())
-        {
-            if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection()))
-                masked.CommitNonOpaqueTriangleHit();
-        }
-        if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-        building = instanceMeta.Load(masked.CommittedInstanceID() * MetaStride + 88u) != 0u;
-        return true;
+        if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection()))
+            masked.CommitNonOpaqueTriangleHit();
     }
-
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
-    query.Proceed();
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    building = instanceMeta.Load(masked.CommittedInstanceID() * MetaStride + 88u) != 0u;
+    return true;
 }
 
-bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest)
+bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
 {
     bool unused;
-    return TraceShadowCaster(origin, dir, maxDist, alphaTest, unused);
+    return TraceShadowCaster(origin, dir, maxDist, unused);
 }
 
 // Persistent world-space radiance cache (0.25 m road cells, 0.5 m elsewhere, quantized normal, symmetric 6:6:6 HDR)
@@ -1746,7 +1739,7 @@ float3 EditedLight(float3 pos, float3 n, inout uint seed)
         if (dist < 0.09 || dist >= source.reach) continue;
         float3 dir = d / dist;
         float power = saturate(dot(n,dir))*saturate(dot(outward,-dir));
-        if (power <= 0.0 || TraceShadowAny(pos,dir,dist-0.04,true)) continue;
+        if (power <= 0.0 || TraceShadowAny(pos,dir,dist-0.04)) continue;
         float fade = 1.0 - dist*dist/(source.reach*source.reach);
         result += source.color * (power * fade * fade / (1.0 + dist*dist));
     }
@@ -1769,14 +1762,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
-        if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0), storefront))
+        if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0)))
         {
             const float3 sunLight = sunColor * sunIntensity;
             diffuse += albedo * sunLight * nl;
             highlight += sunLight * GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness);
         }
         else if (hit.foliage && nl < 0.0 &&
-                 !TraceShadowAny(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0), true))
+                 !TraceShadowAny(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0)))
         {
             // Thin cutout leaves transmit tinted backlight without changing alpha.
             diffuse += albedo * sunColor * sunIntensity * (-nl * 0.28);
@@ -1838,7 +1831,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (light.flags & LightFlagEmergency)
         {
             const float dist = sqrt(distSq);
-            if (!TraceShadowAny(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35), storefront))
+            if (!TraceShadowAny(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35)))
             {
                 const float3 rad = light.color * atten;
                 diffuse += albedo * rad;
@@ -1906,7 +1899,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if ((primary || rank == 0u) && hit.t < 50.0)
         {
             const float dist = length(toLight);
-            if (TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35), storefront))
+            if (TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35)))
                 continue;
             if (hit.t < 35.0 && (primary || budgetPressure < 0.5) && dist > 0.4)
             {
@@ -3577,7 +3570,7 @@ float BlockedPower(float3 origin, float3 target, float power)
     const float3 delta = target - origin;
     const float distance = length(delta);
     if (distance <= 0.4) return 0.0;
-    return TraceShadowAny(origin, delta / distance, distance - 0.35, true) ? power : 0.0;
+    return TraceShadowAny(origin, delta / distance, distance - 0.35) ? power : 0.0;
 }
 
 float3 DiffuseDirection(float3 n, float2 sampleUV)
@@ -3733,7 +3726,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         const float variation = 1.0 + 0.18 * sin(dot(p.xy, float2(0.075,0.043))) * sin(p.z * 0.12 + p.x * 0.045);
         const float density = eyePosition.w * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
         float3 scatter = ambientColor * ambientScale;
-        if (sunIntensity > 0.0 && !TraceShadowAny(p, sunDirection, min(maxRayDistance, 120.0), true))
+        if (sunIntensity > 0.0 && !TraceShadowAny(p, sunDirection, min(maxRayDistance, 120.0)))
             scatter += sunColor * sunIntensity * (0.18 + 0.7 * pow(saturate(dot(dir,sunDirection)), 8.0));
         LightIterator it = BeginLights(p);
         float strongest = 0.0;
@@ -3760,7 +3753,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         if (strongest > 0.002)
         {
             const float3 delta = target - p;
-            if (!TraceShadowAny(p,normalize(delta),length(delta) - 0.35,true)) scatter += direct;
+            if (!TraceShadowAny(p,normalize(delta),length(delta) - 0.35)) scatter += direct;
         }
         const float opacity = 1.0 - exp(-density * (endDistance - start));
         integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
@@ -3835,7 +3828,7 @@ float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool s
         const float cosine = saturate(dot(n,dir)) * abs(dot(dir.xy,lateral));
         if (cosine <= 0.001) continue;
         // Emissive transport needs visibility even with native lamp shadows disabled.
-        if (TraceShadowAny(origin,dir,dist - 0.12,true))
+        if (TraceShadowAny(origin,dir,dist - 0.12))
         {
             sum.w += 1.0; // visibility-only fallback during the distance transition
             continue;
@@ -3927,7 +3920,7 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
         const float3 delta = target - origin;
         const float dist = length(delta);
         if (dist <= 0.2 || dot(n, delta) <= 0.0) continue;
-        if (TraceShadowAny(origin, delta / dist, dist - 0.12, true)) blocked += split ? 0.5 : 0.25;
+        if (TraceShadowAny(origin, delta / dist, dist - 0.12)) blocked += split ? 0.5 : 0.25;
     }
     return blocked;
 }
@@ -3956,7 +3949,7 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
             float3 dir = delta / dist;
             if (flags & FlagLightingHistory)
                 dir = normalize(delta + 0.14 * LightDisk(dir,seed));
-            if (TraceShadowAny(origin,dir,dist-0.15,true))
+            if (TraceShadowAny(origin,dir,dist-0.15))
                 result.shadow += power * ((lamp.flags & LightFlagDxrContact) ? 1.0 : 0.72);
         }
         return;
@@ -4311,7 +4304,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
             direction = normalize(direction + LightDisk(direction, shadowState) * (0.00465 + 0.005 * gridOrigin.z));
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
         if (!blocked && dot(n, direction) > 0.0)
-            blocked = TraceShadowCaster(origin, direction, min(120.0, maxRayDistance), true, building);
+            blocked = TraceShadowCaster(origin, direction, min(120.0, maxRayDistance), building);
         if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
         else if (budgetPressure < 0.75)
@@ -4497,7 +4490,7 @@ float3 SceneWaterTransmission(float3 pos, float3 view, float3 n)
     float3 light = ambientColor * ambientScale;
     const float nl = saturate(dot(n,sunDirection));
     if (sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0 &&
-        !TraceShadowAny(pos + float3(0,0,0.045),sunDirection,min(maxRayDistance,120.0),true))
+        !TraceShadowAny(pos + float3(0,0,0.045),sunDirection,min(maxRayDistance,120.0)))
         light += sunColor * sunIntensity * nl;
     const float3 deep = light * float3(0.012,0.055,0.065);
     if (ray.Direction.z >= -0.02) return deep;
@@ -4709,7 +4702,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     {
         const float3 dir = normalize(sunDirection + LightDisk(sunDirection,state) * (0.00465 + 0.005 * gridOrigin.z));
         CountEvent(13);
-        blocked = TraceShadowAny(above,dir,min(maxRayDistance,120.0),true);
+        blocked = TraceShadowAny(above,dir,min(maxRayDistance,120.0));
         if (blocked && (waterFlags & WaterShadow))
         {
             const float3 direct = max(0.0, sunColor * sunIntensity * nl);
