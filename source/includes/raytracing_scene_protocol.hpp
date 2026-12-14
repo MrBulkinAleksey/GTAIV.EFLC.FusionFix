@@ -302,7 +302,7 @@ namespace RayTracingSceneProtocol
         Sprite Far[128];
         Sprite Particle[64];
         uint32_t Sectors[64][4];
-        float WaterWind[4]; // direction XY, weather strength, distant traffic active
+        float WaterWind[4]; // direction XY, weather strength, reserved
         float ParticleShape[64][4]; // billboard half extents XY, native siren pull Z, reserved W
         float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
         uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
@@ -380,7 +380,7 @@ namespace RayTracingSceneProtocol
         uint32_t FrameSerial;
         uint32_t SkippedByBudget;
         uint32_t DynamicCount; // prefix before the immutable world instances
-        uint32_t MotionOnly;   // same instance order and textures, dynamic traffic tint and coverage may change
+        uint32_t MotionOnly;   // same instance order, materials and textures
         MeshResult MeshResults[MaxNewMeshes];
         FrameData Frame;
         EmissiveDraw Emission[MaxEmissiveDraws];

@@ -134,11 +134,6 @@ namespace
             };
         }
 
-        bool DistantCar() const
-        {
-            return !owner && modelIndex==UINT16_MAX && (flags & RayTracingSceneProtocol::InstanceFlags::Vehicle);
-        }
-
         bool operator==(const Instance& other) const
         {
             return owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
@@ -2394,38 +2389,88 @@ namespace
     };
     using WheelModels = std::unordered_map<uint16_t, std::vector<WheelParts>>;
 
-    void AddVehicleWheels(uint32_t flats, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
-        Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models)
+    struct VehiclePose
+    {
+        uintptr_t skeleton, worldMatrices;
+        uint32_t boneCount;
+        float root[4][4];
+    };
+
+    bool ReadVehiclePose(uintptr_t vehicle, VehiclePose& pose)
     {
         // CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton
-        const auto fragInst = Read<uintptr_t>(vehicle + 0xDC4);
-        if (!fragInst)
-            return;
-        const auto cacheEntry = Read<uintptr_t>(fragInst + 0x64);
-        if (!cacheEntry)
-            return;
-        const auto skeleton = Read<uintptr_t>(cacheEntry + 0x160);
-        if (!skeleton)
-            return;
-        const auto worldMatrices = Read<uintptr_t>(skeleton + 0x14);
-        const auto boneCount = Read<uint32_t>(skeleton + 0x10);
-        if (!worldMatrices || !boneCount || boneCount > 192)
-            return;
-        const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
-        if (wheelInfo.bones.empty())
-            return;
-        // Local transforms at +0x0C are parent-relative. On bikes the
-        // front wheel is a child of the fork, the rear of the swing arm.
-        // Undo the sampled root before applying the current TLAS placement.
-        float root[4][4]{};
-        if (!Copy(root, worldMatrices, sizeof(root))) return;
+        const auto frag = Read<uintptr_t>(vehicle + 0xDC4);
+        const auto entry = frag ? Read<uintptr_t>(frag + 0x64) : 0;
+        pose.skeleton = entry ? Read<uintptr_t>(entry + 0x160) : 0;
+        if (!pose.skeleton) return false;
+        pose.worldMatrices = Read<uintptr_t>(pose.skeleton + 0x14);
+        pose.boneCount = Read<uint32_t>(pose.skeleton + 0x10);
+        auto& root = pose.root;
+        if (!pose.worldMatrices || !pose.boneCount || pose.boneCount > 192 ||
+            !Copy(root, pose.worldMatrices, sizeof(root))) return false;
         for (int i = 0; i < 3; ++i)
+        {
+            if (!std::isfinite(root[3][i])) return false;
             for (int j = i; j < 3; ++j)
             {
                 float dot = 0.f;
                 for (int k = 0; k < 3; ++k) dot += root[i][k] * root[j][k];
-                if (!std::isfinite(dot) || std::abs(dot - (i == j ? 1.f : 0.f)) > 0.001f) return;
+                if (!std::isfinite(dot) || std::abs(dot - (i == j ? 1.f : 0.f)) > 0.001f) return false;
             }
+        }
+        return true;
+    }
+
+    uintptr_t SeatedVehicle(uintptr_t entity)
+    {
+        auto* peds = CPed::GetPedPool();
+        if (!peds) return 0;
+        const Ped ped = peds->GetIndex(reinterpret_cast<void*>(entity));
+        if (!ped || !Natives::IsCharSittingInAnyCar(ped)) return 0;
+        Vehicle car = 0;
+        Natives::GetCarCharIsUsing(ped, &car);
+        auto* vehicles = CVehicle::GetCheckedVehiclePool();
+        return car && vehicles ? reinterpret_cast<uintptr_t>(vehicles->GetAt(car)) : 0;
+    }
+
+    // The ped and the seat bone share the sampled chassis frame, which can
+    // lag the entity. Carry the entire animated pose into the TLAS chassis
+    // frame once per occupant, preserving local lean and steering motion.
+    void AttachOccupant(Placement& placement, const Placement& chassis, const VehiclePose& pose)
+    {
+        const auto& root = pose.root;
+        float offset[3]{};
+        float distance2 = 0.f;
+        for (int i = 0; i < 3; ++i)
+        {
+            offset[i] = placement.rows[i][3] - root[3][i];
+            const float delta = chassis.rows[i][3] - root[3][i];
+            distance2 += delta * delta;
+        }
+        // A streamed-out skeleton or teleport may leave an unrelated old root.
+        if (distance2 > 4.f * 4.f) return;
+        for (int r = 0; r < 3; ++r)
+        {
+            placement.rows[r][3] = chassis.rows[r][3];
+            for (int c = 0; c < 3; ++c)
+            {
+                const float rotation = chassis.rows[r][0] * root[0][c] +
+                    chassis.rows[r][1] * root[1][c] + chassis.rows[r][2] * root[2][c];
+                placement.rows[r][c] = rotation;
+                placement.rows[r][3] += rotation * offset[c];
+            }
+        }
+    }
+
+    void AddVehicleWheels(uint32_t flats, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
+        Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models)
+    {
+        VehiclePose pose{};
+        if (!ReadVehiclePose(vehicle, pose)) return;
+        const auto& [skeleton, worldMatrices, boneCount, root] = pose;
+        const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
+        if (wheelInfo.bones.empty()) return;
+        // World matrices include intermediate bones such as motorcycle forks.
         // Resolve once per model per snapshot so streamed drawables never outlive their fragment.
         auto [entry, first] = models.try_emplace(modelIndex);
         auto& parts = entry->second;
@@ -3230,12 +3275,6 @@ namespace
 
 #include "dxrparticles.inl"
 
-    struct FarCar { float values[20]; };
-    std::mutex trafficMutex;
-    std::array<FarCar,512> traffic{};
-    uint32_t trafficCount = 0, trafficFrame = 0;
-    uint64_t trafficTime = 0;
-
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted)
     {
         auto& fx = out.Fx;
@@ -3321,28 +3360,6 @@ namespace
                 append(s);
             }
         }
-        if (out.NightEmission>0.1f)
-        {
-            std::lock_guard lock(trafficMutex);
-            if (GetTickCount64()-trafficTime<150)
-                for (uint32_t j=0;j<trafficCount && fx.Distant<80;++j)
-                {
-                    const auto& a=traffic[j].values;
-                    if (!(a[19]>0) || !std::ranges::all_of(a,[](float v){return std::isfinite(v) && std::abs(v)<10000;})) continue;
-                    for (float side:{-0.65f,0.65f})
-                    {
-                        Protocol::Sprite lamp{};
-                        for (unsigned k=0;k<3;++k)
-                        {
-                            lamp.Position[k]=a[12+k]+side*a[k]+2.18f*a[4+k]+0.62f*a[8+k];
-                            lamp.Color[k]=std::clamp(a[16+k],0.f,1.f)*4.f;
-                        }
-                        lamp.Radius=0.46f;
-                        lamp.Opacity=std::clamp(a[19]*out.NightEmission,0.f,1.f);
-                        append(lamp);
-                    }
-                }
-        }
         std::lock_guard lock(coronaLock);
         if (GetTickCount64() - coronaTime < 150)
             for (unsigned i = 0; i < coronaCount; ++i) append(coronas[i]);
@@ -3383,75 +3400,6 @@ namespace
             if (s.time < slot->time) slot = &s;
         }
         *slot = sample;
-    }
-
-    void RecordTraffic(SafetyHookContext& regs) noexcept
-    {
-        if (!reflectionsEnabled.load()) return;
-        const auto n = Read<uint32_t>(Read<uintptr_t>(regs.esp+8));
-        if (!n || n > 1820) return;
-        std::lock_guard lock(trafficMutex);
-        const auto frame = FrameHistory::Frame();
-        if (frame != trafficFrame) trafficCount = 0;
-        trafficFrame = frame;
-        auto count = (std::min)(n,uint32_t(traffic.size())-trafficCount);
-        if (count && Copy(traffic.data()+trafficCount,Read<uintptr_t>(regs.esp+4),count*sizeof(FarCar)))
-        {
-            trafficCount += count;
-            trafficTime = GetTickCount64();
-        }
-    }
-
-    void AddTraffic(Snapshot& snapshot, const float* centre)
-    {
-        // Use the native instance basis and fade with one reusable low-poly shell.
-        // The distant pass has no CPU copy of the bound vehicle vertex buffer.
-        static auto shell = [] {
-            auto m = std::make_shared<Mesh>();
-            m->id = ++nextMeshId;
-            for (int level=0; level<3; ++level)
-            {
-                const float w = level == 2 ? 0.68f : 0.91f;
-                const float l = level == 2 ? 1.05f : 2.15f;
-                const float h = level == 2 ? 1.46f : level ? 0.83f : 0.15f;
-                for (int k=0;k<4;++k)
-                    m->positions.push_back({k==0 || k==3 ? -w:w,k<2 ? -l:l,h});
-            }
-            for (uint32_t j=0;j<8;++j)
-            {
-                uint32_t k = (j&~3u) | ((j+1)&3u);
-                m->indices.insert(m->indices.end(),{j,k,j+4,k,k+4,j+4});
-            }
-            m->indices.insert(m->indices.end(),{8,9,10,8,10,11,0,2,1,0,3,2});
-            return m;
-        }();
-        std::lock_guard lock(trafficMutex);
-        if (GetTickCount64()-trafficTime > 150) return;
-        for (uint32_t i=0;i<trafficCount && snapshot.instances.size()<Protocol::MaxInstances;++i)
-        {
-            const auto& a = traffic[i].values;
-            if (!std::ranges::all_of(a,[](float f){ return std::isfinite(f) && std::abs(f)<10000; })) continue;
-            const float dx=a[12]-centre[0], dy=a[13]-centre[1];
-            if (dx*dx+dy*dy<200*200 || dx*dx+dy*dy>500*500 || a[19]<=0) continue;
-            bool valid=true;
-            for (int j=0;j<12;j+=4)
-            {
-                const float length2=a[j]*a[j]+a[j+1]*a[j+1]+a[j+2]*a[j+2];
-                valid &= length2>0.01f && length2<100.f;
-            }
-            if (!valid) continue;
-            auto& car=snapshot.instances.emplace_back();
-            car.mesh=shell;
-            car.flags=Protocol::InstanceFlags::Vehicle;
-            car.colorRgb8=0x010101;
-            for (unsigned r=0;r<3;++r)
-            {
-                for (int c=0;c<4;++c) car.objectToWorld[r][c]=a[c*4+r];
-                car.colorRgb8 |= uint32_t(std::clamp(a[16+r],0.f,1.f)*255.f)<<(8*r);
-            }
-            if (a[19]<1.f) car.surfaceOverride=Protocol::SurfaceFlags::LodTransition |
-                (uint32_t(255*a[19])<<16) | ((i*2654435761u)&0xff000000u);
-        }
     }
 
     // The light draw precedes DXR. Only hand off stable exterior fills from
@@ -3727,6 +3675,7 @@ namespace
         const float buildingRadiusSquared = includeBuildings ? radiusSquared : storefrontRadiusSquared;
         struct VehicleBounds
         {
+            uintptr_t entity;
             Placement placement;
             float minBox[3];
             float maxBox[3];
@@ -3818,7 +3767,7 @@ namespace
                 {
                     ++stats.vehicles;
                     vehicleBounds.push_back({
-                        placement,
+                        entity, placement,
                         { model.box[0][0], model.box[0][1], model.box[0][2] },
                         { model.box[1][0], model.box[1][1], model.box[1][2] }
                     });
@@ -4270,10 +4219,19 @@ namespace
                         ++animatedPeds;
                     }
                 }
+                Placement posed{{{1.f, 0.f, 0.f, pedPos[0]}, {0.f, 1.f, 0.f, pedPos[1]}, {0.f, 0.f, 1.f, pedPos[2]}}};
+                const auto car = skinThisPed ? SeatedVehicle(candidate.entity) : 0;
+                if (car)
+                {
+                    const auto host = std::ranges::find(vehicleBounds, car, &VehicleBounds::entity);
+                    VehiclePose pose{};
+                    if (host != vehicleBounds.end() && ReadVehiclePose(car, pose))
+                        AttachOccupant(posed, host->placement, pose);
+                }
                 const auto bones = skinThisPed ? std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats)) : nullptr;
                 for (const auto& pm : pedMeshes)
                 {
-                    if (candidate.requiresPose && (!bones || bones->empty() || pm.mesh->skin.empty() ||
+                    if ((candidate.requiresPose || car) && (!bones || bones->empty() || pm.mesh->skin.empty() ||
                         pm.mesh->skin.size() != pm.mesh->positions.size())) continue;
                     if (snapshot->instances.size() == Protocol::MaxInstances)
                         break;
@@ -4303,17 +4261,8 @@ namespace
                             skinnedInstance = true;
                         }
                     }
-                    if (skinnedInstance)
-                    {
-                        // Posed vertices are already in world orientation relative to pedPos.
-                        instance.objectToWorld[0][0] = 1.0f; instance.objectToWorld[0][1] = 0.0f; instance.objectToWorld[0][2] = 0.0f; instance.objectToWorld[0][3] = pedPos[0];
-                        instance.objectToWorld[1][0] = 0.0f; instance.objectToWorld[1][1] = 1.0f; instance.objectToWorld[1][2] = 0.0f; instance.objectToWorld[1][3] = pedPos[1];
-                        instance.objectToWorld[2][0] = 0.0f; instance.objectToWorld[2][1] = 0.0f; instance.objectToWorld[2][2] = 1.0f; instance.objectToWorld[2][3] = pedPos[2];
-                    }
-                    else
-                    {
-                        std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
-                    }
+                    const auto& transform = skinnedInstance ? posed : candidate.placement;
+                    std::memcpy(instance.objectToWorld, transform.rows, sizeof(instance.objectToWorld));
                     stats.triangles += pm.mesh->indices.size() / 3;
                 }
                 continue;
@@ -4394,7 +4343,6 @@ namespace
                 snapshot->instances.push_back(inst);
             }
         };
-        AddTraffic(*snapshot,centre);
         const auto worldInstanceCount = snapshot->instances.size();
         appendInstances(storefronts, false);
         appendInstances(staticCache.storefronts, true);
@@ -5043,10 +4991,6 @@ namespace
         out.Fx.WaterWind[1] = 0.37f;
         out.Fx.WaterWind[2] = currentFrame.Fx.WaterWind[2];
         {
-            std::lock_guard lock(trafficMutex);
-            out.Fx.WaterWind[3] = trafficCount && GetTickCount64()-trafficTime<150 ? 1.f : 0.f;
-        }
-        {
             std::lock_guard lock(blastMutex);
             std::memcpy(out.Fx.Blasts,blastEvents,sizeof(blastEvents));
         }
@@ -5162,7 +5106,7 @@ namespace
             const auto& b = old.instances[j];
             if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId || a.deform != b.deform ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.closeTexture != b.closeTexture ||
-                ((a.surfaceOverride!=b.surfaceOverride || a.colorRgb8!=b.colorRgb8) && !(a.DistantCar() && b.DistantCar())))
+                a.surfaceOverride != b.surfaceOverride || a.colorRgb8 != b.colorRgb8)
                 return false;
             if (link.dynamicSlots[j] == UINT32_MAX || !a.dynamicMeshId) continue;
             if (!a.palette || a.palette->empty() ||
@@ -5182,11 +5126,6 @@ namespace
                 std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
             out.Contact = inst.contact;
             out.WaterZ = inst.waterZ;
-            if (inst.DistantCar())
-            {
-                out.Surface=inst.surfaceOverride;
-                out.AlbedoRgb8=inst.colorRgb8;
-            }
             if (!inst.dynamicMeshId) continue;
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
                 uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
@@ -5664,11 +5603,6 @@ namespace
                             sirenHooks[i] = safetyhook::create_mid(reinterpret_cast<void*>(site), RecordSiren);
                     }
                     CoronaRender::pSirenIndices = &SelectSirens;
-                    const auto flush=base+0x966ce0;
-                    if (Read<uint32_t>(flush)==0x83ec8b55 && Read<uint32_t>(flush+11)==0x830c7d8b)
-                    {
-                        static auto trafficHook=safetyhook::create_mid(reinterpret_cast<void*>(flush),RecordTraffic);
-                    }
                     const auto cut=base+0x5ca7e0;
                     if (Read<uint32_t>(cut)==0x83ec8b55 && Read<uint8_t>(cut+6)==0xa1 &&
                         Read<uint8_t>(cut+0x2d3)==0xe8)
@@ -5846,12 +5780,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             refits += (inst.Flags & RayTracingSceneProtocol::InstanceFlags::Ped) && inst.Owner != 0;
         }
     }
-    unsigned fades=0,farCars=0,cinematic=0;
+    unsigned fades=0,cinematic=0;
     for (size_t i=0;i<packet.InstanceCount && i<RayTracingSceneProtocol::MaxInstances;++i)
     {
         const auto& inst=packet.Instances[i];
         fades+=(inst.Surface&RayTracingSceneProtocol::SurfaceFlags::LodTransition)!=0;
-        farCars+=(inst.Flags&RayTracingSceneProtocol::InstanceFlags::Vehicle) && !inst.Owner;
     }
     unsigned fallbackFills = 0, dxrContacts = 0, fills = 0, textured = 0, beams = 0, ownedBeams = 0;
     float nearestFill = 1e9f;
@@ -5914,7 +5847,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
-        std::format("siren quads {} transition meshes {} distant cars {} cinematic lights {} ",sirenCount,fades,farCars,cinematic) +
+        std::format("siren quads {} transition meshes {} cinematic lights {} ",sirenCount,fades,cinematic) +
         std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
         "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {}",

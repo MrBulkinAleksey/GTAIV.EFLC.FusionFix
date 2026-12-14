@@ -2211,8 +2211,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     reflected.Origin = eye + (relativePos + normal * 0.03);
     reflected.Direction = reflect(viewRay.Direction, normal);
     reflected.TMin = 0.03;
-    reflected.TMax = waterWind.w>0.0 && abs(reflected.Direction.z)<0.28 && budgetPressure<0.5 ?
-        max(maxRayDistance,500.0) : maxRayDistance;
+    reflected.TMax = maxRayDistance;
 
     HitInfo hit;
     CountEvent(10);
@@ -2665,8 +2664,6 @@ void Trace(uint3 id : SV_DispatchThreadID)
         const float savings = max(budgetPressure, (flags & FlagAdaptive) ? 0.45 : 0.0) *
             smoothstep(25.0, 85.0, dist) * smoothstep(0.18, 0.5, rough);
         ray.TMax = maxRayDistance * (1.0 - 0.65 * savings);
-        if (waterWind.w > 0 && rough < 0.28 && abs(reflDir.z)<0.28 && budgetPressure<0.5)
-            ray.TMax = max(ray.TMax,500.0);
         float remote;
         float3 mapped;
         bool foreground;
