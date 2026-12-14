@@ -93,6 +93,8 @@ namespace
         uint32_t albedoRgb8 = 0x00787878u;
         uint32_t pbr = 0;
         uintptr_t normalTexture = 0, specTexture = 0;
+        uintptr_t paintShader = 0; // identity only, matched against the current vehicle effect
+        uint32_t paintParameter = 0;
         uintptr_t dirtTexture = 0, liveryTexture = 0, damageTexture = 0;
         uint32_t surface = 0, tint = 0;
         uintptr_t diffuseParameter = 0; // sampler pointer in the native material parameter array
@@ -1551,6 +1553,18 @@ namespace
         namespace I = Protocol::InstanceFlags;
         if (EffectNamed(shader,"gta_vehicle_interior",true) || EffectNamed(shader,"gta_vehicle_interior2",true))
             mesh.surface |= S::Dry | S::Interior;
+        if (mesh.materialFlags & I::CarPaint)
+        {
+            const auto hashes = Read<uintptr_t>(shader + 0x34);
+            const auto count = Read<uint8_t>(shader + 0x1c);
+            for (unsigned j = 0; hashes && j < count && j < 32; ++j)
+                if (Read<uint32_t>(hashes + j * 4) == 0x185f047cu) // matDiffuseColor
+                {
+                    mesh.paintShader = shader;
+                    mesh.paintParameter = j + 1;
+                    break;
+                }
+        }
         if (EffectNamed(shader,"gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
         if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
             mesh.surface |= S::Skin | S::Opaque;
@@ -2314,29 +2328,8 @@ namespace
         return info;
     }
 
-    // Read CVehicle's primary paint color from CCustomShaderEffectVehicle:
-    // entity +0x34 -> drawHandler, +0x04 -> CCustomShaderEffectVehicle, +0x10 -> float[3] RGB in [0..1].
-    uint32_t ReadVehicleShader(uintptr_t vehicle, uint16_t model, Snapshot& snapshot, bool readDimmers)
+    uint32_t PackVehicleColor(const float (&rgb)[3])
     {
-        const auto drawHandler = Read<uintptr_t>(vehicle + 0x34);
-        if (!drawHandler)
-            return 0;
-        const auto shaderEffect = Read<uintptr_t>(drawHandler + 0x04);
-        if (!shaderEffect)
-            return 0;
-        // CE keeps the 15 scalars used for VS c208..c222 packed at +0x90.
-        // Copy them on the game thread, including cars culled from the main view.
-        // Never retain an effect pointer across vehicle destruction or pool reuse.
-        if (readDimmers)
-        {
-            VehicleDimmers sample{vehicle, model, {}};
-            if (Copy(sample.channels.data(), shaderEffect + 0x90, sizeof(sample.channels)) &&
-                std::ranges::all_of(sample.channels, [](float v) { return v >= 0.f && v <= 255.f; }))
-                snapshot.dimmers.push_back(sample);
-        }
-        float rgb[3]{};
-        if (!Copy(rgb, shaderEffect + 0x10, sizeof(rgb)))
-            return 0;
         for (float c : rgb)
             if (!std::isfinite(c) || c < -0.05f || c > 2.0f)
                 return 0;
@@ -2344,6 +2337,63 @@ namespace
         const uint32_t g = static_cast<uint32_t>(std::clamp(rgb[1], 0.03f, 1.0f) * 255.0f + 0.5f);
         const uint32_t b = static_cast<uint32_t>(std::clamp(rgb[2], 0.03f, 1.0f) * 255.0f + 0.5f);
         return (b << 16) | (g << 8) | r;
+    }
+
+    struct VehiclePaint
+    {
+        struct Binding { uint32_t shader, parameter, channel, shaderIndex; };
+        std::vector<Binding> bindings;
+        uint32_t colors[6]{};
+
+        uint32_t Resolve(const Mesh& mesh) const
+        {
+            if (mesh.paintShader)
+                for (const auto& b : bindings)
+                    if (b.shader == mesh.paintShader && b.parameter == mesh.paintParameter &&
+                        b.channel < std::size(colors) && colors[b.channel])
+                        return colors[b.channel];
+            return colors[0];
+        }
+    };
+
+    void ReadVehicleShader(uintptr_t vehicle, uint16_t model, Snapshot& snapshot, bool ce, VehiclePaint& paint)
+    {
+        paint.bindings.clear();
+        paint.colors[0] = 0;
+        const auto drawHandler = Read<uintptr_t>(vehicle + 0x34);
+        if (!drawHandler)
+            return;
+        const auto shaderEffect = Read<uintptr_t>(drawHandler + 0x04);
+        if (!shaderEffect)
+            return;
+        // CE keeps the 15 scalars used for VS c208..c222 packed at +0x90.
+        // Copy them on the game thread, including cars culled from the main view.
+        // Never retain an effect pointer across vehicle destruction or pool reuse.
+        if (ce)
+        {
+            VehicleDimmers sample{vehicle, model, {}};
+            if (Copy(sample.channels.data(), shaderEffect + 0x90, sizeof(sample.channels)) &&
+                std::ranges::all_of(sample.channels, [](float v) { return v >= 0.f && v <= 255.f; }))
+                snapshot.dimmers.push_back(sample);
+        }
+        // CE 0xD25BF0 sets each shader parameter from effect + 16*(channel+1).
+        // The same mesh can be shared by vehicles with different palettes.
+        struct Color { float rgb[3]; uint32_t owner; } palette[6];
+        if (!Copy(palette, shaderEffect + 0x10, ce ? sizeof(palette) : sizeof(Color))) return;
+        paint.colors[0] = PackVehicleColor(palette[0].rgb);
+        if (!ce) return;
+        const auto count = Read<uint8_t>(shaderEffect + 0xe2);
+        const auto size = Read<uint16_t>(shaderEffect + 0xe0);
+        const size_t bytes = count * sizeof(VehiclePaint::Binding);
+        if (!count || 0x120 + bytes > size) return;
+        paint.bindings.resize(count);
+        if (!Copy(paint.bindings.data(), shaderEffect + 0x120, bytes))
+        {
+            paint.bindings.clear();
+            return;
+        }
+        for (size_t i = 1; i < std::size(palette); ++i)
+            paint.colors[i] = PackVehicleColor(palette[i].rgb);
     }
 
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
@@ -4358,6 +4408,7 @@ namespace
         std::erase_if(vehicleStates, [now](const auto& entry) { return now - entry.second.sampled > 3000; });
         // Leave packet space for new static meshes.
         WheelModels wheelModels;
+        VehiclePaint vehiclePaint;
         size_t poseBudget = Protocol::GeometryCapacity * 3 / 4;
         std::vector<SkinMatrix> skinMats;
         for (const auto& candidate : candidates)
@@ -4395,8 +4446,7 @@ namespace
                     }
                 }
             }
-            const uint32_t vehiclePaint = isCar
-                ? ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers) : 0u;
+            if (isCar) ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers, vehiclePaint);
             if (isPed)
             {
                 const auto& pedMeshes = byPed.at(candidate.entity);
@@ -4493,7 +4543,7 @@ namespace
                 instance.flags = candidate.flags;
                 instance.owner = candidate.entity;
                 instance.surfaceOverride = candidate.surface;
-                instance.colorRgb8 = vehiclePaint;
+                instance.colorRgb8 = isCar ? vehiclePaint.Resolve(*mesh) : 0u;
                 instance.contact = contact;
                 instance.waterZ = waterZ;
                 if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
