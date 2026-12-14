@@ -324,6 +324,7 @@ public:
     IDirect3DTexture9* WaterMaskTex[2] = {};
     IDirect3DTexture9* WaterGuide = nullptr;
     uint32_t waterGuideFrame = 0;
+    float waterGuideCamera[16]{};
     uint32_t waterGuideCaptures = 0, waterGuideFailures = 0;
     static uint32_t RTWaterFlags()
     {

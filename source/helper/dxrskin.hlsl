@@ -11,6 +11,19 @@ void Skin(uint i : SV_DispatchThreadID)
     if (i >= vertices) return;
     uint base = indices * 4;
     float3 p = asfloat(bindMesh.Load3(base + 12*i));
+    if (!bones)
+    {
+        float3 lo = asfloat(palette.Load3(0));
+        float3 uvw = saturate((p-lo) * asfloat(palette.Load3(12)));
+        float3 delta = 0.0;
+        [unroll] for (uint c = 0; c < 8; ++c)
+        {
+            float3 w = lerp(1.0-uvw,uvw,float3(c&1u,(c>>1u)&1u,c>>2u));
+            delta += w.x*w.y*w.z * asfloat(palette.Load3(48+c*12));
+        }
+        posed.Store3(i*12, asuint(p + delta));
+        return;
+    }
     uint2 blend = bindMesh.Load2(base + vertices * 12 + i * 8);
     float3 result = 0;
     float total = 0;

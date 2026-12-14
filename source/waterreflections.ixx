@@ -384,7 +384,12 @@ export void RenderWaterReflections()
                 AppliedRenderStates captureState(pDevice, captureStates);
                 captured = draw(ssr ? 1u : 2u);
                 pDevice->SetRenderTarget(1, old);
-                if (captured) R.waterGuideFrame = FrameHistory::Frame();
+                if (captured)
+                {
+                    const auto& view = FrameHistory::Current();
+                    R.waterGuideFrame = view.Valid ? FrameHistory::Frame() : 0;
+                    memcpy(R.waterGuideCamera, &view.ViewProjectionNoJitter._11, sizeof(R.waterGuideCamera));
+                }
             }
         }
         SAFE_RELEASE(old);

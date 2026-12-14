@@ -782,7 +782,7 @@ namespace DxrScene
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), 0, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,
-                    mesh.Vertices, mesh.Indices, mesh.Reserved, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    mesh.Vertices, mesh.Indices, (mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 geometry.Triangles.VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
                 geometry.Triangles.IndexBuffer = persistentIb->GetGPUVirtualAddress();
             }
@@ -844,13 +844,13 @@ namespace DxrScene
             return true;
         }
 
-        void UpdateBottom(Bottom& bottom, const uint8_t* palette, uint32_t bones, uint8_t* dynMapped,
+        void UpdateBottom(Bottom& bottom, const uint8_t* palette, uint32_t bones, bool deform, uint8_t* dynMapped,
             uint64_t& dynUploadCursor, uint64_t& dynScratchCursor)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
             std::memcpy(dynMapped + dynUploadCursor, palette, bones * 48);
             Skin(bottom.indexBuffer.Get(), bottom.vertexBuffer.Get(), dynamicUpload->GetGPUVirtualAddress() + dynUploadCursor,
-                bottom.vertices, bottom.indices, bones, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                bottom.vertices, bottom.indices, deform ? 0u : bones, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             dynUploadCursor += bones * 48;
 
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
@@ -1121,7 +1121,8 @@ namespace DxrScene
                     const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
                     const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
                     const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
-                    if ((dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
+                    if (((mesh.Flags & Protocol::GeometryFlags::Deform) && mesh.Reserved != 3) ||
+                        (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
                         !mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
                         throw std::runtime_error("invalid scene mesh counts");
                     if (isVertexUpdate)
@@ -1241,7 +1242,7 @@ namespace DxrScene
                         if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
                             it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
                         {
-                            UpdateBottom(it->second, data + sizeof(mesh), mesh.Reserved, dynMapped, dynUploadCursor, dynScratchCursor);
+                            UpdateBottom(it->second, data + sizeof(mesh), mesh.Reserved, (mesh.Flags & Protocol::GeometryFlags::Deform) != 0, dynMapped, dynUploadCursor, dynScratchCursor);
                             updatedBottoms.push_back(&it->second);
                         }
                     }

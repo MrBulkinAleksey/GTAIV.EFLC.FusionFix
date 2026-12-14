@@ -27,6 +27,7 @@ module;
 export module raytracingscene;
 
 import common;
+import natives;
 import comvars;
 import entityclass;
 import inireload;
@@ -92,6 +93,9 @@ namespace
         std::shared_ptr<const Mesh> mesh;
         std::shared_ptr<const std::vector<SkinMatrix>> palette;
         uint64_t dynamicMeshId = 0;
+        bool deform = false;
+        uint32_t contact = 0;
+        float waterZ = 0;
         uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
         uintptr_t owner = 0;
         uint32_t part = 0;
@@ -116,7 +120,7 @@ namespace
         bool operator==(const Instance& other) const
         {
             return owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
-                palette == other.palette && overrideTexture == other.overrideTexture &&
+                contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
                 flags == other.flags && colorRgb8 == other.colorRgb8 && detailedTexture == other.detailedTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
@@ -200,6 +204,7 @@ namespace
         Vector eye{};
         bool storefronts = false;
         bool adaptive = false;
+        bool water = false;
     };
     std::mutex priorityCameraMutex;
     PriorityCamera priorityCamera;
@@ -963,6 +968,7 @@ namespace
         camera.eye = { frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2] };
         if (!std::isfinite(Dot(camera.eye, camera.eye)))
             return {};
+        camera.water = frame.Water != 0;
         camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;
         camera.storefronts = (frame.Flags & Protocol::ReflectionFlags::Storefronts) != 0;
 
@@ -1129,9 +1135,10 @@ namespace
                 return MeshStatus::Layout;
             if (element.Stream == 0xff)
             {
-                if (allowSkinned && hasWeights && hasIndices)
+                if (allowSkinned && hasIndices)
                 {
                     mesh.hasSkinning = true;
+                    if (!hasWeights) mesh.weightOffset = UINT16_MAX;
                     mesh.boneMap = Read<uintptr_t>(geometry + 0x38);
                     mesh.boneMapCount = Read<uint16_t>(geometry + 0x3e);
                 }
@@ -1281,8 +1288,8 @@ namespace
             }
             if (source.hasSkinning)
             {
-                uint8_t bw[4]{}, bi[4]{};
-                if (Copy(bw, vAddr + source.weightOffset, 4) && Copy(bi, vAddr + source.indexOffset, 4))
+                uint8_t bw[4]{255}, bi[4]{};
+                if ((source.weightOffset == UINT16_MAX || Copy(bw, vAddr + source.weightOffset, 4)) && Copy(bi, vAddr + source.indexOffset, 4))
                 {
                     auto& sv = mesh->skin[i];
                     for (int j = 0; j < 4; ++j)
@@ -1646,6 +1653,7 @@ namespace
     {
         uint16_t boneIndex = 0;
         bool front = true;
+        bool right = false;
     };
     struct ModelWheelInfo
     {
@@ -1745,7 +1753,7 @@ namespace
             if (std::strncmp(name, "wheel_", 6) == 0)
             {
                 const bool isFront = (name[6] == 'f' || name[7] == 'f');
-                info.bones.push_back({ b, isFront });
+                info.bones.push_back({ b, isFront, name[6] == 'r' });
             }
         }
         return info;
@@ -1773,7 +1781,7 @@ namespace
         return (b << 16) | (g << 8) | r;
     }
 
-    void AddVehicleWheels(uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
+    void AddVehicleWheels(uint32_t flats, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
         Snapshot& snapshot, Stats& stats)
     {
         // CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton
@@ -1803,7 +1811,8 @@ namespace
             if (!Copy(bm, objectMatrices + size_t(wb.boneIndex) * 0x50, sizeof(bm)))
                 continue;
             const float w = wb.front ? wheelInfo.widthFront : wheelInfo.widthRear;
-            const float r = wb.front ? wheelInfo.radiusFront : wheelInfo.radiusRear;
+            const bool flat = (flats & (1u << ((wb.front ? 0u : 4u) + uint32_t(wb.right)))) != 0;
+            const float r = (wb.front ? wheelInfo.radiusFront : wheelInfo.radiusRear) * (flat ? 0.78f : 1.f);
             float b34[3][4];
             bool ok = true;
             for (int row = 0; row < 3 && ok; ++row)
@@ -2023,13 +2032,13 @@ namespace
     // crSkeleton +0x04 -> crSkeletonData (+0x00 = crBoneData stride 0xE0, +0x60 = defaultPos; +0x0C = invBindRot stride 0x40),
     // crSkeleton +0x14 -> m_pWorldMatrices (stride 0x40, world-space bone matrices), +0x10 -> boneCount.
     // p_world = ((p_bind - defaultPos[b]) * invBindRot[b]) * worldMat[b]
-    bool ReadPedSkinMatrices(uintptr_t ped, const float pedWorldPos[3], std::vector<SkinMatrix>& out)
+    bool ReadPedSkinMatrices(uintptr_t ped, const float pedWorldPos[3], std::vector<SkinMatrix>& out, bool vehicle = false)
     {
         out.clear();
-        const auto fragInst = Read<uintptr_t>(ped + 0x7B4);
+        const auto fragInst = Read<uintptr_t>(ped + (vehicle ? 0xDC4 : 0x7B4));
         const auto cacheEntry = fragInst > 0x10000 ? Read<uintptr_t>(fragInst + 0x64) : 0;
         auto skeleton = cacheEntry > 0x10000 ? Read<uintptr_t>(cacheEntry + 0x160) : 0;
-        if (skeleton <= 0x10000)
+        if (!vehicle && skeleton <= 0x10000)
             skeleton = Read<uintptr_t>(ped + 0x100);
         if (skeleton <= 0x10000)
             return false;
@@ -2086,6 +2095,66 @@ namespace
     }
 
     uintptr_t SceneCEBase();
+
+    // Game thread only. Pool references include the slot generation. Cache the
+    // expensive deformation queries independently of animation and lamp updates.
+    struct VehicleState
+    {
+        uint64_t sampled = 0;
+        uint32_t dirt = 0, flats = 0;
+        bool boat = false, heli = false;
+        std::shared_ptr<const std::vector<SkinMatrix>> damage;
+    };
+    std::unordered_map<int32_t, VehicleState> vehicleStates;
+
+    VehicleState ReadVehicleState(const Candidate& c, const Model& model, uint64_t now, unsigned& budget)
+    {
+        const auto pool = CVehicle::GetCheckedVehiclePool();
+        if (!pool) return {};
+        const auto car = pool->GetIndex(reinterpret_cast<void*>(c.entity));
+        auto& current = vehicleStates[car];
+        if (now - current.sampled < 250 || !budget || !Natives::DoesVehicleExist(car)) return current;
+        --budget;
+        current = {};
+        current.sampled = now;
+        const auto hash = Read<uint32_t>(model.info + 0x3c);
+        current.boat = Natives::IsThisModelABoat(hash);
+        current.heli = Natives::IsThisModelAHeli(hash);
+        if (c.distanceSquared > 45.f*45.f || Natives::IsCarDead(car)) return current;
+        float dirt = 0;
+        Natives::GetVehicleDirtLevel(car, &dirt);
+        if (std::isfinite(dirt)) current.dirt = uint32_t(std::clamp(dirt / 15.f, 0.f, 1.f)*255.f + 0.5f);
+        if (current.boat || current.heli) return current;
+        for (uint32_t t : {0u,1u,4u,5u})
+            if (Natives::IsCarTyreBurst(car,t)) current.flats |= 1u << t;
+        if (c.distanceSquared > 26.f*26.f) return current;
+        // Eight displacement samples in model coordinates. Preserve the bind
+        // geometry and interpolate the field on the GPU only for dented panels.
+        auto field = std::make_shared<std::vector<SkinMatrix>>(3);
+        for (int k = 0; k < 3; ++k)
+        {
+            const float size = model.box[1][k] - model.box[0][k];
+            if (size < 0.1f || size > 20.f) return current;
+            (*field)[0].m[0][k] = model.box[0][k];
+            (*field)[0].m[1][k] = 1.f/size;
+        }
+        bool bent = false;
+        for (int corner = 0; corner < 8; ++corner)
+        {
+            Vector3 delta{};
+            Natives::GetCarDeformationAtPos(car, model.box[corner&1][0], model.box[(corner>>1)&1][1],
+                model.box[corner>>2][2], &delta);
+            const float d2 = delta.fX*delta.fX + delta.fY*delta.fY + delta.fZ*delta.fZ;
+            if (!(d2 <= 2.25f)) continue;
+            bent |= d2 > 0.0004f;
+            auto& offset = (*field)[1 + corner/4].m[corner%4];
+            offset[0] = delta.fX;
+            offset[1] = delta.fY;
+            offset[2] = delta.fZ;
+        }
+        if (bent) current.damage = field;
+        return current;
+    }
 
     bool ConvertLight(const rage::CLightSource* light, Protocol::Light& entry)
     {
@@ -2899,6 +2968,8 @@ namespace
         constexpr uint32_t MaxAnimatedPeds = 24;
         constexpr float MaxAnimatedDistSq = 75.0f * 75.0f;
         uint32_t animatedPeds = 0;
+        unsigned vehicleBudget = 4, contactBudget = 48, movingCars = 0;
+        std::erase_if(vehicleStates, [now](const auto& entry) { return now - entry.second.sampled > 3000; });
         // Leave packet space for new static meshes.
         size_t poseBudget = Protocol::GeometryCapacity * 3 / 4;
         std::vector<SkinMatrix> skinMats;
@@ -2910,6 +2981,29 @@ namespace
                 continue;
             }
             const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
+            const bool isCar = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
+            const auto body = isCar ? ReadVehicleState(candidate, models.at(candidate.model), now, vehicleBudget) : VehicleState{};
+            const auto& rows = candidate.placement.rows;
+            const float xyz[] = {rows[0][3], rows[1][3], rows[2][3]};
+            uint32_t contact = 0;
+            float waterZ = 0;
+            if (camera.water && contactBudget && (isCar || isPed) && candidate.distanceSquared < 96*96)
+            {
+                --contactBudget;
+                float z = 0;
+                if (Natives::GetWaterHeightNoWaves(xyz[0],xyz[1],xyz[2],&z) && std::isfinite(z))
+                {
+                    const float h = xyz[2] - z;
+                    if (h >= -1.5f && h <= (body.heli ? 22.f : body.boat ? 2.2f : 1.05f))
+                    {
+                        waterZ = z;
+                        contact = body.heli ? 4u : body.boat ? 3u : isCar ? 5u : 1u;
+                        if (isPed)
+                            if (auto* pool = CPed::GetPedPool(); pool && Natives::IsCharSwimming(pool->GetIndex(reinterpret_cast<void*>(candidate.entity))))
+                                contact = 2u;
+                    }
+                }
+            }
             const uint32_t vehiclePaint = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0
                 ? ReadVehiclePaintRgb8(candidate.entity) : 0u;
             if (isPed)
@@ -2945,6 +3039,8 @@ namespace
                     instance.owner = candidate.entity;
                     instance.modelIndex = candidate.model;
                     instance.mesh = pm.mesh;
+                    instance.contact = contact;
+                    instance.waterZ = waterZ;
                     instance.overrideTexture = pm.diffuseTexture;
                     instance.flags = candidate.flags;
                     instance.colorRgb8 = 0;
@@ -2979,6 +3075,14 @@ namespace
                 }
                 continue;
             }
+            std::shared_ptr<const std::vector<SkinMatrix>> carBones;
+            if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 &&
+                std::ranges::any_of(resolveModelMeshes(candidate), [](const auto& m) { return !m->skin.empty(); }) &&
+                ReadPedSkinMatrices(candidate.entity, xyz, skinMats, true))
+            {
+                ++movingCars;
+                carBones = std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats));
+            }
             for (const auto& mesh : resolveModelMeshes(candidate))
             {
                 if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
@@ -2993,14 +3097,40 @@ namespace
                 instance.flags = candidate.flags;
                 instance.owner = candidate.entity;
                 instance.colorRgb8 = vehiclePaint;
+                instance.contact = contact;
+                instance.waterZ = waterZ;
+                if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
+                    instance.flags |= body.dirt << 24;
+                const bool articulated = carBones && !mesh->skin.empty();
+                const bool dented = !articulated && body.damage && (mesh->materialFlags & Protocol::InstanceFlags::CarPaint);
+                if (articulated || dented)
+                {
+                    const auto& palette = articulated ? carBones : body.damage;
+                    const size_t cost = palette->size() * sizeof(SkinMatrix) + sizeof(Protocol::Geometry);
+                    if (cost <= poseBudget)
+                    {
+                        poseBudget -= cost;
+                        const DynamicMeshKey key{ candidate.entity, mesh->id | (uint64_t(dented) << 63) };
+                        auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{0,now});
+                        if (inserted) it->second.id = ++nextMeshId;
+                        it->second.lastUsed = now;
+                        instance.dynamicMeshId = it->second.id;
+                        instance.palette = palette;
+                        instance.deform = dented;
+                    }
+                }
                 instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                if (instance.palette && articulated)
+                    for (int row = 0; row < 3; ++row)
+                        for (int col = 0; col < 3; ++col)
+                            instance.objectToWorld[row][col] = row == col ? 1.f : 0.f;
                 stats.triangles += mesh->indices.size() / 3;
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
             {
                 if (auto it = models.find(candidate.model); it != models.end())
-                    AddVehicleWheels(candidate.entity, candidate.model, it->second.info, candidate.placement, *snapshot, stats);
+                    AddVehicleWheels(body.flats, candidate.entity, candidate.model, it->second.info, candidate.placement, *snapshot, stats);
             }
         }
         auto appendInstances = [&](const std::vector<Instance>& instances, bool skipReplacedDummies)
@@ -3189,8 +3319,8 @@ namespace
         LampDraw sample{};
         const float* place = nullptr;
         float origin[4], gain[4], channels[15][4];
-        if (!EntityClass::CurrentModel(sample.model, place) ||
-            FAILED(real->GetVertexShaderConstantF(3, origin, 1)) ||
+        if (!EntityClass::CurrentModel(sample.model, place)) sample.model = UINT16_MAX;
+        if (FAILED(real->GetVertexShaderConstantF(3, origin, 1)) ||
             FAILED(real->GetVertexShaderConstantF(208, channels[0], 15)) ||
             FAILED(real->GetPixelShaderConstantF(72, gain, 1))) return;
         for (int i = 0; i < 3; ++i)
@@ -3221,7 +3351,7 @@ namespace
             float best = 2.25f;
             for (const auto& d : lampDraws)
             {
-                if (d.model != model) continue;
+                if (d.model != UINT16_MAX && d.model != model) continue;
                 float score = float(frame - d.frame) * 0.3f;
                 for (int a = 0; a < 3; ++a)
                 {
@@ -3543,7 +3673,7 @@ namespace
             if (!sameOrder) remapped[i] = link.dynamicSlots[j];
             const auto& a = next.instances[i];
             const auto& b = old.instances[j];
-            if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
+            if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId || a.deform != b.deform ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.colorRgb8 != b.colorRgb8)
                 return false;
             if (link.dynamicSlots[j] == UINT32_MAX || !a.dynamicMeshId) continue;
@@ -3562,10 +3692,12 @@ namespace
             auto& out = shared.Instances[link.dynamicSlots[i]];
             if (std::memcmp(out.Transform, inst.objectToWorld, sizeof(out.Transform)))
                 std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
+            out.Contact = inst.contact;
+            out.WaterZ = inst.waterZ;
             if (!inst.dynamicMeshId) continue;
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
-                uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate,
-                uint32_t(inst.palette->size()) };
+                uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
+                (inst.deform ? Protocol::GeometryFlags::Deform : 0u), uint32_t(inst.palette->size()) };
             std::memcpy(dst, &record, sizeof(record));
             dst += sizeof(record);
             std::memcpy(dst, inst.palette->data(), Protocol::GeometryPayload(record));
@@ -3736,7 +3868,7 @@ namespace
                 const auto& instance = snapshot->At(index);
                 const auto& mesh = *instance.mesh;
                 const bool isDynamic = instance.dynamicMeshId && instance.palette && !instance.palette->empty() &&
-                    mesh.skin.size() == mesh.positions.size();
+                    (instance.deform || mesh.skin.size() == mesh.positions.size());
                 const uint32_t boneCount = isDynamic ? uint32_t(instance.palette->size()) : 0u;
                 const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
                 const auto& posVec = mesh.positions;
@@ -3768,6 +3900,7 @@ namespace
                         (mesh.emissive ? Protocol::GeometryFlags::Emissive : 0u) |
                         (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
                         (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u) |
+                        (instance.deform ? Protocol::GeometryFlags::Deform : 0u) |
                         (mesh.storefront ? Protocol::GeometryFlags::Storefront : 0u);
                     const Protocol::Geometry record{
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
@@ -3796,8 +3929,10 @@ namespace
                     if (isDynamic)
                     {
                         auto* skin = data + sizeof(record) + vertices + indices + uvBytes + colorBytes;
-                        std::memcpy(skin, mesh.skin.data(), mesh.skin.size() * sizeof(SkinVertex));
-                        std::memcpy(skin + mesh.skin.size() * sizeof(SkinVertex), instance.palette->data(), boneCount * sizeof(SkinMatrix));
+                        const size_t skinBytes = posVec.size() * sizeof(SkinVertex);
+                        if (instance.deform) std::memset(skin, 0, skinBytes);
+                        else std::memcpy(skin, mesh.skin.data(), skinBytes);
+                        std::memcpy(skin + skinBytes, instance.palette->data(), boneCount * sizeof(SkinMatrix));
                     }
                     bytes += payload;
                     ++newMeshes;
@@ -3806,7 +3941,8 @@ namespace
                 {
                     const Protocol::Geometry record{
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
-                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate, boneCount
+                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
+                        (instance.deform ? Protocol::GeometryFlags::Deform : 0u), boneCount
                     };
                     const size_t vertices = boneCount * sizeof(SkinMatrix);
                     if (sizeof(record) + vertices <= Protocol::GeometryCapacity - bytes)
@@ -3853,6 +3989,8 @@ namespace
                 if (index < link.dynamicSlots.size()) link.dynamicSlots[index] = instances;
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
+                out.Contact = instance.contact;
+                out.WaterZ = instance.waterZ;
                 out.Owner = uint32_t(instance.owner) ^ (instance.part * 2654435761u);
                 out.Flags = instance.flags | (instance.part ? Protocol::InstanceFlags::VehiclePart : 0u) |
                     (mesh.storefront ? Protocol::InstanceFlags::Storefront : 0u) |

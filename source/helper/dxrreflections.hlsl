@@ -61,6 +61,8 @@ cbuffer SceneEffects : register(b2)
     AreaEmitter areaLights[8];
     SceneSprite farLights[128];
     SceneSprite particles[32];
+    float4 wakeGrid;
+    uint4 wakeSlopes[1152];
 };
 
 cbuffer Constants : register(b0)
@@ -843,6 +845,13 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
     if (stamp.w & (512u | 16384u)) damp = 0.0;
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : 0.14), damp);
     info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
+    if (isVehicle && !(stamp.w & 8192u) && (stamp.w >> 24u))
+    {
+        float3 localPos = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*info.t,1.0));
+        float mud = (float(stamp.w >> 24u)/255.0) * (1.0 - smoothstep(-0.45,0.85,localPos.z));
+        info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
+        info.roughness = lerp(info.roughness, 0.73-0.28*damp, mud);
+    }
     if (stamp.y != 0u && stamp.x == frame)
     {
         const float3 world = ray.Origin + ray.Direction * info.t;
@@ -3352,6 +3361,25 @@ RWTexture2D<uint> previousWaterNormals : register(u23);
 
 static const uint WaterReflection = 1u, WaterShadow = 2u, WaterRefraction = 4u, WaterCaustics = 8u;
 
+float2 WakeTap(uint2 p)
+{
+    uint id = p.y*96u + p.x;
+    uint bits = wakeSlopes[id>>3u][(id>>1u)&3u] >> ((id&1u)*16u);
+    return (float2(bits&255u,(bits>>8u)&255u)-128.0)/975.0;
+}
+
+float2 WakeSlope(float3 pos)
+{
+    float2 p = (pos.xy - wakeGrid.xy)*wakeGrid.z;
+    if (wakeGrid.w < 0.5 || any(p < 2.0) || any(p >= 93.0)) return 0.0;
+    uint2 at = uint2(p);
+    float2 f = frac(p);
+    float2 slope = lerp(lerp(WakeTap(at),WakeTap(at+uint2(1,0)),f.x),
+        lerp(WakeTap(at+uint2(0,1)),WakeTap(at+1u),f.x),f.y);
+    float2 edge = min(p-2.0,93.0-p);
+    return slope*saturate(min(edge.x,edge.y)*0.2);
+}
+
 float2 RippleSlope(float3 pos)
 {
     int2 cell = int2(floor((pos.xy - gridOrigin.xy - 64.0) / 8.0));
@@ -3519,7 +3547,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     if (dist < 0.05 || dist >= reach) return;
     const float3 pos = EyePosition() + relativePos;
     const float3 view = relativePos / dist;
-    const float2 ripple = RippleSlope(pos);
+    const float2 ripple = RippleSlope(pos) + WakeSlope(pos);
     const float3 n = normalize(WaveNormal(g.xy) + float3(ripple,0.0));
     const float cosine = saturate(dot(-view,n));
     if (cosine <= 0.0) return;

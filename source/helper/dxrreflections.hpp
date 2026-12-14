@@ -326,7 +326,14 @@ namespace DxrReflections
                 cb.frame = frame->FrameIndex;
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
-                cb.waterHistory = cb.waterFlags && lastWater == cb.waterFlags;
+                float travel = 0, alignment = 0;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const float d = cb.eyePosition[k] - waterEye[k];
+                    travel += d*d;
+                    alignment += cb.worldToClip[3][k] * waterForward[k];
+                }
+                cb.waterHistory = cb.waterFlags && lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f;
                 cb.waterIntensity = frame->WaterIntensity;
                 cb.waterTime = float(frame->WaterTimeMs % 1000000u) * 0.001f;
                 cb.parity = parity;
@@ -613,6 +620,9 @@ namespace DxrReflections
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset, &frame->Fx, sizeof(frame->Fx));
+                if (cb.waterFlags)
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
+                        &ripples.surface, sizeof(ripples.surface));
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, motion, reactive, nativeOutput);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
@@ -757,6 +767,8 @@ namespace DxrReflections
                 hasHistory = true;
                 lastGi = cb.giMode != 0;
                 lastWater = cb.waterFlags;
+                std::memcpy(waterEye, cb.eyePosition, sizeof(waterEye));
+                std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
                 lastLightingEpoch = cb.cacheEpoch;
                 lastFrame = frame->FrameIndex;
@@ -784,8 +796,8 @@ namespace DxrReflections
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 EffectsOffset = RippleOffset + sizeof(Ripples::Data);
-        static constexpr UINT64 ConstantStride = EffectsOffset + ((sizeof(Protocol::Effects) + 255) & ~UINT64(255));
-        static_assert(sizeof(Protocol::Effects) <= 65536);
+        static constexpr UINT64 ConstantStride = EffectsOffset + ((sizeof(Protocol::Effects) + sizeof(Ripples::Surface) + 255) & ~UINT64(255));
+        static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);
 
@@ -836,6 +848,7 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> waterDelta, previousWater, waterNormals, previousWaterNormals;
         bool waterFailed = false;
         uint32_t lastWater = 0;
+        float waterEye[3]{}, waterForward[3]{};
         uint32_t unavailable = 0;
         bool wroteMotion = false, previousGlass = false;
         uint32_t parity = 0;

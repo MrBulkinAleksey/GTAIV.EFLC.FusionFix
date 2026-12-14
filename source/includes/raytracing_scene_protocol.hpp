@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 24;
+    constexpr uint32_t Version = 25;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -41,6 +41,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
         constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
         constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
+        constexpr uint32_t Deform = 1u << 7; // three matrices containing a model-space displacement field
         constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
         constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 after UVs
@@ -132,6 +133,8 @@ namespace RayTracingSceneProtocol
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved; // emissive multiplier as float bits for emissive materials
+        uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle
+        float WaterZ;
     };
 
     namespace LightFlags
@@ -336,7 +339,7 @@ namespace RayTracingSceneProtocol
     };
     static_assert(sizeof(Geometry) == 24);
     static_assert(sizeof(TextureRecord) == 16);
-    static_assert(sizeof(Instance) == 80);
+    static_assert(sizeof(Instance) == 88);
     static_assert(sizeof(Light) == 64);
     static_assert(offsetof(FrameData, Lights) == 384);
     static_assert(sizeof(MeshResult) == 16);
