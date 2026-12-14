@@ -2430,7 +2430,8 @@ public:
             if (rtTargets.GlassReflection)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::Storefronts;
             D3DSURFACE_DESC material{};
-            if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::RoughRays) && rtTargets.MaterialId &&
+            // Paint-specific lighting reuse and environment validation also need the receiver category.
+            if (rtTargets.MaterialId &&
                 SUCCEEDED(rtTargets.MaterialId->GetLevelDesc(0, &material)) && material.Format == D3DFMT_R16F &&
                 material.Width == frame.Width && material.Height == frame.Height)
                 frame.RtMaterial = rtTargets.MaterialId;

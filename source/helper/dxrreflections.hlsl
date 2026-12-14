@@ -1918,7 +1918,7 @@ bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float i
     return false;
 }
 
-float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence)
+float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence, float screenCacheWeight = 1.0)
 {
 #ifndef DXR_COMPACT_TRACE
     [branch]
@@ -1947,7 +1947,9 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         return screenLight;
     }
 
-    if (!storefront && !hit.dynamic)
+    float3 cachedLight = 0.0;
+    float cacheBlend = 0.0;
+    if (!storefront && !hit.dynamic && screenCacheWeight > 0.0)
     {
         const int3 cell = int3(round(hitPos * 2.0));
         const uint key = RadianceKey(cell, ScreenSlot(hitPos, hit.slot), hit.worldNormal, hit.frontFace);
@@ -1972,7 +1974,11 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             }
         }
         if (cachedWeight > 0.0)
-            return cachedSum / cachedWeight * max(hit.albedo, 0.12);
+        {
+            cachedLight = cachedSum / cachedWeight * max(hit.albedo, 0.12);
+            if (screenCacheWeight >= 1.0) return cachedLight;
+            cacheBlend = screenCacheWeight;
+        }
     }
 
     // Short-lived off-screen lighting includes visibility of the sun and brightest
@@ -1994,7 +2000,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             return rebuilt;
         }
     }
-    return RebuiltLight(hit, hitPos, viewDir, storefront);
+    return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), cachedLight, cacheBlend);
 }
 
 float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remoteDepth)
@@ -2527,7 +2533,14 @@ void Trace(uint3 id : SV_DispatchThreadID)
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t + hit.paneOffset;
             float confidence;
-            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence);
+            // The road beside a sill can straddle the car shadow within one
+            // 0.5 m cache cell. Keep a depth-validated screen sample, but
+            // rebuild hidden road lighting locally instead of borrowing it.
+            float screenCacheWeight = 1.0;
+            if ((hit.family & 8388608u) && hit.t < 6.0 &&
+                (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u)
+                screenCacheWeight = smoothstep(3.0, 6.0, hit.t);
+            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence, screenCacheWeight);
             movingHit = hit.dynamic;
             radiance = InspectHit(hit, radiance);
         }
