@@ -1488,6 +1488,14 @@ float RangeAttenuation(LocalLight light, float range)
     return (light.flags & LightFlagSpot) ? max(0.0, 1.5 * d - 0.5) : d;
 }
 
+// deferred_lighting PS11/12, with the cone factor equal to one for point fills.
+// Share the same lobe between rebuilt surfaces and native HDR shadow removal.
+float PointFillAttenuation(float range, float cosine)
+{
+    range = saturate(range);
+    return max(0.0, 1.5 * range * range - 0.5) * saturate((cosine - 0.2) * 1.25);
+}
+
 float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float attenDist)
 {
     const float nl = dot(normal, dir);
@@ -1764,6 +1772,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float invDist = rsqrt(distSq);
         const float3 dir = toLight * invDist;
         const float falloff = 1.0 - x;
+        // Include submitted fills outside the camera as well as deferred draws.
+        if ((light.flags & (LightFlagFill | LightFlagVehicle | LightFlagSpot)) == LightFlagFill)
+        {
+            diffuse += albedo * light.color * PointFillAttenuation(falloff, dot(normal, dir));
+            continue;
+        }
         const float attenDist = RangeAttenuation(light, falloff);
         if (attenDist <= 0.0) continue;
 
@@ -3838,8 +3852,7 @@ float WindowPower(LocalLight lamp, float3 position, float3 n)
     if (lamp.flags & LightFlagOutdoorFill)
     {
         const float cosine = dot(n,toBulb) * rsqrt(max(0.01,dot(toBulb,toBulb)));
-        const float falloff = max(0.0,1.5*saturate(range)*saturate(range)-0.5);
-        return RadiancePeak(lamp.color) * falloff * saturate((cosine-0.2)*1.25);
+        return RadiancePeak(lamp.color) * PointFillAttenuation(range, cosine);
     }
     const float3 toPane = lamp.direction - position;
     if (range <= 0.0 || dot(n, toPane) <= 0.0) return 0.0;
@@ -3927,9 +3940,8 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
             {
                 // Approximate deferred_lighting PS11/12's cone-free diffuse lobe.
                 // Keep specular, other lamps and the ambient floor in the native frame.
-                const float falloff = max(0.0, 1.5 * range * range - 0.5);
-                const float diffuse = saturate((dot(n, toLamp) * rsqrt(max(d2, 0.01)) - 0.2) * 1.25);
-                const float3 nativeFill = lamp.color * (falloff * diffuse);
+                const float cosine = dot(n, toLamp) * rsqrt(max(d2, 0.01));
+                const float3 nativeFill = lamp.color * PointFillAttenuation(range, cosine);
                 const float4 irradiance = SamplePane(pane, origin, n, seed, split);
                 const float3 emission = irradiance.rgb * min(pane.strength, 8.0);
                 const float3 area = LimitRadiance(emission * lamp.color, RadiancePeak(lamp.color));
