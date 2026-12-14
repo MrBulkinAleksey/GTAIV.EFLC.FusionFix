@@ -2467,6 +2467,8 @@ public:
             frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || rtInput.Water;
             frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
+            frame.RtEnvironment = rtTargets.Environment;
+            std::memcpy(frame.EnvironmentView, rtTargets.EnvironmentView, sizeof(frame.EnvironmentView));
         }
         else
         {

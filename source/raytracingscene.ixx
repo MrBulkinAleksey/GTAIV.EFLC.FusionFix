@@ -4094,7 +4094,7 @@ namespace
         uint16_t model;
     };
     std::vector<LampOwner> lampOwners;
-    std::atomic<uint32_t> debugView{0};
+    auto& debugView = Upscaler::RayReflectionView;
 
 
     struct DamageOwner
@@ -5064,7 +5064,7 @@ namespace
                 {
                     const float ms = reader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 3.0f);
                     targetMs = std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.0f) : 3.0f;
-                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, 5));
+                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, 6));
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);
@@ -5326,7 +5326,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
 // Session-only lights, edited through the existing localhost debug server.
 export void SetRayView(uint32_t mode)
 {
-    if (mode > 5) throw std::runtime_error("invalid DXR view");
+    if (mode > 6) throw std::runtime_error("invalid DXR view");
     debugView = mode;
 }
 

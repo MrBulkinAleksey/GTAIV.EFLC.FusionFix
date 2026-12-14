@@ -2089,6 +2089,12 @@ namespace
                 }
                 else
                 {
+                    if (!device.CreateTexture(T::RtEnvironment, Protocol::EnvironmentSide, Protocol::EnvironmentSide,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                    {
+                        device.ReleaseTexture(T::RtEnvironment);
+                        Log("DXR environment unavailable, keeping full reflection rays");
+                    }
                     if (!device.CreateTexture(T::RtMaterial, maxWidth, maxHeight, DXGI_FORMAT_R16_FLOAT, false))
                     {
                         device.ReleaseTexture(T::RtMaterial);
@@ -2340,15 +2346,18 @@ namespace
                     ? device.Texture(T::RtDiffuse) : nullptr;
                 if (diffuse)
                     device.Transition(cmd, true, { T::RtDiffuse });
+                auto environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
+                if (environment) device.Transition(cmd, true, { T::RtEnvironment });
                 auto material = shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
                 if (material) device.Transition(cmd, true, { T::RtMaterial });
                 auto water = rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
                 if (water) device.Transition(cmd, true, { T::RtWater });
                 wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
-                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, material, water,
+                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, material, water, environment, shared.Environment,
                     device.Texture(T::Motion), frame.reactive ? device.Texture(T::Reactive) : nullptr, frame.width, frame.height,
                     native ? device.Texture(T::Output) : nullptr, frame.litColor, Log);
+                if (environment) device.Transition(cmd, false, { T::RtEnvironment });
                 if (water) device.Transition(cmd, false, { T::RtWater });
                 if (material) device.Transition(cmd, false, { T::RtMaterial });
                 if (inputs.Available() && rayTracingReflections.MotionReady())

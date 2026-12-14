@@ -2,6 +2,25 @@
 
 Use the ASI and helper from the same package (scene protocol 32). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
 
+## Exterior reflection sources
+
+Use matching ASI and helper builds with upscaler protocol 34. Set `RayTracedEnvironment = 1` under `[REFLECTIONS]` to reuse the exterior paraboloid. The default is on. Set it to 0 for a comparison with the previous SSR and DXR path. The native map still supplies the sky on ray misses in both modes.
+
+Run `python3 tools/dxr_editor.py view sources` or set `RayTracingDebugView = 6`. Use `view off` to return to normal rendering. The colours blend at boundaries as the SSR and DXR confidence changes.
+
+| Colour | Reflection source |
+| --- | --- |
+| Blue | SSR |
+| Red | Full DXR query or a foreground hit |
+| Amber | Short foreground query followed by the environment |
+| Green | Reprojected distant surface |
+| Cyan | Open sky confirmed by the environment depth and previous frame |
+| Dark grey | Reconstructed sample |
+
+With `RayTracingRayCounters = 1` under `[DEBUG]`, the helper reports per-frame averages over 300 frames. Add sky and facade skips to count primary rays avoided. Bounded rays still count as primary rays. Compare identical camera paths, weather and settings, including reflection map update rate. Check the entire frame time as well as the DXR pass because packing and copying the map also costs time.
+
+Opaque edges, steep depth changes, interiors, smooth paint, invalid capture matrices, missing INTZ and maps older than two frames keep ordinary tracing. The colour and depth copy is 256 × 256. The game retains its original full-size map.
+
 ## Live editor
 
 Toggle with Ctrl+Shift+F4. Aim the center mark at a light or object and press the middle mouse button or Enter. Picking ranks projected placement origins within 150 m, so a large building may be easier to select from farther away. The controls do not suspend gameplay.

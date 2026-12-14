@@ -97,6 +97,7 @@ export namespace RenderSkip
     // Render thread: called as the water's reflection target is unlocked, before the game resolves it, with whether its
     // draws were left out (Water Far Layer's composite); set once at init
     void (*pBeforeWaterUnlock)(bool leftOut) = nullptr;
+    void (*pBeforeEnvironmentUnlock)(IDirect3DTexture9*, const float (*)[4]) = nullptr;
 }
 
 namespace RenderSkip
@@ -316,13 +317,25 @@ namespace RenderSkip
     Drop drop = Drop::Nothing;
 
     // The locks of target index 0, innermost last, and what each drops
-    struct Lock { Kind kind; Drop drop; rage::grcRenderTargetPC* target; int8_t intoAtlas = -1; uint8_t divisor = 1; bool statesTraced = false; };
+    struct Lock
+    {
+        Kind kind;
+        Drop drop;
+        rage::grcRenderTargetPC* target;
+        int8_t intoAtlas = -1;
+        uint8_t divisor = 1;
+        bool statesTraced = false;
+        bool environment = false;
+        uint32_t firstDraw = 0;
+    };
     Lock stack[16]{};
     int depth = 0;
     bool bLockHooked = false;
     uint32_t nLocks = 0;
     uint32_t nViewports = 0;
     uint32_t nDraws = 0;
+    float environmentInverse[4][4]{};
+    uint32_t environmentLock = 0;
     uint32_t dropped[Kinds]{};
 
     // The far cascades by day: the cascades' passes counted, and where the camera was at each one's last draw
@@ -852,6 +865,8 @@ namespace RenderSkip
             if (kind == CascadeAtlas)
                 atlasTarget = target;
             stack[depth++] = { kind, DropFor(kind), target };
+            stack[depth - 1].environment = kind == ReflectionMap && color;
+            stack[depth - 1].firstDraw = nDraws;
             ++nLocks;
             Refresh();
             if (Tracing())
@@ -927,6 +942,12 @@ namespace RenderSkip
     {
         if (pBeforeWaterUnlock && index == 0 && depth > 0 && stack[depth - 1].kind == WaterReflection)
             pBeforeWaterUnlock(stack[depth - 1].drop != Drop::Nothing);
+        if (pBeforeEnvironmentUnlock && index == 0 && depth > 0)
+        {
+            const auto& pass = stack[depth - 1];
+            if (pass.environment && pass.drop == Drop::Nothing && nDraws - pass.firstDraw > 2)
+                pBeforeEnvironmentUnlock(pass.target->mD3DTexture, environmentLock == nLocks ? environmentInverse : nullptr);
+        }
         pfnUnlock(factory, index, resolveFlags, unused);
         if (index != 0 || depth == 0)
             return;
@@ -1052,6 +1073,13 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
+        // Later sprites can overwrite c12..15 before the target unlocks.
+        // Read the inverse view once on the exterior geometry pass.
+        if (depth > 0 && stack[depth - 1].environment && environmentLock != nLocks && pBeforeEnvironmentUnlock &&
+            nDraws - stack[depth - 1].firstDraw <= 8 &&
+            SUCCEEDED(device->GetVertexShaderConstantF(12, environmentInverse[0], 4)) &&
+            std::abs(environmentInverse[2][2] + 1.f) < 0.001f)
+            environmentLock = nLocks;
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,base,minIndex,vertices,count);
         if (tickerHistory) ReplayTicker(device, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });

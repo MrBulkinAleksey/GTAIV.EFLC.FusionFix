@@ -50,6 +50,106 @@ using RageDirect3DDevice9::SetSamplerStateBoth;
 using namespace PostFxProfiler;
 using namespace PostFxPass;
 
+// Copy the native exterior map before the engine releases its INTZ attachment.
+// The matrix in c12..15 is gViewInverse of the paraboloid draw (gta_default VS9).
+export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geometryView)[4])
+{
+    auto& R = PostFxResources;
+    auto* effect = R.SSREffect;
+    const auto& h = R.SSREffectHandles;
+    if (!R.bRTEnvironment || !R.RTReflectionsEnabled() || R.bInteriorScene || !color ||
+        !R.RTEnvironmentSurf || !effect || !h.techEnvironment || !h.EnvironmentDepthTex2D || !h.EnvironmentColorTex2D) return;
+    if (R.environmentFrame && R.environmentFrame == FrameHistory::Frame()) return;
+    R.environmentFrame = 0;
+    auto* device = rage::grcDevice::GetD3DDevice();
+    if (!device) return;
+    auto* real = RealDevice(device);
+    float view[4][4];
+    if (!real) return;
+    if (geometryView) std::memcpy(view, geometryView, sizeof(view));
+    else if (FAILED(real->GetVertexShaderConstantF(12, view[0], 4))) return;
+    for (const auto& row : view)
+        for (float v : row)
+            if (!std::isfinite(v)) return;
+    if (std::abs(view[2][2] + 1.f) > 0.001f || std::abs(view[0][2]) > 0.001f ||
+        std::abs(view[1][2]) > 0.001f ||
+        std::abs(view[2][0]) > 0.001f || std::abs(view[2][1]) > 0.001f ||
+        std::abs(view[0][0]*view[0][0] + view[0][1]*view[0][1] - 1.f) > 0.002f ||
+        std::abs(view[1][0]*view[1][0] + view[1][1]*view[1][1] - 1.f) > 0.002f ||
+        std::abs(view[0][0]*view[1][0] + view[0][1]*view[1][1]) > 0.002f) return;
+
+    IDirect3DSurface9 *target = nullptr, *level = nullptr, *depth = nullptr;
+    IDirect3DTexture9* radial = nullptr;
+    D3DSURFACE_DESC d{}, c{};
+    const bool ready = SUCCEEDED(real->GetRenderTarget(0, &target)) && target &&
+        SUCCEEDED(color->GetSurfaceLevel(0, &level)) && target == level &&
+        SUCCEEDED(target->GetDesc(&c)) && c.Width == c.Height && c.Width >= Upscaler::EnvironmentSide &&
+        SUCCEEDED(real->GetDepthStencilSurface(&depth)) && depth && SUCCEEDED(depth->GetDesc(&d)) &&
+        d.Width == c.Width && d.Height == c.Height && d.Format == D3DFORMAT(MAKEFOURCC('I','N','T','Z')) &&
+        SUCCEEDED(depth->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&radial))) && radial;
+    SAFE_RELEASE(target);
+    SAFE_RELEASE(level);
+    SAFE_RELEASE(depth);
+    if (!ready)
+    {
+        SSRTrace::Line("environment: no matching colour and INTZ pair, colour %ux%u depth %ux%u format %u",
+            c.Width, c.Height, d.Width, d.Height, unsigned(d.Format));
+        return;
+    }
+
+    RECT scissor{};
+    const bool savedScissor = SUCCEEDED(real->GetScissorRect(&scissor));
+    SavedVertexInput input(device);
+    struct RestoreScissor
+    {
+        IDirect3DDevice9* device;
+        const RECT* rect;
+        ~RestoreScissor() { if (rect) device->SetScissorRect(rect); }
+    } restore{device, savedScissor ? &scissor : nullptr};
+    SavedTargets targets(device);
+    SavedShaders shaders(device);
+    SavedTextures textures(device);
+    SavedShaderConstants constants(device);
+    AppliedRenderStates states(device, kSSRRenderStates);
+    constexpr RenderStateValue extra[] = {{D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_SRGBWRITEENABLE, FALSE}};
+    AppliedRenderStates overrides(device, extra);
+    AppliedSamplerStates samplers(device);
+    UINT passes = 0;
+    bool ok = false;
+    if (SUCCEEDED(device->SetDepthStencilSurface(nullptr)) && SUCCEEDED(device->SetRenderTarget(0, R.RTEnvironmentSurf)) &&
+        SUCCEEDED(device->SetStreamSource(0, nullptr, 0, 0)) && SUCCEEDED(device->SetVertexDeclaration(nullptr)) &&
+        SUCCEEDED(device->SetFVF(kScreenVertexFVF)) && SUCCEEDED(effect->SetTexture(h.EnvironmentColorTex2D, color)) &&
+        SUCCEEDED(effect->SetTexture(h.EnvironmentDepthTex2D, radial)) && SUCCEEDED(effect->SetTechnique(h.techEnvironment)) &&
+        SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
+    {
+        if (SUCCEEDED(effect->BeginPass(0)))
+        {
+            if (SUCCEEDED(effect->CommitChanges()))
+            {
+                BindEffectSamplers(device, effect);
+                constexpr float side = float(Upscaler::EnvironmentSide);
+                ok = SUCCEEDED(ScreenQuad::Full(side, side).Draw(device));
+            }
+            effect->EndPass();
+        }
+        effect->End();
+    }
+    effect->SetTexture(h.EnvironmentColorTex2D, nullptr);
+    effect->SetTexture(h.EnvironmentDepthTex2D, nullptr);
+    radial->Release();
+    if (!ok) return;
+    // Origin is 512 metres above the downward-facing view's eye.
+    for (int i = 0; i < 3; ++i) R.environmentView[i] = view[3][i] - 512.f * view[2][i];
+    for (int i = 0; i < 2; ++i)
+    {
+        R.environmentView[4+i] = view[0][i];
+        R.environmentView[6+i] = -view[1][i]; // D3D texture V grows down
+    }
+    R.environmentFrame = FrameHistory::Frame();
+    SSRTrace::Line("environment: frame %u, %ux%u INTZ, centre %.2f %.2f %.2f", R.environmentFrame,
+        c.Width, c.Height, R.environmentView[0], R.environmentView[1], R.environmentView[2]);
+}
+
 // Screen space reflections (SSR.fx) before deferred lighting, and the debug view over the frame.
 
 export void RenderScreenSpaceReflections()
@@ -213,7 +313,7 @@ export void RenderScreenSpaceReflections()
         effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT->mD3DTexture);
     effect->SetFloat(h.fVehicleScale, vehicleUnits ? R.VehicleReflectionScale() : 1.0f);
     // Debug view 3 has SSRTrace_PS write where its rays hit in place of the hit, and SSR_PS pass it on.
-    effect->SetFloat(h.fDebugMode, float(R.SSRDebugMode()));
+    effect->SetFloat(h.fDebugMode, rtOn && Upscaler::RayReflectionView.load() == 6u ? -1.f : float(R.SSRDebugMode()));
 
     // World to reconstruction space rotation, for the G-buffer normals and the debug view.
     const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;

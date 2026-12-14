@@ -302,6 +302,11 @@ public:
     IDirect3DSurface9* SSRSurf = nullptr;
     rage::grcRenderTargetPC* SSRHistoryTex = nullptr;
     IDirect3DSurface9* SSRHistorySurf = nullptr;
+    rage::grcRenderTargetPC* RTEnvironmentTex = nullptr;
+    IDirect3DSurface9* RTEnvironmentSurf = nullptr;
+    uint32_t environmentFrame = 0;
+    float environmentView[8]{};
+    bool bRTEnvironment = true;
     rage::grcRenderTargetPC* RTReflectionTex = nullptr;
     IDirect3DSurface9* RTReflectionSurf = nullptr;
     bool bRTReflectionValid = false;
@@ -365,6 +370,7 @@ public:
         D3DXHANDLE vec4WaterPlane, fWaterIntensity, fWaterBlur;
         D3DXHANDLE fWaterNormalStrength, vec4WaterToView, vec4WaterWorldX, vec4WaterWorldY, vec4WaterRings;
         D3DXHANDLE techSSR, techSSRWater;
+        D3DXHANDLE techEnvironment, EnvironmentColorTex2D, EnvironmentDepthTex2D;
         D3DXHANDLE SSRAccumTex2D, fTemporalBlend, techSSRTemporal, SSRFallbackTex2D, SSRHitDistTex2D;
         D3DXHANDLE MarchDepthTex2D, fStepsPerPixel, fMarchFullDepth;
         D3DXHANDLE MotionTex2D, fUseMotion, vec2MotionJitter;
@@ -1857,6 +1863,9 @@ public:
                 h.vec2NoiseOffset = SSREffect->GetParameterByName(nullptr, "vec2NoiseOffset");
                 h.techSSRDenoise = SSREffect->GetTechniqueByName("SSRDenoise");
                 h.techSSRDebug = SSREffect->GetTechniqueByName("SSRDebug");
+                h.techEnvironment = SSREffect->GetTechniqueByName("CaptureEnvironment");
+                h.EnvironmentColorTex2D = SSREffect->GetParameterByName(nullptr, "EnvironmentColorTex2D");
+                h.EnvironmentDepthTex2D = SSREffect->GetParameterByName(nullptr, "EnvironmentDepthTex2D");
                 h.techSSRDebugCopy = SSREffect->GetTechniqueByName("SSRDebugCopy");
                 h.SSRAccumTex2D = SSREffect->GetParameterByName(nullptr, "SSRAccumTex2D");
                 h.SSRFallbackTex2D = SSREffect->GetParameterByName(nullptr, "SSRFallbackTex2D");
@@ -2295,6 +2304,7 @@ public:
             IniFloat("REFLECTIONS", "SSREdgeFade", &PostFxResource::fSSREdgeFade, 0.1f, 0.001f, 0.5f),
             IniFloat("REFLECTIONS", "SSRGlossBoost", &PostFxResource::fSSRGlossBoost, 2.0f, 0.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRGlossCutoff", &PostFxResource::fSSRGlossCutoff, 0.5f, 0.0f, 1.0f),
+            IniFlag("REFLECTIONS", "RayTracedEnvironment", &PostFxResource::bRTEnvironment, 1),
             IniFlag("REFLECTIONS", "RayTracedReflectionsFast", &PostFxResource::bRTReflectionsFast, 1),
             IniFloat("REFLECTIONS", "RayTracedReflectionsFullRoughness", &PostFxResource::fRTReflectionsFullRoughness, 0.28f, 0.05f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedReflectionsRadius", &PostFxResource::fRTReflectionsRadius, 200.0f, 25.0f, 600.0f),

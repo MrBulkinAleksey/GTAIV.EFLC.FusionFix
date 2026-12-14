@@ -2,6 +2,7 @@
 
 Examples:
     python3 tools/dxr_editor.py view normals
+    python3 tools/dxr_editor.py view sources
     python3 tools/dxr_editor.py set 0 rect -266 433 16 --axis 0 -1 0 --rgb 8 4 2 --size 2 1
     python3 tools/dxr_editor.py remove 0
     python3 tools/dxr_editor.py load street.json
@@ -12,7 +13,7 @@ import json
 from pathlib import Path
 from frame_capture_watch import call
 
-VIEWS = ("off", "albedo", "normals", "surface", "textures", "families")
+VIEWS = ("off", "albedo", "normals", "surface", "textures", "families", "sources")
 SHAPES = ("off", "rect", "disk", "tube")
 
 

@@ -71,6 +71,7 @@ cbuffer SceneEffects : register(b2)
     float4 swellGrid;
     uint4 swellSlopes[1152];
     uint4 tickerCells[256]; // three 32-bit run masks per light-grid cell
+    float4 trafficHeights[256];
 };
 
 cbuffer Constants : register(b0)
@@ -130,6 +131,8 @@ cbuffer Constants : register(b0)
     WindowEmitter windows[16];
     uint4 windowMasks[64];
     uint4 previousToCurrent[32]; // eight one-based indices per vector, zero expires a sample
+    float4 environmentOrigin; // w = age + 1, zero for full DXR
+    float4 environmentBasis;
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -183,6 +186,7 @@ Texture2D<float4> gbufferDiffuse : register(t11);
 Texture2D<float2> receiverMotion : register(t12);
 Texture2D<float> receiverReactive : register(t13);
 Texture2D<float4> waterGuide : register(t14);
+Texture2D<float4> environmentMap : register(t16);
 Texture2D<float> materialId : register(t15); // null SRV reads as category zero
 
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
@@ -204,7 +208,8 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // reservoir candidates, unmatched candidates, merged samples, reordered merges,
 // triangle rays, lit triangle proposals, bounds rays and lit bounds proposals.
 // Fresh GI paths, compatible candidates and verified reuse.
-#define WORK_LIST_HEADER 27
+// Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
+#define WORK_LIST_HEADER 32
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -780,7 +785,7 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
 float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission)
 {
     float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission);
-    if (debugView || result.a < 0.001 || (!particleCount && !distantCount)) return result;
+    if ((debugView && debugView != 6u) || result.a < 0.001 || (!particleCount && !distantCount)) return result;
     float3 glow = 0;
     float nearest = 1e6;
     float4 blended = 0;
@@ -2194,6 +2199,86 @@ bool RemapTile(inout uint3 id)
     return true;
 }
 
+// Only borrow a probe sample after an independent world ray established the
+// receiver and the remote depth. A five-frame refresh cycle cannot lock
+// to the checkerboard, 2x2 or 4x4 sample rotation.
+bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough, RayDesc ray,
+    out float remote, out float3 color, out bool checkForeground)
+{
+    remote = -1.0;
+    color = 0.0;
+    checkForeground = false;
+    if (environmentOrigin.w <= 0.0 || !(flags & FlagHistoryValid) || (debugView && debugView != 6u) ||
+        ray.Direction.z < 0.28 || rough < 0.22 || dot(relativePos, relativePos) > 40.0 * 40.0 ||
+        (Hash(pixel.x + pixel.y * renderSize.x) + frame) % 5u == 0u) return false;
+    if ((uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u) return false;
+    if ((flags & FlagTiles) && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
+        (workList[AgeAddress(pixel >> 3u)] & 255u) < 3u) return false;
+    const float3 travel = EyePosition() - environmentOrigin.xyz;
+    if (dot(travel, travel) > 1.0) return false;
+    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
+    if (prev.w <= 0.01) return false;
+    const float2 at = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+    const float2 motion = at - (float2(pixel) + 0.5);
+    if (dot(motion,motion) > 4.0 || any(at < 0.0) || any(at >= float2(renderSize))) return false;
+    const int2 tap = int2(at);
+    const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
+    if (old.z <= 0.0 || abs(old.z - prev.w) > max(0.05, 0.01 * prev.w) || dot(UnpackOctNormal(old.xy), normal) < 0.995) return false;
+
+    const bool sky = old.w == -1.0;
+    if (sky ? (ray.Direction.z < 0.45 || ray.TMax < 70.0) : (old.w < 35.0 || old.w >= ray.TMax)) return false;
+    // Project the previous world hit from the map's own centre. The difference
+    // from the uncorrected direction bounds the parallax error at occlusion edges.
+    const float3 offset = ray.Origin - environmentOrigin.xyz;
+    const float3 dir = sky ? ray.Direction : normalize(offset + ray.Direction * old.w);
+    if (dir.z < 0.18 || dot(dir, ray.Direction) < 0.985) return false;
+    const float2 uv = 0.5 + float2(dot(dir.xy, environmentBasis.xy), dot(dir.xy, environmentBasis.zw)) *
+        (0.5 / (1.0 + dir.z));
+    uint width, height;
+    environmentMap.GetDimensions(width, height);
+    const float2 p = uv * float2(width,height) - 0.5;
+    const int2 base = int2(floor(p));
+    if (any(base < 0) || any(base + 1 >= int2(width,height))) return false;
+    const float4 a = environmentMap[base], b = environmentMap[base + int2(1,0)];
+    const float4 c = environmentMap[base + int2(0,1)], d = environmentMap[base + int2(1,1)];
+    const float4 depths = float4(a.w,b.w,c.w,d.w);
+    if (sky)
+    {
+        if (!all(depths == -1.0)) return false;
+    }
+    else
+    {
+        const float2 f = frac(p);
+        const float4 sampleValue = lerp(lerp(a,b,f.x), lerp(c,d,f.x), f.y);
+        if (!all(isfinite(sampleValue)) || sampleValue.w < 30.0 ||
+            any(abs(depths - sampleValue.w) > 0.04 * sampleValue.w)) return false;
+        const float3 hit = dir * sampleValue.w - offset;
+        remote = dot(hit, ray.Direction);
+        const float3 error = hit - ray.Direction * remote;
+        if (remote >= ray.TMax || abs(remote - old.w) > old.w * 0.035 || dot(error,error) > 0.16) return false;
+        const float4 last = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
+        const float peak = RadiancePeak(last.rgb);
+        // Keep the native HDR colour only where it agrees with the traced
+        // lighting. Never bake a second fog or specular response into it.
+        if (!all(isfinite(last)) || last.a < 0.96 || RadiancePeak(abs(sampleValue.rgb - last.rgb)) > 0.025 + 0.28 * peak) return false;
+        // Ease small exposure differences without shifting the hue. Leave
+        // black texels black and let the next full ray reset the reference.
+        const float gain = clamp((peak + 0.02) / (RadiancePeak(sampleValue.rgb) + 0.02), 0.85, 1.15);
+        color = max(0.0, sampleValue.rgb) * lerp(1.0, gain, 0.5);
+    }
+    // A nearby dynamic obstruction still needs a real visibility and material
+    // query. The height grid is relative to the current eye, not the probe.
+    [unroll]
+    for (uint j = 0; j < 5; ++j)
+    {
+        const float3 pointOnRay = ray.Origin + (float(j) * 3.0) * ray.Direction;
+        const int2 cell = int2(floor((pointOnRay.xy - EyePosition().xy) * 0.25 + 16.0));
+        const float top = trafficHeights[cell.y * 8 + cell.x / 4][cell.x & 3];
+        checkForeground = checkForeground || top >= pointOnRay.z - 1.5;
+    }
+    return true;
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -2352,9 +2437,32 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.TMax = maxRayDistance * (1.0 - 0.65 * savings);
         if (waterWind.w > 0 && rough < 0.28 && abs(reflDir.z)<0.28 && budgetPressure<0.5)
             ray.TMax = max(ray.TMax,500.0);
-        HitInfo hit;
-        CountEvent(2);
-        if (TraceMaterial(ray, RAY_FLAG_NONE, savings > 0.25, hit, rough < 0.3))
+        float remote;
+        float3 mapped;
+        bool foreground;
+        const bool hybrid = TryEnvironment(id.xy, relativePos, shading, rough, ray, remote, mapped, foreground);
+        RayDesc primary = ray;
+        if (hybrid)
+        {
+            CountEvent(27);
+            if (foreground)
+            {
+                // Keep the original segment for emissive lenses, signs and glass.
+                primary.TMax = min(primary.TMax, remote > 0.0 ? remote * 0.96 : 32.0);
+                CountEvent(30);
+            }
+            else if (remote > 0.0) CountEvent(29);
+            else CountEvent(28);
+        }
+        else CountEvent(31);
+        HitInfo hit = (HitInfo)0;
+        bool solid = false;
+        if (!hybrid || foreground)
+        {
+            CountEvent(2);
+            solid = TraceMaterial(primary, RAY_FLAG_NONE, savings > 0.25, hit, rough < 0.3);
+        }
+        if (solid)
         {
             reflectionMotion[id.xy] = hit.motion;
             hitDist = hit.t;
@@ -2363,6 +2471,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence);
             movingHit = hit.dynamic;
             radiance = InspectHit(hit, radiance);
+        }
+        else if (hybrid && remote > 0.0)
+        {
+            hitDist = remote;
+            radiance = mapped;
         }
         else
         {
@@ -2380,7 +2493,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             // W=0 disables rigid motion. Mark animated emission in unused X.
             reflectionMotion[id.xy] = float4(1, 0, 0, 0);
         }
-        if (!debugView && emissionDistance >= 0.0)
+        if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {
             if (hitDist < 0.0)
             {
@@ -2394,7 +2507,12 @@ void Trace(uint3 id : SV_DispatchThreadID)
             }
             radiance = radiance * emission.a + emission.rgb;
         }
-        if (hitDist > 0.0 && !debugView) radiance *= PaneTransmission(ray, hitDist);
+        if (hitDist > 0.0 && (!debugView || debugView == 6u)) radiance *= PaneTransmission(ray, hitDist);
+        // Carry only a diagnostic tag through the motion UAV. The history
+        // stays in scene units so the same colour/depth tests run in view 6.
+        if (debugView == 6u)
+            reflectionMotion[id.xy] = float4(dynamicEmission ? 1 : 0, 0,
+                !hybrid || solid ? 1 : foreground ? 2 : remote > 0.0 ? 3 : 4, 0);
     }
 
     outputReflection[id.xy] = float4(radiance, viewDepth);
@@ -2555,7 +2673,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         // depth for filtering, but never reproject a lit pixel onto a dark body.
         const bool transientHit = movingHit && objectMotion.w == 0.0 && objectMotion.x == 1.0;
         if (transientHit) geometry.w = TransientEmission;
-        const float3 mirrored = reflect(objectMotion.xyz, UnpackOctNormal(guide.xy));
+        const float3 mirrored = objectMotion.w > 0.0 ? reflect(objectMotion.xyz, UnpackOctNormal(guide.xy)) : 0.0;
         const float3 followed = virtualImage ? relativePos + normalize(relativePos) * guide.z + mirrored : relativePos;
 
         if ((flags & FlagHistoryValid) != 0u && valid && !transientHit)
@@ -2730,7 +2848,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const uint2 coord = id.xy;
     // Temporal has consumed the rigid displacement. Reuse its texture for previous-current UV.
     const bool enhanced = (flags & FlagEnhancedInputs) != 0u;
-    const float4 displacement = enhanced ? reflectionMotion[coord] : 0.0;
+    const float4 displacement = (enhanced || debugView == 6u) ? reflectionMotion[coord] : 0.0;
     if (enhanced) reflectionMotion[coord] = 0.0;
     if (all(coord == 0u))
     {
@@ -2742,6 +2860,14 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (depthC <= 0.0)
     {
         outputReflection[coord] = 0.0;
+        return;
+    }
+    if (debugView == 6u)
+    {
+        const float tag = displacement.z;
+        const float3 tint = tag == 4 ? float3(0,1,1) : tag == 3 ? float3(0,1,0) :
+            tag == 2 ? float3(1,0.6,0) : tag == 1 ? float3(1,0,0) : float3(0.08,0.08,0.08);
+        outputReflection[coord] = float4(tint, depthC);
         return;
     }
     if (centre.a <= 0.08)

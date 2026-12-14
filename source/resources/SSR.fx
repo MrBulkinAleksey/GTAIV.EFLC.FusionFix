@@ -1202,6 +1202,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (fDebugMode > 2.5 && fDebugMode < 3.5)
         return hit;
     float4 r = NoSurface(hit) ? 0.0 : hit;
+    if (fDebugMode < -0.5) r.rgb = float3(0,0,1);
     float dxrCovered = 0.0;
     [branch]
     if (currentRayFrame && r.a < 1.0)
@@ -2282,6 +2283,44 @@ void FullscreenQuadVS(in float4 iPos : POSITION, in float2 iUV : TEXCOORD0,
 {
     oPos = iPos;
     oUV = iUV;
+}
+
+// The exterior paraboloid stores z = distance / (1 + distance).
+// Linearize before conversion to FP16. A negative distance denotes clear sky.
+texture EnvironmentColorTex2D, EnvironmentDepthTex2D;
+sampler2D EnvironmentColorTex
+{
+    Texture = <EnvironmentColorTex2D>;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    MinFilter = LINEAR;
+    MagFilter = LINEAR;
+    MipFilter = NONE;
+};
+sampler2D EnvironmentDepthTex
+{
+    Texture = <EnvironmentDepthTex2D>;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    MinFilter = POINT;
+    MagFilter = POINT;
+    MipFilter = NONE;
+};
+
+float4 Environment_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    float z = tex2Dlod(EnvironmentDepthTex, float4(uv, 0, 0)).r;
+    float radial = z >= 0.999999 ? -1.0 : z / max(1.0 - z, 0.0001);
+    return float4(tex2Dlod(EnvironmentColorTex, float4(uv, 0, 0)).rgb, radial);
+}
+
+technique CaptureEnvironment
+{
+    pass Pack
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 Environment_PS();
+    }
 }
 
 technique SSR

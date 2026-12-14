@@ -158,6 +158,13 @@ private:
             PostFxResources.SSRHistoryTex->Destroy();
             PostFxResources.SSRHistoryTex = nullptr;
         }
+        PostFxResources.environmentFrame = 0;
+        SAFE_RELEASE(PostFxResources.RTEnvironmentSurf);
+        if (PostFxResources.RTEnvironmentTex)
+        {
+            PostFxResources.RTEnvironmentTex->Destroy();
+            PostFxResources.RTEnvironmentTex = nullptr;
+        }
         SAFE_RELEASE(PostFxResources.RTReflectionSurf);
         if (PostFxResources.RTReflectionTex)
         {
@@ -563,6 +570,8 @@ private:
 
             PostFxResources.SSRHistoryTex = rage::CreateEmptyRenderTarget("SSRHistoryTex", width, height, 64, aoDesc, PostFxResources.SSRHistorySurf);
 
+            PostFxResources.RTEnvironmentTex = rage::CreateEmptyRenderTarget("RTEnvironmentTex",
+                Upscaler::EnvironmentSide, Upscaler::EnvironmentSide, 64, aoDesc, PostFxResources.RTEnvironmentSurf);
             PostFxResources.RTReflectionTex = rage::CreateEmptyRenderTarget("RTReflectionTex", width, height, 64, aoDesc, PostFxResources.RTReflectionSurf);
             if (PostFxResources.RTReflectionSurf && pDevice)
                 pDevice->ColorFill(PostFxResources.RTReflectionSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
@@ -727,6 +736,7 @@ private:
             if (i < std::size(kSections))
                 ProfilerMark(device, kSections[i], begin);
         };
+        RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;
         RenderSkip::pTickerHistory = []() -> IDirect3DSurface9*
         {
             auto& R = PostFxResources;
@@ -765,6 +775,14 @@ private:
                 out.Specular = R.mSpecularRT->mD3DTexture;
                 out.MaterialId = reflections && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
+                const uint32_t age = FrameHistory::Frame() - R.environmentFrame;
+                if (reflections && R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= 2 &&
+                    R.RTEnvironmentTex && R.fGameReflectionScale > 0.f)
+                {
+                    out.Environment = R.RTEnvironmentTex->mD3DTexture;
+                    std::memcpy(out.EnvironmentView, R.environmentView, sizeof(out.EnvironmentView));
+                    out.EnvironmentView[3] = float(age + 1);
+                }
                 out.GlassReflection = reflections && R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
                 // SSR traces against this lit, pre-fog scene. Share it with all DXR reflection hits so a hit
                 // visible on screen has the same source colour on either side of the SSR/DXR transition.

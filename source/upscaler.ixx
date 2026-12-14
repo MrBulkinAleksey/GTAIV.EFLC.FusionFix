@@ -57,6 +57,8 @@ export namespace Upscaler
     void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
+    inline std::atomic<uint32_t> RayReflectionView{0};
+    inline constexpr uint32_t EnvironmentSide = UpscalerProtocol::EnvironmentSide;
     struct RayTracingTargets
     {
         uint32_t FeatureFlags = 0;
@@ -73,6 +75,8 @@ export namespace Upscaler
         IDirect3DTexture9* GlassReflection = nullptr;
         IDirect3DTexture9* GlassSceneColor = nullptr;
         IDirect3DTexture9* Ssr = nullptr;
+        IDirect3DTexture9* Environment = nullptr;
+        float EnvironmentView[8]{};
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
         float SunColor[3]{ 1.0f, 0.96f, 0.9f };
@@ -333,6 +337,7 @@ namespace
         uint32_t Width(size_t index) const
         {
             const auto tex = static_cast<Protocol::Texture>(index);
+            if (tex == Protocol::Texture::RtEnvironment) return Protocol::EnvironmentSide;
             if (Protocol::IsOutputSize(tex))
                 return outputWidth;
             if (Protocol::IsHalfRenderSize(tex))
@@ -342,6 +347,7 @@ namespace
         uint32_t Height(size_t index) const
         {
             const auto tex = static_cast<Protocol::Texture>(index);
+            if (tex == Protocol::Texture::RtEnvironment) return Protocol::EnvironmentSide;
             if (Protocol::IsOutputSize(tex))
                 return outputHeight;
             if (Protocol::IsHalfRenderSize(tex))
@@ -559,7 +565,8 @@ namespace
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, // RtGlassReflection, RtGlassSceneColor
-            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16_SFLOAT // RtDiffuse, RtWater, RtMaterial
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16_SFLOAT, // RtDiffuse, RtWater, RtMaterial
+            VK_FORMAT_R16G16B16A16_SFLOAT // RtEnvironment, RGB and radial distance
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -824,6 +831,7 @@ namespace
                     continue;
                 auto iw = Protocol::IsOutputSize(tex) ? ow : (Protocol::IsHalfRenderSize(tex) ? (std::max)(w / 2, 1u) : w);
                 auto ih = Protocol::IsOutputSize(tex) ? oh : (Protocol::IsHalfRenderSize(tex) ? (std::max)(h / 2, 1u) : h);
+                if (tex == Protocol::Texture::RtEnvironment) iw = ih = Protocol::EnvironmentSide;
                 ok = handle && ImportImage(images[i], handle, Format(i), iw, ih);
                 if (!ok)
                 {
@@ -2043,6 +2051,8 @@ export namespace Upscaler
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
         bool EnableWater = false;
         IDirect3DTexture9* RtWater = nullptr;
+        IDirect3DTexture9* RtEnvironment = nullptr;
+        float EnvironmentView[8]{};
         IDirect3DTexture9* RtMaterial = nullptr;
         IDirect3DTexture9* RtDiffuse = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
@@ -2312,6 +2322,8 @@ export namespace Upscaler
         const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
         if (rtActive)
         {
+            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtMaterial)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] = frame.RtMaterial;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtWater)])
@@ -2341,6 +2353,8 @@ export namespace Upscaler
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
         shared.HasReactive = frame.Reactive != nullptr;
+        std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
+        if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
         // Reflections are consumed next frame. In-place native passes can leave
         // the HDR scene untouched when only the reflection textures change.

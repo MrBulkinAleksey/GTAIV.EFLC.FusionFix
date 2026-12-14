@@ -85,9 +85,10 @@ namespace DxrReflections
         Protocol::WindowEmitter windows[Protocol::MaxWindows];
         uint32_t windowMasks[256];
         uint32_t previousToCurrent[Protocol::MaxLights / 2];
+        float environment[8];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent));
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32);
     static_assert(sizeof(Constants) <= 65536);
 
     template <UINT FrameSlots>
@@ -164,7 +165,8 @@ namespace DxrReflections
         bool Execute(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
             ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water, ID3D12Resource* motion, ID3D12Resource* reactive,
+            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
+            ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
         {
             wroteMotion = false;
@@ -336,6 +338,8 @@ namespace DxrReflections
                 cb.renderSize[0] = width;
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;
+                if (reflections && environment && material && environmentView[3] > 0.f && environmentView[3] <= 3.f)
+                    std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
                 float travel = 0, alignment = 0;
@@ -443,6 +447,12 @@ namespace DxrReflections
                     cb.flags &= ~Protocol::ReflectionFlags::GlassCull;
                 const bool tiled = reflections && (cb.flags & Protocol::ReflectionFlags::Tiles) != 0;
                 const bool profile = (cb.flags & Protocol::ReflectionFlags::Profile) != 0;
+                if (profile && reflections && (!reportedEnvironment || (profiles == 0 && lastEnvironment != (cb.environment[3] > 0.f))))
+                {
+                    log("DXR environment input: %s", cb.environment[3] > 0.f ? "colour and radial depth" : "unavailable or disabled");
+                    reportedEnvironment = true;
+                    lastEnvironment = cb.environment[3] > 0.f;
+                }
                 const float sharedPressure = frame->EffectPressure;
                 cb.budgetPressure = (std::max)(pressure, sharedPressure);
                 if (tiled && cb.budgetPressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
@@ -635,6 +645,28 @@ namespace DxrReflections
                 if (cb.waterFlags)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
+                if (cb.environment[3] > 0.f)
+                {
+                    // A sky miss or distant wall from last frame cannot rule out a
+                    // car entering the ray now. Cover nearby traffic in 4 m cells.
+                    TrafficHeights heights;
+                    for (auto& row : heights) std::fill_n(row, 32, -65504.f);
+                    for (const auto& inst : scene.MovingInstances())
+                    {
+                        namespace I = Protocol::InstanceFlags;
+                        if (!(inst.Flags & (I::Ped | I::Vehicle | I::Object))) continue;
+                        const float x = inst.Transform[0][3] - cb.eyePosition[0];
+                        const float y = inst.Transform[1][3] - cb.eyePosition[1];
+                        if (!(std::abs(x) < 72.f && std::abs(y) < 72.f)) continue;
+                        const float radius = (inst.Flags & I::Ped) ? 2.f : 6.f;
+                        const float top = inst.Transform[2][3] + ((inst.Flags & I::Ped) ? 2.5f : 5.f);
+                        const auto cell = [](float p) { return int(std::floor(16.f + p * 0.25f)); };
+                        for (int j = (std::max)(0, cell(y-radius)); j <= (std::min)(31, cell(y+radius)); ++j)
+                            for (int i = (std::max)(0, cell(x-radius)); i <= (std::min)(31, cell(x+radius)); ++i)
+                                heights[j][i] = (std::max)(heights[j][i], top);
+                    }
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TrafficOffset, heights, sizeof(heights));
+                }
                 if (cb.tickers.Count)
                 {
                     TickerCells cells{};
@@ -655,7 +687,7 @@ namespace DxrReflections
                     }
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TickerOffset, cells, sizeof(cells));
                 }
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, motion, reactive, nativeOutput);
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
                 const auto address = constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride;
@@ -825,7 +857,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1024;
-        static constexpr UINT SrvCount = 16;
+        static constexpr UINT SrvCount = 17;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 27;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -838,7 +870,9 @@ namespace DxrReflections
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);
         static constexpr UINT64 TickerOffset = EffectsOffset + sizeof(Protocol::Effects) + sizeof(Ripples::Surface);
-        static constexpr UINT64 ConstantStride = (TickerOffset + sizeof(TickerCells) + 255) & ~UINT64(255);
+        using TrafficHeights = float[32][32];
+        static constexpr UINT64 TrafficOffset = TickerOffset + sizeof(TickerCells);
+        static constexpr UINT64 ConstantStride = (TrafficOffset + sizeof(TrafficHeights) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);
@@ -852,7 +886,7 @@ namespace DxrReflections
         LightHistory lightHistory;
         NeeCache nee;
         Ripples ripples;
-        static constexpr UINT EventCount = 27; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 32; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         uint64_t events[EventCount]{};
         uint32_t profiles = 0;
@@ -900,6 +934,7 @@ namespace DxrReflections
         bool failed = false;
         bool hasHistory = false;
         uint32_t lastFrame = 0, lastSampling = 0, lastLightingEpoch = 0;
+        bool lastEnvironment = false, reportedEnvironment = false;
         bool cacheCleared = false;
         bool glassFailed = false, lightingFailed = false;
 
@@ -988,6 +1023,9 @@ namespace DxrReflections
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
                 events[2]/profiles, events[3]/profiles, events[10]/profiles, events[4]/profiles, events[5]/profiles,
                 events[8]/profiles, events[7] ? events[6]*100.0/events[7] : 0.0, events[7]/profiles);
+            if (events[27] || events[31])
+                log("DXR environment per frame: %llu eligible, %llu sky skips, %llu facade skips, %llu bounded rays, %llu rejected or unavailable",
+                    events[27]/profiles, events[28]/profiles, events[29]/profiles, events[30]/profiles, events[31]/profiles);
             if (events[16])
                 log("DXR light history per frame: %llu candidates, %llu unmatched, %llu merged (%llu after reordering)",
                     events[16]/profiles, events[17]/profiles, events[18]/profiles, events[19]/profiles);
@@ -1295,7 +1333,7 @@ namespace DxrReflections
 
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
             ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water, ID3D12Resource* motion, ID3D12Resource* reactive,
+            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water, ID3D12Resource* environment, ID3D12Resource* motion, ID3D12Resource* reactive,
             ID3D12Resource* nativeOutput)
         {
             // t0: TLAS
@@ -1340,6 +1378,7 @@ namespace DxrReflections
             makeTexSrv(13, reactive, DXGI_FORMAT_R16_FLOAT);
             makeTexSrv(14, water, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(15, material, DXGI_FORMAT_R16_FLOAT);
+            makeTexSrv(16, environment, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
             auto makeTexUav = [&](UINT slot, ID3D12Resource* res, DXGI_FORMAT fmt)
             {
