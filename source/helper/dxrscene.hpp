@@ -1608,7 +1608,9 @@ namespace DxrScene
                     meta.surface |= Protocol::SurfaceFlags::Opaque;
                 meta.layers = instance.Layers;
                 meta.tint = instance.Tint;
-                meta.damage = instance.Damage;
+                // Ped damage and vehicle identity are mutually exclusive. Keep
+                // the chassis key available to recessed lens hits without a new buffer.
+                meta.damage = (instance.Flags & Protocol::InstanceFlags::Vehicle) ? instance.Owner : instance.Damage;
                 meta.extraFlags = instance.Flags & ~0xffu;
                 meta.staticBuilding = i >= shared->DynamicCount && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::Building) && !bottom.cutout;

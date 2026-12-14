@@ -2444,6 +2444,15 @@ namespace
         return current;
     }
 
+    // The red projection lights the road. Only the native lens mesh is
+    // visible in reflections, even when the forward pass was culled.
+    bool IsBrakeProjection(const Protocol::Light& light)
+    {
+        namespace F = Protocol::LightFlags;
+        return (light.Flags & (F::Vehicle | F::Spot | F::Emergency)) == (F::Vehicle | F::Spot) &&
+            light.Color[0] > 3.f * (std::max)(light.Color[1], light.Color[2]);
+    }
+
     bool ConvertLight(const rage::CLightSource* light, Protocol::Light& entry)
     {
         if (light->mType != rage::LT_POINT && light->mType != rage::LT_SPOT)
@@ -2496,7 +2505,7 @@ namespace
         if (light->mType == rage::LT_POINT && (light->mFlags & (required | exclude)) == required)
             entry.Flags |= Protocol::LightFlags::Window;
         // Fill volumes have no luminous surface. Traffic signals have their own phased lens meshes.
-        if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC)) &&
+        if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC)) && !IsBrakeProjection(entry) &&
             ((light->mFlags & rage::LF_VEHICLE) ||
              ((light->mFlags & rage::LF_MAP) && (light->mType == rage::LT_SPOT || light->mCoronaTexHash))))
             entry.Flags |= Protocol::LightFlags::Lamp;
@@ -2841,7 +2850,7 @@ namespace
             if (particle ? fx.Particles >= 64 : (!(source.mFlags & rage::LF_VEHICLE) ||
                 source.mType != rage::LT_SPOT || fx.Distant >= 32)) continue;
             Protocol::Light light{};
-            if (!ConvertLight(&source,light)) continue;
+            if (!ConvertLight(&source,light) || IsBrakeProjection(light)) continue;
             Protocol::Sprite s{};
             std::copy_n(light.Position,3,s.Position);
             std::copy_n(light.Color,3,s.Color);
@@ -5236,7 +5245,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         meshes.insert(inst.mesh->id);
         if (inst.dynamicMeshId) meshes.insert(inst.dynamicMeshId);
     }
-    uint32_t matches = 0, flags = 0, missing = 0, refits = 0;
+    uint32_t matches = 0, flags = 0, missing = 0, refits = 0, lampRow = 0;
     uint32_t surfaces = 0, liveries = 0, dirtMasks = 0, damageMaps = 0, activeDamage = 0;
     for (size_t i = 0; !meshes.empty() && i < packet.InstanceCount && i < RayTracingSceneProtocol::MaxInstances; ++i)
     {
@@ -5245,6 +5254,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         {
             ++matches;
             flags |= inst.Flags;
+            if (inst.Flags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp) lampRow = inst.Flags >> 24;
             surfaces |= inst.Surface;
             liveries += (inst.Layers >> 16) != 0;
             dirtMasks += (inst.Layers & 65535u) != 0;
@@ -5311,6 +5321,12 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     family(I::Fence," fence"); family(I::Metal," metal"); family(I::Masonry," masonry"); family(I::Fabric," cloth");
     family(I::Plastic," plastic"); family(I::Road," road"); family(I::Layer," decal"); family(I::CarPaint," paint");
     family(I::VehicleLamp," lamp"); family(I::Storefront," pane");
+    if (lampRow && lampRow <= std::size(packet.Frame.Fx.Dimmers))
+    {
+        const auto& values = packet.Frame.Fx.Dimmers[lampRow - 1];
+        families += std::format(" row {} channels 1-4 {:.2f}/{:.2f}/{:.2f}/{:.2f} gain {:.2f}",
+            lampRow, values[1], values[2], values[3], values[4], values[15]);
+    }
     return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +

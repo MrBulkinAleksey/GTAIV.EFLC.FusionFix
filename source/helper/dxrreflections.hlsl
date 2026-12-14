@@ -405,6 +405,7 @@ struct HitInfo
     bool foliage;
     bool textured;
     uint family;
+    uint vehicleOwner;
     float4 motion;
 };
 
@@ -553,12 +554,13 @@ float3 VehicleLampVertex(uint rgba, uint base)
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit, bool lighting)
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit, bool lighting, uint vehicleOwner = 0u)
 {
     animatedHit = false;
     firstDistance = -1.0;
     if ((flags & FlagHasEmissive) == 0u) return float4(0.0, 0.0, 0.0, 1.0);
-    ray.TMax = min(ray.TMax, solidDistance + 0.03);
+    // Only the struck car's own recessed lenses may sit behind its housing.
+    ray.TMax = min(ray.TMax, solidDistance + (vehicleOwner ? 0.16 : 0.03));
     if (ray.TMax <= ray.TMin) return float4(0.0, 0.0, 0.0, 1.0);
     RayQuery<RAY_FLAG_NONE> query;
     CountEvent(8);
@@ -575,6 +577,11 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
         if (meta.z == 0u || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
             continue;
+        const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
+        const bool vehicleLamp = (family & 8192u) != 0u;
+        if (query.CandidateTriangleRayT() > solidDistance + 0.03 &&
+            (!vehicleLamp || !vehicleOwner ||
+             instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != vehicleOwner)) continue;
         const uint materialFlags = meta.y >> 24;
         float strength = asfloat(meta.w);
         const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + 16u);
@@ -588,8 +595,6 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         bool animated;
         coord = EmissionUV(offsets.w, coord, strength, animated);
         animatedHit = animatedHit || animated;
-        const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
-        const bool vehicleLamp = (family & 8192u) != 0u;
         if (vehicleLamp)
         {
             const uint table = family >> 24u;
@@ -624,7 +629,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
         const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
         const float4 texel = SampleTextureRGBA(meta.z, coord);
-        const float alpha = vehicleLamp ? texel.a : (unscaled ? 1.0 : texel.a * vertex.a);
+        const float alpha = unscaled ? 1.0 : texel.a * vertex.a;
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
         const float t = query.CandidateTriangleRayT();
@@ -669,11 +674,11 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
 
 // A deferred light illuminates surfaces but has no triangles of its own. Test only
 // apertures along the reflected segment, stopping at the first opaque surface.
-float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission)
+float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission, uint vehicleOwner)
 {
     dynamicEmission = false;
     if (lightCount == 0u)
-        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false);
+        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false, vehicleOwner);
 
     const float2 start = (ray.Origin.xy - gridOrigin.xy) / 24.0;
     int2 cell = int2(floor(start));
@@ -736,7 +741,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
         }
     }
     bool animated;
-    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false);
+    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false, nearest < solidDistance ? 0u : vehicleOwner);
     dynamicEmission = dynamicEmission || animated;
     if (nearest >= solidDistance) return layer;
     if (firstDistance < 0.0) firstDistance = nearest;
@@ -782,9 +787,9 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     depth = min(depth,t);
 }
 
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission)
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out bool dynamicEmission, uint vehicleOwner)
 {
-    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission);
+    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner);
     if ((debugView && debugView != 6u) || result.a < 0.001 || (!particleCount && !distantCount)) return result;
     float3 glow = 0;
     float nearest = 1e6;
@@ -969,6 +974,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
+    info.vehicleOwner = isVehicle ? surface.w : 0u;
     info.specular = 0.04;
     info.roughness = 0.45;
     if (diffuseSlot != 0u)
@@ -1038,7 +1044,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
             if (surface.y & 65535u)
                 dirtMask = SampleTexturePool(surface.y & 65535u, (surface.x & 8u) ? uv : uv1).r;
         }
-        if (surface.w && material.y && (surface.x & 128u))
+        if (!isVehicle && surface.w && material.y && (surface.x & 128u))
         {
             uint row = (surface.w >> 16u) - 1u;
             uint3 data = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
@@ -2057,7 +2063,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     }
     float emissionDistance;
     bool dynamicEmission;
-    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission);
+    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
     if (!debugView)
         light = (light * emission.a + emission.rgb) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
     if (!solid && emissionDistance < 0.0) return 0.0;
@@ -2486,7 +2492,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         }
         float emissionDistance;
         bool dynamicEmission;
-        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission);
+        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
         if (dynamicEmission)
         {
             movingHit = true;
@@ -4164,7 +4170,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
             float t;
             bool dynamicEmission;
-            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission);
+            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, hit.vehicleOwner);
             moving = moving || dynamicEmission;
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
