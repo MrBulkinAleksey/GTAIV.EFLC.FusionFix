@@ -900,8 +900,11 @@ namespace DxrReflections
                     cmd->Dispatch(gx, gy, 1);
                     if (surfaceLighting && previousLighting)
                     {
-                        // Each command list owns its descriptor slice until its fence completes.
-                        lightingDelta.Swap(previousLighting);
+                        // GI resolve writes the cleaned centre directly to u13
+                        // after the TraceLighting UAV barrier. Other modes keep
+                        // the original ping-pong without a resolve write.
+                        if (!(cb.flags & (F::DiffuseGI | F::Emissive)))
+                            lightingDelta.Swap(previousLighting);
                         lightingSurface.Swap(previousSurface);
                         if (useReservoirs) reservoirs.Swap(previousReservoirs);
                         if (cb.giMode) giReservoirs.Swap(oldGiReservoirs);

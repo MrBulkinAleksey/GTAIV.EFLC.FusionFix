@@ -3311,6 +3311,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const int2 base = int2(floor(coord));
     const float2 f = frac(coord);
     float3 sum = 0.0;
+    float3 positiveSum = 0.0;
     float weight = 0.0;
     [unroll]
     for (int i = 0; i < 4; ++i)
@@ -3327,7 +3328,11 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float3 rgb = previousLighting[at].rgb;
         if (!all(isfinite(rgb))) continue;
         sum += rgb * k;
-        secondMoment += dot(rgb,rgb) * k;
+        // A fill subtraction in one channel must not raise the outlier
+        // threshold for unrelated positive light in the other channels.
+        const float3 positive = max(rgb, 0.0);
+        positiveSum += positive * k;
+        secondMoment += dot(positive, positive) * k;
         weight += k;
     }
     const float confidence = trust * smoothstep(0.25, 0.85, weight);
@@ -3337,22 +3342,16 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float3 prior = sum / weight;
         // A signed direct-light correction can follow a moving shadow on
         // otherwise stationary pavement. Do not retain it for the full GI history.
-        const bool subtractive = any(min(prior, sampleValue.rgb) < 0.0);
-        float3 incident = sampleValue.rgb;
-        float persistence = subtractive ? min(keepGI, 0.72) : keepGI;
-        if (!subtractive)
-        {
-            // A single reprojected tap can be a perfect match. Its variance is
-            // zero, so retain a small allowance for genuine illumination changes.
-            // Camera motion shortens persistence but must not disable rejection
-            // of a rare bright path or give it more energy in the accumulated GI.
-            const float deviation = sqrt(max(0.0, secondMoment / weight - dot(prior,prior)));
-            const float peak = RadiancePeak(prior);
-            const float headroom = 0.18 + 3.0 * peak + 4.0 * deviation;
-            const float ceiling = peak + headroom * (0.06 / max(0.06, 1.0 - persistence));
-            const float3 bounded = LimitRadiance(incident, ceiling);
-            incident = lerp(incident, bounded, smoothstep(0.25, 0.85, confidence));
-        }
+        const float3 persistence = min(keepGI, 0.72 + 0.28 * step(0.0, min(prior, sampleValue.rgb)));
+        const float3 mean = positiveSum / weight;
+        const float deviation = sqrt(max(0.0, secondMoment / weight - dot(mean, mean)));
+        const float peak = RadiancePeak(mean);
+        const float headroom = 0.18 + 3.0 * peak + 4.0 * deviation;
+        const float ceiling = peak + headroom * (0.06 / max(0.06, 1.0 - keepGI));
+        const float3 incoming = max(sampleValue.rgb, 0.0);
+        const float3 bounded = LimitRadiance(incoming, ceiling);
+        const float3 incident = min(sampleValue.rgb, 0.0) +
+            lerp(incoming, bounded, smoothstep(0.25, 0.85, confidence));
         result.rgb = lerp(incident, prior, persistence);
     }
     return result;
@@ -3960,6 +3959,27 @@ struct GiPath
     uint age;
 };
 
+static const float GiIncidentLimit = 1.5;
+static const float GiBounceGain = 0.32;
+static const float MaxGiBounce = GiIncidentLimit * GiBounceGain;
+
+float4 UnpackGiRadiance(uint rg, uint bw)
+{
+    return f16tof32(uint4(rg & 65535u, rg >> 16u, bw & 65535u, bw >> 16u));
+}
+
+// Direct emission is never in the reservoir. Drop the cached bounce
+// only if it could itself exceed the local bound.
+void RejectGiOutlier(uint2 cell, float limit)
+{
+    if (!giMode || limit >= MaxGiBounce) return;
+    const uint2 dest = cell * uint2(4,2);
+    const uint2 tagAt = dest + uint2(3,0);
+    if ((giReservoirs[tagAt] >> 24u) == 0u) return;
+    const float4 bounce = UnpackGiRadiance(giReservoirs[dest + uint2(0,1)], giReservoirs[dest + uint2(1,1)]);
+    if (RadiancePeak(bounce.rgb) * bounce.w > limit) giReservoirs[tagAt] = 0u;
+}
+
 float GiGeometry(float3 n, float3 direction, float3 hitNormal, float d2)
 {
     return saturate(dot(n,direction)) * saturate(dot(hitNormal,-direction)) / max(d2,0.01);
@@ -4013,9 +4033,10 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
             if (jacobian < 0.33 || jacobian > 3.0) continue;
             uint rg = oldGiReservoirs[a + int2(0,1)];
             uint bw = oldGiReservoirs[a + int2(1,1)];
-            candidate.radiance = f16tof32(uint3(rg & 65535u, rg >> 16u, bw & 65535u));
+            const float4 bounce = UnpackGiRadiance(rg, bw);
+            candidate.radiance = bounce.rgb;
             candidate.age = age + 1u;
-            float weight = RadiancePeak(candidate.radiance) * f16tof32(bw >> 16u) * jacobian * count;
+            float weight = RadiancePeak(candidate.radiance) * bounce.w * jacobian * count;
             if (!(weight > 0.0) || !isfinite(weight)) continue;
             CountEvent(25);
             samples += count;
@@ -4038,7 +4059,10 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > 0.024) return fresh;
         CountEvent(26);
     }
-    float normalization = min(4.0, sum / (samples * max(1e-6,RadiancePeak(chosen.radiance))));
+    // Store the same energy that can reach the receiver. Otherwise a
+    // large Jacobian survives the output clamp and biases the next draw.
+    const float peak = max(1e-6, RadiancePeak(chosen.radiance));
+    const float normalization = min(4.0, min(MaxGiBounce, sum / samples) / peak);
     uint2 dest = cell * uint2(4,2);
     uint2 oct = uint2(round(saturate(PackOctNormal(chosen.normal)*0.5+0.5)*1023.0));
     uint3 rgb = f32tof16(chosen.radiance);
@@ -4051,7 +4075,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     giReservoirs[dest + uint2(2,1)] = asuint(chosen.geometry);
     giReservoirs[dest + uint2(3,1)] = ScreenSlot(chosen.position,0u);
     reuseFraction = 1.0 - 1.0 / samples;
-    return LimitRadiance(chosen.radiance * normalization, 0.48);
+    return chosen.radiance * normalization;
 }
 
 [numthreads(8, 8, 1)]
@@ -4141,7 +4165,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
                 const float coverage = 1.0 - smoothstep(0.75 * screenGIRange, screenGIRange, dot(worldToClip[3].xyz, relativePos));
                 bounce *= 1.0 - coverage * saturate(gridOrigin.w) * confidence * (1.0 - range * range);
             }
-            indirect = LimitRadiance(bounce, 1.5) * (0.32 / (1.0 + 0.08 * hit.t * hit.t));
+            indirect = LimitRadiance(bounce, GiIncidentLimit) * (GiBounceGain / (1.0 + 0.08 * hit.t * hit.t));
 
         }
         float3 directEmission = 0.0;
@@ -4691,6 +4715,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     float4 sum = 0.0;
     float total = 0.0;
     float3 brightest = 0.0, second = 0.0;
+    float4 centre = 0.0;
     float secondWeight = 0.0;
     float brightWeight = 0.0, positiveWeight = 0.0, energy = 0.0, energy2 = 0.0;
     [unroll]
@@ -4709,11 +4734,13 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         const float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
         const float4 sampleDelta = lightingDelta[cell];
         if (!all(isfinite(sampleDelta))) continue;
+        if (i == 4) centre = sampleDelta;
         sum += sampleDelta * w;
         total += w;
-        if (all(sampleDelta.rgb >= 0.0) && w > 0.01)
+        if (w > 0.01)
         {
-            const float peak = RadiancePeak(sampleDelta.rgb);
+            const float3 positive = max(sampleDelta.rgb, 0.0);
+            const float peak = RadiancePeak(positive);
             energy += w * peak;
             energy2 += w * peak * peak;
             positiveWeight += w;
@@ -4721,12 +4748,12 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
             {
                 second = brightest;
                 secondWeight = brightWeight;
-                brightest = sampleDelta.rgb;
+                brightest = positive;
                 brightWeight = w;
             }
             else if (peak > RadiancePeak(second))
             {
-                second = sampleDelta.rgb;
+                second = positive;
                 secondWeight = w;
             }
         }
@@ -4734,13 +4761,16 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     // At disocclusions there is no history. Two bright samples in the
     // same footprint can inflate each other's variance. Exclude both only
     // when the remaining taps still describe the receiving surface.
+    const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
+    const uint2 home = id.xy / 2u;
+    const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
     float others = positiveWeight - brightWeight;
-    if ((flags & (FlagDiffuseGI | FlagEmissive)) && others > max(0.6, brightWeight))
+    if (gi && others > max(0.6, brightWeight))
     {
         const float peak = RadiancePeak(brightest);
         energy -= brightWeight * peak;
         energy2 -= brightWeight * peak * peak;
-        const bool pair = others - secondWeight > max(1.0, brightWeight + secondWeight);
+        const bool pair = secondWeight > 0.0 && others - secondWeight > max(1.0, brightWeight + secondWeight);
         if (pair)
         {
             const float nextPeak = RadiancePeak(second);
@@ -4750,10 +4780,27 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         }
         const float mean = max(0.0, energy / others);
         const float sigma = sqrt(max(0.0, energy2 / others - mean * mean));
-        const float limit = 0.12 + 2.0 * mean + 3.0 * sigma;
+        // Dark, well-supported neighbourhoods need a lower noise floor
+        // even on the first frame after a disocclusion. Keep the larger
+        // allowance at silhouettes and on genuinely bright surfaces.
+        const float support = smoothstep(0.6, 1.5, others);
+        const float floorLight = lerp(0.12, 0.03, support * (1.0 - smoothstep(0.0, 0.12, mean)));
+        const float limit = floorLight + 2.0 * mean + 3.0 * sigma;
         sum.rgb -= (brightest - LimitRadiance(brightest, limit)) * brightWeight;
         if (pair) sum.rgb -= (second - LimitRadiance(second, limit)) * secondWeight;
+        // Keep the centre's own value, never the upsampled average. This
+        // avoids feeding neighbours back into the next reprojection.
+        const float centrePeak = RadiancePeak(centre.rgb);
+        if (historyOwner && centrePeak > limit && centrePeak >= (pair ? RadiancePeak(second) : peak))
+        {
+            centre.rgb = min(centre.rgb, 0.0) + LimitRadiance(max(centre.rgb, 0.0), limit);
+            RejectGiOutlier(home, limit);
+        }
     }
+    // TraceLighting has finished all reads of the old history. Exactly
+    // one lane per cell writes here, including on odd-sized targets.
+    // Early exits for missing receivers have an invalid lightingSurface.
+    if (historyOwner) previousLighting[home] = centre;
     // A thin receiver can miss every half-resolution tap and still cast or receive a flash shadow.
     const float4 correction = total >= 0.05 ? sum / max(total, 0.05) : 0.0;
     // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
