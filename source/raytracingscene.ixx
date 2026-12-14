@@ -154,14 +154,6 @@ namespace
 
     using WindowList = std::vector<WindowPanel>;
 
-    // Animated instances carry an identity basis after skinning. Keep the chassis
-    // axis separately to identify unkeyed rear beams even on motion-only frames.
-    struct LampChassis
-    {
-        float forward[3], rear, front;
-        uint32_t key;
-    };
-
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
@@ -173,7 +165,6 @@ namespace
             return i < instances.size() ? instances[i] : (*world)[i - instances.size()];
         }
         std::vector<Instance> instances;
-        std::unordered_map<uintptr_t, LampChassis> lampChassis;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
     };
@@ -351,6 +342,7 @@ namespace
         uintptr_t texture;
         uintptr_t d3d;
         uintptr_t pixels;
+        bool lens;
         bool operator==(const TextureKey&) const = default;
     };
 
@@ -358,7 +350,7 @@ namespace
     {
         size_t operator()(const TextureKey& key) const
         {
-            return (key.texture >> 4) ^ (key.d3d * 16777619u) ^ (key.pixels >> 4);
+            return (key.texture >> 4) ^ (key.d3d * 16777619u) ^ (key.pixels >> 4) ^ size_t(key.lens);
         }
     };
 
@@ -653,7 +645,7 @@ namespace
     }
 
     bool DecodeRawPixels(const uint8_t* src, uint32_t pitch, uint32_t width, uint32_t height, uint32_t format,
-        uint32_t outW, uint32_t outH, uint8_t* dstRgba)
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba, bool lens)
     {
         const bool isDxt1 = format == FmtDxt1;
         const bool isDxt35 = format == FmtDxt3 || format == FmtDxt5;
@@ -661,6 +653,10 @@ namespace
         {
             const uint32_t blockBytes = isDxt1 ? 8u : 16u;
             const uint32_t colorOffset = isDxt1 ? 0u : 8u;
+            // Native lens atlases typically shrink from 256 to 128 or 64.
+            // These integral footprints never cross a compressed block.
+            const uint32_t side = lens && width == outW * 2 && height == outH * 2 ? 2u :
+                lens && width == outW * 4 && height == outH * 4 ? 4u : 1u;
             // Group destination samples by source block, including non-integral reductions.
             for (uint32_t y = 0; y < outH;)
             {
@@ -679,6 +675,26 @@ namespace
                         for (auto u = x; u < endX; ++u)
                         {
                             const auto i = ((v * height / outH) & 3u) * 4u + ((u * width / outW) & 3u);
+                            if (side > 1)
+                            {
+                                // Filter covered colour so a thin signal survives
+                                // reduction without pulling RGB from transparent texels.
+                                uint32_t sum[4]{};
+                                for (uint32_t dy = 0; dy < side; ++dy)
+                                    for (uint32_t dx = 0; dx < side; ++dx)
+                                    {
+                                        const auto j = i + dy * 4 + dx;
+                                        const uint32_t alpha = isDxt1 ? texels[j][3] : format == FmtDxt3 ?
+                                            DecodeDxt3Alpha(block, j) : DecodeDxt5Alpha(block, j);
+                                        for (int c = 0; c < 3; ++c) sum[c] += alpha * texels[j][c];
+                                        sum[3] += alpha;
+                                    }
+                                auto* dst = dstRgba + (size_t(v) * outW + u) * 4;
+                                for (int c = 0; c < 3; ++c)
+                                    dst[c] = uint8_t(sum[3] ? (sum[c] + sum[3] / 2) / sum[3] : 0);
+                                dst[3] = uint8_t((sum[3] + side * side / 2) / (side * side));
+                                continue;
+                            }
                             if (isDxt35)
                                 texels[i][3] = format == FmtDxt3 ? DecodeDxt3Alpha(block, i) : DecodeDxt5Alpha(block, i);
                             std::memcpy(dstRgba + (size_t(v) * outW + u) * 4, texels[i], 4);
@@ -710,7 +726,7 @@ namespace
     }
 
     bool TryDecodeD3DTexture(IDirect3DTexture9* d3dTex, uint32_t width, uint32_t height, uint32_t format,
-        uint32_t outW, uint32_t outH, uint8_t* dstRgba)
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba, bool lens)
     {
         if (!d3dTex)
             return false;
@@ -727,7 +743,7 @@ namespace
             if (FAILED(d3dTex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY)))
                 return false;
             const bool ok = lr.pBits && lr.Pitch > 0 && DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits), static_cast<uint32_t>(lr.Pitch),
-                width, height, format, outW, outH, dstRgba);
+                width, height, format, outW, outH, dstRgba, lens);
             d3dTex->UnlockRect(0);
             return ok;
         }
@@ -835,10 +851,10 @@ namespace
             const bool dxt1 = format == FmtDxt1;
             const uint32_t pitch = dxt1 || format == FmtDxt3 || format == FmtDxt5
                 ? ((width + 3u) / 4u) * (dxt1 ? 8u : 16u) : uint32_t(width) * 4u;
-            decoded = DecodeRawPixels(reinterpret_cast<const uint8_t*>(key.pixels), pitch, width, height, format, outW, outH, rgba);
+            decoded = DecodeRawPixels(reinterpret_cast<const uint8_t*>(key.pixels), pitch, width, height, format, outW, outH, rgba, key.lens);
         }
         if (!decoded && key.d3d)
-            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba);
+            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens);
         if (!decoded)
         {
             const uint64_t retryAt = now + 2000;
@@ -867,11 +883,11 @@ namespace
         return slot;
     }
 
-    uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
+    uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes, bool lens = false)
     {
         if (!LooksLikeGrcTexturePC(texture))
             return 0;
-        const TextureKey key{ texture, Read<uintptr_t>(texture + 0x18), Read<uintptr_t>(texture + 0x48) };
+        const TextureKey key{ texture, Read<uintptr_t>(texture + 0x18), Read<uintptr_t>(texture + 0x48), lens };
         if (!key.d3d && !key.pixels)
             return 0;
         const auto width = Read<uint16_t>(texture + 0x1c);
@@ -1823,7 +1839,9 @@ namespace
                     const bool overlay = (bucket == 2 || alphaDraw) && (LayerPreset(shader) || AlphaPreset(shader));
                     if (strong && !additiveBlend) additiveBlend = Protocol::Additive;
                     const bool vehicleLamp = EffectNamed(shader, "gta_vehicle_lightsemissive", true);
-                    if (vehicleLamp) additiveBlend = Protocol::UnscaledAdditive;
+                    // Lens colour uses texture coverage. Vertex alpha selects
+                    // dimmerSet and is never itself a coverage multiplier.
+                    if (vehicleLamp) additiveBlend = Protocol::Additive;
                     const bool emissive = signal || additiveBlend || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
                         EffectNamed(shader, "gta_glass_emissive", true);
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture;
@@ -2504,10 +2522,10 @@ namespace
         constexpr auto exclude = rage::LF_VEHICLE | rage::LF_TRAFFIC | rage::LF_STATIC_SHADOW | rage::LF_DYNAMIC_SHADOW;
         if (light->mType == rage::LT_POINT && (light->mFlags & (required | exclude)) == required)
             entry.Flags |= Protocol::LightFlags::Window;
-        // Fill volumes have no luminous surface. Traffic signals have their own phased lens meshes.
-        if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC)) && !IsBrakeProjection(entry) &&
-            ((light->mFlags & rage::LF_VEHICLE) ||
-             ((light->mFlags & rage::LF_MAP) && (light->mType == rage::LT_SPOT || light->mCoronaTexHash))))
+        // A vehicle beam lights the scene. Its visible aperture comes from
+        // the lens mesh, as do the phased lenses on traffic signals.
+        if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC | rage::LF_VEHICLE)) &&
+            (light->mFlags & rage::LF_MAP) && (light->mType == rage::LT_SPOT || light->mCoronaTexHash))
             entry.Flags |= Protocol::LightFlags::Lamp;
         return true;
     }
@@ -3875,14 +3893,7 @@ namespace
                 instance.colorRgb8 = vehiclePaint;
                 instance.contact = contact;
                 instance.waterZ = waterZ;
-                if (isCar && (mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
-                {
-                    const auto& box = models[candidate.model].box;
-                    snapshot->lampChassis.try_emplace(candidate.entity, LampChassis{
-                        {rows[0][1], rows[1][1], rows[2][1]}, box[0][1], box[1][1],
-                        SceneCEBase() ? HeadlightHistoryKey(uint32_t(candidate.entity)) : 0u });
-                }
-                else if (isCar)
+                if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
                     instance.flags |= body.dirt << 24;
                 const bool articulated = carBones && !mesh->skin.empty();
                 const bool dented = !articulated && body.damage && (mesh->materialFlags & Protocol::InstanceFlags::CarPaint);
@@ -4094,6 +4105,7 @@ namespace
         uintptr_t owner;
         uint32_t frame;
         uint16_t model;
+        bool secondary, materialGain;
     };
     std::vector<LampDraw> lampDraws;
     struct LampOwner
@@ -4189,15 +4201,24 @@ namespace
         }
     }
 
-    void CaptureDimmers(IDirect3DDevice9* real, uint32_t frame)
+    void CaptureDimmers(IDirect3DDevice9* real, uint32_t frame, bool mainPass, bool materialGain)
     {
         LampDraw sample{};
+        sample.secondary = !mainPass;
+        sample.materialGain = materialGain;
         const float* place = nullptr;
-        float origin[4], gain[4], channels[15][4];
+        float origin[4]{}, gain[4]{}, channels[15][4];
         if (!EntityClass::CurrentModel(sample.model, place)) sample.model = UINT16_MAX;
-        if (FAILED(real->GetVertexShaderConstantF(3, origin, 1)) ||
-            FAILED(real->GetVertexShaderConstantF(208, channels[0], 15)) ||
-            FAILED(real->GetPixelShaderConstantF(72, gain, 1))) return;
+        if (materialGain)
+        {
+            // VS8 has only gWorldViewProj. Its c3 is a literal and PS8 c72
+            // is dirtLevel. Use the draw placement and the lens material gain.
+            if (!place || sample.model == UINT16_MAX) return;
+            std::copy_n(place, 3, origin);
+        }
+        else if (FAILED(real->GetVertexShaderConstantF(3, origin, 1)) ||
+                 FAILED(real->GetPixelShaderConstantF(72, gain, 1))) return;
+        if (FAILED(real->GetVertexShaderConstantF(208, channels[0], 15))) return;
         for (int i = 0; i < 3; ++i)
         {
             if (!std::isfinite(origin[i])) return;
@@ -4218,7 +4239,6 @@ namespace
 
     void PublishDimmers(Protocol::Shared& shared, const Snapshot* snapshot)
     {
-        namespace F = Protocol::LightFlags;
         const auto frame = FrameHistory::Frame();
         std::erase_if(lampDraws, [frame](const auto& d) { return frame - d.frame > 2u; });
         if (!snapshot) return;
@@ -4249,51 +4269,22 @@ namespace
             }
             if (row == lampOwners.size()) continue;
             draw.owner = lampOwners[row].entity;
-            // A moving car can be closer to its previous draw than to the
-            // current one. Only break ties within the same frame by distance.
+            // Keep the entire newest set, including channels that just
+            // switched off. Prefer the main pass when both saw this car.
             auto& m = matches[row];
             if (!m.draw || frame - draw.frame < frame - m.draw->frame ||
-                (draw.frame == m.draw->frame && best < m.distance2))
+                (draw.frame == m.draw->frame && (draw.secondary != m.draw->secondary ?
+                    !draw.secondary : best < m.distance2)))
                 m = {&draw, best};
         }
         for (size_t j = 0; j < lampOwners.size(); ++j)
         {
-            if (!matches[j].draw) continue;
-            std::memcpy(data.Fx.Dimmers[j], matches[j].draw->values, sizeof(data.Fx.Dimmers[j]));
-            const auto entity = lampOwners[j].entity;
-            const auto& inst = shared.Instances[lampOwners[j].slot];
-            const auto found = snapshot->lampChassis.find(entity);
-            if (found == snapshot->lampChassis.end()) continue;
-            const auto& car = found->second;
-            for (uint32_t i = 0; i < data.LightCount; ++i)
-            {
-                auto& light = data.Lights[i];
-                constexpr auto beam = F::Vehicle | F::Spot | F::Lamp;
-                if ((light.Flags & (beam | F::Emergency)) != beam) continue;
-                if (light.Pad[0] > 0.f)
-                {
-                    if (!car.key || ((uint32_t(light.Pad[0]) - 1) >> 2) != ((car.key - 1) >> 2)) continue;
-                }
-                else
-                {
-                    // The rear projection can be one central cone for both
-                    // brakes. Require an outward beam at this car's end.
-                    float facing = 0, along = 0, distance2 = 0;
-                    for (int k = 0; k < 3; ++k)
-                    {
-                        const float delta = light.Position[k] - inst.Transform[k][3];
-                        facing += light.Direction[k] * car.forward[k];
-                        along += delta * car.forward[k];
-                        distance2 += delta * delta;
-                    }
-                    const float end = facing < 0.f ? car.rear : car.front;
-                    if (std::abs(facing) < 0.75f || along * facing <= 0.f ||
-                        std::abs(along - end) > 1.0f || distance2 - along * along > 1.44f) continue;
-                }
-                // Only suppress the synthetic aperture. Lighting, shadows
-                // and emergency flashes retain their original sources.
-                light.Flags &= ~F::Lamp;
-            }
+            const auto* draw = matches[j].draw;
+            if (!draw) continue;
+            auto& values = data.Fx.Dimmers[j];
+            std::memcpy(values, draw->values, sizeof(values));
+            if (draw->materialGain)
+                values[15] = std::bit_cast<float>(shared.Instances[lampOwners[j].slot].Reserved);
         }
     }
 
@@ -4347,8 +4338,17 @@ namespace
             CaptureDamage(RageDirect3DDevice9::RealDevice(device),frame,primitives);
             return;
         }
-        if (!target || std::strcmp(target, "FullScreenCopy") != 0)
-            return;
+        if (!target) return;
+        const bool mainPass = std::strcmp(target, "FullScreenCopy") == 0;
+        if (!mainPass)
+        {
+            if (lampOwners.empty() || (std::strcmp(target, "REFLECTION_MAP_COLOUR") != 0 &&
+                std::strcmp(target, "WATER_REFLECTION_COLOUR") != 0)) return;
+            uint16_t model = 0;
+            const float* place = nullptr;
+            if (!EntityClass::CurrentModel(model, place) ||
+                std::ranges::find(lampOwners, model, &LampOwner::model) == lampOwners.end()) return;
+        }
         auto* real = RageDirect3DDevice9::RealDevice(device);
         IDirect3DPixelShader9* ps = nullptr;
         if (!real || FAILED(real->GetPixelShader(&ps)) || !ps)
@@ -4357,9 +4357,19 @@ namespace
         ps->Release();
         if (number >= 670 && number <= 672)
         {
-            CaptureDimmers(real, frame);
+            CaptureDimmers(real, frame, mainPass, false);
             return;
         }
+        if (number == 676)
+        {
+            IDirect3DVertexShader9* vs = nullptr;
+            if (FAILED(real->GetVertexShader(&vs)) || !vs) return;
+            const auto vertex = DrawCapture::ShaderNumber(vs, false);
+            vs->Release();
+            if (vertex == 2690) CaptureDimmers(real, frame, mainPass, true);
+            return;
+        }
+        if (!mainPass) return;
         // Forward colour variants with TextureSampler at s0 and emissiveMultiplier at c66.
         bool knownShader = true;
         switch (number)
@@ -4957,10 +4967,11 @@ namespace
                 }
                 if (!mesh.storefront && !mesh.uvs.empty())
                 {
-                    const bool detailed = instance.detailedTexture || (mesh.cutout && !mesh.decal);
-                    diffuseSlot = PublishTexture(instance.overrideTexture, detailed, serial, now, decodeBudget, texBytes);
+                    const bool lens = (mesh.materialFlags & Protocol::InstanceFlags::VehicleLamp) != 0;
+                    const bool detailed = lens || instance.detailedTexture || (mesh.cutout && !mesh.decal);
+                    diffuseSlot = PublishTexture(instance.overrideTexture, detailed, serial, now, decodeBudget, texBytes, lens);
                     if (!diffuseSlot && diffuse != instance.overrideTexture)
-                        diffuseSlot = PublishTexture(diffuse, detailed, serial, now, decodeBudget, texBytes);
+                        diffuseSlot = PublishTexture(diffuse, detailed, serial, now, decodeBudget, texBytes, lens);
                 }
                 if (firstInstance)
                 {

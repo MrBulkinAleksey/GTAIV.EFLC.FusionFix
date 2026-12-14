@@ -652,7 +652,9 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
         const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
         const float4 texel = SampleTextureRGBA(meta.z, coord);
-        const float alpha = unscaled ? 1.0 : texel.a * vertex.a;
+        // The native lens VS writes one to output alpha after using
+        // input alpha as the channel ID. The PS preserves texture coverage.
+        const float alpha = vehicleLamp ? texel.a : unscaled ? 1.0 : texel.a * vertex.a;
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
         uint insert = min(count, 3u);
@@ -2036,7 +2038,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     const float depthGlass = dot(worldToClip[3].xyz, relativePos);
     // Visibility is traced every frame. Reuse just the reflected colour of distant,
     // stationary panes on alternating texels for at most one rendered frame.
-    if ((flags & FlagReuseGlass) && depthGlass > 42.0 && ((texel.x ^ texel.y ^ frame) & 1u))
+    if (debugView != 7u && (flags & FlagReuseGlass) && depthGlass > 42.0 && ((texel.x ^ texel.y ^ frame) & 1u))
     {
         // The reflection target tracks the virtual hit beyond the plane.
         // Validate both its screen motion and the depth of the pane itself.
@@ -2078,6 +2080,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     float emissionDistance;
     bool dynamicEmission;
     const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
+    if (debugView == 7u) return float4(emission.rgb, depthGlass);
     if (!debugView)
         light = (light * emission.a + emission.rgb) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
     if (!solid && emissionDistance < 0.0) return 0.0;
