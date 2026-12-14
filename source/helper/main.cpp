@@ -55,9 +55,11 @@ namespace
     // Log
 
     FILE* gLog = nullptr;
+    std::mutex logMutex;
 
     void Log(const char* format, ...)
     {
+        std::lock_guard lock(logMutex);
         if (!gLog)
             return;
 
@@ -2680,6 +2682,7 @@ namespace
             DXGI_ADAPTER_DESC1 adapterDesc{};
             device.adapter->GetDesc1(&adapterDesc);
             Log("Adapter: %ls", adapterDesc.Description);
+            rayTracingReflections.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId);
 
             // The runtimes are shipped in the game folder, next to vulkan.dll
             std::vector<std::wstring> searchPaths = { shared.GameDirectory, shared.PluginsDirectory };
@@ -2781,8 +2784,9 @@ namespace
             inputs = {};
             device.ReleaseTextures();
             Log("Helper stopped");
-            if (gLog)
-                fclose(gLog);
+            std::lock_guard lock(logMutex);
+            if (gLog) fclose(gLog);
+            gLog = nullptr;
             return 0;
         }
     };

@@ -97,6 +97,8 @@ namespace DxrReflections
     class Pass
     {
     public:
+        void SetAdapter(UINT vendor, UINT id) { adapterKey = (uint64_t(vendor) << 32) | id; }
+
         static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)
         {
             D3D12_RESOURCE_BARRIER barrier{};
@@ -966,6 +968,7 @@ namespace DxrReflections
         static_assert(ConstantStride % 256 == 0);
 
         PipelineCompiler compiler;
+        uint64_t adapterKey = 0, rootHash = 0;
         bool compactTrace = false, coreReady = false, clearedReflection = false;
         D3D12_PIPELINE_STATE_FLAGS pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
         ID3D12Device5* device = nullptr;
@@ -1080,7 +1083,7 @@ namespace DxrReflections
         template<size_t N>
         bool Pipeline(ComPtr<ID3D12PipelineState>& target, LogFunction log, const char* stage, const unsigned char (&code)[N])
         {
-            return compiler.Poll(target, device, rootSig.Get(), pipelineFlags, log, stage, code);
+            return compiler.Poll(target, device, rootSig.Get(), adapterKey, rootHash, pipelineFlags, log, stage, code);
         }
 
         bool PrepareCore(LogFunction log)
@@ -1289,6 +1292,7 @@ namespace DxrReflections
             rsDesc.pParameters = params;
             ComPtr<ID3DBlob> blob, err;
             Check(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "could not serialize DXR root signature");
+            rootHash = PipelineCache::Hash(blob->GetBufferPointer(), blob->GetBufferSize());
             Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rootSig)), "could not create DXR root signature");
 
 #ifdef FF_DXR_OMM

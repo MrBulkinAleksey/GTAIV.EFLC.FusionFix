@@ -13,11 +13,12 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include "dxrpipelinecache.hpp"
 
 namespace DxrReflections
 {
     // One driver call at a time. Only the helper's recording thread accesses
-    // pending, logs results or installs PSOs. Jobs own their D3D dependencies.
+    // pending or installs PSOs. Jobs own their D3D dependencies.
     class PipelineCompiler
     {
         using Pipeline = Microsoft::WRL::ComPtr<ID3D12PipelineState>;
@@ -25,6 +26,7 @@ namespace DxrReflections
         {
             Pipeline pipeline;
             ULONGLONG milliseconds;
+            bool hit;
         };
         using Job = std::packaged_task<Result()>;
         std::unordered_map<const unsigned char*, std::future<Result>> pending;
@@ -32,6 +34,7 @@ namespace DxrReflections
         std::mutex mutex;
         std::condition_variable wake;
         bool stopping = false;
+        PipelineCache cache;
         std::thread worker;
 
         void Run()
@@ -42,12 +45,21 @@ namespace DxrReflections
                 {
                     std::unique_lock lock(mutex);
                     wake.wait(lock, [&] { return stopping || !jobs.empty(); });
-                    if (stopping) return;
+                    if (stopping) break;
                     job = std::move(jobs.front());
                     jobs.pop_front();
                 }
                 job();
+                // Batch bursts of related PSOs. Save while the helper is alive:
+                // the game can close its job object without graceful shutdown.
+                std::unique_lock lock(mutex);
+                if (!wake.wait_for(lock, std::chrono::milliseconds(200), [&] { return stopping || !jobs.empty(); }))
+                {
+                    lock.unlock();
+                    cache.Flush();
+                }
             }
+            cache.Flush();
         }
 
     public:
@@ -73,15 +85,21 @@ namespace DxrReflections
 
         template<size_t N>
         bool Poll(Pipeline& target, ID3D12Device5* device, ID3D12RootSignature* root,
-            D3D12_PIPELINE_STATE_FLAGS flags, void (*log)(const char*, ...),
+            uint64_t adapter, uint64_t rootHash, D3D12_PIPELINE_STATE_FLAGS flags, void (*log)(const char*, ...),
             const char* stage, const unsigned char (&code)[N])
         {
             if (target) return true;
             auto it = pending.find(code);
             if (it == pending.end())
             {
-                if (!worker.joinable()) worker = std::thread([this] { Run(); });
-                Job job([dev = Microsoft::WRL::ComPtr<ID3D12Device5>(device),
+                Microsoft::WRL::ComPtr<ID3D12Device5> dev(device);
+                if (!worker.joinable())
+                    worker = std::thread([this, dev, adapter, log]
+                    {
+                        cache.Open(dev.Get(), adapter, log);
+                        Run();
+                    });
+                Job job([this, dev, rootHash,
                     signature = Microsoft::WRL::ComPtr<ID3D12RootSignature>(root),
                     bytes = &code[0], flags, stage]
                 {
@@ -91,7 +109,7 @@ namespace DxrReflections
                     desc.Flags = flags;
                     Result built{};
                     const auto start = GetTickCount64();
-                    const auto hr = dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&built.pipeline));
+                    const auto hr = cache.Create(dev.Get(), desc, rootHash, built.pipeline.GetAddressOf(), built.hit);
                     built.milliseconds = GetTickCount64() - start;
                     if (FAILED(hr))
                     {
@@ -116,7 +134,8 @@ namespace DxrReflections
             pending.erase(it);
             auto built = result.get();
             target = std::move(built.pipeline);
-            log("DXR pipeline %s ready in %llu ms (background)", stage, built.milliseconds);
+            log("DXR pipeline %s ready in %llu ms (background, %s)", stage, built.milliseconds,
+                built.hit ? "library hit" : "compiled");
             return true;
         }
     };
