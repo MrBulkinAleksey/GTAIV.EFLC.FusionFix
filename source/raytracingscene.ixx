@@ -19,6 +19,7 @@ module;
 #include <string>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -153,6 +154,14 @@ namespace
 
     using WindowList = std::vector<WindowPanel>;
 
+    // Animated instances carry an identity basis after skinning. Keep the chassis
+    // axis separately to identify unkeyed rear beams even on motion-only frames.
+    struct LampChassis
+    {
+        float forward[3], rear, front;
+        uint32_t key;
+    };
+
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
@@ -164,6 +173,7 @@ namespace
             return i < instances.size() ? instances[i] : (*world)[i - instances.size()];
         }
         std::vector<Instance> instances;
+        std::unordered_map<uintptr_t, LampChassis> lampChassis;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
     };
@@ -3856,7 +3866,14 @@ namespace
                 instance.colorRgb8 = vehiclePaint;
                 instance.contact = contact;
                 instance.waterZ = waterZ;
-                if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
+                if (isCar && (mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
+                {
+                    const auto& box = models[candidate.model].box;
+                    snapshot->lampChassis.try_emplace(candidate.entity, LampChassis{
+                        {rows[0][1], rows[1][1], rows[2][1]}, box[0][1], box[1][1],
+                        SceneCEBase() ? HeadlightHistoryKey(uint32_t(candidate.entity)) : 0u });
+                }
+                else if (isCar)
                     instance.flags |= body.dirt << 24;
                 const bool articulated = carBones && !mesh->skin.empty();
                 const bool dented = !articulated && body.damage && (mesh->materialFlags & Protocol::InstanceFlags::CarPaint);
@@ -4065,11 +4082,18 @@ namespace
     struct LampDraw
     {
         float position[3], values[16];
+        uintptr_t owner;
         uint32_t frame;
         uint16_t model;
     };
     std::vector<LampDraw> lampDraws;
-    std::vector<std::pair<uint32_t, uint16_t>> lampOwners;
+    struct LampOwner
+    {
+        uintptr_t entity;
+        uint32_t slot;
+        uint16_t model;
+    };
+    std::vector<LampOwner> lampOwners;
     std::atomic<uint32_t> debugView{0};
 
 
@@ -4181,35 +4205,90 @@ namespace
         if (lampDraws.size() < 512) lampDraws.push_back(sample);
     }
 
-    void PublishDimmers(Protocol::Shared& shared)
+    void PublishDimmers(Protocol::Shared& shared, const Snapshot* snapshot)
     {
+        namespace F = Protocol::LightFlags;
         const auto frame = FrameHistory::Frame();
         std::erase_if(lampDraws, [frame](const auto& d) { return frame - d.frame > 2u; });
+        if (!snapshot) return;
+        auto& data = shared.Frame;
+        struct Match { const LampDraw* draw; float distance2; };
+        Match matches[std::extent_v<decltype(data.Fx.Dimmers)>]{};
+        for (auto& draw : lampDraws)
+        {
+            // Bind once so a cached draw cannot migrate to a passing car
+            // of the same model. Each draw supplies at most one owner.
+            size_t row = lampOwners.size();
+            float best = 2.25f;
+            for (size_t j = 0; j < lampOwners.size(); ++j)
+            {
+                const auto& owner = lampOwners[j];
+                if (draw.owner && draw.owner != owner.entity) continue;
+                if (draw.model != UINT16_MAX && draw.model != owner.model) continue;
+                const auto& inst = shared.Instances[owner.slot];
+                float distance2 = 0.f;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const float delta = draw.position[k] - inst.Transform[k][3];
+                    distance2 += delta * delta;
+                }
+                if (!(distance2 < best)) continue;
+                row = j;
+                best = distance2;
+            }
+            if (row == lampOwners.size()) continue;
+            draw.owner = lampOwners[row].entity;
+            // A moving car can be closer to its previous draw than to the
+            // current one. Only break ties within the same frame by distance.
+            auto& m = matches[row];
+            if (!m.draw || frame - draw.frame < frame - m.draw->frame ||
+                (draw.frame == m.draw->frame && best < m.distance2))
+                m = {&draw, best};
+        }
         for (size_t j = 0; j < lampOwners.size(); ++j)
         {
-            const auto [slot, model] = lampOwners[j];
-            if (slot >= Protocol::MaxInstances) continue;
-            const auto& inst = shared.Instances[slot];
-            float best = 2.25f;
-            for (const auto& d : lampDraws)
+            if (!matches[j].draw) continue;
+            std::memcpy(data.Fx.Dimmers[j], matches[j].draw->values, sizeof(data.Fx.Dimmers[j]));
+            const auto entity = lampOwners[j].entity;
+            const auto& inst = shared.Instances[lampOwners[j].slot];
+            const auto found = snapshot->lampChassis.find(entity);
+            if (found == snapshot->lampChassis.end()) continue;
+            const auto& car = found->second;
+            for (uint32_t i = 0; i < data.LightCount; ++i)
             {
-                if (d.model != UINT16_MAX && d.model != model) continue;
-                float score = float(frame - d.frame) * 0.3f;
-                for (int a = 0; a < 3; ++a)
+                auto& light = data.Lights[i];
+                constexpr auto beam = F::Vehicle | F::Spot | F::Lamp;
+                if ((light.Flags & (beam | F::Emergency)) != beam) continue;
+                if (light.Pad[0] > 0.f)
                 {
-                    const float distance = d.position[a] - inst.Transform[a][3];
-                    score += distance * distance;
+                    if (!car.key || ((uint32_t(light.Pad[0]) - 1) >> 2) != ((car.key - 1) >> 2)) continue;
                 }
-                if (score >= best) continue;
-                best = score;
-                std::memcpy(shared.Frame.Fx.Dimmers[j], d.values, sizeof(d.values));
+                else
+                {
+                    // The rear projection can be one central cone for both
+                    // brakes. Require an outward beam at this car's end.
+                    float facing = 0, along = 0, distance2 = 0;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float delta = light.Position[k] - inst.Transform[k][3];
+                        facing += light.Direction[k] * car.forward[k];
+                        along += delta * car.forward[k];
+                        distance2 += delta * delta;
+                    }
+                    const float end = facing < 0.f ? car.rear : car.front;
+                    if (std::abs(facing) < 0.75f || along * facing <= 0.f ||
+                        std::abs(along - end) > 1.0f || distance2 - along * along > 1.44f) continue;
+                }
+                // Only suppress the synthetic aperture. Lighting, shadows
+                // and emergency flashes retain their original sources.
+                light.Flags &= ~F::Lamp;
             }
         }
     }
 
     void PublishSigns(Protocol::Shared& shared, const Snapshot* snapshot)
     {
-        PublishDimmers(shared);
+        PublishDimmers(shared, snapshot);
         PublishDamage(shared);
         PublishedPanes publishedPanes{};
         const auto windows = PublishWindows(shared.Frame, snapshot, publishedPanes);
@@ -4890,10 +4969,18 @@ namespace
                     (mesh.emissiveNight ? Protocol::InstanceFlags::EmissiveNight : 0u) |
                     mesh.materialFlags | (mesh.window ? Protocol::InstanceFlags::WindowPane : 0u) |
                     (mesh.ticker && !instance.overrideTexture ? Protocol::InstanceFlags::Ticker : 0u);
-                if ((mesh.materialFlags & Protocol::InstanceFlags::VehicleLamp) && lampOwners.size() < 64)
+                if ((mesh.materialFlags & Protocol::InstanceFlags::VehicleLamp) && instance.owner &&
+                    diffuseSlot && !mesh.colors.empty())
                 {
-                    lampOwners.emplace_back(instances-1, instance.modelIndex);
-                    out.Flags |= uint32_t(lampOwners.size()) << 24;
+                    // One dimmerSet belongs to the whole vehicle, including split lens meshes.
+                    auto it = std::ranges::find(lampOwners, instance.owner, &LampOwner::entity);
+                    const auto row = size_t(it - lampOwners.begin());
+                    if (row < std::size(shared.Frame.Fx.Dimmers))
+                    {
+                        if (it == lampOwners.end())
+                            lampOwners.push_back({instance.owner, uint32_t(instances-1), instance.modelIndex});
+                        out.Flags |= uint32_t(row + 1) << 24;
+                    }
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;

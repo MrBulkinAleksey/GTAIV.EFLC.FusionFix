@@ -157,6 +157,8 @@ static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagSpot = 1u;
 static const uint LightFlagFill = 2u;
 static const uint LightFlagVehicle = 4u;
+// Geometry history W stores positive hit distance, -1 for sky or this marker.
+static const float TransientEmission = -2.0;
 static const uint LightFlagEmergency = 16u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
@@ -536,6 +538,13 @@ float3 LimitRadiance(float3 c, float limit)
     return peak > limit ? c * (limit / peak) : c;
 }
 
+float3 VehicleLampVertex(uint rgba, uint base)
+{
+    const uint channel = rgba >> 24u;
+    if (channel >= 15u) return 0.0;
+    return UnpackRgba8(rgba).rgb * dimmers[base + (channel >> 2u)][channel & 3u];
+}
+
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
@@ -570,18 +579,27 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
         float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
-        const float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
+        float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
         bool animated;
         coord = EmissionUV(offsets.w, coord, strength, animated);
         animatedHit = animatedHit || animated;
         const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
-        if (family & 8192u)
+        const bool vehicleLamp = (family & 8192u) != 0u;
+        if (vehicleLamp)
         {
-            uint table = family >> 24u;
-            uint channel = color.x >> 24u;
-            if (table == 0u || table > 64u || channel >= 15u) continue;
-            uint base = (table-1u)*4u;
-            strength = dimmers[base + (channel >> 2u)][channel & 3u] * dimmers[base+3u].w;
+            const uint table = family >> 24u;
+            if (table == 0u || table > 64u) continue;
+            const uint base = (table - 1u) * 4u;
+            // The native VS applies the dimmer before interpolation. Alpha
+            // indexes a channel per vertex and never attenuates the lens.
+            const uint channel = color.x >> 24u;
+            if (channel < 15u && all((color.yz >> 24u) == channel))
+                vertex.rgb *= dimmers[base + (channel >> 2u)][channel & 3u];
+            else
+                vertex.rgb = VehicleLampVertex(color.x, base) * weights.x +
+                             VehicleLampVertex(color.y, base) * weights.y +
+                             VehicleLampVertex(color.z, base) * weights.z;
+            strength = dimmers[base + 3u].w;
             animatedHit = true;
         }
         if (materialFlags & 128u) strength *= nightEmission;
@@ -601,7 +619,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
         const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
         const float4 texel = SampleTextureRGBA(meta.z, coord);
-        const float alpha = unscaled ? 1.0 : texel.a * vertex.a;
+        const float alpha = vehicleLamp ? texel.a : (unscaled ? 1.0 : texel.a * vertex.a);
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
         const float t = query.CandidateTriangleRayT();
@@ -706,7 +724,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
             const float front = t - sqrt(radius2 - d2);
             if (front < ray.TMin || front >= nearest) continue;
             nearest = front;
-            dynamicEmission = flash;
+            dynamicEmission = flash || (lamp.flags & LightFlagVehicle) != 0u;
             // Preserve hue under the reflection composite's per-channel HDR ceiling.
             glow = lamp.color * (facing * min(1.0, 8.0 / max(RadiancePeak(lamp.color), 1e-4)) *
                 (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
@@ -2250,7 +2268,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         if ((flags & FlagHistoryValid) && prev.w > 0.01 && all(tap >= 0) && all(tap < int2(renderSize)))
         {
             const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-            stable = abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+            stable = old.w != TransientEmission && abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
             if (stable)
             {
                 const int2 side = min(tap + int2(1,0), int2(renderSize) - 1);
@@ -2359,7 +2377,8 @@ void Trace(uint3 id : SV_DispatchThreadID)
         if (dynamicEmission)
         {
             movingHit = true;
-            reflectionMotion[id.xy] = 0.0;
+            // W=0 disables rigid motion. Mark animated emission in unused X.
+            reflectionMotion[id.xy] = float4(1, 0, 0, 0);
         }
         if (!debugView && emissionDistance >= 0.0)
         {
@@ -2371,7 +2390,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             if (emission.a <= 0.001 && emissionDistance < hitDist)
             {
                 hitDist = emissionDistance;
-                reflectionMotion[id.xy] = 0.0;
+                if (!dynamicEmission) reflectionMotion[id.xy] = 0.0;
             }
             radiance = radiance * emission.a + emission.rgb;
         }
@@ -2532,10 +2551,14 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 }
             }
         }
+        // Emissive overlays have no rigid correspondence. Keep their current
+        // depth for filtering, but never reproject a lit pixel onto a dark body.
+        const bool transientHit = movingHit && objectMotion.w == 0.0 && objectMotion.x == 1.0;
+        if (transientHit) geometry.w = TransientEmission;
         const float3 mirrored = reflect(objectMotion.xyz, UnpackOctNormal(guide.xy));
         const float3 followed = virtualImage ? relativePos + normalize(relativePos) * guide.z + mirrored : relativePos;
 
-        if ((flags & FlagHistoryValid) != 0u && valid)
+        if ((flags & FlagHistoryValid) != 0u && valid && !transientHit)
         {
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
             if (previous.w > 0.01)
@@ -2554,7 +2577,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                     const int2 tap = base + corner;
                     if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
                     const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-                    if (old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
+                    if (old.w == TransientEmission || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
                         dot(normal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
                     if (movingHit || guide.w < 0.2)
