@@ -66,6 +66,8 @@ namespace
     struct SkinMatrix { float m[4][3]{}; };
     static_assert(sizeof(SkinVertex) == 8 && sizeof(SkinMatrix) == 48);
 
+    using BoneMask = std::bitset<192>;
+
     struct Mesh
     {
         uint64_t id = 0;
@@ -74,6 +76,7 @@ namespace
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
         std::vector<uint32_t> colors; // RGBA8, or secondary half2 for vehicle overlays
         std::vector<SkinVertex> skin; // empty if unskinned
+        BoneMask influences; // live skeleton indices after the geometry palette lookup
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
         uintptr_t normalTexture = 0, specTexture = 0;
@@ -1577,6 +1580,8 @@ namespace
                         sv.weights[j] = bw[j];
                         const uint16_t mapped = (!boneMap.empty() && bi[j] < boneMap.size()) ? boneMap[bi[j]] : bi[j];
                         sv.bones[j] = static_cast<uint8_t>(mapped < 255 ? mapped : 0);
+                        if (bw[j] && sv.bones[j] < mesh->influences.size())
+                            mesh->influences[sv.bones[j]] = true;
                     }
                 }
             }
@@ -2343,19 +2348,20 @@ namespace
     }
 
     // Row-vector 4x3 affine skinning matrix (rows 0..2 = linear 3x3, row 3 = translation).
-    // Read live world-space skinning matrices (relative to pedWorldPos for FP32 precision) from CPed's crSkeleton:
-    // CPed +0x7B4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
+    // Read live world-space skinning matrices (relative to the entity for FP32 precision).
+    // CPed +0x7B4 or CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
     // crSkeleton +0x04 -> crSkeletonData (+0x00 = crBoneData stride 0xE0, +0x60 = defaultPos; +0x0C = invBindRot stride 0x40),
     // crSkeleton +0x14 -> m_pWorldMatrices (stride 0x40, world-space bone matrices), +0x10 -> boneCount.
     // p_world = ((p_bind - defaultPos[b]) * invBindRot[b]) * worldMat[b]
-    bool ReadPedSkinMatrices(uintptr_t ped, const float pedWorldPos[3], std::vector<SkinMatrix>& out, bool vehicle = false)
+    bool ReadSkinMatrices(uintptr_t entity, const float position[3], std::vector<SkinMatrix>& out, BoneMask* movingParts = nullptr)
     {
+        const bool vehicle = movingParts != nullptr;
         out.clear();
-        const auto fragInst = Read<uintptr_t>(ped + (vehicle ? 0xDC4 : 0x7B4));
+        const auto fragInst = Read<uintptr_t>(entity + (vehicle ? 0xDC4 : 0x7B4));
         const auto cacheEntry = fragInst > 0x10000 ? Read<uintptr_t>(fragInst + 0x64) : 0;
         auto skeleton = cacheEntry > 0x10000 ? Read<uintptr_t>(cacheEntry + 0x160) : 0;
         if (!vehicle && skeleton <= 0x10000)
-            skeleton = Read<uintptr_t>(ped + 0x100);
+            skeleton = Read<uintptr_t>(entity + 0x100);
         if (skeleton <= 0x10000)
             return false;
         const auto skelData = Read<uintptr_t>(skeleton + 0x04);
@@ -2364,28 +2370,31 @@ namespace
         if (skelData <= 0x10000 || worldMats <= 0x10000 || !boneCount || boneCount > 192)
             return false;
         const auto boneData = Read<uintptr_t>(skelData + 0x00);
-        const auto invRot = Read<uintptr_t>(skelData + 0x0C);
-        if (boneData <= 0x10000 || invRot <= 0x10000)
+        // Vehicles with identity bind rotations omit this table (e.g. Habanero).
+        // A failed pointer read must not be interpreted as that representation.
+        uintptr_t invRot{};
+        if (boneData <= 0x10000 || !Copy(&invRot, skelData + 0x0C, sizeof(invRot)) ||
+            (invRot <= 0x10000 && !(vehicle && invRot == 0)))
             return false;
 
         float root[3];
         if (!Copy(root, worldMats + 0x30, sizeof(root)))
             return false;
-        const Vector rootOffset{ root[0] - pedWorldPos[0], root[1] - pedWorldPos[1], root[2] - pedWorldPos[2] };
+        const Vector rootOffset{ root[0] - position[0], root[1] - position[1], root[2] - position[2] };
         const float rootDistanceSquared = Dot(rootOffset, rootOffset);
         if (!std::isfinite(rootDistanceSquared))
             return false;
         // The game can keep old world matrices for culled peds. Keep the last shape attached to
         // the current entity if its skeleton root is still anchored to an older world position.
         constexpr float maxRootOffsetSquared = 4.0f * 4.0f;
-        const auto* poseOrigin = rootDistanceSquared > maxRootOffsetSquared ? root : pedWorldPos;
+        const auto* poseOrigin = vehicle || rootDistanceSquared > maxRootOffsetSquared ? root : position;
 
         out.resize(boneCount);
         for (uint32_t b = 0; b < boneCount; ++b)
         {
             float bt[3]{}, ir[4][4]{}, wm[4][4]{};
             if (!Copy(bt, boneData + size_t(b) * 0xE0 + 0x60, sizeof(bt)) ||
-                !Copy(ir, invRot + size_t(b) * 0x40, sizeof(ir)) ||
+                (invRot && !Copy(ir, invRot + size_t(b) * 0x40, sizeof(ir))) ||
                 !Copy(wm, worldMats + size_t(b) * 0x40, sizeof(wm)))
             {
                 out.clear();
@@ -2395,7 +2404,7 @@ namespace
             for (int r = 0; r < 3; ++r)
             {
                 for (int c = 0; c < 3; ++c)
-                    dst[r][c] = ir[r][0] * wm[0][c] + ir[r][1] * wm[1][c] + ir[r][2] * wm[2][c];
+                    dst[r][c] = !invRot ? wm[r][c] : ir[r][0] * wm[0][c] + ir[r][1] * wm[1][c] + ir[r][2] * wm[2][c];
             }
             for (int c = 0; c < 3; ++c)
                 dst[3][c] = -(bt[0] * dst[0][c] + bt[1] * dst[1][c] + bt[2] * dst[2][c]) + (wm[3][c] - poseOrigin[c]);
@@ -2406,6 +2415,38 @@ namespace
                         out.clear();
                         return false;
                     }
+        }
+        if (movingParts)
+        {
+            // Make the entire pose relative to the chassis. The game can
+            // update skeleton and entity placement on different frames. Both
+            // static panels and articulated lenses must use the same TLAS basis.
+            const auto chassis = out.front();
+            const auto& basis = chassis.m;
+            for (int i = 0; i < 3; ++i)
+                for (int j = i; j < 3; ++j)
+                {
+                    float dot = 0.f;
+                    for (int k = 0; k < 3; ++k) dot += basis[i][k] * basis[j][k];
+                    if (std::abs(dot - (i == j ? 1.f : 0.f)) > 0.001f) return false;
+                }
+            movingParts->reset();
+            for (uint32_t b = 0; b < boneCount; ++b)
+            {
+                const auto skin = out[b];
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        float value = 0.f;
+                        for (int k = 0; k < 3; ++k)
+                            value += (skin.m[r][k] - (r == 3 ? basis[3][k] : 0.f)) * basis[c][k];
+                        if (!std::isfinite(value)) return false;
+                        out[b].m[r][c] = value;
+                        // Ignore quantization of world coordinates on rigid parts.
+                        if (std::abs(value - (r == c ? 1.f : 0.f)) > (r == 3 ? 0.002f : 0.0005f))
+                            (*movingParts)[b] = true;
+                    }
+            }
         }
         return true;
     }
@@ -3830,7 +3871,7 @@ namespace
                     for (const auto& pm : pedMeshes)
                         if (!pm.mesh->skin.empty())
                             poseBytes += sizeof(Protocol::Geometry) + 192 * sizeof(SkinMatrix);
-                    if (poseBytes <= poseBudget && ReadPedSkinMatrices(candidate.entity, pedPos, skinMats))
+                    if (poseBytes <= poseBudget && ReadSkinMatrices(candidate.entity, pedPos, skinMats))
                     {
                         poseBudget -= poseBytes;
                         skinThisPed = true;
@@ -3882,13 +3923,15 @@ namespace
                 }
                 continue;
             }
+            BoneMask movingParts;
             std::shared_ptr<const std::vector<SkinMatrix>> carBones;
             if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 &&
                 std::ranges::any_of(resolveModelMeshes(candidate), [](const auto& m) { return !m->skin.empty(); }) &&
-                ReadPedSkinMatrices(candidate.entity, xyz, skinMats, true))
+                ReadSkinMatrices(candidate.entity, xyz, skinMats, &movingParts))
             {
                 ++movingCars;
-                carBones = std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats));
+                if (movingParts.any())
+                    carBones = std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats));
             }
             for (const auto& mesh : resolveModelMeshes(candidate))
             {
@@ -3909,7 +3952,7 @@ namespace
                 instance.waterZ = waterZ;
                 if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
                     instance.flags |= body.dirt << 24;
-                const bool articulated = carBones && !mesh->skin.empty();
+                const bool articulated = carBones && (mesh->influences & movingParts).any();
                 const bool dented = !articulated && body.damage && (mesh->materialFlags & Protocol::InstanceFlags::CarPaint);
                 if (articulated || dented)
                 {
@@ -3929,10 +3972,6 @@ namespace
                 }
                 instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
-                if (instance.palette && articulated)
-                    for (int row = 0; row < 3; ++row)
-                        for (int col = 0; col < 3; ++col)
-                            instance.objectToWorld[row][col] = row == col ? 1.f : 0.f;
                 stats.triangles += mesh->indices.size() / 3;
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
