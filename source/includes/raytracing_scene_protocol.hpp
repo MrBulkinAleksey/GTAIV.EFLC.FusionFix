@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 32;
+    constexpr uint32_t Version = 33;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t LastSceneView = 14; // depth, albedo, normals, surface, meshes, textures
     constexpr size_t MaxInstances = 16384;
@@ -25,12 +25,34 @@ namespace RayTracingSceneProtocol
     constexpr uint32_t DetailedTextureSide = 128;
     constexpr uint32_t DetailedTextureSlots = 512;
     constexpr uint32_t DetailedTextureSlotBytes = DetailedTextureSide * DetailedTextureSide * 4;
-    constexpr uint32_t MaxTextureSlots = StandardTextureSlots + DetailedTextureSlots;
+    constexpr uint32_t CloseTextureSide = 256;
+    constexpr uint32_t CloseTextureSlots = 128;
+    constexpr uint32_t MaxTextureSlots = StandardTextureSlots + DetailedTextureSlots + CloseTextureSlots;
     constexpr float StorefrontRange = 80.0f;
 
-    constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, bool detailed)
+    enum class TextureTier { Standard, Detailed, Close };
+    constexpr uint32_t TextureBase(TextureTier tier)
     {
-        return (detailed ? DetailedTextureSlots : StandardTextureSlots) * blasBudgetMiB / DefaultBlasBudgetMiB;
+        return tier == TextureTier::Close ? StandardTextureSlots + DetailedTextureSlots :
+            tier == TextureTier::Detailed ? StandardTextureSlots : 0u;
+    }
+    constexpr uint32_t TextureSide(TextureTier tier)
+    {
+        return tier == TextureTier::Close ? CloseTextureSide :
+            tier == TextureTier::Detailed ? DetailedTextureSide : StandardTextureSide;
+    }
+    constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, TextureTier tier)
+    {
+        const auto count = tier == TextureTier::Close ? CloseTextureSlots :
+            tier == TextureTier::Detailed ? DetailedTextureSlots : StandardTextureSlots;
+        return count * blasBudgetMiB / DefaultBlasBudgetMiB;
+    }
+    constexpr uint32_t TexturePoolOffset(uint32_t budget, TextureTier tier)
+    {
+        if (tier == TextureTier::Standard) return 0;
+        const auto standard = TextureSlots(budget, TextureTier::Standard) * StandardTextureSlotBytes;
+        return tier == TextureTier::Detailed ? standard :
+            standard + TextureSlots(budget, TextureTier::Detailed) * DetailedTextureSlotBytes;
     }
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)
@@ -143,6 +165,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t RemoveBake = 256u;
         constexpr uint32_t LodParent = 512u;
         constexpr uint32_t FamilyShift = 11; // 3 bits for map placement overrides
+        constexpr uint32_t Pbr = 1u << 14;
         constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 
@@ -155,7 +178,7 @@ namespace RayTracingSceneProtocol
         uint32_t MaterialSlots; // normal/specular slots, or traffic group (low) and 1-based emissive draw (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
-        uint32_t Reserved; // emissive multiplier as float bits, -1 for a lens with no material gain
+        uint32_t Reserved; // emissive multiplier as float bits, or packed PBR override on non-emissive surfaces
         uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots

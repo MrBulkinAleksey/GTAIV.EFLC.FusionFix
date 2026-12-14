@@ -31,7 +31,7 @@ namespace DxrScene
         uint32_t triangleOffset; // word offset of packed normals
         uint32_t albedoAndFlags; // low 24 bits: 0xBBGGRR average tint, high 8 bits: Protocol::InstanceFlags
         uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
-        uint32_t meshSlot;       // stable mesh hash, or emissive multiplier as float bits
+        uint32_t meshSlot;       // mesh hash, packed PBR override or emissive multiplier bits
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
         float previous[3][4];
         uint32_t motionFrame, valid, staticBuilding, extraFlags;
@@ -54,7 +54,7 @@ namespace DxrScene
     public:
         static constexpr uint64_t TextureHeaderBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
         static constexpr uint64_t TextureTableBytes = TextureHeaderBytes * 2;
-        static_assert(Protocol::MaxTextureSlots == 4608); // shader opacity table offset
+        static_assert(Protocol::MaxTextureSlots == 4736); // shader opacity table offset
 
         ~Scene()
         {
@@ -321,7 +321,6 @@ namespace DxrScene
         std::unordered_map<uint64_t,uint32_t> opacitySlots;
         uint32_t residentTextures = 0;
         uint64_t residentTextureBytes = 0;
-        uint32_t standardTexturePoolBytes = 0;
         uint32_t texturePoolBytes = 0;
         std::vector<ComPtr<ID3D12Resource>> staging;
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
@@ -525,8 +524,9 @@ namespace DxrScene
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
-            standardTexturePoolBytes = Protocol::TextureSlots(blasBudgetMiB, false) * Protocol::StandardTextureSlotBytes;
-            texturePoolBytes = standardTexturePoolBytes + Protocol::TextureSlots(blasBudgetMiB, true) * Protocol::DetailedTextureSlotBytes;
+            constexpr auto closeTier = Protocol::TextureTier::Close;
+            texturePoolBytes = Protocol::TexturePoolOffset(blasBudgetMiB, closeTier) +
+                Protocol::TextureSlots(blasBudgetMiB, closeTier) * Protocol::CloseTextureSide * Protocol::CloseTextureSide * 4u;
 #ifdef FF_DXR_OMM
             hardwareOpacity=SupportsOpacityMaps(device.Get());
 #endif
@@ -576,20 +576,21 @@ namespace DxrScene
                 const size_t pixelsOffset = offset + sizeof(record);
                 if (!record.Slot || record.Slot > Protocol::MaxTextureSlots)
                     break;
-                const bool detailed = record.Slot > Protocol::StandardTextureSlots;
                 const uint32_t index = record.Slot - 1;
-                const uint32_t tierIndex = detailed ? index - Protocol::StandardTextureSlots : index;
-                const uint32_t maxSide = detailed ? Protocol::DetailedTextureSide : Protocol::StandardTextureSide;
-                if (tierIndex >= Protocol::TextureSlots(blasBudgetMiB, detailed) ||
+                using Tier = Protocol::TextureTier;
+                const auto tier = index >= Protocol::TextureBase(Tier::Close) ? Tier::Close :
+                    index >= Protocol::TextureBase(Tier::Detailed) ? Tier::Detailed : Tier::Standard;
+                const uint32_t tierIndex = index - Protocol::TextureBase(tier);
+                const uint32_t maxSide = Protocol::TextureSide(tier);
+                if (tierIndex >= Protocol::TextureSlots(blasBudgetMiB, tier) ||
                     !record.Width || !record.Height || record.Width > maxSide || record.Height > maxSide)
                     break;
                 const uint32_t pixelBytes = record.Width * record.Height * 4;
                 if (pixelBytes > shared->TextureBytes - pixelsOffset)
                     break;
 
-                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) + (detailed
-                    ? standardTexturePoolBytes + tierIndex * Protocol::DetailedTextureSlotBytes
-                    : tierIndex * Protocol::StandardTextureSlotBytes);
+                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) +
+                    Protocol::TexturePoolOffset(blasBudgetMiB, tier) + tierIndex * maxSide * maxSide * 4u;
                 if (!textureSizes[index])
                     ++residentTextures;
                 residentTextureBytes -= textureSizes[index];
@@ -1617,7 +1618,8 @@ namespace DxrScene
                     (instance.Flags & Protocol::InstanceFlags::Building) && !bottom.cutout;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
-                meta.meshSlot = emissive ? instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
+                meta.meshSlot = (emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr)) ?
+                    instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
                 if (instance.Owner && i < shared->DynamicCount)
                 {
                     const TransformKey key{ instance.Id, instance.Owner };

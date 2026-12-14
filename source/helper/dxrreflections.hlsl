@@ -406,6 +406,8 @@ struct HitInfo
     float3 albedo;
     uint slot;
     float specular;
+    float metallic;
+    bool customPbr;
     float roughness;
     bool frontFace;
     bool dynamic;
@@ -524,7 +526,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     }
     // Software opacity micromap for inline queries. 00 is unknown.
     uint2 cell = min(uint2(frac(uv)*8.0),7u);
-    uint packedMap = texturePool.Load(4608u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
+    uint packedMap = texturePool.Load(4736u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
     uint opacityState = (packedMap >> (2u*(cell.x+8u*(cell.y&1u)))) & 3u;
     if (opacityState==1u) return false;
     if (opacityState==2u) return true;
@@ -1234,6 +1236,15 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
         info.roughness = max(info.roughness,0.58);
         info.specular = min(info.specular,0.06);
     }
+    info.customPbr = (surface.x & 16384u) != 0u;
+    if (info.customPbr)
+    {
+        const uint3 codes = uint3(meta.w, meta.w >> 8u, meta.w >> 16u) & 255u;
+        const float3 values = (float3(codes) - 1.0) / 254.0;
+        if (codes.x) info.roughness = max(0.045, values.x);
+        if (codes.y) info.metallic = values.y;
+        if (codes.z) info.specular = values.z;
+    }
     const bool cloth = ((meta.y >> 24) & 8u) || (stamp.w & 1048576u);
     float damp = isVehicle ? surfaceWetness.y : cloth ? surfaceWetness.z : surfaceWetness.x;
     damp *= smoothstep(isVehicle || cloth ? -0.5 : 0.35, 0.95, info.worldNormal.z);
@@ -1268,7 +1279,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
         const float3 delta = previous - world;
         if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
     }
-    info.slot = meta.w;
+    info.slot = info.customPbr ? Hash(meta.x ^ meta.w) : meta.w;
     info.dynamic = info.dynamic || info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
 }
@@ -1698,7 +1709,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
-    const float3 f0 = hit.specular.xxx;
+    const float3 f0 = lerp(hit.specular.xxx, saturate(albedo), hit.metallic);
     const float hitRoughness = hit.roughness;
 
     // Ambient hemisphere matching GTA IV's deferred_lighting (c37 gLightAmbient0)
@@ -1889,7 +1900,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
     const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
     const float3 ibl = environment * fresnel * (1.0 - 0.75 * rough);
-    return max(diffuse * (1.0 - f0) + highlight + ibl, 0.0);
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence)
@@ -2044,8 +2055,12 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     const bool road = (hit.family & 8388608u) != 0u;
     const float3 gridPos = hitPos * (road ? 4.0 : 2.0);
     const uint surfaceSlot = hit.slot ^ (road ? 0x68bc21ebu : 0u);
-    float3 screenLight;
-    if (ScreenLightAt(hitPos, eye, spread, storefront, hit.ticker, screenLight, confidence))
+    float3 screenLight = 0.0;
+    confidence = 0.0;
+    bool onScreen = false;
+    if (!hit.customPbr)
+        onScreen = ScreenLightAt(hitPos, eye, spread, storefront, hit.ticker, screenLight, confidence);
+    if (onScreen)
     {
         if (confidence < 1.0)
             return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), screenLight, confidence);
@@ -2060,7 +2075,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 
     float3 cachedLight = 0.0;
     float cacheBlend = 0.0;
-    if (!storefront && !hit.dynamic && screenCacheWeight > 0.0)
+    if (!hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0)
     {
         // Tetrahedral interpolation is continuous across cell faces with
         // four lookups. Sort the fractional coordinates, breaking ties XYZ.
@@ -3289,6 +3304,7 @@ float3 SceneDiagnostic(uint2 pixel, HitInfo hit, bool solid, bool water, float2 
     if (!hit.diffuseSlot) return float3(1,0,0.6);
     const uint2 size = texturePool.Load2((hit.diffuseSlot - 1u) * 16u + 4u);
     if (!all(size)) return float3(1,0,0);
+    if (max(size.x,size.y) > 128u) return float3(0.0,0.85,1.0);
     return max(size.x,size.y) <= 64u ? float3(1,0.5,0) : float3(0.08,0.7,0.2);
 }
 

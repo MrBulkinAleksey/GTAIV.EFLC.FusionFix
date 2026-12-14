@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 32). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
+Use the ASI and helper from the same package (scene protocol 33). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
 
 ## Experimental full-frame scene view
 
@@ -25,7 +25,7 @@ Press **Ctrl+Shift+F1** to start with depth comparison or advance through the ta
 | 11 | `scene-normals` | World-space shading normals mapped to RGB, including the guide normals on water |
 | 12 | `scene-surface` | Red for roughness, green for four times F0 and blue for dynamic geometry |
 | 13 | `meshes` | One colour per resident triangle buffer offset. Instances share a colour and a reload can change it |
-| 14 | `scene-textures` | Magenta for no diffuse slot, red for an empty slot, amber for a loaded texture up to 64 pixels on its longest side and green for larger textures |
+| 14 | `scene-textures` | Magenta for no diffuse slot, red for an empty slot, amber for 1–64 pixels on the longest side, green for 65–128 and cyan for 129–256 |
 
 Depth comparison allows 5 cm or 0.5% of the camera distance, whichever is larger. Blue marks visible water in all diagnostics except normals. Compare depth with the mesh and texture views before concluding that a model is missing. LOD transitions, alpha cutouts, material differences and the DXR collection radius can also produce mismatches.
 
@@ -89,6 +89,14 @@ Saving uses zones 2–64 and a 0.5 m radius. Multiple fixtures in that radius sh
 Use DXRZONE1 through DXRZONE64 in the plugin INI. A positive Radius activates the sphere centered at X, Y, Z. Equal StartHour and EndHour select all hours. The interval 20 to 6 includes midnight. Model = -1 applies Gain to lights. CutLight optionally filters by a case-insensitive scene/light name when a named cutscene source was matched. A nonnegative Model selects a map model by index. The Family values are documented in the INI. Reserve Editor = 1 for the live editor.
 
 RemoveBake estimates a local illumination factor from four neighbouring diffuse samples. It can flatten intentional broad colour changes. Use it selectively. The same key under DXRMATERIALS takes exact comma-separated texture names at startup.
+
+### Close textures and PBR
+
+Within 14 metres of the collection centre, diffuse and livery textures can use up to 256×256 pixels. Normal and gloss maps can use up to 128×128. The close pool adds 128 slots (32 MiB) at the default BLAS budget. Smaller budgets scale the slot count down. Lower resolution slots can supply the material while the upload budget catches up. The original source image limits the available detail.
+
+Use sections `[DXRPBR1]` through `[DXRPBR64]` in the FusionFix INI. Set `Texture` to the exact base diffuse texture name, ignoring case, and restart. Leave any channel at -1 to keep its existing response. `Roughness` runs from smooth to rough with a minimum of 0.045. `Metallic` blends from dielectric (0) to metal (1), tinting reflections with the base colour and reducing diffuse light. `F0` sets dielectric reflectance at normal incidence from 0 to 1. A typical dielectric uses 0.04.
+
+These settings affect DXR shading on non-emissive surfaces outside storefronts. DXR evaluates these materials with its own lighting even when the hit is visible on screen. Wetness and dirt still apply. The raster image and SSR keep their original materials.
 
 ## Checks for a packaged build
 
