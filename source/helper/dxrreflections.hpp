@@ -886,7 +886,7 @@ namespace DxrReflections
         LightHistory lightHistory;
         NeeCache nee;
         Ripples ripples;
-        static constexpr UINT EventCount = 32; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 36; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         uint64_t events[EventCount]{};
         uint32_t profiles = 0;
@@ -1026,6 +1026,9 @@ namespace DxrReflections
             if (events[27] || events[31])
                 log("DXR environment per frame: %llu eligible, %llu sky skips, %llu facade skips, %llu bounded rays, %llu rejected or unavailable",
                     events[27]/profiles, events[28]/profiles, events[29]/profiles, events[30]/profiles, events[31]/profiles);
+            if (events[33])
+                log("DXR vehicle environment per frame: %llu candidates, %llu bounded sky rays, %llu bounded facade rays",
+                    events[33]/profiles, events[34]/profiles, events[35]/profiles);
             if (events[16])
                 log("DXR light history per frame: %llu candidates, %llu unmatched, %llu merged (%llu after reordering)",
                     events[16]/profiles, events[17]/profiles, events[18]/profiles, events[19]/profiles);
@@ -1033,8 +1036,9 @@ namespace DxrReflections
                 log("DXR GI per frame: %llu fresh paths, %llu history candidates, %llu reused after visibility",
                     events[24]/profiles, events[25]/profiles, events[26]/profiles);
             if (events[20] || events[22])
-                log("DXR sign sampling per frame: %llu triangle rays (%llu lit), %llu bounds rays (%llu lit)",
-                    events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles);
+                log("DXR sign sampling per frame: %llu triangle rays (%llu lit), %llu bounds rays (%llu lit), %llu visibility queries, %llu avoided",
+                    events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles,
+                    events[32]/profiles, (events[20] + events[22] - events[32])/profiles);
             if (events[11])
                 log("DXR water per frame: %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
                     events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);

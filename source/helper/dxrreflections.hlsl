@@ -209,7 +209,7 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // triangle rays, lit triangle proposals, bounds rays and lit bounds proposals.
 // Fresh GI paths, compatible candidates and verified reuse.
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
-#define WORK_LIST_HEADER 32
+#define WORK_LIST_HEADER 36
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -551,10 +551,28 @@ float3 VehicleLampVertex(uint rgba, uint base)
     return UnpackRgba8(rgba).rgb * dimmers[base + (channel >> 2u)][channel & 3u];
 }
 
+// Distance-only queries retain alpha testing. Neither AO nor emissive occlusion
+// needs material maps, geometric normals or previous transforms after the hit.
+bool TraceDistance(RayDesc ray, out float distanceHit)
+{
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection()))
+            q.CommitNonOpaqueTriangleHit();
+    }
+    distanceHit = -1.0;
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    distanceHit = q.CommittedRayT();
+    return true;
+}
+
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit, bool lighting, uint vehicleOwner = 0u)
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out bool animatedHit, bool lighting, uint vehicleOwner = 0u, bool guided = false)
 {
     animatedHit = false;
     firstDistance = -1.0;
@@ -574,12 +592,17 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
+        const float t = query.CandidateTriangleRayT();
+        if (count == 4u)
+        {
+            if (t >= depths[3]) continue;
+        }
         const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
         if (meta.z == 0u || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
             continue;
         const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
         const bool vehicleLamp = (family & 8192u) != 0u;
-        if (query.CandidateTriangleRayT() > solidDistance + 0.03 &&
+        if (t > solidDistance + 0.03 &&
             (!vehicleLamp || !vehicleOwner ||
              instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != vehicleOwner)) continue;
         const uint materialFlags = meta.y >> 24;
@@ -632,11 +655,6 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const float alpha = unscaled ? 1.0 : texel.a * vertex.a;
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
-        const float t = query.CandidateTriangleRayT();
-        if (count == 4u)
-        {
-            if (t >= depths[3]) continue;
-        }
         uint insert = min(count, 3u);
         [loop]
         while (insert > 0u)
@@ -661,16 +679,30 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         layers[insert] = float4(emitted, additive ? 1.0 : 1.0 - saturate(alpha));
         count = min(count + 1u, 4u);
     }
+    // A guided ray has no use for a world hit unless it found emission.
+    // The four nearest layers are sorted, so a blocker can only remove a
+    // suffix. Keep the same housing tolerance as the distance-first path.
+    if (count == 0u) return float4(0.0, 0.0, 0.0, 1.0);
+    float visibleEnd = ray.TMax;
+    if (guided)
+    {
+        ray.TMax = depths[count - 1u];
+        float blocker;
+        CountEvent(32);
+        if (TraceDistance(ray, blocker)) visibleEnd = blocker + 0.03;
+        if (depths[0] > visibleEnd) return float4(0.0, 0.0, 0.0, 1.0);
+    }
     float3 sum = 0.0;
     float transmission = 1.0;
     [unroll]
     for (uint i = 0u; i < 4u; ++i)
     {
         if (i >= count) break;
+        if (guided && depths[i] > visibleEnd) break;
         sum += transmission * layers[i].rgb;
         transmission *= layers[i].a;
     }
-    if (count > 0u) firstDistance = depths[0];
+    firstDistance = depths[0];
     return float4(sum, transmission);
 }
 
@@ -835,24 +867,6 @@ float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 directi
     const float lenSq = dot(normal, normal);
     normal = lenSq > 1e-8 ? normal * rsqrt(lenSq) : -direction;
     return dot(normal, direction) > 0.0 ? -normal : normal;
-}
-
-// Distance-only queries retain alpha testing. Neither AO nor emissive occlusion
-// needs material maps, geometric normals or previous transforms after the hit.
-bool TraceDistance(RayDesc ray, out float distanceHit)
-{
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
-    while (q.Proceed())
-    {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection()))
-            q.CommitNonOpaqueTriangleHit();
-    }
-    distanceHit = -1.0;
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    distanceHit = q.CommittedRayT();
-    return true;
 }
 
 float3 ApplyDecal(RayDesc ray, float depth, float3 base)
@@ -1431,10 +1445,9 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     float nl = dot(n,ray.Direction);
     if (nl <= 0.0) return 0.0;
     CountEvent(22);
-    float t, blocker;
-    bool solid = TraceDistance(ray, blocker);
+    float t;
     bool animated;
-    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t, animated, true).rgb;
+    float3 emitted = TraceEmissive(ray, ray.TMax, t, animated, true, 0u, true).rgb;
     if (t < 0.0) return 0.0;
     if (any(emitted > 0.0)) CountEvent(23);
     float c = saturate(dot(ray.Direction,axis));
@@ -1529,10 +1542,9 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     ray.TMin = 0.035;
     ray.TMax = 16.0;
     CountEvent(20);
-    float t, blocker;
-    bool solid = TraceDistance(ray, blocker);
+    float t;
     bool animated;
-    float3 emitted = TraceEmissive(ray, solid ? blocker : ray.TMax, t, animated, true).rgb;
+    float3 emitted = TraceEmissive(ray, ray.TMax, t, animated, true, 0u, true).rgb;
     if (t < 0.0 || !any(emitted > 0.0)) return 0.0;
     CountEvent(21);
     float density = NeePdf(ids, weights, origin, ray.Direction);
@@ -2217,9 +2229,11 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     color = 0.0;
     checkForeground = false;
     if (environmentOrigin.w <= 0.0 || !(flags & FlagHistoryValid) || (debugView && debugView != 6u) ||
-        ray.Direction.z < 0.28 || rough < 0.22 || dot(relativePos, relativePos) > 40.0 * 40.0 ||
+        ray.Direction.z < 0.28 || dot(relativePos, relativePos) > 40.0 * 40.0 ||
         (Hash(pixel.x + pixel.y * renderSize.x) + frame) % 5u == 0u) return false;
-    if ((uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u) return false;
+    const bool vehicle = (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
+    if (!vehicle && rough < 0.22) return false;
+    if (vehicle) CountEvent(33);
     if ((flags & FlagTiles) && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
         (workList[AgeAddress(pixel >> 3u)] & 255u) < 3u) return false;
     const float3 travel = EyePosition() - environmentOrigin.xyz;
@@ -2229,11 +2243,22 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     const float2 at = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
     const float2 motion = at - (float2(pixel) + 0.5);
     if (dot(motion,motion) > 4.0 || any(at < 0.0) || any(at >= float2(renderSize))) return false;
+    if (vehicle)
+    {
+        // A stationary camera does not imply stationary paint. Reject object
+        // motion relative to the camera projection, including disocclusions.
+        const float2 velocity = receiverMotion[pixel];
+        const float2 drift = velocity * float2(renderSize) + previousJitter - jitter - motion;
+        if (!all(isfinite(drift)) || dot(drift, drift) > 0.25 || receiverReactive[pixel] > 0.1) return false;
+    }
     const int2 tap = int2(at);
     const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-    if (old.z <= 0.0 || abs(old.z - prev.w) > max(0.05, 0.01 * prev.w) || dot(UnpackOctNormal(old.xy), normal) < 0.995) return false;
+    if (old.z <= 0.0 || abs(old.z - prev.w) > max(0.05, 0.01 * prev.w) || dot(UnpackOctNormal(old.xy), normal) < (vehicle ? 0.9995 : 0.995)) return false;
 
     const bool sky = old.w == -1.0;
+    // A sharp coat magnifies small errors in a low-resolution facade.
+    // Sky reuse only validates a miss and keeps the native sky unchanged.
+    if (vehicle && !sky && rough < 0.10) return false;
     if (sky ? (ray.Direction.z < 0.45 || ray.TMax < 70.0) : (old.w < 35.0 || old.w >= ray.TMax)) return false;
     // Project the previous world hit from the map's own centre. The difference
     // from the uncorrected direction bounds the parallax error at occlusion edges.
@@ -2263,16 +2288,25 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
         const float3 hit = dir * sampleValue.w - offset;
         remote = dot(hit, ray.Direction);
         const float3 error = hit - ray.Direction * remote;
-        if (remote >= ray.TMax || abs(remote - old.w) > old.w * 0.035 || dot(error,error) > 0.16) return false;
+        if (remote >= ray.TMax || abs(remote - old.w) > old.w * 0.035 || dot(error,error) > (vehicle ? 0.04 : 0.16)) return false;
         const float4 last = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
         const float peak = RadiancePeak(last.rgb);
         // Keep the native HDR colour only where it agrees with the traced
         // lighting. Never bake a second fog or specular response into it.
-        if (!all(isfinite(last)) || last.a < 0.96 || RadiancePeak(abs(sampleValue.rgb - last.rgb)) > 0.025 + 0.28 * peak) return false;
+        if (!all(isfinite(last)) || last.a < 0.96 || RadiancePeak(abs(sampleValue.rgb - last.rgb)) > (vehicle ? 0.012 + 0.15 * peak : 0.025 + 0.28 * peak)) return false;
         // Ease small exposure differences without shifting the hue. Leave
         // black texels black and let the next full ray reset the reference.
         const float gain = clamp((peak + 0.02) / (RadiancePeak(sampleValue.rgb) + 0.02), 0.85, 1.15);
         color = max(0.0, sampleValue.rgb) * lerp(1.0, gain, 0.5);
+    }
+    // Always trace the foreground on a vehicle, even if its own mesh
+    // fell out of the traffic grid. Keep the full segment for emission.
+    if (vehicle)
+    {
+        checkForeground = true;
+        if (sky) CountEvent(34);
+        else CountEvent(35);
+        return true;
     }
     // A nearby dynamic obstruction still needs a real visibility and material
     // query. The height grid is relative to the current eye, not the probe.
