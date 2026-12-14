@@ -336,6 +336,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceWater -O3 -WX -Vn DxrTraceWaterShader -Fh \"../build/dxr_TraceWater.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceLighting -O3 -WX -Vn DxrTraceLightingShader -Fh \"../build/dxr_TraceLighting.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ResolveLighting -O3 -WX -Vn DxrResolveLightingShader -Fh \"../build/dxr_ResolveLighting.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E TraceScene -O3 -WX -Vn DxrTraceSceneShader -Fh \"../build/dxr_TraceScene.h\" \"../source/helper/dxrreflections.hlsl\"",
    }
 
    local gamedir = envdir("GTAIV_DIR")

@@ -2,6 +2,14 @@
 
 Use the ASI and helper from the same package (scene protocol 32). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
 
+## Experimental full-frame scene view
+
+Enable DXR reflections and wait for scene collection. Run `python3 tools/dxr_editor.py view scene` with the debug server connected, or set `RayTracingDebugView = 8` under `[DEBUG]` before launch. The regular image remains visible until the optional pipeline is ready. The helper logs `DXR primary scene view active` when it switches. Run `python3 tools/dxr_editor.py view off` to leave the view. Set the INI value back to 0 for subsequent launches.
+
+One primary ray per render pixel traces the geometry currently in the acceleration structure. The shader uses captured materials, sun and local lighting, shadow rays, emissive surfaces, sprites and glass transmission. Missing geometry shows the sky or objects behind it. The scene radius, streaming budget and available LODs affect coverage.
+
+This view replaces the HDR colour before upscaling. The game still runs its raster passes and supplies depth and motion for temporal reconstruction. The view skips the usual reflection, water and screen lighting passes in the helper. It has no recursive reflections or multi-bounce GI. Expect higher GPU cost and possible noise. Use native resolution to inspect edges where raster depth and traced geometry disagree.
+
 ## Intact fragment props
 
 DXR places each rigid child in the root drawable's bind pose. On Complete Edition, the child at `fragType+0xD4[i]` stores its drawable at `+0x90` and its skeleton index in the word at `+0x0E`. The game reads that word at `0x8DE966` and `0x8DE565` for the matrix and bone tables. The byte at `+0x0C` selects a bit at `0x5F8B3E`. Coinciding values can hide a binding error.

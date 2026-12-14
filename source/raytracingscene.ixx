@@ -4788,7 +4788,7 @@ namespace
             std::lock_guard lock(blastMutex);
             std::memcpy(out.Fx.Blasts,blastEvents,sizeof(blastEvents));
         }
-        out.Fx.Debug = debugView.load();
+        out.Fx.Debug = currentFrame.Fx.Debug;
         {
             std::lock_guard lock(editorMutex);
             static uint32_t serial = 0;
@@ -5340,7 +5340,7 @@ namespace
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
-                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, 7));
+                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::SceneView)));
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);
@@ -5648,7 +5648,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
 // Session-only lights, edited through the existing localhost debug server.
 export void SetRayView(uint32_t mode)
 {
-    if (mode > 7) throw std::runtime_error("invalid DXR view");
+    if (mode > RayTracingSceneProtocol::SceneView) throw std::runtime_error("invalid DXR view");
     debugView = mode;
 }
 

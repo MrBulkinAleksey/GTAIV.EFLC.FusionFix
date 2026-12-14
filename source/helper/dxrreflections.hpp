@@ -30,6 +30,7 @@
 #include "dxr_TraceWater.h"
 #include "dxr_TraceLighting.h"
 #include "dxr_ResolveLighting.h"
+#include "dxr_TraceScene.h"
 
 namespace DxrReflections
 {
@@ -121,6 +122,7 @@ namespace DxrReflections
 
         bool ReflectionWritten() const { return wroteMotion || clearedReflection; }
         bool MotionReady() const { return wroteMotion; }
+        bool SceneViewActive() const { return drewScene; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
         bool Failed() const { return failed; }
 
@@ -159,6 +161,8 @@ namespace DxrReflections
             waterTilesFailed = waterDetected = false;
             std::fill_n(waterProbeReady, FrameSlots, false);
             psoResolve.Reset();
+            psoScene.Reset();
+            sceneViewFailed = drewScene = false;
             lightingFailed = false;
             rootSig.Reset();
             srvUavHeap.Reset();
@@ -187,7 +191,7 @@ namespace DxrReflections
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
         {
-            wroteMotion = clearedReflection = false;
+            wroteMotion = clearedReflection = drewScene = false;
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
                 return false;
             const auto* frame = scene.Frame();
@@ -228,9 +232,28 @@ namespace DxrReflections
                     texHeight = capacity.Height;
                     CreateTileBuffers(texWidth, texHeight);
                 }
+                // Keep the normal path alive until the optional primary-ray PSO is ready.
+                bool sceneView = false;
+                if (frame->Fx.Debug == Protocol::SceneView && !sceneViewFailed)
+                {
+                    try
+                    {
+                        if (Pipeline(psoScene, log, "TraceScene", DxrTraceSceneShader))
+                        {
+                            if (!nativeOutput && !litComposite)
+                                litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                            sceneView = true;
+                        }
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        sceneViewFailed = true;
+                        log("DXR scene view unavailable: %s", ex.what());
+                    }
+                }
                 // Lighting-only sessions need none of the six full-size reflection UAVs.
                 // Keep allocated targets alive across toggles for in-flight descriptor slices.
-                const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
+                const bool reflections = !sceneView && (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
                 if (reflections && !reflectionGuide)
                 {
                     const auto start = GetTickCount64();
@@ -251,7 +274,7 @@ namespace DxrReflections
                 ReadCounters(log);
                 ReadTimings(log);
 
-                if (glass && !psoGlass && !glassFailed)
+                if (!sceneView && glass && !psoGlass && !glassFailed)
                 {
                     try
                     {
@@ -263,7 +286,7 @@ namespace DxrReflections
                         log("DXR storefront reflections disabled: %s", ex.what());
                     }
                 }
-                if (glass && psoGlass && !glassHitDistance && !glassFailed)
+                if (!sceneView && glass && psoGlass && !glassHitDistance && !glassFailed)
                 {
                     try
                     {
@@ -275,9 +298,9 @@ namespace DxrReflections
                         log("DXR glass history allocation failed: %s",e.what());
                     }
                 }
-                const bool traceGlass = glass && psoGlass && glassHitDistance;
+                const bool traceGlass = !sceneView && glass && psoGlass && glassHitDistance;
                 namespace F = Protocol::ReflectionFlags;
-                bool traceWater = water && frame->Water && !waterFailed && !lightingFailed;
+                bool traceWater = !sceneView && water && frame->Water && !waterFailed && !lightingFailed;
                 bool waterTiles = traceWater && workList && !waterTilesFailed;
                 if (waterTiles)
                 {
@@ -296,7 +319,7 @@ namespace DxrReflections
                 // During discovery the classifier only reads the guide. Never
                 // wait for its result or allocate history for an empty mask.
                 const bool detectWater = waterTiles && counters && !waterDetected && !psoWater;
-                bool lighting = !lightingFailed && ((traceWater && !detectWater) || (frame->Flags & F::Lighting));
+                bool lighting = !sceneView && !lightingFailed && ((traceWater && !detectWater) || (frame->Flags & F::Lighting));
                 const bool wantsSurface = (frame->Flags & (F::Lighting & ~F::Fog)) != 0;
                 if (lighting)
                 {
@@ -452,6 +475,11 @@ namespace DxrReflections
                 cb.farClip = frame->FarClip;
                 cb.flags = frame->Flags;
                 if (!lighting) cb.flags &= ~(F::Lighting | F::Reservoirs);
+                if (sceneView)
+                {
+                    cb.flags &= ~(F::Profile | F::HistoryValid);
+                    cb.flags |= frame->Flags & F::Emissive;
+                }
                 // Keep individual optional passes independent on low-memory devices.
                 auto prepare = [&](uint32_t flag, auto create)
                 {
@@ -726,7 +754,11 @@ namespace DxrReflections
 
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
-                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset, &frame->Fx, sizeof(frame->Fx));
+                auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
+                std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
+                // Scene view selects a pipeline, not a reflection material override.
+                if (frame->Fx.Debug == Protocol::SceneView)
+                    std::memset(effects + offsetof(Protocol::Effects, Debug), 0, sizeof(frame->Fx.Debug));
                 if (cb.waterFlags)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
@@ -782,6 +814,11 @@ namespace DxrReflections
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput);
 
                 if (glass && !traceGlass) ClearOutput(cmd, glass, 7);
+                if (sceneView && (frame->Flags & F::Reflections))
+                {
+                    ClearOutput(cmd, output, 0);
+                    clearedReflection = true;
+                }
                 cmd->SetComputeRootSignature(rootSig.Get());
                 const auto address = constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride;
                 cmd->SetComputeRootConstantBufferView(0, address);
@@ -792,6 +829,21 @@ namespace DxrReflections
 
                 const UINT gx = (width + 7) / 8;
                 const UINT gy = (height + 7) / 8;
+
+                if (sceneView)
+                {
+                    UavBarrier(cmd, nullptr);
+                    cmd->SetPipelineState(psoScene.Get());
+                    cmd->Dispatch(gx, gy, 1);
+                    litColor = nativeOutput ? nativeOutput : litComposite.Get();
+                    if (!nativeOutput) TransitionLighting(cmd, litColor, true);
+                    InvalidateHistory();
+                    lastGi = false;
+                    lastWater = 0;
+                    sceneEpoch = frame->SceneEpoch;
+                    drewScene = true;
+                    return glass != nullptr;
+                }
 
                 const UINT qBase = slot * TimestampsPerFrame;
                 if (queryHeap)
@@ -1030,7 +1082,8 @@ namespace DxrReflections
         unsigned budgetSamples = 0;
         float pressure = 0, target = 0;
         bool lastPressure = false;
-        ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve;
+        ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve, psoScene;
+        bool sceneViewFailed = false, drewScene = false;
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;

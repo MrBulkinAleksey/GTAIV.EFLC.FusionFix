@@ -2406,6 +2406,7 @@ public:
             rtInput.NearClip = CurrentCamera.Near;
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
+            rtInput.Fx.Debug = Upscaler::RayReflectionView.load();
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
             rtInput.TargetMs = RenderScale::RayTargetMs((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Budget) != 0);
             rtInput.EffectPressure = RenderScale::EffectPressure();
@@ -2467,7 +2468,8 @@ public:
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
             frame.CopyReflections = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Reflections) != 0;
-            frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || rtInput.Water;
+            frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || rtInput.Water ||
+                rtInput.Fx.Debug == RayTracingSceneProtocol::SceneView;
             frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
             frame.RtEnvironment = rtTargets.Environment;

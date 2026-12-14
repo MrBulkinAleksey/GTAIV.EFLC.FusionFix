@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from frame_capture_watch import call
 
-VIEWS = ("off", "albedo", "normals", "surface", "textures", "families", "sources", "lenses")
+VIEWS = ("off", "albedo", "normals", "surface", "textures", "families", "sources", "lenses", "scene")
 SHAPES = ("off", "rect", "disk", "tube")
 
 

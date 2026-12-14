@@ -1269,12 +1269,12 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
 
 // Thin panes have their own TLAS mask. Multiplicative absorption is independent
 // of candidate order. A pane behind the first opaque surface cannot colour it.
-float3 PaneTransmission(RayDesc ray, float limit)
+float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
 {
     ray.TMax = min(ray.TMax, limit);
     if (ray.TMax <= ray.TMin) return 1.0;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 8u, ray);
+    q.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
     uint layers = 0;
     while (q.Proceed())
@@ -2012,20 +2012,27 @@ bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float i
     return false;
 }
 
+bool ShadeTicker(HitInfo hit, float3 hitPos, float3 viewDir, out float3 colour)
+{
+    colour = 0.0;
+    if ((!hit.ticker && !hit.staticBuilding) || !tickerInfo.x) return false;
+    float intensity;
+    if (!TickerAt(hitPos, viewDir, hit.ticker, hit.worldNormal, intensity)) return false;
+    colour = hit.albedo * ambientColor * ambientScale + float3(8.38, 4.21, 0.0) * intensity;
+    return true;
+}
+
 float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence, float screenCacheWeight = 1.0)
 {
 #ifndef DXR_COMPACT_TRACE
+    float3 tickerColour;
     [branch]
-    if ((hit.ticker || hit.staticBuilding) && tickerInfo.x != 0u)
+    if (ShadeTicker(hit, hitPos, viewDir, tickerColour))
     {
-        float intensity;
-        if (TickerAt(hitPos, viewDir, hit.ticker, hit.worldNormal, intensity))
-        {
-            hit.dynamic = true;
-            hit.ticker = true;
-            confidence = 1.0;
-            return hit.albedo * ambientColor * ambientScale + float3(8.38, 4.21, 0.0) * intensity;
-        }
+        hit.dynamic = true;
+        hit.ticker = true;
+        confidence = 1.0;
+        return tickerColour;
     }
 #endif
     const bool road = (hit.family & 8388608u) != 0u;
@@ -3237,6 +3244,50 @@ RWTexture2D<float4> previousLighting : register(u13);
 RWTexture2D<float4> lightingSurface : register(u14);
 RWTexture2D<float4> previousSurface : register(u15);
 static const uint FlagLightingHistory = 1u << 27;
+
+// Inspect the resident TLAS from the camera. Never borrow raster colour,
+// depth, reflection history or environment maps to hide missing geometry.
+[numthreads(8, 8, 1)]
+void TraceScene(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= renderSize)) return;
+    bool valid;
+    const float3 nearPoint = UnprojectRelative(float2(id.xy) + 0.5, 0.0, valid);
+    RayDesc ray;
+    ray.Origin = EyePosition();
+    ray.TMin = length(nearPoint);
+    if (!valid || ray.TMin <= 1e-5)
+    {
+        litComposite[id.xy] = float4(0,0,0,1);
+        return;
+    }
+    ray.Direction = nearPoint / ray.TMin;
+    ray.TMax = max(ray.TMin + 1.0, farClip * ray.TMin / max(nearClip, 1e-5));
+
+    HitInfo hit;
+    const bool solid = TraceMaterial(ray, RAY_FLAG_NONE, false, hit);
+    const float distanceToSurface = solid ? hit.t : ray.TMax;
+    float3 colour = SkyRadiance(ray.Direction);
+    if (solid)
+    {
+        const float3 position = ray.Origin + ray.Direction * hit.t;
+        if (!ShadeTicker(hit, position, -ray.Direction, colour))
+            colour = RebuiltLight(hit, position, -ray.Direction, false);
+    }
+    float t;
+    uint tag;
+    const float4 emission = ReflectionEmission(ray, distanceToSurface, t, tag, hit.vehicleOwner);
+    const uint glassMask = 8u | StorefrontMask;
+    const float3 through = PaneTransmission(ray, distanceToSurface, glassMask);
+    colour *= through * emission.a;
+    if (t >= 0.0)
+    {
+        float3 transmission = through;
+        if (t < distanceToSurface) transmission = PaneTransmission(ray, t, glassMask);
+        colour += emission.rgb * transmission;
+    }
+    litComposite[id.xy] = float4(all(isfinite(colour)) ? clamp(colour, 0.0, 65504.0) : 0.0, 1.0);
+}
 
 // Motion is previous minus current UV without jitter. The camera transform
 // remains the depth reference and a fallback for invalid object vectors.

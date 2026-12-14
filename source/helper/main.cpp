@@ -1939,6 +1939,7 @@ namespace
         UpscaleInputs inputs;
         std::unique_ptr<DxrScene::Scene> rayTracingScene;
         DxrReflections::Pass<Device::Frames> rayTracingReflections;
+        bool previousSceneView = false;
         bool rayTracingFailed = false;
         DLSS dlss;
         FSR fsr;
@@ -2373,6 +2374,15 @@ namespace
                 if (glass)
                     device.Transition(cmd, false, { T::RtGlassReflection });
                 device.Transition(cmd, false, { T::RtNormal, T::RtReflection, T::RtSsr });
+            }
+            // The optional PSO can become ready several frames after the
+            // request. Reset on the actual colour switch in both directions.
+            const bool sceneView = runRtReflections && rayTracingReflections.SceneViewActive();
+            if (sceneView != previousSceneView)
+            {
+                frame.reset = true;
+                previousSceneView = sceneView;
+                Log("DXR primary scene view %s", sceneView ? "active" : "off");
             }
             if (inputs.Available())
             {
