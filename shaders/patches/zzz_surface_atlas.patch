@@ -250,14 +250,22 @@ diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm b/win32_30_nv8/
 +    dcl_2d s13 // FusionFix surface atlas slice
      texld r0, v0, s0
      // --- FusionFix bicubic: where a texel covers more than a pixel, the diffuse texture is
-@@ -316,5 +319,5 @@
+@@ -302,4 +305,7 @@
+     texld r3, v0, s2
+     mul r2.x, r3.w, c66.x
++    // Preserve the original material's packed specular variation for the atlas.
++    add r19.xyz, -r3, c187.z
++    dp3 r19.z, r19, c73
+     dp3 r2.w, r3, c73
+     mul r2.w, r2.w, c72.x
+@@ -316,5 +322,5 @@
        min r28.x, r28.x, c193.y
      endif
 -    mul oC1.xyz, r1.yzww, c0.z
 +    mul r23.xyz, r1.yzww, c0.z
      mul r30.w, r2.w, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
      mov r31.x, r30.w
-@@ -341,4 +344,29 @@
+@@ -341,4 +347,30 @@
      add r20.x, -c152.w, r1.x
      cmp oC2.w, r20.x, c1.z, -c1.y
 +    // Keep the original encoded normal for unclassified draws.
@@ -270,6 +278,7 @@ diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm b/win32_30_nv8/
 +      add r24, r24, -c187.z
 +      mov r22.w, c147.x
 +      mad_sat r25.w, v9.w, c149.w, r22.w
++      mad r24.z, r19.z, c187.z, r24.z
 +      mul r24, r24, r25.w
 +      add r25.z, r24.x, -r24.y
 +      mov r25.xy, r24
@@ -287,7 +296,7 @@ diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm b/win32_30_nv8/
 +    mov oC1.xyz, r23
      // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
      cmp r26.xy, c151, c151, r31
-@@ -347,4 +375,5 @@
+@@ -347,4 +379,5 @@
      add r26.z, r26.z, -r26.x
      mad r26.x, c151.z, r26.z, r26.x
 +    mad r26.y, r24.z, c149.z, r26.y
@@ -309,14 +318,22 @@ diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm b/win32_30_nv8/
 +    dcl_2d s13 // FusionFix surface atlas slice
      texld r0, v0, s1
      add r0.z, -r0.w, c2.w
-@@ -306,5 +309,5 @@
+@@ -291,4 +294,7 @@
+     texld r2, v0, s2
+     mul r2.w, r2.w, c66.x
++    // Preserve the original material's packed specular variation for the atlas.
++    add r19.xyz, -r2, c187.z
++    dp3 r19.z, r19, c73
+     dp3 r2.x, r2, c73
+     mul r2.x, r2.x, c72.x
+@@ -306,5 +312,5 @@
        min r28.x, r28.x, c193.y
      endif
 -    mul oC1.xyz, r0, c0.z
 +    mul r23.xyz, r0, c0.z
      mul r30.w, r2.x, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
      mov r31.x, r30.w
-@@ -331,4 +334,29 @@
+@@ -331,4 +337,30 @@
      mov oC2.w, r0.x
      mov r0.xw, c2
 +    // Keep the original encoded normal for unclassified draws.
@@ -329,6 +346,7 @@ diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm b/win32_30_nv8/
 +      add r24, r24, -c187.z
 +      mov r22.w, c147.x
 +      mad_sat r25.w, v9.w, c149.w, r22.w
++      mad r24.z, r19.z, c187.z, r24.z
 +      mul r24, r24, r25.w
 +      add r25.z, r24.x, -r24.y
 +      mov r25.xy, r24
@@ -346,7 +364,7 @@ diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm b/win32_30_nv8/
 +    mov oC1.xyz, r23
      // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
      cmp r26.xy, c151, c151, r31
-@@ -337,4 +365,5 @@
+@@ -337,4 +369,5 @@
      add r26.z, r26.z, -r26.x
      mad r26.x, c151.z, r26.z, r26.x
 +    mad r26.y, r24.z, c149.z, r26.y
@@ -368,14 +386,20 @@ diff --git a/win32_30_nv8/gta_spec/gta_specPS3.asm b/win32_30_nv8/gta_spec/gta_s
 +    dcl_2d s13 // FusionFix surface atlas slice
      // --- FusionFix ground surfaces (b15, texturequality.ixx): parallax occlusion mapping on natural ground facing up
      // --- with no normal map, the texture's brightness against its average as the height: the view ray is marched
-@@ -490,5 +493,5 @@
+@@ -487,8 +490,11 @@
+     texld r3, r23, s1
+     mul r2.x, r3.w, c66.x
++    // Preserve the original material's packed specular variation for the atlas.
++    add r19.xyz, -r3, c187.z
++    dp3 r19.z, r19, c73
+     dp3 r2.w, r3, c73
      mul r2.w, r2.w, c72.x
      mad r1.yzw, r1, r0.w, -c0.y
 -    mul oC1.xyz, r1.yzww, c1.x
 +    mul r23.xyz, r1.yzww, c1.x
      mul r31.x, r2.w, c1.x
      mul r0.w, r2.x, c1.y
-@@ -502,4 +505,29 @@
+@@ -502,4 +508,30 @@
      add r20.x, -c152.w, r1.x
      cmp oC2.w, r20.x, c0.z, -c0.y
 +    // Keep the original encoded normal for unclassified draws.
@@ -388,6 +412,7 @@ diff --git a/win32_30_nv8/gta_spec/gta_specPS3.asm b/win32_30_nv8/gta_spec/gta_s
 +      add r24, r24, -c187.z
 +      mov r22.w, c147.x
 +      mad_sat r25.w, v9.w, c149.w, r22.w
++      mad r24.z, r19.z, c187.z, r24.z
 +      mul r24, r24, r25.w
 +      add r25.z, r24.x, -r24.y
 +      mov r25.xy, r24
@@ -405,7 +430,7 @@ diff --git a/win32_30_nv8/gta_spec/gta_specPS3.asm b/win32_30_nv8/gta_spec/gta_s
 +    mov oC1.xyz, r23
      // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
      cmp r29.xy, c151, c151, r31
-@@ -508,4 +536,5 @@
+@@ -508,4 +540,5 @@
      add r29.z, r29.z, -r29.x
      mad r29.x, c151.z, r29.z, r29.x
 +    mad r29.y, r24.z, c149.z, r29.y
@@ -427,14 +452,21 @@ diff --git a/win32_30_nv8/gta_spec/gta_specPS4.asm b/win32_30_nv8/gta_spec/gta_s
 +    dcl_2d s13 // FusionFix surface atlas slice
      // --- FusionFix ground surfaces (b15, texturequality.ixx): parallax occlusion mapping on natural ground facing up
      // --- with no normal map, the texture's brightness against its average as the height: the view ray is marched
-@@ -481,5 +484,5 @@
+@@ -477,9 +480,12 @@
+     texld r2, r23, s1
+     mul r2.w, r2.w, c66.x
++    // Preserve the original material's packed specular variation for the atlas.
++    add r19.xyz, -r2, c187.z
++    dp3 r19.z, r19, c73
+     dp3 r2.x, r2, c73
+     mul r2.x, r2.x, c72.x
      mul r0.w, r0.w, v2.w
      mad r1.xyz, r1, r1.w, -c0.y
 -    mul oC1.xyz, r1, c2.x
 +    mul r23.xyz, r1, c2.x
      mul r31.x, r2.x, c2.x
      mul r1.x, r2.w, c2.y
-@@ -493,4 +496,29 @@
+@@ -493,4 +499,30 @@
      mov oC2.w, r0.w
      mov r0.yz, c0
 +    // Keep the original encoded normal for unclassified draws.
@@ -447,6 +479,7 @@ diff --git a/win32_30_nv8/gta_spec/gta_specPS4.asm b/win32_30_nv8/gta_spec/gta_s
 +      add r24, r24, -c187.z
 +      mov r22.w, c147.x
 +      mad_sat r25.w, v9.w, c149.w, r22.w
++      mad r24.z, r19.z, c187.z, r24.z
 +      mul r24, r24, r25.w
 +      add r25.z, r24.x, -r24.y
 +      mov r25.xy, r24
@@ -464,7 +497,7 @@ diff --git a/win32_30_nv8/gta_spec/gta_specPS4.asm b/win32_30_nv8/gta_spec/gta_s
 +    mov oC1.xyz, r23
      // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
      cmp r29.xy, c151, c151, r31
-@@ -499,4 +527,5 @@
+@@ -499,4 +531,5 @@
      add r29.z, r29.z, -r29.x
      mad r29.x, c151.z, r29.z, r29.x
 +    mad r29.y, r24.z, c149.z, r29.y

@@ -17,6 +17,7 @@ module;
 #include <numeric>
 #include <raytracing_scene_protocol.hpp>
 #include <surface_atlas.hpp>
+#include <surface_catalog.hpp>
 #include <string>
 #include <stdexcept>
 #include <tuple>
@@ -1519,17 +1520,9 @@ namespace
         {
             const auto has = [&](const char* key) { return name.find(key) != std::string::npos; };
             if (has("marking") || has("sign") || has("decal") || has("drain") || has("glass")) return rule;
-            // Alderney uses numbered base textures. Drains, potholes and
-            // lane decals share the same prefixes on the very same drawable.
-            if (name == "nj01_road1" || name == "nj01_road3crossing" || name == "nj01_road4cobblemixr") id = 1;
-            else if (name == "nj01_sidewalk1" || name == "nj01_sidewalk1_corner" ||
-                name == "nj01_sidewalk1_variation" || name == "nj01_sidewalk1_variation2" ||
-                name == "nj01_sidewalk4_variation4" || name == "nj01_kerb1" || name == "swnjkerb01") id = 2;
-            else if (name == "swnjdirt3") id = 3;
-            else if (name == "nj01_paversred2") id = 4;
-            else if (has("concrete") || has("concroad")) id = 2;
+            if (has("concrete") || has("concroad")) id = 2;
             else if (has("asphalt") || has("tarmac") || has("roadsmooth") || has("lane_road")) id = 1;
-            else if (has("soil") || has("brownmud") || has("dirt_dry") || has("mud_soft") || has("dirtroad")) id = 3;
+            else if (name == "soil" || name.starts_with("soil_") || has("_soil") || has("brownmud") || has("dirt_dry") || has("mud_soft") || has("dirtroad")) id = 3;
             else if (has("brick")) id = 4;
         }
         if (!id || !AtlasShader(shader)) return rule;
@@ -1569,6 +1562,11 @@ namespace
                 start = end+1;
             }
         };
+        // Seed the existing lookup once. Explicit INI lists below replace
+        // the defaults, including exclusions and individual PBR profiles.
+        if (atlasMode)
+            for (const auto& entry : SurfaceAtlas::Catalog)
+                materialRules[std::string(entry.name)].slice = entry.slice;
         read("AtlasAsphalt",0,0,1);
         read("AtlasConcrete",0,0,2);
         read("AtlasSoil",0,0,3);
@@ -1604,6 +1602,27 @@ namespace
             rule.flags |= S::Pbr;
             rule.pbr = packed;
         }
+    }
+
+    // gta_spec and gta_normal_spec select one packed intensity channel
+    // with c73. A shared diffuse name alone cannot identify that channel.
+    unsigned AtlasSpecChannel(uintptr_t shader)
+    {
+        const auto hashes = Read<uintptr_t>(shader + 0x34);
+        const auto params = Read<uintptr_t>(shader + 0x14);
+        const auto count = Read<uint8_t>(shader + 0x1c);
+        if (!hashes || !params || count > 32) return 0;
+        for (unsigned j = 0; j < count; ++j)
+        {
+            if (Read<uint32_t>(hashes + j * 4) != 0xff11711du) continue; // specMapIntMask
+            float mask[3]{};
+            if (!Copy(mask, Read<uintptr_t>(params + j * 4), sizeof(mask))) return 0;
+            for (unsigned i = 0; i < 3; ++i)
+                if (mask[i] == 1.f && mask[(i+1)%3] == 0.f && mask[(i+2)%3] == 0.f)
+                    return i + 1;
+            return 0;
+        }
+        return 0;
     }
 
     void SurfaceProperties(uintptr_t shader, Mesh& mesh)
@@ -1651,6 +1670,10 @@ namespace
         const auto rule = MaterialRule(mesh.grcTexture, shader);
         mesh.surface |= rule.flags;
         mesh.pbr = rule.pbr;
+        // DXR only. Bits 24..26 hold the profile, 27..28 the channel
+        // (0 absent, 1..3 RGB), and 31 the inspection switch.
+        if (mesh.specTexture && (mesh.pbr >> 24))
+            mesh.pbr |= AtlasSpecChannel(shader) << 27;
         if (rule.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
             mesh.materialFlags = rule.family;
     }
@@ -6406,14 +6429,18 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             if (!(std::abs(m[i][3] - position[i]) <= 0.05f)) return false;
         return true;
     };
-    uint32_t lensChannels = 0, atlasSlices = 0;
+    uint32_t lensChannels = 0, atlasSlices = 0, atlasChannels = 0;
     for (size_t i = 0; i < scene.Size(); ++i)
     {
         const auto& inst = scene.At(i);
         if (inst.modelIndex != model || !nearOrigin(inst.objectToWorld)) continue;
         meshes.insert(inst.mesh->id);
-        const auto slice = (inst.mesh->pbr >> 24) & 127u;
-        if (slice && slice <= SurfaceAtlas::Count) atlasSlices |= 1u << (slice-1);
+        const auto slice = (inst.mesh->pbr >> 24) & 7u;
+        if (slice && slice <= SurfaceAtlas::Count)
+        {
+            atlasSlices |= 1u << (slice-1);
+            atlasChannels |= 1u << ((inst.mesh->pbr >> 27) & 3u);
+        }
         if (inst.dynamicMeshId) meshes.insert(inst.dynamicMeshId);
         if (inst.mesh->materialFlags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp)
             for (const auto color : inst.mesh->colors)
@@ -6508,6 +6535,9 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     if (atlasSlices & 2u) families += " atlas-concrete";
     if (atlasSlices & 4u) families += " atlas-soil";
     if (atlasSlices & 8u) families += " atlas-brick";
+    if (atlasChannels & 2u) families += " atlas-spec-R";
+    if (atlasChannels & 4u) families += " atlas-spec-G";
+    if (atlasChannels & 8u) families += " atlas-spec-B";
     if (lampRow && lampRow <= std::size(packet.Frame.Fx.Dimmers))
     {
         const auto& values = packet.Frame.Fx.Dimmers[lampRow - 1];

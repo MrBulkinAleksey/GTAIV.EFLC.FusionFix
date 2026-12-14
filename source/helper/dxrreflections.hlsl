@@ -1100,7 +1100,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     const uint address = instanceId * MetaStride;
     const uint4 stamp = instanceMeta.Load4(address + 80u);
     const uint4 surface = instanceMeta.Load4(address + 96u);
-    const uint profile = (surface.x & 16384u) ? ((meta.w >> 24u) & 127u) : 0u;
+    const uint profile = (surface.x & 16384u) ? ((meta.w >> 24u) & 7u) : 0u;
     float4 detail = 0.0;
     float dirtMask = -1.0;
     const uint triIndex = meta.x + primitiveId;
@@ -1145,15 +1145,24 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
                 info.worldNormal = normalize(n * max(0.35, sqrt(saturate(1.0 - dot(xy, xy)))) + (t * xy.x + b * xy.y) * 0.65);
             }
         }
+        float specVariation = 0.0;
         if (!coarse && specSlot)
         {
-            const float2 spec = SampleTexturePool(specSlot, uv).rg;
+            const float3 spec = SampleTexturePool(specSlot, uv);
+            const uint channel = (meta.w >> 27u) & 3u;
+            if (profile && channel)
+            {
+                const float intensity = channel == 1u ? spec.r : channel == 2u ? spec.g : spec.b;
+                specVariation = (0.5 - intensity) * 0.5;
+            }
             info.specular = lerp(0.015, 0.15, spec.r);
             info.roughness = lerp(0.75, 0.18, spec.g);
         }
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {
-            detail = SurfaceDetail(profile, uv, info.t) * saturate((28.0-info.t)/16.0);
+            detail = SurfaceDetail(profile, uv, info.t);
+            detail.z += specVariation;
+            detail *= saturate((28.0-info.t)/16.0);
             info.worldNormal = normalize(info.worldNormal + 0.24 * float3(detail.xy, detail.x-detail.y));
         }
         float3 tex = SampleTexturePool(diffuseSlot, uv);
