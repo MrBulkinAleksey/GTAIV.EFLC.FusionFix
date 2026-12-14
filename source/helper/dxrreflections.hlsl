@@ -2363,7 +2363,9 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         float3 m1 = current.rgb;
         float3 m2 = current.rgb * current.rgb;
         float count = 1.0;
-        float maxNeighbor = RadiancePeak(current.rgb);
+        // Do not include the centre in its own outlier bound.
+        float maxNeighbor = 0.0;
+        const float3 receiverNormal = UnpackOctNormal(guide.xy);
         [unroll]
         for (int y = -1; y <= 1; ++y)
         {
@@ -2375,6 +2377,11 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
                 const float4 val = outputReflection[tap];
                 if (val.a <= 0.0 || abs(val.a - current.a) > tolerance || !all(isfinite(val))) continue;
+                const float4 nearby = reflectionGuide[tap];
+                if ((nearby.w < 0.0) != movingHit || abs(abs(nearby.w) - guide.w) > 0.12 ||
+                    dot(receiverNormal, UnpackOctNormal(nearby.xy)) < 0.92 ||
+                    (nearby.z > 0.0) != (guide.z > 0.0)) continue;
+                if (guide.w < 0.3 && abs(nearby.z-guide.z) > max(0.25, 0.12*guide.z)) continue;
                 m1 += val.rgb;
                 m2 += val.rgb * val.rgb;
                 count += 1.0;
@@ -2382,16 +2389,29 @@ void Temporal(uint3 id : SV_DispatchThreadID)
             }
         }
         const bool fresh = blend >= 1.0;
-        const float3 mean = m1 / count;
-        const float3 sigma = sqrt(max(0.0, m2 / count - mean * mean));
+        // Preserve narrow bright sources seen on consecutive frames or on
+        // mirror-like surfaces. Reject an isolated rough-ray spike before moments.
+        const float reference = max(maxNeighbor, fresh ? 0.0 : RadiancePeak(previousColor));
+        const float3 bounded = !movingHit && count >= 5.0 && guide.w >= 0.25 && !debugView
+            ? LimitRadiance(current.rgb, max(1.0, 3.0 * reference)) : current.rgb;
+        const float3 mean = (m1 - current.rgb + bounded) / count;
+        const float3 sigma = sqrt(max(0.0, (m2 - current.rgb * current.rgb + bounded * bounded) / count - mean * mean));
         if (!fresh && count >= 3.0)
         {
             const float sigmaScale = lerp(lerp(1.25, 2.0, saturate(guide.w * 2.0)), 0.75, motionFactor);
             const float3 reach = sigma * sigmaScale + 0.005;
-            previousColor = clamp(previousColor, max(0.0, mean - reach), mean + reach);
+            // Clip along the colour difference to avoid RGB channel shifts.
+            const float3 difference = previousColor - mean;
+            previousColor = mean + difference / max(1.0, RadiancePeak(abs(difference) / reach));
+            if (guide.z > 0.0 && !movingHit && guide.w >= 0.25 && !debugView)
+            {
+                const float noise = RadiancePeak(sigma) / (0.04 + RadiancePeak(mean));
+                const float stable = 1.0 - smoothstep(0.08,0.5,
+                    RadiancePeak(abs(previousColor-mean)) / (0.06 + RadiancePeak(mean)));
+                blend *= 1.0 - 0.52 * stable * saturate(noise*2.0) * (1.0-motionFactor);
+            }
         }
-        const float limit = guide.w < 0.16 && !fresh ? 32.0 : max(maxNeighbor * 2.0, 2.0);
-        color.rgb = guide.z > 0.0 || fresh ? lerp(previousColor, LimitRadiance(current.rgb, limit), blend) : previousColor;
+        color.rgb = guide.z > 0.0 || fresh ? lerp(previousColor, bounded, blend) : previousColor;
     }
 
     if (parity == 0u)
@@ -2530,7 +2550,9 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 if (value.a <= 0.08 || depthT <= 0.0 || abs(depthT - depthC) > tolerance) continue;
                 const float4 other = tileGuide[k];
                 if (abs(abs(other.w) - guide.w) > 0.12 || dot(normal, UnpackOctNormal(other.xy)) < 0.9) continue;
-                const float w = gauss[abs(x)] * gauss[abs(y)];
+                if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
+                const float range = abs(other.z-guide.z) / max(0.35,guide.z * (0.1+guide.w));
+                const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
                 sum += value.rgb * w;
                 weight += w;
             }
@@ -2616,6 +2638,8 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const uint oldFrame = frame - 1u;
     const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
     const float2 coord = (projected - 0.5 - offset) * 0.5;
+    float secondMoment = 0.0;
+    float support = 0.0;
     const int2 base = int2(floor(coord));
     const float2 f = frac(coord);
     float3 sum = 0.0;
@@ -2635,6 +2659,8 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float3 rgb = previousLighting[at].rgb;
         if (!all(isfinite(rgb))) continue;
         sum += rgb * k;
+        secondMoment += dot(rgb,rgb) * k;
+        support += k*k;
         weight += k;
     }
     const float keepGI = trust * smoothstep(0.25, 0.85, weight) * lerp(0.94, 0.46, smoothstep(1.5, 14.0, velocity));
@@ -2644,7 +2670,19 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         // A signed direct-light correction can follow a moving shadow on
         // otherwise stationary pavement. Do not retain it for the full GI history.
         const bool subtractive = any(min(prior, sampleValue.rgb) < 0.0);
-        result.rgb = lerp(sampleValue.rgb, prior, subtractive ? min(keepGI, 0.72) : keepGI);
+        float3 incident = sampleValue.rgb;
+        float persistence = subtractive ? min(keepGI, 0.72) : keepGI;
+        if (!subtractive && support < 0.75 * weight * weight)
+        {
+            // Variation across validated previous taps estimates local contrast.
+            // Bound one-frame outliers only on well-supported, stable surfaces.
+            const float deviation = sqrt(max(0.0, secondMoment / weight - dot(prior,prior)));
+            const float ceiling = 0.18 + 4.0 * (RadiancePeak(prior) + deviation);
+            incident = lerp(incident, LimitRadiance(incident,ceiling), smoothstep(0.72,0.94,keepGI));
+            const float change = length(incident-prior) / (0.05 + length(prior) + deviation);
+            persistence *= 1.0 - 0.35 * smoothstep(0.4,1.3,change) * saturate(velocity/6.0);
+        }
+        result.rgb = lerp(incident, prior, persistence);
     }
     return result;
 }
@@ -3865,6 +3903,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     float4 sum = 0.0;
     float total = 0.0;
+    float3 brightest = 0.0;
+    float brightWeight = 0.0, positiveWeight = 0.0, energy = 0.0, energy2 = 0.0;
     [unroll]
     for (int i = 0; i < 9; ++i)
     {
@@ -3879,8 +3919,33 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         const float similarity = saturate(dot(n, DecodeGBufferNormal(gbufferNormal[tap])));
         const float2 offset = float2(tap - pixel);
         const float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
-        sum += lightingDelta[cell] * w;
+        const float4 sampleDelta = lightingDelta[cell];
+        if (!all(isfinite(sampleDelta))) continue;
+        sum += sampleDelta * w;
         total += w;
+        if (all(sampleDelta.rgb >= 0.0) && w > 0.01)
+        {
+            const float peak = RadiancePeak(sampleDelta.rgb);
+            energy += w * peak;
+            energy2 += w * peak * peak;
+            positiveWeight += w;
+            if (peak > RadiancePeak(brightest))
+            {
+                brightest = sampleDelta.rgb;
+                brightWeight = w;
+            }
+        }
+    }
+    // Leave-one-out variance keeps a single noisy GI cell from spreading to
+    // nine neighbours. Leave the AO channel and signed adjustments untouched.
+    const float others = positiveWeight - brightWeight;
+    if ((flags & FlagDiffuseGI) && others > max(0.6, 1.5 * brightWeight))
+    {
+        const float peak = RadiancePeak(brightest);
+        const float mean = (energy - brightWeight * peak) / others;
+        const float sigma = sqrt(max(0.0,(energy2 - brightWeight*peak*peak)/others - mean*mean));
+        const float limit = 0.12 + 2.0 * mean + 3.0 * sigma;
+        sum.rgb -= (brightest - LimitRadiance(brightest,limit)) * brightWeight;
     }
     // A thin receiver can miss every half-resolution tap and still cast or receive a flash shadow.
     const float4 correction = total >= 0.05 ? sum / max(total, 0.05) : 0.0;
