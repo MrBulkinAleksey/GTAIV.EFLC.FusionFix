@@ -80,6 +80,7 @@ namespace
         bool emissive = false;
         bool emissiveNight = false;
         bool window = false;
+        bool facade = false;
         uint32_t materialFlags = 0;
         bool emissiveOnly = false;
         uint32_t additiveBlend = 0;
@@ -134,6 +135,7 @@ namespace
         uint64_t meshId;
         float strength, verticalSign;
         uint32_t cornerUV, acrossUV, verticalUV;
+        bool shadowOnly;
     };
 
     using WindowList = std::vector<WindowPanel>;
@@ -1429,6 +1431,8 @@ namespace
         {
             mesh->window = EffectNamed(source.shader, "gta_glass_emissivenight", true) ||
                 EffectNamed(source.shader, "gta_glass_emissive", true);
+            mesh->facade = !mesh->ticker && (EffectNamed(source.shader,"gta_emissive",true) ||
+                EffectNamed(source.shader,"gta_emissivenight",true));
             // grmShaderFx +0x34 holds hashes in the same order as the material parameter pointers at +0x14.
             constexpr uint32_t emissiveMultiplierHash = 0x5eebed48u;
             const auto hashes = Read<uintptr_t>(source.shader + 0x34);
@@ -2334,7 +2338,7 @@ namespace
     void CollectWindows(const Instance& inst, WindowList& panels)
     {
         const auto& mesh = *inst.mesh;
-        if (!mesh.window || mesh.emissiveMultiplier <= 0.0f) return;
+        if ((!mesh.window && !mesh.facade) || mesh.emissiveMultiplier <= 0.0f) return;
         for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3)
         {
             const Vector v[] = { inst.WorldVertex(mesh.indices[i]), inst.WorldVertex(mesh.indices[i+1]),
@@ -2351,18 +2355,21 @@ namespace
                 const float w = std::sqrt(Dot(across, across));
                 if (!(h >= 0.6f && h <= 6.f && w >= 0.5f && w <= 16.f) ||
                     (std::min)(std::abs(c.z-a.z), std::abs(c.z-b.z)) > 0.15f) continue;
+                // Only large upright panels can anchor a fill. Keep letters
+                // and thin neon strips in the existing sign sampler.
+                if (mesh.facade && (h < 1.3f || w < 0.9f || w*h < 2.4f || w > 4.f*h)) continue;
                 const auto center = (a + b + across) * 0.5f;
                 if (!panels.empty())
                 {
                     const auto d = panels.back().center - center;
-                    if (Dot(d,d) < 0.0001f && panels.back().night == mesh.emissiveNight) break;
+                    if (Dot(d,d) < 0.0001f && panels.back().night == mesh.emissiveNight && panels.back().shadowOnly == mesh.facade) break;
                 }
                 // Base UV at the right-angle corner, then two adjacent corners.
                 const bool baseA = std::abs(c.z-a.z) < std::abs(c.z-b.z);
                 const auto uv = [&](int k) { return mesh.uvs.empty() ? 0u : mesh.uvs[mesh.indices[i + k%3]]; };
                 panels.push_back({center, across * (1.f/w), w*0.5f, h*0.5f, mesh.emissiveNight,
                     mesh.id, mesh.emissiveMultiplier, (baseA ? edge.z : -edge.z) > 0.f ? 1.f : -1.f,
-                    uv(baseA ? j : j+1), uv(j+2), uv(baseA ? j+1 : j)});
+                    uv(baseA ? j : j+1), uv(j+2), uv(baseA ? j+1 : j), mesh.facade});
                 break;
             }
         }
@@ -2384,10 +2391,13 @@ namespace
             light.Pad[1] = 0.f;
             const WindowPanel* selected = nullptr;
             const Vector pos{light.Position[0], light.Position[1], light.Position[2]};
-            if (!panels || Dot(pos-eye,pos-eye) > 45.f*45.f) continue;
+            if (Dot(pos-eye,pos-eye) > 45.f*45.f) continue;
+            if (drawn) light.Flags |= Protocol::LightFlags::OutdoorFill;
+            if (!panels) continue;
             float best = 1e9f;
             for (const auto& pane : *panels)
             {
+                if (pane.shadowOnly && !drawn) continue;
                 if (pane.night && frame.NightEmission < 0.05f) continue;
                 const auto d = pos - pane.center;
                 const auto& t = pane.tangent;
@@ -2408,7 +2418,7 @@ namespace
                     if (above <= 0.f || distance2 > 2.75f*2.75f || edge2 > 1.5f*1.5f ||
                         edge2 * light.InverseRadius * light.InverseRadius > 0.15f*0.15f) continue;
                 }
-                const float score = distance2 + 0.01f*(u*u + d.z*d.z);
+                const float score = distance2 + 0.01f*(u*u + d.z*d.z) + (pane.shadowOnly ? 1.f : 0.f);
                 if (score >= best) continue;
                 best = score;
                 selected = &pane;
@@ -2424,6 +2434,7 @@ namespace
                 light.Flags |= Protocol::LightFlags::Window;
             }
             if (!selected) continue;
+            light.Flags &= ~Protocol::LightFlags::OutdoorFill;
             ++matched;
             if (drawn)
             {
@@ -3398,6 +3409,7 @@ namespace
         unsigned count = 0;
         for (const auto& pane : *snapshot->windows)
         {
+            if (pane.shadowOnly) continue;
             const float gain = pane.strength * (pane.night ? frame.NightEmission : 1.f);
             const auto delta = pane.center - eye;
             const float d2 = Dot(delta, delta);
@@ -4341,7 +4353,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             refits += (inst.Flags & RayTracingSceneProtocol::InstanceFlags::Ped) && inst.Owner != 0;
         }
     }
-    unsigned fills = 0, textured = 0, beams = 0, ownedBeams = 0;
+    unsigned fallbackFills = 0, fills = 0, textured = 0, beams = 0, ownedBeams = 0;
     float nearestFill = 1e9f;
     for (uint32_t i = 0; i < packet.Frame.LightCount && i < RayTracingSceneProtocol::MaxLights; ++i)
     {
@@ -4352,6 +4364,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             ++beams;
             if (light.Pad[0] != 0.f) ++ownedBeams;
         }
+        if (light.Flags & L::OutdoorFill) ++fallbackFills;
         if (!(light.Flags & L::Window)) continue;
         ++fills;
         if (light.Pad[1] > 0.f) ++textured;
@@ -4386,10 +4399,10 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     family(I::VehicleLamp," lamp"); family(I::Storefront," pane");
     return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} owned beams {}/{}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
-        fills, fills ? std::sqrt(nearestFill) : -1.f, textured, ownedBeams, beams);
+        fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams);
 }
 
 // Session-only lights, edited through the existing localhost debug server.

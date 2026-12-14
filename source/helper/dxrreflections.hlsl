@@ -155,6 +155,7 @@ static const uint LightFlagFill = 2u;
 static const uint LightFlagVehicle = 4u;
 static const uint LightFlagEmergency = 16u;
 static const uint LightFlagWindow = 32u;
+static const uint LightFlagOutdoorFill = 128u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
@@ -3059,6 +3060,12 @@ float WindowPower(LocalLight lamp, float3 position, float3 n)
 {
     const float3 toBulb = lamp.position - position;
     const float range = 1.0 - dot(toBulb, toBulb) * lamp.inverseRadius * lamp.inverseRadius;
+    if (lamp.flags & LightFlagOutdoorFill)
+    {
+        const float cosine = dot(n,toBulb) * rsqrt(max(0.01,dot(toBulb,toBulb)));
+        const float falloff = max(0.0,1.5*saturate(range)*saturate(range)-0.5);
+        return RadiancePeak(lamp.color) * falloff * saturate((cosine-0.2)*1.25);
+    }
     const float3 toPane = lamp.direction - position;
     if (range <= 0.0 || dot(n, toPane) <= 0.0) return 0.0;
     const float2 normal = normalize(float2(-lamp.innerCos, lamp.outerCos));
@@ -3110,6 +3117,22 @@ struct StorefrontLighting
 void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 origin, float3 n,
     uint seed, bool split, inout StorefrontLighting result)
 {
+    if (lamp.flags & LightFlagOutdoorFill)
+    {
+        // The game already shaded this pixel. Remove only the occluded
+        // fraction and keep the same two-light budget as the panel path.
+        const float3 delta = lamp.position - origin;
+        const float dist = length(delta);
+        if (dist > 0.4)
+        {
+            float3 dir = delta / dist;
+            if (flags & FlagLightingHistory)
+                dir = normalize(delta + 0.14 * LightDisk(dir,seed));
+            if (TraceShadowAny(origin,dir,dist-0.15,true))
+                result.shadow += power * 0.72;
+        }
+        return;
+    }
     const uint required = FlagHasDiffuse | FlagEmissive | FlagHasEmissive;
     const uint paneIndex = uint(lamp.pad.y) - 1u;
     if ((flags & required) == required && paneIndex < 16u)
@@ -3164,7 +3187,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     while (NextLight(iter,index))
     {
         if (lights[index].flags & LightFlagEmergency) continue;
-        if ((flags & FlagLocalShadows) && (lights[index].flags & LightFlagWindow))
+        if ((flags & FlagLocalShadows) && (lights[index].flags & (LightFlagWindow | LightFlagOutdoorFill)))
         {
             const float fill = WindowPower(lights[index], position, n);
             windowSum += fill;

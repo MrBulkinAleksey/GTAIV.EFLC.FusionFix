@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 27;
+    constexpr uint32_t Version = 28;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -148,6 +148,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
         constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
+        constexpr uint32_t OutdoorFill = 1u << 7; // drawn exterior point fill without a pane
         constexpr uint32_t Cinematic = 1u << 6;
         constexpr uint32_t Window = 1u << 5; // fill with area shadow geometry
     }
