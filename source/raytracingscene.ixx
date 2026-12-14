@@ -2903,7 +2903,7 @@ namespace
         {
             entry.Flags |= Protocol::LightFlags::Vehicle;
             if (light->mType == rage::LT_SPOT && !(light->mFlags & rage::LF_FILLER) && SceneCEBase())
-                entry.Pad[0] = float(HeadlightHistoryKey(uint32_t(light->mCastShadows)));
+                entry.Pad[0] = float(VehicleBeamHistoryKey(uint32_t(light->mCastShadows)));
         }
         // Provisional until matched against the static glass in this snapshot.
         constexpr auto required = rage::LF_MAP | rage::LF_EXTERIOR | rage::LF_FILLER;
@@ -3477,6 +3477,18 @@ namespace
         // Keep the draw's final intensity and cone for matching sources.
         auto sameSource = [](const Protocol::Light& a, const Protocol::Light& b)
         {
+            // The submission can still carry the preceding pose of a moving lamp.
+            // Keep the deferred draw once per vehicle generation and beam channel.
+            // Separate left/right lamps can share a position, especially at rest.
+            namespace F = Protocol::LightFlags;
+            constexpr auto beam = F::Vehicle | F::Spot;
+            if ((a.Flags & (beam | F::Fill)) == beam && (b.Flags & (beam | F::Fill)) == beam &&
+                a.Pad[0] != 0.f && b.Pad[0] != 0.f)
+            {
+                // Native front and rear beams can reuse car or car+1.
+                return a.Pad[0] == b.Pad[0] &&
+                    a.Direction[0]*b.Direction[0] + a.Direction[1]*b.Direction[1] + a.Direction[2]*b.Direction[2] > 0.f;
+            }
             return a.Position[0] == b.Position[0] && a.Position[1] == b.Position[1] && a.Position[2] == b.Position[2] &&
                 a.InverseRadius == b.InverseRadius && ((a.Flags ^ b.Flags) & ~(Protocol::LightFlags::Window | Protocol::LightFlags::DxrContact)) == 0 &&
                 (!(a.Flags & Protocol::LightFlags::Spot) ||

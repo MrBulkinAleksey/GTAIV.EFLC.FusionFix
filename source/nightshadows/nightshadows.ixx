@@ -408,16 +408,16 @@ static bool CarLightShadowsOffBySun()
 
 #include "LibertyLighting20Runtime.inl"
 
-// CE beams use car, car+1 or Lighting20's synthetic left/right keys.
+// CE beams use car or car+1. Lighting20 adds two front and two rear channels.
 // Only send the pool reference (including generation) and channel to the helper.
-export uint32_t HeadlightHistoryKey(uint32_t key) noexcept
+export uint32_t VehicleBeamHistoryKey(uint32_t key) noexcept
 {
     namespace lamps = Lighting20::LampKeys;
     if (!key) return 0;
     const auto pool = CVehicle::GetCheckedVehiclePool();
     if (!pool) return 0;
     const bool split = lamps::Contains(key);
-    const uintptr_t owner = split ? lamps::HeadlightOwner(key) : key;
+    const uintptr_t owner = split ? lamps::Owner(key) : key;
     const auto base = reinterpret_cast<uintptr_t>(pool->m_aStorage);
     if (owner < base) return 0;
     const auto stride = static_cast<uintptr_t>(pool->m_nStorageSize);
@@ -427,7 +427,9 @@ export uint32_t HeadlightHistoryKey(uint32_t key) noexcept
     const auto generation = pool->GetFlags(static_cast<int32_t>(index));
     if (generation & 0x80) return 0;
     const uint32_t channel = split ? 2u + lamps::ChannelOf(key) : uint32_t(offset);
-    return 1u + (((uint32_t(index) << 8) | generation) << 2) + channel;
+    // The helper receives this as a float. Reserve zero for unverified sources.
+    if (index >= (1u << 13)) return 0;
+    return 1u + (((uint32_t(index) << 8) | generation) << 3) + channel;
 }
 
 static inline SafetyHookInline shsub_925DB0{};
