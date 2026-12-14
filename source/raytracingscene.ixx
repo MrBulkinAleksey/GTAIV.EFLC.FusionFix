@@ -5,6 +5,7 @@ module;
 #include <array>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
@@ -35,6 +36,7 @@ import inireload;
 import upscaler;
 import drawcapture;
 import framehistory;
+import cpuscopes;
 import settings;
 import nightshadows;
 import renderskip;
@@ -1007,7 +1009,7 @@ namespace
             float distance = 0.0f;
             for (int axis = 0; axis < 3; ++axis)
             {
-                const float outside = (std::max)({ min[axis] - centre[axis], centre[axis] - max[axis], 0.0f });
+                const float outside = (std::max)(0.f, (std::max)(min[axis] - centre[axis], centre[axis] - max[axis]));
                 distance += outside * outside;
             }
             return distance;
@@ -3186,6 +3188,8 @@ namespace
 
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
+        static const CpuScopes::Id collectId("DXR.Collect");
+        const CpuScopes::Scope collectScope(collectId);
         static uint32_t sequence = 0;
         if (SceneCEBase() && Natives::HasCutsceneLoaded() && !Natives::HasCutsceneFinished())
         {
@@ -3223,7 +3227,10 @@ namespace
                 additiveModels.insert(static_cast<uint16_t>(entry.first >> 48));
             std::erase_if(cache, [&](const auto& entry)
             {
-                if (now - entry.second.lastUsed < UnusedLifetime)
+                // A pause can outlast the eviction timer. Give meshes in the
+                // last active snapshot one refresh to prove they are still used.
+                if (now - entry.second.lastUsed < UnusedLifetime ||
+                    (staticCache.valid && entry.second.lastUsed >= staticCache.lastRefresh))
                     return false;
                 if (entry.second.mesh)
                     cachedBytes -= entry.first.Bytes();
@@ -3236,8 +3243,12 @@ namespace
         });
         Stats stats;
         std::vector<Candidate> candidates;
-        std::vector<Candidate> staticCandidates;
-        std::unordered_map<uint16_t, Model> models;
+        // Main-thread scratch. Never reuse model pointers across collections:
+        // streaming can replace a drawable even when the model index is stable.
+        static std::vector<Candidate> staticCandidates;
+        staticCandidates.clear();
+        static std::array<Model, ModelCount> models{};
+        std::bitset<ModelCount> seenModels;
         const float nonBuildingRadius = (std::min)(radius, 100.0f);
         const float decalRadius = (std::min)(radius, 50.0f);
         // Collection is centred on the player and cached while the camera can move around them.
@@ -3259,10 +3270,11 @@ namespace
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
                 return;
-            auto [entry, added] = models.try_emplace(index);
-            auto& model = entry->second;
-            if (added)
+            auto& model = models[index];
+            if (!seenModels[index])
             {
+                seenModels.set(index);
+                model = {};
                 model.info = EntityClass::ModelInfo(index);
                 model.valid = model.info && Copy(model.box, model.info + 0x20, sizeof(model.box));
                 // CTimeModelInfo: vtable type returns 3 and GetTimeInfo returns this+0x60. CE 0x9DEB61 tests its
@@ -3372,7 +3384,29 @@ namespace
         {
             return std::ranges::any_of(reflections, [&](const auto& frustum) { return bounds.Intersects(frustum); });
         };
+        // Reject distant boxes against the union before testing up to 48 lights.
+        WorldBox lightBounds{};
+        if (!casters.empty())
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                lightBounds.min[k] = FLT_MAX;
+                lightBounds.max[k] = -FLT_MAX;
+            }
+            for (const auto& region : casters)
+            {
+                const float radius = std::sqrt(region.radiusSquared) + 0.01f;
+                for (int k = 0; k < 3; ++k)
+                {
+                    lightBounds.min[k] = (std::min)(lightBounds.min[k], region.center[k] - radius);
+                    lightBounds.max[k] = (std::max)(lightBounds.max[k], region.center[k] + radius);
+                }
+            }
+        }
         const auto affectsLighting = [&](const WorldBox& bounds) {
+            if (casters.empty()) return false;
+            for (int k = 0; k < 3; ++k)
+                if (bounds.max[k] < lightBounds.min[k] || bounds.min[k] > lightBounds.max[k]) return false;
             return std::ranges::any_of(casters, [&](const auto& region) {
                 return bounds.DistanceSquared(region.center) <= region.radiusSquared;
             });
@@ -3433,16 +3467,16 @@ namespace
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).
                 const bool missingRoot = selection == DrawableMeshes::Storefronts ? entry->second.empty() : !hasWorldGeometry(entry->second);
-                const auto miIt = models.find(modelIndex);
-                const bool traffic = selection == DrawableMeshes::WorldAndStorefronts && miIt != models.end() &&
-                    miIt->second.info && Read<uint8_t>(miIt->second.info + 0x43) == 3;
+                const auto info = models[modelIndex].info;
+                const bool traffic = selection == DrawableMeshes::WorldAndStorefronts && info &&
+                    Read<uint8_t>(info + 0x43) == 3;
                 const auto signalLens = [](const auto& mesh) { return mesh->IsSignal(); };
                 // A pole in the root does not imply the separate head drawables are present.
                 if (missingRoot || (traffic && !std::ranges::any_of(entry->second, signalLens)))
                 {
-                    if (miIt != models.end() && miIt->second.info)
+                    if (info)
                     {
-                        const auto frag = Read<uintptr_t>(miIt->second.info + 8);
+                        const auto frag = Read<uintptr_t>(info + 8);
                         if (frag > 0x10000)
                         {
                             const auto children = Read<uintptr_t>(frag + 0xD4);
@@ -3477,6 +3511,8 @@ namespace
 
         if (refreshStatic)
         {
+            static const CpuScopes::Id staticId("DXR.Collect.Static");
+            const CpuScopes::Scope staticScope(staticId);
             buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, staticCandidates); });
             const uint32_t objBeforeDummy = stats.objects;
             dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, staticCandidates); });
@@ -3510,11 +3546,17 @@ namespace
                     }
                     return diagonal < 1.f;
                 });
-            std::sort(staticCandidates.begin(), staticCandidates.end(), [](const Candidate& a, const Candidate& b)
+            // Sort a compact key instead of moving a transform and bounds on every swap.
+            struct Ranked { float priority, distance; const Candidate* candidate; };
+            static std::vector<Ranked> ranked;
+            ranked.clear();
+            ranked.reserve(staticCandidates.size());
+            for (const auto& c : staticCandidates)
+                ranked.push_back({c.priorityDistanceSquared, c.distanceSquared, &c});
+            std::sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b)
             {
-                if (a.priorityDistanceSquared != b.priorityDistanceSquared)
-                    return a.priorityDistanceSquared < b.priorityDistanceSquared;
-                return a.distanceSquared != b.distanceSquared ? a.distanceSquared < b.distanceSquared : a.entity < b.entity;
+                if (a.priority != b.priority) return a.priority < b.priority;
+                return a.distance != b.distance ? a.distance < b.distance : a.candidate->entity < b.candidate->entity;
             });
             struct BuildingLodGroup
             {
@@ -3526,8 +3568,9 @@ namespace
                 float nearest = 1.e9f;
             };
             std::unordered_map<uintptr_t, BuildingLodGroup> lodGroups;
-            for (const auto& candidate : staticCandidates)
+            for (const auto& item : ranked)
             {
+                const auto& candidate = *item.candidate;
                 if (candidate.parent)
                 {
                     auto& g = lodGroups[candidate.parent];
@@ -3537,8 +3580,9 @@ namespace
                     g.nativeAlpha = (std::max)(g.nativeAlpha, alpha);
                 }
             }
-            for (const auto& candidate : staticCandidates)
+            for (const auto& item : ranked)
             {
+                const auto& candidate = *item.candidate;
                 const auto group = lodGroups.find(candidate.entity);
                 if (group == lodGroups.end())
                     continue;
@@ -3563,8 +3607,9 @@ namespace
             }
 
             std::unordered_set<uintptr_t> staticLodParents;
-            for (const auto& candidate : staticCandidates)
+            for (const auto& item : ranked)
             {
+                const auto& candidate = *item.candidate;
                 const auto group = lodGroups.find(candidate.parent);
                 if (group != lodGroups.end() && group->second.parent && !group->second.keepDetail)
                 {
@@ -3589,8 +3634,9 @@ namespace
             staticCache.storefronts.clear();
             staticCache.instances.reserve(staticCandidates.size() * 2);
             uint32_t omittedLod = 0;
-            for (const auto& candidate : staticCandidates)
+            for (const auto& item : ranked)
             {
+                const auto& candidate = *item.candidate;
                 const auto group = lodGroups.find(candidate.parent);
                 if (group != lodGroups.end() && group->second.useParent && !group->second.transition)
                 {
@@ -3662,8 +3708,7 @@ namespace
         {
             if (candidate.flags & Protocol::InstanceFlags::Ped)
             {
-                const auto miIt = models.find(candidate.model);
-                const uintptr_t modelInfo = miIt != models.end() ? miIt->second.info : 0;
+                const uintptr_t modelInfo = models[candidate.model].info;
                 byPed.emplace(candidate.entity, ReadPedMeshes(candidate.entity, candidate.entity == playerPed,
                     candidate.model, modelInfo, now, stats));
                 continue;
@@ -3689,7 +3734,7 @@ namespace
             }
             const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
             const bool isCar = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
-            const auto body = isCar ? ReadVehicleState(candidate, models.at(candidate.model), now, vehicleBudget) : VehicleState{};
+            const auto body = isCar ? ReadVehicleState(candidate, models[candidate.model], now, vehicleBudget) : VehicleState{};
             const auto& rows = candidate.placement.rows;
             const float xyz[] = {rows[0][3], rows[1][3], rows[2][3]};
             uint32_t contact = 0;
@@ -3841,8 +3886,7 @@ namespace
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
             {
-                if (auto it = models.find(candidate.model); it != models.end())
-                    AddVehicleWheels(body.flats, candidate.entity, candidate.model, it->second.info, candidate.placement, *snapshot, stats);
+                AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info, candidate.placement, *snapshot, stats);
             }
         }
         auto appendInstances = [&](const std::vector<Instance>& instances, bool skipReplacedDummies)
@@ -4561,6 +4605,8 @@ namespace
             }
             return;
         }
+        static const CpuScopes::Id publishId("DXR.Publish");
+        const CpuScopes::Scope publishScope(publishId);
         if (!link.Open())
             return;
         auto& shared = *link.shared;

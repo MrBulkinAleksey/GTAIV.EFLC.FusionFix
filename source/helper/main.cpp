@@ -2269,7 +2269,8 @@ namespace
             if (backend == Protocol::Backend::None || (!device.cpuSync && (!device.inputFence || !device.outputFence)))
                 return false;
 
-            const auto evaluateStart = logFirstDxrEvaluate ? GetTickCount64() : 0;
+            shared.Progress = Protocol::EvaluateStage::Scene;
+            const auto evaluateStart = GetTickCount64();
             if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
             {
                 if (!rayTracingScene)
@@ -2311,14 +2312,16 @@ namespace
                 rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
                 device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
             const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections;
-            const auto beginFrameStart = logDxrEvaluate ? GetTickCount64() : 0;
+            shared.Progress = Protocol::EvaluateStage::BeginFrame;
+            const auto beginFrameStart = GetTickCount64();
             const bool native = backend == Protocol::Backend::Native;
             const bool sideOutputs = native && shared.NativeSideOutputs;
             bool wroteGlass = false;
             ID3D12Resource* reflected = nullptr;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
             device.Stamp(cmd);
-            const auto reflectionsStart = logDxrEvaluate ? GetTickCount64() : 0;
+            shared.Progress = Protocol::EvaluateStage::Lighting;
+            const auto reflectionsStart = GetTickCount64();
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
@@ -2367,7 +2370,8 @@ namespace
             if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
             if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
-            const auto upscalerStart = logDxrEvaluate ? GetTickCount64() : 0;
+            shared.Progress = Protocol::EvaluateStage::Backend;
+            const auto upscalerStart = GetTickCount64();
             bool evaluated = true;
             if (native)
             {
@@ -2423,19 +2427,23 @@ namespace
             }
 
             if (logDxrEvaluate) Log("DXR first Evaluate: backend result %d, submitting frame", int(evaluated));
-            const auto submitStart = logDxrEvaluate ? GetTickCount64() : 0;
+            shared.Progress = Protocol::EvaluateStage::Submit;
+            const auto submitStart = GetTickCount64();
             // Answered once the output is in the shared texture
             if (device.cpuSync)
                 evaluated = device.SubmitFrameAndWait() && evaluated;
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
-            if (logDxrEvaluate)
+            shared.Progress = Protocol::EvaluateStage::Finish;
+            const auto end = GetTickCount64();
+            static ULONGLONG nextSlowLog = 0;
+            if (logDxrEvaluate || (end - evaluateStart >= 50 && end >= nextSlowLog))
             {
-                logFirstDxrEvaluate = false;
-                const auto end = GetTickCount64();
-                Log("DXR first Evaluate frame %llu: %llu ms total (scene %llu, begin frame %llu, reflections %llu, upscaler %llu, submit%s %llu)",
-                    frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
+                if (logDxrEvaluate) logFirstDxrEvaluate = false;
+                else nextSlowLog = end + 1000;
+                Log("%s Evaluate frame %llu: %llu ms total (scene %llu, begin frame %llu, reflections %llu, upscaler %llu, submit%s %llu)",
+                    logDxrEvaluate ? "DXR first" : "Slow", frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
                     upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
             }
             // Release() clears Failed(). Retire a failed DXR pass even if the upscaler also failed.
@@ -2684,15 +2692,22 @@ namespace
             connection.Respond(Protocol::Status::Ok, shared.RequestSerial);
 
             HANDLE handles[] = { connection.request, connection.game };
+            uint32_t handled = 0;
             while (true)
             {
-                auto wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-                if (wait != WAIT_OBJECT_0)
+                // A delayed event can arrive after the serial was picked up
+                // on timeout. Never submit the same command or signal twice.
+                const auto wait = WaitForMultipleObjects(2, handles, FALSE, 50);
+                if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT)
                     break;
 
                 MemoryBarrier();
-                auto serial = shared.RequestSerial;
+                const auto serial = shared.RequestSerial;
+                if (serial == handled) continue;
+                handled = serial;
                 MemoryBarrier();
+                if (wait == WAIT_TIMEOUT)
+                    Log("Request %u observed without notification", serial);
                 auto command = shared.RequestCommand;
                 if (command == Protocol::Command::Shutdown)
                 {

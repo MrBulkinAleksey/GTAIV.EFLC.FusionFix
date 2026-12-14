@@ -56,6 +56,12 @@ namespace UpscalerProtocol
         Hide,           // ConfigureFlags::HelperPresent: the game presents itself, the helper's window hidden until the next Present
     };
 
+    // Diagnostic only. Occupies the original four bytes of trailing padding.
+    enum class EvaluateStage : uint32_t
+    {
+        Pending, Scene, BeginFrame, Lighting, Backend, Submit, Finish
+    };
+
     enum class Backend : uint32_t
     {
         None,
@@ -237,12 +243,14 @@ namespace UpscalerProtocol
         uint64_t InputFenceHandle;    // signalled by the game: WaitValue
         uint64_t OutputFenceHandle;   // signalled by the helper: SignalValue
         uint32_t HasRtMaterial;       // Evaluate: a matching material ID buffer was copied
+        volatile EvaluateStage Progress;
     };
 #pragma pack(pop)
 
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
+    static_assert(offsetof(Shared, Progress) == 4196);
     static_assert(sizeof(Shared) == 4200, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";

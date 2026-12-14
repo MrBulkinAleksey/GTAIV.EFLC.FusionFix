@@ -1572,7 +1572,11 @@ namespace
 
         void Post(Protocol::Command command)
         {
+            shared->Progress = Protocol::EvaluateStage::Pending;
             shared->RequestCommand = command;
+            // Publish the command and its arguments before the serial. The
+            // helper can also observe a new serial on a missed wakeup.
+            MemoryBarrier();
             shared->RequestSerial = ++serial;
             MemoryBarrier();
             SetEvent(request);
@@ -1593,14 +1597,22 @@ namespace
                     return Answer::None;
 
                 HANDLE handles[] = { response, process };
-                auto wait = WaitForMultipleObjects(2, handles, FALSE, timeout ? timeout - elapsed : 0);
-                if (wait != WAIT_OBJECT_0)
+                const DWORD slice = timeout ? (std::min)(timeout - elapsed, 50ul) : 0;
+                const auto wait = WaitForMultipleObjects(2, handles, FALSE, slice);
+                if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT)
                     return Answer::None;
 
+                // An event is only a wakeup. Accept a published answer even if
+                // its event is late, and drain stale events without reusing it.
                 MemoryBarrier();
-                // A late answer to an earlier request is skipped
                 if (shared->ResponseSerial == serial)
+                {
+                    MemoryBarrier();
+                    if (wait == WAIT_TIMEOUT && slice == 50)
+                        Log("Helper response %u observed without notification", serial);
                     return shared->ResponseStatus == Protocol::Status::Ok ? Answer::Ok : Answer::Failed;
+                }
+                if (!timeout) return Answer::None;
             }
         }
 
@@ -1755,6 +1767,9 @@ namespace
         }
 
         Log("The helper exited, starting it again");
+        // The next process truncates its log. Retain the last failed session.
+        if (helper.shared)
+            MoveFileExW(helper.shared->LogPath, FusionLog::PathFor("UpscalerHelperPrevious").c_str(), MOVEFILE_REPLACE_EXISTING);
         bridge->ReleaseImports();
         helper.Stop(false);
         helper.Close();
@@ -1862,6 +1877,24 @@ namespace
         bool exited = WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0;
         if (Report(reported))
             Log("%s %s%s", CommandName(pendingCommand), answer == HelperProcess::Answer::None ? "got no answer" : "failed", exited ? ", the helper exited" : "");
+        if (pendingCommand == Protocol::Command::Evaluate && answer == HelperProcess::Answer::None)
+        {
+            const auto& s = *helper.shared;
+            const char* stage = "pending";
+            using Stage = Protocol::EvaluateStage;
+            switch (s.Progress)
+            {
+            case Stage::Scene: stage = "scene update"; break;
+            case Stage::BeginFrame: stage = "begin frame"; break;
+            case Stage::Lighting: stage = "DXR and inputs"; break;
+            case Stage::Backend: stage = "upscaler"; break;
+            case Stage::Submit: stage = "submit"; break;
+            case Stage::Finish: stage = "finish"; break;
+            default: break;
+            }
+            Log("Evaluate frame %llu stalled at %s, request %u response %u, input %llu output %llu",
+                s.FrameId, stage, s.RequestSerial, s.ResponseSerial, s.WaitValue, s.SignalValue);
+        }
         // A slow producer can still write the output. Only Lost() may release its waits after exit.
         if (exited)
         {
