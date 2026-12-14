@@ -88,7 +88,7 @@ export namespace Upscaler
         bool FastChecker = true;
     };
     inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
-    inline void (*ObserveRayTracingLight)(const rage::CLightSource&, float twinSpacing) = nullptr;
+    inline bool (*ObserveRayTracingLight)(const rage::CLightSource&, float twinSpacing) = nullptr;
     inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius) = nullptr;
     inline bool (*IsRayTracingReady)() = nullptr;
     inline bool (*RayTracingRequested)() = nullptr;

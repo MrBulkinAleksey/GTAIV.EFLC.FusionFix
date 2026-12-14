@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 31;
+    constexpr uint32_t Version = 32;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -166,6 +166,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
         constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
+        constexpr uint32_t DxrContact = 1u << 8; // native contact disabled for this light
         constexpr uint32_t OutdoorFill = 1u << 7; // drawn exterior point fill without a pane
         constexpr uint32_t Cinematic = 1u << 6;
         constexpr uint32_t Window = 1u << 5; // fill with area shadow geometry
@@ -365,6 +366,7 @@ namespace RayTracingSceneProtocol
         Instance Instances[MaxInstances];
         uint8_t GeometryData[GeometryCapacity];
         uint8_t TextureData[TextureCapacity];
+        uint32_t LocalShadowSerial; // last packet with a recorded local lighting pass
     };
     static_assert(sizeof(Geometry) == 24);
     static_assert(sizeof(TextureRecord) == 16);

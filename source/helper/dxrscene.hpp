@@ -253,6 +253,7 @@ namespace DxrScene
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
+        void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
         const Protocol::FrameData* Frame() const
         {
             return shared && shared->Signature == Protocol::Magic ? &shared->Frame : nullptr;
@@ -280,6 +281,8 @@ namespace DxrScene
             uint32_t Words() const { return static_cast<uint32_t>(normals.size() + uvs.size()); }
             uint32_t triangleOffset = 0;
             bool dynamic = false;
+            bool deform = false;
+            std::vector<uint8_t> pose; // exact GPU skin input for the resident BLAS
             bool cutout = false;
             uint32_t opacitySlot = 0, opacityVersion = 0;
             bool emissive = false;
@@ -345,6 +348,7 @@ namespace DxrScene
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
         uint64_t gpuHz = 0, blasTicks = 0, tlasTicks = 0, waitTicks = 0;
+        unsigned reusedPoses = 0, updatedPoses = 0;
         unsigned gpuSamples = 0, skipped = 0, rebuilt = 0, updated = 0;
         float drift = 0;
 
@@ -877,6 +881,7 @@ namespace DxrScene
                 }
             }
 
+            const uint8_t* palette = nullptr;
             const UINT64 paletteOffset = (bindBytes + 15) & ~UINT64(15);
             auto upload = Buffer(dynamic ? paletteOffset + mesh.Reserved * 48 : vertexBytes + indexBytes,
                 true, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -890,7 +895,8 @@ namespace DxrScene
                 std::memcpy(dst, idx, indexBytes);
                 std::memcpy(dst + indexBytes, data, vertexBytes);
                 std::memcpy(dst + indexBytes + vertexBytes, weights, uint64_t(mesh.Vertices)*8);
-                std::memcpy(dst + paletteOffset, weights + uint64_t(mesh.Vertices)*8, mesh.Reserved * 48);
+                palette = weights + uint64_t(mesh.Vertices)*8;
+                std::memcpy(dst + paletteOffset, palette, mesh.Reserved * 48);
             }
             else std::memcpy(dst, data, vertexBytes + indexBytes);
             upload->Unmap(0, nullptr);
@@ -935,6 +941,8 @@ namespace DxrScene
             entry.colors = hasColors;
             entry.tangents = tangents;
             entry.dynamic = dynamic;
+            entry.deform = (mesh.Flags & Protocol::GeometryFlags::Deform) != 0;
+            if (palette) entry.pose.assign(palette, palette + mesh.Reserved * 48);
             entry.cutout = cutout;
             entry.opacitySlot=opacitySlot;
             if (opacitySlot) entry.opacityVersion=coverage[opacitySlot-1].version;
@@ -1177,6 +1185,9 @@ namespace DxrScene
             if (buildCount && hz.QuadPart)
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
                     1000.0 * waitTicks / hz.QuadPart / buildCount, rebuilt, updated, skipped);
+            if (updatedPoses || reusedPoses)
+                log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
+            updatedPoses = reusedPoses = 0;
             if (gpuSamples)
                 log("DXR scene GPU over %u packets: uploads and BLAS %.3f ms, TLAS %.3f ms", gpuSamples,
                     1000.0 * blasTicks / gpuHz / gpuSamples, 1000.0 * tlasTicks / gpuHz / gpuSamples);
@@ -1375,8 +1386,22 @@ namespace DxrScene
                         if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
                             it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
                         {
-                            UpdateBottom(it->second, data + sizeof(mesh), mesh.Reserved, (mesh.Flags & Protocol::GeometryFlags::Deform) != 0, dynMapped, dynUploadCursor, dynScratchCursor);
-                            updatedBottoms.push_back(&it->second);
+                            auto& bottom = it->second;
+                            const bool deform = (mesh.Flags & Protocol::GeometryFlags::Deform) != 0;
+                            const auto* palette = data + sizeof(mesh);
+                            const size_t size = mesh.Reserved * 48;
+                            // Instance transforms still flow through the TLAS independently.
+                            if (bottom.deform == deform && bottom.pose.size() == size &&
+                                std::memcmp(bottom.pose.data(), palette, size) == 0)
+                                ++reusedPoses;
+                            else
+                            {
+                                UpdateBottom(bottom, palette, mesh.Reserved, deform, dynMapped, dynUploadCursor, dynScratchCursor);
+                                bottom.pose.assign(palette, palette + size);
+                                bottom.deform = deform;
+                                updatedBottoms.push_back(&bottom);
+                                ++updatedPoses;
+                            }
                         }
                     }
                 }

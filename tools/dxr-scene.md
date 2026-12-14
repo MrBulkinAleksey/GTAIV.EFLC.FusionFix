@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 31). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
+Use the ASI and helper from the same package (scene protocol 32). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
 
 ## Live editor
 

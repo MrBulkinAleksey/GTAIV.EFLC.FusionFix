@@ -2781,7 +2781,7 @@ private:
             }
             SetLightGGXShape(light);
             CollectGlintLight(light);
-            if (Upscaler::ObserveRayTracingLight)
+            const bool dxrContact = Upscaler::ObserveRayTracingLight &&
                 Upscaler::ObserveRayTracingLight(light, R.fLightsGGXHeadlights);
             auto pDevice = rage::grcDevice::GetD3DDevice();
             if (!pDevice)
@@ -2819,7 +2819,7 @@ private:
             const float unshadowed = R.VehicleBoxShadowsEnabled() ? R.fLocalContactShadowUnshadowed : 0.0f;
             const float box = (std::min)(boxed, 1.0f);
             const float fromBoxes = box * R.fVehicleBoxShadowContact;
-            const float intensity = (light.mFlags & 0x200) ? 0.0f
+            const float intensity = dxrContact || (light.mFlags & 0x200) ? 0.0f
                 : unshadowed >= 1.0f || mapped
                     ? R.fLocalContactShadowIntensity
                     : insideOnly

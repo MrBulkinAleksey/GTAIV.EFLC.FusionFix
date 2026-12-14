@@ -159,6 +159,7 @@ static const uint LightFlagVehicle = 4u;
 static const uint LightFlagEmergency = 16u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
+static const uint LightFlagDxrContact = 256u;
 static const uint MetaStride = 112u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
@@ -2958,20 +2959,39 @@ uint2 ProbeAddress(int3 cell)
     return uint2(p.x * 7u, p.y + p.z * 16u);
 }
 
+// Compact the existing update set before tracing. With 75% history reuse,
+// six serial traces per surviving lane would leave most lanes idle.
+groupshared uint probeCount;
+groupshared uint probeJobs[64];
+
 [numthreads(8,8,1)]
-void UpdateProbes(uint3 id : SV_DispatchThreadID)
+void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    const int3 cell = ProbeBase() + int3(id);
-    const uint2 base = ProbeAddress(cell);
-    bool keep = false;
+    if (lane == 0u) probeCount = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    const int3 tag = ProbeBase() + int3(id);
+    const uint2 address = ProbeAddress(tag);
+    bool valid = false;
     if (flags & FlagHistoryValid)
-        keep = all(probeAtlas[base].xyz == float3(cell));
-    uint state = Hash(1u + base.x + base.y * 112u + frame * 0x9e3779b9u);
-    if (keep && Random(state) < 0.75 * budgetPressure) return;
-    const float3 origin = float3(cell) * ProbeStep;
-    [loop]
-    for (uint k = 0u; k < 6u; ++k)
+        valid = all(probeAtlas[address].xyz == float3(tag));
+    uint state = Hash(1u + address.x + address.y * 112u + frame * 0x9e3779b9u);
+    if (!valid || Random(state) >= 0.75 * budgetPressure)
     {
+        uint slot;
+        InterlockedAdd(probeCount, 1u, slot);
+        probeJobs[slot] = lane | (valid ? 64u : 0u);
+        probeAtlas[address] = float4(float3(tag), 1.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [loop]
+    for (uint job = lane; job < probeCount * 6u; job += 64u)
+    {
+        const uint item = probeJobs[job / 6u];
+        const uint k = job % 6u;
+        const bool keep = (item & 64u) != 0u;
+        const int3 cell = ProbeBase() + int3((id.xy & ~7u) + uint2(item & 7u, (item >> 3u) & 7u), id.z);
+        const uint2 base = ProbeAddress(cell);
+        const float3 origin = float3(cell) * ProbeStep;
         const float3 axis = k < 2u ? float3(1,0,0) : (k < 4u ? float3(0,1,0) : float3(0,0,1));
         RayDesc ray;
         ray.Origin = origin;
@@ -2996,7 +3016,6 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID)
         }
         probeAtlas[at] = value;
     }
-    probeAtlas[base] = float4(float3(cell), 1.0);
 }
 
 float3 ProbeLight(float3 position, float3 normal)
@@ -3023,8 +3042,12 @@ float3 ProbeLight(float3 position, float3 normal)
         const float3 a = abs(dir);
         const uint face = a.x > max(a.y,a.z) ? (dir.x > 0 ? 2u : 1u) :
             (a.y > a.z ? (dir.y > 0 ? 4u : 3u) : (dir.z > 0 ? 6u : 5u));
+        // Reject only exact zero weights before fetching the directional lobes.
+        const float facing = tri.x * tri.y * tri.z * saturate(0.35 + dot(dir,normal));
+        [branch] if (facing == 0.0) continue;
         const float reach = probeAtlas[base + uint2(face,0)].w;
-        const float w = tri.x * tri.y * tri.z * saturate(0.35 + dot(dir,normal)) * saturate(reach - dist + 0.5);
+        const float w = facing * saturate(reach - dist + 0.5);
+        [branch] if (w == 0.0) continue;
         const float3 n2 = normal * normal;
         sum += w * (n2.x * probeAtlas[base + uint2(normal.x < 0 ? 2 : 1,0)].rgb +
                     n2.y * probeAtlas[base + uint2(normal.y < 0 ? 4 : 3,0)].rgb +
@@ -3280,7 +3303,7 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
             if (flags & FlagLightingHistory)
                 dir = normalize(delta + 0.14 * LightDisk(dir,seed));
             if (TraceShadowAny(origin,dir,dist-0.15,true))
-                result.shadow += power * 0.72;
+                result.shadow += power * ((lamp.flags & LightFlagDxrContact) ? 1.0 : 0.72);
         }
         return;
     }
@@ -3333,6 +3356,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     uint chosen = 0, index;
     uint2 windowIndex = 0;
     float2 windowPower = 0.0;
+    bool2 reserved = false;
     float windowSum = 0.0;
     [loop]
     while (NextLight(iter,index))
@@ -3342,13 +3366,18 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
         {
             const float fill = WindowPower(lights[index], position, n);
             windowSum += fill;
-            if (fill > windowPower.x)
+            if (fill < 0.002) continue;
+            // Prefer fills without native contact, but preserve their actual incident power.
+            const bool contact = (lights[index].flags & LightFlagDxrContact) != 0;
+            if (contact != reserved.x ? contact : fill > windowPower.x)
             {
+                reserved = bool2(contact, reserved.x);
                 windowIndex = uint2(index, windowIndex.x);
                 windowPower = float2(fill, windowPower.x);
             }
-            else if (fill > windowPower.y)
+            else if (contact != reserved.y ? contact : fill > windowPower.y)
             {
+                reserved.y = contact;
                 windowIndex.y = index;
                 windowPower.y = fill;
             }
@@ -3387,7 +3416,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     if (windowPower.x >= 0.002)
     {
         // Keep four rays per receiver even where two shops overlap.
-        const bool split = windowPower.y >= max(0.002, 0.05 * windowPower.x);
+        const bool split = reserved.y || windowPower.y >= max(0.002, 0.05 * windowPower.x);
         EvaluateStorefront(lights[windowIndex.x], windowPower.x, position, origin, n, state, split, shop);
         if (split)
             EvaluateStorefront(lights[windowIndex.y], windowPower.y, position, origin, n, Hash(state), true, shop);

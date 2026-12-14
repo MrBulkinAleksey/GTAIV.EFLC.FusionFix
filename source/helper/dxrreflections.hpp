@@ -668,34 +668,30 @@ namespace DxrReflections
                     cmd->Dispatch(1, 1, 1);
                     BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, false);
                 }
-                auto dispatch = [&]
+                auto dispatch = [&](ID3D12PipelineState* pipeline, ID3D12Resource* barrier = nullptr)
                 {
                     if (!reflections) return;
+                    cmd->SetPipelineState(pipeline);
                     if (tiled) cmd->ExecuteIndirect(indirect.Get(), 1, dispatchArgs.Get(), 0, nullptr, 0);
                     else cmd->Dispatch(gx, gy, 1);
+                    UavBarrier(cmd, barrier);
                 };
-                cmd->SetPipelineState(psoTrace.Get());
-                dispatch();
-                UavBarrier(cmd, nullptr);
+                // Without reflection dispatches retain ordering against the preceding frame.
+                if (!reflections) UavBarrier(cmd, nullptr);
+                dispatch(psoTrace.Get());
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 1);
 
-                cmd->SetPipelineState(psoFill.Get());
-                dispatch();
-                UavBarrier(cmd, nullptr);
+                dispatch(psoFill.Get());
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 2);
 
-                cmd->SetPipelineState(psoTemporal.Get());
-                dispatch();
-                UavBarrier(cmd, nullptr);
+                dispatch(psoTemporal.Get());
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 3);
 
-                cmd->SetPipelineState(psoFilter.Get());
-                dispatch();
+                dispatch(psoFilter.Get(), output);
                 if (tiled) BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
-                UavBarrier(cmd, output);
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 4);
 
@@ -709,32 +705,39 @@ namespace DxrReflections
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 5);
                 if (lighting)
                 {
-                    UavBarrier(cmd, nullptr);
+                    if (reflections && !traceGlass) UavBarrier(cmd, nullptr);
                     if (cb.flags & F::Probes)
                     {
                         cmd->SetPipelineState(psoProbes.Get());
                         cmd->Dispatch(2, 2, 8);
                         UavBarrier(cmd, probes.Get());
                     }
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 6);
                     if (cb.flags & F::Fog)
                     {
                         cmd->SetPipelineState(psoFog.Get());
                         cmd->Dispatch(20, 12, 1);
                         UavBarrier(cmd, froxels.Get());
                     }
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 7);
                     if (surfaceLighting)
                     {
                         cmd->SetPipelineState(psoLighting.Get());
                         cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                         UavBarrier(cmd, nullptr);
                     }
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 8);
                     if (traceWater)
                     {
-                        UavBarrier(cmd, nullptr);
                         cmd->SetPipelineState(psoWater.Get());
                         cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                         UavBarrier(cmd, nullptr);
                     }
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 9);
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
                     if (surfaceLighting && previousLighting)
@@ -755,8 +758,9 @@ namespace DxrReflections
                 }
                 if (queryHeap)
                 {
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 6);
-                    cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, TimestampsPerFrame,
+                    if (lighting)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 10);
+                    cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, lighting ? TimestampsPerFrame : 6,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
                     targetAtSubmit[slot] = target;
                     widthAtSubmit[slot] = width;
@@ -785,6 +789,8 @@ namespace DxrReflections
                 lastLightingEpoch = cb.cacheEpoch;
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
+                if (lighting && surfaceLighting && (cb.flags & F::LocalShadows))
+                    scene.ConfirmLocalShadows();
                 return traceGlass;
             }
             catch (const std::exception& ex)
@@ -804,7 +810,7 @@ namespace DxrReflections
         static constexpr UINT UavCount = 27;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
-        static constexpr UINT TimestampsPerFrame = 7;
+        static constexpr UINT TimestampsPerFrame = 11;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 EffectsOffset = RippleOffset + sizeof(Ripples::Data);
@@ -986,7 +992,7 @@ namespace DxrReflections
                 return;
             const auto* ticks = static_cast<const uint64_t*>(mapped) + qBase;
             const double toMs = 1000.0 / double(timestampFreq);
-            const UINT measured = timingLighting[slot] ? 6 : (timingGlass[slot] ? 5 : 4);
+            const UINT measured = timingLighting[slot] ? TimestampsPerFrame - 1 : (timingGlass[slot] ? 5 : 4);
             double total = 0;
             for (UINT i = 0; i < measured; ++i)
             {
@@ -1023,9 +1029,14 @@ namespace DxrReflections
                 const double tTemp = timingSumsMs[2] * inv;
                 const double tFilter = timingSumsMs[3] * inv;
                 const double tGlass = timingSumsMs[4] * inv;
-                const double tLighting = timingSumsMs[5] * inv;
+                const double tLighting = (timingSumsMs[5] + timingSumsMs[6] + timingSumsMs[7] +
+                    timingSumsMs[8] + timingSumsMs[9]) * inv;
                 log("DXR GPU (%u frames avg): total %.2f ms (trace %.2f, fill %.2f, temporal %.2f, filter %.2f, glass %.2f, lighting %.2f)",
                     timingSamples, tTrace + tFill + tTemp + tFilter + tGlass + tLighting, tTrace, tFill, tTemp, tFilter, tGlass, tLighting);
+                if (tLighting > 0)
+                    log("DXR lighting GPU avg ms: probes %.2f, fog %.2f, surface %.2f, water %.2f, resolve %.2f",
+                        timingSumsMs[5] * inv, timingSumsMs[6] * inv, timingSumsMs[7] * inv,
+                        timingSumsMs[8] * inv, timingSumsMs[9] * inv);
                 std::sort(gpuMs, gpuMs + timingSamples);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
                     gpuMs[284], gpuMs[296], target, pressure);

@@ -6,6 +6,7 @@ module;
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -34,6 +35,7 @@ import inireload;
 import upscaler;
 import drawcapture;
 import framehistory;
+import settings;
 import nightshadows;
 import renderskip;
 import vtablepatch;
@@ -2981,6 +2983,51 @@ namespace
         }
     }
 
+    // The light draw precedes DXR. Only hand off stable exterior fills from
+    // the immediately preceding local lighting pass, within its unfaded range.
+    bool CanTraceContact(const Protocol::Light& light, uint32_t frame)
+    {
+        namespace F = Protocol::LightFlags;
+        const auto* packet = link.shared;
+        if (!packet || !helperReady.load() || packet->Result != Protocol::Status::Ready ||
+            !packet->FrameSerial || packet->LocalShadowSerial != packet->FrameSerial ||
+            packet->Frame.FrameIndex + 1 != frame)
+            return false;
+        static auto local = FusionFixSettings.GetRef("PREF_RT_LOCAL_SHADOWS");
+        static auto reservoirs = FusionFixSettings.GetRef("PREF_RT_RESTIR");
+        if (!(local && local->get()) && !(reservoirs && reservoirs->get())) return false;
+        const auto& prev = packet->Frame;
+        const Vector eye{prev.EyePosition[0], prev.EyePosition[1], prev.EyePosition[2]};
+        const Vector pos{light.Position[0], light.Position[1], light.Position[2]};
+        const float radius = 1.f / light.InverseRadius;
+        if (std::sqrt(Dot(pos-eye,pos-eye)) + radius > 35.f || FrameHistory::IsCameraCut()) return false;
+        bool found = false;
+        for (uint32_t i = 0; i < prev.LightCount && i < Protocol::MaxLights; ++i)
+        {
+            const auto& old = prev.Lights[i];
+            if ((old.Flags & F::OutdoorFill) && old.InverseRadius == light.InverseRadius &&
+                !std::memcmp(old.Position, light.Position, sizeof(light.Position)))
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+
+        // LocalOcclusion has two slots per receiver. Reserve at most two
+        // intersecting volumes and leave the native fallback on for the rest.
+        unsigned count = 0, overlaps = 0;
+        for (const auto& other : drawnLights)
+        {
+            if (!(other.Flags & F::DxrContact)) continue;
+            if (++count >= Protocol::MaxLights) return false;
+            const Vector delta = pos - Vector{other.Position[0], other.Position[1], other.Position[2]};
+            const float reach = radius + 1.f / other.InverseRadius;
+            if (Dot(delta,delta) < reach*reach && ++overlaps >= 2) return false;
+        }
+        return true;
+    }
+
     void FillLights(Protocol::FrameData& out)
     {
         // The CopyLight callbacks left the main view with an empty list. Use the actual drawn lights,
@@ -3016,7 +3063,7 @@ namespace
         auto sameSource = [](const Protocol::Light& a, const Protocol::Light& b)
         {
             return a.Position[0] == b.Position[0] && a.Position[1] == b.Position[1] && a.Position[2] == b.Position[2] &&
-                a.InverseRadius == b.InverseRadius && ((a.Flags ^ b.Flags) & ~Protocol::LightFlags::Window) == 0 &&
+                a.InverseRadius == b.InverseRadius && ((a.Flags ^ b.Flags) & ~(Protocol::LightFlags::Window | Protocol::LightFlags::DxrContact)) == 0 &&
                 (!(a.Flags & Protocol::LightFlags::Spot) ||
                     (a.Direction[0] == b.Direction[0] && a.Direction[1] == b.Direction[1] && a.Direction[2] == b.Direction[2]));
         };
@@ -3107,7 +3154,7 @@ namespace
         ranked.reserve(lights.size());
         for (size_t i = 0; i < lights.size(); ++i)
         {
-            const float s = score(lights[i]);
+            const float s = (lights[i].Flags & Protocol::LightFlags::DxrContact) ? FLT_MAX : score(lights[i]);
             ranked.emplace_back(std::isfinite(s) ? -s : 0.0f, i);
         }
         std::partial_sort(ranked.begin(), ranked.begin() + Protocol::MaxLights, ranked.end());
@@ -4929,7 +4976,7 @@ namespace
                 Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
                     if (!reflectionsEnabled.load(std::memory_order_relaxed))
-                        return;
+                        return false;
                     const auto frame = FrameHistory::Frame();
                     if (drawnLightFrame != frame)
                     {
@@ -4942,9 +4989,14 @@ namespace
                     {
                         if ((source.mFlags & rage::LF_VEHICLE) && source.mRadius >= 8.0f && source.mProjTexHash)
                             light.HalfSpacing = spacing;
-                        if (light.Flags & Protocol::LightFlags::Window) light.Pad[1] = -1.f;
+                        if (light.Flags & Protocol::LightFlags::Window)
+                        {
+                            light.Pad[1] = -1.f;
+                            if (CanTraceContact(light, frame)) light.Flags |= Protocol::LightFlags::DxrContact;
+                        }
                         drawnLights.push_back(light);
                     }
+                    return (light.Flags & Protocol::LightFlags::DxrContact) != 0;
                 };
                 CRenderPhaseDeferredLighting_LightsToScreen::OnAfterBuildRenderList() += CaptureSubmittedLights;
 
@@ -5066,7 +5118,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         fades+=(inst.Surface&RayTracingSceneProtocol::SurfaceFlags::LodTransition)!=0;
         farCars+=(inst.Flags&RayTracingSceneProtocol::InstanceFlags::Vehicle) && !inst.Owner;
     }
-    unsigned fallbackFills = 0, fills = 0, textured = 0, beams = 0, ownedBeams = 0;
+    unsigned fallbackFills = 0, dxrContacts = 0, fills = 0, textured = 0, beams = 0, ownedBeams = 0;
     float nearestFill = 1e9f;
     for (uint32_t i = 0; i < packet.Frame.LightCount && i < RayTracingSceneProtocol::MaxLights; ++i)
     {
@@ -5079,6 +5131,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         }
         if (light.Flags & L::Cinematic) ++cinematic;
         if (light.Flags & L::OutdoorFill) ++fallbackFills;
+        if (light.Flags & L::DxrContact) ++dxrContacts;
         if (!(light.Flags & L::Window)) continue;
         ++fills;
         if (light.Pad[1] > 0.f) ++textured;
@@ -5116,10 +5169,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("transition meshes {} distant cars {} cinematic lights {} ",fades,farCars,cinematic) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
-        fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams);
+        fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
+        dxrContacts, packet.LocalShadowSerial);
 }
 
 // Session-only lights, edited through the existing localhost debug server.
