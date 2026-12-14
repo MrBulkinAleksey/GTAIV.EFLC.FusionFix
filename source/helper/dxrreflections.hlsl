@@ -611,18 +611,20 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
-        const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
-        float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
-        float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
-        bool animated;
-        coord = EmissionUV(offsets.w, coord, strength, animated);
-        animatedHit = animatedHit || animated;
+        const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
+        uint base = 0u;
         if (vehicleLamp)
         {
             const uint table = family >> 24u;
             if (table == 0u || table > 64u) continue;
-            const uint base = (table - 1u) * 4u;
+            base = (table - 1u) * 4u;
+            animatedHit = true;
+            if (dimmers[base + 3u].w <= 0.0) continue;
+        }
+        const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
+        float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
+        if (vehicleLamp)
+        {
             // The native VS applies the dimmer before interpolation. Alpha
             // indexes a channel per vertex and never attenuates the lens.
             const uint channel = color.x >> 24u;
@@ -632,9 +634,16 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
                 vertex.rgb = VehicleLampVertex(color.x, base) * weights.x +
                              VehicleLampVertex(color.y, base) * weights.y +
                              VehicleLampVertex(color.z, base) * weights.z;
-            strength = dimmers[base + 3u].w;
-            animatedHit = true;
+            // Black additive layers cannot obscure anything. Retain the
+            // texture alpha of non-additive layers even when unlit.
+            if (additive && !any(vertex.rgb > 0.0)) continue;
         }
+        const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
+        float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
+        bool animated;
+        coord = EmissionUV(offsets.w, coord, strength, animated);
+        animatedHit = animatedHit || animated;
+        if (vehicleLamp) strength = dimmers[base + 3u].w;
         if (materialFlags & 128u) strength *= nightEmission;
         if (strength <= 0.0) continue;
         // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.
@@ -649,7 +658,6 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         // Filter colour and coverage at the same UV so narrow strokes do not
         // disappear between point-sampled alpha texels. ONE/ONE ignores alpha.
-        const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
         const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
         const float4 texel = SampleTextureRGBA(meta.z, coord);
         // The native lens VS writes one to output alpha after using
@@ -2410,6 +2418,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         return;
     }
 
+    bool followEmitter = false;
     int skip = IsCheckerSkipped(id.xy, rough) ? 1 : (IsRoughSkipped(id.xy, rough) ? 2 : 0);
     if ((flags & FlagAdaptive) != 0u || budgetPressure > 0.0)
     {
@@ -2423,7 +2432,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
         if ((flags & FlagHistoryValid) && prev.w > 0.01 && all(tap >= 0) && all(tap < int2(renderSize)))
         {
             const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-            stable = old.w != TransientEmission && abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+            const bool sameSurface = abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+            followEmitter = sameSurface && old.w == TransientEmission;
+            stable = sameSurface && !followEmitter;
             if (stable)
             {
                 const int2 side = min(tap + int2(1,0), int2(renderSize) - 1);
@@ -2440,7 +2451,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
         const bool urgent = !stable || rough < 0.10 || speed > 8.0 || variance > 0.45;
         if (urgent)
         {
-            if (flags & FlagAdaptive) skip = 0;
+            if (followEmitter || (flags & FlagAdaptive)) skip = 0;
         }
         else if (rough >= max(0.46 - 0.16 * strength, fullRoughness) && viewDepth > 70.0 - 45.0 * strength &&
                  contribution < 0.55 && speed < 3.0 && variance < 0.2)
@@ -2486,7 +2497,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
         // top layer determines the reflected ray spread on glossy paint.
         const uint category = uint(materialId[pixel] * 255.0 + 0.5) & 7u;
         const float coat = category == 2u ? smoothstep(0.50, 0.60, gbufferSpecular[pixel].g) : 0.0;
-        const float rayRoughness = lerp(rough, min(rough, 0.10), coat);
+        // Periodically sample the centre of the coat lobe to find narrow
+        // lenses. Re-test that direction after a transient hit, never its RGB.
+        const uint phase = (flags & FlagFastChecker) ? frame >> 1u : frame;
+        const bool centre = followEmitter || ((id.x + 2u * id.y + phase) & 3u) == 0u;
+        const float rayRoughness = lerp(rough, centre ? 0.0 : min(rough, 0.10), coat);
         const float radius = sqrt(Random(state)) * rayRoughness * rayRoughness * 0.35;
         const float3 tangent = normalize(cross(abs(reflDir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), reflDir));
         const float3 dir = normalize(reflDir + radius * (cos(angle) * tangent + sin(angle) * cross(reflDir, tangent)));
