@@ -583,7 +583,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit)
 // Tags fit exactly in half precision. Zero is static, one is ambiguous.
 // Record dark lenses too, before any rejection on brightness or phase.
 static const uint FirstVehicleTag = 2u;
-static const uint SirenTag = 2047u; // composite only, always transient in history
+static const uint SirenTag = 2047u; // exact in FP16, never reuse the previous flash
 static const uint FirstSignalTag = 1025u;
 static const uint FirstLampTag = FirstSignalTag + 4u * 3u * 3u;
 uint MergeEmissionTag(uint prior, uint tag)
@@ -633,15 +633,18 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             channelMask = (1u << min(channels.x,15u)) | (1u << min(channels.y,15u)) | (1u << min(channels.z,15u));
             InterlockedOr(workList[report], channelMask);
         }
-        if (meta.z == 0u || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
+        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + 16u);
+        const uint materialFlags = meta.y >> 24;
+        const uint group = offsets.w & (65535u & ~0x2000u); // exclude SignalDisc
+        const bool signal = group != 0u && group <= 4u && (materialFlags & 64u) != 0u;
+        const bool disc = signal && (offsets.w & 0x2000u) != 0u;
+        if ((!disc && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
             continue;
         if (t > solidDistance + 0.03 &&
             (!vehicleLamp || !vehicleOwner ||
              instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != vehicleOwner)) continue;
         if (inspect) InterlockedOr(workList[report + 1u], channelMask);
-        const uint materialFlags = meta.y >> 24;
         float strength = asfloat(meta.w);
-        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + 16u);
         const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
@@ -679,7 +682,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
-        if (!vehicleLamp)
+        if (!vehicleLamp && !disc)
         {
             bool animated;
             coord = EmissionUV(offsets.w, coord, strength, animated);
@@ -692,8 +695,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         if (strength <= 0.0) continue;
         // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.
-        const uint group = offsets.w & 65535u;
-        const bool signal = group != 0u && group <= 4u && (materialFlags & 64u) != 0u;
+        float3 phaseColor = 0.0;
         if (signal)
         {
             // Use the triangle centre so all pixels of a lens switch together at atlas seams.
@@ -703,11 +705,17 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             animatedHit = MergeEmissionTag(animatedHit, FirstSignalTag + (group - 1u) * 9u + lens * 3u + activeRow);
             if (lens != activeRow)
                 continue;
+            // PS 11B draws a solid disc. Only its position and row come
+            // from the fixture, whose diffuse atlas includes baked shading.
+            phaseColor = lens == 0u ? float3(1,0,0) : lens == 1u ?
+                float3(1,0.5,0.05/12.0) : float3(0.015,1,0.015);
         }
         // Filter colour and coverage at the same UV so narrow strokes do not
         // disappear between point-sampled alpha texels. ONE/ONE ignores alpha.
         const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
-        const float4 texel = SampleTextureRGBA(meta.z, coord);
+        float4 texel;
+        if (disc) texel = float4(phaseColor, 1.0);
+        else texel = SampleTextureRGBA(meta.z, coord);
         // The native lens VS writes one to output alpha after using
         // input alpha as the channel ID. The PS preserves texture coverage.
         const float alpha = vehicleLamp ? texel.a : unscaled ? 1.0 : texel.a * vertex.a;
@@ -882,33 +890,39 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
 float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false)
 {
     float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner,mainReflection);
-    if ((debugView && debugView != 6u) || result.a < 0.001 || (!particleCount && !distantCount)) return result;
+    if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return result;
+    // FillSprites puts the native siren quads first. An opaque lamp or
+    // sign behind a pulled-forward quad must not mask that quad.
+    uint j = 0u;
+    float3 frontGlow = 0.0;
     float3 glow = 0;
     float nearest = 1e6;
     float4 blended = 0;
     float transmission = 1.0;
     bool siren = false;
-    [loop] for (uint j = 0; j < particleCount; ++j)
+    [loop] for (; j < particleCount; ++j)
     {
         const float toward = particleShape[j].z;
-        if (toward > 0.0)
-        {
-            // The camera-facing quad is pulled in front of its glass. Use the
-            // reflected view for this offset, keeping the real emitter anchored.
-            const SceneSprite s = particles[j];
-            const float3 offset = s.position - ray.Origin;
-            const float centre = dot(offset, ray.Direction);
-            const float t = centre - toward;
-            if (t <= ray.TMin || t >= solidDistance) continue;
-            const float3 delta = offset - ray.Direction * centre;
-            const float falloff = 1.0 - dot(delta, delta) / max(1e-6, s.radius * s.radius);
-            if (falloff <= 0.0) continue;
-            glow += s.color * (falloff * falloff);
-            nearest = min(nearest, t);
-            siren = true;
-        }
-        else SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission,particleShape[j].xy);
+        if (toward <= 0.0) break;
+        // Apply the native view offset along the reflected ray.
+        const SceneSprite s = particles[j];
+        const float3 toLight = s.position - ray.Origin;
+        const float centre = dot(toLight, ray.Direction);
+        const float t = centre - toward;
+        if (t <= ray.TMin || t >= solidDistance) continue;
+        const float3 delta = toLight - ray.Direction * centre;
+        const float falloff = 1.0 - dot(delta, delta) / max(1e-6, s.radius * s.radius);
+        if (falloff <= 0.0) continue;
+        const float3 flash = s.color * (falloff * falloff);
+        if (firstDistance < 0.0 || t < firstDistance) frontGlow += flash;
+        else if (result.a >= 0.001) glow += flash;
+        else continue;
+        nearest = min(nearest, t);
+        siren = true;
     }
+    if (result.a < 0.001 && !siren) return result;
+    [loop] for (; j < particleCount && result.a >= 0.001; ++j)
+        SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission,particleShape[j].xy);
     float2 offset = ray.Origin.xy - EyePosition().xy;
     if (distantCount && (solidDistance >= ray.TMax || solidDistance > 200.0) && dot(offset,offset) < 625.0 &&
         dot(ray.Direction.xy,ray.Direction.xy) > 0.01)
@@ -929,7 +943,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     if (nearest < 1e6)
     {
         float3 scatter = blended.rgb * ((1.0-transmission)/max(0.0001,blended.a));
-        result.rgb += (glow * transmission + scatter) * result.a;
+        result.rgb += frontGlow + (glow * transmission + scatter) * result.a;
         result.a *= transmission;
         dynamicEmission = siren ? SirenTag : 1u;
         firstDistance = firstDistance < 0.0 ? nearest : min(firstDistance,nearest);
@@ -2691,17 +2705,18 @@ void Trace(uint3 id : SV_DispatchThreadID)
         }
         // A scrolling dot can switch on stationary backing, including
         // ordinary facade geometry matched by TickerAt.
-        if (solid && (hit.ticker || hit.emissionChanged)) dynamicEmission = 1u;
+        if (solid && (hit.ticker || hit.emissionChanged) && dynamicEmission != SirenTag) dynamicEmission = 1u;
         if (dynamicEmission)
         {
             movingHit = true;
             // w = 0 keeps this out of the rigid displacement path.
             // Preserve only measured lens radiance above the scene ceiling.
             // Overlapping channels on the same housing have an ambiguous tag.
-            const bool lens = dynamicEmission == SirenTag || (dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstSignalTag) ||
+            const bool lens = dynamicEmission == SirenTag || (dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstLampTag) ||
                 (dynamicEmission == 1u && hit.vehicleOwner != 0u);
-            reflectionMotion[id.xy] = float4(dynamicEmission == SirenTag ? 1.0 : float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
+            reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
         }
+        float3 foregroundFlash = 0.0;
         if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {
             if (hitDist < 0.0)
@@ -2714,9 +2729,18 @@ void Trace(uint3 id : SV_DispatchThreadID)
                 hitDist = emissionDistance;
                 if (!dynamicEmission) reflectionMotion[id.xy] = 0.0;
             }
-            radiance = CompositeEmission(radiance, emission, dynamicEmission, confidence);
+            const float3 combined = CompositeEmission(radiance, emission, dynamicEmission, confidence);
+            if (dynamicEmission == SirenTag && emissionDistance < hitDist)
+            {
+                // Glass behind a flash still tints the background. Only
+                // trace up to the flash for the added radiance.
+                radiance *= emission.a;
+                foregroundFlash = (combined - radiance) * PaneTransmission(ray, emissionDistance);
+            }
+            else radiance = combined;
         }
-        if (hitDist > 0.0 && (!debugView || debugView == 6u)) radiance *= PaneTransmission(ray, hitDist);
+        if (hitDist > 0.0 && (!debugView || debugView == 6u))
+            radiance = radiance * PaneTransmission(ray, hitDist) + foregroundFlash;
         // Pass lens radiance or a source tag through the motion UAV. History
         // stays in scene units so the same colour/depth tests run in view 6.
         if (debugView == 7u)
@@ -2895,7 +2919,10 @@ void Temporal(uint3 id : SV_DispatchThreadID)
             {
                 const uint tag = uint(objectMotion.x);
                 geometry.w = -1.0 - float(tag);
-                if (tag >= FirstLampTag)
+                // Re-trace this pixel on the next checker phase, without
+                // ever blending a previous flash into the current one.
+                if (tag == SirenTag) expectedTag = 0.0;
+                else if (tag >= FirstLampTag)
                 {
                     const uint lamp = tag - FirstLampTag;
                     const uint oldLamp = lampHistory[lamp >> 2u][lamp & 3u];

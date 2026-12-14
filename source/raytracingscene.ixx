@@ -95,6 +95,7 @@ namespace
         bool facade = false;
         uint32_t materialFlags = 0;
         bool emissiveOnly = false;
+        bool signalDisc = false;
         uint32_t additiveBlend = 0;
         float emissiveMultiplier = 1.0f;
         std::array<float, 3> signalAxis{}; // local X of a traffic head in model space
@@ -1710,6 +1711,7 @@ namespace
         {
             // PS 11B writes a peak of 12 for all three phases. The underlying
             // fixture carries baked lighting in vertex RGB, not the disc tint.
+            mesh->signalDisc = true;
             mesh->emissiveMultiplier = 12.0f;
             mesh->colors.clear();
         }
@@ -5290,6 +5292,7 @@ namespace
                 if (mesh.window && diffuseSlot && index >= snapshot->instances.size())
                     link.windowSlots[mesh.id] = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
+                if (mesh.signalDisc) out.MaterialSlots |= Protocol::SignalDisc;
                 out.MaterialSlots |= mesh.additiveBlend;
                 if (diffuseSlot && sign.texture)
                 {

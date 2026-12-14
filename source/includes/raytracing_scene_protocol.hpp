@@ -124,6 +124,7 @@ namespace RayTracingSceneProtocol
     static_assert(sizeof(EmissiveDraw) == 32);
 
     // Low bits of MaterialSlots on emissive geometry only. Keep the high word for UV animation.
+    constexpr uint32_t SignalDisc = 1u << 13; // PS 11B over a reflective fixture
     constexpr uint32_t Additive = 1u << 15; // SRCALPHA / ONE
     constexpr uint32_t UnscaledAdditive = Additive | (1u << 14); // ONE / ONE
 
