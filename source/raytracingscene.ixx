@@ -1705,6 +1705,13 @@ namespace
                     break;
                 }
         }
+        if (source.trafficSignal && EffectNamed(source.shader, "gta_normal_spec_reflect_emissive", true))
+        {
+            // PS 11B writes a peak of 12 for all three phases. The underlying
+            // fixture carries baked lighting in vertex RGB, not the disc tint.
+            mesh->emissiveMultiplier = 12.0f;
+            mesh->colors.clear();
+        }
         if (source.storefront)
         {
             float largest = 0.0f;
@@ -1766,7 +1773,7 @@ namespace
     // Other strong emitters on the same lamp assembly use different textures.
     bool IsSignalLens(uintptr_t shader)
     {
-        if (!EffectNamed(shader, "gta_emissivestrong"))
+        if (!EffectNamed(shader, "gta_emissivestrong") && !EffectNamed(shader, "gta_normal_spec_reflect_emissive", true))
             return false;
         const auto params = Read<uintptr_t>(shader + 0x14);
         const auto types = Read<uintptr_t>(shader + 0x24);
@@ -1855,15 +1862,20 @@ namespace
                     const bool nightEmission = EffectNamed(shader, "gta_emissivenight", true) ||
                         EffectNamed(shader, "gta_glass_emissivenight", true) ||
                         EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
-                    const bool signal = bucket == 4 && IsSignalLens(shader);
+                    const bool signalAtlas = bucket == 4 && IsSignalLens(shader);
+                    const bool signal = signalAtlas && !reflectiveFixture;
                     const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t));
                     if (!geometry || !shader) continue;
+                    // BM_NYtraflite6d has an opaque lens underneath the late signal disc.
+                    // Keep that surface for unlit rows and trace the phased layer separately.
+                    if (signalAtlas && reflectiveFixture)
+                        result.push_back({ geometry, shader, true, false, false, true, false, true, 0u, true });
                     // Strong neon (including 60 Diner) also works before the first visible draw.
                     // Reflective lamp housings share their shader with bulbs, so require a live
                     // positive additive pass for those instead of making entire poles glow.
                     const bool strong = !signal && EffectNamed(shader, "gta_emissivestrong", true);
                     const bool forward = bucket != 0 && bucket != 2 && bucket != 3;
-                    uint32_t additiveBlend = !signal && !storefront && (forward || bucket == 2 || bucket == 3) ?
+                    uint32_t additiveBlend = !signalAtlas && !storefront && (forward || bucket == 2 || bucket == 3) ?
                         ObservedBlend(modelId, geometry, shader) : 0u;
                     const bool alphaDraw = additiveBlend == ObservedAlpha;
                     if (alphaDraw) additiveBlend = 0;
@@ -2271,6 +2283,22 @@ namespace
         auto index = Read<uint16_t>(child + 0x0C);
         if (bones <= 0x10000 || matrices <= 0x10000 || !count || count > 192 || index >= count)
             return false;
+        // The traffic head and pedestrian box can have reversed physics
+        // group indices. Use the drawable index only for that verified pair.
+        const auto drawableIndex = Read<uint16_t>(child + 0x0E);
+        if (drawableIndex != index && drawableIndex < count)
+        {
+            const auto named = [&](uint16_t bone, const char* suffix)
+            {
+                char name[64]{};
+                if (!Copy(name, Read<uintptr_t>(bones + size_t(bone) * 0xE0), sizeof(name) - 1)) return false;
+                const auto* part = std::strrchr(name, '_');
+                return part && !_stricmp(part, suffix);
+            };
+            if ((named(index, "_pedbox") && named(drawableIndex, "_traflite")) ||
+                (named(index, "_traflite") && named(drawableIndex, "_pedbox")))
+                index = drawableIndex;
+        }
         result = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
         for (unsigned depth = 0; depth < count; ++depth)
         {
