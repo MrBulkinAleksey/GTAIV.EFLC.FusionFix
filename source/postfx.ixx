@@ -727,6 +727,13 @@ private:
             if (i < std::size(kSections))
                 ProfilerMark(device, kSections[i], begin);
         };
+        RenderSkip::pTickerHistory = []() -> IDirect3DSurface9*
+        {
+            auto& R = PostFxResources;
+            if (!R.bSSRHistoryThisFrame || R.nSSRHistoryFrame != FrameHistory::Frame()) return nullptr;
+            if (!R.SSREnabled() && !R.RTReflectionsEnabled() && !R.RTWaterFlags()) return nullptr;
+            return R.SSRHistorySurf;
+        };
         Upscaler::RayTracingRequested = []()
             {
                 auto& R = PostFxResources;
@@ -1350,6 +1357,7 @@ private:
                         pDevice->SetRenderTarget(0, PostFxResources.SSRSurf);
                         pDevice->StretchRect(PostFxResources.HDRFullScreenSurface, nullptr, PostFxResources.SSRHistorySurf, nullptr, D3DTEXF_NONE);
                         pDevice->SetRenderTarget(0, PostFxResources.HDRFullScreenSurface);
+                        RenderSkip::tickerReplays = 0;
                         PostFxResources.bSSRHistoryThisFrame = true;
                         SSRTrace::Line("fog pass: history copied");
                         PostFxResources.nSSRHistoryFrame = FrameHistory::Frame();

@@ -4349,6 +4349,19 @@ namespace
         data.Columns += columns;
     }
 
+    // CE flushes each board with five pointer arguments and clears its dot
+    // count on return. Scope the replay to this call, including SSR-only mode.
+    using TickerBatch = void (__cdecl*)(void*, void*, uint32_t*, void*, void*);
+    TickerBatch drawTickerBatch = nullptr;
+
+    void __cdecl DrawTickerWithHistory(void* dots, void* colors, uint32_t* count, void* right, void* up)
+    {
+        auto* saved = RenderSkip::tickerHistory;
+        RenderSkip::tickerHistory = count && *count && RenderSkip::pTickerHistory ? RenderSkip::pTickerHistory() : nullptr;
+        drawTickerBatch(dots, colors, count, right, up);
+        RenderSkip::tickerHistory = saved;
+    }
+
     void ObserveTicker(SafetyHookContext& regs) noexcept
     {
         if (!reflectionsEnabled.load(std::memory_order_relaxed)) return;
@@ -4951,6 +4964,7 @@ namespace
                         !std::memcmp(site + 0x4c, "\xe8\x19\x17\x0e\x00", 5))
                     {
                         static auto tickerHook = safetyhook::create_mid(site, ObserveTicker);
+                        drawTickerBatch = injector::MakeCALL(site + 0x4c, DrawTickerWithHistory).get();
                     }
                 }
                 if (const auto base = SceneCEBase())
@@ -5073,7 +5087,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return "DXR packet unavailable";
+        return std::format("DXR packet unavailable, ticker replays {}", RenderSkip::tickerReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -5169,11 +5183,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("transition meshes {} distant cars {} cinematic lights {} ",fades,farCars,cinematic) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.

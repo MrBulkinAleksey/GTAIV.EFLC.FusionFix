@@ -635,6 +635,26 @@ namespace DxrReflections
                 if (cb.waterFlags)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
+                if (cb.tickers.Count)
+                {
+                    TickerCells cells{};
+                    for (uint32_t i = 0; i < (std::min)(cb.tickers.Count, Protocol::MaxTickerRuns); ++i)
+                    {
+                        const auto& run = cb.tickers.Runs[i];
+                        const float pad = (std::max)(0.5f, 3.f * run.RowPitch);
+                        auto edge = [&](int axis, bool upper)
+                        {
+                            const float a = run.Origin[axis];
+                            const float b = a + run.Step[axis] * float(run.Range >> 16);
+                            const float pos = upper ? (std::max)(a,b) + pad : (std::min)(a,b) - pad;
+                            return int(std::floor((pos - cb.gridOrigin[axis]) / 24.f));
+                        };
+                        for (int y = (std::max)(0, edge(1,false)); y <= (std::min)(15, edge(1,true)); ++y)
+                            for (int x = (std::max)(0, edge(0,false)); x <= (std::min)(15, edge(0,true)); ++x)
+                                cells[y*16+x][i >> 5] |= 1u << (i & 31u);
+                    }
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TickerOffset, cells, sizeof(cells));
+                }
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, motion, reactive, nativeOutput);
 
                 cmd->SetComputeRootSignature(rootSig.Get());
@@ -814,7 +834,11 @@ namespace DxrReflections
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 EffectsOffset = RippleOffset + sizeof(Ripples::Data);
-        static constexpr UINT64 ConstantStride = EffectsOffset + ((sizeof(Protocol::Effects) + sizeof(Ripples::Surface) + 255) & ~UINT64(255));
+        // Each light-grid cell indexes up to 96 live LED runs in b2.
+        using TickerCells = uint32_t[256][4];
+        static_assert(Protocol::MaxTickerRuns == 96);
+        static constexpr UINT64 TickerOffset = EffectsOffset + sizeof(Protocol::Effects) + sizeof(Ripples::Surface);
+        static constexpr UINT64 ConstantStride = (TickerOffset + sizeof(TickerCells) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);

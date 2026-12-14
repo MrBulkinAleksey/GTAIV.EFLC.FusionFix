@@ -70,6 +70,7 @@ cbuffer SceneEffects : register(b2)
     uint4 wakeSlopes[1152];
     float4 swellGrid;
     uint4 swellSlopes[1152];
+    uint4 tickerCells[256]; // three 32-bit run masks per light-grid cell
 };
 
 cbuffer Constants : register(b0)
@@ -393,6 +394,7 @@ struct HitInfo
     bool frontFace;
     bool dynamic;
     bool ticker;
+    bool staticBuilding;
     bool foliage;
     bool textured;
     uint family;
@@ -1048,6 +1050,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     {
         info.albedo = float3(0.45, 0.45, 0.46);
     }
+    info.staticBuilding = stamp.z != 0u;
     info.ticker = (stamp.w & 256u) != 0u; // InstanceFlags::Ticker
     // Restrict material overrides to known shader families. Keep the texture
     // response within each family, including the coarse fallback without maps.
@@ -1769,7 +1772,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
 
     const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
     confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, storefront ? 0.06 : 0.04, edge);
-    // The ticker's dots are drawn after the pre-fog copy. Use the current HDR
+    // History may lack the late ticker replay. Use the current HDR
     // image only on the depth-tested backing. Do not cache moving letters or
     // smear their one-pixel strokes with the normal rough-surface prefilter.
     if (ticker)
@@ -1820,12 +1823,22 @@ uint ScreenSlot(float3 position, uint slot)
 // Intersect the live grid just in front of the solid ticker backing. The
 // native draw uses orange (0xffff8000) corona sprites, five rows per column.
 // Match its observed HDR peak and soften the edge of each reflected dot.
-bool TickerAt(float3 hitPos, float3 viewDir, out float intensity)
+bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float intensity)
 {
     intensity = 0.0;
+    const int2 tile = int2(floor((hitPos.xy - gridOrigin.xy) / 24.0));
+    uint3 runs = ~0u;
+    if (all(tile >= 0) && all(tile < 16))
+        runs = tickerCells[tile.y * 16 + tile.x].xyz;
+    else if (!backing)
+        return false;
     [loop]
-    for (uint i = 0u; i < min(tickerInfo.x, 96u); ++i)
+    while (any(runs))
     {
+        const uint word = runs.x ? 0u : (runs.y ? 1u : 2u);
+        const uint i = word * 32u + firstbitlow(runs[word]);
+        runs[word] &= runs[word] - 1u;
+        if (i >= min(tickerInfo.x, 96u)) break;
         const TickerRun run = tickerRuns[i];
         const float3 relative = hitPos - run.origin;
         const uint columns = run.range >> 16;
@@ -1834,7 +1847,14 @@ bool TickerAt(float3 hitPos, float3 viewDir, out float intensity)
         const float facing = dot(viewDir.xy, normal);
         if (abs(facing) < 1e-5) continue;
         const float t = -dot(relative.xy, normal) / facing;
-        if (abs(t) > max(0.5, 3.0 * run.pitch)) continue;
+        // Some marquees are part of the building atlas. Require a close,
+        // parallel wall before replacing a small patch of an untagged facade.
+        if (!backing)
+        {
+            if (abs(t) > clamp(3.0 * run.pitch, 0.15, 0.5)) continue;
+            if (abs(dot(n.xy, normal)) < 0.85 * length(normal)) continue;
+        }
+        else if (abs(t) > max(0.5, 3.0 * run.pitch)) continue;
         const float3 local = relative + t * viewDir;
         const float u = dot(local.xy, axis) / dot(axis, axis);
         const float v = (u * run.columnStep.z - local.z) / run.pitch;
@@ -1853,15 +1873,16 @@ bool TickerAt(float3 hitPos, float3 viewDir, out float intensity)
     return false;
 }
 
-float3 ShadeHit(HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence)
+float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence)
 {
 #ifndef DXR_COMPACT_TRACE
     [branch]
-    if (hit.ticker && tickerInfo.x != 0u)
+    if ((hit.ticker || hit.staticBuilding) && tickerInfo.x != 0u)
     {
         float intensity;
-        if (TickerAt(hitPos, viewDir, intensity))
+        if (TickerAt(hitPos, viewDir, hit.ticker, hit.worldNormal, intensity))
         {
+            hit.dynamic = true;
             confidence = 1.0;
             return hit.albedo * ambientColor * ambientScale + float3(8.38, 4.21, 0.0) * intensity;
         }
@@ -2317,12 +2338,12 @@ void Trace(uint3 id : SV_DispatchThreadID)
         CountEvent(2);
         if (TraceMaterial(ray, RAY_FLAG_NONE, savings > 0.25, hit, rough < 0.3))
         {
-            movingHit = hit.dynamic;
             reflectionMotion[id.xy] = hit.motion;
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t + hit.paneOffset;
             float confidence;
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence);
+            movingHit = hit.dynamic;
             radiance = InspectHit(hit, radiance);
         }
         else
