@@ -14,12 +14,15 @@ void Skin(uint i : SV_DispatchThreadID)
     if (!bones)
     {
         float3 lo = asfloat(palette.Load3(0));
-        float3 uvw = saturate((p-lo) * asfloat(palette.Load3(12)));
+        float3 uvw = 2.0 * saturate((p-lo) * asfloat(palette.Load3(12)));
+        uint3 cell = min((uint3)uvw,1u);
+        uvw -= float3(cell);
         float3 delta = 0.0;
         [unroll] for (uint c = 0; c < 8; ++c)
         {
             float3 w = lerp(1.0-uvw,uvw,float3(c&1u,(c>>1u)&1u,c>>2u));
-            delta += w.x*w.y*w.z * asfloat(palette.Load3(48+c*12));
+            uint node = cell.x + (c&1u) + 3u*(cell.y + ((c>>1u)&1u)) + 9u*(cell.z + (c>>2u));
+            delta += w.x*w.y*w.z * asfloat(palette.Load3(48+node*12));
         }
         posed.Store3(i*12, asuint(p + delta));
         return;

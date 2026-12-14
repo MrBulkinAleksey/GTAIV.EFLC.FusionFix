@@ -34,8 +34,9 @@ namespace DxrScene
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
         float previous[3][4];
         uint32_t motionFrame, valid, staticBuilding, extraFlags;
+        uint32_t surface, layers, tint, damage;
     };
-    static_assert(sizeof(InstanceMeta) == 96);
+    static_assert(sizeof(InstanceMeta) == 112 && offsetof(InstanceMeta, surface) == 96);
 
     class Scene
     {
@@ -1121,7 +1122,7 @@ namespace DxrScene
                     const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
                     const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
                     const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
-                    if (((mesh.Flags & Protocol::GeometryFlags::Deform) && mesh.Reserved != 3) ||
+                    if (((mesh.Flags & Protocol::GeometryFlags::Deform) && mesh.Reserved != 8) ||
                         (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
                         !mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
                         throw std::runtime_error("invalid scene mesh counts");
@@ -1436,6 +1437,10 @@ namespace DxrScene
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
                 meta.materialSlots = instance.MaterialSlots;
+                meta.surface = instance.Surface;
+                meta.layers = instance.Layers;
+                meta.tint = instance.Tint;
+                meta.damage = instance.Damage;
                 meta.extraFlags = instance.Flags & ~0xffu;
                 meta.staticBuilding = i >= shared->DynamicCount && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::Building) && !bottom.cutout;

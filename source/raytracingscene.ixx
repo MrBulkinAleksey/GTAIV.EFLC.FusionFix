@@ -66,11 +66,13 @@ namespace
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
-        std::vector<uint32_t> colors; // RGBA8 per vertex for emissive materials
+        std::vector<uint32_t> colors; // RGBA8, or secondary half2 for vehicle overlays
         std::vector<SkinVertex> skin; // empty if unskinned
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
         uintptr_t normalTexture = 0, specTexture = 0;
+        uintptr_t dirtTexture = 0, liveryTexture = 0, damageTexture = 0;
+        uint32_t surface = 0, tint = 0;
         uintptr_t diffuseParameter = 0; // sampler pointer in the native material parameter array
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
         bool ticker = false;
@@ -859,6 +861,10 @@ namespace
             const auto hash = hashes ? Read<uint32_t>(hashes + size_t(i) * 4) : 0u;
             switch (hash)
             {
+            case 0x7e9a27feu: mesh.dirtTexture = resolved; continue; // DirtSampler
+            case 0x05645204u: mesh.liveryTexture = resolved; continue; // TextureSampler2
+            case 0xf6543dd6u: mesh.damageTexture = resolved; continue; // damageTextureSampler
+            case 0x2b5170fdu: // TextureSampler
             case 0xf1fe2b71u: // DiffuseSampler
                 mesh.grcTexture = resolved;
                 mesh.diffuseParameter = params + i * sizeof(uintptr_t);
@@ -1090,7 +1096,8 @@ namespace
         uint16_t model;
         uint16_t positionOffset;
         uint16_t colorOffset;
-        uint16_t uvOffset;
+        uint16_t uvOffset, uv1Offset;
+        uint8_t uv1Type;
         uint16_t weightOffset;
         uint16_t indexOffset;
         uint16_t boneMapCount;
@@ -1114,7 +1121,7 @@ namespace
         size_t Bytes() const
         {
             const size_t vertexBytes = 3 * sizeof(float) + (uvType ? sizeof(uint32_t) : 0) +
-                (hasSkinning ? sizeof(SkinVertex) : 0) + (emissive && hasColor ? sizeof(uint32_t) : 0);
+                (hasSkinning ? sizeof(SkinVertex) : 0) + (uv1Type || ((emissive || decal) && hasColor) ? sizeof(uint32_t) : 0);
             return size_t(vertexCount) * vertexBytes + size_t(indexCount) * sizeof(uint32_t);
         }
     };
@@ -1213,6 +1220,12 @@ namespace
                 mesh.hasColor = true;
                 mesh.colorOffset = element.Offset;
             }
+            else if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == 1 && allowSkinned)
+            {
+                if (element.Type == D3DDECLTYPE_FLOAT2 && element.Offset + 8u <= mesh.stride) mesh.uv1Type = 1;
+                if (element.Type == D3DDECLTYPE_FLOAT16_2 && element.Offset + 4u <= mesh.stride) mesh.uv1Type = 2;
+                mesh.uv1Offset = element.Offset;
+            }
             else if (element.Usage == D3DDECLUSAGE_TEXCOORD && !element.UsageIndex)
             {
                 if (element.Type == D3DDECLTYPE_FLOAT2 && element.Offset + 8u <= mesh.stride)
@@ -1231,6 +1244,102 @@ namespace
     }
 
     bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha);
+
+    bool LayerPreset(uintptr_t shader)
+    {
+        return EffectNamed(shader,"gta_decal",true) || EffectNamed(shader,"gta_decal_dirt",true) ||
+            EffectNamed(shader,"gta_decal_glue",true) || EffectNamed(shader,"gta_normal_decal",true) ||
+            EffectNamed(shader,"gta_spec_decal",true) || EffectNamed(shader,"gta_normal_spec_decal",true);
+    }
+
+    bool AlphaPreset(uintptr_t shader)
+    {
+        return EffectNamed(shader,"gta_alpha",false) || EffectNamed(shader,"gta_normal_alpha",false) ||
+            EffectNamed(shader,"gta_spec_alpha",false) || EffectNamed(shader,"gta_normal_spec_alpha",false);
+    }
+
+    struct TextureRule { uint32_t family = 0, flags = 0; };
+    std::unordered_map<std::string, TextureRule> materialRules;
+
+    // Immutable during scene collection. Keys are complete texture names,
+    // never substrings or process-local resource addresses.
+    void ReadMaterialRules(CIniReader& ini)
+    {
+        namespace I = Protocol::InstanceFlags;
+        namespace S = Protocol::SurfaceFlags;
+        const auto read = [&](const char* key, uint32_t family, uint32_t flags)
+        {
+            auto names = ini.ReadString("DXRMATERIALS",key,"");
+            size_t start = 0;
+            while (start < names.size())
+            {
+                size_t end = names.find(',',start);
+                auto name = names.substr(start,end-start);
+                name.erase(0,name.find_first_not_of(" \t"));
+                name.erase(name.find_last_not_of(" \t")+1);
+                for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+                if (!name.empty())
+                {
+                    auto& rule = materialRules[name];
+                    if (family) rule.family = family;
+                    rule.flags |= flags;
+                }
+                if (end == std::string::npos) break;
+                start = end+1;
+            }
+        };
+        read("Metal",I::Metal,0);
+        read("Masonry",I::Masonry,0);
+        read("Fabric",I::Fabric,0);
+        read("Plastic",I::Plastic,0);
+        read("Road",I::Road,0);
+        read("Foliage",I::Foliage,0);
+        read("Grass",I::Grass,0);
+        read("Fence",I::Fence,0);
+        read("Dry",0,S::Dry);
+        read("IgnoreAlpha",0,S::Opaque);
+    }
+
+    void SurfaceProperties(uintptr_t shader, Mesh& mesh)
+    {
+        namespace S = Protocol::SurfaceFlags;
+        namespace I = Protocol::InstanceFlags;
+        if (EffectNamed(shader,"gta_vehicle_interior",true) || EffectNamed(shader,"gta_vehicle_interior2",true))
+            mesh.surface |= S::Dry | S::Interior;
+        if (EffectNamed(shader,"gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
+        if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
+            mesh.surface |= S::Skin | S::Opaque;
+        if (EffectNamed(shader,"gta_wire",true)) mesh.surface |= S::Dry;
+        if (mesh.surface & S::Interior || EffectNamed(shader,"gta_vehicle_badges",true) ||
+            EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
+            EffectNamed(shader,"gta_vehicle_lights",true) || EffectNamed(shader,"gta_vehicle_nosplash",true))
+        {
+            const auto hashes = Read<uintptr_t>(shader+0x34), params = Read<uintptr_t>(shader+0x14);
+            const auto count = Read<uint8_t>(shader+0x1c);
+            for (unsigned j = 0; hashes && params && j < count && j < 32; ++j)
+            {
+                if (Read<uint32_t>(hashes+j*4) != 0x185f047cu) continue; // matDiffuseColor
+                float rgb[3]{};
+                if (Copy(rgb,Read<uintptr_t>(params+j*4),sizeof(rgb)) &&
+                    std::ranges::all_of(rgb,[](float c){ return c >= 0 && c <= 1.f; }))
+                {
+                    mesh.surface |= S::Tint;
+                    for (int k = 0; k < 3; ++k) mesh.tint |= uint32_t(rgb[k]*255.f+0.5f) << (8*k);
+                }
+                break;
+            }
+        }
+        if (materialRules.empty() || !mesh.grcTexture || mesh.emissive || mesh.storefront) return;
+        char name[128]{};
+        if (!Copy(name,Read<uintptr_t>(mesh.grcTexture+0x14),sizeof(name)-1)) return;
+        for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (const auto it = materialRules.find(name); it != materialRules.end())
+        {
+            mesh.surface |= it->second.flags;
+            if (it->second.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair)))
+                mesh.materialFlags = it->second.family;
+        }
+    }
 
     // Name hints apply only to unambiguous texture families. The real normal
     // and gloss maps stay authoritative for mixed and unclassified surfaces.
@@ -1274,7 +1383,11 @@ namespace
         mesh->positions.resize(source.vertexCount);
         if (source.uvType)
             mesh->uvs.resize(source.vertexCount);
-        if (source.emissive && source.hasColor)
+        const bool secondUV = source.uv1Type && source.uvType && !source.emissive && !source.decal &&
+            (EffectNamed(source.shader,"gta_vehicle_paint1",true) || EffectNamed(source.shader,"gta_vehicle_paint2",true) ||
+             EffectNamed(source.shader,"gta_vehicle_paint3",true) || EffectNamed(source.shader,"gta_vehicle_mesh",true));
+        if (secondUV) mesh->surface |= Protocol::SurfaceFlags::SecondUV;
+        if (secondUV || ((source.emissive || source.decal) && source.hasColor))
             mesh->colors.resize(source.vertexCount);
         std::vector<uint16_t> boneMap;
         if (source.hasSkinning)
@@ -1308,7 +1421,16 @@ namespace
                         return {};
                 }
             }
-            if (!mesh->colors.empty())
+            if (secondUV)
+            {
+                if (source.uv1Type == 2) mesh->colors[i] = Read<uint32_t>(vAddr + source.uv1Offset);
+                else
+                {
+                    float uv[2]{};
+                    if (Copy(uv,vAddr + source.uv1Offset,sizeof(uv))) mesh->colors[i] = PackHalf2(uv[0],uv[1]);
+                }
+            }
+            else if (!mesh->colors.empty())
             {
                 uint32_t argb = 0xffffffffu;
                 Copy(&argb, vAddr + source.colorOffset, sizeof(argb));
@@ -1410,11 +1532,12 @@ namespace
         }
         mesh->cutout = source.cutout;
         mesh->materialFlags = MaterialFamily(source.shader, mesh->grcTexture, source.cutout);
+        if (!source.emissive && !source.storefront && source.shader) SurfaceProperties(source.shader,*mesh);
         if (source.decal && !source.emissive && source.uvType && source.shader &&
-            (EffectNamed(source.shader, "gta_decal", true) || EffectNamed(source.shader, "gta_decal_dirt", true)))
+            (LayerPreset(source.shader) || AlphaPreset(source.shader)))
             mesh->materialFlags |= Protocol::InstanceFlags::Layer;
         if (mesh->materialFlags & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair |
-            Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Fence)) mesh->cutout = true;
+            Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Foliage | Protocol::InstanceFlags::Fence)) mesh->cutout = true;
         mesh->decal = source.decal;
         mesh->storefront = source.storefront;
         mesh->emissive = source.emissive;
@@ -1528,6 +1651,7 @@ namespace
 
     // Forward draw observations cross from the render thread to scene collection.
     // Match actual model, triangle count and s0, never a shader name or texture alone.
+    constexpr uint32_t ObservedAlpha = 1u; // internal only, never a protocol blend flag
     struct AdditiveDraw
     {
         uint32_t blend;
@@ -1606,6 +1730,9 @@ namespace
                     const bool forward = bucket != 0 && bucket != 2 && bucket != 3;
                     uint32_t additiveBlend = !signal && !storefront && (forward || bucket == 2 || bucket == 3) ?
                         ObservedBlend(modelId, geometry, shader) : 0u;
+                    const bool alphaDraw = additiveBlend == ObservedAlpha;
+                    if (alphaDraw) additiveBlend = 0;
+                    const bool overlay = (bucket == 2 || alphaDraw) && (LayerPreset(shader) || AlphaPreset(shader));
                     if (strong && !additiveBlend) additiveBlend = Protocol::Additive;
                     const bool vehicleLamp = EffectNamed(shader, "gta_vehicle_lightsemissive", true);
                     if (vehicleLamp) additiveBlend = Protocol::UnscaledAdditive;
@@ -1614,14 +1741,14 @@ namespace
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture;
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
-                    if (forward && !storefront && !opaqueFragment && !emissive &&
+                    if (forward && !storefront && !opaqueFragment && !emissive && !overlay &&
                         !(MaterialFamily(shader, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
                     {
                         ++skipped;
                         continue;
                     }
                     result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || (emissive && !reflectiveFixture),
-                        bucket == 2 && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal });
+                        (bucket == 2 || overlay) && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal });
                 }
             }
             break;
@@ -2173,9 +2300,9 @@ namespace
         for (uint32_t t : {0u,1u,4u,5u})
             if (Natives::IsCarTyreBurst(car,t)) current.flats |= 1u << t;
         if (c.distanceSquared > 26.f*26.f) return current;
-        // Eight displacement samples in model coordinates. Preserve the bind
+        // A 3x3x3 grid of displacement samples in model coordinates. Preserve the bind
         // geometry and interpolate the field on the GPU only for dented panels.
-        auto field = std::make_shared<std::vector<SkinMatrix>>(3);
+        auto field = std::make_shared<std::vector<SkinMatrix>>(8);
         for (int k = 0; k < 3; ++k)
         {
             const float size = model.box[1][k] - model.box[0][k];
@@ -2184,11 +2311,15 @@ namespace
             (*field)[0].m[1][k] = 1.f/size;
         }
         bool bent = false;
-        for (int corner = 0; corner < 8; ++corner)
+        const auto coordinate = [&](int axis, int index)
+        {
+            return model.box[0][axis] + (model.box[1][axis] - model.box[0][axis]) * (0.5f * index);
+        };
+        for (int corner = 0; corner < 27; ++corner)
         {
             Vector3 delta{};
-            Natives::GetCarDeformationAtPos(car, model.box[corner&1][0], model.box[(corner>>1)&1][1],
-                model.box[corner>>2][2], &delta);
+            Natives::GetCarDeformationAtPos(car, coordinate(0,corner%3), coordinate(1,(corner/3)%3),
+                coordinate(2,corner/9), &delta);
             const float d2 = delta.fX*delta.fX + delta.fY*delta.fY + delta.fZ*delta.fZ;
             if (!(d2 <= 2.25f)) continue;
             bent |= d2 > 0.0004f;
@@ -3353,7 +3484,10 @@ namespace
             if (EntityClass::CurrentModel(model, place))
             {
                 std::lock_guard lock(additiveMutex);
-                observedAdditive[AdditiveKey(model, primitives, address)] = {blend, GetTickCount64()};
+                auto& observation = observedAdditive[AdditiveKey(model, primitives, address)];
+                const auto now = GetTickCount64();
+                if (blend != ObservedAlpha || !observation.blend || observation.blend == ObservedAlpha || now - observation.seen > 250)
+                    observation = {blend, now};
             }
         }
         // Other effects can use unrelated constants. Retain their mesh UVs and material gain.
@@ -3571,15 +3705,15 @@ namespace
         DWORD enabled, dst, op, src, depth, write, channels;
         uint32_t blend = 0;
         if (SUCCEEDED(real->GetRenderState(D3DRS_ALPHABLENDENABLE, &enabled)) && enabled &&
-            SUCCEEDED(real->GetRenderState(D3DRS_DESTBLEND, &dst)) && dst == D3DBLEND_ONE &&
+            SUCCEEDED(real->GetRenderState(D3DRS_DESTBLEND, &dst)) && (dst == D3DBLEND_ONE || (!knownShader && dst == D3DBLEND_INVSRCALPHA)) &&
             SUCCEEDED(real->GetRenderState(D3DRS_BLENDOP, &op)) && op == D3DBLENDOP_ADD &&
             SUCCEEDED(real->GetRenderState(D3DRS_ZENABLE, &depth)) && depth &&
             SUCCEEDED(real->GetRenderState(D3DRS_ZWRITEENABLE, &write)) && !write &&
             SUCCEEDED(real->GetRenderState(D3DRS_COLORWRITEENABLE, &channels)) && (channels & 7u) &&
             SUCCEEDED(real->GetRenderState(D3DRS_SRCBLEND, &src)))
         {
-            if (src == D3DBLEND_SRCALPHA) blend = Protocol::Additive;
-            if (src == D3DBLEND_ONE) blend = Protocol::UnscaledAdditive;
+            if (src == D3DBLEND_SRCALPHA) blend = dst == D3DBLEND_ONE ? Protocol::Additive : ObservedAlpha;
+            if (src == D3DBLEND_ONE && dst == D3DBLEND_ONE) blend = Protocol::UnscaledAdditive;
         }
         if (knownShader || blend) ObserveSign(real, primitives, frame, knownShader, blend);
         if (frame % 30 != 0 || sampledFrame == frame) return;
@@ -4146,6 +4280,16 @@ namespace
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
+                out.Surface = mesh.surface;
+                out.Tint = mesh.tint;
+                out.Layers = out.Damage = 0;
+                if ((out.Flags & Protocol::InstanceFlags::Vehicle) && !mesh.emissive && diffuseSlot)
+                {
+                    if ((mesh.surface & Protocol::SurfaceFlags::Livery) && mesh.liveryTexture)
+                        out.Layers = PublishTexture(mesh.liveryTexture,false,serial,now,decodeBudget,texBytes) << 16;
+                    if ((out.Flags >> 24) && mesh.dirtTexture && !(mesh.surface & Protocol::SurfaceFlags::Interior))
+                        out.Layers |= PublishTexture(mesh.dirtTexture,false,serial,now,decodeBudget,texBytes);
+                }
                 if (mesh.window && diffuseSlot && index >= snapshot->instances.size())
                     link.windowSlots[mesh.id] = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
@@ -4190,6 +4334,7 @@ namespace
             FusionFix::onGameInitEvent() += []()
             {
                 CIniReader ini("");
+                ReadMaterialRules(ini);
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {

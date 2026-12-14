@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 28;
+    constexpr uint32_t Version = 29;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -44,7 +44,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Deform = 1u << 8; // three matrices containing a model-space displacement field
         constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
-        constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 after UVs
+        constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 or auxiliary UV after UVs
         constexpr uint32_t Tangents = 1u << 7;
         constexpr uint32_t Emissive = 1u << 6; // non-opaque candidates must not be reported twice
     }
@@ -93,7 +93,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Emissive = 1u << 5;
         constexpr uint32_t EmissiveOnly = 1u << 6;
         constexpr uint32_t EmissiveNight = 1u << 7;
-        // Higher flags travel in the last word of the helper's 96-byte instance metadata.
+        // Higher flags travel in the extraFlags at byte 92 of the helper instance metadata.
         constexpr uint32_t Ticker = 1u << 8;
         constexpr uint32_t Foliage = 1u << 10;
         constexpr uint32_t CarPaint = 1u << 11;
@@ -127,6 +127,17 @@ namespace RayTracingSceneProtocol
     constexpr uint32_t Additive = 1u << 15; // SRCALPHA / ONE
     constexpr uint32_t UnscaledAdditive = Additive | (1u << 14); // ONE / ONE
 
+    namespace SurfaceFlags
+    {
+        constexpr uint32_t Dry = 1u;
+        constexpr uint32_t Opaque = 2u;
+        constexpr uint32_t SecondUV = 4u;
+        constexpr uint32_t Livery = 8u;
+        constexpr uint32_t Skin = 16u;
+        constexpr uint32_t Interior = 32u;
+        constexpr uint32_t Tint = 64u;
+    }
+
     struct Instance
     {
         uint64_t Id;
@@ -139,6 +150,8 @@ namespace RayTracingSceneProtocol
         uint32_t Reserved; // emissive multiplier as float bits for emissive materials
         uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
         float WaterZ;
+        uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
+        uint32_t Tint, Damage;
     };
 
     namespace LightFlags
@@ -347,7 +360,7 @@ namespace RayTracingSceneProtocol
     };
     static_assert(sizeof(Geometry) == 24);
     static_assert(sizeof(TextureRecord) == 16);
-    static_assert(sizeof(Instance) == 88);
+    static_assert(sizeof(Instance) == 104);
     static_assert(sizeof(Light) == 64);
     static_assert(offsetof(FrameData, Lights) == 384);
     static_assert(sizeof(MeshResult) == 16);

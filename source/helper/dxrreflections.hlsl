@@ -156,6 +156,7 @@ static const uint LightFlagVehicle = 4u;
 static const uint LightFlagEmergency = 16u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
+static const uint MetaStride = 112u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
@@ -462,15 +463,15 @@ float2 EmissionUV(uint slots, float2 uv, inout float strength, out bool animated
 
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
 {
-    const uint4 meta = instanceMeta.Load4(instanceId * 96u);
+    const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint diffuseSlot = meta.z;
-    if (diffuseSlot == 0u)
+    if (diffuseSlot == 0u || (instanceMeta.Load(instanceId * MetaStride + 96u) & 2u))
         return true;
     // A solid fixture can also have an additive pass. Its glow mask must
     // not cut holes into the underlying housing for world and shadow rays.
-    if (((meta.y >> 24) & 96u) == 32u && (instanceMeta.Load(instanceId * 96u + 28u) & 0x8000u))
+    if (((meta.y >> 24) & 96u) == 32u && (instanceMeta.Load(instanceId * MetaStride + 28u) & 0x8000u))
         return true;
-    const uint baseUV = instanceMeta.Load(instanceId * 96u + 16u);
+    const uint baseUV = instanceMeta.Load(instanceId * MetaStride + 16u);
     const uint3 packedUv = surfaceUvs.Load3(baseUV * 4u + primitiveId * 12u);
     float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
         UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
@@ -478,9 +479,9 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary)
     {
         bool animated;
         float unused = 0.0;
-        uv = EmissionUV(instanceMeta.Load(instanceId * 96u + 28u), uv, unused, animated);
+        uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + 28u), uv, unused, animated);
     }
-    uint family = instanceMeta.Load(instanceId * 96u + 92u);
+    uint family = instanceMeta.Load(instanceId * MetaStride + 92u);
     // Filter sub-texel coverage for cards. Use the same threshold for all rays
     // through one texel in a frame, then rotate it for temporal accumulation.
     if (family & (1024u | 16384u | 32768u | 65536u))
@@ -531,12 +532,12 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
-        const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * 96u);
+        const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
         if (meta.z == 0u)
             continue;
         const uint materialFlags = meta.y >> 24;
         float strength = asfloat(meta.w);
-        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * 96u + 16u);
+        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + 16u);
         const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
@@ -547,7 +548,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         bool animated;
         coord = EmissionUV(offsets.w, coord, strength, animated);
         animatedHit = animatedHit || animated;
-        const uint family = instanceMeta.Load(query.CandidateInstanceID()*96u + 92u);
+        const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
         if (family & 8192u)
         {
             uint table = family >> 24u;
@@ -779,19 +780,28 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 base)
     while (q.Proceed())
     {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        uint address = q.CandidateInstanceID() * 96u;
+        uint address = q.CandidateInstanceID() * MetaStride;
         uint slot = instanceMeta.Load(address + 8u);
         if (!slot) continue;
         uint offset = instanceMeta.Load(address + 16u);
         uint3 uv = surfaceUvs.Load3(offset*4u + q.CandidatePrimitiveIndex()*12u);
         float2 b = q.CandidateTriangleBarycentrics();
         float4 tint = SampleTextureRGBA(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+        uint colors = instanceMeta.Load(address + 20u);
+        if (colors)
+        {
+            uint3 rgba = surfaceUvs.Load3(colors*4u + q.CandidatePrimitiveIndex()*12u);
+            float3 alpha = float3(rgba >> 24u) / 255.0;
+            tint.a *= dot(alpha,float3(1.0-b.x-b.y,b));
+        }
         if (tint.a < 0.02) continue;
         q.CommitNonOpaqueTriangleHit();
         overlay = tint;
     }
     return lerp(base, overlay.rgb, saturate(overlay.a));
 }
+
+bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest);
 
 bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false)
 {
@@ -809,7 +819,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     while (query.Proceed())
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        const uint address = query.CandidateInstanceID()*96u;
+        const uint address = query.CandidateInstanceID()*MetaStride;
         if (panes && (instanceMeta.Load(address + 92u) & 131072u))
         {
             if (query.CandidateTriangleRayT() >= nearestPane) continue;
@@ -856,7 +866,11 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     info.frontFace = query.CommittedTriangleFrontFace();
     const uint instanceId = query.CommittedInstanceID();
     const uint primitiveId = query.CommittedPrimitiveIndex();
-    const uint4 meta = instanceMeta.Load4(instanceId * 96u);
+    const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
+    const uint address = instanceId * MetaStride;
+    const uint4 stamp = instanceMeta.Load4(address + 80u);
+    const uint4 surface = instanceMeta.Load4(address + 96u);
+    float dirtMask = -1.0;
     const uint triIndex = meta.x + primitiveId;
     info.worldNormal = TriangleNormal(triIndex, query.CommittedObjectToWorld3x4(), ray.Direction);
 
@@ -867,7 +881,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     info.roughness = 0.45;
     if (diffuseSlot != 0u)
     {
-        const uint4 material = instanceMeta.Load4(instanceId * 96u + 16u);
+        const uint4 material = instanceMeta.Load4(instanceId * MetaStride + 16u);
         const uint3 packedUv = surfaceUvs.Load3(material.x * 4u + primitiveId * 12u);
         const float2 bary = query.CommittedTriangleBarycentrics();
         float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
@@ -903,7 +917,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
             info.roughness = lerp(0.75, 0.18, spec.g);
         }
         float3 tex = SampleTexturePool(diffuseSlot, uv);
-        if (isVehicle && albedoRgb != 0u)
+        if (isVehicle && (stamp.w & 2048u) && albedoRgb != 0u)
         {
             // GTA IV car paint uses a bright neutral/white diffuse texture tinted by CCustomShaderEffectVehicle primary RGB;
             // apply paint tint to bright neutral texels while preserving colored decals, lights, and dark grilles/interior.
@@ -912,6 +926,25 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
             const float texMax = max(tex.r, max(tex.g, tex.b));
             const float neutral = saturate(1.0 - (texMax - texMin) * 4.0) * smoothstep(0.45, 0.85, texMin);
             tex = lerp(tex, tex * paint, neutral);
+        }
+        else if (surface.x & 64u)
+            tex *= UnpackRgba8(surface.z).rgb;
+        if (isVehicle && surface.y)
+        {
+            float2 uv1 = uv;
+            if ((surface.x & 4u) && material.y)
+            {
+                const uint3 aux = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
+                uv1 = UnpackHalf2(aux.x) * (1.0 - bary.x - bary.y) +
+                    UnpackHalf2(aux.y) * bary.x + UnpackHalf2(aux.z) * bary.y;
+            }
+            if (surface.y >> 16u)
+            {
+                float4 livery = SampleTextureRGBA(surface.y >> 16u, uv1);
+                tex = lerp(tex,livery.rgb,livery.a);
+            }
+            if (surface.y & 65535u)
+                dirtMask = SampleTexturePool(surface.y & 65535u, (surface.x & 8u) ? uv : uv1).r;
         }
         info.albedo = clamp(tex, 0.02, 0.92);
     }
@@ -924,8 +957,6 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     {
         info.albedo = float3(0.45, 0.45, 0.46);
     }
-    const uint address = instanceId * 96u;
-    const uint4 stamp = instanceMeta.Load4(address + 80u);
     info.ticker = (stamp.w & 256u) != 0u; // InstanceFlags::Ticker
     // Restrict material overrides to known shader families. Keep the texture
     // response within each family, including the coarse fallback without maps.
@@ -962,15 +993,25 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     const bool cloth = ((meta.y >> 24) & 8u) || (stamp.w & 1048576u);
     float damp = isVehicle ? surfaceWetness.y : cloth ? surfaceWetness.z : surfaceWetness.x;
     damp *= smoothstep(isVehicle || cloth ? -0.5 : 0.35, 0.95, info.worldNormal.z);
-    if (stamp.w & (512u | 16384u)) damp = 0.0;
+    if ((stamp.w & (512u | 16384u)) || (surface.x & 1u)) damp = 0.0;
+    if (surface.x & 16u) damp *= 0.5;
+#ifndef DXR_COMPACT_TRACE
+    // Limit extra roof queries to wet, nearby hits.
+    if (damp > 0.01 && info.t < (coarse ? 8.0 : 28.0))
+    {
+        float3 origin = ray.Origin + ray.Direction * info.t + info.worldNormal * 0.04;
+        if (TraceShadowAny(origin,float3(0,0,1),24.0,true)) damp = 0.0;
+    }
+#endif
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : 0.14), damp);
     if (!coarse && info.t < 35.0 && budgetPressure < 0.75)
         info.albedo = ApplyDecal(ray, info.t, info.albedo);
     info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
-    if (isVehicle && !(stamp.w & 8192u) && (stamp.w >> 24u))
+    if (isVehicle && !(surface.x & 32u) && !(stamp.w & 8192u) && (stamp.w >> 24u))
     {
         float3 localPos = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*info.t,1.0));
-        float mud = (float(stamp.w >> 24u)/255.0) * (1.0 - smoothstep(-0.45,0.85,localPos.z));
+        if (dirtMask < 0.0) dirtMask = 1.0 - smoothstep(-0.45,0.85,localPos.z);
+        float mud = (float(stamp.w >> 24u)/255.0) * dirtMask;
         info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
         info.roughness = lerp(info.roughness, 0.73-0.28*damp, mud);
     }
@@ -1001,7 +1042,7 @@ float3 PaneTransmission(RayDesc ray, float limit)
     while (q.Proceed())
     {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        uint address = q.CandidateInstanceID() * 96u;
+        uint address = q.CandidateInstanceID() * MetaStride;
         uint slot = instanceMeta.Load(address + 8u);
         float4 texel = float4(0.7,0.83,0.88,0.22);
         if (slot)
@@ -1058,7 +1099,7 @@ bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, bool alphaTest,
                 masked.CommitNonOpaqueTriangleHit();
         }
         if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-        building = instanceMeta.Load(masked.CommittedInstanceID() * 96u + 88u) != 0u;
+        building = instanceMeta.Load(masked.CommittedInstanceID() * MetaStride + 88u) != 0u;
         return true;
     }
 
@@ -1845,7 +1886,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
                 return float4(last.rgb, depthGlass);
         }
     }
-    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * 96u) + receiver.CommittedPrimitiveIndex();
+    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * MetaStride) + receiver.CommittedPrimitiveIndex();
     const float3 normal = TriangleNormal(triangleIndex, receiver.CommittedObjectToWorld3x4(), viewRay.Direction);
     RayDesc reflected;
     reflected.Origin = eye + (relativePos + normal * 0.03);
