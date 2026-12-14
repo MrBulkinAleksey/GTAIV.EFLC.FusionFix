@@ -2,7 +2,7 @@
 // Ported from the FEAR DXR reflection pipeline and adapted to GTA IV's meter-scale HDR world:
 // - Full-grid rays for smooth receivers (with optional checkerboard on non-anchors), 2x2 anchors for rough receivers
 // - On-screen hits read the linear HDR scene with a 4-tap roughness prefilter and feed a persistent world-space
-//   radiance cache (0.5 m cells, quantized normal, symmetric 6:6:6 packing)
+//   radiance cache (0.25 m road cells, 0.5 m elsewhere, quantized normal, symmetric 6:6:6 packing)
 // - Off-screen hits read the radiance cache (cell + 3 axis neighbours), falling back to world-rebuilt lighting
 //   (ambient + shadowed sun + top-2 shadowed & 1 RIS-sampled local lights + fill lights + GGX highlights with
 //   hue-preserving peak rolloff)
@@ -1262,7 +1262,7 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist, bool alphaTest)
     return TraceShadowCaster(origin, dir, maxDist, alphaTest, unused);
 }
 
-// Persistent world-space radiance cache (0.5 m cells, quantized normal, symmetric 6:6:6 HDR)
+// Persistent world-space radiance cache (0.25 m road cells, 0.5 m elsewhere, quantized normal, symmetric 6:6:6 HDR)
 uint RadianceKey(int3 cell, uint slot, float3 normal, bool frontFace)
 {
     const int3 nb = clamp(int3(round(normal * 2.0)), -2, 2);
@@ -1291,7 +1291,9 @@ void StoreRadiance(uint key, float3 color)
         if (last == frame + 1u) return;
         const float3 rgbOld = float3(old & 63u, (old >> 6) & 63u, (old >> 12) & 63u) / 63.0;
         const float3 previous = UnpackCacheHdr(rgbOld) * 4.0;
-        color = lerp(color, min(previous, color * 2.0 + 0.1), 0.65);
+        // A newly cast shadow or a change of light colour invalidates the old estimate.
+        const float delta = RadiancePeak(abs(previous - color)) / (0.08 + max(RadiancePeak(previous), RadiancePeak(color)));
+        color = lerp(color, previous, 0.65 * (1.0 - smoothstep(0.15, 0.55, delta)));
     }
     const float3 encoded = PackCacheHdr(color * 0.25);
     const uint3 rgb = uint3(round(saturate(encoded) * 63.0));
@@ -1933,6 +1935,9 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         }
     }
 #endif
+    const bool road = (hit.family & 8388608u) != 0u;
+    const float3 gridPos = hitPos * (road ? 4.0 : 2.0);
+    const uint surfaceSlot = hit.slot ^ (road ? 0x68bc21ebu : 0u);
     float3 screenLight;
     if (ScreenLightAt(hitPos, eye, spread, storefront, hit.ticker, screenLight, confidence))
     {
@@ -1941,8 +1946,8 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
         if (!storefront && !hit.dynamic)
         {
-            const int3 cell = int3(round(hitPos * 2.0));
-            StoreRadiance(RadianceKey(cell, ScreenSlot(hitPos, hit.slot), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
+            const int3 cell = int3(round(gridPos));
+            StoreRadiance(RadianceKey(cell, ScreenSlot(hitPos, surfaceSlot), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
         }
         return screenLight;
     }
@@ -1951,33 +1956,34 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     float cacheBlend = 0.0;
     if (!storefront && !hit.dynamic && screenCacheWeight > 0.0)
     {
-        const int3 cell = int3(round(hitPos * 2.0));
-        const uint key = RadianceKey(cell, ScreenSlot(hitPos, hit.slot), hit.worldNormal, hit.frontFace);
+        // Tetrahedral interpolation is continuous across cell faces with
+        // four lookups. Sort the fractional coordinates, breaking ties XYZ.
+        const int3 cell = int3(floor(gridPos));
+        const float3 f = frac(gridPos);
+        const int3 first = f.x >= max(f.y, f.z) ? int3(1,0,0) : f.y >= f.z ? int3(0,1,0) : int3(0,0,1);
+        const int3 last = f.z <= min(f.x, f.y) ? int3(0,0,1) : f.y <= f.x ? int3(0,1,0) : int3(1,0,0);
+        const float hi = max(f.x, max(f.y, f.z)), lo = min(f.x, min(f.y, f.z));
+        const float mid = clamp(f.x + f.y + f.z - hi - lo, lo, hi);
+        const float4 weights = float4(1.0 - hi, hi - mid, mid - lo, lo);
+        const int3 corners[4] = { cell, cell + first, cell + 1 - last, cell + 1 };
+        const uint slotKey = ScreenSlot(hitPos, surfaceSlot);
         float3 cachedSum = 0.0;
         float cachedWeight = 0.0;
-        float3 cached;
-        if (ReadRadiance(key, cached, 45u))
-        {
-            cachedSum += cached * 2.0;
-            cachedWeight += 2.0;
-        }
-        const float3 fracCell = hitPos * 2.0 - float3(cell);
-        const int3 stepDir = int3(fracCell.x >= 0.0 ? 1 : -1, fracCell.y >= 0.0 ? 1 : -1, fracCell.z >= 0.0 ? 1 : -1);
-        const int3 offsets[3] = { int3(stepDir.x, 0, 0), int3(0, stepDir.y, 0), int3(0, 0, stepDir.z) };
         [unroll]
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 4; ++i)
         {
-            if (ReadRadiance(RadianceKey(cell + offsets[i], ScreenSlot(hitPos, hit.slot), hit.worldNormal, hit.frontFace), cached, 45u))
+            float3 cached;
+            if (ReadRadiance(RadianceKey(corners[i], slotKey, hit.worldNormal, hit.frontFace), cached, road ? 12u : 45u))
             {
-                cachedSum += cached;
-                cachedWeight += 1.0;
+                cachedSum += cached * weights[i];
+                cachedWeight += weights[i];
             }
         }
         if (cachedWeight > 0.0)
         {
             cachedLight = cachedSum / cachedWeight * max(hit.albedo, 0.12);
-            if (screenCacheWeight >= 1.0) return cachedLight;
-            cacheBlend = screenCacheWeight;
+            cacheBlend = screenCacheWeight * smoothstep(0.05, 0.50, cachedWeight);
+            if (cacheBlend >= 1.0) return cachedLight;
         }
     }
 
@@ -2534,7 +2540,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
             const float3 hitPos = ray.Origin + reflDir * hit.t + hit.paneOffset;
             float confidence;
             // The road beside a sill can straddle the car shadow within one
-            // 0.5 m cache cell. Keep a depth-validated screen sample, but
+            // 0.25 m cache cell. Keep a depth-validated screen sample, but
             // rebuild hidden road lighting locally instead of borrowing it.
             float screenCacheWeight = 1.0;
             if ((hit.family & 8388608u) && hit.t < 6.0 &&

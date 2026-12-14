@@ -677,7 +677,7 @@ namespace DxrReflections
                         for (int x = (std::max)(0, cell(l, 0, -margin)); x <= x1; ++x)
                             cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
-                if (reuse || cb.giMode) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
+                if (reuse || reflections || cb.giMode) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 // Advance only alongside the reservoir ping-pong, never for a fog/water-only frame.
