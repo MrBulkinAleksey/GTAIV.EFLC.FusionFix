@@ -459,6 +459,27 @@ float4 SampleTextureRGBA(uint slot, float2 uv)
     return lerp(lerp(c[0], c[1], weight.x), lerp(c[2], c[3], weight.x), weight.y);
 }
 
+// Four independent wrapping A8R8G8B8 mip chains after the opacity table.
+// The UV repeat matches s13 in the deferred world shaders.
+float4 SurfaceDetail(uint id, float2 uv, float distanceToEye)
+{
+    uint level = min(4u, (uint)floor(log2(max(1.0, distanceToEye * 0.6))));
+    uint side = 256u >> level;
+    uint start = 4736u*8u + (id-1u)*87296u + (65536u - side*side)*4u/3u;
+    float2 coord = frac(uv * 4.0) * side - 0.5;
+    uint2 a = uint2(int2(floor(coord))) & (side-1u);
+    uint2 b = (a+1u) & (side-1u);
+    float2 w = frac(coord);
+    uint4 indices = uint4(a.x,b.x,a.x,b.x) + side*uint4(a.y,a.y,b.y,b.y);
+    float4 values[4];
+    [unroll] for (uint j = 0; j < 4; ++j)
+    {
+        uint p = texturePool.Load(4u*(start+indices[j]));
+        values[j] = float4((p>>16)&255u,(p>>8)&255u,p&255u,p>>24) / 255.0 - 0.5;
+    }
+    return lerp(lerp(values[0],values[1],w.x),lerp(values[2],values[3],w.x),w.y);
+}
+
 float3 SampleTexturePool(uint slot, float2 uv)
 {
     return SampleTextureRGBA(slot, uv).rgb;
@@ -1079,6 +1100,8 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     const uint address = instanceId * MetaStride;
     const uint4 stamp = instanceMeta.Load4(address + 80u);
     const uint4 surface = instanceMeta.Load4(address + 96u);
+    const uint profile = (surface.x & 16384u) ? ((meta.w >> 24u) & 127u) : 0u;
+    float4 detail = 0.0;
     float dirtMask = -1.0;
     const uint triIndex = meta.x + primitiveId;
     info.worldNormal = TriangleNormal(triIndex, query.CommittedObjectToWorld3x4(), ray.Direction);
@@ -1127,6 +1150,11 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
             const float2 spec = SampleTexturePool(specSlot, uv).rg;
             info.specular = lerp(0.015, 0.15, spec.r);
             info.roughness = lerp(0.75, 0.18, spec.g);
+        }
+        if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
+        {
+            detail = SurfaceDetail(profile, uv, info.t) * saturate((28.0-info.t)/16.0);
+            info.worldNormal = normalize(info.worldNormal + 0.24 * float3(detail.xy, detail.x-detail.y));
         }
         float3 tex = SampleTexturePool(diffuseSlot, uv);
         if (isVehicle && (stamp.w & 2048u) && albedoRgb != 0u)
@@ -1236,14 +1264,26 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
         info.roughness = max(info.roughness,0.58);
         info.specular = min(info.specular,0.06);
     }
+    float wetLimit = 0.14;
     info.customPbr = (surface.x & 16384u) != 0u;
     if (info.customPbr)
     {
         const uint3 codes = uint3(meta.w, meta.w >> 8u, meta.w >> 16u) & 255u;
         const float3 values = (float3(codes) - 1.0) / 254.0;
         if (codes.x) info.roughness = max(0.045, values.x);
-        if (codes.y) info.metallic = values.y;
+        if (profile >= 1u && profile <= 4u) wetLimit = values.y;
+        else if (codes.y) info.metallic = values.y;
         if (codes.z) info.specular = values.z;
+    }
+    if (profile >= 1u && profile <= 4u)
+    {
+        // Both paths share the texture detail, so screen hits and the irradiance cache remain usable.
+        info.customPbr = false;
+        info.albedo *= 1.0 + detail.w * 0.22;
+        info.roughness = saturate(info.roughness + detail.z * 0.16);
+        if (meta.w & 0x80000000u)
+            info.albedo = profile == 1u ? float3(0.08,0.35,1) : profile == 2u ? float3(0.1,0.9,0.8) :
+                profile == 3u ? float3(0.9,0.55,0.1) : float3(0.9,0.12,0.2);
     }
     const bool cloth = ((meta.y >> 24) & 8u) || (stamp.w & 1048576u);
     float damp = isVehicle ? surfaceWetness.y : cloth ? surfaceWetness.z : surfaceWetness.x;
@@ -1258,7 +1298,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
         if (TraceShadowAny(origin,float3(0,0,1),24.0,true)) damp = 0.0;
     }
 #endif
-    info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : 0.14), damp);
+    info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : wetLimit), damp);
     if (!coarse && info.t < 35.0 && budgetPressure < 0.75)
         info.albedo = ApplyDecal(ray, info.t, info.albedo);
     info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
@@ -1279,7 +1319,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
         const float3 delta = previous - world;
         if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
     }
-    info.slot = info.customPbr ? Hash(meta.x ^ meta.w) : meta.w;
+    info.slot = (surface.x & 16384u) ? Hash(meta.x ^ meta.w) : meta.w;
     info.dynamic = info.dynamic || info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
 }

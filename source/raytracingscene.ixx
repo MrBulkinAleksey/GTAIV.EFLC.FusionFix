@@ -16,6 +16,7 @@ module;
 #include <mutex>
 #include <numeric>
 #include <raytracing_scene_protocol.hpp>
+#include <surface_atlas.hpp>
 #include <string>
 #include <stdexcept>
 #include <tuple>
@@ -1470,7 +1471,7 @@ namespace
             EffectNamed(shader,"gta_spec_alpha",false) || EffectNamed(shader,"gta_normal_spec_alpha",false);
     }
 
-    struct TextureRule { uint32_t family = 0, flags = 0, pbr = 0; };
+    struct TextureRule { uint32_t family = 0, flags = 0, pbr = 0, slice = 0; };
     std::unordered_map<std::string, TextureRule> materialRules;
 
     std::string MaterialName(std::string name)
@@ -1481,21 +1482,46 @@ namespace
         return name;
     }
 
-    const TextureRule* MaterialRule(uintptr_t texture)
+    int atlasMode = 0;
+
+    // Exact INI rules always win. Use conservative names from map drawables,
+    // never "road" alone (drains, traffic signs and markings use it too).
+    TextureRule MaterialRule(uintptr_t texture, uintptr_t shader)
     {
-        char name[128]{};
-        if (!texture || !Copy(name, Read<uintptr_t>(texture + 0x14), sizeof(name) - 1)) return nullptr;
-        const auto it = materialRules.find(MaterialName(name));
-        return it == materialRules.end() ? nullptr : &it->second;
+        char raw[128]{};
+        if (!texture || !Copy(raw, Read<uintptr_t>(texture + 0x14), sizeof(raw) - 1)) return {};
+        const auto name = MaterialName(raw);
+        const auto it = materialRules.find(name);
+        TextureRule rule = it == materialRules.end() ? TextureRule{} : it->second;
+        if (!atlasMode || rule.pbr || rule.family || !shader || rule.slice > SurfaceAtlas::Count) return rule;
+        unsigned id = rule.slice;
+        if (!id)
+        {
+            const auto has = [&](const char* key) { return name.find(key) != std::string::npos; };
+            if (has("marking") || has("sign") || has("decal") || has("drain") || has("glass")) return rule;
+            if (has("concrete") || has("concroad")) id = 2;
+            else if (has("asphalt") || has("tarmac") || has("roadsmooth") || has("lane_road")) id = 1;
+            else if (has("soil") || has("brownmud") || has("dirt_dry") || has("mud_soft") || has("dirtroad")) id = 3;
+            else if (has("brick")) id = 4;
+        }
+        if (!id || !(EffectNamed(shader,"gta_default",false) || EffectNamed(shader,"gta_spec",false) ||
+            EffectNamed(shader,"gta_normal",false) || EffectNamed(shader,"gta_normal_spec",false))) return rule;
+        const auto& profile = SurfaceAtlas::Profiles[id-1];
+        const auto code = [](float v) { return 1u + uint32_t(v * 254.f + 0.5f); };
+        rule.flags |= Protocol::SurfaceFlags::Pbr;
+        // All atlas surfaces are dielectrics. The metallic byte carries wet
+        // roughness when the high byte identifies a slice.
+        rule.pbr = code(profile.roughness) | (code(profile.wetRoughness) << 8) | (code(profile.reflectance) << 16) |
+            (id << 24) | (atlasMode == 2 ? 0x80000000u : 0u);
+        return rule;
     }
 
-    // Immutable during scene collection. Keys are complete texture names,
-    // never substrings or process-local resource addresses.
     void ReadMaterialRules(CIniReader& ini)
     {
         namespace I = Protocol::InstanceFlags;
         namespace S = Protocol::SurfaceFlags;
-        const auto read = [&](const char* key, uint32_t family, uint32_t flags)
+        atlasMode = std::clamp(int(ini.ReadInteger("DXRMATERIALS", "SurfaceAtlas", 1)), 0, 2);
+        const auto read = [&](const char* key, uint32_t family, uint32_t flags, unsigned slice = 0)
         {
             auto names = ini.ReadString("DXRMATERIALS",key,"");
             size_t start = 0;
@@ -1509,12 +1535,18 @@ namespace
                 {
                     auto& rule = materialRules[MaterialName(name)];
                     if (family) rule.family = family;
+                    if (slice) rule.slice = slice;
                     rule.flags |= flags;
                 }
                 if (end == std::string::npos) break;
                 start = end+1;
             }
         };
+        read("AtlasAsphalt",0,0,1);
+        read("AtlasConcrete",0,0,2);
+        read("AtlasSoil",0,0,3);
+        read("AtlasBrick",0,0,4);
+        read("AtlasExclude",0,0,SurfaceAtlas::Count+1);
         read("Metal",I::Metal,0);
         read("Masonry",I::Masonry,0);
         read("Fabric",I::Fabric,0);
@@ -1588,14 +1620,12 @@ namespace
                 break;
             }
         }
-        if (materialRules.empty() || !mesh.grcTexture || mesh.emissive || mesh.storefront) return;
-        if (const auto* rule = MaterialRule(mesh.grcTexture))
-        {
-            mesh.surface |= rule->flags;
-            mesh.pbr = rule->pbr;
-            if (rule->family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
-                mesh.materialFlags = rule->family;
-        }
+        if ((!atlasMode && materialRules.empty()) || !mesh.grcTexture || mesh.emissive || mesh.storefront) return;
+        const auto rule = MaterialRule(mesh.grcTexture, shader);
+        mesh.surface |= rule.flags;
+        mesh.pbr = rule.pbr;
+        if (rule.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
+            mesh.materialFlags = rule.family;
     }
 
     // Name hints apply only to unambiguous texture families. The real normal
@@ -2170,17 +2200,122 @@ namespace
                 if (!shader) continue;
                 Mesh material{};
                 FindMaterialTextures(shader, material);
-                const auto* rule = MaterialRule(material.grcTexture);
-                if (!rule || !rule->pbr) continue;
-                entry.bindings.emplace_back(material.grcTexture, rule->pbr);
+                const auto rule = MaterialRule(material.grcTexture, shader);
+                if (!rule.pbr) continue;
+                entry.bindings.emplace_back(material.grcTexture, rule.pbr);
             }
         }
         if (!entry.bindings.empty()) rasterCurrent = &entry;
     }
 
+    // Expose each slice as a wrapping managed texture on D3D9. Save the
+    // real device binding across the entity without touching RAGE's cache.
+    struct AtlasSampler
+    {
+        IDirect3DTexture9* slices[SurfaceAtlas::Count]{};
+        bool failed[SurfaceAtlas::Count]{};
+        IDirect3DBaseTexture9* previous = nullptr;
+        bool active = false, samplerSaved = false;
+        std::vector<uint32_t> pixels;
+        static constexpr DWORD stage = 13;
+        static constexpr D3DSAMPLERSTATETYPE states[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV,
+            D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE, D3DSAMP_MAXMIPLEVEL, D3DSAMP_MIPMAPLODBIAS };
+        DWORD saved[std::size(states)]{};
+
+        IDirect3DTexture9* Get(IDirect3DDevice9* real, unsigned index)
+        {
+            using namespace SurfaceAtlas;
+            if (slices[index] || failed[index]) return slices[index];
+            failed[index] = true;
+            if (pixels.empty()) return nullptr;
+            IDirect3DTexture9* texture = nullptr;
+            if (FAILED(real->CreateTexture(Side,Side,Levels,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,&texture,nullptr))) return nullptr;
+            unsigned offset = index * SliceWords;
+            for (unsigned level = 0; level < Levels; ++level)
+            {
+                D3DLOCKED_RECT lock{};
+                if (FAILED(texture->LockRect(level,&lock,nullptr,0)))
+                {
+                    texture->Release();
+                    return nullptr;
+                }
+                const unsigned n = Side >> level;
+                for (unsigned y = 0; y < n; ++y)
+                    std::memcpy(static_cast<uint8_t*>(lock.pBits)+y*lock.Pitch, pixels.data()+offset+y*n, n*4);
+                texture->UnlockRect(level);
+                offset += n*n;
+            }
+            return slices[index] = texture;
+        }
+
+        bool Bind(IDirect3DDevice9* real, unsigned id)
+        {
+            auto* texture = id && id <= SurfaceAtlas::Count ? Get(real,id-1) : nullptr;
+            if (texture && !samplerSaved)
+            {
+                for (size_t i = 0; i < std::size(states); ++i)
+                    if (FAILED(real->GetSamplerState(stage,states[i],&saved[i]))) return false;
+                constexpr DWORD values[] = {D3DTADDRESS_WRAP,D3DTADDRESS_WRAP,D3DTEXF_LINEAR,D3DTEXF_LINEAR,D3DTEXF_LINEAR,0,0,0};
+                for (size_t i = 0; i < std::size(states); ++i)
+                    real->SetSamplerState(stage,states[i],values[i]);
+                samplerSaved = true;
+            }
+            if (texture && !active)
+            {
+                if (FAILED(real->GetTexture(stage,&previous))) return false;
+                active = true;
+            }
+            if (texture && SUCCEEDED(real->SetTexture(stage,texture))) return true;
+            if (active)
+            {
+                real->SetTexture(stage,previous);
+                if (previous) previous->Release();
+                previous = nullptr;
+                active = false;
+            }
+            return false;
+        }
+
+        void EndPass()
+        {
+            if (!samplerSaved) return;
+            if (auto* real = DrawCapture::Real())
+            {
+                Bind(real,0);
+                for (size_t i = 0; i < std::size(states); ++i)
+                    real->SetSamplerState(stage,states[i],saved[i]);
+            }
+            samplerSaved = false;
+        }
+
+        void Reset()
+        {
+            if (previous) previous->Release();
+            previous = nullptr;
+            for (auto*& tex : slices)
+            {
+                if (tex) tex->Release();
+                tex = nullptr;
+            }
+            std::fill_n(failed,SurfaceAtlas::Count,false);
+            active = samplerSaved = false;
+        }
+    } atlasSampler;
+
     void BindRasterMaterial(IDirect3DDevice9* real, uint32_t packed)
     {
         if (!real || packed == rasterBound) return;
+        const unsigned id = (packed >> 24) & 127u;
+        if (id || (rasterBound >> 24))
+        {
+            float detail[4]{};
+            if (atlasSampler.Bind(real,id))
+            {
+                detail[0] = 4.f;
+                if (packed >> 31) std::copy_n(SurfaceAtlas::Profiles[id-1].debug,3,detail+1);
+            }
+            real->SetPixelShaderConstantF(148,detail,1);
+        }
         const auto channel = [packed](unsigned shift) { return (float((packed >> shift) & 255u) - 1.f) / 254.f; };
         const float rough = channel(0);
         const float alpha = (std::max)(rough * rough, 0.004f);
@@ -2189,7 +2324,7 @@ namespace
             (2.f / (alpha * alpha) - 2.f) / 512.f, 0.f, 1.f));
         const float f0 = channel(16);
         const float params[4] = { f0 < 0.f ? -1.f : (std::min)(1.f, 2.f * f0), gloss,
-            (std::max)(0.f, channel(8)), packed ? -1.f : 0.f };
+            id ? 0.f : (std::max)(0.f, channel(8)), packed ? -1.f : 0.f };
         if (SUCCEEDED(real->SetPixelShaderConstantF(151, params, 1))) rasterBound = packed;
     }
 
@@ -5917,11 +6052,23 @@ namespace
     {
         SceneInit()
         {
+            FusionFix::onBeforeReset() += []() { atlasSampler.Reset(); rasterBound = 0; };
             FusionFix::onGameInitEvent() += []()
             {
                 CIniReader ini("");
                 ReadMaterialRules(ini);
-                if (std::ranges::any_of(materialRules, [](const auto& item) { return item.second.pbr != 0; }))
+                if (atlasMode)
+                {
+                    atlasSampler.pixels.resize(SurfaceAtlas::Bytes / 4);
+                    for (unsigned i = 0; i < SurfaceAtlas::Count; ++i)
+                        SurfaceAtlas::Generate(i, atlasSampler.pixels.data() + i * SurfaceAtlas::SliceWords);
+                    CRenderPhaseDeferredLighting_SceneToGBuffer::OnAfterBuildRenderList() += []()
+                    {
+                        auto* cb = new T_CB_Generic_NoArgs([]() { atlasSampler.EndPass(); });
+                        if (cb) cb->Append();
+                    };
+                }
+                if (atlasMode || std::ranges::any_of(materialRules, [](const auto& item) { return item.second.pbr != 0; }))
                 {
                     EntityClass::AddDrawHooks(BeginRasterModel, EndRasterModel);
                     DrawCapture::AddObserver(&ObserveRasterMaterial);
@@ -6118,12 +6265,14 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             if (!(std::abs(m[i][3] - position[i]) <= 0.05f)) return false;
         return true;
     };
-    uint32_t lensChannels = 0;
+    uint32_t lensChannels = 0, atlasSlices = 0;
     for (size_t i = 0; i < scene.Size(); ++i)
     {
         const auto& inst = scene.At(i);
         if (inst.modelIndex != model || !nearOrigin(inst.objectToWorld)) continue;
         meshes.insert(inst.mesh->id);
+        const auto slice = (inst.mesh->pbr >> 24) & 127u;
+        if (slice && slice <= SurfaceAtlas::Count) atlasSlices |= 1u << (slice-1);
         if (inst.dynamicMeshId) meshes.insert(inst.dynamicMeshId);
         if (inst.mesh->materialFlags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp)
             for (const auto color : inst.mesh->colors)
@@ -6214,6 +6363,10 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     family(I::Fence," fence"); family(I::Metal," metal"); family(I::Masonry," masonry"); family(I::Fabric," cloth");
     family(I::Plastic," plastic"); family(I::Road," road"); family(I::Layer," decal"); family(I::CarPaint," paint");
     family(I::VehicleLamp," lamp"); family(I::Storefront," pane");
+    if (atlasSlices & 1u) families += " atlas-asphalt";
+    if (atlasSlices & 2u) families += " atlas-concrete";
+    if (atlasSlices & 4u) families += " atlas-soil";
+    if (atlasSlices & 8u) families += " atlas-brick";
     if (lampRow && lampRow <= std::size(packet.Frame.Fx.Dimmers))
     {
         const auto& values = packet.Frame.Fx.Dimmers[lampRow - 1];

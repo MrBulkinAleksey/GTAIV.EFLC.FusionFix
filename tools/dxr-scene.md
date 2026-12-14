@@ -102,6 +102,25 @@ Vehicle wheels use the fragment child matching each wheel bone. A model may shar
 
 DXR targets diffuse and livery textures up to 512×512 within 14 metres, 256×256 within 30 metres and 128×128 farther away. Normal and gloss maps can reach 256×256 nearby. A smaller source stays at its original size. The helper allocates 284 MiB of texture data at the default BLAS budget. Lower budgets scale the slot counts down. Uploads reserve up to 1 MiB per packet for close textures in addition to the regular 512 KiB. Smaller slots down to 64×64 can supply a material while higher tiers fill up.
 
+### Shared surface atlas
+
+Set `SurfaceAtlas` under `[DXRMATERIALS]` and restart. Mode 1 adds detail to recognised textures. Mode 2 replaces their base colour for inspection. Mode 0 disables atlas matching and leaves explicit PBR overrides enabled.
+
+| Surface | Inspection colour | Exact texture list | Dry roughness | Wet DXR roughness |
+| --- | --- | --- | --- | --- |
+| Asphalt | Blue | AtlasAsphalt | 0.82 | 0.32 |
+| Concrete | Cyan | AtlasConcrete | 0.78 | 0.40 |
+| Soil | Orange | AtlasSoil | 0.95 | 0.65 |
+| Brick | Red | AtlasBrick | 0.84 | 0.48 |
+
+The lists accept comma-separated base diffuse names and take precedence over name hints. `AtlasExclude` skips both. Explicit family and DXRPBR overrides have priority. Matching requires gta_default, gta_spec, gta_normal or gta_normal_spec. A single physical collision surface can cover several visual materials. The classifier uses render textures and leaves collision properties untouched.
+
+Each 256-square procedural slice contains two slopes, roughness variation and relief. D3D9 binds a wrapping mip chain on s13. DXR stores the four slices together after the texture and opacity tables. Both use four repeats per diffuse UV and fade detail between 12 and 28 metres. DXR skips the extra fetch for coarse rays. The deferred rain pass still uses its existing film and puddle model. The wet column applies to rebuilt ray hits.
+
+Compare the same road, kerb and wall in regular view and DXR albedo view (10). The material inspector reports atlas families present on the selected model. Check that lane markings, drainage grates and advertisements retain their original colours. Use mode 1 to compare the dry surface and wet film and inspect distant surfaces for shimmer.
+
+### Individual overrides
+
 Use sections `[DXRPBR1]` through `[DXRPBR64]` in the FusionFix INI. Set `Texture` to the exact base diffuse texture name, ignoring case, and restart. The prefix `pack:/` and extension `.dds` are optional. The shipped tyre rule sets only F0, preserving the original gloss map. Clear its Texture field to disable it. Leave any channel at -1 to keep its existing response. `Roughness` runs from smooth to rough with a minimum of 0.045. `Metallic` blends from dielectric (0) to metal (1), tinting reflections with the base colour and reducing diffuse light. `F0` sets dielectric reflectance at normal incidence from 0 to 1. A typical dielectric uses 0.04.
 
 These settings affect DXR shading on non-emissive surfaces outside storefronts. DXR evaluates these materials with its own lighting even when the hit is visible on screen. Wetness and dirt still apply. The deferred path matches the diffuse texture on sampler zero for entity and fragment draws in the main G-buffer. The patch covers common opaque world, terrain and vehicle shaders. It converts roughness to the game’s gloss encoding and approximates metal reflectance with a scalar derived from the base colour. Only DXR supports coloured metal F0. Forward effects, separate character draws and unsupported shaders retain their original response. Use GGX Lighting for the deferred GGX highlights. SSR reads the resulting G-buffer.

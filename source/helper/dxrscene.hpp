@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <vector>
 #include "raytracing_scene_protocol.hpp"
+#include "surface_atlas.hpp"
 
 // The ray scene is built in the helper's direct queue, before Evaluate. Like the FEAR renderer, new meshes get a
 // BLAS once, and the TLAS is rebuilt when the list of instances changes. Per-triangle octahedral normals, packed
@@ -53,7 +54,9 @@ namespace DxrScene
     {
     public:
         static constexpr uint64_t TextureHeaderBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
-        static constexpr uint64_t TextureTableBytes = TextureHeaderBytes * 2;
+        static constexpr uint64_t AtlasOffset = TextureHeaderBytes * 2;
+        static constexpr uint64_t TextureTableBytes = AtlasOffset + SurfaceAtlas::Bytes;
+        static_assert(SurfaceAtlas::SliceWords == 87296 && SurfaceAtlas::Count == 4);
         static_assert(Protocol::MaxTextureSlots == 4736); // shader opacity table offset
 
         ~Scene()
@@ -322,6 +325,7 @@ namespace DxrScene
         uint32_t residentTextures = 0;
         uint64_t residentTextureBytes = 0;
         uint32_t texturePoolBytes = 0;
+        bool atlasUploaded = false;
         std::vector<ComPtr<ID3D12Resource>> staging;
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, texturePool;
@@ -528,6 +532,7 @@ namespace DxrScene
 #ifdef FF_DXR_OMM
             hardwareOpacity=SupportsOpacityMaps(device.Get());
 #endif
+            atlasUploaded = false;
             texturePool = Buffer(TextureTableBytes + texturePoolBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             return true;
         }
@@ -549,6 +554,26 @@ namespace DxrScene
             barrier.Transition.StateBefore = before;
             barrier.Transition.StateAfter = after;
             list->ResourceBarrier(1, &barrier);
+        }
+
+        void UploadAtlas()
+        {
+            if (atlasUploaded) return;
+            auto upload = Buffer(SurfaceAtlas::Bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            // Generate in cached memory. The mip builder reads previous levels.
+            std::vector<uint32_t> pixels(SurfaceAtlas::Bytes / 4);
+            for (unsigned i = 0; i < SurfaceAtlas::Count; ++i)
+                SurfaceAtlas::Generate(i, pixels.data() + i * SurfaceAtlas::SliceWords);
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{0,0};
+            Check(upload->Map(0, &noRead, &mapped), "could not map surface atlas");
+            std::memcpy(mapped, pixels.data(), SurfaceAtlas::Bytes);
+            upload->Unmap(0, nullptr);
+            Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyBufferRegion(texturePool.Get(), AtlasOffset, upload.Get(), 0, SurfaceAtlas::Bytes);
+            Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            staging.push_back(std::move(upload));
+            atlasUploaded = true;
         }
 
         void UploadTextures()
@@ -1329,6 +1354,7 @@ namespace DxrScene
             const UINT queryBase = packetIndex * 3;
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
             Barrier(nullptr);
+            UploadAtlas();
             UploadTextures();
             opacitySlots.clear();
             if (hardwareOpacity && hasNewMeshes)
