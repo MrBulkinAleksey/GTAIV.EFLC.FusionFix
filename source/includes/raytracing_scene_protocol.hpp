@@ -41,7 +41,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
         constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
         constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
-        constexpr uint32_t Deform = 1u << 8; // three matrices containing a model-space displacement field
+        constexpr uint32_t Deform = 1u << 8; // eight matrices for bounds and a 3x3x3 displacement field
         constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
         constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 or auxiliary UV after UVs
@@ -152,7 +152,7 @@ namespace RayTracingSceneProtocol
         uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
-        uint32_t Tint, Damage;
+        uint32_t Tint, Damage; // RGB tint, then damage texture slot and one-based palette row
     };
 
     namespace LightFlags
@@ -265,7 +265,7 @@ namespace RayTracingSceneProtocol
     struct Sprite
     {
         float Position[3], Radius;
-        float Color[3], Opacity;
+        float Color[3], Opacity; // negative for alpha-composited particles
     };
     struct Effects
     {

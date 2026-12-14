@@ -802,6 +802,7 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 base)
         uint3 uv = surfaceUvs.Load3(offset*4u + q.CandidatePrimitiveIndex()*12u);
         float2 b = q.CandidateTriangleBarycentrics();
         float4 tint = SampleTextureRGBA(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+        if (instanceMeta.Load(address + 96u) & 2u) tint.a = 1.0;
         uint colors = instanceMeta.Load(address + 20u);
         if (colors)
         {
@@ -1030,6 +1031,11 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     }
     if (stamp.w & (524288u | 1048576u)) info.roughness = max(info.roughness, 0.67);
     if (stamp.w & 2097152u) info.specular = clamp(info.specular,0.035,0.06);
+    if (stamp.w & 8388608u)
+    {
+        info.roughness = max(info.roughness,0.58);
+        info.specular = min(info.specular,0.06);
+    }
     const bool cloth = ((meta.y >> 24) & 8u) || (stamp.w & 1048576u);
     float damp = isVehicle ? surfaceWetness.y : cloth ? surfaceWetness.z : surfaceWetness.x;
     damp *= smoothstep(isVehicle || cloth ? -0.5 : 0.35, 0.95, info.worldNormal.z);

@@ -1342,7 +1342,7 @@ namespace
         if (const auto it = materialRules.find(name); it != materialRules.end())
         {
             mesh.surface |= it->second.flags;
-            if (it->second.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair)))
+            if (it->second.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
                 mesh.materialFlags = it->second.family;
         }
     }
@@ -2636,6 +2636,7 @@ namespace
         uint32_t frame;
     };
     std::vector<CapturedSprite> spriteDraws;
+    uint32_t capturedSpriteCount = 0;
 
     // CPU-supplied lit billboard quads only. Never map a device vertex buffer here.
     void ObserveSprites(IDirect3DDevice9* device, UINT first, UINT vertices, UINT triangles,
@@ -2723,6 +2724,7 @@ namespace
         }
         spriteDraws.clear();
         const auto captured = fx.Particles;
+        capturedSpriteCount = captured;
         const auto append = [&](const Protocol::Sprite& sprite) {
             if (fx.Distant >= 128) return;
             const float dx = sprite.Position[0]-out.EyePosition[0], dy = sprite.Position[1]-out.EyePosition[1];
@@ -3731,11 +3733,12 @@ namespace
         uint8_t values[56];
     };
     std::vector<DamageOwner> damageOwners;
+    std::array<bool,4096> damageTriangleBuckets{};
     std::vector<DamageDraw> damageDraws;
 
     void CaptureDamage(IDirect3DDevice9* real, uint32_t frame, UINT primitives)
     {
-        if (!real || damageOwners.empty() || damageDraws.size() >= 256) return;
+        if (!real || !damageTriangleBuckets[primitives & 4095u] || damageDraws.size() >= 256) return;
         DamageDraw draw{};
         const float* place = nullptr;
         if (!EntityClass::CurrentModel(draw.model,place) ||
@@ -4345,6 +4348,7 @@ namespace
         ++link.fullPackets;
         lampOwners.clear();
         damageOwners.clear();
+        damageTriangleBuckets.fill(false);
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
@@ -4519,6 +4523,7 @@ namespace
                     if (texture && (out.Damage = PublishTexture(mesh.damageTexture,false,serial,now,decodeBudget,texBytes)))
                     {
                         damageOwners.push_back({uint32_t(instances-1),uint32_t(mesh.indices.size()/3),texture,instance.modelIndex});
+                        damageTriangleBuckets[damageOwners.back().triangles & 4095u] = true;
                         out.Damage |= uint32_t(damageOwners.size()) << 16;
                     }
                 }
@@ -4727,6 +4732,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         if (inst.dynamicMeshId) meshes.insert(inst.dynamicMeshId);
     }
     uint32_t matches = 0, flags = 0, missing = 0, refits = 0;
+    uint32_t surfaces = 0, liveries = 0, dirtMasks = 0, damageMaps = 0, activeDamage = 0;
     for (size_t i = 0; !meshes.empty() && i < packet.InstanceCount && i < RayTracingSceneProtocol::MaxInstances; ++i)
     {
         const auto& inst = packet.Instances[i];
@@ -4734,6 +4740,15 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         {
             ++matches;
             flags |= inst.Flags;
+            surfaces |= inst.Surface;
+            liveries += (inst.Layers >> 16) != 0;
+            dirtMasks += (inst.Layers & 65535u) != 0;
+            const auto row = inst.Damage >> 16;
+            if (row && row <= 64)
+            {
+                ++damageMaps;
+                activeDamage += std::ranges::any_of(packet.Frame.Fx.Damage[row-1],[](uint8_t v){ return v != 0; });
+            }
             missing += inst.DiffuseTextureSlot == 0;
             refits += (inst.Flags & RayTracingSceneProtocol::InstanceFlags::Ped) && inst.Owner != 0;
         }
@@ -4783,6 +4798,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     family(I::Plastic," plastic"); family(I::Road," road"); family(I::Layer," decal"); family(I::CarPaint," paint");
     family(I::VehicleLamp," lamp"); family(I::Storefront," pane");
     return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
+        std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
+            surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
         "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
