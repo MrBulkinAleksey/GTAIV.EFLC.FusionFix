@@ -17,6 +17,8 @@ namespace DxrReflections
         {
             float x, y, z;
             uint32_t time;
+            float height;
+            uint32_t kind;
         };
         struct Impulse
         {
@@ -33,6 +35,12 @@ namespace DxrReflections
         static constexpr float Cell = 0.75f;
         struct Field
         {
+            explicit Field(bool large) : cell(large ? 2.5f : Cell), step(large ? 100u : 33u),
+                decay(large ? 0.986f : 0.965f), lifetime(large ? 22000u : 4500u) {}
+            const float cell;
+            const uint32_t step;
+            const float decay;
+            const uint32_t lifetime;
             float h[Side*Side]{}, v[Side*Side]{}, tmp[Side*Side]{};
             int ox = 0, oy = 0;
             uint32_t tick = 0, activeUntil = 0;
@@ -46,7 +54,7 @@ namespace DxrReflections
                         for (int i = 0; i < Side; ++i)
                         {
                             int u = x+i-ox, w = y+j-oy;
-                            if (u >= 0 && u < Side && w >= 0 && w < Side) tmp[j*Side+i] = values[w*Side+u];
+                            if (i > 0 && j > 0 && i < Side-1 && j < Side-1 && u >= 0 && u < Side && w >= 0 && w < Side) tmp[j*Side+i] = values[w*Side+u];
                         }
                     std::copy_n(tmp,Side*Side,values);
                 }
@@ -55,12 +63,12 @@ namespace DxrReflections
             }
             void Push(float x, float y, float amount)
             {
-                int i = int(std::round(x/Cell)) - ox, j = int(std::round(y/Cell)) - oy;
+                int i = int(std::round(x/cell)) - ox, j = int(std::round(y/cell)) - oy;
                 if (i < 2 || j < 2 || i >= Side-2 || j >= Side-2) return;
                 int k = j*Side+i;
                 v[k] += amount;
                 for (int d : {-Side,Side,-1,1}) v[k+d] -= amount*0.25f;
-                activeUntil = tick + 4500;
+                activeUntil = tick + lifetime;
             }
             void Step()
             {
@@ -69,23 +77,24 @@ namespace DxrReflections
                     {
                         const int k = y*Side+x;
                         const float laplace = h[k-1]+h[k+1]+h[k-Side]+h[k+Side]-4*h[k];
-                        const float damping = x < 5 || x >= Side-5 || y < 5 || y >= Side-5 ? 0.68f : 0.965f;
+                        const float damping = x < 5 || x >= Side-5 || y < 5 || y >= Side-5 ? 0.68f : decay;
                         v[k] = std::clamp((v[k]+0.12f*laplace)*damping,-0.10f,0.10f);
                     }
                 for (int k = 0; k < Side*Side; ++k)
                     h[k] = std::clamp(h[k]+v[k],-0.18f,0.18f);
-                tick += 33;
+                tick += step;
             }
         };
-        std::unique_ptr<Field> field;
+        std::unique_ptr<Field> field, swell;
 
     public:
-        struct Surface
+        struct Grid
         {
             float origin[2], scale, active;
             uint16_t slope[Side*Side];
-        } surface{};
-        static_assert(sizeof(Surface) == 18448);
+        };
+        struct Surface { Grid nearWater, farWater; } surface{};
+        static_assert(sizeof(Surface) == 36896);
 
         struct Data
         {
@@ -100,12 +109,15 @@ namespace DxrReflections
         {
             if (!field || reset || time-last > 500u)
             {
-                field = std::make_unique<Field>();
+                field = std::make_unique<Field>(false);
+                swell = std::make_unique<Field>(true);
+                swell->tick = time;
                 field->tick = time;
                 waves.clear();
                 previous.clear();
             }
-            field->Move(int(std::floor(eye[0]/Cell))-Side/2,int(std::floor(eye[1]/Cell))-Side/2);
+            for (auto* layer : {field.get(),swell.get()})
+                layer->Move(int(std::floor(eye[0]/layer->cell))-Side/2,int(std::floor(eye[1]/layer->cell))-Side/2);
             if (time - last >= 100u || previous.empty())
             {
                 last = time;
@@ -113,8 +125,8 @@ namespace DxrReflections
                 for (const auto& inst : scene.MovingInstances())
                 {
                     namespace I = RayTracingSceneProtocol::InstanceFlags;
-                    if (!inst.Owner || !inst.Contact || !(inst.Flags & (I::Ped | I::Vehicle)) || (inst.Flags & I::VehiclePart)) continue;
-                    Source p{inst.Transform[0][3], inst.Transform[1][3], inst.WaterZ, time};
+                    if (!inst.Owner || !inst.Contact || !(inst.Flags & (I::Ped | I::Vehicle | I::Object)) || (inst.Flags & I::VehiclePart)) continue;
+                    Source p{inst.Transform[0][3], inst.Transform[1][3], inst.WaterZ, time, inst.Transform[2][3]-inst.WaterZ, inst.Contact};
                     const float x = p.x - eye[0], y = p.y - eye[1];
                     if (!(x*x + y*y < 96*96 && std::isfinite(p.z))) continue;
                     auto [it, inserted] = previous.try_emplace(inst.Owner, p);
@@ -125,6 +137,15 @@ namespace DxrReflections
                     const float speed = std::sqrt(dx*dx + dy*dy) * 1000.f / float(time - old.time);
                     const auto kind = inst.Contact;
                     if (!(speed < 50.f) || std::abs(p.z - old.z) > 2.f) continue;
+                    if (kind == 7u) continue;
+                    const float fall = (old.height - p.height)*1000.f / float(time-old.time);
+                    if (old.kind == 7u && kind != 4u && fall > 1.2f && fall < 45.f)
+                    {
+                        const float impact = std::clamp(fall * 0.012f,0.025f,0.12f);
+                        field->Push(p.x,p.y,impact);
+                        swell->Push(p.x,p.y,impact*0.55f);
+                        waves.push_back({p,impact});
+                    }
                     if (kind == 4u)
                     {
                         const float intensity = std::clamp(1.f-(inst.Transform[2][3]-inst.WaterZ)/23.f,0.f,1.f);
@@ -144,36 +165,52 @@ namespace DxrReflections
                     if (kind == 3 && speed > 0.3f)
                     {
                         const float inv = 1.f/std::sqrt(dx*dx+dy*dy);
+                        // Deposit along the swept track so fast hulls leave a
+                        // continuous pair of waves instead of isolated dots.
+                        const int steps = std::clamp(int(std::ceil(1.f/(inv*Cell))),1,8);
                         for (float side : {-1.f,1.f})
-                            field->Push(p.x-(dx*1.6f+side*dy)*inv,p.y-(dy*1.6f-side*dx)*inv,strength);
+                        {
+                            for (int j = 0; j < steps; ++j)
+                            {
+                                const float t = float(j)/steps;
+                                field->Push(p.x-dx*t-(dx*1.6f+side*dy)*inv,
+                                    p.y-dy*t-(dy*1.6f-side*dx)*inv,strength/steps);
+                            }
+                            swell->Push(p.x-(dx*3.f+side*dy*2.f)*inv,
+                                p.y-(dy*3.f-side*dx*2.f)*inv,strength*0.8f);
+                        }
                     }
                     else field->Push(p.x,p.y,strength*0.62f);
                     waves.push_back({p, strength});
                 }
             }
-            surface.active = int32_t(field->activeUntil-time) > 0 ? 1.f : 0.f;
-            if (surface.active)
-            {
-                if (time - field->tick > 264u) field->tick = time - 264u;
-                while (time - field->tick >= 33u) field->Step();
-                surface.origin[0] = field->ox * Cell;
-                surface.origin[1] = field->oy * Cell;
-                surface.scale = 1.f/Cell;
-                const auto* h = field->h;
-                auto encode = [](float slope) { return uint16_t(std::clamp(128.f + 650.f*slope, 0.f, 255.f)); };
-                for (int k = Side; k < Side*(Side-1); ++k)
-                    surface.slope[k] = encode(h[k-1]-h[k+1]) | (encode(h[k-Side]-h[k+Side]) << 8);
-            }
-            else
-            {
-                field->tick = time;
-                if (field->activeUntil)
+            auto advance = [time](Field& layer, Grid& output) {
+                output.active = layer.activeUntil && int32_t(layer.activeUntil-time) > 0 ? 1.f : 0.f;
+                if (output.active)
                 {
-                    field->activeUntil = 0;
-                    std::fill_n(field->h, Side*Side, 0.f);
-                    std::fill_n(field->v, Side*Side, 0.f);
+                    if (time - layer.tick > 8u*layer.step) layer.tick = time - 8u*layer.step;
+                    while (time - layer.tick >= layer.step) layer.Step();
+                    output.origin[0] = layer.ox * layer.cell;
+                    output.origin[1] = layer.oy * layer.cell;
+                    output.scale = 1.f/layer.cell;
+                    const auto* h = layer.h;
+                    auto encode = [](float slope) { return uint16_t(std::round(std::clamp(128.f + 650.f*slope, 0.f, 255.f))); };
+                    for (int k = Side; k < Side*(Side-1); ++k)
+                        output.slope[k] = encode(h[k-1]-h[k+1]) | (encode(h[k-Side]-h[k+Side]) << 8);
                 }
-            }
+                else
+                {
+                    layer.tick = time;
+                    if (layer.activeUntil)
+                    {
+                        layer.activeUntil = 0;
+                        std::fill_n(layer.h, Side*Side, 0.f);
+                        std::fill_n(layer.v, Side*Side, 0.f);
+                    }
+                }
+            };
+            advance(*field,surface.nearWater);
+            advance(*swell,surface.farWater);
             std::erase_if(waves, [&](const auto& w) { return time - w.origin.time >= 1400u; });
             // Prefer nearby bodies close to sea level. The shader checks the actual water height.
             auto score = [&](const auto& w) {

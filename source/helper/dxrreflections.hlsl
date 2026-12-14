@@ -62,8 +62,11 @@ cbuffer SceneEffects : register(b2)
     SceneSprite farLights[128];
     SceneSprite particles[32];
     uint4 farSectors[64];
+    float4 waterWind;
     float4 wakeGrid;
     uint4 wakeSlopes[1152];
+    float4 swellGrid;
+    uint4 swellSlopes[1152];
 };
 
 cbuffer Constants : register(b0)
@@ -375,6 +378,7 @@ struct HitInfo
 {
     float t;
     float3 worldNormal;
+    float3 paneOffset;
     float3 albedo;
     uint slot;
     float specular;
@@ -788,22 +792,64 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 base)
     return lerp(base, overlay.rgb, saturate(overlay.a));
 }
 
-bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
+bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false)
 {
     info = (HitInfo)0;
     info.t = -1.0;
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene, rayFlags, WorldMask, ray);
+#ifdef DXR_COMPACT_TRACE
+    bend = false;
+#endif
+    const bool panes = bend && !coarse && !debugView && budgetPressure < 0.5;
+    float nearestPane = min(24.0,ray.TMax);
+    float3 shift = 0.0;
+    bool movingPane = false;
+    query.TraceRayInline(scene, rayFlags, WorldMask | (panes ? 8u : 0u), ray);
     while (query.Proceed())
     {
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        const uint address = query.CandidateInstanceID()*96u;
+        if (panes && (instanceMeta.Load(address + 92u) & 131072u))
         {
-            if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
-                query.CommitNonOpaqueTriangleHit();
+            if (query.CandidateTriangleRayT() >= nearestPane) continue;
+            uint slot = instanceMeta.Load(address+8u);
+            float coverage = 1.0;
+            if (slot)
+            {
+                uint3 uv = surfaceUvs.Load3(instanceMeta.Load(address+16u)*4u + query.CandidatePrimitiveIndex()*12u);
+                float2 b = query.CandidateTriangleBarycentrics();
+                coverage = SampleTextureAlpha(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+            }
+            if (coverage < 0.02) continue;
+            nearestPane = query.CandidateTriangleRayT();
+            const uint tri = instanceMeta.Load(address) + query.CandidatePrimitiveIndex();
+            const float3 normal = TriangleNormal(tri,query.CandidateObjectToWorld3x4(),ray.Direction);
+            // Parallel-sided pane. The exiting ray is parallel to the incident
+            // ray and displaced by its refracted path through the glass.
+            const float3 inside = refract(ray.Direction,normal,1.0/1.5);
+            movingPane = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
+            const float thickness = movingPane ? 0.005 : 0.012;
+            shift = (inside - ray.Direction * dot(inside,ray.Direction)) *
+                (thickness * smoothstep(0.02,0.28,coverage) / max(0.65,-dot(normal,inside)));
+            continue;
         }
+        if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+            query.CommitNonOpaqueTriangleHit();
     }
-    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-        return false;
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    if (panes && nearestPane + 0.015 < query.CommittedRayT() && dot(shift,shift) > 1e-6)
+    {
+        info.paneOffset = shift;
+        info.dynamic = movingPane;
+        ray.Origin += shift;
+        ray.TMin = nearestPane + 0.001;
+        query.TraceRayInline(scene, rayFlags, WorldMask, ray);
+        while (query.Proceed())
+            if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+                query.CommitNonOpaqueTriangleHit();
+        if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    }
 
     info.t = query.CommittedRayT();
     info.frontFace = query.CommittedTriangleFrontFace();
@@ -937,7 +983,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info)
         if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
     }
     info.slot = meta.w;
-    info.dynamic = info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
+    info.dynamic = info.dynamic || info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
 }
 
@@ -964,8 +1010,18 @@ float3 PaneTransmission(RayDesc ray, float limit)
             float2 b = q.CandidateTriangleBarycentrics();
             texel = SampleTextureRGBA(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
         }
-        through *= lerp(1.0, 0.35 + 0.58 * saturate(texel.rgb), saturate(texel.a));
-        if (++layers >= 6u) break;
+        // Each candidate is a thin sheet. Incidence increases both the
+        // optical thickness of the tint and reflection at the interface.
+        float coverage = saturate(texel.a);
+        if (coverage <= 0.005) continue;
+        uint tri = instanceMeta.Load(address) + q.CandidatePrimitiveIndex();
+        float3 normal = TriangleNormal(tri,q.CandidateObjectToWorld3x4(),ray.Direction);
+        float cosine = saturate(-dot(ray.Direction,normal));
+        float cosInside = sqrt(1.0 - (1.0-cosine*cosine) / 2.25);
+        float fresnel = 0.04 + 0.96 * pow(1.0-cosine,5.0);
+        float3 tint = pow(0.35 + 0.65*saturate(texel.rgb), 1.0/cosInside);
+        through *= lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
+        if (++layers >= 6u || RadiancePeak(through) < 0.01) break;
     }
     return through;
 }
@@ -1488,7 +1544,16 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35), storefront);
         if (!shadowed)
         {
-            const float3 rad = light.color * bestAtten[0];
+            float3 rad = light.color * bestAtten[0];
+            if (hit.t < 35.0 && budgetPressure < 0.5 && dist > 0.4)
+            {
+                RayDesc segment;
+                segment.Origin = worldPos + normal * 0.05;
+                segment.Direction = toLight / dist;
+                segment.TMin = 0.025;
+                segment.TMax = dist - 0.35;
+                rad *= PaneTransmission(segment,segment.TMax);
+            }
             diffuse += albedo * rad;
             highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
         }
@@ -1789,11 +1854,11 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel)
 
     HitInfo hit;
     CountEvent(10);
-    const bool solid = TraceMaterial(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, false, hit);
+    const bool solid = TraceMaterial(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, false, hit, true);
     float3 light = 0.0;
     if (solid)
     {
-        const float3 hitPos = reflected.Origin + reflected.Direction * hit.t;
+        const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
         float confidence;
         light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
         light = InspectHit(hit, light);
@@ -2097,12 +2162,12 @@ void Trace(uint3 id : SV_DispatchThreadID)
         ray.TMax = maxRayDistance * (1.0 - 0.65 * savings);
         HitInfo hit;
         CountEvent(2);
-        if (TraceMaterial(ray, RAY_FLAG_NONE, savings > 0.25, hit))
+        if (TraceMaterial(ray, RAY_FLAG_NONE, savings > 0.25, hit, rough < 0.3))
         {
             movingHit = hit.dynamic;
             reflectionMotion[id.xy] = hit.motion;
             hitDist = hit.t;
-            const float3 hitPos = ray.Origin + reflDir * hit.t;
+            const float3 hitPos = ray.Origin + reflDir * hit.t + hit.paneOffset;
             float confidence;
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence);
             radiance = InspectHit(hit, radiance);
@@ -3474,21 +3539,23 @@ RWTexture2D<uint> previousWaterNormals : register(u23);
 
 static const uint WaterReflection = 1u, WaterShadow = 2u, WaterRefraction = 4u, WaterCaustics = 8u;
 
-float2 WakeTap(uint2 p)
+float2 WakeTap(uint2 p, bool broad)
 {
     uint id = p.y*96u + p.x;
-    uint bits = wakeSlopes[id>>3u][(id>>1u)&3u] >> ((id&1u)*16u);
+    uint4 words = broad ? swellSlopes[id>>3u] : wakeSlopes[id>>3u];
+    uint bits = words[(id>>1u)&3u] >> ((id&1u)*16u);
     return (float2(bits&255u,(bits>>8u)&255u)-128.0)/975.0;
 }
 
-float2 WakeSlope(float3 pos)
+float2 WakeSlope(float3 pos, bool broad)
 {
-    float2 p = (pos.xy - wakeGrid.xy)*wakeGrid.z;
-    if (wakeGrid.w < 0.5 || any(p < 2.0) || any(p >= 93.0)) return 0.0;
+    float4 grid = broad ? swellGrid : wakeGrid;
+    float2 p = (pos.xy - grid.xy)*grid.z;
+    if (grid.w < 0.5 || any(p < 2.0) || any(p >= 93.0)) return 0.0;
     uint2 at = uint2(p);
     float2 f = frac(p);
-    float2 slope = lerp(lerp(WakeTap(at),WakeTap(at+uint2(1,0)),f.x),
-        lerp(WakeTap(at+uint2(0,1)),WakeTap(at+1u),f.x),f.y);
+    float2 slope = lerp(lerp(WakeTap(at,broad),WakeTap(at+uint2(1,0),broad),f.x),
+        lerp(WakeTap(at+uint2(0,1),broad),WakeTap(at+1u,broad),f.x),f.y);
     float2 edge = min(p-2.0,93.0-p);
     return slope*saturate(min(edge.x,edge.y)*0.2);
 }
@@ -3660,8 +3727,16 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     if (dist < 0.05 || dist >= reach) return;
     const float3 pos = EyePosition() + relativePos;
     const float3 view = relativePos / dist;
-    const float2 ripple = RippleSlope(pos) + WakeSlope(pos);
-    const float3 n = normalize(WaveNormal(g.xy) + float3(ripple,0.0));
+    const float2 nearWake = WakeSlope(pos,false);
+    const float2 ripple = RippleSlope(pos) + nearWake + 0.42 * WakeSlope(pos,true);
+    // Two gravity waves travel with the cloud wind. Integer cycles per
+    // 1000 seconds keep phase continuous across the water clock wrap.
+    const float2 across = float2(-waterWind.y,waterWind.x);
+    const float2 oblique = 0.8*waterWind.xy + 0.6*across;
+    const float2 windSlope = waterWind.z * (
+        0.008 * waterWind.xy * cos(dot(pos.xy,waterWind.xy)*1.12 - waterTime*(528.0*0.0062831853)) +
+        0.005 * oblique * cos(dot(pos.xy,oblique)*2.65 - waterTime*(812.0*0.0062831853)));
+    const float3 n = normalize(WaveNormal(g.xy) + float3(ripple + windSlope,0.0));
     const float cosine = saturate(dot(-view,n));
     if (cosine <= 0.0) return;
     CountEvent(11);
@@ -3702,12 +3777,12 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 ray.Direction = normalize(ray.Direction + LightDisk(ray.Direction,state) * min(rough,ray.Direction.z));
             HitInfo hit;
             CountEvent(12);
-            const bool solid = TraceMaterial(ray,RAY_FLAG_NONE,budgetPressure > 0.5,hit);
+            const bool solid = TraceMaterial(ray,RAY_FLAG_NONE,budgetPressure > 0.5,hit,dist < 30.0);
             float3 radiance = 0.0;
             if (solid)
             {
                 float confidence;
-                radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction,EyePosition(),-ray.Direction,rough,false,confidence);
+                radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,EyePosition(),-ray.Direction,rough,false,confidence);
                 moving = moving || hit.dynamic;
             }
             float t;
@@ -3719,7 +3794,8 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             {
                 kind |= 2u;
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
-                const float3 reflected = LimitRadiance(radiance * emission.a + emission.rgb, 6.0);
+                const float3 glass = PaneTransmission(ray,t > 0.0 ? t : solid ? hit.t : ray.TMax);
+                const float3 reflected = LimitRadiance((radiance * emission.a + emission.rgb) * glass, 6.0);
                 delta += (reflected - base) * (fresnel * fill * waterIntensity);
             }
         }
@@ -3756,7 +3832,10 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    const float foam = ShoreFoam(relativePos,g.xy,dist);
+    const float wakeFoam = smoothstep(0.038,0.105,length(nearWake)) *
+        (0.25 + 0.5 * FoamNoise(pos.xy*1.6 - waterWind.xy*sin(waterTime*0.2513274))) *
+        (1.0-smoothstep(16.0,36.0,dist));
+    const float foam = max(ShoreFoam(relativePos,g.xy,dist),wakeFoam);
     if (foam > 0.0)
     {
         const float3 direct = !blocked && sunDirection.z > 0.0 ? sunColor * sunIntensity * nl : 0.0;
@@ -3765,7 +3844,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     }
     delta *= 1.0 - smoothstep(0.7 * reach,reach,dist);
     if (!all(isfinite(delta))) return;
-    const uint2 xy = uint2(round(saturate(g.xy * 0.5 + 0.5) * 1023.0));
+    const uint2 xy = uint2(round(saturate(n.xy * 0.5 + 0.5) * 1023.0));
     const uint stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
         (kind << 28u) | (moving ? 0x80000000u : 0u);
     waterNormals[id.xy] = stamp;
@@ -3785,7 +3864,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 {
                     const float2 oldXY = float2(tag & 1023u,(tag >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0;
                     const float oldSSR = float((tag >> 20u) & 255u) / 255.0;
-                    const float keep = (1.0 - smoothstep(0.005,0.08,length(oldXY-g.xy))) *
+                    const float keep = (1.0 - smoothstep(0.005,0.08,length(oldXY-n.xy))) *
                         (1.0 - smoothstep(0.03,0.3,abs(oldSSR-g.w)));
                     const float3 limit = 0.035 + 0.45 * abs(delta);
                     delta = lerp(delta,clamp(old.rgb,delta-limit,delta+limit),0.7 * keep);

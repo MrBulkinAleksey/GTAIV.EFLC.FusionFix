@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 26;
+    constexpr uint32_t Version = 27;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
     constexpr size_t TextureCapacity = 2u << 20;
@@ -137,7 +137,7 @@ namespace RayTracingSceneProtocol
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved; // emissive multiplier as float bits for emissive materials
-        uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle
+        uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
         float WaterZ;
     };
 
@@ -261,8 +261,9 @@ namespace RayTracingSceneProtocol
         Sprite Far[128];
         Sprite Particle[32];
         uint32_t Sectors[64][4];
+        float WaterWind[4]; // direction XY, weather strength, reserved
     };
-    static_assert(sizeof(Effects) == 10784);
+    static_assert(sizeof(Effects) == 10800);
 
     struct FrameData
     {

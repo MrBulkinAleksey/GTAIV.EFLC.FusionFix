@@ -62,6 +62,7 @@ export namespace Upscaler
         uint32_t FeatureFlags = 0;
         uint32_t WaterFlags = 0;
         float WaterIntensity = 1.0f;
+        float WaterWind = 0.0f;
         IDirect3DTexture9* Water = nullptr;
         float ScreenGIRange = 0, ScreenGIRayLength = 0, FogDensity = 0, CloudCover = 0, ScreenGIIntensity = 0;
         IDirect3DTexture9* Diffuse = nullptr;

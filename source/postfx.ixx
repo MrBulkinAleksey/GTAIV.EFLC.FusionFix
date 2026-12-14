@@ -739,6 +739,7 @@ private:
                 out.FeatureFlags = R.RTFeatureFlags();
                 out.WaterFlags = R.RTWaterFlags();
                 out.WaterIntensity = R.fRTWaterIntensity;
+                out.WaterWind = std::clamp(R.Cloud.wind, 0.0f, 2.0f);
                 if (out.WaterFlags && R.waterGuideFrame && R.waterGuideFrame == FrameHistory::Frame() &&
                     FrameHistory::Current().Valid && !memcmp(R.waterGuideCamera,
                         &FrameHistory::Current().ViewProjectionNoJitter._11, sizeof(R.waterGuideCamera)))

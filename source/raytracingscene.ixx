@@ -3083,7 +3083,7 @@ namespace
         constexpr uint32_t MaxAnimatedPeds = 24;
         constexpr float MaxAnimatedDistSq = 75.0f * 75.0f;
         uint32_t animatedPeds = 0;
-        unsigned vehicleBudget = 4, contactBudget = 48, movingCars = 0;
+        unsigned vehicleBudget = 4, contactBudget = 48, objectBudget = 16, movingCars = 0;
         std::erase_if(vehicleStates, [now](const auto& entry) { return now - entry.second.sampled > 3000; });
         // Leave packet space for new static meshes.
         size_t poseBudget = Protocol::GeometryCapacity * 3 / 4;
@@ -3102,18 +3102,22 @@ namespace
             const float xyz[] = {rows[0][3], rows[1][3], rows[2][3]};
             uint32_t contact = 0;
             float waterZ = 0;
-            if (camera.water && contactBudget && (isCar || isPed) && candidate.distanceSquared < 96*96)
+            const bool object = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
+            auto& probesLeft = object ? objectBudget : contactBudget;
+            if (camera.water && probesLeft && (isCar || isPed || object) &&
+                candidate.distanceSquared < (object ? 38*38 : 96*96))
             {
-                --contactBudget;
+                --probesLeft;
                 float z = 0;
                 if (Natives::GetWaterHeightNoWaves(xyz[0],xyz[1],xyz[2],&z) && std::isfinite(z))
                 {
                     const float h = xyz[2] - z;
-                    if (h >= -1.5f && h <= (body.heli ? 22.f : body.boat ? 2.2f : 1.05f))
+                    if (h >= -1.5f && h <= (body.heli ? 22.f : 4.f))
                     {
                         waterZ = z;
-                        contact = body.heli ? 4u : body.boat ? 3u : isCar ? 5u : 1u;
-                        if (isPed)
+                        const float threshold = body.boat ? 2.2f : object ? 0.5f : 1.05f;
+                        contact = body.heli ? 4u : h > threshold ? 7u : body.boat ? 3u : object ? 6u : isCar ? 5u : 1u;
+                        if (isPed && contact != 7u)
                             if (auto* pool = CPed::GetPedPool(); pool && Natives::IsCharSwimming(pool->GetIndex(reinterpret_cast<void*>(candidate.entity))))
                                 contact = 2u;
                     }
@@ -3680,6 +3684,9 @@ namespace
         out = currentFrame;
         out.NightEmission = NightEmission();
         out.Fx = {};
+        out.Fx.WaterWind[0] = 0.93f;
+        out.Fx.WaterWind[1] = 0.37f;
+        out.Fx.WaterWind[2] = currentFrame.Fx.WaterWind[2];
         out.Fx.Debug = debugView.load();
         {
             std::lock_guard lock(editorMutex);
