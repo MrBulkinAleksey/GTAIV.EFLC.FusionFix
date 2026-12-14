@@ -3304,6 +3304,7 @@ float3 SceneDiagnostic(uint2 pixel, HitInfo hit, bool solid, bool water, float2 
     if (!hit.diffuseSlot) return float3(1,0,0.6);
     const uint2 size = texturePool.Load2((hit.diffuseSlot - 1u) * 16u + 4u);
     if (!all(size)) return float3(1,0,0);
+    if (max(size.x,size.y) > 256u) return float3(0.65,0.35,1.0);
     if (max(size.x,size.y) > 128u) return float3(0.0,0.85,1.0);
     return max(size.x,size.y) <= 64u ? float3(1,0.5,0) : float3(0.08,0.7,0.2);
 }

@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 33;
+    constexpr uint32_t Version = 34;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t LastSceneView = 14; // depth, albedo, normals, surface, meshes, textures
     constexpr size_t MaxInstances = 16384;
@@ -19,40 +19,34 @@ namespace RayTracingSceneProtocol
     constexpr uint32_t DefaultBlasBudgetMiB = 384;
     constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
     constexpr uint32_t MaxLights = 256;
-    constexpr uint32_t StandardTextureSide = 64;
-    constexpr uint32_t StandardTextureSlots = 4096;
-    constexpr uint32_t StandardTextureSlotBytes = StandardTextureSide * StandardTextureSide * 4;
-    constexpr uint32_t DetailedTextureSide = 128;
-    constexpr uint32_t DetailedTextureSlots = 512;
-    constexpr uint32_t DetailedTextureSlotBytes = DetailedTextureSide * DetailedTextureSide * 4;
-    constexpr uint32_t CloseTextureSide = 256;
-    constexpr uint32_t CloseTextureSlots = 128;
-    constexpr uint32_t MaxTextureSlots = StandardTextureSlots + DetailedTextureSlots + CloseTextureSlots;
     constexpr float StorefrontRange = 80.0f;
 
-    enum class TextureTier { Standard, Detailed, Close };
-    constexpr uint32_t TextureBase(TextureTier tier)
-    {
-        return tier == TextureTier::Close ? StandardTextureSlots + DetailedTextureSlots :
-            tier == TextureTier::Detailed ? StandardTextureSlots : 0u;
-    }
-    constexpr uint32_t TextureSide(TextureTier tier)
-    {
-        return tier == TextureTier::Close ? CloseTextureSide :
-            tier == TextureTier::Detailed ? DetailedTextureSide : StandardTextureSide;
-    }
+    enum class TextureTier : uint32_t { Fallback, Standard, Detailed, Close, Count };
+    constexpr uint32_t TextureTierCount = uint32_t(TextureTier::Count);
+    constexpr uint32_t TextureSide(TextureTier tier) { return 64u << uint32_t(tier); }
     constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, TextureTier tier)
     {
-        const auto count = tier == TextureTier::Close ? CloseTextureSlots :
-            tier == TextureTier::Detailed ? DetailedTextureSlots : StandardTextureSlots;
-        return count * blasBudgetMiB / DefaultBlasBudgetMiB;
+        constexpr uint32_t counts[TextureTierCount] = { 2816, 1536, 320, 64 };
+        return counts[uint32_t(tier)] * blasBudgetMiB / DefaultBlasBudgetMiB;
     }
+    // Slot IDs keep fixed ranges, while the actual GPU allocation scales with the budget.
+    constexpr uint32_t TextureBase(TextureTier tier)
+    {
+        uint32_t base = 0;
+        for (uint32_t i = 0; i < uint32_t(tier); ++i)
+            base += TextureSlots(DefaultBlasBudgetMiB, TextureTier(i));
+        return base;
+    }
+    constexpr uint32_t MaxTextureSlots = TextureBase(TextureTier::Count);
     constexpr uint32_t TexturePoolOffset(uint32_t budget, TextureTier tier)
     {
-        if (tier == TextureTier::Standard) return 0;
-        const auto standard = TextureSlots(budget, TextureTier::Standard) * StandardTextureSlotBytes;
-        return tier == TextureTier::Detailed ? standard :
-            standard + TextureSlots(budget, TextureTier::Detailed) * DetailedTextureSlotBytes;
+        uint32_t bytes = 0;
+        for (uint32_t i = 0; i < uint32_t(tier); ++i)
+        {
+            const auto side = TextureSide(TextureTier(i));
+            bytes += TextureSlots(budget, TextureTier(i)) * side * side * 4u;
+        }
+        return bytes;
     }
 
     inline void MappingName(wchar_t (&name)[96], uint32_t process)

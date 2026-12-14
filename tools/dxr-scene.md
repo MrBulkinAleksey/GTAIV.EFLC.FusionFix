@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 33). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
+Use the ASI and helper from the same package (scene protocol 34). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 ## Experimental full-frame scene view
 
@@ -25,7 +25,7 @@ Press **Ctrl+Shift+F1** to start with depth comparison or advance through the ta
 | 11 | `scene-normals` | World-space shading normals mapped to RGB, including the guide normals on water |
 | 12 | `scene-surface` | Red for roughness, green for four times F0 and blue for dynamic geometry |
 | 13 | `meshes` | One colour per resident triangle buffer offset. Instances share a colour and a reload can change it |
-| 14 | `scene-textures` | Magenta for no diffuse slot, red for an empty slot, amber for 1–64 pixels on the longest side, green for 65–128 and cyan for 129–256 |
+| 14 | `scene-textures` | Magenta for no diffuse slot, red for an empty slot, amber for 1–64 pixels on the longest side, green for 65–128, cyan for 129–256 and violet for 257–512 |
 
 Depth comparison allows 5 cm or 0.5% of the camera distance, whichever is larger. Blue marks visible water in all diagnostics except normals. Compare depth with the mesh and texture views before concluding that a model is missing. LOD transitions, alpha cutouts, material differences and the DXR collection radius can also produce mismatches.
 
@@ -92,11 +92,13 @@ RemoveBake estimates a local illumination factor from four neighbouring diffuse 
 
 ### Close textures and PBR
 
-Within 14 metres of the collection centre, diffuse and livery textures can use up to 256×256 pixels. Normal and gloss maps can use up to 128×128. The close pool adds 128 slots (32 MiB) at the default BLAS budget. Smaller budgets scale the slot count down. Lower resolution slots can supply the material while the upload budget catches up. The original source image limits the available detail.
+Vehicle wheels use the fragment child matching each wheel bone. A model may share one drawable between corners or provide separate front and rear meshes. If no wheel geometry is available, a cylinder keeps contact and shadow coverage. Use the mesh and albedo views to check the wheel parts.
 
-Use sections `[DXRPBR1]` through `[DXRPBR64]` in the FusionFix INI. Set `Texture` to the exact base diffuse texture name, ignoring case, and restart. Leave any channel at -1 to keep its existing response. `Roughness` runs from smooth to rough with a minimum of 0.045. `Metallic` blends from dielectric (0) to metal (1), tinting reflections with the base colour and reducing diffuse light. `F0` sets dielectric reflectance at normal incidence from 0 to 1. A typical dielectric uses 0.04.
+DXR targets diffuse and livery textures up to 512×512 within 14 metres, 256×256 within 30 metres and 128×128 farther away. Normal and gloss maps can reach 256×256 nearby. A smaller source stays at its original size. The helper allocates 284 MiB of texture data at the default BLAS budget. Lower budgets scale the slot counts down. Uploads reserve up to 1 MiB per packet for close textures in addition to the regular 512 KiB. Smaller slots down to 64×64 can supply a material while higher tiers fill up.
 
-These settings affect DXR shading on non-emissive surfaces outside storefronts. DXR evaluates these materials with its own lighting even when the hit is visible on screen. Wetness and dirt still apply. The raster image and SSR keep their original materials.
+Use sections `[DXRPBR1]` through `[DXRPBR64]` in the FusionFix INI. Set `Texture` to the exact base diffuse texture name, ignoring case, and restart. The prefix `pack:/` and extension `.dds` are optional. The shipped tyre rule sets only F0, preserving the original gloss map. Clear its Texture field to disable it. Leave any channel at -1 to keep its existing response. `Roughness` runs from smooth to rough with a minimum of 0.045. `Metallic` blends from dielectric (0) to metal (1), tinting reflections with the base colour and reducing diffuse light. `F0` sets dielectric reflectance at normal incidence from 0 to 1. A typical dielectric uses 0.04.
+
+These settings affect DXR shading on non-emissive surfaces outside storefronts. DXR evaluates these materials with its own lighting even when the hit is visible on screen. Wetness and dirt still apply. The deferred path matches the diffuse texture on sampler zero for entity and fragment draws in the main G-buffer. The patch covers common opaque world, terrain and vehicle shaders. It converts roughness to the game’s gloss encoding and approximates metal reflectance with a scalar derived from the base colour. Only DXR supports coloured metal F0. Forward effects, separate character draws and unsupported shaders retain their original response. Use GGX Lighting for the deferred GGX highlights. SSR reads the resulting G-buffer.
 
 ## Checks for a packaged build
 

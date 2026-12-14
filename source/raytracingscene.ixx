@@ -442,9 +442,7 @@ namespace
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
         uint64_t fastPackets = 0, fullPackets = 0;
         std::unordered_set<uint64_t> resident;
-        TextureTier standardTextures;
-        TextureTier detailedTextures;
-        TextureTier closeTextures;
+        std::array<TextureTier, Protocol::TextureTierCount> textures;
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
         size_t textureBytes = 0;
         uint64_t nextTextureRetry = 0;
@@ -464,9 +462,7 @@ namespace
             windowSlots.clear();
             signSamples.clear();
             resident.clear();
-            standardTextures = {};
-            detailedTextures = {};
-            closeTextures = {};
+            for (auto& tier : textures) tier = {};
             failedTextures.clear();
             textureBytes = 0;
             nextTextureRetry = 0;
@@ -759,13 +755,29 @@ namespace
                 return false;
             if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format))
                 return false;
-            D3DLOCKED_RECT lr{};
-            if (FAILED(d3dTex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY)))
-                return false;
-            const bool ok = lr.pBits && lr.Pitch > 0 && DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits), static_cast<uint32_t>(lr.Pitch),
-                width, height, format, outW, outH, dstRgba, lens);
-            d3dTex->UnlockRect(0);
-            return ok;
+            // Use the game's filtered mip instead of decimating level zero. Lens atlases
+            // need the original alpha for the coverage-preserving reduction below.
+            UINT level = 0;
+            if (!lens && (width > outW || height > outH))
+            {
+                const UINT levels = d3dTex->GetLevelCount();
+                while (level + 1 < levels && level < 12 &&
+                    (width >> (level + 1)) >= outW && (height >> (level + 1)) >= outH)
+                    ++level;
+            }
+            for (;;)
+            {
+                D3DLOCKED_RECT lr{};
+                if (SUCCEEDED(d3dTex->LockRect(level, &lr, nullptr, D3DLOCK_READONLY)))
+                {
+                    const bool ok = lr.pBits && lr.Pitch > 0 && DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits),
+                        static_cast<uint32_t>(lr.Pitch), width >> level, height >> level, format, outW, outH, dstRgba, lens);
+                    d3dTex->UnlockRect(level);
+                    return ok;
+                }
+                if (!level) return false;
+                level = 0;
+            }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -806,11 +818,16 @@ namespace
         return false;
     }
 
-    uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, Protocol::TextureTier level,
-        uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes)
+    struct TextureDecodeBudget
     {
-        auto& tier = level == Protocol::TextureTier::Close ? link.closeTextures :
-            level == Protocol::TextureTier::Detailed ? link.detailedTextures : link.standardTextures;
+        uint32_t regular = 32; // 512 KiB for the scene
+        uint32_t close = 64;   // up to one additional 512-square texture
+    };
+
+    uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, Protocol::TextureTier level,
+        uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes)
+    {
+        auto& tier = link.textures[uint32_t(level)];
         const uint32_t maxSlots = Protocol::TextureSlots(blasBudgetMiB.load(std::memory_order_relaxed), level);
         const uint32_t maxSide = Protocol::TextureSide(level);
 
@@ -855,14 +872,15 @@ namespace
         const uint32_t outH = (std::min)(height, maxSide);
         const size_t pixelBytes = size_t(outW) * outH * 4;
         const size_t needed = sizeof(Protocol::TextureRecord) + pixelBytes;
-        const uint32_t decodeCost = static_cast<uint32_t>((pixelBytes + Protocol::StandardTextureSlotBytes - 1) /
-            Protocol::StandardTextureSlotBytes);
-        if (decodeCost > budget || needed > Protocol::TextureCapacity - bytes)
+        constexpr uint32_t unit = 64 * 64 * 4;
+        const uint32_t decodeCost = static_cast<uint32_t>((pixelBytes + unit - 1) / unit);
+        auto& remaining = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
+        if (decodeCost > remaining || needed > Protocol::TextureCapacity - bytes)
         {
             link.moreToSend = true;
             return 0;
         }
-        budget -= decodeCost;
+        remaining -= decodeCost;
 
         auto* dst = link.shared->TextureData + bytes;
         auto* rgba = dst + sizeof(Protocol::TextureRecord);
@@ -904,7 +922,7 @@ namespace
         return slot;
     }
 
-    uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, uint32_t& budget, size_t& bytes, bool lens = false, bool close = false)
+    uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool lens = false, bool close = false)
     {
         if (!LooksLikeGrcTexturePC(texture))
             return 0;
@@ -915,32 +933,23 @@ namespace
         const auto height = Read<uint16_t>(texture + 0x1e);
         if (!width || !height)
             return 0;
-        if (width > Protocol::DetailedTextureSide || height > Protocol::DetailedTextureSide)
+        using Tier = Protocol::TextureTier;
+        const auto target = close ? Tier::Close : preferredDetail ? Tier::Detailed : Tier::Standard;
+        for (uint32_t i = Protocol::TextureTierCount; i-- > 0;)
         {
-            if (close)
+            if (i && (std::max)(width, height) <= Protocol::TextureSide(Tier(i - 1))) continue;
+            if (i > uint32_t(target))
             {
-                if (const auto slot = PublishTextureTier(key, width, height, Protocol::TextureTier::Close, serial, now, budget, bytes))
-                    return slot;
+                // Reuse a sharper copy already requested by another instance this frame.
+                const auto& slots = link.textures[i].slots;
+                if (const auto found = slots.find(key); found != slots.end() && found->second.lastUsedSerial == serial)
+                    return found->second.index;
+                continue;
             }
-            else if (const auto found = link.closeTextures.slots.find(key);
-                found != link.closeTextures.slots.end() && found->second.lastUsedSerial == serial)
-                return found->second.index;
+            if (const auto slot = PublishTextureTier(key, width, height, Tier(i), serial, now, budget, bytes))
+                return slot;
         }
-        if (width > Protocol::StandardTextureSide || height > Protocol::StandardTextureSide)
-        {
-            if (preferredDetail)
-            {
-                if (const uint32_t slot = PublishTextureTier(key, width, height, Protocol::TextureTier::Detailed, serial, now, budget, bytes))
-                    return slot;
-            }
-            else if (const auto detail = link.detailedTextures.slots.find(key);
-                detail != link.detailedTextures.slots.end() && detail->second.lastUsedSerial == serial)
-            {
-                // A higher-priority instance has already reserved this copy for the current snapshot.
-                return detail->second.index;
-            }
-        }
-        return PublishTextureTier(key, width, height, Protocol::TextureTier::Standard, serial, now, budget, bytes);
+        return 0;
     }
 
     // The moving dots are a separate additive draw without an entity. Tag only the
@@ -1389,6 +1398,22 @@ namespace
     struct TextureRule { uint32_t family = 0, flags = 0, pbr = 0; };
     std::unordered_map<std::string, TextureRule> materialRules;
 
+    std::string MaterialName(std::string name)
+    {
+        for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (name.starts_with("pack:/")) name.erase(0, 6);
+        if (name.ends_with(".dds")) name.resize(name.size() - 4);
+        return name;
+    }
+
+    const TextureRule* MaterialRule(uintptr_t texture)
+    {
+        char name[128]{};
+        if (!texture || !Copy(name, Read<uintptr_t>(texture + 0x14), sizeof(name) - 1)) return nullptr;
+        const auto it = materialRules.find(MaterialName(name));
+        return it == materialRules.end() ? nullptr : &it->second;
+    }
+
     // Immutable during scene collection. Keys are complete texture names,
     // never substrings or process-local resource addresses.
     void ReadMaterialRules(CIniReader& ini)
@@ -1405,10 +1430,9 @@ namespace
                 auto name = names.substr(start,end-start);
                 name.erase(0,name.find_first_not_of(" \t"));
                 name.erase(name.find_last_not_of(" \t")+1);
-                for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
                 if (!name.empty())
                 {
-                    auto& rule = materialRules[name];
+                    auto& rule = materialRules[MaterialName(name)];
                     if (family) rule.family = family;
                     rule.flags |= flags;
                 }
@@ -1434,7 +1458,6 @@ namespace
             name.erase(0, name.find_first_not_of(" \t"));
             name.erase(name.find_last_not_of(" \t") + 1);
             if (name.empty()) continue;
-            for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
             // Zero leaves the game's value intact. Codes 1..255 span [0,1].
             const auto encode = [&](const char* key) -> uint32_t
             {
@@ -1443,7 +1466,7 @@ namespace
             };
             const auto packed = encode("Roughness") | (encode("Metallic") << 8) | (encode("F0") << 16);
             if (!packed) continue;
-            auto& rule = materialRules[name];
+            auto& rule = materialRules[MaterialName(name)];
             rule.flags |= S::Pbr;
             rule.pbr = packed;
         }
@@ -1479,15 +1502,12 @@ namespace
             }
         }
         if (materialRules.empty() || !mesh.grcTexture || mesh.emissive || mesh.storefront) return;
-        char name[128]{};
-        if (!Copy(name,Read<uintptr_t>(mesh.grcTexture+0x14),sizeof(name)-1)) return;
-        for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        if (const auto it = materialRules.find(name); it != materialRules.end())
+        if (const auto* rule = MaterialRule(mesh.grcTexture))
         {
-            mesh.surface |= it->second.flags;
-            mesh.pbr = it->second.pbr;
-            if (it->second.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
-                mesh.materialFlags = it->second.family;
+            mesh.surface |= rule->flags;
+            mesh.pbr = rule->pbr;
+            if (rule->family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
+                mesh.materialFlags = rule->family;
         }
     }
 
@@ -2013,6 +2033,91 @@ namespace
         }
     }
 
+    // Raster uses the same material rules even with the DXR helper disabled.
+    // Scope texture identities to the current model and validate s0 at draw time.
+    struct RasterMaterials
+    {
+        uintptr_t group = 0;
+        uint32_t frame = 0;
+        std::vector<std::pair<uintptr_t, uint32_t>> bindings;
+    };
+    std::unordered_map<uint16_t, RasterMaterials> rasterModels;
+    const RasterMaterials* rasterCurrent = nullptr;
+    uint32_t rasterBound = 0;
+
+    void BeginRasterModel(EntityClass::Kind)
+    {
+        rasterCurrent = nullptr;
+        const auto* target = RenderSkip::CurrentTarget();
+        uint16_t model{};
+        const float* place{};
+        if (!target || std::strcmp(target, "_DEFERRED_GBUFFER_0_") || !EntityClass::CurrentModel(model, place)) return;
+        const auto drawable = ReadDrawable(model);
+        const auto group = drawable ? Read<uintptr_t>(drawable + 8) : 0;
+        if (!group) return;
+        auto& entry = rasterModels[model];
+        const uint32_t frame = FrameHistory::Frame();
+        if (entry.group != group || frame - entry.frame >= 60u)
+        {
+            entry.group = group;
+            entry.frame = frame;
+            entry.bindings.clear();
+            const auto shaders = Read<uintptr_t>(group + 8);
+            const auto count = Read<uint16_t>(group + 12);
+            for (unsigned i = 0; shaders && count <= 512 && i < count; ++i)
+            {
+                const auto shader = Read<uintptr_t>(shaders + i * sizeof(uintptr_t));
+                if (!shader) continue;
+                Mesh material{};
+                FindMaterialTextures(shader, material);
+                const auto* rule = MaterialRule(material.grcTexture);
+                if (!rule || !rule->pbr) continue;
+                entry.bindings.emplace_back(material.grcTexture, rule->pbr);
+            }
+        }
+        if (!entry.bindings.empty()) rasterCurrent = &entry;
+    }
+
+    void BindRasterMaterial(IDirect3DDevice9* real, uint32_t packed)
+    {
+        if (!real || packed == rasterBound) return;
+        const auto channel = [packed](unsigned shift) { return (float((packed >> shift) & 255u) - 1.f) / 254.f; };
+        const float rough = channel(0);
+        const float alpha = (std::max)(rough * rough, 0.004f);
+        // Deferred lighting decodes its exponent as 512 * gloss^2.
+        const float gloss = rough < 0.f ? -1.f : std::sqrt(std::clamp(
+            (2.f / (alpha * alpha) - 2.f) / 512.f, 0.f, 1.f));
+        const float f0 = channel(16);
+        const float params[4] = { f0 < 0.f ? -1.f : (std::min)(1.f, 2.f * f0), gloss,
+            (std::max)(0.f, channel(8)), packed ? -1.f : 0.f };
+        if (SUCCEEDED(real->SetPixelShaderConstantF(151, params, 1))) rasterBound = packed;
+    }
+
+    void ObserveRasterMaterial(IDirect3DDevice9* device, D3DPRIMITIVETYPE, UINT)
+    {
+        if (!rasterCurrent) return;
+        auto* real = RageDirect3DDevice9::RealDevice(device);
+        IDirect3DBaseTexture9* base = nullptr;
+        uint32_t packed = 0;
+        if (real && SUCCEEDED(real->GetTexture(0, &base)) && base)
+        {
+            for (const auto& [texture, value] : rasterCurrent->bindings)
+                if (Read<uintptr_t>(texture + 0x18) == reinterpret_cast<uintptr_t>(base))
+                {
+                    packed = value;
+                    break;
+                }
+            base->Release();
+        }
+        BindRasterMaterial(real, packed);
+    }
+
+    void EndRasterModel(EntityClass::Kind)
+    {
+        if (rasterBound) BindRasterMaterial(DrawCapture::Real(), 0);
+        rasterCurrent = nullptr;
+    }
+
     struct WheelBone
     {
         uint16_t boneIndex = 0;
@@ -2032,8 +2137,8 @@ namespace
     std::shared_ptr<const Mesh> sharedWheelMesh;
 
     // Shared 16-segment unit wheel cylinder (axle along X in [-0.5, 0.5], radius 1 in YZ)
-    // instanced at every vehicle's live wheel bone matrices so off-screen cars have real wheels.
-    std::shared_ptr<const Mesh> GetWheelMesh()
+    // used only while native wheel geometry is unavailable.
+    std::shared_ptr<const Mesh> GetFallbackWheelMesh()
     {
         if (sharedWheelMesh)
             return sharedWheelMesh;
@@ -2155,91 +2260,6 @@ namespace
         return (b << 16) | (g << 8) | r;
     }
 
-    void AddVehicleWheels(uint32_t flats, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
-        Snapshot& snapshot, Stats& stats)
-    {
-        // CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton
-        const auto fragInst = Read<uintptr_t>(vehicle + 0xDC4);
-        if (!fragInst)
-            return;
-        const auto cacheEntry = Read<uintptr_t>(fragInst + 0x64);
-        if (!cacheEntry)
-            return;
-        const auto skeleton = Read<uintptr_t>(cacheEntry + 0x160);
-        if (!skeleton)
-            return;
-        const auto worldMatrices = Read<uintptr_t>(skeleton + 0x14);
-        const auto boneCount = Read<uint32_t>(skeleton + 0x10);
-        if (!worldMatrices || !boneCount || boneCount > 192)
-            return;
-        const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
-        if (wheelInfo.bones.empty())
-            return;
-        // Local transforms at +0x0C are parent-relative. On bikes the
-        // front wheel is a child of the fork, the rear of the swing arm.
-        // Undo the sampled root before applying the current TLAS placement.
-        float root[4][4]{};
-        if (!Copy(root, worldMatrices, sizeof(root))) return;
-        for (int i = 0; i < 3; ++i)
-            for (int j = i; j < 3; ++j)
-            {
-                float dot = 0.f;
-                for (int k = 0; k < 3; ++k) dot += root[i][k] * root[j][k];
-                if (!std::isfinite(dot) || std::abs(dot - (i == j ? 1.f : 0.f)) > 0.001f) return;
-            }
-        const auto wheelMesh = GetWheelMesh();
-        for (const auto& wb : wheelInfo.bones)
-        {
-            if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
-                continue;
-            float bm[4][4]{};
-            if (!Copy(bm, worldMatrices + size_t(wb.boneIndex) * sizeof(bm), sizeof(bm)))
-                continue;
-            const float w = wb.front ? wheelInfo.widthFront : wheelInfo.widthRear;
-            const bool flat = (flats & (1u << ((wb.front ? 0u : 4u) + uint32_t(wb.right)))) != 0;
-            const float r = (wb.front ? wheelInfo.radiusFront : wheelInfo.radiusRear) * (flat ? 0.78f : 1.f);
-            float b34[3][4];
-            bool ok = true;
-            for (int row = 0; row < 3 && ok; ++row)
-            {
-                for (int col = 0; col < 4; ++col)
-                {
-                    float local = 0.f;
-                    for (int k = 0; k < 3; ++k)
-                        local += (bm[col][k] - (col == 3 ? root[3][k] : 0.f)) * root[row][k];
-                    b34[row][col] = local * (col == 0 ? w : col == 3 ? 1.f : r);
-                    if (!std::isfinite(b34[row][col]))
-                        ok = false;
-                }
-            }
-            if (!ok)
-                continue;
-            // Reject collapsed/uninitialized wheel bones at origin
-            const float distance2 = b34[0][3]*b34[0][3] + b34[1][3]*b34[1][3] + b34[2][3]*b34[2][3];
-            if (distance2 < 0.04f || distance2 > 40.f * 40.f)
-                continue;
-            auto& inst = snapshot.instances.emplace_back();
-            inst.modelIndex = modelIndex;
-            inst.owner = vehicle;
-            inst.part = wb.boneIndex + 1u;
-            inst.mesh = wheelMesh;
-            inst.flags = Protocol::InstanceFlags::Vehicle;
-            for (int row = 0; row < 3; ++row)
-            {
-                for (int col = 0; col < 4; ++col)
-                {
-                    float sum = vehPlacement.rows[row][0] * b34[0][col] +
-                                vehPlacement.rows[row][1] * b34[1][col] +
-                                vehPlacement.rows[row][2] * b34[2][col];
-                    if (col == 3)
-                        sum += vehPlacement.rows[row][3];
-                    inst.objectToWorld[row][col] = sum;
-                }
-            }
-            stats.triangles += wheelMesh->indices.size() / 3;
-        }
-    }
-
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
         bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World, bool includeOpaqueFragment = false,
         const std::array<float, 12>* fragmentTransform = nullptr)
@@ -2327,6 +2347,139 @@ namespace
             ++stats.meshes[size_t(status)];
         }
         return meshes;
+    }
+
+    struct WheelParts
+    {
+        WheelBone bone;
+        std::vector<std::shared_ptr<const Mesh>> meshes;
+    };
+    using WheelModels = std::unordered_map<uint16_t, std::vector<WheelParts>>;
+
+    void AddVehicleWheels(uint32_t flats, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
+        Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models)
+    {
+        // CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton
+        const auto fragInst = Read<uintptr_t>(vehicle + 0xDC4);
+        if (!fragInst)
+            return;
+        const auto cacheEntry = Read<uintptr_t>(fragInst + 0x64);
+        if (!cacheEntry)
+            return;
+        const auto skeleton = Read<uintptr_t>(cacheEntry + 0x160);
+        if (!skeleton)
+            return;
+        const auto worldMatrices = Read<uintptr_t>(skeleton + 0x14);
+        const auto boneCount = Read<uint32_t>(skeleton + 0x10);
+        if (!worldMatrices || !boneCount || boneCount > 192)
+            return;
+        const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
+        if (wheelInfo.bones.empty())
+            return;
+        // Local transforms at +0x0C are parent-relative. On bikes the
+        // front wheel is a child of the fork, the rear of the swing arm.
+        // Undo the sampled root before applying the current TLAS placement.
+        float root[4][4]{};
+        if (!Copy(root, worldMatrices, sizeof(root))) return;
+        for (int i = 0; i < 3; ++i)
+            for (int j = i; j < 3; ++j)
+            {
+                float dot = 0.f;
+                for (int k = 0; k < 3; ++k) dot += root[i][k] * root[j][k];
+                if (!std::isfinite(dot) || std::abs(dot - (i == j ? 1.f : 0.f)) > 0.001f) return;
+            }
+        // Resolve once per model per snapshot so streamed drawables never outlive their fragment.
+        auto [entry, first] = models.try_emplace(modelIndex);
+        auto& parts = entry->second;
+        if (first && modelInfo)
+        {
+            const auto frag = Read<uintptr_t>(modelInfo + 8);
+            const auto children = frag ? Read<uintptr_t>(frag + 0xD4) : 0;
+            const auto count = frag ? Read<uint8_t>(frag + 0x1F2) : 0;
+            for (int i = 0; children && count <= 128 && i < count; ++i)
+            {
+                const auto child = Read<uintptr_t>(children + i * sizeof(uintptr_t));
+                uint16_t index{};
+                if (!child || !Copy(&index, child + 0x0E, sizeof(index))) continue;
+                const auto bone = std::ranges::find(wheelInfo.bones, index, &WheelBone::boneIndex);
+                if (bone == wheelInfo.bones.end()) continue;
+                const auto drawable = Read<uintptr_t>(child + 0x90);
+                auto meshes = ReadMeshes(drawable, modelIndex, now, stats, true);
+                if (!meshes.empty()) parts.push_back({*bone, std::move(meshes)});
+            }
+        }
+        for (const auto& wb : wheelInfo.bones)
+        {
+            if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
+                continue;
+            float bm[4][4]{};
+            if (!Copy(bm, worldMatrices + size_t(wb.boneIndex) * sizeof(bm), sizeof(bm)))
+                continue;
+            // A car often shares wheel_lf across all four corners. Bikes can have two
+            // different rims. The world matrix already turns the right wheels around.
+            auto part = std::ranges::find_if(parts, [&](const auto& p) { return p.bone.boneIndex == wb.boneIndex; });
+            if (part == parts.end())
+                part = std::ranges::find_if(parts, [&](const auto& p) { return p.bone.front == wb.front; });
+            if (part == parts.end()) part = parts.begin();
+            const bool native = part != parts.end();
+            const float width = wb.front ? wheelInfo.widthFront : wheelInfo.widthRear;
+            const float radius = wb.front ? wheelInfo.radiusFront : wheelInfo.radiusRear;
+            // Native vertices are already in metres. Only adjust for a shared axle mesh.
+            const float w = native ? width / (part->bone.front ? wheelInfo.widthFront : wheelInfo.widthRear) : width;
+            const bool flat = (flats & (1u << ((wb.front ? 0u : 4u) + uint32_t(wb.right)))) != 0;
+            const float r = radius * (flat ? 0.78f : 1.f) /
+                (native ? (part->bone.front ? wheelInfo.radiusFront : wheelInfo.radiusRear) : 1.f);
+            float b34[3][4];
+            bool ok = true;
+            for (int row = 0; row < 3 && ok; ++row)
+            {
+                for (int col = 0; col < 4; ++col)
+                {
+                    float local = 0.f;
+                    for (int k = 0; k < 3; ++k)
+                        local += (bm[col][k] - (col == 3 ? root[3][k] : 0.f)) * root[row][k];
+                    b34[row][col] = local * (col == 0 ? w : col == 3 ? 1.f : r);
+                    if (!std::isfinite(b34[row][col]))
+                        ok = false;
+                }
+            }
+            if (!ok)
+                continue;
+            // Reject collapsed/uninitialized wheel bones at origin
+            const float distance2 = b34[0][3]*b34[0][3] + b34[1][3]*b34[1][3] + b34[2][3]*b34[2][3];
+            if (distance2 < 0.04f || distance2 > 40.f * 40.f)
+                continue;
+            const auto append = [&](const std::shared_ptr<const Mesh>& wheelMesh)
+            {
+                if (snapshot.instances.size() >= Protocol::MaxInstances) return;
+                auto& inst = snapshot.instances.emplace_back();
+                inst.modelIndex = modelIndex;
+                inst.owner = vehicle;
+                inst.part = wb.boneIndex + 1u;
+                inst.mesh = wheelMesh;
+                inst.detailedTexture = distanceSquared <= DetailedTextureRadiusSquared;
+                inst.closeTexture = distanceSquared <= CloseTextureRadiusSquared;
+                inst.flags = Protocol::InstanceFlags::Vehicle;
+                for (int row = 0; row < 3; ++row)
+                {
+                    for (int col = 0; col < 4; ++col)
+                    {
+                        float sum = vehPlacement.rows[row][0] * b34[0][col] +
+                                    vehPlacement.rows[row][1] * b34[1][col] +
+                                    vehPlacement.rows[row][2] * b34[2][col];
+                        if (col == 3)
+                            sum += vehPlacement.rows[row][3];
+                        inst.objectToWorld[row][col] = sum;
+                    }
+                }
+                stats.triangles += wheelMesh->indices.size() / 3;
+            };
+            if (native)
+            {
+                for (const auto& mesh : part->meshes) append(mesh);
+            }
+            else append(GetFallbackWheelMesh());
+        }
     }
 
     // A fragment child's drawable is in its bone's coordinates. The skeleton data holds local bind matrices and
@@ -4009,6 +4162,7 @@ namespace
         unsigned vehicleBudget = 4, contactBudget = 48, objectBudget = 16, movingCars = 0;
         std::erase_if(vehicleStates, [now](const auto& entry) { return now - entry.second.sampled > 3000; });
         // Leave packet space for new static meshes.
+        WheelModels wheelModels;
         size_t poseBudget = Protocol::GeometryCapacity * 3 / 4;
         std::vector<SkinMatrix> skinMats;
         for (const auto& candidate : candidates)
@@ -4174,7 +4328,8 @@ namespace
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
             {
-                AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info, candidate.placement, *snapshot, stats);
+                AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info,
+                    candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
             }
         }
         auto appendInstances = [&](const std::vector<Instance>& instances, bool skipReplacedDummies)
@@ -5117,7 +5272,7 @@ namespace
             link.fastPackets = link.fullPackets = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
         }
-        if (!link.moreToSend && (TextureChanged(link.standardTextures) || TextureChanged(link.detailedTextures) || TextureChanged(link.closeTextures)))
+        if (!link.moreToSend && std::ranges::any_of(link.textures, TextureChanged))
             link.moreToSend = true;
         // A sampler swap needs a new texture assignment. Ordinary UV animation keeps
         // using the no-upload and motion-only paths.
@@ -5156,7 +5311,7 @@ namespace
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
-        uint32_t decodeBudget = 32;
+        TextureDecodeBudget decodeBudget;
         std::unordered_set<uint64_t> used;
         used.reserve(link.resident.size() + 256);
         size_t bytes = 0;
@@ -5382,11 +5537,16 @@ namespace
         shared.SkippedByBudget = skippedByBudget;
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);
-        link.standardTextures.lastFull = link.detailedTextures.lastFull = link.closeTextures.lastFull = serial;
+        uint32_t textureCount = 0;
+        for (auto& tier : link.textures)
+        {
+            tier.lastFull = serial;
+            textureCount += static_cast<uint32_t>(tier.slots.size());
+        }
         shared.Serial = serial;
         link.sent = std::move(snapshot);
         link.resident = std::move(used);
-        reportedTextureCount.store(link.standardTextures.slots.size() + link.detailedTextures.slots.size() + link.closeTextures.slots.size(), std::memory_order_relaxed);
+        reportedTextureCount.store(textureCount, std::memory_order_relaxed);
         reportedTextureBytes.store(link.textureBytes, std::memory_order_relaxed);
     }
 
@@ -5398,6 +5558,11 @@ namespace
             {
                 CIniReader ini("");
                 ReadMaterialRules(ini);
+                if (std::ranges::any_of(materialRules, [](const auto& item) { return item.second.pbr != 0; }))
+                {
+                    EntityClass::AddDrawHooks(BeginRasterModel, EndRasterModel);
+                    DrawCapture::AddObserver(&ObserveRasterMaterial);
+                }
                 ReadSceneRules(ini);
                 IniReload::Add(ReadSceneRules);
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;

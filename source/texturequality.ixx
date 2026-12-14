@@ -997,6 +997,9 @@ private:
         bLastGround = ground;
         bInGBuffer = true;
         bGroundBound = true;
+        // The entity observer sets c151.w negative only for a matching diffuse texture.
+        const float noMaterialOverride[4]{};
+        pDevice->SetPixelShaderConstantF(151, noMaterialOverride, 1);
 
         // Menu steps of -0.25, and the render scale's: textures as sharp as they'd be at the screen size, which DLSS
         // and FSR keep through the upscale, and UpscalerLodBias more with them

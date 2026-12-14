@@ -524,9 +524,7 @@ namespace DxrScene
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
-            constexpr auto closeTier = Protocol::TextureTier::Close;
-            texturePoolBytes = Protocol::TexturePoolOffset(blasBudgetMiB, closeTier) +
-                Protocol::TextureSlots(blasBudgetMiB, closeTier) * Protocol::CloseTextureSide * Protocol::CloseTextureSide * 4u;
+            texturePoolBytes = Protocol::TexturePoolOffset(blasBudgetMiB, Protocol::TextureTier::Count);
 #ifdef FF_DXR_OMM
             hardwareOpacity=SupportsOpacityMaps(device.Get());
 #endif
@@ -579,7 +577,8 @@ namespace DxrScene
                 const uint32_t index = record.Slot - 1;
                 using Tier = Protocol::TextureTier;
                 const auto tier = index >= Protocol::TextureBase(Tier::Close) ? Tier::Close :
-                    index >= Protocol::TextureBase(Tier::Detailed) ? Tier::Detailed : Tier::Standard;
+                    index >= Protocol::TextureBase(Tier::Detailed) ? Tier::Detailed :
+                    index >= Protocol::TextureBase(Tier::Standard) ? Tier::Standard : Tier::Fallback;
                 const uint32_t tierIndex = index - Protocol::TextureBase(tier);
                 const uint32_t maxSide = Protocol::TextureSide(tier);
                 if (tierIndex >= Protocol::TextureSlots(blasBudgetMiB, tier) ||

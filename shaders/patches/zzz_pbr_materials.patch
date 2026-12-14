@@ -1,0 +1,1371 @@
+diff --git a/win32_30_nv8/gta_default/gta_defaultPS3.asm b/win32_30_nv8/gta_default/gta_defaultPS3.asm
+--- a/win32_30_nv8/gta_default/gta_defaultPS3.asm
++++ b/win32_30_nv8/gta_default/gta_defaultPS3.asm
+@@ -489,3 +489,3 @@
+     mul oC1.xyz, r1.yzww, c1.x
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mov oC0.w, r1.x
+@@ -493,5 +493,5 @@
+     mad r22.xz, v2.x, c1.yyzw, c1.ywyw
+-    mov oC2.x, r22.x
++    mov r31.x, r22.x
+     mul oC2.z, r22.z, r21.x // FusionFix ground surfaces: and the hollows' occlusion
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     // mov oC2.w, r1.x
+@@ -499,2 +499,10 @@
+     cmp oC2.w, r20.x, c0.z, -c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_default/gta_defaultPS4.asm b/win32_30_nv8/gta_default/gta_defaultPS4.asm
+--- a/win32_30_nv8/gta_default/gta_defaultPS4.asm
++++ b/win32_30_nv8/gta_default/gta_defaultPS4.asm
+@@ -472,10 +472,19 @@
+     mul r0.w, r0.w, c39.x
+-    mov oC0, r0
++    mov r30, r0
++    mov oC0.w, r30.w
+     mov oC1.w, r0.w
+     mad r22.xz, v2.x, c2.yyzw, c2.ywyw
+-    mov oC2.x, r22.x
++    mov r31.x, r22.x
+     mul oC2.z, r22.z, r21.x // FusionFix ground surfaces: and the hollows' occlusion
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     mov oC2.w, r0.w
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_diffuse_instance/gta_diffuse_instancePS3.asm b/win32_30_nv8/gta_diffuse_instance/gta_diffuse_instancePS3.asm
+--- a/win32_30_nv8/gta_diffuse_instance/gta_diffuse_instancePS3.asm
++++ b/win32_30_nv8/gta_diffuse_instance/gta_diffuse_instancePS3.asm
+@@ -97,3 +97,3 @@
+     endif
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, v0.w
+@@ -104,5 +104,14 @@
+     mov oC2.w, r0.x
+-    mad oC2.xz, v0.x, c0.yyzw, c0.ywyw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v0.x, c0.yyzw, c0.ywyw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.zyyy, c52.x
+diff --git a/win32_30_nv8/gta_normal/gta_normalPS3.asm b/win32_30_nv8/gta_normal/gta_normalPS3.asm
+--- a/win32_30_nv8/gta_normal/gta_normalPS3.asm
++++ b/win32_30_nv8/gta_normal/gta_normalPS3.asm
+@@ -324,4 +324,4 @@
+     rsq r0.w, r0.w
+-    rcp oC2.y, r0.w
+-    mov oC0.xyz, r0
++    rcp r31.y, r0.w
++    mov r28.xyz, r0
+     mov oC0.w, r1.x
+@@ -329,3 +329,3 @@
+     mul r30.w, r1.z, c72.x
+-    mul oC2.x, r30.w, r29.x // FusionFix specular anti-aliasing: lowered with the wider highlight
++    mul r31.x, r30.w, r29.x // FusionFix specular anti-aliasing: lowered with the wider highlight
+     mul oC2.z, v4.x, r21.x // FusionFix ground surfaces: and the hollows' occlusion
+@@ -334,2 +334,10 @@
+     cmp oC2.w, r20.x, c1.z, -c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r27.xy, c151, c151, r31
++    max r27.z, r28.x, r28.y
++    max r27.z, r27.z, r28.z
++    lrp r27.x, c151.z, r27.z, r27.x
++    cmp oC2.xy, c151.w, r31, r27
++    mad r27.xyz, -c151.z, r28, r28
++    cmp oC0.xyz, c151.w, r28, r27
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_normal/gta_normalPS4.asm b/win32_30_nv8/gta_normal/gta_normalPS4.asm
+--- a/win32_30_nv8/gta_normal/gta_normalPS4.asm
++++ b/win32_30_nv8/gta_normal/gta_normalPS4.asm
+@@ -314,5 +314,5 @@
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r1.w, c39.x
+-    mov oC0.xyz, r1
++    mov r28.xyz, r1
+     mov oC0.w, r0.x
+@@ -320,3 +320,3 @@
+     mul r30.w, r0.z, c72.x
+-    mul oC2.x, r30.w, r29.x // FusionFix specular anti-aliasing: lowered with the wider highlight
++    mul r31.x, r30.w, r29.x // FusionFix specular anti-aliasing: lowered with the wider highlight
+     mul oC2.z, v4.x, r21.x // FusionFix ground surfaces: and the hollows' occlusion
+@@ -324,2 +324,10 @@
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r27.xy, c151, c151, r31
++    max r27.z, r28.x, r28.y
++    max r27.z, r27.z, r28.z
++    lrp r27.x, c151.z, r27.z, r27.x
++    cmp oC2.xy, c151.w, r31, r27
++    mad r27.xyz, -c151.z, r28, r28
++    cmp oC0.xyz, c151.w, r28, r27
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm
+--- a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm
+@@ -168,3 +168,3 @@
+     texld r3, r3, s2
+-    mad oC0.xyz, r3, c72.x, r0
++    mad r30.xyz, r3, c72.x, r0
+     mad r0.xyz, r1.yzww, r0.w, c1.w
+@@ -173,4 +173,5 @@
+     mov oC1.w, r1.x
+-    mad oC2.xz, v5.x, c2.xxyw, c2.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v5.x, c2.xxyw, c2.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     // mov oC2.w, r1.x
+@@ -178,2 +179,10 @@
+     cmp oC2.w, r20.x, c1.z, -c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm
+--- a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm
+@@ -159,3 +159,3 @@
+     mul r1.w, r1.w, v5.w
+-    mad oC0.xyz, r2, c72.x, r1
++    mad r30.xyz, r2, c72.x, r1
+     mad r0.xyz, r0, r0.w, c2.w
+@@ -165,6 +165,15 @@
+     mov oC1.w, r0.x
+-    mad oC2.xz, v5.x, c3.xxyw, c3.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v5.x, c3.xxyw, c3.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     mov oC2.w, r0.x
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm
+--- a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm
+@@ -167,3 +167,3 @@
+     texld r3, r2.xwzw, s2
+-    mad oC0.xyz, r3, c72.x, r0
++    mad r30.xyz, r3, c72.x, r0
+     mad r0.xyz, r1.yzww, r0.w, c1.w
+@@ -172,4 +172,5 @@
+     mov oC1.w, r1.x
+-    mad oC2.xz, v5.x, c2.xxyw, c2.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v5.x, c2.xxyw, c2.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     // mov oC2.w, r1.x
+@@ -177,2 +178,10 @@
+     cmp oC2.w, r20.x, c1.z, -c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm
+--- a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm
+@@ -158,3 +158,3 @@
+     mul r1.w, r1.w, v5.w
+-    mad oC0.xyz, r2, c72.x, r1
++    mad r30.xyz, r2, c72.x, r1
+     mad r0.xyz, r0, r0.w, c2.w
+@@ -164,6 +164,15 @@
+     mov oC1.w, r0.x
+-    mad oC2.xz, v5.x, c3.xxyw, c3.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v5.x, c3.xxyw, c3.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     mov oC2.w, r0.x
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS3.asm b/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS3.asm
+--- a/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS3.asm
++++ b/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS3.asm
+@@ -155,3 +155,3 @@
+     mul r1.w, r1.w, v5.w
+-    mad oC0.xyz, r2, c72.x, r1
++    mad r30.xyz, r2, c72.x, r1
+     mad r0.xyz, r0, r0.w, c2.w
+@@ -161,6 +161,15 @@
+     mov oC1.w, r0.x
+-    mad oC2.xz, v5.x, c3.xxyw, c3.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v5.x, c3.xxyw, c3.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     mov oC2.w, r0.x
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS4.asm b/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS4.asm
+--- a/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS4.asm
++++ b/win32_30_nv8/gta_normal_reflect_alpha/gta_normal_reflect_alphaPS4.asm
+@@ -145,3 +145,3 @@
+     mul r1.w, r1.w, v5.w
+-    mad oC0.xyz, r2, c72.x, r1
++    mad r30.xyz, r2, c72.x, r1
+     mad r0.xyz, r0, r0.w, c2.w
+@@ -151,6 +151,15 @@
+     mov oC1.w, r0.x
+-    mad oC2.xz, v5.x, c3.xxyw, c3.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v5.x, c3.xxyw, c3.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     mov oC2.w, r0.x
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm b/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm
+--- a/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm
++++ b/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm
+@@ -319,3 +319,3 @@
+     mul r30.w, r2.w, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.w, r2.x, c0.w
+@@ -331,7 +331,7 @@
+       mul r0.w, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.w, r0.w
+-    rcp oC2.y, r0.w
+-    mov oC0.xyz, r0
++    rcp r31.y, r0.w
++    mov r27.xyz, r0
+     mov oC0.w, r1.x
+@@ -342,2 +342,10 @@
+     cmp oC2.w, r20.x, c1.z, -c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm b/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm
+--- a/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm
++++ b/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm
+@@ -309,3 +309,3 @@
+     mul r30.w, r2.x, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r2.w, c0.w
+@@ -321,8 +321,8 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r1.w, c39.x
+-    mov oC0.xyz, r1
++    mov r27.xyz, r1
+     mov oC0.w, r0.x
+@@ -332,2 +332,10 @@
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm
+--- a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm
+@@ -180,3 +180,3 @@
+     mul r3.xyz, r2.w, r3
+-    mad oC0.xyz, r3, c75.x, r0
++    mad r27.xyz, r3, c75.x, r0
+     mad r0.xyz, r1.yzww, r0.w, c1.w
+@@ -195,3 +195,3 @@
+     mul r30.w, r2.w, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r2.x, c0.w
+@@ -207,6 +207,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mov oC0.w, r1.x
+@@ -217,2 +217,10 @@
+     cmp oC2.w, r20.x, c1.z, -c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm
+--- a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm
+@@ -171,3 +171,3 @@
+     mul r1.w, r1.w, v5.w
+-    mad oC0.xyz, r2, c75.x, r1
++    mad r27.xyz, r2, c75.x, r1
+     mad r0.xyz, r0, r0.w, c2.w
+@@ -186,3 +186,3 @@
+     mul r30.w, r3.x, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r2.w, c0.w
+@@ -198,6 +198,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r1.w, c39.x
+@@ -208,2 +208,10 @@
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm
+--- a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm
+@@ -179,3 +179,3 @@
+     mul r3.xyz, r2.w, r3
+-    mad oC0.xyz, r3, c75.x, r0
++    mad r27.xyz, r3, c75.x, r0
+     mad r0.xyz, r1.yzww, r0.w, c1.w
+@@ -194,3 +194,3 @@
+     mul r30.w, r2.w, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r2.x, c0.w
+@@ -206,6 +206,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mov oC0.w, r1.x
+@@ -216,2 +216,10 @@
+     cmp oC2.w, r20.x, c1.z, -c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm
+--- a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm
+@@ -170,3 +170,3 @@
+     mul r1.w, r1.w, v5.w
+-    mad oC0.xyz, r2, c75.x, r1
++    mad r27.xyz, r2, c75.x, r1
+     mad r0.xyz, r0, r0.w, c2.w
+@@ -185,3 +185,3 @@
+     mul r30.w, r3.x, c0.z // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r2.w, c0.w
+@@ -197,6 +197,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r1.w, c39.x
+@@ -207,2 +207,10 @@
+     mov r0.xw, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, r0.wxxx, c52.x
+diff --git a/win32_30_nv8/gta_parallax/gta_parallaxPS3.asm b/win32_30_nv8/gta_parallax/gta_parallaxPS3.asm
+--- a/win32_30_nv8/gta_parallax/gta_parallaxPS3.asm
++++ b/win32_30_nv8/gta_parallax/gta_parallaxPS3.asm
+@@ -211,3 +211,3 @@
+     endif
+-    mul oC0.xyz, r2, r1.x
++    mul r27.xyz, r2, r1.x
+     mul oC2.z, r1.x, v4.x
+@@ -228,3 +228,3 @@
+     mul r30.w, r1.x, c0.y // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mov r0.x, c72.x
+@@ -241,6 +241,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mov oC0.w, r0.w
+@@ -251,2 +251,10 @@
+     mov r0.xy, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r0.xyyy, c52.x
+diff --git a/win32_30_nv8/gta_parallax/gta_parallaxPS4.asm b/win32_30_nv8/gta_parallax/gta_parallaxPS4.asm
+--- a/win32_30_nv8/gta_parallax/gta_parallaxPS4.asm
++++ b/win32_30_nv8/gta_parallax/gta_parallaxPS4.asm
+@@ -200,3 +200,3 @@
+     endif
+-    mul oC0.xyz, r0, r2.x
++    mul r27.xyz, r0, r2.x
+     mul oC2.z, r2.x, v4.x
+@@ -218,3 +218,3 @@
+     mul r30.w, r0.x, c0.x // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r1.w, c72.x
+@@ -230,6 +230,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r0.y, c39.x
+@@ -239,2 +239,10 @@
+     mov r0.yz, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS3.asm b/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS3.asm
+--- a/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS3.asm
++++ b/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS3.asm
+@@ -220,3 +220,3 @@
+     endif
+-    mul oC0.xyz, r2, r1.x
++    mul r27.xyz, r2, r1.x
+     mul oC2.z, r1.x, v4.x
+@@ -237,3 +237,3 @@
+     mul r30.w, r1.x, c0.y // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r1.w, c1.x
+@@ -249,6 +249,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mov oC0.w, r0.w
+@@ -259,2 +259,10 @@
+     mov r0.xy, c2
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r0.xyyy, c52.x
+diff --git a/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS4.asm b/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS4.asm
+--- a/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS4.asm
++++ b/win32_30_nv8/gta_parallax_specmap/gta_parallax_specmapPS4.asm
+@@ -209,3 +209,3 @@
+     endif
+-    mul oC0.xyz, r0, r1.x
++    mul r27.xyz, r0, r1.x
+     mul oC2.z, r1.x, v4.x
+@@ -227,3 +227,3 @@
+     mul r30.w, r0.x, c0.x // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mul r0.x, r1.w, c0.w
+@@ -239,6 +239,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r0.y, c39.x
+@@ -248,2 +248,10 @@
+     mov r0.yz, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS3.asm b/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS3.asm
+--- a/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS3.asm
++++ b/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS3.asm
+@@ -221,3 +221,3 @@
+     endif
+-    mul oC0.xyz, r0, r2.x
++    mul r27.xyz, r0, r2.x
+     mul oC2.z, r2.x, v4.x
+@@ -238,3 +238,3 @@
+     mul r30.w, r0.x, -c1.w // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mov r0.y, c2.y
+@@ -251,6 +251,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mov oC0.w, r1.x
+@@ -260,2 +260,10 @@
+     cmp oC2.w, r20.x, c1.z, -c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r3.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS4.asm b/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS4.asm
+--- a/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS4.asm
++++ b/win32_30_nv8/gta_parallax_steep/gta_parallax_steepPS4.asm
+@@ -211,3 +211,3 @@
+     endif
+-    mul oC0.xyz, r0, r2.x
++    mul r27.xyz, r0, r2.x
+     mul oC2.z, r2.x, v4.x
+@@ -229,3 +229,3 @@
+     mul r30.w, r0.x, -c1.z // FusionFix specular anti-aliasing: kept, to lower it below
+-    mov oC2.x, r30.w
++    mov r31.x, r30.w
+     mov r0.x, c72.x
+@@ -242,6 +242,6 @@
+       mul r0.x, r29.w, c195.x
+-      mul oC2.x, r30.w, r29.x
++      mul r31.x, r30.w, r29.x
+     endif
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r0.y, c39.x
+@@ -251,2 +251,10 @@
+     mov r0.xy, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r26.xy, c151, c151, r31
++    max r26.z, r27.x, r27.y
++    max r26.z, r26.z, r27.z
++    lrp r26.x, c151.z, r26.z, r26.x
++    cmp oC2.xy, c151.w, r31, r26
++    mad r26.xyz, -c151.z, r27, r27
++    cmp oC0.xyz, c151.w, r27, r26
+     mul oC3, -r0.xyyy, c52.x
+diff --git a/win32_30_nv8/gta_reflect/gta_reflectPS3.asm b/win32_30_nv8/gta_reflect/gta_reflectPS3.asm
+--- a/win32_30_nv8/gta_reflect/gta_reflectPS3.asm
++++ b/win32_30_nv8/gta_reflect/gta_reflectPS3.asm
+@@ -150,3 +150,3 @@
+     texld r3, r2.xwzw, s1
+-    mad oC0.xyz, r3, c66.x, r0
++    mad r30.xyz, r3, c66.x, r0
+     mad r0.xyz, r1.yzww, r0.w, -c0.y
+@@ -155,4 +155,5 @@
+     mov oC1.w, r1.x
+-    mad oC2.xz, v3.x, c2.xxyw, c2.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v3.x, c2.xxyw, c2.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     // mov oC2.w, r1.x
+@@ -160,2 +161,10 @@
+     cmp oC2.w, r20.x, c0.z, -c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_reflect/gta_reflectPS4.asm b/win32_30_nv8/gta_reflect/gta_reflectPS4.asm
+--- a/win32_30_nv8/gta_reflect/gta_reflectPS4.asm
++++ b/win32_30_nv8/gta_reflect/gta_reflectPS4.asm
+@@ -135,3 +135,3 @@
+     mul r0.w, r0.w, v3.w
+-    mad oC0.xyz, r2, c66.x, r0
++    mad r30.xyz, r2, c66.x, r0
+     mad r0.xyz, r1, r1.w, -c0.y
+@@ -141,6 +141,15 @@
+     mov oC1.w, r0.x
+-    mad oC2.xz, v3.x, c3.xxyw, c3.xzxw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v3.x, c3.xxyw, c3.xzxw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     mov oC2.w, r0.x
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_spec/gta_specPS3.asm b/win32_30_nv8/gta_spec/gta_specPS3.asm
+--- a/win32_30_nv8/gta_spec/gta_specPS3.asm
++++ b/win32_30_nv8/gta_spec/gta_specPS3.asm
+@@ -492,7 +492,7 @@
+     mul oC1.xyz, r1.yzww, c1.x
+-    mul oC2.x, r2.w, c1.x
++    mul r31.x, r2.w, c1.x
+     mul r0.w, r2.x, c1.y
+     rsq r0.w, r0.w
+-    rcp oC2.y, r0.w
+-    mov oC0.xyz, r0
++    rcp r31.y, r0.w
++    mov r30.xyz, r0
+     mov oC0.w, r1.x
+@@ -503,2 +503,10 @@
+     cmp oC2.w, r20.x, c0.z, -c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_spec/gta_specPS4.asm b/win32_30_nv8/gta_spec/gta_specPS4.asm
+--- a/win32_30_nv8/gta_spec/gta_specPS4.asm
++++ b/win32_30_nv8/gta_spec/gta_specPS4.asm
+@@ -483,8 +483,9 @@
+     mul oC1.xyz, r1, c2.x
+-    mul oC2.x, r2.x, c2.x
++    mul r31.x, r2.x, c2.x
+     mul r1.x, r2.w, c2.y
+     rsq r1.x, r1.x
+-    rcp oC2.y, r1.x
++    rcp r31.y, r1.x
+     mul r0.w, r0.w, c39.x
+-    mov oC0, r0
++    mov r30, r0
++    mov oC0.w, r30.w
+     mov oC1.w, r0.w
+@@ -493,2 +494,10 @@
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS3.asm b/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS3.asm
+--- a/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS3.asm
++++ b/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS3.asm
+@@ -156,9 +156,9 @@
+     mul r3.xyz, r2.w, r3
+-    mad oC0.xyz, r3, c74.x, r0
++    mad r30.xyz, r3, c74.x, r0
+     mad r0.xyz, r1.yzww, r0.w, -c0.y
+     mul oC1.xyz, r0, c1.y
+-    mul oC2.x, r2.w, c1.y
++    mul r31.x, r2.w, c1.y
+     mul r0.x, r2.x, c1.z
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mov oC0.w, r1.x
+@@ -169,2 +169,10 @@
+     cmp oC2.w, r20.x, c0.z, -c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r2.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS4.asm b/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS4.asm
+--- a/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS4.asm
++++ b/win32_30_nv8/gta_spec_reflect/gta_spec_reflectPS4.asm
+@@ -147,9 +147,9 @@
+     mul r0.w, r0.w, v3.w
+-    mad oC0.xyz, r2, c74.x, r0
++    mad r30.xyz, r2, c74.x, r0
+     mad r0.xyz, r1, r1.w, -c0.y
+     mul oC1.xyz, r0, c1.y
+-    mul oC2.x, r3.x, c1.y
++    mul r31.x, r3.x, c1.y
+     mul r0.x, r2.w, c1.z
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r0.w, c39.x
+@@ -160,2 +160,10 @@
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, -r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_terrain_va_2lyr/gta_terrain_va_2lyrPS3.asm b/win32_30_nv8/gta_terrain_va_2lyr/gta_terrain_va_2lyrPS3.asm
+--- a/win32_30_nv8/gta_terrain_va_2lyr/gta_terrain_va_2lyrPS3.asm
++++ b/win32_30_nv8/gta_terrain_va_2lyr/gta_terrain_va_2lyrPS3.asm
+@@ -135,3 +135,3 @@
+     endif
+-    mul oC0.xyz, r2, v2
++    mul r29.xyz, r2, v2
+     mov oC0.w, c39.x
+@@ -168,4 +168,5 @@
+     mov oC1.w, c39.x
+-    mad oC2.xz, v2.w, c0.yyzw, c0.ywyw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v2.w, c0.yyzw, c0.ywyw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     // mov oC2.w, c39.x
+@@ -175,2 +176,10 @@
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r28.xy, c151, c151, r31
++    max r28.z, r29.x, r29.y
++    max r28.z, r28.z, r29.z
++    lrp r28.x, c151.z, r28.z, r28.x
++    cmp oC2.xy, c151.w, r31, r28
++    mad r28.xyz, -c151.z, r29, r29
++    cmp oC0.xyz, c151.w, r29, r28
+     mov oC3, c1.xwww
+diff --git a/win32_30_nv8/gta_terrain_va_3lyr/gta_terrain_va_3lyrPS4.asm b/win32_30_nv8/gta_terrain_va_3lyr/gta_terrain_va_3lyrPS4.asm
+--- a/win32_30_nv8/gta_terrain_va_3lyr/gta_terrain_va_3lyrPS4.asm
++++ b/win32_30_nv8/gta_terrain_va_3lyr/gta_terrain_va_3lyrPS4.asm
+@@ -171,3 +171,3 @@
+     endif
+-    mul oC0.xyz, r1, v3
++    mul r29.xyz, r1, v3
+     mov oC0.w, c39.x
+@@ -204,4 +204,5 @@
+     mov oC1.w, c39.x
+-    mad oC2.xz, v3.w, c0.yyzw, c0.ywyw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v3.w, c0.yyzw, c0.ywyw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     // mov oC2.w, c39.x
+@@ -211,2 +212,10 @@
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r28.xy, c151, c151, r31
++    max r28.z, r29.x, r29.y
++    max r28.z, r28.z, r29.z
++    lrp r28.x, c151.z, r28.z, r28.x
++    cmp oC2.xy, c151.w, r31, r28
++    mad r28.xyz, -c151.z, r29, r29
++    cmp oC0.xyz, c151.w, r29, r28
+     mov oC3, c1.xwww
+diff --git a/win32_30_nv8/gta_terrain_va_4lyr/gta_terrain_va_4lyrPS5.asm b/win32_30_nv8/gta_terrain_va_4lyr/gta_terrain_va_4lyrPS5.asm
+--- a/win32_30_nv8/gta_terrain_va_4lyr/gta_terrain_va_4lyrPS5.asm
++++ b/win32_30_nv8/gta_terrain_va_4lyr/gta_terrain_va_4lyrPS5.asm
+@@ -207,3 +207,3 @@
+     endif
+-    mul oC0.xyz, r2, v4
++    mul r29.xyz, r2, v4
+     mov oC0.w, c39.x
+@@ -240,4 +240,5 @@
+     mov oC1.w, c39.x
+-    mad oC2.xz, v4.w, c0.yyzw, c0.ywyw
+-    mov oC2.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
++    mad r31.xz, v4.w, c0.yyzw, c0.ywyw
++    mov oC2.z, r31.z
++    mov r31.y, c189.x // FusionFix: gloss 258 / 1023 marks a material with no specular map for the sun's sheen
+     // mov oC2.w, c39.x
+@@ -247,2 +248,10 @@
+     mov r0.yz, c0
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r28.xy, c151, c151, r31
++    max r28.z, r29.x, r29.y
++    max r28.z, r28.z, r29.z
++    lrp r28.x, c151.z, r28.z, r28.x
++    cmp oC2.xy, c151.w, r31, r28
++    mad r28.xyz, -c151.z, r29, r29
++    cmp oC0.xyz, c151.w, r29, r28
+     mov oC3, c1.xwww
+diff --git a/win32_30_nv8/gta_vehicle_badges/gta_vehicle_badgesPS5.asm b/win32_30_nv8/gta_vehicle_badges/gta_vehicle_badgesPS5.asm
+--- a/win32_30_nv8/gta_vehicle_badges/gta_vehicle_badgesPS5.asm
++++ b/win32_30_nv8/gta_vehicle_badges/gta_vehicle_badgesPS5.asm
+@@ -73,3 +73,3 @@
+     rsq r0.y, r0.y
+-    rcp oC2.y, r0.y
++    rcp r31.y, r0.y
+     mul r0.x, r0.x, c75.x
+@@ -78,3 +78,3 @@
+     mul r0.x, r1.x, c72.w
+-    mul oC2.x, r0.x, -c0.y
++    mul r31.x, r0.x, -c0.y
+     texld r0, v0, s0
+@@ -82,3 +82,3 @@
+     mul r0, r0, v4
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, c39.x
+@@ -88,2 +88,10 @@
+     mov r0.yz, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_basic/gta_vehicle_basicPS5.asm b/win32_30_nv8/gta_vehicle_basic/gta_vehicle_basicPS5.asm
+--- a/win32_30_nv8/gta_vehicle_basic/gta_vehicle_basicPS5.asm
++++ b/win32_30_nv8/gta_vehicle_basic/gta_vehicle_basicPS5.asm
+@@ -78,3 +78,3 @@
+     rsq r0.y, r0.y
+-    rcp oC2.y, r0.y
++    rcp r31.y, r0.y
+     mul r0.x, r0.x, c74.x
+@@ -82,3 +82,3 @@
+     mul r0.x, r0.x, c72.w
+-    mul oC2.x, r0.x, c0.w
++    mul r31.x, r0.x, c0.w
+     texld r0, v0, s0
+@@ -86,3 +86,3 @@
+     mul r0, r0, v4
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, c39.x
+@@ -93,2 +93,10 @@
+     mov r0.yz, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_chrome/gta_vehicle_chromePS5.asm b/win32_30_nv8/gta_vehicle_chrome/gta_vehicle_chromePS5.asm
+--- a/win32_30_nv8/gta_vehicle_chrome/gta_vehicle_chromePS5.asm
++++ b/win32_30_nv8/gta_vehicle_chrome/gta_vehicle_chromePS5.asm
+@@ -88,8 +88,9 @@
+     mul oC1.xyz, r1, c0.w
+-    mul oC2.x, r2.x, c0.w
++    mul r31.x, r2.x, c0.w
+     mul r1.x, r2.w, c1.x
+     rsq r1.x, r1.x
+-    rcp oC2.y, r1.x
++    rcp r31.y, r1.x
+     mul r0.w, r0.w, c39.x
+-    mov oC0, r0
++    mov r30, r0
++    mov oC0.w, r30.w
+     mov oC1.w, r0.w
+@@ -97,2 +98,10 @@
+     mov oC2.w, c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r2.zyyy, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_disc/gta_vehicle_discPS5.asm b/win32_30_nv8/gta_vehicle_disc/gta_vehicle_discPS5.asm
+--- a/win32_30_nv8/gta_vehicle_disc/gta_vehicle_discPS5.asm
++++ b/win32_30_nv8/gta_vehicle_disc/gta_vehicle_discPS5.asm
+@@ -78,3 +78,3 @@
+     rsq r0.y, r0.y
+-    rcp oC2.y, r0.y
++    rcp r31.y, r0.y
+     mul r0.x, r0.x, c74.x
+@@ -82,3 +82,3 @@
+     mul r0.x, r0.x, c72.w
+-    mul oC2.x, r0.x, c0.w
++    mul r31.x, r0.x, c0.w
+     texld r0, v0, s0
+@@ -86,3 +86,3 @@
+     mul r0, r0, v4
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, c39.x
+@@ -92,2 +92,10 @@
+     mov r0.yz, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_generic/gta_vehicle_genericPS5.asm b/win32_30_nv8/gta_vehicle_generic/gta_vehicle_genericPS5.asm
+--- a/win32_30_nv8/gta_vehicle_generic/gta_vehicle_genericPS5.asm
++++ b/win32_30_nv8/gta_vehicle_generic/gta_vehicle_genericPS5.asm
+@@ -78,3 +78,3 @@
+     rsq r0.y, r0.y
+-    rcp oC2.y, r0.y
++    rcp r31.y, r0.y
+     mul r0.x, r0.x, c74.x
+@@ -82,3 +82,3 @@
+     mul r0.x, r0.x, c72.w
+-    mul oC2.x, r0.x, c0.w
++    mul r31.x, r0.x, c0.w
+     texld r0, v0, s0
+@@ -86,3 +86,3 @@
+     mul r0, r0, v4
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, c39.x
+@@ -93,2 +93,10 @@
+     mov r0.yz, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_interior/gta_vehicle_interiorPS5.asm b/win32_30_nv8/gta_vehicle_interior/gta_vehicle_interiorPS5.asm
+--- a/win32_30_nv8/gta_vehicle_interior/gta_vehicle_interiorPS5.asm
++++ b/win32_30_nv8/gta_vehicle_interior/gta_vehicle_interiorPS5.asm
+@@ -70,6 +70,6 @@
+     rsq r0.y, r0.y
+-    rcp oC2.y, r0.y
++    rcp r31.y, r0.y
+     mul r0.x, r0.x, c74.x
+     mul r0.x, r0.x, c72.w
+-    mul oC2.x, r0.x, c1.x
++    mul r31.x, r0.x, c1.x
+     texld r0, v0, s0
+@@ -77,3 +77,3 @@
+     mul r0, r0, v4
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, c39.x
+@@ -84,2 +84,10 @@
+     mov r0.zw, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.zwww, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_interior2/gta_vehicle_interior2PS5.asm b/win32_30_nv8/gta_vehicle_interior2/gta_vehicle_interior2PS5.asm
+--- a/win32_30_nv8/gta_vehicle_interior2/gta_vehicle_interior2PS5.asm
++++ b/win32_30_nv8/gta_vehicle_interior2/gta_vehicle_interior2PS5.asm
+@@ -54,6 +54,6 @@
+     rsq r0.y, r0.y
+-    rcp oC2.y, r0.y
++    rcp r31.y, r0.y
+     mul r0.x, r0.x, c74.x
+     mul r0.x, r0.x, c72.w
+-    mul oC2.x, r0.x, c0.w
++    mul r31.x, r0.x, c0.w
+     texld r0, v0, s0
+@@ -61,3 +61,3 @@
+     mul r0, r0, v2
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, c39.x
+@@ -68,2 +68,10 @@
+     mov r0.yz, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.yzzz, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_mesh/gta_vehicle_meshPS5.asm b/win32_30_nv8/gta_vehicle_mesh/gta_vehicle_meshPS5.asm
+--- a/win32_30_nv8/gta_vehicle_mesh/gta_vehicle_meshPS5.asm
++++ b/win32_30_nv8/gta_vehicle_mesh/gta_vehicle_meshPS5.asm
+@@ -100,8 +100,9 @@
+     mul oC1.xyz, r0, -c0.y
+-    mul oC2.x, r2.x, -c0.y
++    mul r31.x, r2.x, -c0.y
+     mul r0.x, r2.w, c1.x
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r1.w, r1.w, c39.x
+-    mov oC0, r1
++    mov r30, r1
++    mov oC0.w, r30.w
+     mov oC1.w, r1.w
+@@ -109,2 +110,10 @@
+     mov oC2.w, c0.w
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r3.xwww, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_paint1/gta_vehicle_paint1PS5.asm b/win32_30_nv8/gta_vehicle_paint1/gta_vehicle_paint1PS5.asm
+--- a/win32_30_nv8/gta_vehicle_paint1/gta_vehicle_paint1PS5.asm
++++ b/win32_30_nv8/gta_vehicle_paint1/gta_vehicle_paint1PS5.asm
+@@ -430,3 +430,3 @@
+     mad r2.xyz, r5, r2.x, r0
+-    cmp oC0.xyz, -c79.x, r0, r2
++    cmp r30.xyz, -c79.x, r0, r2
+     mul r0.x, r3.w, c72.w
+@@ -457,3 +457,3 @@
+     lrp r26.x, r24.x, r25.w, r25.x // drops, more at their rims
+-    mov oC2.x, r26.x
++    mov r31.x, r26.x
+     mul r0.x, r0.y, c2.z
+@@ -468,3 +468,3 @@
+     lrp r27.x, r26.z, c184.y, r26.y // drops and trails
+-    mov oC2.y, r27.x
++    mov r31.y, r27.x
+     mul oC0.w, r0.w, c39.x
+@@ -472,2 +472,10 @@
+     mov oC2.w, c0.w
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r4.xyyy, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_paint2/gta_vehicle_paint2PS5.asm b/win32_30_nv8/gta_vehicle_paint2/gta_vehicle_paint2PS5.asm
+--- a/win32_30_nv8/gta_vehicle_paint2/gta_vehicle_paint2PS5.asm
++++ b/win32_30_nv8/gta_vehicle_paint2/gta_vehicle_paint2PS5.asm
+@@ -429,3 +429,3 @@
+     mad r2.xyz, r5, r2.x, r0
+-    cmp oC0.xyz, -c79.x, r0, r2
++    cmp r30.xyz, -c79.x, r0, r2
+     mul r0.x, r3.w, c72.w
+@@ -456,3 +456,3 @@
+     lrp r26.x, r24.x, r25.w, r25.x // drops, more at their rims
+-    mov oC2.x, r26.x
++    mov r31.x, r26.x
+     mul r0.x, r0.y, c2.z
+@@ -467,3 +467,3 @@
+     lrp r27.x, r26.z, c184.y, r26.y // drops and trails
+-    mov oC2.y, r27.x
++    mov r31.y, r27.x
+     mul oC0.w, r0.w, c39.x
+@@ -471,2 +471,10 @@
+     mov oC2.w, c0.w
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r4.xyyy, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_paint3/gta_vehicle_paint3PS5.asm b/win32_30_nv8/gta_vehicle_paint3/gta_vehicle_paint3PS5.asm
+--- a/win32_30_nv8/gta_vehicle_paint3/gta_vehicle_paint3PS5.asm
++++ b/win32_30_nv8/gta_vehicle_paint3/gta_vehicle_paint3PS5.asm
+@@ -435,3 +435,3 @@
+     mad r1.yzw, r4.xxyz, r1.y, r0.xxyz
+-    cmp oC0.xyz, -c79.x, r0, r1.yzww
++    cmp r30.xyz, -c79.x, r0, r1.yzww
+     mul r0.x, r1.x, c72.w
+@@ -462,3 +462,3 @@
+     lrp r26.x, r24.x, r25.w, r25.x // drops, more at their rims
+-    mov oC2.x, r26.x
++    mov r31.x, r26.x
+     mul r0.x, r0.y, c2.z
+@@ -473,3 +473,3 @@
+     lrp r27.x, r26.z, c184.y, r26.y // drops and trails
+-    mov oC2.y, r27.x
++    mov r31.y, r27.x
+     mul oC0.w, r0.w, c39.x
+@@ -477,2 +477,10 @@
+     mov oC2.w, c0.w
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r5.xyyy, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_rims1/gta_vehicle_rims1PS5.asm b/win32_30_nv8/gta_vehicle_rims1/gta_vehicle_rims1PS5.asm
+--- a/win32_30_nv8/gta_vehicle_rims1/gta_vehicle_rims1PS5.asm
++++ b/win32_30_nv8/gta_vehicle_rims1/gta_vehicle_rims1PS5.asm
+@@ -128,3 +128,3 @@
+     mad r2.xyz, r3.x, r2.x, r0
+-    cmp oC0.xyz, -r4.x, r0, r2
++    cmp r30.xyz, -r4.x, r0, r2
+     mul r0.x, r3.w, c72.w
+@@ -133,6 +133,6 @@
+     mul oC1.xyz, r1, c1.y
+-    mul oC2.x, r0.x, c1.y
++    mul r31.x, r0.x, c1.y
+     mul r0.x, r0.y, c1.z
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r0.w, c39.x
+@@ -142,2 +142,10 @@
+     mov oC2.w, c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r3.zyyy, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_rims2/gta_vehicle_rims2PS5.asm b/win32_30_nv8/gta_vehicle_rims2/gta_vehicle_rims2PS5.asm
+--- a/win32_30_nv8/gta_vehicle_rims2/gta_vehicle_rims2PS5.asm
++++ b/win32_30_nv8/gta_vehicle_rims2/gta_vehicle_rims2PS5.asm
+@@ -127,3 +127,3 @@
+     mad r2.xyz, r3.x, r2.x, r0
+-    cmp oC0.xyz, -r4.x, r0, r2
++    cmp r30.xyz, -r4.x, r0, r2
+     mul r0.x, r3.w, c72.w
+@@ -132,6 +132,6 @@
+     mul oC1.xyz, r1, c1.y
+-    mul oC2.x, r0.x, c1.y
++    mul r31.x, r0.x, c1.y
+     mul r0.x, r0.y, c1.z
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r0.x, r0.w, c39.x
+@@ -141,2 +141,10 @@
+     mov oC2.w, c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r3.zyyy, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_rubber/gta_vehicle_rubberPS5.asm b/win32_30_nv8/gta_vehicle_rubber/gta_vehicle_rubberPS5.asm
+--- a/win32_30_nv8/gta_vehicle_rubber/gta_vehicle_rubberPS5.asm
++++ b/win32_30_nv8/gta_vehicle_rubber/gta_vehicle_rubberPS5.asm
+@@ -88,8 +88,9 @@
+     mul oC1.xyz, r1, c0.w
+-    mul oC2.x, r2.x, c0.w
++    mul r31.x, r2.x, c0.w
+     mul r1.x, r2.w, c1.x
+     rsq r1.x, r1.x
+-    rcp oC2.y, r1.x
++    rcp r31.y, r1.x
+     mul r0.w, r0.w, c39.x
+-    mov oC0, r0
++    mov r30, r0
++    mov oC0.w, r30.w
+     mov oC1.w, r0.w
+@@ -97,2 +98,10 @@
+     mov oC2.w, c0.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r2.zyyy, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_shuts/gta_vehicle_shutsPS5.asm b/win32_30_nv8/gta_vehicle_shuts/gta_vehicle_shutsPS5.asm
+--- a/win32_30_nv8/gta_vehicle_shuts/gta_vehicle_shutsPS5.asm
++++ b/win32_30_nv8/gta_vehicle_shuts/gta_vehicle_shutsPS5.asm
+@@ -71,6 +71,6 @@
+     rsq r0.y, r0.y
+-    rcp oC2.y, r0.y
++    rcp r31.y, r0.y
+     mul r0.x, r0.x, c74.x
+     mul r0.x, r0.x, c72.w
+-    mul oC2.x, r0.x, c1.x
++    mul r31.x, r0.x, c1.x
+     texld r0, v0, s0
+@@ -78,3 +78,3 @@
+     mul r0, r0, v4
+-    mov oC0.xyz, r0
++    mov r30.xyz, r0
+     mul r0.x, r0.w, c39.x
+@@ -85,2 +85,10 @@
+     mov r0.zw, c1
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r0.zwww, c52.x
+diff --git a/win32_30_nv8/gta_vehicle_tire/gta_vehicle_tirePS5.asm b/win32_30_nv8/gta_vehicle_tire/gta_vehicle_tirePS5.asm
+--- a/win32_30_nv8/gta_vehicle_tire/gta_vehicle_tirePS5.asm
++++ b/win32_30_nv8/gta_vehicle_tire/gta_vehicle_tirePS5.asm
+@@ -102,8 +102,9 @@
+     mul oC1.xyz, r0, -c0.y
+-    mul oC2.x, r2.x, -c0.y
++    mul r31.x, r2.x, -c0.y
+     mul r0.x, r2.w, c1.w
+     rsq r0.x, r0.x
+-    rcp oC2.y, r0.x
++    rcp r31.y, r0.x
+     mul r1.w, r1.w, c39.x
+-    mov oC0, r1
++    mov r30, r1
++    mov oC0.w, r30.w
+     mov oC1.w, r1.w
+@@ -111,2 +112,10 @@
+     mov oC2.w, c1.y
++    // FusionFix PBR. c151 holds specular, gloss, metallic and a negative override flag.
++    cmp r29.xy, c151, c151, r31
++    max r29.z, r30.x, r30.y
++    max r29.z, r29.z, r30.z
++    lrp r29.x, c151.z, r29.z, r29.x
++    cmp oC2.xy, c151.w, r31, r29
++    mad r29.xyz, -c151.z, r30, r30
++    cmp oC0.xyz, c151.w, r30, r29
+     mul oC3, r2.zyyy, c52.x
