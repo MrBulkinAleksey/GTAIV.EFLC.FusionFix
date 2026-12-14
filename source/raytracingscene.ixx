@@ -41,6 +41,7 @@ import cpuscopes;
 import settings;
 import nightshadows;
 import renderskip;
+import coronas;
 import vtablepatch;
 
 namespace
@@ -2826,6 +2827,70 @@ namespace
     uint32_t coronaCount = 0;
     uint64_t coronaTime = 0;
 
+    // A single vehicle fill can represent many independent rotating lenses.
+    // Identify them at the six native corona calls, then take the actual size,
+    // intensity and colour from the game's double-buffered render list.
+    struct SirenPosition { float xyz[3]; uint32_t frame; };
+    std::mutex sirenLock;
+    std::array<SirenPosition, 256> sirenPositions{};
+    uint32_t sirenCursor = 0;
+    struct SirenQuad { Protocol::Sprite sprite; float toward; };
+    std::vector<SirenQuad> sirenQuads;
+    uint32_t sirenFrame = 0;
+
+    void RecordSiren(SafetyHookContext& regs) noexcept
+    {
+        if (!CTimer::m_frameCount) return;
+        // Before CALL, argument six is the position pointer.
+        SirenPosition p{};
+        if (!Copy(p.xyz, Read<uintptr_t>(regs.esp + 5 * sizeof(uint32_t)), sizeof(p.xyz))) return;
+        p.frame = *CTimer::m_frameCount;
+        std::lock_guard lock(sirenLock);
+        sirenPositions[sirenCursor++ % sirenPositions.size()] = p;
+    }
+
+    void SelectSirens(const uint8_t* list, int32_t count, std::vector<uint32_t>& replay)
+    {
+        const auto* target = RenderSkip::CurrentTarget();
+        if (!target || std::strcmp(target, "FullScreenCopy") || !CTimer::m_frameCount) return;
+        const bool ssr = RenderSkip::pReflectionHistory && RenderSkip::pReflectionHistory(true);
+        if (!ssr && !reflectionsEnabled.load(std::memory_order_relaxed)) return;
+        sirenFrame = FrameHistory::Frame();
+        sirenQuads.clear();
+        const uint32_t frame = *CTimer::m_frameCount;
+        std::array<SirenPosition, 256> recent;
+        size_t used = 0;
+        {
+            std::lock_guard lock(sirenLock);
+            for (const auto& p : sirenPositions)
+                if (p.frame && frame - p.frame <= 2u) recent[used++] = p;
+        }
+        if (!used) return;
+        for (int32_t i = 0; i < count; ++i)
+        {
+            const auto* item = list + size_t(i) * 0x20;
+            float values[6];
+            std::memcpy(values, item, sizeof(values));
+            // The six calls use a 10 or 20 cm pull towards the viewer.
+            if (values[5] != 0.1f && values[5] != 0.2f) continue;
+            if (!(values[3] > 0 && values[3] < 100 && values[4] > 0 && std::isfinite(values[4]))) continue;
+            for (size_t j = 0; j < used; ++j)
+            {
+                if (std::memcmp(recent[j].xyz, values, 3 * sizeof(float))) continue;
+                if (ssr) replay.push_back(uint32_t(i));
+                SirenQuad quad{};
+                std::copy_n(values, 3, quad.sprite.Position);
+                quad.sprite.Radius = values[3];
+                quad.sprite.Opacity = 1.f;
+                for (int k = 0; k < 3; ++k)
+                    quad.sprite.Color[k] = values[4] * (item[0x18 + k] / 255.f);
+                quad.toward = values[5];
+                sirenQuads.push_back(quad);
+                break;
+            }
+        }
+    }
+
     struct CapturedSprite
     {
         Protocol::Sprite sprite;
@@ -2923,6 +2988,21 @@ namespace
             float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
             return x*x + y*y + z*z;
         };
+        // Consume only the current or just completed corona pass. An off
+        // phase must not inherit the previous list when no coronas are drawn.
+        if (frame - sirenFrame <= 1u)
+        {
+            std::sort(sirenQuads.begin(), sirenQuads.end(), [&](const auto& a, const auto& b) {
+                return distance2(a.sprite.Position, out.EyePosition) < distance2(b.sprite.Position, out.EyePosition);
+            });
+            for (const auto& q : sirenQuads)
+            {
+                if (fx.Particles >= 56) break;
+                fx.ParticleShape[fx.Particles][2] = q.toward;
+                fx.Particle[fx.Particles++] = q.sprite;
+            }
+        }
+        sirenQuads.clear();
         std::sort(spriteDraws.begin(),spriteDraws.end(),[&](const auto& a, const auto& b) {
             const auto weight=[&](const auto& s) {
                 return std::abs(s.Opacity)*s.Radius*s.Radius/(1.f+distance2(s.Position,out.EyePosition));
@@ -3219,8 +3299,10 @@ namespace
             for (auto& light : lights)
                 if (isFlash(light))
                 {
-                    light.Flags &= ~Protocol::LightFlags::Fill;
-                    light.Flags |= Protocol::LightFlags::Emergency | Protocol::LightFlags::Lamp;
+                    light.Flags &= ~(Protocol::LightFlags::Fill | Protocol::LightFlags::Lamp);
+                    // The raised fill illuminates the scene. The visible flashes
+                    // come from the individual corona submissions in FillSprites.
+                    light.Flags |= Protocol::LightFlags::Emergency;
                     light.HalfSpacing = 0.0f;
                     ++emergency;
                 }
@@ -4736,7 +4818,8 @@ namespace
         out.SignalRows = SignalRows();
         if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
             out.Tickers = tickers.data;
-        out.Tickers.LensReplayMask = (RenderSkip::lensReplays ? 1u : 0u) | (RenderSkip::signalReplays ? 2u : 0u);
+        out.Tickers.LensReplayMask = (RenderSkip::lensReplays ? 1u : 0u) | (RenderSkip::signalReplays ? 2u : 0u) |
+            (RenderSkip::sirenReplays ? 4u : 0u);
         if (debugSceneLog)
         {
             static uint64_t nextEmissionLog = 0;
@@ -5292,6 +5375,15 @@ namespace
                 }
                 if (const auto base = SceneCEBase())
                 {
+                    constexpr uint32_t sites[] = {0x640AAA, 0x64100E, 0x64146F, 0x6417DF, 0x641DDA, 0x64230E};
+                    static SafetyHookMid sirenHooks[std::size(sites)];
+                    for (size_t i = 0; i < std::size(sites); ++i)
+                    {
+                        const auto site = base + sites[i];
+                        if (Read<uint8_t>(site) == 0xE8 && site + 5 + Read<int32_t>(site + 1) == base + 0x81F020)
+                            sirenHooks[i] = safetyhook::create_mid(reinterpret_cast<void*>(site), RecordSiren);
+                    }
+                    CoronaRender::pSirenIndices = &SelectSirens;
                     const auto flush=base+0x966ce0;
                     if (Read<uint32_t>(flush)==0x83ec8b55 && Read<uint32_t>(flush+11)==0x830c7d8b)
                     {
@@ -5420,7 +5512,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays);
+        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -5534,16 +5626,20 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             if (lensChannels & (1u << channel))
                 families += std::format(" {}={:.2f}", channel, values[channel]);
     }
+    const auto& fx = packet.Frame.Fx;
+    unsigned sirenCount = 0;
+    for (size_t i = 0; i < fx.Particles && i < std::size(fx.ParticleShape); ++i)
+        if (fx.ParticleShape[i][2] > 0) ++sirenCount;
     return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
-        std::format("transition meshes {} distant cars {} cinematic lights {} ",fades,farCars,cinematic) +
+        std::format("siren quads {} transition meshes {} distant cars {} cinematic lights {} ",sirenCount,fades,farCars,cinematic) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.

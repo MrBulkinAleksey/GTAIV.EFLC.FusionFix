@@ -583,6 +583,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit)
 // Tags fit exactly in half precision. Zero is static, one is ambiguous.
 // Record dark lenses too, before any rejection on brightness or phase.
 static const uint FirstVehicleTag = 2u;
+static const uint SirenTag = 2047u; // composite only, always transient in history
 static const uint FirstSignalTag = 1025u;
 static const uint FirstLampTag = FirstSignalTag + 4u * 3u * 3u;
 uint MergeEmissionTag(uint prior, uint tag)
@@ -811,8 +812,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
         if (facing <= 0.0) continue;
         const float2 right = float2(lamp.direction.y, -lamp.direction.x);
         const float2 offset = right * (lamp.halfSpacing / max(length(right), 1e-4));
-        const bool flash = (lamp.flags & LightFlagEmergency) != 0u;
-        const float radius = flash ? 0.16 : ((lamp.flags & LightFlagVehicle) ? 0.13 : 0.19);
+        const float radius = (lamp.flags & LightFlagVehicle) ? 0.13 : 0.19;
         [loop]
         for (int side = 1; side >= (lamp.halfSpacing > 0.0 ? -1 : 1); side -= 2)
         {
@@ -826,7 +826,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
             const float front = t - sqrt(radius2 - d2);
             if (front < ray.TMin || front >= nearest) continue;
             nearest = front;
-            dynamicEmission = (flash || (lamp.flags & LightFlagVehicle) != 0u) ? 1u : FirstLampTag + bit;
+            dynamicEmission = (lamp.flags & LightFlagVehicle) ? 1u : FirstLampTag + bit;
             // Preserve hue under the reflection composite's per-channel HDR ceiling.
             glow = lamp.color * (facing * min(1.0, 8.0 / max(RadiancePeak(lamp.color), 1e-4)) *
                 (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
@@ -887,8 +887,28 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     float nearest = 1e6;
     float4 blended = 0;
     float transmission = 1.0;
+    bool siren = false;
     [loop] for (uint j = 0; j < particleCount; ++j)
-        SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission,particleShape[j].xy);
+    {
+        const float toward = particleShape[j].z;
+        if (toward > 0.0)
+        {
+            // The camera-facing quad is pulled in front of its glass. Use the
+            // reflected view for this offset, keeping the real emitter anchored.
+            const SceneSprite s = particles[j];
+            const float3 offset = s.position - ray.Origin;
+            const float centre = dot(offset, ray.Direction);
+            const float t = centre - toward;
+            if (t <= ray.TMin || t >= solidDistance) continue;
+            const float3 delta = offset - ray.Direction * centre;
+            const float falloff = 1.0 - dot(delta, delta) / max(1e-6, s.radius * s.radius);
+            if (falloff <= 0.0) continue;
+            glow += s.color * (falloff * falloff);
+            nearest = min(nearest, t);
+            siren = true;
+        }
+        else SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission,particleShape[j].xy);
+    }
     float2 offset = ray.Origin.xy - EyePosition().xy;
     if (distantCount && (solidDistance >= ray.TMax || solidDistance > 200.0) && dot(offset,offset) < 625.0 &&
         dot(ray.Direction.xy,ray.Direction.xy) > 0.01)
@@ -911,7 +931,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
         float3 scatter = blended.rgb * ((1.0-transmission)/max(0.0001,blended.a));
         result.rgb += (glow * transmission + scatter) * result.a;
         result.a *= transmission;
-        dynamicEmission = 1u;
+        dynamicEmission = siren ? SirenTag : 1u;
         firstDistance = firstDistance < 0.0 ? nearest : min(firstDistance,nearest);
     }
     return result;
@@ -2073,7 +2093,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWeight)
 {
     const float3 background = base * emission.a;
-    const uint replay = tag >= FirstSignalTag && tag < FirstLampTag ? 2u :
+    const uint replay = tag == SirenTag ? 4u : tag >= FirstSignalTag && tag < FirstLampTag ? 2u :
                         tag >= FirstVehicleTag && tag < FirstSignalTag ? 1u : 0u;
     if ((tickerInfo.w & replay) && (flags & FlagHasGlassSceneColor) && screenWeight > 0.0)
         return background + emission.rgb - min(background, emission.rgb * screenWeight);
@@ -2678,9 +2698,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
             // w = 0 keeps this out of the rigid displacement path.
             // Preserve only measured lens radiance above the scene ceiling.
             // Overlapping channels on the same housing have an ambiguous tag.
-            const bool lens = (dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstSignalTag) ||
+            const bool lens = dynamicEmission == SirenTag || (dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstSignalTag) ||
                 (dynamicEmission == 1u && hit.vehicleOwner != 0u);
-            reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
+            reflectionMotion[id.xy] = float4(dynamicEmission == SirenTag ? 1.0 : float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
         }
         if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {

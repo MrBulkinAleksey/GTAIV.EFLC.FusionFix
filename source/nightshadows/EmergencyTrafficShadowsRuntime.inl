@@ -623,6 +623,15 @@ namespace EmergencyTrafficShadows
     {
         for (const auto site : lab_siren::PoliceSites)
             if (!CallsSubmit(site)) return;
+        // Four CE producers offset the averaged emitter position along vehicle up.
+        // Redirect only those operands, never the game's shared 2.0 constant.
+        // The other two producers already use their own emitter positions.
+        static float roofClearance = 0.20f;
+        constexpr uint32_t liftConstant = 0xBE8A24;
+        for (const uint32_t site : {0x640BC7u, 0x64112Bu, 0x641F05u, 0x64247Au})
+            if (Bytes(site, {0xF3, 0x0F, 0x10, 0x05}) && Word(site + 4) == game + liftConstant &&
+                Word(liftConstant) == 0x40000000u)
+                injector::WriteMemory<float*>(reinterpret_cast<void*>(game + site + 4), &roofClearance, true);
         if (!submitHook)
         {
             if (!Bytes(SubmitRva, {0xFF,0x74,0x24,0x40,0xF3,0x0F,0x10,0x44,0x24,0x38})) return;

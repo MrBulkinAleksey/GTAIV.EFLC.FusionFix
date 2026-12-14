@@ -244,7 +244,7 @@ namespace RayTracingSceneProtocol
     };
     struct TickerData
     {
-        uint32_t Count, Columns, Dots, LensReplayMask; // shared scene colour includes vehicle lenses (1), traffic signals (2)
+        uint32_t Count, Columns, Dots, LensReplayMask; // shared scene colour includes vehicle lenses (1), traffic signals (2), sirens (4)
         TickerRun Runs[MaxTickerRuns];
         uint8_t Masks[MaxTickerColumns];
     };
@@ -282,7 +282,7 @@ namespace RayTracingSceneProtocol
         Sprite Particle[64];
         uint32_t Sectors[64][4];
         float WaterWind[4]; // direction XY, weather strength, distant traffic active
-        float ParticleShape[64][4]; // billboard half extents, reserved ZW
+        float ParticleShape[64][4]; // billboard half extents XY, native siren pull Z, reserved W
         float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
         uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
     };

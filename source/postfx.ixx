@@ -1375,7 +1375,7 @@ private:
                         pDevice->SetRenderTarget(0, PostFxResources.SSRSurf);
                         pDevice->StretchRect(PostFxResources.HDRFullScreenSurface, nullptr, PostFxResources.SSRHistorySurf, nullptr, D3DTEXF_NONE);
                         pDevice->SetRenderTarget(0, PostFxResources.HDRFullScreenSurface);
-                        RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = 0;
+                        RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
                         PostFxResources.bSSRHistoryThisFrame = true;
                         SSRTrace::Line("fog pass: history copied");
                         PostFxResources.nSSRHistoryFrame = FrameHistory::Frame();

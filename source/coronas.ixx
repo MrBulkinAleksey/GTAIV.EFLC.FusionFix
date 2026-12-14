@@ -237,6 +237,10 @@ namespace CoronaRender
     // Run before each batch is drawn, the technique set: a pass from another view puts its own depth for the
     // coronas' visibility test in (carmirrors.ixx)
     export void (*pBeforeDraw)() = nullptr;
+    // The main list is already animated and double-buffered by the game.
+    // Return its siren indices in draw order, before camera culling for DXR.
+    export void (*pSirenIndices)(const uint8_t*, int32_t, std::vector<uint32_t>&) = nullptr;
+    export thread_local bool sirenRun = false;
     // A pass from another view than the game camera's, near it (a car's mirror, its reflected camera within half a metre
     // of the eye and looking back): none left out as behind or outside the view, which took the main view's. Counted:
     // the coronas listed, those behind the game camera, those drawn (carmirrors.ixx's log)
@@ -510,6 +514,10 @@ namespace CoronaRender
         const bool testHiZ = skipBehind && pHiZBegin && pHiZBegin(hiZ);
         uint32_t hiZTested = 0, hiZHidden = 0;
 
+        static std::vector<uint32_t> sirens;
+        sirens.clear();
+        if (!reflection && !dim && !bOtherView && pSirenIndices)
+            pSirenIndices(list, count, sirens);
         static std::vector<uint32_t> drawn;
         drawn.clear();
         for (int32_t i = first; i < count; i++)
@@ -623,9 +631,22 @@ namespace CoronaRender
         // which had a car mirror show the city's lights through the buildings
         SetTechnique(reflection ? 0xF : 0xE, reflection ? 0 : ((dim || bOtherView) ? 1 : 0));
 
+        // Keep the native vertex stream and technique, including its scene-depth
+        // lookup. Split only at the edges of visible emergency-light runs.
+        size_t nextSiren = 0;
         for (size_t first = 0; first < drawn.size();)
         {
             size_t n = std::min<size_t>(drawn.size() - first, 0xAAA);
+            while (nextSiren < sirens.size() && sirens[nextSiren] < drawn[first]) ++nextSiren;
+            const bool replay = nextSiren < sirens.size() && sirens[nextSiren] == drawn[first];
+            if (replay)
+            {
+                size_t run = 1;
+                while (run < n && nextSiren + run < sirens.size() && drawn[first + run] == sirens[nextSiren + run]) ++run;
+                n = run;
+            }
+            else if (nextSiren < sirens.size())
+                n = std::lower_bound(drawn.begin() + first, drawn.begin() + first + n, sirens[nextSiren]) - (drawn.begin() + first);
             Begin(3, int(n * 6));
             for (size_t k = first; k < first + n; k++)
             {
@@ -693,7 +714,9 @@ namespace CoronaRender
             }
             if (pBeforeDraw)
                 pBeforeDraw();
+            sirenRun = replay;
             End();
+            sirenRun = false;
             first += n;
         }
 
