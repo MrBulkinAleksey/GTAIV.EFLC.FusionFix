@@ -1692,6 +1692,7 @@ namespace
     bool suppressRt = false;
     // Survives Lost(), which clears configuredBackend and thus resets suppressRt.
     bool retryWithoutDxr = false;
+    bool retriedDxrStartup = false;
     bool firstEvaluation = false;
     bool firstDxrPending = false;
     constexpr DWORD StartupEvaluateTimeout = 8000;
@@ -1761,9 +1762,21 @@ namespace
         // Apply this only after a confirmed exit, for both CPU and GPU synchronization.
         if (firstDxrPending)
         {
-            retryWithoutDxr = true;
             firstDxrPending = false;
-            Log("Helper lost during initial DXR Evaluate. Restarting without DXR for this session");
+            DWORD exitCode = 0;
+            // A cold driver may have cached some pipelines before our watchdog
+            // fired. Retry once, only for this timeout, never for a crash.
+            if (!retriedDxrStartup && helper.shared && helper.shared->Progress == Protocol::EvaluateStage::Lighting &&
+                GetExitCodeProcess(helper.process, &exitCode) && exitCode == ERROR_TIMEOUT)
+            {
+                retriedDxrStartup = true;
+                Log("Initial DXR lighting setup timed out. Retrying once with DXR");
+            }
+            else
+            {
+                retryWithoutDxr = true;
+                Log("Helper lost during initial DXR Evaluate. Restarting without DXR for this session");
+            }
         }
         generatedValue = 0;
         presentWindow = nullptr;
