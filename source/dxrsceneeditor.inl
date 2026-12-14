@@ -98,12 +98,22 @@ void SceneEditor()
         keys[vk]=down;
         return edge;
     };
-    if (pressed(VK_F4) && (GetAsyncKeyState(VK_CONTROL)&0x8000) && (GetAsyncKeyState(VK_SHIFT)&0x8000))
-        editorActive.store(!editorActive.load());
-    if (!editorActive.load()) return;
+    const bool sceneKey = pressed(VK_F2);
+    const bool editorKey = pressed(VK_F4);
+    if (!sceneKey && !editorKey && !editorActive.load()) return;
     DWORD process=0;
     GetWindowThreadProcessId(GetForegroundWindow(),&process);
     if (process!=GetCurrentProcessId()) return;
+    if ((sceneKey || editorKey) && (GetAsyncKeyState(VK_CONTROL)&0x8000) && (GetAsyncKeyState(VK_SHIFT)&0x8000))
+    {
+        if (sceneKey)
+        {
+            auto& view = Upscaler::RayReflectionView;
+            view.store(view.load() == Protocol::SceneView ? 0u : Protocol::SceneView);
+        }
+        if (editorKey) editorActive.store(!editorActive.load());
+    }
+    if (!editorActive.load()) return;
     static SceneRule selected;
     static std::string status;
     static bool dirty=false;

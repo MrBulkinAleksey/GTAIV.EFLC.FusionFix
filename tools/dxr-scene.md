@@ -4,7 +4,9 @@ Use the ASI and helper from the same package (scene protocol 32). The editor wor
 
 ## Experimental full-frame scene view
 
-Enable DXR reflections and wait for scene collection. Run `python3 tools/dxr_editor.py view scene` with the debug server connected, or set `RayTracingDebugView = 8` under `[DEBUG]` before launch. The regular image remains visible until the optional pipeline is ready. The helper logs `DXR primary scene view active` when it switches. Run `python3 tools/dxr_editor.py view off` to leave the view. Set the INI value back to 0 for subsequent launches.
+Enable DXR reflections and wait for scene collection. Press **Ctrl+Shift+F2** in game to switch between the full scene and normal rendering. The shortcut works with the editor closed and the debug server disabled. It leaves the INI unchanged.
+
+Alternatively, run `python3 tools/dxr_editor.py view scene` with the debug server connected, or set `RayTracingDebugView = 8` under `[DEBUG]` before launch. The regular image remains visible until the optional pipeline is ready. The helper logs `DXR primary scene view active` when it switches. Run `python3 tools/dxr_editor.py view off` to leave the view. Set the INI value back to 0 for subsequent launches.
 
 One primary ray per render pixel traces the geometry currently in the acceleration structure. The shader uses captured materials, sun and local lighting, shadow rays, emissive surfaces, sprites and glass transmission. Missing geometry shows the sky or objects behind it. The scene radius, streaming budget and available LODs affect coverage.
 
