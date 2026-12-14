@@ -90,7 +90,13 @@ namespace FusionLog
         std::lock_guard lock(state.mutex);
         auto it = state.files.find(feature);
         if (it == state.files.end())
-            it = state.files.emplace(std::string(feature), _wfsopen(PathFor(feature).c_str(), L"w", _SH_DENYNO)).first;
+        {
+            const auto path = PathFor(feature);
+            // Keep the previous game launch separate from same-run helper restarts.
+            if (feature == "Upscaler")
+                MoveFileExW(path.c_str(), PathFor("UpscalerPreviousRun").c_str(), MOVEFILE_REPLACE_EXISTING);
+            it = state.files.emplace(std::string(feature), _wfsopen(path.c_str(), L"w", _SH_DENYNO)).first;
+        }
         FILE* file = it->second;
         if (!file)
             return;

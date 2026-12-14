@@ -1844,7 +1844,10 @@ namespace
 
     void EvaluationSucceeded()
     {
-        firstEvaluation = firstDxrPending = false;
+        // Upscaling may succeed for several frames before the first TLAS.
+        // Only the helper knows which frame actually ran the DXR pass.
+        firstEvaluation = firstDxrPending && helper.shared->Progress == Protocol::EvaluateStage::FinishWithoutScene;
+        firstDxrPending = false;
         if (!helper.shared->DXRAvailable) dxrAvailable = false;
         lastPrepared = helper.shared->Prepared != 0;
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
@@ -1898,6 +1901,7 @@ namespace
             case Stage::Backend: stage = "upscaler"; break;
             case Stage::Submit: stage = "submit"; break;
             case Stage::Finish: stage = "finish"; break;
+            case Stage::FinishWithoutScene: stage = "waiting for scene"; break;
             default: break;
             }
             Log("Evaluate frame %llu stalled at %s, request %u response %u, input %llu output %llu",
@@ -2157,6 +2161,8 @@ export namespace Upscaler
             }
             Log("%s, GPU vendor %04x%s", bridge == &dxvkBridge ? "DXVK" : "D3D9on12", bridge->vendorId, bridge->wine ? ", Wine" : "");
 
+            MoveFileExW(FusionLog::PathFor("UpscalerHelper").c_str(), FusionLog::PathFor("UpscalerHelperPreviousRun").c_str(),
+                MOVEFILE_REPLACE_EXISTING);
             if (!helper.Start(HelperPath(), bridge->luid))
             {
                 Log("The helper could not be started: error %lu", GetLastError());
@@ -2432,8 +2438,13 @@ export namespace Upscaler
         if (!bridge->WaitOnCpu())
         {
             Post(Protocol::Command::Evaluate);
+            // Cold driver pipeline creation can outlive a GPU queue wait.
+            // Wait for submission before queueing the dependent copy during
+            // startup, so the render thread can recover even if the helper dies.
+            const bool startup = firstDxrPending;
+            if (startup && !CollectPending()) return false;
             if (!copyOutputs()) { ScheduleRetry(); return false; }
-            prepare();
+            if (!startup || lastPrepared) prepare();
             return true;
         }
 

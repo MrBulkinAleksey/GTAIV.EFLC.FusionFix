@@ -5193,8 +5193,18 @@ namespace
                     lastPlayer = player;
                     lastGameTime = gameTime;
                     std::memcpy(lastCameraPos, centre, sizeof(centre));
+                    static bool firstCollection = true;
+                    if (firstCollection)
+                        FusionLog::Write("Upscaler", "Scene", "First world collection, process %lu", GetCurrentProcessId());
                     SceneEditor();
                     Collect(now, centre, player);
+                    if (firstCollection)
+                    {
+                        const auto scene = published.load();
+                        FusionLog::Write("Upscaler", "Scene", "First collection finished in %llu ms, %zu instances",
+                            GetTickCount64() - now, scene ? size_t(scene->Size()) : size_t(0));
+                        firstCollection = false;
+                    }
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish, debugSceneLog);
                 Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)

@@ -225,7 +225,7 @@ namespace DxrReflections
                     try
                     {
                         const auto start = GetTickCount64();
-                        psoGlass = CreateComputePso("TraceGlass", DxrTraceGlassShader, sizeof(DxrTraceGlassShader));
+                        psoGlass = CreateComputePso(log, "TraceGlass", DxrTraceGlassShader, sizeof(DxrTraceGlassShader));
                         log("DXR storefront pipeline created in %llu ms", GetTickCount64() - start);
                     }
                     catch (const std::exception& ex)
@@ -255,11 +255,11 @@ namespace DxrReflections
                 {
                     try
                     {
-                        if (!psoResolve) psoResolve = CreateComputePso("ResolveLighting", DxrResolveLightingShader, sizeof(DxrResolveLightingShader));
+                        if (!psoResolve) psoResolve = CreateComputePso(log, "ResolveLighting", DxrResolveLightingShader, sizeof(DxrResolveLightingShader));
                         if (!nativeOutput && !litComposite) litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
                         if (surfaceLighting && !lightingDelta)
                         {
-                            if (!psoLighting) psoLighting = CreateComputePso("TraceLighting", DxrTraceLightingShader, sizeof(DxrTraceLightingShader));
+                            if (!psoLighting) psoLighting = CreateComputePso(log, "TraceLighting", DxrTraceLightingShader, sizeof(DxrTraceLightingShader));
                             lightingDelta = CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
                             // History is optional on devices close to their memory budget.
                             try
@@ -291,7 +291,7 @@ namespace DxrReflections
                 {
                     try
                     {
-                        if (!psoWater) psoWater = CreateComputePso("TraceWater", DxrTraceWaterShader, sizeof(DxrTraceWaterShader));
+                        if (!psoWater) psoWater = CreateComputePso(log, "TraceWater", DxrTraceWaterShader, sizeof(DxrTraceWaterShader));
                         auto half = [&](DXGI_FORMAT format) {
                             return CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, format);
                         };
@@ -394,12 +394,12 @@ namespace DxrReflections
                 };
                 prepare(F::Probes, [&]
                 {
-                    if (!psoProbes) psoProbes = CreateComputePso("UpdateProbes", DxrUpdateProbesShader, sizeof(DxrUpdateProbesShader));
+                    if (!psoProbes) psoProbes = CreateComputePso(log, "UpdateProbes", DxrUpdateProbesShader, sizeof(DxrUpdateProbesShader));
                     if (!probes) probes = CreateUavTexture(16 * 7, 16 * 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
                 });
                 prepare(F::Fog, [&]
                 {
-                    if (!psoFog) psoFog = CreateComputePso("IntegrateFog", DxrIntegrateFogShader, sizeof(DxrIntegrateFogShader));
+                    if (!psoFog) psoFog = CreateComputePso(log, "IntegrateFog", DxrIntegrateFogShader, sizeof(DxrIntegrateFogShader));
                     if (!froxels) froxels = CreateUavTexture(160, 90 * 33, DXGI_FORMAT_R16G16B16A16_FLOAT);
                 });
                 if (!previousLighting) cb.flags &= ~F::Reservoirs;
@@ -984,7 +984,7 @@ namespace DxrReflections
             return tex;
         }
 
-        ComPtr<ID3D12PipelineState> CreateComputePso(const char* stage, const unsigned char* bytecode, size_t size)
+        ComPtr<ID3D12PipelineState> CreateComputePso(LogFunction log, const char* stage, const unsigned char* bytecode, size_t size)
         {
             D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
             desc.pRootSignature = rootSig.Get();
@@ -994,6 +994,8 @@ namespace DxrReflections
                 desc.Flags=D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS;
 #endif
             ComPtr<ID3D12PipelineState> pso;
+            log("Creating DXR pipeline %s", stage);
+            const auto start = GetTickCount64();
             const HRESULT result = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso));
             if (FAILED(result))
             {
@@ -1002,6 +1004,7 @@ namespace DxrReflections
                     stage, static_cast<unsigned long>(result), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
                 throw std::runtime_error(message);
             }
+            log("DXR pipeline %s ready in %llu ms", stage, GetTickCount64() - start);
             return pso;
         }
 
@@ -1153,9 +1156,9 @@ namespace DxrReflections
             const auto pipelineStart = GetTickCount64();
             try
             {
-                resetTiles = CreateComputePso("ResetTiles", DxrResetTilesShader, sizeof(DxrResetTilesShader));
-                classify = CreateComputePso("Classify", DxrClassifyShader, sizeof(DxrClassifyShader));
-                tileArgs = CreateComputePso("TileArgs", DxrTileArgsShader, sizeof(DxrTileArgsShader));
+                resetTiles = CreateComputePso(log, "ResetTiles", DxrResetTilesShader, sizeof(DxrResetTilesShader));
+                classify = CreateComputePso(log, "Classify", DxrClassifyShader, sizeof(DxrClassifyShader));
+                tileArgs = CreateComputePso(log, "TileArgs", DxrTileArgsShader, sizeof(DxrTileArgsShader));
                 D3D12_INDIRECT_ARGUMENT_DESC arg{};
                 arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
                 D3D12_COMMAND_SIGNATURE_DESC sig{ sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg, 0 };
@@ -1165,17 +1168,17 @@ namespace DxrReflections
             catch (const std::exception& e) { log("Optional DXR tile pipeline: %s", e.what()); }
             try
             {
-                psoTrace = CreateComputePso("Trace", DxrTraceShader, sizeof(DxrTraceShader));
+                psoTrace = CreateComputePso(log, "Trace", DxrTraceShader, sizeof(DxrTraceShader));
             }
             catch (const std::runtime_error& ex)
             {
                 if (FAILED(device->GetDeviceRemovedReason())) throw;
                 log("%s. Retrying with compact reflection shading", ex.what());
-                psoTrace = CreateComputePso("CompactTrace", DxrCompactTraceShader, sizeof(DxrCompactTraceShader));
+                psoTrace = CreateComputePso(log, "CompactTrace", DxrCompactTraceShader, sizeof(DxrCompactTraceShader));
             }
-            psoFill = CreateComputePso("FillReflection", DxrFillReflectionShader, sizeof(DxrFillReflectionShader));
-            psoTemporal = CreateComputePso("Temporal", DxrTemporalShader, sizeof(DxrTemporalShader));
-            psoFilter = CreateComputePso("Filter", DxrFilterShader, sizeof(DxrFilterShader));
+            psoFill = CreateComputePso(log, "FillReflection", DxrFillReflectionShader, sizeof(DxrFillReflectionShader));
+            psoTemporal = CreateComputePso(log, "Temporal", DxrTemporalShader, sizeof(DxrTemporalShader));
+            psoFilter = CreateComputePso(log, "Filter", DxrFilterShader, sizeof(DxrFilterShader));
             log("DXR reflection pipelines created in %llu ms", GetTickCount64() - pipelineStart);
 
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};

@@ -57,10 +57,10 @@ namespace UpscalerProtocol
         Hide,           // ConfigureFlags::HelperPresent: the game presents itself, the helper's window hidden until the next Present
     };
 
-    // Diagnostic only. Occupies the original four bytes of trailing padding.
+    // FinishWithoutScene keeps the startup allowance until DXR has work.
     enum class EvaluateStage : uint32_t
     {
-        Pending, Scene, BeginFrame, Lighting, Backend, Submit, Finish
+        Pending, Scene, BeginFrame, Lighting, Backend, Submit, Finish, FinishWithoutScene
     };
 
     enum class Backend : uint32_t

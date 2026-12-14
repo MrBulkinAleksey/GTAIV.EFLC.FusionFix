@@ -2317,7 +2317,9 @@ namespace
             const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
                 rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
                 device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
-            const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections;
+            const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections && rayTracingScene->Frame() &&
+                (rayTracingScene->Frame()->Flags & RayTracingSceneProtocol::ReflectionFlags::Enabled);
+            if (logDxrEvaluate) Log("DXR first scene ready for frame %llu, recording inputs", frame.frameId);
             shared.Progress = Protocol::EvaluateStage::BeginFrame;
             const auto beginFrameStart = GetTickCount64();
             const bool native = backend == Protocol::Backend::Native;
@@ -2444,7 +2446,8 @@ namespace
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
-            shared.Progress = Protocol::EvaluateStage::Finish;
+            shared.Progress = logFirstDxrEvaluate && !logDxrEvaluate && shared.DXRAvailable
+                ? Protocol::EvaluateStage::FinishWithoutScene : Protocol::EvaluateStage::Finish;
             const auto end = GetTickCount64();
             static ULONGLONG nextSlowLog = 0;
             if (logDxrEvaluate || (end - evaluateStart >= 50 && end >= nextSlowLog))
