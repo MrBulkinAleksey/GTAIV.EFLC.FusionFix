@@ -714,6 +714,7 @@ using CPool = rage::fwPool<T>;
 CPool<void*>** pObjectsPool;
 CPool<void*>** pDummyObjectsPool;
 CPool<void*>** pBuildingsPool;
+CPool<void*>** pAnimatedBuildingsPool;
 CPool<void*>** pTaskPool;
 CPool<void*>** pPedPool;
 CPool<void*>** pCamPool;
@@ -768,6 +769,17 @@ namespace CDummyObject
 
 namespace CBuilding
 {
+    export uintptr_t AnimatedPoolGlobal()
+    {
+        return reinterpret_cast<uintptr_t>(pAnimatedBuildingsPool);
+    }
+
+    export CPool<void*>* AnimatedPool()
+    {
+        auto* pool = CheckedPool(pAnimatedBuildingsPool, 0x110);
+        return pool && pool->m_nStorageSize == 0x110 ? pool : nullptr;
+    }
+
     export template <typename Visit>
     bool ForEachBuilding(Visit&& visit)
     {
@@ -3577,6 +3589,12 @@ public:
             pDummyObjectsPool = *dummyPat.get_first<decltype(pDummyObjectsPool)>(2);
         else if (auto dummyPat2 = hook::pattern("8B 0D ? ? ? ? E8 ? ? ? ? 8B 0D ? ? ? ? E8 ? ? ? ? 5F 5E 5D B9 ? ? ? ? 5B E9"); dummyPat2.size() == 1)
             pDummyObjectsPool = *dummyPat2.get_first<decltype(pDummyObjectsPool)>(13);
+
+        // The map loader tests model flag 0x100000 before allocating a
+        // CAnimatedBuilding. The other branch allocates a plain CBuilding.
+        auto animated = hook::pattern("A9 00 00 10 00 74 1A 8B 0D ? ? ? ? E8 ? ? ? ? 85 C0 74 ? 8B C8 E8 ? ? ? ? 8B F8 EB ? 8B 0D");
+        if (animated.size() == 1)
+            pAnimatedBuildingsPool = *animated.get_first<decltype(pAnimatedBuildingsPool)>(9);
 
         // The procedural generator checks the number of free building slots before it adds a prop.
         pattern = hook::pattern("8B 0D ? ? ? ? E8 ? ? ? ? 3D ? ? ? ? 0F 8C ? ? ? ? 8B 0D ? ? ? ? E8 ? ? ? ? 85 C0 74");

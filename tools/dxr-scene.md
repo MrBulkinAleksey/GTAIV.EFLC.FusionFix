@@ -102,6 +102,8 @@ These settings affect DXR shading on non-emissive surfaces outside storefronts. 
 
 ## Checks for a packaged build
 
+For animated buildings in Complete Edition, check the tower from (-261.72, 250.37, 14.09) facing southeast toward the garage. The nearby building query includes the separate animated pool. Model 17232 is the detailed tower, 17216 is its LOD, and 17006 supplies separate glass and fittings. In the mesh view check that the facade blocks the street behind it. In the lit view check that the record rotates independently near (-235.27, 242.09, 27.36). Move away and back to check the LOD transition and shadow coverage.
+
 For camera and vehicle timing, use a chase camera at steady speed, then brake and turn. Compare the body and wheel positions in the depth and mesh views with the lit view. Watch the driver relative to the seat during braking and turns. The seated pose follows the current chassis while the head and arms should still move independently. The scene inspector reports cumulative `scene sync matched` and `fallback` counts. A match means the camera used the geometry and lights attached to its render list. After startup, look for a rising fallback count during motion. With `RayTracingSceneLog` enabled, the Lights log also prints the camera and draw-list frame numbers.
 
 At night, hold the camera still near two headlights and a traffic signal. Check for fluctuations between actual lamp transitions. The lit scene view sums secondary lights directly and tests visibility for the two brightest local lights. The reflection path keeps its original sampling budget.

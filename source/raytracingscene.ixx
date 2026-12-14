@@ -77,6 +77,7 @@ namespace
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
         std::vector<uint32_t> colors; // RGBA8, or secondary half2 for vehicle overlays
         std::vector<SkinVertex> skin; // empty if unskinned
+        uint8_t buildingBone = 0;
         BoneMask influences; // live skeleton indices after the geometry palette lookup
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
@@ -346,12 +347,18 @@ namespace
     // Pointer to g_DwdStore (CPool<pgDictionary<rmcDrawable>*>**), resolved at init from RenderPed.
     uintptr_t pDwdStoreGlobal = 0;
 
-    // Cached static world instances (CBuilding + CDummyObject), refreshed periodically or on movement
-    // so the main game thread only traverses dynamic entities (vehicles, CObject, peds) per frame.
+    struct BuildingPart
+    {
+        Instance instance;
+        int32_t handle;
+    };
+
+    // Cached static world instances including the rigid shells of animated buildings.
     struct StaticCache
     {
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
+        std::vector<BuildingPart> movingParts;
         std::shared_ptr<const std::vector<Instance>> filtered;
         std::shared_ptr<const WindowList> windows;
         std::unordered_set<uintptr_t> replacements;
@@ -1059,6 +1066,19 @@ namespace
         float rows[3][4]{};
     };
 
+    bool ValidPlacement(const Placement& placement)
+    {
+        for (const auto& row : placement.rows)
+            for (float value : row)
+                if (!std::isfinite(value))
+                    return false;
+        const auto& a = placement.rows[0];
+        const auto& b = placement.rows[1];
+        const auto& c = placement.rows[2];
+        const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        return std::isfinite(determinant) && std::abs(determinant) > 1e-8f;
+    }
+
     // CPlaceable: position +0x10, heading +0x1c, optional matrix pointer +0x20. RAGE stores axes in rows.
     bool GetPlacement(uintptr_t entity, Placement& placement)
     {
@@ -1079,15 +1099,7 @@ namespace
             const float c = std::cos(place.heading), s = std::sin(place.heading);
             placement = {{{ c, -s, 0, place.position[0] }, { s, c, 0, place.position[1] }, { 0, 0, 1, place.position[2] }}};
         }
-        for (const auto& row : placement.rows)
-            for (float value : row)
-                if (!std::isfinite(value))
-                    return false;
-        const auto& a = placement.rows[0];
-        const auto& b = placement.rows[1];
-        const auto& c = placement.rows[2];
-        const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
-        return std::isfinite(determinant) && std::abs(determinant) > 1e-8f;
+        return ValidPlacement(placement);
     }
 
     struct Model
@@ -1144,6 +1156,7 @@ namespace
         float priorityDistanceSquared = 0.0f;
         uint32_t surface = 0;
         bool requiresPose = false;
+        int32_t animatedHandle = -1;
     };
 
     // Conservative bounds of scaled entities and long map sections whose origin is outside the collection radius.
@@ -1277,6 +1290,7 @@ namespace
         bool emissiveOnly;
         uint32_t additiveBlend;
         bool trafficSignal;
+        uint8_t buildingBone;
         bool hasFragmentTransform;
         std::array<float, 12> fragmentTransform; // row-vector 4x3, child bind pose in model space
         bool operator==(const MeshSource&) const = default;
@@ -1828,6 +1842,7 @@ namespace
                 }
             }
         }
+        mesh->buildingBone = source.buildingBone;
         mesh->id = ++nextMeshId;
         return mesh;
     }
@@ -1844,6 +1859,7 @@ namespace
         bool emissiveOnly;
         uint32_t additiveBlend;
         bool trafficSignal;
+        uint8_t buildingBone = 0;
     };
 
     enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts };
@@ -1922,7 +1938,7 @@ namespace
     // the highest detail; when it is absent the first resident list is used.
     // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
     std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint16_t modelId, uint32_t& skipped, DrawableMeshes selection,
-        bool includeOpaqueFragment)
+        bool includeOpaqueFragment, bool animatedBuilding)
     {
         std::vector<DrawableGeometry> result;
         const auto group = Read<uintptr_t>(drawable + 8);
@@ -1943,6 +1959,9 @@ namespace
                 const auto geometries = Read<uintptr_t>(model + 4);
                 const auto shaderIds = Read<uintptr_t>(model + 0x10);
                 const auto geometryCount = Read<uint16_t>(model + 0x1a);
+                // The high byte of the model's bone mapping selects a rigid
+                // attachment. Zero is the building shell in entity space.
+                const auto bone = animatedBuilding ? Read<uint8_t>(model + 0x17) : uint8_t(0);
                 if (!geometries || !shaderIds || geometryCount > 4096)
                     continue;
                 for (uint16_t j = 0; j < geometryCount; ++j)
@@ -1965,7 +1984,7 @@ namespace
                     // BM_NYtraflite6d has an opaque lens underneath the late signal disc.
                     // Keep that surface for unlit rows and trace the phased layer separately.
                     if (signalAtlas && reflectiveFixture)
-                        result.push_back({ geometry, shader, true, false, false, true, false, true, 0u, true });
+                        result.push_back({ geometry, shader, true, false, false, true, false, true, 0u, true, bone });
                     // Strong neon (including 60 Diner) also works before the first visible draw.
                     // Reflective lamp housings share their shader with bulbs, so require a live
                     // positive additive pass for those instead of making entire poles glow.
@@ -1993,7 +2012,7 @@ namespace
                         continue;
                     }
                     result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || (emissive && !reflectiveFixture),
-                        (bucket == 2 || overlay) && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal });
+                        (bucket == 2 || overlay) && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal, bone });
                 }
             }
             break;
@@ -2295,15 +2314,16 @@ namespace
 
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
         bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World, bool includeOpaqueFragment = false,
-        const std::array<float, 12>* fragmentTransform = nullptr)
+        const std::array<float, 12>* fragmentTransform = nullptr, bool animatedBuilding = false)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto& dg : ReadDrawableGeometries(drawable, model, stats.meshes[size_t(MeshStatus::Shader)], selection, includeOpaqueFragment))
+        for (const auto& dg : ReadDrawableGeometries(drawable, model, stats.meshes[size_t(MeshStatus::Shader)], selection, includeOpaqueFragment, animatedBuilding))
         {
             MeshSource source{};
             source.model = model;
+            source.buildingBone = dg.buildingBone;
             if (fragmentTransform)
             {
                 source.hasFragmentTransform = true;
@@ -2565,19 +2585,13 @@ namespace
         }
     }
 
-    // A fragment child's drawable is in its bone's coordinates. The skeleton data holds local bind matrices and
-    // parent pointers; compose those to put the intact child in model space before applying the entity placement.
-    bool FragmentBindTransform(uintptr_t skeleton, uintptr_t child, std::array<float, 12>& result)
+    // Compose local bind matrices up the parent chain to obtain model space.
+    bool BoneBindTransform(uintptr_t skeleton, uint16_t index, std::array<float, 12>& result)
     {
-        // CE 0x8DE966 and 0x8DE565 sign-extend child+0x0E to index both the
-        // matrix palette and crBoneData. CE 0x5F8B3E uses the byte at +0x0C
-        // as a mask bit. Their order differs even on intact street fixtures.
         const auto bones = Read<uintptr_t>(skeleton);
         const auto matrices = Read<uintptr_t>(skeleton + 0x10);
         const auto count = Read<uint16_t>(skeleton + 0x14);
-        uint16_t index{};
-        if (bones <= 0x10000 || matrices <= 0x10000 || !count || count > 192 ||
-            !Copy(&index, child + 0x0E, sizeof(index)) || index >= count)
+        if (bones <= 0x10000 || matrices <= 0x10000 || !count || count > 192 || index >= count)
             return false;
         result = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
         for (unsigned depth = 0; depth < count; ++depth)
@@ -2605,6 +2619,49 @@ namespace
             index = static_cast<uint16_t>((parent - bones) / 0xE0);
         }
         return false;
+    }
+
+    bool FragmentBindTransform(uintptr_t skeleton, uintptr_t child, std::array<float, 12>& result)
+    {
+        // CE 0x8DE966 and 0x8DE565 sign-extend child+0x0E to index both the
+        // matrix palette and crBoneData. CE 0x5F8B3E uses the byte at +0x0C
+        // as a mask bit. Their order differs even on intact street fixtures.
+        uint16_t index{};
+        return Copy(&index, child + 0x0E, sizeof(index)) && BoneBindTransform(skeleton, index, result);
+    }
+
+    // CAnimatedBuilding uses rigid submodels. Its crSkeleton already includes
+    // placement in each world matrix. Offscreen buildings may only have bind data.
+    bool BuildingPartPlacement(const BuildingPart& part, CPool<void*>* pool, Placement& out)
+    {
+        const auto& inst = part.instance;
+        if (!pool || part.handle < 0 || (part.handle >> 8) >= pool->m_nSize ||
+            reinterpret_cast<uintptr_t>(pool->GetAt(part.handle)) != inst.owner ||
+            Read<uint16_t>(inst.owner + 0x2e) != inst.modelIndex)
+            return false;
+        const auto bone = inst.mesh->buildingBone;
+        const auto skeleton = Read<uintptr_t>(inst.owner + 0x100);
+        const auto count = skeleton ? Read<uint32_t>(skeleton + 0x10) : 0;
+        const auto matrices = bone < count && count <= 192 ? Read<uintptr_t>(skeleton + 0x14) : 0;
+        float world[4][4];
+        if (matrices && Copy(world, matrices + size_t(bone) * sizeof(world), sizeof(world)))
+        {
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c)
+                    out.rows[r][c] = world[c][r];
+            if (ValidPlacement(out)) return true;
+        }
+        const auto drawable = ReadDrawable(inst.modelIndex);
+        const auto data = drawable ? Read<uintptr_t>(drawable + 0xc) : 0;
+        std::array<float, 12> bind{};
+        if (!data || !BoneBindTransform(data, bone, bind)) return false;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+            {
+                const auto& row = inst.objectToWorld[r];
+                out.rows[r][c] = row[0]*bind[c*3] + row[1]*bind[c*3+1] + row[2]*bind[c*3+2] + (c == 3 ? row[3] : 0.f);
+            }
+        return ValidPlacement(out);
     }
 
     struct PedMesh
@@ -3693,7 +3750,8 @@ namespace
             float maxBox[3];
         };
         std::vector<VehicleBounds> vehicleBounds;
-        auto visit = [&](uintptr_t entity, uint32_t flags, std::vector<Candidate>& outCandidates)
+        auto* animatedPool = SceneCEBase() ? CBuilding::AnimatedPool() : nullptr;
+        auto visit = [&](uintptr_t entity, uint32_t flags, std::vector<Candidate>& outCandidates, int32_t animatedHandle = -1)
         {
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
@@ -3772,7 +3830,7 @@ namespace
                         if (r.dry) surface|=Protocol::SurfaceFlags::Dry;
                         if (r.removeBake) surface|=Protocol::SurfaceFlags::RemoveBake;
                     }
-                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds, 0.f, surface, requiresPose });
+                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds, 0.f, surface, requiresPose, animatedHandle });
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
                 else if (flags & Protocol::InstanceFlags::Vehicle)
@@ -3886,7 +3944,8 @@ namespace
                     bounds.min[2] <= centre[2] + 8.0f;
                 selection = groundCandidate ? DrawableMeshes::GroundAndStorefronts : DrawableMeshes::Storefronts;
             }
-            const uint32_t key = uint32_t(modelIndex) | (uint32_t(selection) << 16) |
+            const bool animated = candidate.animatedHandle >= 0;
+            const uint32_t key = uint32_t(modelIndex) | (uint32_t(selection) << 16) | (animated ? (1u << 22) : 0u) |
                 (allowSkinned ? (1u << 20) : 0u) | ((candidate.flags & Protocol::InstanceFlags::Object) ? (1u << 21) : 0u);
             auto [entry, added] = byModel.try_emplace(key);
             if (added)
@@ -3894,7 +3953,7 @@ namespace
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable)
                     ++stats.unloaded;
-                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection);
+                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).
@@ -3955,6 +4014,13 @@ namespace
             static const CpuScopes::Id staticId("DXR.Collect.Static");
             const CpuScopes::Scope staticScope(staticId);
             buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, staticCandidates); });
+            // Include both HD and LOD entries before grouping parents. The
+            // shell is often the entire building, even for one spinning sign.
+            if (animatedPool)
+                for (int32_t i = 0; i < animatedPool->m_nSize; ++i)
+                    if (auto* slot = animatedPool->GetSlot(i))
+                        visit(reinterpret_cast<uintptr_t>(slot), Protocol::InstanceFlags::Building,
+                            staticCandidates, animatedPool->GetIndex(slot));
             const uint32_t objBeforeDummy = stats.objects;
             dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, staticCandidates); });
             constexpr float nearDistanceSquared = 45.0f * 45.0f;
@@ -4072,6 +4138,7 @@ namespace
                     group->second.transition=0; // keep the parent solid if a child failed to stream
             }
             staticCache.instances.clear();
+            staticCache.movingParts.clear();
             staticCache.storefronts.clear();
             staticCache.instances.reserve(staticCandidates.size() * 2);
             uint32_t omittedLod = 0;
@@ -4116,6 +4183,12 @@ namespace
                     instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
                     instance.closeTexture = candidate.distanceSquared <= CloseTextureRadiusSquared;
                     std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
+                    if (mesh->buildingBone && candidate.animatedHandle >= 0)
+                    {
+                        instance.owner = candidate.entity;
+                        staticCache.movingParts.push_back({std::move(instance), candidate.animatedHandle});
+                        instances.pop_back();
+                    }
                 }
             }
             staticCache.centre[0] = centre[0];
@@ -4337,6 +4410,26 @@ namespace
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
             }
         }
+        // Keep only moving parts in the dynamic prefix. Consecutive materials
+        // of a rigid submodel share one pose and reuse their existing BLAS.
+        int32_t lastHandle = -1;
+        uint8_t lastBone = 0;
+        bool validPart = false;
+        Placement partPlacement{};
+        for (const auto& part : staticCache.movingParts)
+        {
+            if (snapshot->instances.size() + storefronts.size() >= Protocol::MaxInstances) break;
+            if (lastHandle != part.handle || lastBone != part.instance.mesh->buildingBone)
+            {
+                lastHandle = part.handle;
+                lastBone = part.instance.mesh->buildingBone;
+                validPart = BuildingPartPlacement(part, animatedPool, partPlacement);
+            }
+            if (!validPart) continue;
+            auto& target = part.instance.mesh->storefront ? storefronts : snapshot->instances;
+            auto& inst = target.emplace_back(part.instance);
+            std::memcpy(inst.objectToWorld, partPlacement.rows, sizeof(inst.objectToWorld));
+        }
         auto appendInstances = [&](const std::vector<Instance>& instances, bool skipReplacedDummies)
         {
             if (!skipReplacedDummies || activeDummyObjects.empty())
@@ -4396,9 +4489,9 @@ namespace
                 signalInstances += snapshot->At(i).mesh->IsSignal();
                 additiveInstances += snapshot->At(i).mesh->additiveBlend != 0;
             }
-            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive including %zu traffic signals and %zu additive), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
+            FusionLog::Write("RayTracing", "Scene", "radius %.0f m at (%.1f, %.1f, %.1f), building geometry %s, pools %d/%d/%d/%d, animated pool %d moving meshes %zu, buildings %u, objects %u, vehicles %u, peds %u, unloaded models %u, LOD parents omitted %u, buildings replaced by LOD %u, instances %zu (%zu storefronts, %zu emissive including %zu traffic signals and %zu additive), triangles %zu, read %.2f MiB, cached %.2f MiB, textures %zu (%.2f MiB); meshes ready/shader/layout/buffers/budget/invalid %u/%u/%u/%u/%u/%u\n",
                 radius, centre[0], centre[1], centre[2], includeBuildings ? "on" : "off", buildings, objects, dummyObjects, vehicles,
-                stats.buildings, stats.objects, stats.vehicles, stats.peds,
+                animatedPool != nullptr, staticCache.movingParts.size(), stats.buildings, stats.objects, stats.vehicles, stats.peds,
                 stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->Size(), glassInstances, emissiveInstances, signalInstances, additiveInstances, stats.triangles,
                 stats.bytes / 1048576.0, cachedBytes / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,

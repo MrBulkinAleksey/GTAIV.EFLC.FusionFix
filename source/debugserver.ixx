@@ -2370,7 +2370,9 @@ namespace DebugServer
             uint8_t alpha;
         };
         std::vector<Found> found;
-        const std::pair<const char*, uintptr_t> pools[] = { { "building", GameBase() + 0xEBD0E8 }, { "object", GameBase() + 0x1232C60 } };
+        const std::pair<const char*, uintptr_t> pools[] = {
+            { "building", GameBase() + 0xEBD0E8 }, { "building", CBuilding::AnimatedPoolGlobal() },
+            { "object", GameBase() + 0x1232C60 } };
         for (const auto& [kind, global] : pools)
         {
             if (kindFilter != "all" && kindFilter != kind)
