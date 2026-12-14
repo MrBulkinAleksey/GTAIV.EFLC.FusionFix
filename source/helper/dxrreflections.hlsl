@@ -697,7 +697,8 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
 
 // Only extend a miss beyond the resident geometry. The proxy describes
 // radiance, never another contribution to the direct-light reservoir.
-void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inout float depth)
+void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inout float depth,
+    inout float4 blended, inout float transmission)
 {
     float3 offset = s.position - ray.Origin;
     float t = dot(offset,ray.Direction);
@@ -705,7 +706,16 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     float3 delta = offset - ray.Direction*t;
     float falloff = saturate(1.0 - dot(delta,delta) / max(0.001,s.radius*s.radius));
     if (falloff <= 0.0) return;
-    glow += min(s.color, 6.0) * (falloff*falloff*s.opacity);
+    // Negative opacity marks alpha-blended game sprites. Accumulate their
+    // weighted colour and transmittance independently of submission order.
+    float alpha = falloff*falloff*abs(s.opacity);
+    if (s.opacity < 0.0)
+    {
+        alpha *= saturate((limit-t)/max(0.01,s.radius));
+        blended += float4(s.color,1.0)*alpha;
+        transmission *= 1.0-alpha;
+    }
+    else glow += min(s.color, 6.0) * alpha;
     depth = min(depth,t);
 }
 
@@ -715,8 +725,10 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     if (debugView || result.a < 0.001 || (!particleCount && !distantCount)) return result;
     float3 glow = 0;
     float nearest = 1e6;
+    float4 blended = 0;
+    float transmission = 1.0;
     [loop] for (uint j = 0; j < particleCount; ++j)
-        SpriteGlow(particles[j],ray,solidDistance,glow,nearest);
+        SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission);
     float2 offset = ray.Origin.xy - EyePosition().xy;
     if (distantCount && solidDistance >= ray.TMax && dot(offset,offset) < 625.0 &&
         dot(ray.Direction.xy,ray.Direction.xy) > 0.01)
@@ -730,13 +742,15 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
             {
                 uint idx = k*32u + firstbitlow(bits);
                 bits &= bits-1u;
-                SpriteGlow(farLights[idx],ray,500.0,glow,nearest);
+                SpriteGlow(farLights[idx],ray,500.0,glow,nearest,blended,transmission);
             }
         }
     }
     if (nearest < 1e6)
     {
-        result.rgb += glow * result.a;
+        float3 scatter = blended.rgb * ((1.0-transmission)/max(0.0001,blended.a));
+        result.rgb += (glow * transmission + scatter) * result.a;
+        result.a *= transmission;
         dynamicEmission = true;
         firstDistance = firstDistance < 0.0 ? nearest : min(firstDistance,nearest);
     }

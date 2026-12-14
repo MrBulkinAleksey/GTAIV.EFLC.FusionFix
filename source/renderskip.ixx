@@ -85,6 +85,8 @@ export namespace RenderSkip
     int64_t WaterPixelsSeen();
     // Render thread: called before each device draw that is not dropped (carmirrors.ixx's frame capture); set once at init
     void (*pDrawObserver)(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives) = nullptr;
+    // User-memory draws only. The pointers expire when the original draw returns.
+    void (*pSpriteObserver)(IDirect3DDevice9*, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT) = nullptr;
     // One-shot callback armed by the material inspector for the draw just observed.
     void (*pAfterDraw)(HRESULT result) = nullptr;
     // Render thread: called as the water's reflection target is unlocked, before the game resolves it, with whether its
@@ -1017,6 +1019,8 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
+        if (pSpriteObserver && type == D3DPT_TRIANGLELIST && count <= 65536)
+            pSpriteObserver(device,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
         return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
 
@@ -1027,6 +1031,8 @@ namespace RenderSkip
             return D3D_OK;
         if (pDrawObserver)
             pDrawObserver(device, type, count);
+        if (pSpriteObserver && type == D3DPT_TRIANGLELIST && indices)
+            pSpriteObserver(device,minIndex,vertices,count,indices,format,data,stride);
         return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }
 

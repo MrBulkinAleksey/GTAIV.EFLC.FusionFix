@@ -2630,9 +2630,99 @@ namespace
     uint32_t coronaCount = 0;
     uint64_t coronaTime = 0;
 
+    struct CapturedSprite
+    {
+        Protocol::Sprite sprite;
+        uint32_t frame;
+    };
+    std::vector<CapturedSprite> spriteDraws;
+
+    // CPU-supplied lit billboard quads only. Never map a device vertex buffer here.
+    void ObserveSprites(IDirect3DDevice9* device, UINT first, UINT vertices, UINT triangles,
+        const void* indices, D3DFORMAT format, const void* data, UINT stride)
+    {
+        if (!reflectionsEnabled.load(std::memory_order_relaxed) || !data || stride < 28 || stride > 256 ||
+            triangles < 2 || triangles > 65536 || (triangles&1) || spriteDraws.size() >= 256 ||
+            (indices && format != D3DFMT_INDEX16 && format != D3DFMT_INDEX32)) return;
+        auto* real = RageDirect3DDevice9::RealDevice(device);
+        IDirect3DVertexShader9* vs = nullptr;
+        if (!real || FAILED(real->GetVertexShader(&vs)) || !vs) return;
+        const auto id = DrawCapture::ShaderNumber(vs,false);
+        vs->Release();
+        if (id != 2536 && id != 2537 && id != 2538 && id != 2540 && id != 2541) return;
+        DWORD dst = 0;
+        float world[4][4];
+        if (FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) ||
+            (dst != D3DBLEND_ONE && dst != D3DBLEND_INVSRCALPHA) ||
+            FAILED(real->GetVertexShaderConstantF(0,world[0],4))) return;
+        IDirect3DVertexDeclaration9* decl = nullptr;
+        if (FAILED(real->GetVertexDeclaration(&decl)) || !decl) return;
+        D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH+1]{};
+        UINT count = MAXD3DDECLLENGTH+1;
+        const auto hr = decl->GetDeclaration(elements,&count);
+        decl->Release();
+        if (FAILED(hr) || count > MAXD3DDECLLENGTH+1) return;
+        UINT pos = UINT32_MAX, size = UINT32_MAX, color = UINT32_MAX;
+        for (UINT i = 0; i < count; ++i)
+        {
+            const auto& e = elements[i];
+            if (e.Stream || e.UsageIndex) continue;
+            if (e.Usage == D3DDECLUSAGE_POSITION && (e.Type == D3DDECLTYPE_FLOAT3 || e.Type == D3DDECLTYPE_FLOAT4)) pos = e.Offset;
+            if (e.Usage == D3DDECLUSAGE_NORMAL && (e.Type == D3DDECLTYPE_FLOAT3 || e.Type == D3DDECLTYPE_FLOAT4)) size = e.Offset;
+            if (e.Usage == D3DDECLUSAGE_COLOR && e.Type == D3DDECLTYPE_D3DCOLOR) color = e.Offset;
+        }
+        if (pos > stride-12 || size > stride-8 || color > stride-4) return;
+        const auto frame = FrameHistory::Frame();
+        for (UINT i = 0; i < triangles*3 && i < 1536 && spriteDraws.size() < 256; i += 6)
+        {
+            UINT index = i;
+            if (indices)
+            {
+                const UINT bytes = format == D3DFMT_INDEX16 ? 2 : 4;
+                index = 0;
+                if (!Copy(&index,uintptr_t(indices)+i*bytes,bytes)) break;
+            }
+            if (index < first || index-first >= vertices) continue;
+            const auto address = uint64_t(uintptr_t(data)) + uint64_t(index)*stride;
+            if (address > UINTPTR_MAX-stride) continue;
+            float p[3], corner[2];
+            uint32_t argb = 0;
+            if (!Copy(p,uintptr_t(address)+pos,sizeof(p)) || !Copy(corner,uintptr_t(address)+size,sizeof(corner)) ||
+                !Copy(&argb,uintptr_t(address)+color,4) || !(argb >> 24)) continue;
+            Protocol::Sprite s{};
+            s.Radius = std::sqrt(corner[0]*corner[0] + corner[1]*corner[1]);
+            if (!(s.Radius > 0.015f && s.Radius < 5.f)) continue;
+            for (int k = 0; k < 3; ++k)
+            {
+                s.Position[k] = world[3][k] + p[0]*world[0][k] + p[1]*world[1][k] + p[2]*world[2][k];
+                s.Color[k] = float((argb >> (16-8*k)) & 255u)/255.f;
+            }
+            if (!std::ranges::all_of(s.Position,[](float v){ return std::abs(v) < 20000.f; })) continue;
+            s.Opacity = (dst == D3DBLEND_ONE ? 1.f : -1.f)*float(argb >> 24)/255.f;
+            spriteDraws.push_back({s,frame});
+        }
+    }
+
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted)
     {
         auto& fx = out.Fx;
+        const auto frame = FrameHistory::Frame();
+        std::erase_if(spriteDraws,[frame](const auto& d){ return frame-d.frame > 1u; });
+        const auto distance2 = [](const float* a, const float* b) {
+            float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
+            return x*x + y*y + z*z;
+        };
+        for (auto it = spriteDraws.rbegin(); it != spriteDraws.rend() && fx.Particles < 24; ++it)
+        {
+            const auto& s = it->sprite;
+            if (distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
+            bool duplicate = false;
+            for (uint32_t j = 0; j < fx.Particles; ++j)
+                duplicate |= distance2(s.Position,fx.Particle[j].Position) < 0.01f*s.Radius*s.Radius;
+            if (!duplicate) fx.Particle[fx.Particles++] = s;
+        }
+        spriteDraws.clear();
+        const auto captured = fx.Particles;
         const auto append = [&](const Protocol::Sprite& sprite) {
             if (fx.Distant >= 128) return;
             const float dx = sprite.Position[0]-out.EyePosition[0], dy = sprite.Position[1]-out.EyePosition[1];
@@ -2657,6 +2747,10 @@ namespace
             if (particle)
             {
                 s.Radius = std::clamp(source.mRadius * 0.085f,0.12f,2.4f);
+                bool covered = false;
+                for (uint32_t j = 0; j < captured; ++j)
+                    covered |= distance2(s.Position,fx.Particle[j].Position) < s.Radius*s.Radius;
+                if (covered) continue;
                 s.Opacity = 0.42f;
                 fx.Particle[fx.Particles++] = s;
             }
@@ -4164,6 +4258,7 @@ namespace
         if (sceneChanged)
         {
             link.ResetTransfers();
+            spriteDraws.clear();
             damageOwners.clear();
             damageDraws.clear();
             lampDraws.clear();
@@ -4519,6 +4614,7 @@ namespace
                         static auto tickerHook = safetyhook::create_mid(site, ObserveTicker);
                     }
                 }
+                RenderSkip::pSpriteObserver = &ObserveSprites;
                 DrawCapture::AddObserver(&ObserveEmission);
                 Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
