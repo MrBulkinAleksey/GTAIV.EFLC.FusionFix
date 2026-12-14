@@ -2,6 +2,12 @@
 
 Use the ASI and helper from the same package (scene protocol 32). The editor works while the game is collecting a DXR scene. All edits affect the DXR representation. The game's raster lighting and visibility are independent.
 
+## Intact fragment props
+
+DXR places each rigid child in the root drawable's bind pose. On Complete Edition, the child at `fragType+0xD4[i]` stores its drawable at `+0x90` and its skeleton index in the word at `+0x0E`. The game reads that word at `0x8DE966` and `0x8DE565` for the matrix and bone tables. The byte at `+0x0C` selects a bit at `0x5F8B3E`. Coinciding values can hide a binding error.
+
+For a placement check, use an intact `BM_NYtraflite6d` (model 1951). Child 4 belongs to bone 4 on the overhead arm, about 5.74 m above the base. Child 5 belongs to bone 5 on the pole, about 2.56 m above the base. The mask indices are reversed. On `NYlamp6c` (model 1920), children 9 through 14 use bones 5 through 10. Compare the transformed geometry with the raster image. These indices are examples for inspection only.
+
 ## Vehicle lights
 
 Run `python3 tools/dxr_editor.py view lenses` to isolate native vehicle lens emission in traced DXR samples before filtering and glass attenuation. SSR appears blue. Black DXR pixels include reconstructed samples and rays with no lens contribution. Use `inspect X Y` on the vehicle itself to read the gain and the channels referenced by its source vertices. Use `view off` to restore the normal view.

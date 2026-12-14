@@ -2274,31 +2274,18 @@ namespace
 
     // A fragment child's drawable is in its bone's coordinates. The skeleton data holds local bind matrices and
     // parent pointers; compose those to put the intact child in model space before applying the entity placement.
-    bool FragmentBindTransform(uintptr_t rootDrawable, uintptr_t child, std::array<float, 12>& result)
+    bool FragmentBindTransform(uintptr_t skeleton, uintptr_t child, std::array<float, 12>& result)
     {
-        const auto skeleton = Read<uintptr_t>(rootDrawable + 0x0C);
+        // CE 0x8DE966 and 0x8DE565 sign-extend child+0x0E to index both the
+        // matrix palette and crBoneData. CE 0x5F8B3E uses the byte at +0x0C
+        // as a mask bit. Their order differs even on intact street fixtures.
         const auto bones = Read<uintptr_t>(skeleton);
         const auto matrices = Read<uintptr_t>(skeleton + 0x10);
         const auto count = Read<uint16_t>(skeleton + 0x14);
-        auto index = Read<uint16_t>(child + 0x0C);
-        if (bones <= 0x10000 || matrices <= 0x10000 || !count || count > 192 || index >= count)
+        uint16_t index{};
+        if (bones <= 0x10000 || matrices <= 0x10000 || !count || count > 192 ||
+            !Copy(&index, child + 0x0E, sizeof(index)) || index >= count)
             return false;
-        // The traffic head and pedestrian box can have reversed physics
-        // group indices. Use the drawable index only for that verified pair.
-        const auto drawableIndex = Read<uint16_t>(child + 0x0E);
-        if (drawableIndex != index && drawableIndex < count)
-        {
-            const auto named = [&](uint16_t bone, const char* suffix)
-            {
-                char name[64]{};
-                if (!Copy(name, Read<uintptr_t>(bones + size_t(bone) * 0xE0), sizeof(name) - 1)) return false;
-                const auto* part = std::strrchr(name, '_');
-                return part && !_stricmp(part, suffix);
-            };
-            if ((named(index, "_pedbox") && named(drawableIndex, "_traflite")) ||
-                (named(index, "_traflite") && named(drawableIndex, "_pedbox")))
-                index = drawableIndex;
-        }
         result = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
         for (unsigned depth = 0; depth < count; ++depth)
         {
@@ -2315,7 +2302,9 @@ namespace
                         return false;
                 }
             result = composed;
-            const auto parent = Read<uintptr_t>(bones + size_t(index) * 0xE0 + 0x10);
+            uintptr_t parent{};
+            if (!Copy(&parent, bones + size_t(index) * 0xE0 + 0x10, sizeof(parent)))
+                return false;
             if (!parent)
                 return true;
             if (parent < bones || (parent - bones) % 0xE0 || (parent - bones) / 0xE0 >= count)
@@ -3626,6 +3615,9 @@ namespace
                             const auto childCount = Read<uint8_t>(frag + 0x1F2);
                             if (children > 0x10000 && childCount > 0 && childCount <= 64)
                             {
+                                const bool bindChildren = traffic || (candidate.flags & Protocol::InstanceFlags::Object) != 0;
+                                uintptr_t skeleton{};
+                                const bool readable = !bindChildren || Copy(&skeleton, drawable + 0x0C, sizeof(skeleton));
                                 for (uint8_t k = 0; k < childCount; ++k)
                                 {
                                     const auto child = Read<uintptr_t>(children + size_t(k) * sizeof(uintptr_t));
@@ -3635,8 +3627,14 @@ namespace
                                     if (childDrw <= 0x10000)
                                         continue;
                                     std::array<float, 12> bindTransform{};
-                                    const bool haveBindTransform = (traffic || (candidate.flags & Protocol::InstanceFlags::Object) != 0) &&
-                                        FragmentBindTransform(drawable, child, bindTransform);
+                                    // A failed binding must not put a bone-local mesh at the model origin.
+                                    // Drawables without a skeleton keep their model-space coordinates.
+                                    if (!readable || (skeleton && !FragmentBindTransform(skeleton, child, bindTransform)))
+                                    {
+                                        ++stats.meshes[size_t(MeshStatus::Invalid)];
+                                        continue;
+                                    }
+                                    const bool haveBindTransform = skeleton != 0;
                                     auto part = ReadMeshes(childDrw, modelIndex, now, stats, allowSkinned, selection,
                                         haveBindTransform, haveBindTransform ? &bindTransform : nullptr);
                                     if (!missingRoot && (!haveBindTransform || !std::ranges::any_of(part, signalLens)))
