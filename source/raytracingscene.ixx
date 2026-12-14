@@ -1191,6 +1191,7 @@ namespace
         uintptr_t boneMap;
         uint8_t uvType; // 0: none, 1: float2, 2: float16_2
         bool hasColor;
+        bool vehicleLamp, rgbaColor, packedIndices;
         bool hasSkinning;
         bool cutout;
         bool decal;
@@ -1296,15 +1297,19 @@ namespace
                 mesh.weightOffset = element.Offset;
             }
             else if (element.Usage == D3DDECLUSAGE_BLENDINDICES && !element.UsageIndex &&
-                (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4) && element.Offset + 4u <= mesh.stride)
+                (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4 ||
+                 (mesh.vehicleLamp && element.Type == D3DDECLTYPE_UBYTE4N)) && element.Offset + 4u <= mesh.stride)
             {
                 hasIndices = true;
+                mesh.packedIndices = element.Type == D3DDECLTYPE_D3DCOLOR;
                 mesh.indexOffset = element.Offset;
             }
             else if (element.Usage == D3DDECLUSAGE_COLOR && !element.UsageIndex &&
-                element.Type == D3DDECLTYPE_D3DCOLOR && element.Offset + 4u <= mesh.stride)
+                (element.Type == D3DDECLTYPE_D3DCOLOR || (mesh.vehicleLamp && element.Type == D3DDECLTYPE_UBYTE4N)) &&
+                element.Offset + 4u <= mesh.stride)
             {
                 mesh.hasColor = true;
+                mesh.rgbaColor = element.Type == D3DDECLTYPE_UBYTE4N;
                 mesh.colorOffset = element.Offset;
             }
             else if (allowSkinned && element.Usage == D3DDECLUSAGE_POSITION && element.UsageIndex == 1 &&
@@ -1529,7 +1534,7 @@ namespace
                 uint32_t argb = 0xffffffffu;
                 Copy(&argb, vAddr + source.colorOffset, sizeof(argb));
                 // D3DCOLOR is AARRGGBB; the helper consumes bytes in RGBA order.
-                mesh->colors[i] = (argb & 0xff00ff00u) | ((argb & 0xffu) << 16) | ((argb >> 16) & 0xffu);
+                mesh->colors[i] = source.rgbaColor ? argb : (argb & 0xff00ff00u) | ((argb & 0xffu) << 16) | ((argb >> 16) & 0xffu);
             }
             if (source.uvType == 1)
             {
@@ -1548,6 +1553,14 @@ namespace
                 uint8_t bw[4]{255}, bi[4]{};
                 if ((source.weightOffset == UINT16_MAX || Copy(bw, vAddr + source.weightOffset, 4)) && Copy(bi, vAddr + source.indexOffset, 4))
                 {
+                    if (source.vehicleLamp)
+                    {
+                        // Lens VS2/4/8 use BLENDINDICES.x alone. D3DCOLOR
+                        // exposes red (byte 2) as X, unlike normalized UBYTE4.
+                        if (source.packedIndices) bi[0] = bi[2];
+                        bw[0] = 255;
+                        bw[1] = bw[2] = bw[3] = 0;
+                    }
                     if (source.damageWeights)
                     {
                         // Retain the two strongest local influences before skeleton remapping.
@@ -2150,6 +2163,7 @@ namespace
             source.decal = dg.decal;
             source.storefront = dg.storefront;
             source.emissive = dg.emissive;
+            source.vehicleLamp = dg.emissive && allowSkinned && EffectNamed(dg.shader, "gta_vehicle_lightsemissive", true);
             source.emissiveNight = dg.emissiveNight;
             source.emissiveOnly = dg.emissiveOnly;
             source.additiveBlend = dg.additiveBlend;
@@ -4250,7 +4264,9 @@ namespace
             // Bind once so a cached draw cannot migrate to a passing car
             // of the same model. Each draw supplies at most one owner.
             size_t row = lampOwners.size();
-            float best = 2.25f;
+            // A bound draw can follow its car for two frames. Keep a
+            // discontinuity check for teleports and recycled entity slots.
+            float best = draw.owner ? 36.f : 2.25f;
             for (size_t j = 0; j < lampOwners.size(); ++j)
             {
                 const auto& owner = lampOwners[j];
@@ -4277,14 +4293,31 @@ namespace
                     !draw.secondary : best < m.distance2)))
                 m = {&draw, best};
         }
+        static uint32_t lastReport = 0;
+        static unsigned mainDraws = 0, secondaryDraws = 0, missing = 0, cached = 0;
         for (size_t j = 0; j < lampOwners.size(); ++j)
         {
             const auto* draw = matches[j].draw;
-            if (!draw) continue;
+            if (!draw)
+            {
+                ++missing;
+                continue;
+            }
+            if (frame != draw->frame) ++cached;
+            else if (draw->secondary) ++secondaryDraws;
+            else ++mainDraws;
             auto& values = data.Fx.Dimmers[j];
             std::memcpy(values, draw->values, sizeof(values));
             if (draw->materialGain)
                 values[15] = std::bit_cast<float>(shared.Instances[lampOwners[j].slot].Reserved);
+        }
+        if (frame - lastReport >= 120u)
+        {
+            if ((debugSceneLog || debugView.load() == 7u) && (mainDraws || secondaryDraws || cached || missing))
+                FusionLog::Write("RayTracing", "Lenses", "vehicle samples: %u main, %u reflection, %u cached, %u missing\n",
+                    mainDraws, secondaryDraws, cached, missing);
+            mainDraws = secondaryDraws = missing = cached = 0;
+            lastReport = frame;
         }
     }
 
