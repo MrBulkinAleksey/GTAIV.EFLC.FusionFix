@@ -4208,7 +4208,9 @@ namespace
         for (int i = 0; i < 15; ++i)
         {
             if (!(channels[i][0] >= 0 && channels[i][0] <= 255)) return;
-            sample.values[i] = (std::min)(channels[i][0], 4.f);
+            // These are HDR multipliers. Native vehicle draws reach 14-15
+            // before the pixel shader applies c72 and the lens texture.
+            sample.values[i] = channels[i][0];
         }
         sample.frame = frame;
         if (lampDraws.size() < 512) lampDraws.push_back(sample);
@@ -5073,7 +5075,7 @@ namespace
                 {
                     const float ms = reader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 3.0f);
                     targetMs = std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.0f) : 3.0f;
-                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, 6));
+                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, 7));
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);
@@ -5238,12 +5240,19 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             if (!(std::abs(m[i][3] - position[i]) <= 0.05f)) return false;
         return true;
     };
+    uint32_t lensChannels = 0;
     for (size_t i = 0; i < scene.Size(); ++i)
     {
         const auto& inst = scene.At(i);
         if (inst.modelIndex != model || !nearOrigin(inst.objectToWorld)) continue;
         meshes.insert(inst.mesh->id);
         if (inst.dynamicMeshId) meshes.insert(inst.dynamicMeshId);
+        if (inst.mesh->materialFlags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp)
+            for (const auto color : inst.mesh->colors)
+            {
+                const auto channel = color >> 24;
+                if (channel < 15) lensChannels |= 1u << channel;
+            }
     }
     uint32_t matches = 0, flags = 0, missing = 0, refits = 0, lampRow = 0;
     uint32_t surfaces = 0, liveries = 0, dirtMasks = 0, damageMaps = 0, activeDamage = 0;
@@ -5254,7 +5263,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         {
             ++matches;
             flags |= inst.Flags;
-            if (inst.Flags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp) lampRow = inst.Flags >> 24;
+            if ((inst.Flags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp) && (inst.Flags >> 24))
+                lampRow = inst.Flags >> 24;
             surfaces |= inst.Surface;
             liveries += (inst.Layers >> 16) != 0;
             dirtMasks += (inst.Layers & 65535u) != 0;
@@ -5324,8 +5334,10 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     if (lampRow && lampRow <= std::size(packet.Frame.Fx.Dimmers))
     {
         const auto& values = packet.Frame.Fx.Dimmers[lampRow - 1];
-        families += std::format(" row {} channels 1-4 {:.2f}/{:.2f}/{:.2f}/{:.2f} gain {:.2f}",
-            lampRow, values[1], values[2], values[3], values[4], values[15]);
+        families += std::format(" row {} gain {:.2f} lens channels", lampRow, values[15]);
+        for (unsigned channel = 0; channel < 15; ++channel)
+            if (lensChannels & (1u << channel))
+                families += std::format(" {}={:.2f}", channel, values[channel]);
     }
     return std::format("source meshes {} missing diffuse {} ped parts {} families [{}] ",meshes.size(),missing,refits,families) +
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
@@ -5342,7 +5354,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
 // Session-only lights, edited through the existing localhost debug server.
 export void SetRayView(uint32_t mode)
 {
-    if (mode > 6) throw std::runtime_error("invalid DXR view");
+    if (mode > 7) throw std::runtime_error("invalid DXR view");
     debugView = mode;
 }
 

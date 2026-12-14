@@ -313,7 +313,7 @@ export void RenderScreenSpaceReflections()
         effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT->mD3DTexture);
     effect->SetFloat(h.fVehicleScale, vehicleUnits ? R.VehicleReflectionScale() : 1.0f);
     // Debug view 3 has SSRTrace_PS write where its rays hit in place of the hit, and SSR_PS pass it on.
-    effect->SetFloat(h.fDebugMode, rtOn && Upscaler::RayReflectionView.load() == 6u ? -1.f : float(R.SSRDebugMode()));
+    effect->SetFloat(h.fDebugMode, rtOn && Upscaler::RayReflectionView.load() >= 6u ? -1.f : float(R.SSRDebugMode()));
 
     // World to reconstruction space rotation, for the G-buffer normals and the debug view.
     const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;

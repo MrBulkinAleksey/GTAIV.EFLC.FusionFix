@@ -656,6 +656,8 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             else
                 emitted = LimitRadiance(emitted, 3.0) * (0.5 / (1.0 + 0.05 * t*t));
         }
+        // Preserve occlusion and layer order when isolating native lenses.
+        if (!lighting && debugView == 7u && !vehicleLamp) emitted = 0.0;
         layers[insert] = float4(emitted, additive ? 1.0 : 1.0 - saturate(alpha));
         count = min(count + 1u, 4u);
     }
@@ -743,7 +745,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
     bool animated;
     const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false, nearest < solidDistance ? 0u : vehicleOwner);
     dynamicEmission = dynamicEmission || animated;
-    if (nearest >= solidDistance) return layer;
+    if (nearest >= solidDistance || debugView == 7u) return layer;
     if (firstDistance < 0.0) firstDistance = nearest;
     return float4(layer.rgb + glow * layer.a, 0.0);
 }
@@ -2514,9 +2516,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
             radiance = radiance * emission.a + emission.rgb;
         }
         if (hitDist > 0.0 && (!debugView || debugView == 6u)) radiance *= PaneTransmission(ray, hitDist);
-        // Carry only a diagnostic tag through the motion UAV. The history
+        // Pass lens radiance or a source tag through the motion UAV. History
         // stays in scene units so the same colour/depth tests run in view 6.
-        if (debugView == 6u)
+        if (debugView == 7u)
+            reflectionMotion[id.xy] = float4(emission.rgb, 0);
+        else if (debugView == 6u)
             reflectionMotion[id.xy] = float4(dynamicEmission ? 1 : 0, 0,
                 !hybrid || solid ? 1 : foreground ? 2 : remote > 0.0 ? 3 : 4, 0);
     }
@@ -2854,7 +2858,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const uint2 coord = id.xy;
     // Temporal has consumed the rigid displacement. Reuse its texture for previous-current UV.
     const bool enhanced = (flags & FlagEnhancedInputs) != 0u;
-    const float4 displacement = (enhanced || debugView == 6u) ? reflectionMotion[coord] : 0.0;
+    const float4 displacement = (enhanced || debugView >= 6u) ? reflectionMotion[coord] : 0.0;
     if (enhanced) reflectionMotion[coord] = 0.0;
     if (all(coord == 0u))
     {
@@ -2866,6 +2870,11 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (depthC <= 0.0)
     {
         outputReflection[coord] = 0.0;
+        return;
+    }
+    if (debugView == 7u)
+    {
+        outputReflection[coord] = float4(displacement.xyz, depthC);
         return;
     }
     if (debugView == 6u)
