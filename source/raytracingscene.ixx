@@ -1484,6 +1484,26 @@ namespace
 
     int atlasMode = 0;
 
+    bool AtlasShader(uintptr_t shader)
+    {
+        // Decals can share the base effect with opaque materials. Prefer
+        // the actual preset, falling back only when the preset is absent.
+        for (const uintptr_t offset : { 0x48u, 0x44u })
+        {
+            char name[64]{};
+            const auto address = Read<uintptr_t>(shader + offset);
+            if (!address) continue;
+            if (!Copy(name, address, sizeof(name) - 1)) return false;
+            if (!*name) continue;
+            const auto length = std::strlen(name);
+            if (length >= 4 && (!_stricmp(name + length - 4, ".sps") || !_stricmp(name + length - 4, ".fxc")))
+                name[length - 4] = 0;
+            return !_stricmp(name, "gta_default") || !_stricmp(name, "gta_spec") ||
+                !_stricmp(name, "gta_normal") || !_stricmp(name, "gta_normal_spec");
+        }
+        return false;
+    }
+
     // Exact INI rules always win. Use conservative names from map drawables,
     // never "road" alone (drains, traffic signs and markings use it too).
     TextureRule MaterialRule(uintptr_t texture, uintptr_t shader)
@@ -1499,13 +1519,20 @@ namespace
         {
             const auto has = [&](const char* key) { return name.find(key) != std::string::npos; };
             if (has("marking") || has("sign") || has("decal") || has("drain") || has("glass")) return rule;
-            if (has("concrete") || has("concroad")) id = 2;
+            // Alderney uses numbered base textures. Drains, potholes and
+            // lane decals share the same prefixes on the very same drawable.
+            if (name == "nj01_road1" || name == "nj01_road3crossing" || name == "nj01_road4cobblemixr") id = 1;
+            else if (name == "nj01_sidewalk1" || name == "nj01_sidewalk1_corner" ||
+                name == "nj01_sidewalk1_variation" || name == "nj01_sidewalk1_variation2" ||
+                name == "nj01_sidewalk4_variation4" || name == "nj01_kerb1" || name == "swnjkerb01") id = 2;
+            else if (name == "swnjdirt3") id = 3;
+            else if (name == "nj01_paversred2") id = 4;
+            else if (has("concrete") || has("concroad")) id = 2;
             else if (has("asphalt") || has("tarmac") || has("roadsmooth") || has("lane_road")) id = 1;
             else if (has("soil") || has("brownmud") || has("dirt_dry") || has("mud_soft") || has("dirtroad")) id = 3;
             else if (has("brick")) id = 4;
         }
-        if (!id || !(EffectNamed(shader,"gta_default",false) || EffectNamed(shader,"gta_spec",false) ||
-            EffectNamed(shader,"gta_normal",false) || EffectNamed(shader,"gta_normal_spec",false))) return rule;
+        if (!id || !AtlasShader(shader)) return rule;
         const auto& profile = SurfaceAtlas::Profiles[id-1];
         const auto code = [](float v) { return 1u + uint32_t(v * 254.f + 0.5f); };
         rule.flags |= Protocol::SurfaceFlags::Pbr;
