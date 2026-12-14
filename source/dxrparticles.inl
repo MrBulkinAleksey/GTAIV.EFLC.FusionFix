@@ -110,8 +110,11 @@ void ObserveBufferedSprites(IDirect3DDevice9* device, INT base, UINT first, UINT
                     s.bytes=0;
                     if (!originalSpriteLock)
                     {
-                        PatchVTable(table,11,originalSpriteUnlock,&UnlockSpriteStream);
-                        PatchVTable(table,10,originalSpriteLock,&LockSpriteStream);
+                        // IDirect3DResource9 ends at GetType (slot 10). Install
+                        // Unlock first so every redirected Lock can be flushed.
+                        constexpr int lockSlot = 11, unlockSlot = 12;
+                        PatchVTable(table, unlockSlot, originalSpriteUnlock, &UnlockSpriteStream);
+                        PatchVTable(table, lockSlot, originalSpriteLock, &LockSpriteStream);
                     }
                     break;
                 }
