@@ -129,7 +129,7 @@ cbuffer Constants : register(b0)
     uint4 signMasks[64];
     float4 emissionRows[1024]; // two rows per draw, w = strength / active state
     uint4 flashMasks[2];
-    uint4 tickerInfo; // runs, columns, dots, padding
+    uint4 tickerInfo; // runs, columns, dots, native lens replays
     TickerRun tickerRuns[96];
     uint4 tickerMasks[256]; // 16 columns per vector
     WindowEmitter windows[16];
@@ -215,7 +215,10 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
 #define WATER_TILE_COUNT 36
-#define WORK_LIST_HEADER 37
+// View 7 only. Four channel masks and one peak/pixel per channel for each car.
+#define LENS_START 37
+#define LENS_WORDS 19
+#define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -590,7 +593,7 @@ uint MergeEmissionTag(uint prior, uint tag)
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out uint animatedHit, bool lighting, uint vehicleOwner = 0u, bool guided = false)
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out uint animatedHit, bool lighting, uint vehicleOwner = 0u, bool guided = false, bool mainReflection = false)
 {
     animatedHit = 0u;
     firstDistance = -1.0;
@@ -616,13 +619,25 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             if (t >= depths[3]) continue;
         }
         const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
-        if (meta.z == 0u || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
-            continue;
         const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
         const bool vehicleLamp = (family & 8192u) != 0u;
+        const uint lensRow = (family >> 24u) - 1u;
+        const bool inspect = mainReflection && vehicleLamp && lensRow < 64u && debugView == 7u && (flags & FlagProfile);
+        const uint report = LENS_START + lensRow * LENS_WORDS;
+        uint channelMask = 0u;
+        if (inspect)
+        {
+            const uint colors = instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 20u);
+            const uint3 channels = colors ? surfaceUvs.Load3(colors * 4u + query.CandidatePrimitiveIndex() * 12u) >> 24u : uint3(15,15,15);
+            channelMask = (1u << min(channels.x,15u)) | (1u << min(channels.y,15u)) | (1u << min(channels.z,15u));
+            InterlockedOr(workList[report], channelMask);
+        }
+        if (meta.z == 0u || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
+            continue;
         if (t > solidDistance + 0.03 &&
             (!vehicleLamp || !vehicleOwner ||
              instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != vehicleOwner)) continue;
+        if (inspect) InterlockedOr(workList[report + 1u], channelMask);
         const uint materialFlags = meta.y >> 24;
         float strength = asfloat(meta.w);
         const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + 16u);
@@ -659,6 +674,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             // Black additive layers cannot obscure anything. Retain the
             // texture alpha of non-additive layers even when unlit.
             if (additive && !any(vertex.rgb > 0.0)) continue;
+            if (inspect) InterlockedOr(workList[report + 2u], channelMask);
         }
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
@@ -696,6 +712,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const float alpha = vehicleLamp ? texel.a : unscaled ? 1.0 : texel.a * vertex.a;
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
+        if (inspect) InterlockedOr(workList[report + 3u], channelMask);
         uint insert = min(count, 3u);
         [loop]
         while (insert > 0u)
@@ -749,11 +766,11 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
 
 // A deferred light illuminates surfaces but has no triangles of its own. Test only
 // apertures along the reflected segment, stopping at the first opaque surface.
-float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner)
+float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false)
 {
     dynamicEmission = 0u;
     if (lightCount == 0u)
-        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false, vehicleOwner);
+        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false, vehicleOwner, false, mainReflection);
 
     const float2 start = (ray.Origin.xy - gridOrigin.xy) / 24.0;
     int2 cell = int2(floor(start));
@@ -816,7 +833,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
         }
     }
     uint animated;
-    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false, nearest < solidDistance ? 0u : vehicleOwner);
+    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false, nearest < solidDistance ? 0u : vehicleOwner, false, mainReflection);
     if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission, animated);
     if (nearest >= solidDistance || debugView == 7u) return layer;
     if (firstDistance < 0.0) firstDistance = nearest;
@@ -862,9 +879,9 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     depth = min(depth,t);
 }
 
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner)
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false)
 {
-    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner);
+    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner,mainReflection);
     if ((debugView && debugView != 6u) || result.a < 0.001 || (!particleCount && !distantCount)) return result;
     float3 glow = 0;
     float nearest = 1e6;
@@ -2051,6 +2068,16 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), cachedLight, cacheBlend);
 }
 
+// The shared scene colour can already contain the forward lens draw.
+// Only the part rebuilt off screen needs the full additive contribution.
+float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWeight)
+{
+    const float3 background = base * emission.a;
+    if (tickerInfo.w && (flags & FlagHasGlassSceneColor) && tag >= FirstVehicleTag && tag < FirstSignalTag && screenWeight > 0.0)
+        return background + emission.rgb - min(background, emission.rgb * screenWeight);
+    return background + emission.rgb;
+}
+
 float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remoteDepth)
 {
     remoteDepth=0.0;
@@ -2124,10 +2151,10 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     CountEvent(10);
     const bool solid = TraceMaterial(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, false, hit, true);
     float3 light = 0.0;
+    float confidence = 0.0;
     if (solid)
     {
         const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
-        float confidence;
         light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
         light = InspectHit(hit, light);
     }
@@ -2136,7 +2163,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
     if (!debugView)
-        light = (light * emission.a + emission.rgb) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
+        light = CompositeEmission(light, emission, dynamicEmission, confidence) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
     if (!solid && emissionDistance < 0.0) return 0.0;
     if (solid && !hit.dynamic && !dynamicEmission && emissionDistance<0.0) remoteDepth=hit.t;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
@@ -2181,10 +2208,13 @@ bool IsSsrSkipped(uint2 coord)
     return minNeighbor >= 0.85;
 }
 
-[numthreads(WORK_LIST_HEADER, 1, 1)]
+[numthreads(64, 1, 1)]
 void ResetTiles(uint index : SV_GroupIndex)
 {
-    workList[index] = 0;
+    if (index < LENS_START) workList[index] = 0;
+    if (debugView == 7u && (flags & FlagProfile))
+        for (uint j = 0u; j < LENS_WORDS; ++j)
+            workList[LENS_START + index + j * 64u] = 0u;
 }
 
 // The second half of the list is indexed by screen tile, independent of compaction.
@@ -2595,12 +2625,12 @@ void Trace(uint3 id : SV_DispatchThreadID)
             CountEvent(2);
             solid = TraceMaterial(primary, RAY_FLAG_NONE, savings > 0.25, hit, rough < 0.3);
         }
+        float confidence = 0.0;
         if (solid)
         {
             reflectionMotion[id.xy] = hit.motion;
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t + hit.paneOffset;
-            float confidence;
             // The road beside a sill can straddle the car shadow within one
             // 0.25 m cache cell. Keep a depth-validated screen sample, but
             // rebuild hidden road lighting locally instead of borrowing it.
@@ -2625,7 +2655,18 @@ void Trace(uint3 id : SV_DispatchThreadID)
             radiance = 0.0;
         }
         float emissionDistance;
-        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
+        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner, true);
+        if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstSignalTag)
+        {
+            const uint key = dynamicEmission - FirstVehicleTag;
+            const float peak = RadiancePeak(emission.rgb);
+            // Keep the brightest isolated sample and its render pixel together.
+            // Quantize only the diagnostic value, in 1/8 stops from 2^-16.
+            const uint level = uint(clamp(round(log2(max(peak, 1e-8)) * 8.0) + 128.0, 1.0, 255.0));
+            if (peak > 0.0 && (key & 15u) < 15u && all(id.xy < 4096u))
+                InterlockedMax(workList[LENS_START + (key >> 4u) * LENS_WORDS + 4u + (key & 15u)],
+                    (level << 24u) | (id.y << 12u) | id.x);
+        }
         // A scrolling dot can switch on stationary backing, including
         // ordinary facade geometry matched by TickerAt.
         if (solid && (hit.ticker || hit.emissionChanged)) dynamicEmission = 1u;
@@ -2633,7 +2674,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
         {
             movingHit = true;
             // w = 0 keeps this out of the rigid displacement path.
-            reflectionMotion[id.xy] = float4(float(dynamicEmission), 0, 0, 0);
+            // Preserve only measured lens radiance above the scene ceiling.
+            // Overlapping channels on the same housing have an ambiguous tag.
+            const bool lens = (dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstSignalTag) ||
+                (dynamicEmission == 1u && hit.vehicleOwner != 0u);
+            reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
         }
         if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {
@@ -2647,7 +2692,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
                 hitDist = emissionDistance;
                 if (!dynamicEmission) reflectionMotion[id.xy] = 0.0;
             }
-            radiance = radiance * emission.a + emission.rgb;
+            radiance = CompositeEmission(radiance, emission, dynamicEmission, confidence);
         }
         if (hitDist > 0.0 && (!debugView || debugView == 6u)) radiance *= PaneTransmission(ray, hitDist);
         // Pass lens radiance or a source tag through the motion UAV. History
@@ -3026,7 +3071,8 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const uint2 coord = id.xy;
     // Temporal has consumed the rigid displacement. Reuse its texture for previous-current UV.
     const bool enhanced = (flags & FlagEnhancedInputs) != 0u;
-    const float4 displacement = (enhanced || debugView >= 6u) ? reflectionMotion[coord] : 0.0;
+    const bool overlay = tileGuide[centreIndex].w < -1.0;
+    const float4 displacement = (enhanced || overlay || debugView >= 6u) ? reflectionMotion[coord] : 0.0;
     if (enhanced) reflectionMotion[coord] = 0.0;
     if (all(coord == 0u))
     {
@@ -3097,7 +3143,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 smallKernel = delta < 0.06;
                 if (delta < 0.005 && guide.w < 0.35)
                 {
-                    outputReflection[coord] = float4(centre.rgb, depthC);
+                    outputReflection[coord] = float4(min(centre.rgb, 8.0), depthC);
                     return;
                 }
             }
@@ -3129,7 +3175,10 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             }
         }
     }
-    outputReflection[coord] = float4(sum / weight, depthC);
+    // Bound each sample before the game reprojects it. Ordinary surfaces
+    // retain the SSR ceiling. Native stop lamps can exceed 20 in this buffer.
+    const float ceiling = overlay && displacement.w == 0.0 ? clamp(displacement.y, 8.0, 32.0) : 8.0;
+    outputReflection[coord] = float4(min(sum / weight, ceiling), depthC);
 }
 
 // Half-resolution incident diffuse radiance and fractional occlusion of the already shaded HDR input.
@@ -4381,9 +4430,9 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             CountEvent(12);
             const bool solid = TraceMaterial(ray,RAY_FLAG_NONE,budgetPressure > 0.5,hit,dist < 30.0);
             float3 radiance = 0.0;
+            float confidence = 0.0;
             if (solid)
             {
-                float confidence;
                 radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,EyePosition(),-ray.Direction,rough,false,confidence);
                 // Reflect the remote hit through the tangent plane. A moving
                 // object can reuse the previous target only with known motion.
@@ -4400,7 +4449,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 kind |= 2u;
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
                 const float3 glass = PaneTransmission(ray,t > 0.0 ? t : solid ? hit.t : ray.TMax);
-                const float3 reflected = LimitRadiance((radiance * emission.a + emission.rgb) * glass, 6.0);
+                const float3 reflected = LimitRadiance(CompositeEmission(radiance, emission, dynamicEmission, confidence) * glass, 6.0);
                 delta += (reflected - base) * (fresnel * fill * waterIntensity);
             }
         }

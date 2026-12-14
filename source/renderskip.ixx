@@ -89,8 +89,10 @@ export namespace RenderSkip
     void (*pBufferedSpriteObserver)(IDirect3DDevice9*, INT, UINT, UINT, UINT) = nullptr;
     // User-memory draws only. The pointers expire when the original draw returns.
     void (*pSpriteObserver)(IDirect3DDevice9*, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT) = nullptr;
-    // Borrowed for the duration of a native LED batch on the render thread.
-    IDirect3DSurface9* (*pTickerHistory)() = nullptr;
+    // A ticker spans a batch. A vehicle lens is armed by the draw observer for one draw.
+    IDirect3DSurface9* (*pReflectionHistory)(bool lens) = nullptr;
+    thread_local IDirect3DSurface9* lensHistory = nullptr;
+    uint32_t lensReplays = 0;
     thread_local IDirect3DSurface9* tickerHistory = nullptr;
     uint32_t tickerReplays = 0;
     // One-shot callback armed by the material inspector for the draw just observed.
@@ -1023,33 +1025,51 @@ namespace RenderSkip
         return result;
     }
 
-    // History was copied before the additive dots. Replay only their original
-    // batch, with its depth test, before a UP draw can release the source data.
+    // The fog copy precedes both LED batches and vehicle lenses. Replay
+    // the original shaded draw with its depth test, without changing scene depth.
     template<class Draw>
-    void ReplayTicker(IDirect3DDevice9* device, Draw draw)
+    void ReplayEmission(IDirect3DDevice9* device, Draw draw)
     {
+        const bool lens = lensHistory != nullptr;
+        auto* history = lens ? lensHistory : tickerHistory;
+        lensHistory = nullptr;
         const auto* target = CurrentTarget();
         if (!target || std::strcmp(target, "FullScreenCopy") != 0) return;
-        DWORD zwrite = 0, blend = 0, src = 0, dst = 0;
-        if (FAILED(device->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite)) || zwrite ||
+        DWORD zwrite = 0, blend = 0, src = 0, dst = 0, stencil = 0, depthTest = 0;
+        if (FAILED(device->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite)) ||
             FAILED(device->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend)) || !blend ||
-            FAILED(device->GetRenderState(D3DRS_SRCBLEND, &src)) || src != D3DBLEND_ONE ||
-            FAILED(device->GetRenderState(D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_ONE) return;
+            FAILED(device->GetRenderState(D3DRS_SRCBLEND, &src)) ||
+            FAILED(device->GetRenderState(D3DRS_DESTBLEND, &dst))) return;
+        if (lens)
+        {
+            if (src != D3DBLEND_SRCALPHA || dst != D3DBLEND_INVSRCALPHA ||
+                FAILED(device->GetRenderState(D3DRS_STENCILENABLE, &stencil)) || stencil ||
+                FAILED(device->GetRenderState(D3DRS_ZENABLE, &depthTest)) || !depthTest) return;
+        }
+        else if (zwrite || src != D3DBLEND_ONE || dst != D3DBLEND_ONE) return;
 
         IDirect3DSurface9* saved = nullptr;
         if (FAILED(device->GetRenderTarget(0, &saved)) || !saved) return;
         D3DVIEWPORT9 viewport{};
         RECT rect{};
         D3DSURFACE_DESC from{}, to{};
-        if (saved != tickerHistory && SUCCEEDED(saved->GetDesc(&from)) && SUCCEEDED(tickerHistory->GetDesc(&to)) &&
+        if (saved != history && SUCCEEDED(saved->GetDesc(&from)) && SUCCEEDED(history->GetDesc(&to)) &&
             from.Width == to.Width && from.Height == to.Height && from.MultiSampleType == to.MultiSampleType &&
             SUCCEEDED(device->GetViewport(&viewport)) && SUCCEEDED(device->GetScissorRect(&rect)) &&
-            SUCCEEDED(device->SetRenderTarget(0, tickerHistory)))
+            SUCCEEDED(device->SetRenderTarget(0, history)))
         {
             // Changing RT0 resets both, even for equal-sized targets.
             if (SUCCEEDED(RealSetViewport(device, &viewport)) && SUCCEEDED(RealSetScissorRect(device, &rect)) &&
-                SUCCEEDED(draw()))
-                ++tickerReplays;
+                (!zwrite || SUCCEEDED(device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE))))
+            {
+                const auto result = draw();
+                if (zwrite) device->SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
+                if (SUCCEEDED(result))
+                {
+                    if (lens) ++lensReplays;
+                    else ++tickerReplays;
+                }
+            }
             device->SetRenderTarget(0, saved);
             RealSetViewport(device, &viewport);
             RealSetScissorRect(device, &rect);
@@ -1065,7 +1085,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,0,start,count*3,count);
-        if (tickerHistory) ReplayTicker(device, [&] { return RealDrawPrimitive(device, type, start, count); });
+        if (tickerHistory || lensHistory) ReplayEmission(device, [&] { return RealDrawPrimitive(device, type, start, count); });
         return FinishDraw(RealDrawPrimitive(device, type, start, count));
     }
 
@@ -1084,7 +1104,7 @@ namespace RenderSkip
             environmentLock = nLocks;
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,base,minIndex,vertices,count);
-        if (tickerHistory) ReplayTicker(device, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
+        if (tickerHistory || lensHistory) ReplayEmission(device, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
         return FinishDraw(RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count));
     }
 
@@ -1098,7 +1118,7 @@ namespace RenderSkip
             pSpriteObserver(device,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
         if (pSpriteObserver && (type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)
             pSpriteObserver(device,0,4,2,nullptr,D3DFMT_UNKNOWN,data,stride);
-        if (tickerHistory) ReplayTicker(device, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
+        if (tickerHistory || lensHistory) ReplayEmission(device, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
         return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
 
@@ -1111,7 +1131,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)) && indices)
             pSpriteObserver(device,minIndex,vertices,count,indices,format,data,stride);
-        if (tickerHistory) ReplayTicker(device, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
+        if (tickerHistory || lensHistory) ReplayEmission(device, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
         return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }
 

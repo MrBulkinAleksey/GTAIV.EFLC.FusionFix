@@ -293,7 +293,7 @@ uniform float4 vec4WaterWorldY;
 uniform float fDebugMode; // SSR debug view from the graphics menu, see SSRDebug_PS
 uniform float fUseGBufferNormals; // 1 reads the G-buffer normal, 0 rebuilds it from depth
 uniform float fDenoiseRadius;     // SSR smoothing radius in pixels, see SSRDenoise_PS
-uniform float fDenoiseSSROnly;    // 1 while smoothing SSR, 0 while smoothing contact shadows
+uniform float fDenoiseSSROnly;    // 2 for hybrid SSR/DXR, 1 for SSR alone, 0 for other passes
 uniform float fPassThinObjects;   // 1 lets a ray that went far behind an object carry on
 uniform float fStepsPerPixel;     // march steps per pixel of a ray on this pass's target, 1 / SSRStepPixels
 uniform float fMarchFullDepth;    // 1 marches through the full size depth instead of MarchDepthTex (SSRMarchFullDepth, temporary, to compare)
@@ -361,9 +361,22 @@ float3 SampleHistory(float2 uv)
     return clamp(tex2D(HistoryTex, uv).rgb, 0.0, HISTORY_CLAMP) * SSR_SCALE;
 }
 
+// Material IDs belong to the current frame, even when the colour came
+// from a different pixel in the previous one.
+static float2 gTraceSurfaceUV = 0.0;
+
 float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
 {
-    float3 c = SampleHistory(uv);
+    // The late lens replay carries the original HDR colour. Keep a bright
+    // vehicle hit sharp instead of averaging it with four dark body taps.
+    float3 centre = tex2D(HistoryTex, uv).rgb;
+    float3 c = clamp(centre, 0.0, HISTORY_CLAMP) * SSR_SCALE;
+    [branch]
+    if (max(centre.x, max(centre.y, centre.z)) > HISTORY_CLAMP)
+    {
+        float material = floor(tex2Dlod(SkinIDTex, float4(gTraceSurfaceUV, 0, 0)).r * 255.0 + 0.5);
+        if (fmod(material, 8.0) == 2.0) return clamp(centre, 0.0, 32.0) * SSR_SCALE;
+    }
 
     if (radiusPixels <= 0.0)
         return c;
@@ -702,10 +715,14 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
     float hitThickness = abs(hitZ - 1.0 / lerp(invZ0, invZ1, lo)) + fThickness;
     float3 hitP = ViewPosFromUVZ(finalUV, hitZ);
     gTraceHitZ = hitP.z;
+    gTraceSurfaceUV = finalUV;
 
     // The surface the depth buffer holds where the ray hit; hitP is up to a thickness off it.
     float3 surfP = ViewPosFromUVZ(finalUV, surfZ);
-    float2 histUV = HistoryUV(surfP);
+    // Follow the object struck by the ray. A stationary camera can still
+    // see a moving light several pixels from its previous position.
+    bool cameraOnly;
+    float2 histUV = TemporalHistoryUV(finalUV, surfP, cameraOnly);
 
     float2 edge = saturate(min(min(finalUV, histUV), 1.0 - max(finalUV, histUV)) / max(fEdgeFade, 1e-4));
     float e = min(edge.x, edge.y);
@@ -1210,8 +1227,9 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         float4 dxr = SampleRayReflections(uv, vPos);
         if (dxr.a > 0.0)
         {
-            // SSR and DXR are both scene radiance. Apply the same HDR ceiling before blending them.
-            dxr.rgb = clamp(dxr.rgb, 0.0, HISTORY_CLAMP);
+            // The helper caps ordinary samples at 8 before reprojection.
+            // Leave headroom for the original vehicle lens emission.
+            dxr.rgb = clamp(dxr.rgb, 0.0, 32.0);
 
             // Match the helper's 0.85 skip threshold without a step in the DXR weight.
             float fill = dxr.a * (1.0 - r.a) * (1.0 - smoothstep(0.60, 0.85, r.a));
@@ -1485,6 +1503,16 @@ float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
         return 0.0;
 
     float4 centre = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
+    // A native HDR peak can be narrower than this kernel.
+    if (fDenoiseSSROnly > 0.0 && max(centre.r, max(centre.g, centre.b)) > HISTORY_CLAMP)
+        return centre;
+    // During this pass the fallback sampler holds the original SSR trace.
+    // On a miss the helper already filtered the reflection. A second blur
+    // dilutes narrow lamps into the surrounding vehicle paint.
+    [branch]
+    if (fDenoiseSSROnly > 1.5 && HasCurrentRayFrame() && centre.a > 0.0 &&
+        tex2Dlod(SSRFallbackTex, float4(uv, 0, 0)).a <= 0.0)
+        return centre;
     float2 radius = fDenoiseRadius * vec2InvViewportSize;
 
     // Where every tap reads what the centre does, the blur gives the centre back, whatever the
@@ -1807,7 +1835,16 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         return float4(keep > 0.0 ? 0.0 : 1.0, keep > 0.0 ? 1.0 - clamped : 0.0, noise, 1.0);
     }
 
-    float4 history = clamp(TemporalPremultiply(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0))), lo, hi);
+    float4 prior = TemporalPremultiply(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)));
+    // A lamp switching near another bright pixel can fit inside the variance
+    // clamp even when its own reflection has disappeared.
+    if (fTemporalAnySurface <= 0.0)
+    {
+        float3 peak = max(current.rgb, prior.rgb);
+        float3 change = abs(current.rgb - prior.rgb);
+        if (any(min(peak - HISTORY_CLAMP, change - 0.5 * peak) > 0.0)) keep = 0.0;
+    }
+    float4 history = clamp(prior, lo, hi);
     return TemporalResult(lerp(current, history, keep));
 }
 

@@ -139,6 +139,7 @@ namespace DxrReflections
             indirect.Reset();
             counters.Reset();
             std::fill_n(counterReady, FrameSlots, false);
+            std::fill_n(lensReady, FrameSlots, false);
             std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
             std::fill_n(events, EventCount, 0ull);
             timingSamples = profiles = budgetSamples = 0;
@@ -412,6 +413,7 @@ namespace DxrReflections
                 if (reflections && environment && material && environmentView[3] > 0.f && environmentView[3] <= 3.f)
                     std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
+                else cb.tickers.LensReplays = frame->Tickers.LensReplays;
                 cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
                 float travel = 0, alignment = 0;
                 for (int k = 0; k < 3; ++k)
@@ -522,6 +524,8 @@ namespace DxrReflections
                 if (frame->FogDensity <= 0.0f) cb.flags &= ~F::Fog;
                 if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
                 if (resetCache) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                const bool captureLenses = reflections && frame->Fx.Debug == 7u && workList && counters;
+                if (captureLenses) cb.flags |= F::Profile;
                 if (!workList) cb.flags &= ~(Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Profile);
                 if (!counters) cb.flags &= ~Protocol::ReflectionFlags::Profile;
                 if (traceGlass && (cb.flags & Protocol::ReflectionFlags::GlassCull) && !scene.ProjectGlass(cb.glassDepth))
@@ -927,7 +931,14 @@ namespace DxrReflections
                 if (profile || detectWater)
                 {
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, false);
-                    cmd->CopyBufferRegion(counters.Get(), slot * EventBytes, workList.Get(), 0, EventBytes);
+                    lensReady[slot] = captureLenses;
+                    if (captureLenses)
+                    {
+                        lensFrames[slot] = cb.frame;
+                        lensRows[slot] = previousLenses;
+                    }
+                    cmd->CopyBufferRegion(counters.Get(), slot * ReadbackBytes, workList.Get(), 0,
+                        captureLenses ? ReadbackBytes : EventBytes);
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, true);
                     counterReady[slot] = profile;
                     waterProbeReady[slot] = detectWater;
@@ -1005,6 +1016,11 @@ namespace DxrReflections
         Ripples ripples;
         static constexpr UINT EventCount = 37; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
+        static constexpr UINT LensWords = 19;
+        static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
+        static constexpr UINT ReadbackBytes = HeaderWords * sizeof(uint32_t);
+        bool lensReady[FrameSlots]{};
+        uint32_t lensFrames[FrameSlots]{};
         uint64_t events[EventCount]{};
         uint32_t profiles = 0;
         double gpuMs[300]{}, budgetSum = 0;
@@ -1026,6 +1042,8 @@ namespace DxrReflections
             float values[16]{};
         };
         std::array<LensRow, 64> previousLenses{};
+        std::array<LensRow, 64> lensRows[FrameSlots]{};
+        uint32_t lensSample = 0;
 
         void MapLenses(const std::vector<Protocol::Instance>& instances, const Protocol::Effects& fx,
             bool valid, LensMap& mapping)
@@ -1254,15 +1272,39 @@ namespace DxrReflections
             const bool probe = waterProbeReady[slot], profile = counterReady[slot];
             if (!profile && !probe) return;
             waterProbeReady[slot] = counterReady[slot] = false;
-            const size_t offset = slot * EventBytes;
-            D3D12_RANGE range{ offset, offset + EventBytes };
+            const size_t offset = slot * ReadbackBytes;
+            D3D12_RANGE range{ offset, offset + (lensReady[slot] ? ReadbackBytes : EventBytes) };
             void* data{};
             if (FAILED(counters->Map(0, &range, &data)))
             {
                 if (probe) waterDetected = true; // direct warmup if readback is unavailable
                 return;
             }
-            const auto* words = static_cast<const uint32_t*>(data) + slot * EventCount;
+            const auto* words = static_cast<const uint32_t*>(data) + slot * HeaderWords;
+            if (lensReady[slot] && lensSample++ % 12u == 0u)
+            {
+                log("DXR lenses frame %u: receivers %u SSR skips %u primary %u", lensFrames[slot], words[9], words[1], words[2]);
+                for (unsigned i = 0; i < 64; ++i)
+                {
+                    const auto& row = lensRows[slot][i];
+                    const auto* report = words + EventCount + i * LensWords;
+                    if (!row.owner) continue;
+                    uint32_t bright = 0;
+                    for (unsigned c = 0; c < 15; ++c)
+                        if (row.values[c] > 1.f) bright |= 1u << c;
+                    if (!report[0] && !(bright & 0x3ffeu)) continue;
+                    log("DXR lenses frame %u owner %08X row %u bright %04X hit %04X visible %04X powered %04X textured %04X",
+                        lensFrames[slot], row.owner, i + 1u, bright, report[0], report[1], report[2], report[3]);
+                    for (unsigned c = 0; c < 15; ++c)
+                    {
+                        const auto pixel = report[4 + c];
+                        if (!pixel) continue;
+                        log("DXR lens frame %u owner %08X channel %u value %.3f peak %.3f pixel %u,%u",
+                            lensFrames[slot], row.owner, c, row.values[c], std::exp2((int(pixel >> 24) - 128) / 8.0),
+                            pixel & 4095u, (pixel >> 12) & 4095u);
+                    }
+                }
+            }
             if (probe && !waterDetected && words[EventCount - 1])
             {
                 waterDetected = true;
@@ -1416,7 +1458,7 @@ namespace DxrReflections
                 arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
                 D3D12_COMMAND_SIGNATURE_DESC sig{ sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg, 0 };
                 Check(device->CreateCommandSignature(&sig, nullptr, IID_PPV_ARGS(&indirect)), "DXR indirect dispatch");
-                counters = MakeBuffer(EventBytes * FrameSlots, true);
+                counters = MakeBuffer(ReadbackBytes * FrameSlots, true);
             }
             catch (const std::exception& e) { log("Optional DXR tile pipeline: %s", e.what()); }
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
@@ -1566,7 +1608,7 @@ namespace DxrReflections
                 try
                 {
                     const UINT waterTiles = ((w + 15) / 16) * ((h + 15) / 16);
-                    workList = MakeBuffer(4 * (EventCount + 2 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
+                    workList = MakeBuffer(4 * (HeaderWords + 2 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
                     dispatchArgs = MakeBuffer(2 * sizeof(D3D12_DISPATCH_ARGUMENTS));
                 }
                 catch (const std::exception&)

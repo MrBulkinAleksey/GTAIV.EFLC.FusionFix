@@ -276,6 +276,8 @@ export void RenderWaterReflections()
 
     effect->SetTexture(h.DepthTex2D, LightingDepth());
     effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
+    BindMotionVectors(effect, !R.bSSRHistoryThisFrame && FrameHistory::CanReproject(R.nSSRHistoryFrame));
+    effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr);
 
     SetTargetSize(effect, h, proj, width, height);
     SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);

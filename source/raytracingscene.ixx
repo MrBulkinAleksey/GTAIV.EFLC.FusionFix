@@ -4444,20 +4444,22 @@ namespace
     // Capture animated draws every frame. Only the global night factor at c45 is shared and sampled infrequently.
     void ObserveEmission(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives)
     {
-        if (!reflectionsEnabled.load(std::memory_order_relaxed))
-            return;
+        const bool dxr = reflectionsEnabled.load(std::memory_order_relaxed);
+        if (!dxr && !RenderSkip::pReflectionHistory) return;
         const uint32_t frame = FrameHistory::Frame();
         static uint32_t sampledFrame = 0;
         if (!frame || type != D3DPT_TRIANGLELIST)
             return;
         const auto* target = RenderSkip::CurrentTarget();
-        if (target && !damageOwners.empty() && std::strcmp(target,"_DEFERRED_GBUFFER_0_") == 0)
+        if (dxr && target && !damageOwners.empty() && std::strcmp(target,"_DEFERRED_GBUFFER_0_") == 0)
         {
             CaptureDamage(RageDirect3DDevice9::RealDevice(device),frame,primitives);
             return;
         }
         if (!target) return;
         const bool mainPass = std::strcmp(target, "FullScreenCopy") == 0;
+        auto* history = mainPass && RenderSkip::pReflectionHistory ? RenderSkip::pReflectionHistory(true) : nullptr;
+        if (!dxr && !history) return;
         if (!mainPass)
         {
             if (lampOwners.empty() || (std::strcmp(target, "REFLECTION_MAP_COLOUR") != 0 &&
@@ -4475,7 +4477,8 @@ namespace
         ps->Release();
         if (number >= 670 && number <= 672)
         {
-            CaptureDimmers(real, frame, mainPass, false);
+            RenderSkip::lensHistory = history;
+            if (dxr) CaptureDimmers(real, frame, mainPass, false);
             return;
         }
         if (number == 676)
@@ -4484,10 +4487,14 @@ namespace
             if (FAILED(real->GetVertexShader(&vs)) || !vs) return;
             const auto vertex = DrawCapture::ShaderNumber(vs, false);
             vs->Release();
-            if (vertex == 2690) CaptureDimmers(real, frame, mainPass, true);
+            if (vertex == 2690)
+            {
+                RenderSkip::lensHistory = history;
+                if (dxr) CaptureDimmers(real, frame, mainPass, true);
+            }
             return;
         }
-        if (!mainPass) return;
+        if (!dxr || !mainPass) return;
         // Forward colour variants with TextureSampler at s0 and emissiveMultiplier at c66.
         bool knownShader = true;
         switch (number)
@@ -4619,7 +4626,7 @@ namespace
     void __cdecl DrawTickerWithHistory(void* dots, void* colors, uint32_t* count, void* right, void* up)
     {
         auto* saved = RenderSkip::tickerHistory;
-        RenderSkip::tickerHistory = count && *count && RenderSkip::pTickerHistory ? RenderSkip::pTickerHistory() : nullptr;
+        RenderSkip::tickerHistory = count && *count && RenderSkip::pReflectionHistory ? RenderSkip::pReflectionHistory(false) : nullptr;
         drawTickerBatch(dots, colors, count, right, up);
         RenderSkip::tickerHistory = saved;
     }
@@ -4687,6 +4694,7 @@ namespace
         out.SignalRows = SignalRows();
         if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
             out.Tickers = tickers.data;
+        out.Tickers.LensReplays = RenderSkip::lensReplays;
         if (debugSceneLog)
         {
             static uint64_t nextEmissionLog = 0;
@@ -5370,7 +5378,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return std::format("DXR packet unavailable, ticker replays {}", RenderSkip::tickerReplays);
+        return std::format("DXR packet unavailable, ticker replays {} lens replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -5489,11 +5497,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("transition meshes {} distant cars {} cinematic lights {} ",fades,farCars,cinematic) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.

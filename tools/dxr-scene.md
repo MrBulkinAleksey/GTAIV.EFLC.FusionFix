@@ -6,6 +6,10 @@ Use the ASI and helper from the same package (scene protocol 32). The editor wor
 
 Run `python3 tools/dxr_editor.py view lenses` to isolate native vehicle lens emission in traced DXR samples before filtering and glass attenuation. SSR appears blue. Black DXR pixels include reconstructed samples and rays with no lens contribution. Use `inspect X Y` on the vehicle itself to read the gain and the channels referenced by its source vertices. Use `view off` to restore the normal view.
 
+In lens view the helper logs one sample every 12 rendered frames in the UpscalerHelper log. Match the frame and vehicle owner before comparing masks. Each bit corresponds to a native dimmer channel. `bright` means a value above 1, `hit` marks candidate triangles, `visible` requires a texture and passes the LOD and housing checks, `powered` passes the material and vertex checks, and `textured` passes the texture and alpha checks. Bit 15 marks unknown channels. Only main reflection rays contribute. SSR skips, occlusion beyond the ray endpoint and missing geometry can all leave an empty hit mask.
+
+For isolated channels the log also gives the native value, approximate peak radiance and a render pixel before glass and SSR resolve. Coordinates above 4095 are omitted. The material inspector reports `lens replays` for the whole frame. These are native vehicle draws added to the SSR history after the fog copy, with depth writes disabled.
+
 ## Exterior reflection sources
 
 Use matching ASI and helper builds with upscaler protocol 34. Set `RayTracedEnvironment = 1` under `[REFLECTIONS]` to reuse the exterior paraboloid. The default is on. Set it to 0 for a comparison with the previous SSR and DXR path. The native map still supplies the sky on ray misses in both modes.

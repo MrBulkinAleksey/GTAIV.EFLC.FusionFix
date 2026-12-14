@@ -256,6 +256,7 @@ export void RenderScreenSpaceReflections()
 
     effect->SetTexture(h.DepthTex2D, LightingDepth());
     effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
+    BindMotionVectors(effect, FrameHistory::CanReproject(R.nSSRHistoryFrame));
     // Last frame's fog pass copied this depth along with the history; this frame's has not
     // run yet.
     const bool prevDepth = R.PreAlphaDepthCopyRT && R.PreAlphaDepthCopyRT->mD3DTexture;
@@ -309,8 +310,7 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fFillMinDistance, hitDistances ? R.fSSRNeighbourFillMinDistance / (std::max)(R.fSSRMaxDistance, 0.01f) : 0.0f);
     // Car bodies: SSR's colour in the units of the game's parabolic map, see fSSRVehicleUnits (last frame's c39.w).
     const bool vehicleUnits = R.mMaterialIdRT && R.mMaterialIdRT->mD3DTexture;
-    if (vehicleUnits)
-        effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT->mD3DTexture);
+    effect->SetTexture(h.SkinIDTex2D, vehicleUnits ? R.mMaterialIdRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fVehicleScale, vehicleUnits ? R.VehicleReflectionScale() : 1.0f);
     // Debug view 3 has SSRTrace_PS write where its rays hit in place of the hit, and SSR_PS pass it on.
     effect->SetFloat(h.fDebugMode, rtOn && Upscaler::RayReflectionView.load() >= 6u ? -1.f : float(R.SSRDebugMode()));
@@ -471,7 +471,10 @@ export void RenderScreenSpaceReflections()
         effect->SetTexture(h.SSRResultTex2D, ssrTex);
         // The radius is in full size pixels, so the blur covers the same part of the screen.
         effect->SetFloat(h.fDenoiseRadius, half ? R.fSSRDenoiseRadius * 0.5f : R.fSSRDenoiseRadius);
-        effect->SetFloat(h.fDenoiseSSROnly, 1.0f);
+        // The fallback texture is no longer needed after resolve. Reuse its
+        // point sampler for SSR confidence even when hit distances are off.
+        if (rtOn) effect->SetTexture(h.SSRFallbackTex2D, R.SSRTraceTex[half]->mD3DTexture);
+        effect->SetFloat(h.fDenoiseSSROnly, rtOn ? 2.0f : 1.0f);
         pDevice->SetRenderTarget(0, denoisedSurf);
         effect->SetTechnique(h.techSSRDenoise);
         const HRESULT beginHr = effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
@@ -485,6 +488,7 @@ export void RenderScreenSpaceReflections()
         ProfilerMark(pDevice, kProfSSRDenoise, false);
         effect->EndPass();
         effect->End();
+        if (rtOn) effect->SetTexture(h.SSRFallbackTex2D, nullptr);
         SSRTrace::Line("ssr denoise: begin %08x pass %08x draw %08x passes %u", unsigned(beginHr), unsigned(passHr), unsigned(drawHr), passes);
         SSRTrace::Contents(pDevice, "denoise output", denoisedTex);
         R.bSSRDenoised = true;
