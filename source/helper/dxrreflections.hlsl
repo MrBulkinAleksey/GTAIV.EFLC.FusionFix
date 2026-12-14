@@ -3281,7 +3281,6 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
     const float2 coord = (projected - 0.5 - offset) * 0.5;
     float secondMoment = 0.0;
-    float support = 0.0;
     const int2 base = int2(floor(coord));
     const float2 f = frac(coord);
     float3 sum = 0.0;
@@ -3302,10 +3301,10 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         if (!all(isfinite(rgb))) continue;
         sum += rgb * k;
         secondMoment += dot(rgb,rgb) * k;
-        support += k*k;
         weight += k;
     }
-    const float keepGI = trust * smoothstep(0.25, 0.85, weight) * lerp(0.94, 0.46, smoothstep(1.5, 14.0, velocity));
+    const float confidence = trust * smoothstep(0.25, 0.85, weight);
+    const float keepGI = confidence * lerp(0.94, 0.46, smoothstep(1.5, 14.0, velocity));
     if (weight > 0.25 && isfinite(keepGI))
     {
         const float3 prior = sum / weight;
@@ -3314,15 +3313,18 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const bool subtractive = any(min(prior, sampleValue.rgb) < 0.0);
         float3 incident = sampleValue.rgb;
         float persistence = subtractive ? min(keepGI, 0.72) : keepGI;
-        if (!subtractive && support < 0.75 * weight * weight)
+        if (!subtractive)
         {
-            // Variation across validated previous taps estimates local contrast.
-            // Bound one-frame outliers only on well-supported, stable surfaces.
+            // A single reprojected tap can be a perfect match. Its variance is
+            // zero, so retain a small allowance for genuine illumination changes.
+            // Camera motion shortens persistence but must not disable rejection
+            // of a rare bright path or give it more energy in the accumulated GI.
             const float deviation = sqrt(max(0.0, secondMoment / weight - dot(prior,prior)));
-            const float ceiling = 0.18 + 4.0 * (RadiancePeak(prior) + deviation);
-            incident = lerp(incident, LimitRadiance(incident,ceiling), smoothstep(0.72,0.94,keepGI));
-            const float change = length(incident-prior) / (0.05 + length(prior) + deviation);
-            persistence *= 1.0 - 0.35 * smoothstep(0.4,1.3,change) * saturate(velocity/6.0);
+            const float peak = RadiancePeak(prior);
+            const float headroom = 0.18 + 3.0 * peak + 4.0 * deviation;
+            const float ceiling = peak + headroom * (0.06 / max(0.06, 1.0 - persistence));
+            const float3 bounded = LimitRadiance(incident, ceiling);
+            incident = lerp(incident, bounded, smoothstep(0.25, 0.85, confidence));
         }
         result.rgb = lerp(incident, prior, persistence);
     }
@@ -4661,7 +4663,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     float4 sum = 0.0;
     float total = 0.0;
-    float3 brightest = 0.0;
+    float3 brightest = 0.0, second = 0.0;
+    float secondWeight = 0.0;
     float brightWeight = 0.0, positiveWeight = 0.0, energy = 0.0, energy2 = 0.0;
     [unroll]
     for (int i = 0; i < 9; ++i)
@@ -4689,21 +4692,40 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
             positiveWeight += w;
             if (peak > RadiancePeak(brightest))
             {
+                second = brightest;
+                secondWeight = brightWeight;
                 brightest = sampleDelta.rgb;
                 brightWeight = w;
             }
+            else if (peak > RadiancePeak(second))
+            {
+                second = sampleDelta.rgb;
+                secondWeight = w;
+            }
         }
     }
-    // Leave-one-out variance keeps a single noisy GI cell from spreading to
-    // nine neighbours. Leave the AO channel and signed adjustments untouched.
-    const float others = positiveWeight - brightWeight;
-    if ((flags & FlagDiffuseGI) && others > max(0.6, 1.5 * brightWeight))
+    // At disocclusions there is no history. Two bright samples in the
+    // same footprint can inflate each other's variance. Exclude both only
+    // when the remaining taps still describe the receiving surface.
+    float others = positiveWeight - brightWeight;
+    if ((flags & (FlagDiffuseGI | FlagEmissive)) && others > max(0.6, brightWeight))
     {
         const float peak = RadiancePeak(brightest);
-        const float mean = (energy - brightWeight * peak) / others;
-        const float sigma = sqrt(max(0.0,(energy2 - brightWeight*peak*peak)/others - mean*mean));
+        energy -= brightWeight * peak;
+        energy2 -= brightWeight * peak * peak;
+        const bool pair = others - secondWeight > max(1.0, brightWeight + secondWeight);
+        if (pair)
+        {
+            const float nextPeak = RadiancePeak(second);
+            others -= secondWeight;
+            energy -= secondWeight * nextPeak;
+            energy2 -= secondWeight * nextPeak * nextPeak;
+        }
+        const float mean = max(0.0, energy / others);
+        const float sigma = sqrt(max(0.0, energy2 / others - mean * mean));
         const float limit = 0.12 + 2.0 * mean + 3.0 * sigma;
-        sum.rgb -= (brightest - LimitRadiance(brightest,limit)) * brightWeight;
+        sum.rgb -= (brightest - LimitRadiance(brightest, limit)) * brightWeight;
+        if (pair) sum.rgb -= (second - LimitRadiance(second, limit)) * secondWeight;
     }
     // A thin receiver can miss every half-resolution tap and still cast or receive a flash shadow.
     const float4 correction = total >= 0.05 ? sum / max(total, 0.05) : 0.0;
