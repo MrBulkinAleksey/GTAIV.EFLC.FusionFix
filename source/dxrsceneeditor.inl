@@ -98,18 +98,22 @@ void SceneEditor()
         keys[vk]=down;
         return edge;
     };
+    const bool cycleKey = pressed(VK_F1);
     const bool sceneKey = pressed(VK_F2);
     const bool editorKey = pressed(VK_F4);
-    if (!sceneKey && !editorKey && !editorActive.load()) return;
+    if (!sceneKey && !cycleKey && !editorKey && !editorActive.load()) return;
     DWORD process=0;
     GetWindowThreadProcessId(GetForegroundWindow(),&process);
     if (process!=GetCurrentProcessId()) return;
-    if ((sceneKey || editorKey) && (GetAsyncKeyState(VK_CONTROL)&0x8000) && (GetAsyncKeyState(VK_SHIFT)&0x8000))
+    if ((sceneKey || cycleKey || editorKey) && (GetAsyncKeyState(VK_CONTROL)&0x8000) && (GetAsyncKeyState(VK_SHIFT)&0x8000))
     {
-        if (sceneKey)
+        if (sceneKey || cycleKey)
         {
             auto& view = Upscaler::RayReflectionView;
-            view.store(view.load() == Protocol::SceneView ? 0u : Protocol::SceneView);
+            const auto current = view.load();
+            if (sceneKey) view.store(current >= Protocol::SceneView ? 0u : Protocol::SceneView);
+            else if (current < Protocol::SceneView) view.store(Protocol::SceneView + 1u);
+            else view.store(current == Protocol::LastSceneView ? Protocol::SceneView : current + 1u);
         }
         if (editorKey) editorActive.store(!editorActive.load());
     }

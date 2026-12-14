@@ -122,7 +122,7 @@ namespace DxrReflections
 
         bool ReflectionWritten() const { return wroteMotion || clearedReflection; }
         bool MotionReady() const { return wroteMotion; }
-        bool SceneViewActive() const { return drewScene; }
+        uint32_t ActiveSceneView() const { return drawnView; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
         bool Failed() const { return failed; }
 
@@ -162,7 +162,8 @@ namespace DxrReflections
             std::fill_n(waterProbeReady, FrameSlots, false);
             psoResolve.Reset();
             psoScene.Reset();
-            sceneViewFailed = drewScene = false;
+            sceneViewFailed = false;
+            drawnView = 0;
             lightingFailed = false;
             rootSig.Reset();
             srvUavHeap.Reset();
@@ -191,7 +192,8 @@ namespace DxrReflections
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
         {
-            wroteMotion = clearedReflection = drewScene = false;
+            wroteMotion = clearedReflection = false;
+            drawnView = 0;
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
                 return false;
             const auto* frame = scene.Frame();
@@ -234,7 +236,7 @@ namespace DxrReflections
                 }
                 // Keep the normal path alive until the optional primary-ray PSO is ready.
                 bool sceneView = false;
-                if (frame->Fx.Debug == Protocol::SceneView && !sceneViewFailed)
+                if (frame->Fx.Debug >= Protocol::SceneView && !sceneViewFailed)
                 {
                     try
                     {
@@ -300,7 +302,8 @@ namespace DxrReflections
                 }
                 const bool traceGlass = !sceneView && glass && psoGlass && glassHitDistance;
                 namespace F = Protocol::ReflectionFlags;
-                bool traceWater = !sceneView && water && frame->Water && !waterFailed && !lightingFailed;
+                bool traceWater = !sceneView && water && frame->Water && frame->Water != Protocol::WaterFlags::GuideOnly &&
+                    !waterFailed && !lightingFailed;
                 bool waterTiles = traceWater && workList && !waterTilesFailed;
                 if (waterTiles)
                 {
@@ -437,7 +440,7 @@ namespace DxrReflections
                     std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 else cb.tickers.LensReplayMask = frame->Tickers.LensReplayMask;
-                cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
+                cb.waterFlags = ((lighting && traceWater) || (sceneView && water)) ? frame->Water : 0u;
                 float travel = 0, alignment = 0;
                 for (int k = 0; k < 3; ++k)
                 {
@@ -478,7 +481,7 @@ namespace DxrReflections
                 if (sceneView)
                 {
                     cb.flags &= ~(F::Profile | F::HistoryValid);
-                    cb.flags |= frame->Flags & F::Emissive;
+                    if (frame->Fx.Debug == Protocol::SceneView) cb.flags |= frame->Flags & F::Emissive;
                 }
                 // Keep individual optional passes independent on low-memory devices.
                 auto prepare = [&](uint32_t flag, auto create)
@@ -605,9 +608,10 @@ namespace DxrReflections
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
-                if (cb.waterFlags)
+                const bool simulateWaves = cb.waterFlags && (!sceneView || frame->Fx.Debug == Protocol::SceneView);
+                if (simulateWaves)
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
-                        !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
+                        sceneView ? resetCache : !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
@@ -756,10 +760,11 @@ namespace DxrReflections
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
-                // Scene view selects a pipeline, not a reflection material override.
-                if (frame->Fx.Debug == Protocol::SceneView)
+                // Lit camera rays use ordinary emission. Keep reflection
+                // overrides off while the optional scene pipeline is pending.
+                if (frame->Fx.Debug == Protocol::SceneView || (!sceneView && frame->Fx.Debug >= Protocol::SceneView))
                     std::memset(effects + offsetof(Protocol::Effects, Debug), 0, sizeof(frame->Fx.Debug));
-                if (cb.waterFlags)
+                if (simulateWaves)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
                 EmissionHistory changes{};
@@ -841,7 +846,7 @@ namespace DxrReflections
                     lastGi = false;
                     lastWater = 0;
                     sceneEpoch = frame->SceneEpoch;
-                    drewScene = true;
+                    drawnView = frame->Fx.Debug;
                     return glass != nullptr;
                 }
 
@@ -1083,7 +1088,8 @@ namespace DxrReflections
         float pressure = 0, target = 0;
         bool lastPressure = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve, psoScene;
-        bool sceneViewFailed = false, drewScene = false;
+        bool sceneViewFailed = false;
+        uint32_t drawnView = 0;
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;

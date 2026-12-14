@@ -338,10 +338,13 @@ public:
         static auto shadow = FusionFixSettings.GetRef("PREF_RT_WATER_SHADOW");
         static auto refraction = FusionFixSettings.GetRef("PREF_RT_WATER_REFRACT");
         static auto caustics = FusionFixSettings.GetRef("PREF_RT_CAUSTICS");
-        return (reflection && reflection->get() ? W::Reflection : 0u) |
+        const uint32_t flags = (reflection && reflection->get() ? W::Reflection : 0u) |
                (shadow && shadow->get() ? W::Shadow : 0u) |
                (refraction && refraction->get() ? W::Refraction : 0u) |
                (caustics && caustics->get() ? W::Caustics : 0u);
+        if (!flags && Upscaler::RayReflectionView.load() >= RayTracingSceneProtocol::SceneView && RTReflectionsEnabled())
+            return W::GuideOnly;
+        return flags;
     }
     D3DSURFACE_DESC WaterMaskDesc = {};
     bool bWaterMaskCaptured = false;

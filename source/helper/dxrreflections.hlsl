@@ -414,6 +414,8 @@ struct HitInfo
     bool staticBuilding;
     bool foliage;
     bool textured;
+    uint diffuseSlot;
+    uint meshKey;
     uint family;
     uint vehicleOwner;
     float4 motion;
@@ -1194,6 +1196,10 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     // Restrict material overrides to known shader families. Keep the texture
     // response within each family, including the coarse fallback without maps.
     info.textured = diffuseSlot != 0u;
+    info.diffuseSlot = diffuseSlot;
+    // The triangle offset identifies the resident BLAS even on emissive
+    // materials, where meta.w holds a multiplier instead of the mesh hash.
+    info.meshKey = meta.x;
     info.family = stamp.w & 0x00ffffffu;
     info.foliage = (stamp.w & (1024u | 65536u)) != 0u;
     if (info.foliage)
@@ -3245,8 +3251,49 @@ RWTexture2D<float4> lightingSurface : register(u14);
 RWTexture2D<float4> previousSurface : register(u15);
 static const uint FlagLightingHistory = 1u << 27;
 
-// Inspect the resident TLAS from the camera. Never borrow raster colour,
-// depth, reflection history or environment maps to hide missing geometry.
+float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 ripple);
+float3 SceneWaterTransmission(float3 pos, float3 view, float3 n);
+
+float3 SceneDiagnostic(uint2 pixel, HitInfo hit, bool solid, bool water, float2 waveXY)
+{
+    if (debugView == 9u)
+    {
+        // Compare distances along the same jittered ray. The opaque depth
+        // buffer excludes water, so do not mark the bed as a missing surface.
+        if (water) return float3(0.0,0.35,0.8);
+        bool valid;
+        const float3 raster = RelativeWorldAt(int2(pixel), valid);
+        if (!valid) return solid ? float3(0.0,0.9,0.65) : 0.0;
+        if (!solid) return float3(1,0,0);
+        const float reference = length(raster);
+        const float tolerance = max(0.05, 0.005 * reference);
+        if (hit.t > reference + tolerance) return float3(1,0.32,0);
+        if (hit.t < reference - tolerance) return float3(0.0,0.9,0.65);
+        return (0.04 + 0.18 * abs(hit.worldNormal.z)).xxx;
+    }
+    if (water)
+    {
+        if (debugView == 11u)
+            return 0.5 + 0.5 * float3(waveXY, sqrt(saturate(1.0 - dot(waveXY,waveXY))));
+        return float3(0.0,0.35,0.8);
+    }
+    if (!solid) return 0.0;
+    if (debugView == 10u) return hit.albedo;
+    if (debugView == 11u) return 0.5 + 0.5 * hit.worldNormal;
+    if (debugView == 12u) return float3(hit.roughness, saturate(hit.specular * 4.0), hit.dynamic ? 1.0 : 0.0);
+    if (debugView == 13u)
+    {
+        const uint key = Hash(hit.meshKey + 1u);
+        return 0.08 + 0.92 * float3(key & 255u, (key >> 8u) & 255u, (key >> 16u) & 255u) / 255.0;
+    }
+    if (!hit.diffuseSlot) return float3(1,0,0.6);
+    const uint2 size = texturePool.Load2((hit.diffuseSlot - 1u) * 16u + 4u);
+    if (!all(size)) return float3(1,0,0);
+    return max(size.x,size.y) <= 64u ? float3(1,0.5,0) : float3(0.08,0.7,0.2);
+}
+
+// Inspect the resident TLAS from the camera. Use the water guide only
+// for surface placement and waves. No raster colour or SSR fill.
 [numthreads(8, 8, 1)]
 void TraceScene(uint3 id : SV_DispatchThreadID)
 {
@@ -3264,8 +3311,41 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     ray.Direction = nearPoint / ray.TMin;
     ray.TMax = max(ray.TMin + 1.0, farClip * ray.TMin / max(nearClip, 1e-5));
 
+    float4 guide = 0.0;
+    if (waterFlags) guide = waterGuide[id.xy];
+    const float waterT = guide.z / max(1e-6, dot(worldToClip[3].xyz, ray.Direction));
+    const bool covered = waterT > ray.TMin && waterT < ray.TMax && all(isfinite(guide));
+    // Test only for foreground geometry. The refracted ray samples the bed.
+    if (covered) ray.TMax = waterT;
     HitInfo hit;
-    const bool solid = TraceMaterial(ray, RAY_FLAG_NONE, false, hit);
+    bool solid = TraceMaterial(ray, RAY_FLAG_NONE, false, hit);
+    const bool water = covered && !solid;
+    if (debugView >= 9u)
+    {
+        litComposite[id.xy] = float4(SceneDiagnostic(id.xy, hit, solid, water, guide.xy), 1.0);
+        return;
+    }
+    float3 underwater = 0.0;
+    float fresnel = 1.0;
+    float3 cameraGlass = 1.0;
+    if (water)
+    {
+        const float3 position = ray.Origin + ray.Direction * waterT;
+        float2 wake, ripple;
+        float3 n = SurfaceWaveNormal(guide.xy, position, wake, ripple);
+        const float3 view = ray.Direction;
+        if (dot(view, n) >= 0.0 || reflect(view,n).z <= 0.0) n = float3(0,0,1);
+        fresnel = 0.0204 + 0.9796 * pow(1.0 - saturate(dot(-view,n)), 5.0);
+        cameraGlass = PaneTransmission(ray, waterT, 8u | StorefrontMask);
+        if (fresnel < 0.999) underwater = SceneWaterTransmission(position, view, n);
+        // Reuse the primary shading path for the reflected scene, including
+        // sky misses, active lenses, transparent panes and local lights.
+        ray.Origin = position + float3(0,0,0.045);
+        ray.Direction = reflect(view,n);
+        ray.TMin = 0.05;
+        ray.TMax = maxRayDistance;
+        solid = TraceMaterial(ray, RAY_FLAG_NONE, false, hit);
+    }
     const float distanceToSurface = solid ? hit.t : ray.TMax;
     float3 colour = SkyRadiance(ray.Direction);
     if (solid)
@@ -3286,6 +3366,7 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
         if (t < distanceToSurface) transmission = PaneTransmission(ray, t, glassMask);
         colour += emission.rgb * transmission;
     }
+    if (water) colour = cameraGlass * lerp(underwater, colour, fresnel);
     litComposite[id.xy] = float4(all(isfinite(colour)) ? clamp(colour, 0.0, 65504.0) : 0.0, 1.0);
 }
 
@@ -4321,6 +4402,42 @@ float3 WaveNormal(float2 xy)
     return float3(xy, sqrt(saturate(1.0 - dot(xy,xy))));
 }
 
+float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 ripple)
+{
+    nearWake = WakeSlope(pos,false);
+    ripple = RippleSlope(pos) + nearWake + 0.42 * WakeSlope(pos,true);
+    // Integer cycles per 1000 seconds keep phase continuous across the clock wrap.
+    const float2 across = float2(-waterWind.y,waterWind.x);
+    const float2 oblique = 0.8*waterWind.xy + 0.6*across;
+    const float2 windSlope = waterWind.z * (
+        0.008 * waterWind.xy * cos(dot(pos.xy,waterWind.xy)*1.12 - waterTime*(528.0*0.0062831853)) +
+        0.005 * oblique * cos(dot(pos.xy,oblique)*2.65 - waterTime*(812.0*0.0062831853)));
+    return normalize(WaveNormal(xy) + float3(ripple + windSlope,0.0));
+}
+
+static const float3 WaterExtinction = float3(0.55,0.26,0.18);
+
+float3 SceneWaterTransmission(float3 pos, float3 view, float3 n)
+{
+    RayDesc ray;
+    ray.Origin = pos - float3(0,0,0.035);
+    ray.Direction = refract(view,n,0.7502);
+    ray.TMin = 0.03;
+    ray.TMax = 24.0;
+    // A missing bed or a long path converges to deep water, never the sky.
+    float3 light = ambientColor * ambientScale;
+    const float nl = saturate(dot(n,sunDirection));
+    if (sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0 &&
+        !TraceShadowAny(pos + float3(0,0,0.045),sunDirection,min(maxRayDistance,120.0),true))
+        light += sunColor * sunIntensity * nl;
+    const float3 deep = light * float3(0.012,0.055,0.065);
+    if (ray.Direction.z >= -0.02) return deep;
+    HitInfo bottom;
+    if (!TraceMaterial(ray,RAY_FLAG_NONE,false,bottom)) return deep;
+    const float3 bed = RebuiltLight(bottom,ray.Origin + ray.Direction * bottom.t,-ray.Direction,false);
+    return lerp(deep, bed, exp(-bottom.t * WaterExtinction));
+}
+
 float3 WaterRelative(uint2 pixel, float depth)
 {
     bool valid;
@@ -4503,16 +4620,8 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     if (dist < 0.05 || dist >= reach) return;
     const float3 pos = EyePosition() + relativePos;
     const float3 view = relativePos / dist;
-    const float2 nearWake = WakeSlope(pos,false);
-    const float2 ripple = RippleSlope(pos) + nearWake + 0.42 * WakeSlope(pos,true);
-    // Two gravity waves travel with the cloud wind. Integer cycles per
-    // 1000 seconds keep phase continuous across the water clock wrap.
-    const float2 across = float2(-waterWind.y,waterWind.x);
-    const float2 oblique = 0.8*waterWind.xy + 0.6*across;
-    const float2 windSlope = waterWind.z * (
-        0.008 * waterWind.xy * cos(dot(pos.xy,waterWind.xy)*1.12 - waterTime*(528.0*0.0062831853)) +
-        0.005 * oblique * cos(dot(pos.xy,oblique)*2.65 - waterTime*(812.0*0.0062831853)));
-    const float3 n = normalize(WaveNormal(g.xy) + float3(ripple + windSlope,0.0));
+    float2 nearWake, ripple;
+    const float3 n = SurfaceWaveNormal(g.xy, pos, nearWake, ripple);
     const float cosine = saturate(dot(-view,n));
     if (cosine <= 0.0) return;
     CountEvent(11);
@@ -4598,7 +4707,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             CountEvent(15);
             kind |= 4u;
             moving = moving || bottom.dynamic;
-            const float3 transmission = exp(-bottom.t * float3(0.55,0.26,0.18)) *
+            const float3 transmission = exp(-bottom.t * WaterExtinction) *
                 ((1.0 - fresnel) * (1.0 - smoothstep(25.0,45.0,dist)));
             if (refracting)
             {

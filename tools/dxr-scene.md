@@ -10,7 +10,24 @@ Alternatively, run `python3 tools/dxr_editor.py view scene` with the debug serve
 
 One primary ray per render pixel traces the geometry currently in the acceleration structure. The shader uses captured materials, sun and local lighting, shadow rays, emissive surfaces, sprites and glass transmission. Missing geometry shows the sky or objects behind it. The scene radius, streaming budget and available LODs affect coverage.
 
-This view replaces the HDR colour before upscaling. The game still runs its raster passes and supplies depth and motion for temporal reconstruction. The view skips the usual reflection, water and screen lighting passes in the helper. It has no recursive reflections or multi-bounce GI. Expect higher GPU cost and possible noise. Use native resolution to inspect edges where raster depth and traced geometry disagree.
+This view replaces the HDR colour before upscaling. The game still runs its raster passes and supplies depth and motion for temporal reconstruction. The helper skips its usual reflection and screen lighting passes. It has no recursive reflections or multi-bounce GI. Expect higher GPU cost and possible noise. Use native resolution to inspect edges where raster depth and traced geometry disagree.
+
+Visible water uses the current camera's water mask, depth and waves. The lit view traces the reflected scene and the refracted bed, blends them with Fresnel and attenuates the bed with distance. There is no SSR colour fill. Water outside the guide is absent, including water seen only in another reflection. The first switch may reconfigure shared textures if RT water was off.
+
+### Full-frame diagnostics
+
+Press **Ctrl+Shift+F1** to start with depth comparison or advance through the table. After texture coverage the cycle returns to the lit scene. **Ctrl+Shift+F2** exits any full-frame view. The command column gives the argument to `python3 tools/dxr_editor.py view`.
+
+| Mode | Command | Display |
+| --- | --- | --- |
+| 9 | `depth` | Red for a raster surface with no opaque DXR hit, orange for a farther DXR hit, turquoise for a nearer or DXR-only hit, grey for agreement and black for empty space |
+| 10 | `scene-albedo` | Shaded material base colour before lighting |
+| 11 | `scene-normals` | World-space shading normals mapped to RGB, including the guide normals on water |
+| 12 | `scene-surface` | Red for roughness, green for four times F0 and blue for dynamic geometry |
+| 13 | `meshes` | One colour per resident triangle buffer offset. Instances share a colour and a reload can change it |
+| 14 | `scene-textures` | Magenta for no diffuse slot, red for an empty slot, amber for a loaded texture up to 64 pixels on its longest side and green for larger textures |
+
+Depth comparison allows 5 cm or 0.5% of the camera distance, whichever is larger. Blue marks visible water in all diagnostics except normals. Compare depth with the mesh and texture views before concluding that a model is missing. LOD transitions, alpha cutouts, material differences and the DXR collection radius can also produce mismatches.
 
 ## Intact fragment props
 
