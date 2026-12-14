@@ -108,6 +108,11 @@ public:
         static Event<> GameProcessEvent;
         return GameProcessEvent;
     }
+    static Event<>& onAfterGameProcessEvent()
+    {
+        static Event<> AfterGameProcessEvent;
+        return AfterGameProcessEvent;
+    }
     static Event<>& onMenuDrawingEvent()
     {
         static Event<> MenuDrawingEvent;

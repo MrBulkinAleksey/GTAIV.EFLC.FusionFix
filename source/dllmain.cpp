@@ -11,6 +11,7 @@ std::vector<std::future<void>> initializationFutures;
 injector::hook_back<void(*)()> hbCGameProcess;
 void CGameProcessHook()
 {
+    bool processing = false;
     if (CTimer::ms_bUserPause && CTimer::ms_bScriptPause)
     {
         if (!*CTimer::ms_bUserPause && !*CTimer::ms_bScriptPause)
@@ -23,6 +24,7 @@ void CGameProcessHook()
                 FusionFix::onGameInitEvent().executeAll();
             });
 
+            processing = true;
             FusionFix::onGameProcessEvent().executeAll();
         }
 
@@ -40,7 +42,9 @@ void CGameProcessHook()
             FusionFix::onMenuDrawingEvent().executeAll();
     }
 
-    return hbCGameProcess.fun();
+    hbCGameProcess.fun();
+    if (processing && !*CTimer::ms_bUserPause && !*CTimer::ms_bScriptPause)
+        FusionFix::onAfterGameProcessEvent().executeAll();
 }
 
 void Init()

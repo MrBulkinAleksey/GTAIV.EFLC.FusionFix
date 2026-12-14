@@ -1705,7 +1705,7 @@ float3 EditedLight(float3 pos, float3 n, inout uint seed)
     return result;
 }
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront)
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -1740,7 +1740,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     uint best[2] = { 0xffffffffu, 0xffffffffu };
     float bestScore[2] = { 0.0, 0.0 };
     float bestAtten[2] = { 0.0, 0.0 };
-    uint state = Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
+    // TraceScene has no reflection history. Keep its emitter samples stable
+    // even as subpixel jitter changes the low bits of the hit coordinates.
+    uint state = primary ? 0x9e3779b9u :
+        Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
     float reservoirTotal = 0.0;
     float chosenScore = 0.0;
     float chosenAtten = 0.0;
@@ -1814,10 +1817,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         }
         if (idx != 0xffffffffu && score > 0.0)
         {
-            // Glass has no radiance accumulation. Sum the remaining diffuse light without frame noise.
-            if (storefront)
+            // Sum the displaced light once. Only accumulated reflection rays
+            // can average out a stochastic choice of one secondary light.
+            if (primary || storefront)
             {
-                diffuse += albedo * lights[idx].color * aVal;
+                const float3 rad = lights[idx].color * aVal;
+                diffuse += albedo * rad;
+                if (primary)
+                    highlight += rad * GgxHighlight(normal, viewDir, lights[idx].position - worldPos, f0, hitRoughness);
                 continue;
             }
             reservoirTotal += score;
@@ -1832,18 +1839,22 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 
 #ifndef DXR_COMPACT_TRACE
-    // Shadow only the single brightest local light (when close enough to matter); add secondary/RIS lights unshadowed.
-    if (best[0] != 0xffffffffu && bestScore[0] > 0.002)
+    // A headlight pair can exchange rank under subpixel jitter. Give both
+    // members the same visibility test in TraceScene, and keep the original
+    // single-shadow budget on secondary reflection rays.
+    [unroll]
+    for (uint rank = 0; rank < 2; ++rank)
     {
-        const LocalLight light = lights[best[0]];
+        if (best[rank] == 0xffffffffu || bestScore[rank] <= 0.002) continue;
+        const LocalLight light = lights[best[rank]];
         const float3 toLight = light.position - worldPos;
-        const float dist = length(toLight);
-        const bool shadowed = hit.t < 50.0 &&
-            TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35), storefront);
-        if (!shadowed)
+        float3 rad = light.color * bestAtten[rank];
+        if ((primary || rank == 0u) && hit.t < 50.0)
         {
-            float3 rad = light.color * bestAtten[0];
-            if (hit.t < 35.0 && budgetPressure < 0.5 && dist > 0.4)
+            const float dist = length(toLight);
+            if (TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35), storefront))
+                continue;
+            if (hit.t < 35.0 && (primary || budgetPressure < 0.5) && dist > 0.4)
             {
                 RayDesc segment;
                 segment.Origin = worldPos + normal * 0.05;
@@ -1852,15 +1863,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 segment.TMax = dist - 0.35;
                 rad *= PaneTransmission(segment,segment.TMax);
             }
-            diffuse += albedo * rad;
-            highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
         }
-    }
-    if (best[1] != 0xffffffffu && bestScore[1] > 0.002)
-    {
-        const LocalLight light = lights[best[1]];
-        const float3 toLight = light.position - worldPos;
-        const float3 rad = light.color * bestAtten[1];
         diffuse += albedo * rad;
         highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
     }
@@ -1883,7 +1886,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 
     if (areaCount && (flags & FlagEmissive))
     {
-        uint areaSeed = Hash(asuint(worldPos.x) ^ asuint(worldPos.y) ^ frame);
+        uint areaSeed = primary ? 0x85ebca6bu : Hash(asuint(worldPos.x) ^ asuint(worldPos.y) ^ frame);
         diffuse += albedo * EditedLight(worldPos + normal*0.04, normal, areaSeed);
     }
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
@@ -3369,7 +3372,7 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     {
         const float3 position = ray.Origin + ray.Direction * hit.t;
         if (!ShadeTicker(hit, position, -ray.Direction, colour))
-            colour = RebuiltLight(hit, position, -ray.Direction, false);
+            colour = RebuiltLight(hit, position, -ray.Direction, false, true);
     }
     float t;
     uint tag;

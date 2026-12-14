@@ -252,7 +252,6 @@ namespace
     std::vector<Protocol::Light> drawnLights;
     // The game thread snapshots the pre-cull list while building its draw commands.
     std::mutex lightMutex;
-    std::vector<rage::CLightSource> submittedLights;
     std::array<Vector,16> fireSamples{};
     unsigned fireCount=0;
     float blastEvents[8][4]{};
@@ -305,7 +304,46 @@ namespace
         float positions[128][3];
         unsigned count;
     };
-    EmergencyLights submittedFlashes{};
+    // The draw-list allocator owns raw commands. Keep owning objects in a bounded
+    // queue so a discarded list cannot leak a snapshot or bind another list's lights.
+    struct SceneSubmission
+    {
+        uint64_t serial = 0;
+        std::shared_ptr<const Snapshot> snapshot;
+        std::vector<rage::CLightSource> lights;
+        EmergencyLights flashes{};
+        uint32_t signals = 0;
+    };
+    std::array<SceneSubmission, 4> pendingScenes;
+    SceneSubmission renderedScene;
+    uint32_t renderedFrame = 0;
+    uint64_t matchedFrames = 0, unmatchedFrames = 0;
+
+    bool HasSubmission(uint32_t frame)
+    {
+        return renderedScene.serial && renderedFrame == frame;
+    }
+
+    class BindSceneDC final : public CBaseDC
+    {
+    public:
+        uint64_t serial;
+        explicit BindSceneDC(uint64_t id) : serial(id) {}
+        int32_t GetSize() override { return sizeof(BindSceneDC); }
+        void DrawCommand() override
+        {
+            std::shared_ptr<const Snapshot> retired;
+            {
+                std::lock_guard lock(lightMutex);
+                auto& slot = pendingScenes[serial % pendingScenes.size()];
+                if (slot.serial != serial) return;
+                retired = std::move(renderedScene.snapshot);
+                std::swap(renderedScene, slot);
+                renderedFrame = FrameHistory::Frame();
+                slot.serial = 0;
+            }
+        }
+    };
     float lastCameraPos[3]{};
     std::atomic<float> capturedNightEmission{-1.0f};
     std::atomic<uint64_t> capturedNightAt{0};
@@ -2900,17 +2938,27 @@ namespace
             return;
         const auto address = Read<uintptr_t>(base + allocation::LightArrayPointerRva);
         const auto count = Read<uint32_t>(base + allocation::LightCountRva);
-        std::lock_guard lock(lightMutex);
-        // Snapshot the emitters with the game light list before the next simulation frame.
-        submittedFlashes.count = CopyEmergencyLightPositions(submittedFlashes.positions, std::size(submittedFlashes.positions));
-        submittedLights.resize(address > 0x10000 && count <= 4096 ? count : 0);
-        if (!submittedLights.empty() && !Copy(submittedLights.data(), address, count * sizeof(rage::CLightSource)))
-            submittedLights.clear();
-        constexpr auto fire = rage::LF_TRAFFIC | rage::LF_MAP;
-        fireCount=0;
-        for (const auto& source:submittedLights)
-            if ((source.mFlags & fire)==fire && !(source.mFlags & rage::LF_VEHICLE) && fireCount<fireSamples.size())
-                fireSamples[fireCount++]={source.mPosition.x,source.mPosition.y,source.mPosition.z};
+        static uint64_t nextSerial = 0;
+        const auto serial = ++nextSerial;
+        auto* command = new BindSceneDC(serial);
+        if (!command) return;
+        {
+            std::lock_guard lock(lightMutex);
+            auto& slot = pendingScenes[serial % pendingScenes.size()];
+            slot.serial = serial;
+            slot.snapshot = published.load();
+            slot.signals = SignalRows();
+            slot.flashes.count = CopyEmergencyLightPositions(slot.flashes.positions, std::size(slot.flashes.positions));
+            slot.lights.resize(address > 0x10000 && count <= 4096 ? count : 0);
+            if (!slot.lights.empty() && !Copy(slot.lights.data(), address, count * sizeof(rage::CLightSource)))
+                slot.lights.clear();
+            constexpr auto fire = rage::LF_TRAFFIC | rage::LF_MAP;
+            fireCount=0;
+            for (const auto& source:slot.lights)
+                if ((source.mFlags & fire)==fire && !(source.mFlags & rage::LF_VEHICLE) && fireCount<fireSamples.size())
+                    fireSamples[fireCount++]={source.mPosition.x,source.mPosition.y,source.mPosition.z};
+        }
+        command->Append();
     }
 
     // A single material can span a row of unrelated shops. Recover each upright
@@ -3460,15 +3508,11 @@ namespace
         const size_t drawn = drawnLights.size();
         static std::vector<Protocol::Light> lights;
         lights.assign(drawnLights.begin(), drawnLights.end());
-        EmergencyLights flashes;
-        static std::vector<rage::CLightSource> submitted;
-        {
-            std::lock_guard lock(lightMutex);
-            submitted.clear();
-            submitted.swap(submittedLights);
-            flashes = submittedFlashes;
-        }
-        const unsigned flashCount = flashes.count;
+        static const std::vector<rage::CLightSource> empty;
+        const bool matched = HasSubmission(out.FrameIndex);
+        const auto& submitted = matched ? renderedScene.lights : empty;
+        const auto& flashes = renderedScene.flashes;
+        const unsigned flashCount = matched ? flashes.count : 0;
         const auto isFlash = [&](const Protocol::Light& light)
         {
             namespace F = Protocol::LightFlags;
@@ -3541,8 +3585,9 @@ namespace
         static uint64_t nextLightLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLightLog)
         {
-            FusionLog::Write("RayTracing", "Lights", "drawn %zu, submitted %zu, merged %zu, sent %u, emergency %u of %u positions\n",
-                drawn, submitted.size(), lights.size(), out.LightCount, emergency, flashCount);
+            FusionLog::Write("RayTracing", "Lights", "drawn %zu, submitted %zu, merged %zu, sent %u, emergency %u of %u positions, camera %u list %u matched %llu fallback %llu\n",
+                drawn, submitted.size(), lights.size(), out.LightCount, emergency, flashCount,
+                out.FrameIndex, renderedFrame, matchedFrames, unmatchedFrames);
             nextLightLog = GetTickCount64() + 3000;
         }
         if (lights.size() <= Protocol::MaxLights)
@@ -3596,8 +3641,7 @@ namespace
         cachedBytes = 0;
         {
             std::lock_guard lock(lightMutex);
-            submittedLights.clear();
-            submittedFlashes.count = 0;
+            fireCount = 0;
         }
         {
             std::lock_guard lock(priorityCameraMutex);
@@ -5035,7 +5079,7 @@ namespace
         }
         out.Fx.Rain[3] = rain;
         lastTime = time;
-        out.SignalRows = SignalRows();
+        out.SignalRows = HasSubmission(out.FrameIndex) ? renderedScene.signals : SignalRows();
         if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
             out.Tickers = tickers.data;
         out.Tickers.LensReplayMask = (RenderSkip::lensReplays ? 1u : 0u) | (RenderSkip::signalReplays ? 2u : 0u) |
@@ -5164,6 +5208,8 @@ namespace
     {
         if (!sceneActive)
         {
+            renderedScene.snapshot.reset();
+            renderedScene.serial = 0;
             reflectionsEnabled.store(false);
             helperReady.store(false);
             helperUnavailable.store(false);
@@ -5210,7 +5256,10 @@ namespace
         }
         helperReady.store(shared.Result == Protocol::Status::Ready);
 
-        auto snapshot = published.load();
+        const bool matched = HasSubmission(currentFrame.FrameIndex) && renderedScene.snapshot;
+        if (matched) ++matchedFrames;
+        else ++unmatchedFrames;
+        auto snapshot = matched ? renderedScene.snapshot : published.load();
         const uint32_t epoch = snapshot ? snapshot->sceneEpoch : 0;
         const bool sceneChanged = epoch != link.sceneEpoch;
         if (sceneChanged)
@@ -5660,7 +5709,8 @@ namespace
                 };
                 CRenderPhaseDeferredLighting_LightsToScreen::OnAfterBuildRenderList() += CaptureSubmittedLights;
 
-                FusionFix::onGameProcessEvent() += []()
+                // Sample moving entities after physics and before the game builds the draw list.
+                FusionFix::onAfterGameProcessEvent() += []()
                 {
                     static uintptr_t lastPlayer = 0;
                     static uint32_t lastGameTime = 0;
@@ -5865,6 +5915,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("siren quads {} transition meshes {} distant cars {} cinematic lights {} ",sirenCount,fades,farCars,cinematic) +
+        std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
         "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,

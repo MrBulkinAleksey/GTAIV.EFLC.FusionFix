@@ -102,6 +102,10 @@ These settings affect DXR shading on non-emissive surfaces outside storefronts. 
 
 ## Checks for a packaged build
 
+For camera and vehicle timing, use a chase camera at steady speed, then brake and turn. Compare the body and wheel positions in the depth and mesh views with the lit view. The scene inspector reports cumulative `scene sync matched` and `fallback` counts. A match means the camera used the geometry and lights attached to its render list. After startup, look for a rising fallback count during motion. With `RayTracingSceneLog` enabled, the Lights log also prints the camera and draw-list frame numbers.
+
+At night, hold the camera still near two headlights and a traffic signal. Check for fluctuations between actual lamp transitions. The lit scene view sums secondary lights directly and tests visibility for the two brightest local lights. The reflection path keeps its original sampling budget.
+
 1. Walk and drive across a building switch distance. Compare a storefront reflection with the native view. Inspect transition counts and watch for missing siblings under streaming pressure.
 2. Check distant traffic by day and night. Native records supply poses, colour and coverage for a shared low-poly shell. Distant lamps are approximations. Check for light leaking through unloaded buildings.
 3. Pick one source and one model, change them, save each, reload and verify persistence. Check an overnight interval and replay a named cutscene twice.
