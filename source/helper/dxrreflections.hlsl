@@ -2324,6 +2324,19 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     return true;
 }
 
+// Receiver roughness is in [0.04, 0.95]. Negative values denote motion.
+// Reserve the next negative interval for emission without rigid motion so
+// reconstructed samples carry the same history rejection as their sources.
+float PackGuideRoughness(float rough, bool moving, bool animated)
+{
+    return animated ? -1.0 - rough : moving ? -rough : rough;
+}
+
+float GuideRoughness(float w)
+{
+    return frac(abs(w));
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -2469,6 +2482,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
     float hitDist = -1.0;
     bool movingHit = false;
+    bool dynamicEmission = false;
     float3 radiance = 0.0;
 
     if (dot(reflDir, shading) > 0.0)
@@ -2530,13 +2544,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
             radiance = 0.0;
         }
         float emissionDistance;
-        bool dynamicEmission;
         const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
         if (dynamicEmission)
         {
             movingHit = true;
-            // W=0 disables rigid motion. Mark animated emission in unused X.
-            reflectionMotion[id.xy] = float4(1, 0, 0, 0);
+            reflectionMotion[id.xy] = 0.0;
         }
         if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {
@@ -2563,7 +2575,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     }
 
     outputReflection[id.xy] = float4(radiance, viewDepth);
-    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, movingHit ? -rough : rough);
+    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, PackGuideRoughness(rough, movingHit, dynamicEmission));
 }
 
 void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
@@ -2578,7 +2590,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
     float3 sum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0;
     float2 normal = 0.0;
-    bool dynamicTap = false;
+    bool dynamicTap = false, transientTap = false;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -2588,12 +2600,13 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
         if (reflectionMotion[tap].w < 0.0) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
-        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(abs(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
+        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(GuideRoughness(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
         if (total == 0.0) normal = guide.xy;
         total += 1.0;
         if (guide.z > 0.0)
         {
             dynamicTap = dynamicTap || guide.w < 0.0;
+            transientTap = transientTap || guide.w < -1.0;
             sum += value.rgb;
             hitSum += guide.z;
             hitWeight += 1.0;
@@ -2602,7 +2615,8 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
     outputReflection[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
-    reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0, dynamicTap ? -rough : rough);
+    reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0,
+        PackGuideRoughness(rough, dynamicTap, hit && transientTap));
 }
 
 [numthreads(8, 8, 1)]
@@ -2636,7 +2650,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     float3 sum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0, best = 0.0;
     float2 normal = 0.0;
-    bool dynamicTap = false;
+    bool dynamicTap = false, transientTap = false;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -2648,7 +2662,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         if (reflectionMotion[tap].w < 0.0) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
-        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(abs(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
+        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(GuideRoughness(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
         total += weight;
         if (weight > best)
         {
@@ -2658,6 +2672,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         if (guide.z > 0.0)
         {
             dynamicTap = dynamicTap || guide.w < 0.0;
+            transientTap = transientTap || guide.w < -1.0;
             sum += value.rgb * weight;
             hitSum += guide.z * weight;
             hitWeight += weight;
@@ -2666,7 +2681,8 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
     outputReflection[id.xy] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
-    reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1.0, dynamicTap ? -rough : rough);
+    reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1.0,
+        PackGuideRoughness(rough, dynamicTap, hit && transientTap));
 }
 
 [numthreads(8, 8, 1)]
@@ -2677,8 +2693,9 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     const uint2 coord = id.xy;
     const float4 current = outputReflection[coord];
     float4 guide = reflectionGuide[coord];
+    const bool transientHit = guide.w < -1.0;
     const bool movingHit = guide.w < 0.0;
-    guide.w = abs(guide.w);
+    guide.w = GuideRoughness(guide.w);
 
     float4 color = 0.0;
     float4 geometry = 0.0;
@@ -2698,7 +2715,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         float4 objectMotion = reflectionMotion[coord];
         const bool interpolated = objectMotion.w < 0.0;
         // Fill never writes the motion UAV. Follow a matching traced neighbour for checkerboard car hits.
-        if (movingHit && virtualImage && objectMotion.w == -1.0)
+        if (movingHit && !transientHit && virtualImage && objectMotion.w == -1.0)
         {
             float best = max(0.1, guide.z * 0.04);
             [unroll]
@@ -2718,7 +2735,6 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         }
         // Emissive overlays have no rigid correspondence. Keep their current
         // depth for filtering, but never reproject a lit pixel onto a dark body.
-        const bool transientHit = movingHit && objectMotion.w == 0.0 && objectMotion.x == 1.0;
         if (transientHit) geometry.w = TransientEmission;
         const float3 mirrored = objectMotion.w > 0.0 ? reflect(objectMotion.xyz, UnpackOctNormal(guide.xy)) : 0.0;
         const float3 followed = virtualImage ? relativePos + normalize(relativePos) * guide.z + mirrored : relativePos;
@@ -2805,7 +2821,7 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 const float4 val = outputReflection[tap];
                 if (val.a <= 0.0 || abs(val.a - current.a) > tolerance || !all(isfinite(val))) continue;
                 const float4 nearby = reflectionGuide[tap];
-                if ((nearby.w < 0.0) != movingHit || abs(abs(nearby.w) - guide.w) > 0.12 ||
+                if ((nearby.w < 0.0) != movingHit || abs(GuideRoughness(nearby.w) - guide.w) > 0.12 ||
                     dot(receiverNormal, UnpackOctNormal(nearby.xy)) < 0.92 ||
                     (nearby.z > 0.0) != (guide.z > 0.0)) continue;
                 if (guide.w < 0.3 && abs(nearby.z-guide.z) > max(0.25, 0.12*guide.z)) continue;
@@ -2931,7 +2947,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 
     float4 guide = tileGuide[centreIndex];
     const bool movingHit = guide.w < 0.0;
-    guide.w = abs(guide.w);
+    guide.w = GuideRoughness(guide.w);
     const float3 normal = UnpackOctNormal(guide.xy);
     if (enhanced && (flags & FlagHistoryValid) && guide.z > 0.0 && guide.w < 0.25 && (!movingHit || displacement.w > 0.0))
     {
@@ -2989,7 +3005,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const float depthT = tileDepth[k];
                 if (value.a <= 0.08 || depthT <= 0.0 || abs(depthT - depthC) > tolerance) continue;
                 const float4 other = tileGuide[k];
-                if (abs(abs(other.w) - guide.w) > 0.12 || dot(normal, UnpackOctNormal(other.xy)) < 0.9) continue;
+                if (abs(GuideRoughness(other.w) - guide.w) > 0.12 || dot(normal, UnpackOctNormal(other.xy)) < 0.9) continue;
                 if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
                 const float range = abs(other.z-guide.z) / max(0.35,guide.z * (0.1+guide.w));
                 const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
