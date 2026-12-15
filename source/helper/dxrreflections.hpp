@@ -1405,7 +1405,7 @@ namespace DxrReflections
     private:
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
-        static constexpr UINT RadianceHeight = 1024;
+        static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 21;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 35;
@@ -1467,7 +1467,8 @@ namespace DxrReflections
         NeeCache nee;
         uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
-        static constexpr UINT EventCount = 53; // workList header, matches ResetTiles
+        static constexpr UINT WaterCount = 52;
+        static constexpr UINT EventCount = 60; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1783,10 +1784,10 @@ namespace DxrReflections
                     }
                 }
             }
-            if (probe && !waterDetected && words[EventCount - 1])
+            if (probe && !waterDetected && words[WaterCount])
             {
                 waterDetected = true;
-                log("DXR water detected in %u tiles", words[EventCount - 1]);
+                log("DXR water detected in %u tiles", words[WaterCount]);
             }
             if (profile)
                 for (UINT i = 0; i < EventCount; ++i) events[i] += words[i];
@@ -1798,6 +1799,9 @@ namespace DxrReflections
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
                 events[2]/profiles, events[3]/profiles, events[10]/profiles, events[4]/profiles, events[5]/profiles,
                 events[8]/profiles, events[7] ? events[6]*100.0/events[7] : 0.0, events[7]/profiles);
+            log("DXR reuse per frame: surface %llu/%llu, hybrid skips %llu, stable tile skips %llu, GI links %llu/%llu, specular rays %llu",
+                events[54]/profiles, events[53]/profiles, events[55]/profiles, events[56]/profiles,
+                events[58]/profiles, events[57]/profiles, events[59]/profiles);
             if (events[27] || events[31])
                 log("DXR environment per frame: %llu eligible, %llu sky skips, %llu facade skips, %llu bounded rays, %llu rejected or unavailable",
                     events[27]/profiles, events[28]/profiles, events[29]/profiles, events[30]/profiles, events[31]/profiles);
@@ -1832,9 +1836,9 @@ namespace DxrReflections
             if (events[36] || events[38])
                 log("DXR empty segments per frame: glass %.0f/%.0f, emitters %.0f/%.0f",
                     double(events[37])/profiles, double(events[36])/profiles, double(events[39])/profiles, double(events[38])/profiles);
-            if (events[11] || events[EventCount - 1])
+            if (events[11] || events[WaterCount])
                 log("DXR water per frame: %.1f occupied tiles, %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
-                    double(events[EventCount - 1])/profiles, events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
+                    double(events[WaterCount])/profiles, events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
             std::fill_n(events, EventCount, 0ull);
             profiles = 0;
         }

@@ -238,7 +238,7 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Secondary shadow segments in the grid and verified opaque blockers.
 #define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 53
+#define LENS_START 60
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -439,6 +439,7 @@ struct HitInfo
     bool textured;
     uint diffuseSlot;
     uint meshKey;
+    uint triangleKey;
     uint family;
     uint vehicleOwner;
     float4 motion;
@@ -1228,6 +1229,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     // The triangle offset identifies the resident BLAS even on emissive
     // materials, where meta.w holds a multiplier instead of the mesh hash.
     info.meshKey = meta.x;
+    info.triangleKey = triIndex;
     info.family = stamp.w & 0x00ffffffu;
     info.foliage = (stamp.w & (1024u | 65536u)) != 0u;
     if (info.foliage)
@@ -2750,6 +2752,44 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         }
     }
 
+    // A separate 2 MiB region stores irradiance on matte static triangles.
+    // Quantized view and normal bins limit changes in the weak specular term.
+    // Both words carry the tag so competing writers cannot refresh a stale key.
+#ifndef DXR_COMPACT_TRACE
+    if (!(qualityFlags & 128u) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
+        !hit.ticker && !hit.customPbr && !storefront && hit.t > 2.0 &&
+        hit.roughness >= 0.48 && hit.metallic < 0.05 && hit.specular <= 0.08 &&
+        !areaCount && !debugView && cacheBlend < 0.05)
+    {
+        CountEvent(53);
+        uint material = Hash(hit.triangleKey ^ Hash(hit.slot) ^ Hash(hit.diffuseSlot) ^ (frame / 262143u));
+        uint salt = ScreenSlot(hitPos,material) ^ RadianceSurface(hit.family,viewDir,hit.frontFace);
+        uint key = RadianceKey(int3(floor(hitPos * (road ? 8.0 : 4.0))),salt,hit.worldNormal,hit.frontFace);
+        uint2 at = uint2((key & 1023u)*2u,1024u+((key >> 10u) & 255u));
+        uint tag = key >> 18u;
+        uint packed = radianceCache[at];
+        uint stamp = radianceCache[at+uint2(1,0)];
+        uint now = frame % 262143u + 1u;
+        uint then = stamp >> 14u;
+        float3 scale = max(hit.albedo,0.12);
+        if (then && now >= then && now-then <= (road ? 3u : 10u) &&
+            (stamp & 16383u) == tag && (packed >> 18u) == tag)
+        {
+            CountEvent(54);
+            float3 rgb = float3(packed & 63u,(packed>>6u)&63u,(packed>>12u)&63u)/63.0;
+            return UnpackCacheHdr(rgb)*4.0*scale;
+        }
+        float3 rebuilt = RebuiltLight(hit,hitPos,viewDir,false,false,reflection);
+        if (all(isfinite(rebuilt)))
+        {
+            uint3 rgb = uint3(round(saturate(PackCacheHdr(rebuilt / scale * 0.25))*63.0));
+            uint unused;
+            InterlockedExchange(radianceCache[at],(tag<<18u)|(rgb.b<<12u)|(rgb.g<<6u)|rgb.r,unused);
+            InterlockedExchange(radianceCache[at+uint2(1,0)],(now<<14u)|tag,unused);
+        }
+        return rebuilt;
+    }
+#endif
     // Short-lived off-screen lighting includes visibility of the sun and brightest
     // local light. Keep it separate from the long-lived screen-derived irradiance.
     if (!hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
