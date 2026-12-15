@@ -3532,14 +3532,56 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         PackGuideRoughness(rough, dynamicTap, hit && transientTap));
 }
 
-[numthreads(8, 8, 1)]
-void Temporal(uint3 id : SV_DispatchThreadID)
+// Only current-frame inputs share a footprint. Reprojected history
+// and per-object displacement stay in their original coordinate systems.
+groupshared float4 temporalColor[100];
+groupshared float4 temporalGuide[100];
+groupshared float3 temporalNormal[100];
+
+float4 CurrentTap(int2 pixel, int index)
 {
-    if (!RemapTile(id)) return;
-    if (any(id.xy >= renderSize)) return;
+    [branch]
+    if (disabledOptimizations & 262144u) return outputReflection[pixel];
+    return temporalColor[index];
+}
+
+float4 CurrentGuide(int2 pixel, int index)
+{
+    [branch]
+    if (disabledOptimizations & 262144u) return reflectionGuide[pixel];
+    return temporalGuide[index];
+}
+
+float3 CurrentNormal(float2 encoded, int index)
+{
+    if (disabledOptimizations & 262144u) return UnpackOctNormal(encoded);
+    return temporalNormal[index];
+}
+
+[numthreads(8, 8, 1)]
+void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    const bool dispatched = RemapTile(id);
+    const int centreIndex = int(lane / 8u + 1u) * 10 + int(lane % 8u + 1u);
+    const bool tiled = !(disabledOptimizations & 262144u);
+    if (tiled)
+    {
+        const int2 origin = int2(id.xy & ~7u) - 1;
+        for (uint j = lane; j < 100u; j += 64u)
+        {
+            const int2 p = origin + int2(j % 10u,j / 10u);
+            if (!dispatched || any(p < 0) || any(p >= int2(renderSize))) continue;
+            const float4 g = reflectionGuide[p];
+            temporalColor[j] = outputReflection[p];
+            temporalGuide[j] = g;
+            temporalNormal[j] = UnpackOctNormal(g.xy);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!dispatched || any(id.xy >= renderSize)) return;
     const uint2 coord = id.xy;
-    const float4 current = outputReflection[coord];
-    float4 guide = reflectionGuide[coord];
+    const float4 current = CurrentTap(int2(coord),centreIndex);
+    float4 guide = CurrentGuide(int2(coord),centreIndex);
     const bool transientHit = guide.w < -1.0;
     const bool movingHit = guide.w < 0.0;
     guide.w = GuideRoughness(guide.w);
@@ -3568,12 +3610,14 @@ void Temporal(uint3 id : SV_DispatchThreadID)
             [unroll]
             for (int j = 0; j < 4; ++j)
             {
-                const int2 tap = int2(coord) + (j < 2 ? int2(j * 2 - 1, 0) : int2(0, j * 2 - 5));
+                const int2 side = j < 2 ? int2(j * 2 - 1, 0) : int2(0, j * 2 - 5);
+                const int2 tap = int2(coord) + side;
+                const int slot = centreIndex + side.y * 10 + side.x;
                 if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
-                const float4 other = reflectionGuide[tap];
+                const float4 other = CurrentGuide(tap,slot);
                 const float difference = abs(other.z - guide.z);
                 if (other.w < 0.0 && difference < best && reflectionMotion[tap].w > 0.0 &&
-                    abs(outputReflection[tap].a - current.a) < max(0.08, current.a * 0.02))
+                    abs(CurrentTap(tap,slot).a - current.a) < max(0.08, current.a * 0.02))
                 {
                     best = difference;
                     objectMotion = reflectionMotion[tap];
@@ -3688,30 +3732,37 @@ void Temporal(uint3 id : SV_DispatchThreadID)
         float count = 1.0;
         // Do not include the centre in its own outlier bound.
         float maxNeighbor = 0.0;
-        const float3 receiverNormal = UnpackOctNormal(guide.xy);
-        [unroll]
-        for (int y = -1; y <= 1; ++y)
+        const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
+        const bool fresh = blend >= 1.0;
+        // A fresh smooth or moving hit uses neither the history clamp nor
+        // the rough-surface outlier limit.
+        [branch]
+        if (!tiled || !fresh || (!movingHit && guide.w >= 0.25 && !debugView))
         {
             [unroll]
-            for (int x = -1; x <= 1; ++x)
+            for (int y = -1; y <= 1; ++y)
             {
-                if (x == 0 && y == 0) continue;
-                const int2 tap = int2(coord) + int2(x, y);
-                if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
-                const float4 val = outputReflection[tap];
-                if (val.a <= 0.0 || abs(val.a - current.a) > tolerance || !all(isfinite(val))) continue;
-                const float4 nearby = reflectionGuide[tap];
-                if ((nearby.w < 0.0) != movingHit || abs(GuideRoughness(nearby.w) - guide.w) > 0.12 ||
-                    dot(receiverNormal, UnpackOctNormal(nearby.xy)) < 0.92 ||
-                    (nearby.z > 0.0) != (guide.z > 0.0)) continue;
-                if (guide.w < 0.3 && abs(nearby.z-guide.z) > max(0.25, 0.12*guide.z)) continue;
-                m1 += val.rgb;
-                m2 += val.rgb * val.rgb;
-                count += 1.0;
-                maxNeighbor = max(maxNeighbor, RadiancePeak(val.rgb));
+                [unroll]
+                for (int x = -1; x <= 1; ++x)
+                {
+                    if (x == 0 && y == 0) continue;
+                    const int2 tap = int2(coord) + int2(x, y);
+                    if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+                    const int slot = centreIndex + y * 10 + x;
+                    const float4 val = CurrentTap(tap,slot);
+                    if (val.a <= 0.0 || abs(val.a - current.a) > tolerance || !all(isfinite(val))) continue;
+                    const float4 nearby = CurrentGuide(tap,slot);
+                    if ((nearby.w < 0.0) != movingHit || abs(GuideRoughness(nearby.w) - guide.w) > 0.12 ||
+                        dot(receiverNormal, CurrentNormal(nearby.xy,slot)) < 0.92 ||
+                        (nearby.z > 0.0) != (guide.z > 0.0)) continue;
+                    if (guide.w < 0.3 && abs(nearby.z-guide.z) > max(0.25, 0.12*guide.z)) continue;
+                    m1 += val.rgb;
+                    m2 += val.rgb * val.rgb;
+                    count += 1.0;
+                    maxNeighbor = max(maxNeighbor, RadiancePeak(val.rgb));
+                }
             }
         }
-        const bool fresh = blend >= 1.0;
         // Preserve narrow bright sources seen on consecutive frames or on
         // mirror-like surfaces. Reject an isolated rough-ray spike before moments.
         const float reference = max(maxNeighbor, fresh ? 0.0 : RadiancePeak(previousColor));

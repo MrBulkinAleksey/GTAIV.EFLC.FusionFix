@@ -165,7 +165,7 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch or 65535 for all sixteen. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch or 524287 for all nineteen. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
@@ -185,6 +185,11 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 8192 | Fog lamp masks by cell and height | Fog, trace for reflected air and total in a street with many lamps |
 | 16384 | Verified sun and lamp blockers along a fog column | Volume shadow segments and avoided traversals with ray counters on |
 | 32768 | Hardware trilinear filtering of the fog volume | Resolve and total at native resolution |
+| 65536 | Shared half-resolution lighting samples | Resolve, total and p95 with surface lighting active |
+| 131072 | Selective reflection borders and shared decoded normals | Filter on glossy cars and wet asphalt |
+| 262144 | Shared temporal samples and skipping unused neighbourhood statistics | Temporal on moving vehicles and after camera cuts |
+
+Compare 0 and 458752 at the same render resolution. Check bright window edges, water boundaries, checkerboard motion on the hood and the right and bottom edges at resolutions that are not multiples of eight. Look for seams every eight pixels. Include a mostly empty sky view to measure tile loading overhead. Both paths use one composite write per pixel and skip diffuse outlier statistics when neither GI nor emissive lighting needs them. These switches compare the sampling paths within the same shaders, so shared memory reservations remain in both modes.
 
 Compare 0 and 57344 with volumetric fog active. Use 1024 and 58368 to time integration on the direct queue. Check daylight shadows under an overpass and headlight beams at night. Move up a ramp through the lamp height range and check sky edges while the adaptive budget changes. Both filter paths read the same 160 × 90 × 33 FP16 volume. The hardware sampler can round interpolation weights differently from the manual eight reads. Compare 0 and 32768 to isolate that difference. The fourth batch shares the new 3D resource layout even with all three switches off.
 

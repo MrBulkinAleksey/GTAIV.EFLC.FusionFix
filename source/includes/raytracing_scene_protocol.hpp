@@ -313,6 +313,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t FogFilter = 32768u;
         constexpr uint32_t ResolveTile = 65536u;
         constexpr uint32_t FilterTile = 131072u;
+        constexpr uint32_t TemporalTile = 262144u;
     }
 
     struct Effects
