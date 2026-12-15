@@ -369,6 +369,16 @@ namespace DxrReflections
                                 previousLighting = halfTarget();
                                 lightingSurface = halfTarget();
                                 previousSurface = halfTarget();
+                                try
+                                {
+                                    auto first = halfTarget();
+                                    fastLighting = halfTarget();
+                                    oldFastLighting.Swap(first);
+                                }
+                                catch (const std::exception& ex)
+                                {
+                                    log("DXR short lighting history unavailable: %s", ex.what());
+                                }
                             }
                             catch (const std::exception& ex)
                             {
@@ -378,7 +388,7 @@ namespace DxrReflections
                                 log("DXR lighting using spatial filtering only: %s", ex.what());
                             }
                         }
-                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * ((litComposite ? 8 : 0) + (previousLighting ? 8 : (lightingDelta ? 2 : 0))) / 1048576.0);
+                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * ((litComposite ? 8 : 0) + (fastLighting ? 12 : previousLighting ? 8 : (lightingDelta ? 2 : 0))) / 1048576.0);
                     }
                     catch (const std::exception& ex)
                     {
@@ -760,7 +770,7 @@ namespace DxrReflections
 
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
-                const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u, 0u, 0u, 0u };
+                const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u, surfaceLighting && fastLighting ? 1u : 0u, 0u, 0u };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -961,6 +971,7 @@ namespace DxrReflections
                     cmd->Dispatch(gx, gy, 1);
                     if (surfaceLighting && previousLighting)
                     {
+                        if (fastLighting) fastLighting.Swap(oldFastLighting);
                         // GI resolve writes the cleaned centre directly to u13
                         // after the TraceLighting UAV barrier. Other modes keep
                         // the original ping-pong without a resolve write.
@@ -1037,7 +1048,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 17;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 28;
+        static constexpr UINT UavCount = 30;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 11;
@@ -1206,6 +1217,7 @@ namespace DxrReflections
 
         UINT descriptorSize = 0;
         uint32_t texWidth = 0, texHeight = 0, activeWidth = 0, activeHeight = 0;
+        ComPtr<ID3D12Resource> fastLighting, oldFastLighting;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
         bool giFailed = false, lastGi = false;
@@ -1603,6 +1615,8 @@ namespace DxrReflections
             previousLighting.Reset();
             lightingSurface.Reset();
             previousSurface.Reset();
+            fastLighting.Reset();
+            oldFastLighting.Reset();
             probes.Reset();
             froxels.Reset();
             waterDelta.Reset();
@@ -1750,6 +1764,8 @@ namespace DxrReflections
             makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 28, fastLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 29, oldFastLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 27, mirrorLayer.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 26, glassHitDistance.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 7, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);

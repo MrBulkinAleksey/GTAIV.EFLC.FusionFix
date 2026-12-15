@@ -3250,6 +3250,14 @@ void Temporal(uint3 id : SV_DispatchThreadID)
                 blend *= 1.0 - 0.52 * stable * saturate(noise*2.0) * (1.0-motionFactor);
             }
         }
+        // Smooth reflections follow light changes separately from diffuse GI.
+        // Require neighbourhood support before reacting to a bright, noisy ray.
+        if (!fresh && guide.z > 0.0 && guide.w < 0.2 && count >= 3.0)
+        {
+            float change = RadiancePeak(abs(bounded - previousColor));
+            float scale = 0.03 + RadiancePeak(sigma) + 0.15 * RadiancePeak(mean);
+            blend = lerp(blend, 1.0, smoothstep(scale, 2.0 * scale, change));
+        }
         color.rgb = guide.z > 0.0 || fresh ? lerp(previousColor, bounded, blend) : previousColor;
     }
 
@@ -3433,6 +3441,10 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 }
 
 // Half-resolution incident diffuse radiance and fractional occlusion of the already shaded HDR input.
+// RGB is signed incident light before receiver albedo. Alpha is the
+// temporal mean squared innovation, negative for a missing sample.
+RWTexture2D<float4> fastLighting : register(u28);
+RWTexture2D<float4> oldFastLighting : register(u29);
 RWTexture2D<float4> lightingDelta : register(u9);
 RWTexture2D<float4> litComposite : register(u10);
 RWTexture2D<float4> previousLighting : register(u13);
@@ -3602,6 +3614,8 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float depth = dot(worldToClip[3].xyz, relativePos);
     const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
     lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -max(luma, 0.0001) : luma);
+    if (passOptions.y)
+        fastLighting[cell] = float4(clamp(sampleValue.rgb, -64.0, 64.0), 0.0);
     if (!(flags & FlagHistoryValid)) return sampleValue;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
     if (prev.w <= 0.01) return sampleValue;
@@ -3621,7 +3635,9 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
         const float reactive = abs(abs(guide.w) - luma) / max(0.04, max(abs(guide.w), luma));
         const float keep = alignment * trust * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
-        if (isfinite(keep)) result.w = lerp(sampleValue.w, history.w, keep);
+        // Visibility can change even on a stationary, uniformly lit receiver.
+        const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
+        if (isfinite(keep)) result.w = lerp(sampleValue.w, history.w, keep * (1.0 - 0.55 * edge));
     }
     if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) || trust <= 0.0) return result;
 
@@ -3634,6 +3650,8 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const int2 base = int2(floor(coord));
     const float2 f = frac(coord);
     float3 sum = 0.0;
+    float4 shortSum = 0.0;
+    float shortWeight = 0.0;
     float3 positiveSum = 0.0;
     float weight = 0.0;
     [unroll]
@@ -3651,6 +3669,15 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float3 rgb = previousLighting[at].rgb;
         if (!all(isfinite(rgb))) continue;
         sum += rgb * k;
+        if (passOptions.y)
+        {
+            float4 recent = oldFastLighting[at];
+            if (recent.a >= 0.0 && all(isfinite(recent)))
+            {
+                shortSum += recent * k;
+                shortWeight += k;
+            }
+        }
         // A fill subtraction in one channel must not raise the outlier
         // threshold for unrelated positive light in the other channels.
         const float3 positive = max(rgb, 0.0);
@@ -3675,7 +3702,28 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float3 bounded = LimitRadiance(incoming, ceiling);
         const float3 incident = min(sampleValue.rgb, 0.0) +
             lerp(incoming, bounded, smoothstep(0.25, 0.85, confidence));
-        result.rgb = lerp(incident, prior, persistence);
+        float3 retained = prior;
+        float response = 0.0;
+        if (passOptions.y && shortWeight > 0.25)
+        {
+            // Short mean and noise use the same validated subpixel taps as
+            // the slow estimate. Bound the innovation so a moving edge cannot
+            // immediately enlarge the interval meant to detect it.
+            float4 recent = shortSum / shortWeight;
+            float3 delta = clamp(incident, -64.0, 64.0) - recent.rgb;
+            float rate = lerp(0.125, 0.5, 1.0 - confidence);
+            float3 fast = recent.rgb + rate * delta;
+            float floorNoise = 0.006 + 0.04 * RadiancePeak(abs(fast));
+            float variance = lerp(recent.w, min(dot(delta,delta) / 3.0,
+                2.0 * recent.w + 4.0 * floorNoise * floorNoise), rate);
+            fastLighting[cell] = float4(fast, min(variance, 4096.0));
+            float band = floorNoise + 1.6 * sqrt(max(variance, 0.0));
+            float3 difference = prior - fast;
+            float ratio = RadiancePeak(abs(difference)) / band;
+            retained = fast + difference / max(1.0, ratio);
+            response = smoothstep(1.0, 3.0, ratio);
+        }
+        result.rgb = lerp(incident, retained, persistence * (1.0 - 0.65 * response));
     }
     return result;
 }
@@ -4404,6 +4452,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
     lightingDelta[id.xy] = 0.0;
+    if (passOptions.y) fastLighting[id.xy] = float4(0,0,0,-1);
     if (giMode) giReservoirs[id.xy * uint2(4,2) + uint2(3,0)] = 0u;
     if (flags & FlagLightingHistory) lightingSurface[id.xy] = 0.0;
     if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
