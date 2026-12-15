@@ -6184,11 +6184,30 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     RayDesc ray = GiTailRay(path.position,path.normal,index);
     CountEvent(57);
     float d;
-    if (!TraceDistance(ray,d,true) || d < 0.12) return;
+    HitInfo terminal = (HitInfo)0;
+    const bool useProbes = !(qualityFlags & (268435456u | 1u)) && probeHistory && budgetPressure < 0.5;
+    if (useProbes)
+    {
+        if (!TraceMaterial(ray,RAY_FLAG_NONE,true,terminal) || !terminal.staticBuilding ||
+            terminal.dynamic || terminal.foliage || terminal.metallic > 0.1) return;
+        d = terminal.t;
+    }
+    else if (!TraceDistance(ray,d,true)) return;
+    if (d < 0.12) return;
     float3 pos = ray.Origin + ray.Direction*d;
     float3 light;
     float confidence;
-    if (!ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence) || confidence < 0.8) return;
+    bool seen = ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence);
+    if (!seen || confidence < 0.8)
+    {
+        if (!useProbes) return;
+        // A hidden second wall can return light from the last completed
+        // probe generation. Preserve its colour through both diffuse hits.
+        float3 incident = CachedBounce(pos,terminal.worldNormal);
+        if (RadiancePeak(incident) < 0.001) return;
+        float3 reflected = incident * saturate(terminal.albedo) * (1.0-terminal.metallic);
+        light = lerp(reflected,light,seen ? saturate(confidence) : 0.0);
+    }
     // Add only local detail above the probe estimate. Clamp it before
     // adding it to the reservoir's proposal energy.
     float3 local = LimitRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
@@ -6681,7 +6700,15 @@ bool WriteLightingSample(uint3 id)
         {
             // The blue G-buffer channel already includes material and screen-space visibility.
             const float visibility = (flags & FlagScreenAO) ? saturate(gbufferSpecular[pixel].b) : 1.0;
-            const float obscured = 0.35 * saturate(1.0 - hit.t / 1.8);
+            float obscured = 0.35 * saturate(1.0 - hit.t / 1.8);
+            if (!(qualityFlags & 268435456u) && hit.t < 0.45 && distanceToEye < 18.0)
+            {
+                // Short rays closing against the receiver have stronger
+                // contact. Keep grazing rays and native AO from doubling it.
+                float facing = (flags & FlagDiffuseGI) ? saturate(-dot(ray.Direction,hit.worldNormal)) : 1.0;
+                float close = (1.0-smoothstep(0.06,0.45,hit.t)) * (1.0-smoothstep(12.0,18.0,distanceToEye));
+                obscured += 0.14 * facing * close * saturate(dot(n,ray.Direction));
+            }
             occlusion += max(0.0, obscured - (1.0 - visibility)) / max(visibility, 0.01);
         }
         if (solid && (flags & FlagDiffuseGI))
