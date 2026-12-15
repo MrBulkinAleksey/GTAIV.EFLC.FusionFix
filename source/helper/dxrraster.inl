@@ -17,7 +17,12 @@ struct RasterState
     {
         UINT width, height, options, perf, frame, epoch;
         float budget;
+        bool cameraRays;
     } samples[FrameSlots]{};
+    struct SecondaryTotals
+    {
+        uint64_t held, traced, rays, terminals, cached;
+    } secondary{};
     double elapsed[7]{}, budgetSum = 0;
     UINT measurements = 0, overBudget = 0;
     float pressure = 0, windowPressure = 0;
@@ -147,12 +152,13 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         sample.width != activeWidth || sample.height != activeHeight ||
         sample.options != scene.RasterDisabled() || sample.perf != frame->Fx.DisabledOptimizations) return;
     if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
-        r.window.options != sample.options || r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
+        r.window.cameraRays != sample.cameraRays || r.window.options != sample.options || r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
         (r.window.budget > 0) != (sample.budget > 0))
     {
         r.windowMode = mode;
         r.window = sample;
         r.measurements = r.overBudget = 0;
+        r.secondary = {};
         r.pressure = r.windowPressure = 0;
         r.budgetSum = 0;
         std::fill_n(r.elapsed,7,0.0);
@@ -178,12 +184,29 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             r.overBudget = 0;
         }
     }
+    if (sample.cameraRays)
+    {
+        r.secondary.held += counters[14];
+        r.secondary.traced += counters[15];
+        r.secondary.rays += counters[8];
+        r.secondary.terminals += counters[11];
+        r.secondary.cached += counters[10];
+    }
     if (++r.measurements < 60) return;
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
     log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
         mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2],
         r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],total,r.pressure);
+    if (sample.cameraRays)
+    {
+        const auto& t = r.secondary;
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%)",
+            mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
+            double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
+            t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0);
+        r.secondary = {};
+    }
     if (adaptive)
     {
         const double ratio = r.budgetSum/r.measurements;
@@ -255,7 +278,9 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
                     r.reportMode = v[9];
                     r.reportReduced = r.canReduce;
                     log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u, match %.1f%%, reduce %u",
-                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[9] == 16u ? 0u : v[12],v[9] == 16u ? 0u : v[13],
+                        v[9],sample.cameraRays ? 0u : v[0]+v[10],sample.cameraRays ? 0u : v[8],
+                        v[1],v[2],v[3],v[4],v[5],v[6],v[7],sample.cameraRays ? 0u : v[11],
+                        v[9] == 16u ? 0u : v[12],v[9] == 16u ? 0u : v[13],
                         reference ? 100.0*v[1]/reference : 0.0,UINT(r.canReduce));
                     if (v[9] >= 21u)
                         log("DX12 secondary pixels mode %u: held %u, traced %u",v[9],v[14],v[15]);

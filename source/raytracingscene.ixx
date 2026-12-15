@@ -6401,7 +6401,7 @@ namespace
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
                     recordFrames = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingRecordFrames", 0), 0, 600));
                     const bool independent = reader.ReadInteger("DEBUG", "RayTracingIndependentCamera", 0) != 0;
-                    disabledRaster = (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & 127u) |
+                    disabledRaster = (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & Protocol::RasterDisable::UserMask) |
                         (independent ? Protocol::RasterDisable::ScreenInputs : 0u);
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;

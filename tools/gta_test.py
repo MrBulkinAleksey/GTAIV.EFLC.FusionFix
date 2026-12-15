@@ -184,13 +184,13 @@ def helper_tail():
     return debug("log_tail", feature="UpscalerHelper", lines=400)["lines"]
 
 
-def matching_timing(mode, line):
+def matching_timing(mode, line, mask):
     if not mode:
         return "DXR GPU (" in line
-    return f"DX12 GPU mode {mode} " in line and " disable 128 " in line
+    return f"DX12 GPU mode {mode} " in line and f" disable {128 | mask} " in line
 
 
-def wait_gpu(mode, before):
+def wait_gpu(mode, before, mask):
     # Wait for completed GPU blocks from this run. Initial shader compilation
     # can leave the original image visible long after the mode request.
     deadline = time.monotonic() + 120
@@ -198,7 +198,7 @@ def wait_gpu(mode, before):
         time.sleep(2)
         lines = helper_tail()
         recent = [line for line in lines if line not in before]
-        blocks = [line for line in recent if matching_timing(mode, line)]
+        blocks = [line for line in recent if matching_timing(mode, line, mask)]
         if len(blocks) >= (2 if mode else 1):
             return blocks[-1]
     raise RuntimeError(f"No fresh GPU timing for mode {mode}. Check DXR and the helper log")
@@ -228,8 +228,9 @@ def compare(directory):
             raise RuntimeError("Independent camera setting did not persist")
 
     original = setting("RayTracingIndependentCamera")
-    if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or setting("RayTracingRasterDisable") != "0":
-        raise RuntimeError("Expected the experimental INI with view 0 and raster disable mask 0")
+    mask = int(setting("RayTracingRasterDisable"))
+    if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792):
+        raise RuntimeError("Expected view 0 and a valid user raster disable mask")
     debug("scene")
     directory.mkdir(parents=True, exist_ok=False)
     results = {}
@@ -237,6 +238,7 @@ def compare(directory):
     try:
         frozen = debug("freeze", on=True)
         frozen["original_independent_camera"] = original
+        frozen["raster_disable"] = mask
         (directory / "camera.json").write_text(json.dumps(frozen, indent=2))
         for mode in (0, 21, 22):
             if mode == 21 and original == "0":
@@ -246,14 +248,18 @@ def compare(directory):
             before = set(helper_tail())
             debug("dxr_view", mode=mode)
             print(f"Waiting for GPU samples in mode {mode}", flush=True)
-            block = wait_gpu(mode, before)
+            block = wait_gpu(mode, before, mask)
             folder = directory / str(mode)
             result = capture(folder, 60)
             lines = helper_tail()
             (folder / "helper.json").write_text(json.dumps(lines, indent=2))
             latest = next((x for x in reversed(lines) if "DX12 GPU mode " in x or "DXR GPU (" in x), "")
-            if not matching_timing(mode, latest):
+            if not matching_timing(mode, latest, mask):
                 raise RuntimeError(f"Lost mode {mode} during capture")
+            result["raster_disable"] = mask
+            if mode:
+                tag = f"DX12 bounce mode {mode} disable {128 | mask} "
+                result["bounce"] = next((x for x in reversed(lines) if tag in x and x not in before), None)
             result["last_gpu_block"] = latest
             result["warmup"] = block
             results[mode] = result

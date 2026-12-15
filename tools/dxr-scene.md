@@ -93,6 +93,13 @@ Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**
 | 16 | Missing geometry repair | Compare unfilled gaps against mode 16 |
 | 32 | SSR, SSGI, contact and cloud skips | In 23 and independent 21/22 keep these game passes running, including independent camera reflection captures |
 | 64 | AO skip | In 23 and independent 21/22 keep game AO running |
+| 256 | Stationary history | Restore the strict jitter test even below 0.1 pixel of physical motion |
+| 512 | Tile queues | Keep each secondary path on its original lane within the 16×8 group |
+| 1024 | Diffuse endpoint cache | Always shade the last diffuse hit from scratch in independent 21/22 |
+
+Use 1792 to disable all three together. The independent camera adds internal bit 128 to the logged mask, giving 1920 for this comparison. After warm-up compare `DX12 bounce mode` and `DX12 GPU mode` over the same 60 frames. Held and traced count pixels per frame. Rays count continuation queries, excluding shadow and pane tests. The cache percentage uses final diffuse hits as its denominator.
+
+The cache reuses the current frame's direct light on static matte surfaces after checking triangle identity, depth and facing. It shares existing buffers. Highlight intensity and shadow boundaries can differ slightly from full shading. Compare with bit 1024 alone at a sunlit wall and along a shadow edge.
 
 Hybrid blends 65% of the analytic ambient estimate with 35% of the sampled continuation. Directional lighting and shadow tests retain full weight. Path tracing uses the sampled continuation alone for indirect light. On static rough opaque surfaces one pixel per 2×2 block always updates. The others can hold the prior signal when motion, depth and jitter keep the same sample valid. Compare `DX12 secondary pixels` held and traced counts with bit 8 on and off.
 

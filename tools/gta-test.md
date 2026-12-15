@@ -40,9 +40,11 @@ For an opted-in stop use `python3 -I tools/gta_test.py stop`. Check status and S
 
 ## Compare a live shot
 
-Run `python3 -I tools/gta_test.py compare log/street-01` on the development host from ordinary gameplay with DXR active, debug view 0 and raster disable mask 0. Use a fresh directory. This only requires the 5051 forward. Leave the game visible and avoid changing settings during capture.
+Run `python3 -I tools/gta_test.py compare log/street-01` on the development host from ordinary gameplay with DXR active and debug view 0. Use a fresh directory. This only requires the 5051 forward. Leave the game visible and avoid changing settings during capture.
 
 The command holds the camera, clock and weather and slows game time. It captures the baseline, independent Hybrid (21) and independent Path Tracing (22). It waits for fresh helper timing blocks after each switch, including two 60-frame blocks in each independent mode. Scene files and screenshots can still differ slightly due to moving traffic. CPU measurements use 60 frames per mode so that slow paths are less likely to time out. Compare the GPU profile separately from the helper duration, which is already part of the frame.
+
+For an A/B comparison, run once with `RayTracingRasterDisable = 0` and again with `1792` in a fresh directory after reloading the INI. Keep the same viewpoint and lighting. The script records the mask in camera.json and summary.json and checks it against independent GPU samples. The optional bounce field contains the latest secondary ray statistics from this run.
 
 The command temporarily updates `RayTracingIndependentCamera` and requests a return to view 0, the original INI value and normal controls on exit. If the connection breaks, check the original value in camera.json, restore it in the INI and restart the game if controls remain frozen.
 

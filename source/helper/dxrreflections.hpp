@@ -1102,6 +1102,9 @@ namespace DxrReflections
                         cb.giMode |= consecutive ? 2u : 1u;
                     if (frame->Fx.Debug >= 21u && raster.filter && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= 8u;
                     if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= 16u;
+                    if (!(options & Protocol::RasterDisable::StaticHistory)) cb.giMode |= 128u;
+                    if (!(options & Protocol::RasterDisable::BounceQueue)) cb.giMode |= 256u;
+                    if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1332,7 +1335,7 @@ namespace DxrReflections
                         {
                             UavBarrier(cmd,nullptr);
                             cmd->SetPipelineState(raster.bounce.Get());
-                            cmd->Dispatch(2*((width+15)/16),2*((height+15)/16),1);
+                            cmd->Dispatch((width+15)/16,(height+7)/8,1);
                         }
                         rasterStamp(5);
                         if (frame->Fx.Debug >= 21u)
@@ -1350,7 +1353,7 @@ namespace DxrReflections
                             cmd->Dispatch(gx,gy,1);
                         }
                         rasterStamp(7);
-                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested};
+                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested,cameraRays};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,8,
                                 raster.readback.Get(),128u*slot+64u);

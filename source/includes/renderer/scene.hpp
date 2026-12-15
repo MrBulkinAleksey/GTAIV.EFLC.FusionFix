@@ -299,6 +299,9 @@ namespace RenderScene
         constexpr uint32_t HiZ = 1u, Reservoirs = 2u, Spatial = 4u, Adaptive = 8u;
         constexpr uint32_t Repair = 16u, SkipScreen = 32u, SkipAO = 64u;
         constexpr uint32_t ScreenInputs = 128u;
+        constexpr uint32_t StaticHistory = 256u, BounceQueue = 512u, BounceCache = 1024u;
+        constexpr uint32_t UserMask = HiZ | Reservoirs | Spatial | Adaptive | Repair | SkipScreen |
+            SkipAO | StaticHistory | BounceQueue | BounceCache;
     }
 
     constexpr bool IndependentCamera(uint32_t view, uint32_t options)

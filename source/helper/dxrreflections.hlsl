@@ -2443,6 +2443,21 @@ float3 CachedBounce(float3 pos, float3 n)
 
 float3 ProbeLight(float3 position, float3 normal);
 
+float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, float3 f0)
+{
+    // Sky IBL for off-screen materials. Limit sky energy by local ambient
+    // lighting so an interior cannot acquire an outdoor specular floor.
+    const float3 reflected = reflect(-viewDir, normal);
+    const float rough = saturate(hitRoughness);
+    const float skyWeight = saturate(lerp(reflected.z, normal.z, rough * rough));
+    const float3 sky = lerp(skyHorizonColor, skyZenithColor, skyWeight);
+    const float3 ambient = max(0.0, ambientColor * ambientScale);
+    const float3 environment = lerp(ambient, min(sky, 2.0 * ambient), skyWeight);
+    const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
+    const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
+    return environment * fresnel * (1.0 - 0.75 * rough);
+}
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0)
 {
     const float3 normal = hit.worldNormal;
@@ -2692,17 +2707,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     highlight *= 0.15;
     highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
-    // Sky IBL for off-screen materials. Limit sky energy by local ambient
-    // lighting so an interior cannot acquire an outdoor specular floor.
-    const float3 reflected = reflect(-viewDir, normal);
-    const float rough = saturate(hitRoughness);
-    const float skyWeight = saturate(lerp(reflected.z, normal.z, rough * rough));
-    const float3 sky = lerp(skyHorizonColor, skyZenithColor, skyWeight);
-    const float3 ambient = max(0.0, ambientColor * ambientScale);
-    const float3 environment = lerp(ambient, min(sky, 2.0 * ambient), skyWeight);
-    const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
-    const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
-    const float3 ibl = environment * fresnel * (1.0 - 0.75 * rough);
+    const float3 ibl = SurfaceSkySpecular(normal,viewDir,hitRoughness,f0);
     return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl * environmentWeight + paintLight, 0.0);
 }
 
