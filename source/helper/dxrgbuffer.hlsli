@@ -207,7 +207,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if (parity >= 21u && !repair)
     {
         VehiclePane pane;
-        float3 tint = TracePanes(ray,(solid || water) ? hit.t : ray.TMax,8u | StorefrontMask,true,pane);
+        float3 tint = TracePanes(ray,(solid || water) ? hit.t : ray.TMax,8u | StorefrontMask,true,pane,true);
         uint3 rgb = uint3(round(saturate(tint)*1023.0));
         s.panes.x = rgb.x | (rgb.y<<10u) | (rgb.z<<20u);
         // Keep the glass weight at half precision alongside the previous view depth.
@@ -388,7 +388,10 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     else
     {
         ray.Direction = DiffuseDirection(n,xi);
-        throughput *= diffuse/(1.0-chance);
+        // Hybrid keeps 65% analytic diffuse ambient; scale only the diffuse
+        // bounce lobe to 35% while leaving glossy reflections at full strength.
+        float diffuseScale = (parity == 21u && k == 0u) ? 0.35 : 1.0;
+        throughput *= diffuse*(diffuseScale/(1.0-chance));
     }
     if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) return false;
     ray.Origin = origin+n*0.025;
@@ -888,7 +891,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
     float reach = solid ? hit.t : ray.TMax;
     float3 colour = litComposite[p].rgb;
     float4 signal = CurrentSignal(p);
-    float3 bounce = signal.w < 0.0 ? 0.0 : signal.rgb*(parity == 22u ? 1.0 : 0.35);
+    float3 bounce = signal.w < 0.0 ? 0.0 : signal.rgb;
     {
         float t;
         uint tag;

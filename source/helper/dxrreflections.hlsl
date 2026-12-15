@@ -1588,7 +1588,7 @@ struct VehiclePane
     float4 motion;
 };
 
-float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane)
+float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane, bool captureAll = false)
 {
     pane = (VehiclePane)0;
     ray.TMax = min(ray.TMax, limit);
@@ -1622,9 +1622,9 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
         float fresnel = 0.04 + 0.96 * pow(1.0-cosine,5.0);
         float3 tint = pow(0.35 + 0.65*saturate(texel.rgb), 1.0/cosInside);
         // The transmission already pays for both interfaces. Return the
-        // reflected share of the nearest vehicle pane to the paint ray.
-        if (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u) &&
-            (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
+        // reflected share of the nearest pane to the camera or paint ray.
+        bool eligiblePane = captureAll || (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u));
+        if (eligiblePane && (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
         {
             pane.instanceId = q.CandidateInstanceID();
             pane.t = q.CandidateTriangleRayT();
@@ -1639,7 +1639,8 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
                     dot(asfloat(instanceMeta.Load4(address+48u)),local), dot(asfloat(instanceMeta.Load4(address+64u)),local));
                 if (length(prev-world) < 8.0) pane.motion = float4(prev-world,1);
             }
-            pane.weight = coverage * (2.0 * fresnel / (1.0 + fresnel));
+            float interfaceMask = captureAll ? smoothstep(0.005, 0.08, coverage) : coverage;
+            pane.weight = interfaceMask * (2.0 * fresnel / (1.0 + fresnel));
         }
         through *= lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
         if (++layers >= 6u || RadiancePeak(through) < 0.01) break;
@@ -2730,7 +2731,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     highlight *= 0.15;
     highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
     const float3 ibl = SurfaceSkySpecular(normal,viewDir,hitRoughness,f0);
-    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl * environmentWeight + paintLight, 0.0);
+    // Hybrid camera mode traces glossy reflections directly, so keep analytic
+    // environment weight on diffuse ambient only without double-counting sky IBL.
+    const float iblWeight = (primary && ambientWeight < 1.0) ? 0.0 : environmentWeight;
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl * iblWeight + paintLight, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)
