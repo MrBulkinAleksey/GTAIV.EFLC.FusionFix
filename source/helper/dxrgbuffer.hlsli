@@ -656,10 +656,21 @@ float4 CurrentSignal(uint2 p)
     return (frame & 1u) ? rasterHistoryB[p] : rasterHistoryA[p];
 }
 
+float4 ScratchSignal(uint2 p)
+{
+    return (frame & 1u) ? rasterHistoryA[p] : rasterHistoryB[p];
+}
+
 void StoreSignal(uint2 p, float4 value)
 {
     if (frame & 1u) rasterHistoryB[p] = value;
     else rasterHistoryA[p] = value;
+}
+
+void StoreScratchSignal(uint2 p, float4 value)
+{
+    if (frame & 1u) rasterHistoryA[p] = value;
+    else rasterHistoryB[p] = value;
 }
 
 #ifndef DXR_SINGLE_BOUNCE
@@ -1031,15 +1042,25 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
 }
 
-// Spatial taps always read the completed temporal buffer. Only this lane
-// touches its direct-colour pixel, independent of workgroup order.
+// Spatial taps read the completed temporal buffer (or the scratch pass in
+// 2-pass a-trous mode). The live temporal history texture stays unblurred.
 [numthreads(8,8,1)]
 void FilterRaster(uint3 tid : SV_DispatchThreadID)
 {
     uint2 p = tid.xy;
     if (any(p >= renderSize)) return;
-    float4 center = CurrentSignal(p);
+#ifdef DXR_FILTER_WIDE
+    float4 center = ScratchSignal(p);
     if (!(center.w > 0.0)) return;
+#else
+    float4 center = CurrentSignal(p);
+    bool twoPass = (giMode & 131072u) != 0u;
+    if (!(center.w > 0.0))
+    {
+        if (twoPass) StoreScratchSignal(p,0.0);
+        return;
+    }
+#endif
     RasterSurface s = rasterSurfaces[p.y*renderSize.x+p.x];
     float3 n = UnpackOctUint(s.geometry.y);
     float2 rm = UnpackHalf2(s.material.x);
@@ -1050,6 +1071,41 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float total = 1.0;
     float blur = smoothstep(0.07,0.55,rm.x);
     float tolerance = max(0.035,0.006*center.w);
+#ifdef DXR_FILTER_WIDE
+    if (!demod)
+    {
+        float3 direct = litComposite[p].rgb;
+        litComposite[p] = float4(min(direct+center.rgb,65504.0),1.0);
+        return;
+    }
+    static const int2 offsets[8] = {
+        int2(2,0), int2(-2,0), int2(0,2), int2(0,-2),
+        int2(4,4), int2(-4,4), int2(4,-4), int2(-4,-4)
+    };
+    [unroll] for (uint j=0u; j<8u; ++j)
+    {
+        int2 q = int2(p) + offsets[j];
+        if (any(q < 0) || any(q >= int2(renderSize))) continue;
+        float4 tap = ScratchSignal(uint2(q));
+        float dz = abs(tap.w-center.w);
+        if (tap.w <= 0.0 || dz >= tolerance) continue;
+        RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        float2 otherRm = UnpackHalf2(other.material.x);
+        if (otherRm.x < 0.35 || otherRm.y >= 0.5) continue;
+        float alignment = dot(n,UnpackOctUint(other.geometry.y));
+        float2 delta = abs(rm-otherRm);
+        float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
+        if (RadiancePeak(albedo) < 0.04) continue;
+        float weight = smoothstep(0.9,0.995,alignment)*(1.0-dz/tolerance)*
+            saturate(1.0-4.0*max(delta.x,delta.y));
+        weight *= (j < 4u ? 0.65 : 0.3)*blur;
+        total += weight;
+        sum += weight*(tap.rgb/max(albedo,0.04));
+    }
+    float3 direct = litComposite[p].rgb;
+    litComposite[p] = float4(min(direct+(sum/total)*baseSafe,65504.0),1.0);
+    return;
+#else
     if (demod)
     {
         static const int2 offsets[8] = {
@@ -1076,8 +1132,13 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             total += weight;
             sum += weight*(tap.rgb/max(albedo,0.04));
         }
-        float3 direct = litComposite[p].rgb;
-        litComposite[p] = float4(min(direct+(sum/total)*baseSafe,65504.0),1.0);
+        float3 filtered = (sum/total)*baseSafe;
+        if (twoPass) StoreScratchSignal(p,float4(min(filtered,65504.0),center.w));
+        else
+        {
+            float3 direct = litComposite[p].rgb;
+            litComposite[p] = float4(min(direct+filtered,65504.0),1.0);
+        }
         return;
     }
     [unroll] for (uint j=0u; j<4u; ++j)
@@ -1100,6 +1161,11 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         total += weight;
         sum += weight*tap.rgb;
     }
-    float3 direct = litComposite[p].rgb;
-    litComposite[p] = float4(min(direct+sum/total,65504.0),1.0);
+    if (twoPass) StoreScratchSignal(p,float4(min(sum/total,65504.0),center.w));
+    else
+    {
+        float3 direct = litComposite[p].rgb;
+        litComposite[p] = float4(min(direct+sum/total,65504.0),1.0);
+    }
+#endif
 }

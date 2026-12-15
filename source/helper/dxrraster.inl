@@ -5,7 +5,7 @@ struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter;
+    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter, filterWide;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs;
     ComPtr<ID3D12PipelineState> intersectBounce, resolveBounce, shadeBounce;
@@ -270,6 +270,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             try
             {
                 if (!Pipeline(r.filter,log,"FilterRaster",DxrFilterRasterShader)) return false;
+                if ((scene.RasterDisabled() & Protocol::RasterExperiment::DemodFilter) && !r.filterWide)
+                    Pipeline(r.filterWide,log,"FilterRasterWide",DxrFilterRasterWideShader);
             }
             catch (const std::exception& ex)
             {

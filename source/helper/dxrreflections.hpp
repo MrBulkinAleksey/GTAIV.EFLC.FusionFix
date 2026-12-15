@@ -54,6 +54,7 @@
 #include "dxr_ShadeRasterBounce.h"
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
+#include "dxr_FilterRasterWide.h"
 
 namespace DxrReflections
 {
@@ -1123,7 +1124,11 @@ namespace DxrReflections
                     if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
                     if (worldCache) cb.giMode |= 1024u;
                     if (cameraRays && (options & Protocol::RasterExperiment::FastDiffuse)) cb.giMode |= 8192u;
-                    if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::DemodFilter)) cb.giMode |= 16384u;
+                    if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::DemodFilter))
+                    {
+                        cb.giMode |= 16384u;
+                        if ((cb.giMode & 8u) && raster.filterWide) cb.giMode |= 131072u;
+                    }
                     if (rasterPrimary) cb.giMode |= 65536u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
@@ -1417,6 +1422,12 @@ namespace DxrReflections
                             UavBarrier(cmd,nullptr);
                             cmd->SetPipelineState(raster.filter.Get());
                             cmd->Dispatch(gx,gy,1);
+                            if (cb.giMode & 131072u)
+                            {
+                                UavBarrier(cmd,nullptr);
+                                cmd->SetPipelineState(raster.filterWide.Get());
+                                cmd->Dispatch(gx,gy,1);
+                            }
                         }
                         rasterStamp(7);
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested,cameraRays,cb.giMode};
