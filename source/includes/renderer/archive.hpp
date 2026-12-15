@@ -153,6 +153,7 @@ namespace RenderScene::Archive
             offset += sizeof(m);
             const auto payload = GeometryPayload(m);
             Require(payload <= p.GeometryBytes-offset && m.Vertices && m.Indices && m.Indices%3 == 0 &&
+                !((m.Flags & GeometryFlags::HasNormals) && (m.Flags & (GeometryFlags::Dynamic | GeometryFlags::VertexUpdate))) &&
                 m.Reserved <= 192,"invalid geometry record");
             if (!(m.Flags & GeometryFlags::VertexUpdate))
                 for (uint32_t j=0; j<m.Indices; ++j)
@@ -191,7 +192,9 @@ namespace RenderScene::Archive
             Header h, expected;
             Require(file != nullptr,"cannot open scene archive");
             Read(&h,sizeof(h));
-            Require(h.magic == expected.magic && h.format == expected.format && h.protocol == Version &&
+            Require(h.magic == expected.magic && h.format == expected.format &&
+                // Version 40 adds an optional geometry stream. Old packets omit it.
+                (h.protocol == Version || (Version == 40 && h.protocol == 39)) &&
                 h.frameBytes == sizeof(FrameData) && h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
             count = h.count;

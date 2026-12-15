@@ -1101,9 +1101,12 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
     const bool pbrMaps = (surface.x & 0xc000u) == 0xc000u;
-    [branch] if (pbrMaps)
+    // Protocol 39 PBR imports use the color stream. Live rigid meshes
+    // carry an independent normal stream alongside artist colors or UV1.
+    const uint normalOffset = stamp.y >> 1u;
+    [branch] if (normalOffset || pbrMaps)
     {
-        const uint baseNormal = instanceMeta.Load(address + 20u);
+        const uint baseNormal = normalOffset ? normalOffset : instanceMeta.Load(address + 20u);
         if (baseNormal)
         {
             const uint3 codes = surfaceUvs.Load3(baseNormal*4u + primitiveId*12u);
@@ -1115,7 +1118,12 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             const float3 smoothNormal = float3(dot(cross(b,c),localNormal),
                 dot(cross(c,a),localNormal),dot(cross(a,b),localNormal));
             if (dot(smoothNormal,smoothNormal) > 1e-20)
-                info.worldNormal = normalize(smoothNormal) * (dot(smoothNormal,ray.Direction)>0.0 ? -1.0 : 1.0);
+            {
+                float3 oriented = normalize(smoothNormal) * (dot(smoothNormal,ray.Direction)>0.0 ? -1.0 : 1.0);
+                // At a silhouette a flipped shading normal can send a bounce
+                // below the triangle. Retain the geometric normal there.
+                if (!normalOffset || dot(oriented,info.worldNormal) > 0.0) info.worldNormal = oriented;
+            }
         }
     }
     float2 roughMetal = 1.0;
@@ -1132,7 +1140,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         // Dry opaque world hits with no auxiliary maps only need albedo.
         // Match the common family clamps and retain all cache identifiers.
         const uint family = stamp.w & 0x00ffffffu;
-        const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !stamp.y &&
+        const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !(stamp.y & 1u) &&
             !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
             !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
         [branch] if (!(qualityFlags & 16777216u) && coarse && plainWorld &&
@@ -1200,22 +1208,36 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 #ifdef DXR_RASTER
             // The profile atlas stores relief contrast, not measured height.
             // Offset only the tiled detail layer so cutouts and decals stay registered.
-            if (info.t < 10.0 && material.z && !isVehicle)
+            float3 detailT = 0.0, detailB = 0.0;
+            if (material.z && !isVehicle)
             {
                 uint2 axes = surfaceUvs.Load2(material.z * 4u + primitiveId * 8u);
                 float3 t = mul((float3x3)objectToWorld,UnpackOctUint(axes.x));
                 float3 b = mul((float3x3)objectToWorld,UnpackOctUint(axes.y));
-                float2 slope = float2(dot(ray.Direction,t),dot(ray.Direction,b)) /
-                    max(float2(length(t),length(b)),0.0001);
-                float cosine = abs(dot(info.worldNormal,ray.Direction));
-                float fade = smoothstep(0.1,0.35,cosine)*(1.0-smoothstep(4.0,10.0,info.t));
-                float2 offset = slope*(0.003*detail.w*fade/max(cosine,0.35));
-                detail = SurfaceDetail(profile,uv-offset,info.t);
+                float3 n = info.worldNormal;
+                float handedness = dot(cross(t,b),n);
+                if (abs(handedness) > 0.01)
+                {
+                    detailT = normalize(t-n*dot(n,t));
+                    detailB = cross(n,detailT)*sign(handedness);
+                    if (info.t < 10.0)
+                    {
+                        float2 slope = float2(dot(ray.Direction,detailT),dot(ray.Direction,detailB));
+                        float cosine = abs(dot(n,ray.Direction));
+                        float fade = smoothstep(0.1,0.35,cosine)*(1.0-smoothstep(4.0,10.0,info.t));
+                        float2 offset = slope*(0.003*detail.w*fade/max(cosine,0.35));
+                        detail = SurfaceDetail(profile,uv-offset,info.t);
+                    }
+                }
             }
 #endif
             detail.z += specVariation;
             detail *= saturate((28.0-info.t)/16.0);
-            info.worldNormal = normalize(info.worldNormal + 0.24 * float3(detail.xy, detail.x-detail.y));
+            float3 relief = float3(detail.xy,detail.x-detail.y);
+#ifdef DXR_RASTER
+            if (any(detailT != 0.0)) relief = detailT*detail.x + detailB*detail.y;
+#endif
+            info.worldNormal = normalize(info.worldNormal + 0.24 * relief);
         }
         float3 tex = SampleTexturePool(diffuseSlot, uv);
         if (isVehicle && (stamp.w & 2048u) && albedoRgb != 0u)
@@ -1403,7 +1425,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
         info.roughness = lerp(info.roughness, 0.73-0.28*damp, mud);
     }
-    if (stamp.y != 0u && stamp.x == frame)
+    if ((stamp.y & 1u) && stamp.x == frame)
     {
         const float3 world = ray.Origin + ray.Direction * info.t;
         const float4 localPos = float4(objectPosition, 1.0);
@@ -1609,7 +1631,7 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
             pane.normal = normal;
             pane.motion = 0;
             uint2 stamp = instanceMeta.Load2(address + 80u);
-            if (stamp.x == frame && stamp.y)
+            if (stamp.x == frame && (stamp.y & 1u))
             {
                 float3 world = ray.Origin + pane.t * ray.Direction;
                 float4 local = float4(mul(q.CandidateWorldToObject3x4(), float4(world,1)),1);

@@ -90,6 +90,8 @@ namespace
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
         std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
+        std::vector<uint32_t> normals; // object-space oct32, independent of UV1 and RGBA
+        uint8_t normalType = D3DDECLTYPE_UNUSED;
         std::vector<uint32_t> colors; // RGBA8, or secondary half2 for vehicle overlays
         std::vector<SkinVertex> skin; // empty if unskinned
         uint8_t buildingBone = 0;
@@ -230,6 +232,7 @@ namespace
     std::atomic<bool> legacyFog{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
+    bool vertexNormals = true;
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
     uint64_t nextMeshId = 0;
@@ -537,13 +540,16 @@ namespace
         uint64_t nextTextureRetry = 0;
         std::unordered_map<uint64_t, MeshCost> meshCosts;
         std::unordered_map<uint64_t, uint32_t> windowSlots;
-        uint64_t nextCacheSweep = 0;
+        uint64_t nextCacheSweep = 0, nextAudit = 0;
+        uint32_t auditSerial = 0, auditSubmitted = 0;
         bool moreToSend = false;
         bool reported = false;
         bool tried = false;
 
         void ResetTransfers()
         {
+            auditSubmitted = 0;
+            nextAudit = 0;
             newMeshLimit = StartupMeshBatchStep;
             sent.reset();
             dynamicSlots.clear();
@@ -1355,6 +1361,9 @@ namespace
         uint32_t indexCount;
         uint16_t model;
         uint16_t positionOffset;
+        uint16_t normalOffset;
+        uint8_t normalType = D3DDECLTYPE_UNUSED;
+        bool captureNormals;
         uint16_t morphOffset;
         uint32_t morphHash;
         bool damageWeights;
@@ -1386,6 +1395,7 @@ namespace
         size_t Bytes() const
         {
             const size_t vertexBytes = 3 * sizeof(float) + (uvType ? sizeof(uint32_t) : 0) +
+                (captureNormals ? sizeof(uint32_t) : 0) +
                 (hasSkinning ? sizeof(SkinVertex) : 0) + (damageWeights || uv1Type || ((emissive || decal) && hasColor) ? sizeof(uint32_t) : 0);
             return size_t(vertexCount) * vertexBytes + size_t(indexCount) * sizeof(uint32_t);
         }
@@ -1480,6 +1490,15 @@ namespace
                 hasIndices = true;
                 mesh.packedIndices = element.Type == D3DDECLTYPE_D3DCOLOR;
                 mesh.indexOffset = element.Offset;
+            }
+            else if (element.Usage == D3DDECLUSAGE_NORMAL && !element.UsageIndex)
+            {
+                mesh.normalType = element.Type;
+                mesh.normalOffset = element.Offset;
+                const unsigned width = element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4 ? 12u :
+                    element.Type == D3DDECLTYPE_SHORT4N ? 8u :
+                    element.Type == D3DDECLTYPE_DEC3N || element.Type == D3DDECLTYPE_UBYTE4N ? 4u : 0u;
+                mesh.captureNormals = width && element.Offset + width <= mesh.stride;
             }
             else if (element.Usage == D3DDECLUSAGE_COLOR && !element.UsageIndex &&
                 (element.Type == D3DDECLTYPE_D3DCOLOR || (mesh.vehicleLamp && element.Type == D3DDECLTYPE_UBYTE4N)) &&
@@ -1766,6 +1785,45 @@ namespace
         return 0;
     }
 
+    bool ReadVertexNormal(const MeshSource& source, uintptr_t vertex, uint32_t& packed)
+    {
+        const auto address = vertex + source.normalOffset;
+        float v[3]{};
+        if (source.normalType == D3DDECLTYPE_SHORT4N)
+        {
+            int16_t xyz[3];
+            if (!Copy(xyz,address,sizeof(xyz))) return false;
+            for (int j=0; j<3; ++j) v[j] = xyz[j]/32767.f;
+        }
+        else if (source.normalType == D3DDECLTYPE_DEC3N || source.normalType == D3DDECLTYPE_UBYTE4N)
+        {
+            uint32_t word;
+            if (!Copy(&word,address,sizeof(word))) return false;
+            for (int j=0; j<3; ++j)
+            {
+                if (source.normalType == D3DDECLTYPE_DEC3N)
+                {
+                    const int value = int((word >> (10*j)) & 1023u);
+                    v[j] = (value >= 512 ? value-1024 : value)/511.f;
+                }
+                else v[j] = float((word >> (8*j)) & 255u)*(2.f/255.f)-1.f;
+            }
+        }
+        else if (!Copy(v,address,sizeof(v))) return false;
+        Vector n{v[0],v[1],v[2]};
+        const float length2 = Dot(n,n);
+        if (!(length2 >= 0.25f && length2 <= 2.25f)) return false;
+        if (source.hasFragmentTransform)
+        {
+            const auto& m = source.fragmentTransform;
+            const Vector a{m[0],m[3],m[6]}, b{m[1],m[4],m[7]}, c{m[2],m[5],m[8]};
+            n = Vector{Dot(Cross(b,c),n),Dot(Cross(c,a),n),Dot(Cross(a,b),n)};
+            if (!(Dot(n,n) > 1e-12f) || !std::isfinite(Dot(n,n))) return false;
+        }
+        packed = Protocol::PackOctNormal(n.x,n.y,n.z);
+        return true;
+    }
+
     std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut, const std::vector<std::array<float,3>>& morph)
     {
         std::vector<uint16_t> indices(source.indexCount);
@@ -1776,6 +1834,8 @@ namespace
         if (std::any_of(indices.begin(), indices.end(), [&](uint16_t i) { return i >= source.vertexCount; }))
             return {};
         mesh->positions.resize(source.vertexCount);
+        mesh->normalType = source.normalType;
+        if (source.captureNormals) mesh->normals.resize(source.vertexCount);
         if (source.uvType)
             mesh->uvs.resize(source.vertexCount);
         const bool secondUV = source.uv1Type && source.uvType && !source.emissive && !source.decal &&
@@ -1796,7 +1856,7 @@ namespace
                     boneMap.clear();
             }
         }
-        const size_t last = size_t(source.vertexCount - 1) * source.stride + source.positionOffset + 12;
+        const size_t last = size_t(source.vertexCount) * source.stride;
         if (last > UINTPTR_MAX - source.vertices)
             return {};
         for (size_t i = 0; i < mesh->positions.size(); ++i)
@@ -1819,6 +1879,9 @@ namespace
                         return {};
                 }
             }
+            // Reject a bad optional stream without losing the mesh.
+            if (!mesh->normals.empty() && !ReadVertexNormal(source,vAddr,mesh->normals[i]))
+                mesh->normals.clear();
             if (secondUV)
             {
                 if (source.uv1Type == 2) mesh->colors[i] = Read<uint32_t>(vAddr + source.uv1Offset);
@@ -1921,6 +1984,7 @@ namespace
                         continue;
                     remap[index] = vertices;
                     mesh->positions[vertices] = mesh->positions[index];
+                    if (!mesh->normals.empty()) mesh->normals[vertices] = mesh->normals[index];
                     if (source.uvType)
                         mesh->uvs[vertices] = mesh->uvs[index];
                     if (!mesh->colors.empty())
@@ -1930,6 +1994,7 @@ namespace
                 for (auto& index : mesh->indices)
                     index = remap[index];
                 mesh->positions.resize(vertices);
+                if (!mesh->normals.empty()) mesh->normals.resize(vertices);
                 if (source.uvType)
                     mesh->uvs.resize(vertices);
                 if (!mesh->colors.empty())
@@ -2701,6 +2766,10 @@ namespace
                     }
                     if (!morph.empty()) source.morphHash = hash | 1u;
                 }
+                // Bind-pose normals cannot follow skinning or displacement.
+                // Keep geometry that fits the copy budget without the optional channel.
+                if (!vertexNormals || source.hasSkinning || source.storefront || source.decal || source.emissive || source.Bytes() > CopyBudget)
+                    source.captureNormals = false;
                 const auto entry = cache.find(source);
                 if (entry != cache.end())
                 {
@@ -6067,6 +6136,12 @@ namespace
         if (link.acknowledged != shared.SeenSerial)
         {
             link.acknowledged = shared.SeenSerial;
+            if (link.auditSubmitted && shared.SeenSerial == link.auditSerial)
+            {
+                FusionLog::Write("RayTracing", "Coverage", "serial %u, DX12 placed %u/%u\n",
+                    link.auditSerial, shared.BuiltInstances, link.auditSubmitted);
+                link.auditSubmitted = 0;
+            }
             // Increase the limit only after the helper has processed geometry. Empty startup packets keep the small first batch.
             if (shared.MeshResultCount != 0)
                 link.newMeshLimit = (std::min)(link.newMeshLimit + Connection::StartupMeshBatchStep, Protocol::MaxNewMeshes);
@@ -6153,6 +6228,17 @@ namespace
         uint32_t freeWorldBytes = (shared.Frame.BlasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
         uint32_t freeStorefrontBytes = Protocol::StorefrontBlasBudgetBytes;
         uint32_t skippedByBudget = 0;
+        // One full packet per interval. Motion-only packets reuse the membership.
+        const bool audit = debugSceneLog && snapshot && now >= link.nextAudit;
+        struct PacketAudit
+        {
+            uint32_t oversized = 0, deferred = 0, poseDeferred = 0, invalid = 0;
+            uint32_t uv = 0, secondUV = 0, smooth = 0, eligible = 0, noNormal = 0;
+            uint32_t diffuse = 0, diffuseRequested = 0, normal = 0, normalSources = 0;
+            uint32_t spec = 0, specSources = 0, dynamic = 0;
+            uint32_t normalRequests = 0, specRequests = 0;
+            std::array<uint32_t,D3DDECLTYPE_UNUSED> fallbackTypes{};
+        } counts;
         link.moreToSend = false;
         if (snapshot)
             for (size_t index = 0; index < snapshot->Size(); ++index)
@@ -6164,6 +6250,7 @@ namespace
                 const uint32_t boneCount = isDynamic ? uint32_t(instance.palette->size()) : 0u;
                 const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
                 const auto& posVec = mesh.positions;
+                const bool hasNormals = !isDynamic && !mesh.normals.empty() && mesh.normals.size() == posVec.size();
                 const auto known = link.meshCosts.find(meshId);
                 const bool firstInstance = known == link.meshCosts.end() || known->second.admitted != nextGeneration;
                 auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
@@ -6187,9 +6274,14 @@ namespace
                 {
                     const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
                     const bool hasColors = mesh.colors.size() == posVec.size() && !mesh.colors.empty();
+                    const uint32_t profile = (mesh.pbr >> 24) & 7u;
+                    const bool atlasDetail = (mesh.surface & Protocol::SurfaceFlags::Pbr) && profile >= 1u && profile <= 4u;
+                    const bool tangents = hasUvs && !isDynamic && !mesh.storefront && !mesh.emissive &&
+                        (mesh.normalTexture || atlasDetail);
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
                         (hasColors ? Protocol::GeometryFlags::HasColors : 0u) |
-                        (mesh.normalTexture && !isDynamic && !mesh.storefront && !mesh.emissive ? Protocol::GeometryFlags::Tangents : 0u) |
+                        (hasNormals ? Protocol::GeometryFlags::HasNormals : 0u) |
+                        (tangents ? Protocol::GeometryFlags::Tangents : 0u) |
                         (mesh.emissive ? Protocol::GeometryFlags::Emissive : 0u) |
                         (mesh.cutout ? Protocol::GeometryFlags::Cutout : 0u) |
                         (isDynamic ? Protocol::GeometryFlags::Dynamic : 0u) |
@@ -6201,25 +6293,34 @@ namespace
                     };
                     const size_t payload = sizeof(record) + size_t(Protocol::GeometryPayload(record));
                     if (payload > Protocol::GeometryCapacity)
+                    {
+                        ++counts.oversized;
                         continue;
+                    }
                     const float pressure = std::clamp(shared.Frame.EffectPressure, 0.f, 1.f);
                     const auto meshLimit = uint32_t(link.newMeshLimit * (1.f - pressure * 0.75f));
                     const auto byteLimit = size_t(Protocol::GeometryCapacity * (1.f - pressure * 0.75f));
                     if (newMeshes >= meshLimit || (newMeshes && bytes + payload > byteLimit) ||
                         payload > Protocol::GeometryCapacity - bytes)
                     {
+                        ++counts.deferred;
                         link.moreToSend = true;
                         continue;
                     }
                     RenderScene::MeshView source{RenderScene::Raw(posVec),RenderScene::Raw(mesh.indices)};
                     if (hasUvs) source.uv = RenderScene::Raw(mesh.uvs);
                     if (hasColors) source.colors = RenderScene::Raw(mesh.colors);
+                    if (hasNormals) source.normals = RenderScene::Raw(mesh.normals);
                     if (isDynamic)
                     {
                         if (!instance.deform) source.skin = RenderScene::Raw(mesh.skin);
                         source.palette = RenderScene::Raw(*instance.palette);
                     }
-                    if (!RenderScene::AppendGeometry(shared,bytes,record,source)) continue;
+                    if (!RenderScene::AppendGeometry(shared,bytes,record,source))
+                    {
+                        ++counts.invalid;
+                        continue;
+                    }
                     ++newMeshes;
                 }
                 else if (isDynamic && firstInstance)
@@ -6233,6 +6334,7 @@ namespace
                     source.palette = RenderScene::Raw(*instance.palette);
                     if (!RenderScene::AppendGeometry(shared,bytes,record,source))
                     {
+                        ++counts.poseDeferred;
                         // Never pair an old pose with the new transform. Leave this mesh out until it fits.
                         link.moreToSend = true;
                         continue;
@@ -6342,12 +6444,59 @@ namespace
                     if (mesh.specTexture)
                         out.MaterialSlots |= PublishTexture(mesh.specTexture, instance.closeTexture, serial, now, decodeBudget, texBytes) << 16;
                 }
+                if (audit)
+                {
+                    counts.dynamic += isDynamic;
+                    counts.uv += !mesh.uvs.empty();
+                    counts.secondUV += (mesh.surface & Protocol::SurfaceFlags::SecondUV) != 0;
+                    if (!isDynamic && mesh.skin.empty() && !mesh.storefront && !mesh.decal && !mesh.emissive)
+                    {
+                        ++counts.eligible;
+                        if (hasNormals) ++counts.smooth;
+                        else if (mesh.normalType < counts.fallbackTypes.size()) ++counts.fallbackTypes[mesh.normalType];
+                        else ++counts.noNormal;
+                    }
+                    if (!mesh.storefront && !mesh.uvs.empty() && (diffuse || instance.overrideTexture))
+                    {
+                        ++counts.diffuseRequested;
+                        counts.diffuse += diffuseSlot != 0;
+                    }
+                    if (!mesh.emissive && mesh.normalTexture)
+                    {
+                        ++counts.normalSources;
+                        counts.normalRequests += diffuseSlot && instance.detailedTexture && !isDynamic;
+                        counts.normal += (out.MaterialSlots & 65535u) != 0;
+                    }
+                    if (!mesh.emissive && mesh.specTexture)
+                    {
+                        ++counts.specSources;
+                        counts.specRequests += diffuseSlot && instance.detailedTexture;
+                        counts.spec += (out.MaterialSlots >> 16) != 0;
+                    }
+                }
                 out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : mesh.pbr;
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
         if (sweepCaches)
             std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
         PublishSigns(shared, snapshot.get());
+        if (audit)
+        {
+            link.nextAudit = now + 3000;
+            link.auditSerial = serial;
+            link.auditSubmitted = instances;
+            FusionLog::Write("RayTracing", "Coverage", "serial %u, submitted %u/%zu, world clipped before snapshot %zu, BLAS budget %u, queued %u, pose deferred %u, oversized %u, invalid %u\n",
+                serial, instances, snapshot->Size(), snapshot->world ? snapshot->world->size()-snapshot->worldCount : 0,
+                skippedByBudget, counts.deferred, counts.poseDeferred, counts.oversized, counts.invalid);
+            FusionLog::Write("RayTracing", "Coverage", "serial %u, dynamic %u, UV0 %u, UV1 %u, smooth %u/%u, no NORMAL0 %u, diffuse %u/%u, map bound/requested/source normal %u/%u/%u, specular %u/%u/%u\n",
+                serial, counts.dynamic, counts.uv, counts.secondUV, counts.smooth, counts.eligible, counts.noNormal,
+                counts.diffuse, counts.diffuseRequested,
+                counts.normal, counts.normalRequests, counts.normalSources, counts.spec, counts.specRequests, counts.specSources);
+            for (size_t type = 0; type < counts.fallbackTypes.size(); ++type)
+                if (counts.fallbackTypes[type])
+                    FusionLog::Write("RayTracing", "Coverage", "serial %u, NORMAL0 type %zu, geometric fallback %u\n",
+                        serial, type, counts.fallbackTypes[type]);
+        }
         shared.InstanceCount = instances;
         shared.MotionOnly = 0;
         shared.DynamicCount = static_cast<uint32_t>(std::ranges::count_if(link.dynamicSlots,
@@ -6396,6 +6545,7 @@ namespace
                 ReadSceneRules(ini);
                 IniReload::Add(ReadSceneRules);
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
+                vertexNormals = ini.ReadInteger("DEBUG", "RayTracingVertexNormals", 1) != 0;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));

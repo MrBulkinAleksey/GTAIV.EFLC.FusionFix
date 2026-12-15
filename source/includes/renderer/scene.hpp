@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 39;
+    constexpr uint32_t Version = 40;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -61,15 +61,17 @@ namespace RenderScene
         constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
         constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 or auxiliary UV after UVs
+        constexpr uint32_t HasNormals = 1u << 9; // static object-space oct32 after UVs and colors
         constexpr uint32_t Tangents = 1u << 7;
         constexpr uint32_t Emissive = 1u << 6; // non-opaque candidates must not be reported twice
     }
 
     static_assert(!(GeometryFlags::Deform & (GeometryFlags::HasUvs | GeometryFlags::Cutout |
         GeometryFlags::Dynamic | GeometryFlags::VertexUpdate | GeometryFlags::Storefront |
-        GeometryFlags::HasColors | GeometryFlags::Tangents | GeometryFlags::Emissive)));
+        GeometryFlags::HasColors | GeometryFlags::HasNormals | GeometryFlags::Tangents | GeometryFlags::Emissive)));
 
-    // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
+    // Model-space float3 positions, uint32 indices, optional half2 UVs,
+    // auxiliary colors and oct32 normals. Each attribute stream is per vertex.
     struct Geometry
     {
         uint64_t Id;
@@ -86,7 +88,8 @@ namespace RenderScene
         const uint64_t bones = uint64_t(g.Reserved) * 48;
         if (g.Flags & GeometryFlags::VertexUpdate) return bones;
         const uint64_t stride = 12 + ((g.Flags & GeometryFlags::HasUvs) ? 4 : 0) +
-            ((g.Flags & GeometryFlags::HasColors) ? 4 : 0) + ((g.Flags & GeometryFlags::Dynamic) ? 8 : 0);
+            ((g.Flags & GeometryFlags::HasColors) ? 4 : 0) + ((g.Flags & GeometryFlags::HasNormals) ? 4 : 0) +
+            ((g.Flags & GeometryFlags::Dynamic) ? 8 : 0);
         return stride * g.Vertices + uint64_t(g.Indices) * 4 + bones;
     }
 

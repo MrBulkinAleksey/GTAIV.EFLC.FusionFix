@@ -1,6 +1,6 @@
 # RenderScene with GTA IV
 
-The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. The initial format is little-endian FFSC version 1 with scene protocol 39. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. The initial format is little-endian FFSC version 1 with scene protocol 40. The reader also accepts version 39 recordings. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
 
 ## Start without game assets
 
@@ -143,6 +143,8 @@ The public C++20 headers live in `source/includes/renderer/`. They have no Windo
 See `source/helper/materialstudy.hpp` for a complete producer using only the public C++20 headers. It accepts a file and a value-initialized packet and has no GPU or game dependencies.
 
 Allocate one value-initialized `RenderScene::Packet` on the heap per stream. Use `RenderScene::Writer::Begin(epoch, frameIndex)` and populate the returned frame. Supply the camera in a Z-up world with metre units, row-major matrices, column-vector multiplication, translation-free projection and inverse, near and far clip planes, jitter in pixels, sky colours and light parameters. Set a new epoch on a world reset and resend all resources. The budget is fixed for the session.
+
+For rigid meshes set `GeometryFlags::HasNormals` and supply `MeshView::normals` as one object-space `PackOctNormal` word per vertex. The writer serializes this stream after optional UVs and colors. It takes precedence over legacy PBR normals and can coexist with secondary UVs. Dynamic geometry and pose updates reject this flag.
 
 For a custom PBR material, combine `SurfaceFlags::Pbr` and `SurfaceFlags::PbrMaps` on the instance. Use the low and high 16 bits of `MaterialSlots` for tangent normal and metallic-roughness slots respectively. A normal map needs `GeometryFlags::Tangents` and UVs. Both map types need a nonzero diffuse texture slot. With these surface flags the optional `GeometryFlags::HasColors` stream stores one `PackOctNormal` word per vertex in object space. This stream also works on untextured smooth meshes. Use a matching helper when replaying new materials.
 

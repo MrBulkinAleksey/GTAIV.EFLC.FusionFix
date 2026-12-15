@@ -1,8 +1,18 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 39). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 40). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 See [RenderScene recording and offline replay](scene-replay.md) for recording a GTA IV sequence, opening it without the game and comparing material overrides.
+
+## Live GTA IV geometry and material coverage
+
+Set `RayTracingSceneLog = 1` under `[DEBUG]` and restart. Search the game log for `Coverage`. Each sample describes one full scene packet, at most once every three seconds. A stationary scene can reuse a previous packet indefinitely. Match the serial on the DX12 placement acknowledgement. If that packet was superseded before acknowledgement, use the next matched sample. The helper also reports `DXR coverage serial` on its own timer.
+
+* Submitted counts instances admitted from the snapshot. World clipping counts static instances lost at the final snapshot limit. The earlier collector log covers unloaded models, LOD and rejected mesh layouts. Queued and pose-deferred instances can return on a later transfer. BLAS budget, oversized geometry and invalid records are separate causes.
+* Smooth counts rigid meshes with a usable NORMAL0 stream per submitted instance. The denominator excludes skinned and deforming geometry, storefronts, decals and emissives. Fallback lines include the D3D9 declaration type for unsupported, disabled or invalid streams. UV1 counts retained vehicle overlay coordinates.
+* Diffuse counts assigned slots versus requested textures. Normal and specular maps report bound slots, requests after distance and eligibility checks, and source maps discovered by the adapter. These counts describe the submitted packet. View 16 depth agreement measures screen coverage separately.
+
+Compare view 18 and then views 21/22 with `RayTracingVertexNormals = 1` and `0` after separate restarts. Look for continuous highlights on rounded rigid objects, stable silhouettes and unchanged UV1 overlays. For atlas profiles 1–4 inspect the relief direction on rotated facades. Check streaming and memory after crossing a block. Normals cost four bytes per source vertex and twelve bytes per triangle in the DX12 attribute buffer.
 
 ## Sunlit vehicle paint
 

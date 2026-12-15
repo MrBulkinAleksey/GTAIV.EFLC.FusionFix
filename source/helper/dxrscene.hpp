@@ -39,7 +39,8 @@ namespace DxrScene
         uint32_t meshSlot;       // mesh hash, packed PBR override or emissive multiplier bits
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
         float previous[3][4];
-        uint32_t motionFrame, valid, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
+        // motionAndNormals bit 0 validates previous, bits 1..31 store the normal word offset.
+        uint32_t motionFrame, motionAndNormals, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
         uint32_t surface, layers, tint, damage;
         float current[3][4]; // deferred hit material frame
     };
@@ -133,6 +134,10 @@ namespace DxrScene
                     if (hardwareOpacity)
                         log("DXR uniform opacity maps: %zu resident meshes",size_t(std::count_if(bottoms.begin(),bottoms.end(),
                             [](const auto& pair){ return pair.second.opacitySlot!=0; })));
+                    const auto smoothCount = std::count_if(residentMeta.begin(),residentMeta.begin()+placedInstances,
+                        [](const auto& meta) { return (meta.motionAndNormals >> 1) != 0; });
+                    log("DXR coverage serial %u: %u/%u placed, %u with vertex normals",
+                        shared->Serial,placedInstances,shared->InstanceCount,uint32_t(smoothCount));
                     log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, signs.size(), shared->ResidentMeshes, built, rejectedMeshes,
                         residentTextures, residentTextureBytes / 1048576.0, texturePoolBytes / 1048576.0,
@@ -408,6 +413,7 @@ namespace DxrScene
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
             std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
             bool colors = false, tangents = false;
+            uint32_t smoothOffset = 0;
             uint32_t Words() const { return static_cast<uint32_t>(normals.size() + uvs.size()); }
             uint32_t triangleOffset = 0, blockerOffset = 0, rasterOffset = 0;
             bool dynamic = false;
@@ -1295,7 +1301,11 @@ namespace DxrScene
             bool hasBlockers = false;
             const bool tangents = hasUvs && !dynamic && (mesh.Flags & Protocol::GeometryFlags::Tangents);
             const uint32_t tangentBase = triCount * (hasColors ? 6u : 3u);
-            std::vector<uint32_t> uvs(tangentBase + (tangents ? triCount * 2u : 0u), 0u);
+            const uint32_t smoothBase = tangentBase + (tangents ? triCount * 2u : 0u);
+            const auto* smooth = (mesh.Flags & Protocol::GeometryFlags::HasNormals) ?
+                reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes +
+                    uint64_t(mesh.Vertices)*4*(int(hasUvs)+int(hasColors))) : nullptr;
+            std::vector<uint32_t> uvs(smoothBase + (smooth ? triCount * 3u : 0u), 0u);
             for (uint32_t t = 0; t < triCount; ++t)
             {
                 const uint32_t i0 = idx[t * 3 + 0];
@@ -1341,6 +1351,13 @@ namespace DxrScene
                         uvs[t * 3 + 0] = vertUvs[i0];
                         uvs[t * 3 + 1] = vertUvs[i1];
                         uvs[t * 3 + 2] = vertUvs[i2];
+                    }
+                    if (smooth)
+                    {
+                        const auto offset = smoothBase + t * 3u;
+                        uvs[offset] = smooth[i0];
+                        uvs[offset+1] = smooth[i1];
+                        uvs[offset+2] = smooth[i2];
                     }
                     if (vertColors)
                     {
@@ -1439,6 +1456,7 @@ namespace DxrScene
             }
             entry.uvs = std::move(uvs);
             entry.colors = hasColors;
+            entry.smoothOffset = smooth ? smoothBase : 0u;
             entry.tangents = tangents;
             entry.dynamic = dynamic;
             entry.deform = (mesh.Flags & Protocol::GeometryFlags::Deform) != 0;
@@ -1879,7 +1897,8 @@ namespace DxrScene
                     const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
                     const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
                     const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
-                    if (((mesh.Flags & Protocol::GeometryFlags::Deform) && mesh.Reserved != 8) ||
+                    if ((dynamic && (mesh.Flags & Protocol::GeometryFlags::HasNormals)) ||
+                        ((mesh.Flags & Protocol::GeometryFlags::Deform) && mesh.Reserved != 8) ||
                         (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
                         !mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
                         throw std::runtime_error("invalid scene mesh counts");
@@ -2370,6 +2389,8 @@ namespace DxrScene
                 meta.uvOffset = meta.triangleOffset + tris;
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
+                if (bottom.smoothOffset)
+                    meta.motionAndNormals = (meta.uvOffset + bottom.smoothOffset) << 1;
                 meta.materialSlots = instance.MaterialSlots;
                 std::memcpy(meta.current, instance.Transform, sizeof(meta.current));
                 meta.surface = instance.Surface;
@@ -2412,7 +2433,7 @@ namespace DxrScene
                     {
                         std::memcpy(meta.previous, lastTransforms[j].Transform, sizeof(meta.previous));
                         meta.motionFrame = shared->Frame.FrameIndex;
-                        meta.valid = 1;
+                        meta.motionAndNormals |= 1u;
                     }
                 }
                 if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)

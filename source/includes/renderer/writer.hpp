@@ -42,7 +42,7 @@ namespace RenderScene
 
     struct MeshView
     {
-        Bytes positions{}, indices{}, uv{}, colors{}, skin{}, palette{};
+        Bytes positions{}, indices{}, uv{}, colors{}, skin{}, palette{}, normals{};
     };
 
     // Adapter-independent serializer. Failure leaves the stream unchanged.
@@ -61,6 +61,8 @@ namespace RenderScene
         if (src.positions.size() != count*12 || src.indices.size() != (update ? 0 : mesh.Indices*4ull) ||
             src.uv.size() != ((mesh.Flags & F::HasUvs) ? count*4 : 0) ||
             src.colors.size() != ((mesh.Flags & F::HasColors) ? count*4 : 0) ||
+            (dynamic && (mesh.Flags & F::HasNormals)) ||
+            src.normals.size() != ((mesh.Flags & F::HasNormals) ? count*4 : 0) ||
             src.skin.size() != (dynamic && !deform ? count*8 : 0)) return false;
 
         auto* dst = packet.GeometryData+cursor;
@@ -75,6 +77,7 @@ namespace RenderScene
         copy(src.indices);
         copy(src.uv);
         copy(src.colors);
+        copy(src.normals);
         if (deform && count)
         {
             std::memset(dst,0,size_t(count)*8);
