@@ -1,0 +1,146 @@
+#pragma once
+
+#include <memory>
+#include "dxrscene.hpp"
+#include "dxrreflections.hpp"
+
+namespace RenderScene::DX12
+{
+    template<UINT Slots> using AsyncFog = DxrReflections::AsyncFog<Slots>;
+
+    // Optional guides for integrations which augment an existing rasterizer.
+    struct ScreenInputs
+    {
+        ID3D12Resource *color{}, *depth{}, *normal{}, *specular{}, *ssr{};
+        ID3D12Resource *glassColor{}, *diffuse{}, *material{}, *water{};
+        ID3D12Resource *environment{}, *motion{}, *reactive{};
+        const float* environmentView{};
+    };
+
+    struct Targets
+    {
+        UINT width{}, height{};
+        // A camera can write directly to a caller-owned HDR UAV. Integrations
+        // with a separate reflection UAV may request internal HDR storage.
+        ID3D12Resource *hdr{}, *reflection{}, *glass{};
+    };
+
+    struct Result
+    {
+        ID3D12Resource *color{}, *depth{}, *motion{}, *reflectionMotion{};
+        uint32_t view{};
+        bool glassWritten{}, reflectionWritten{}, pending{}, failed{};
+    };
+
+    // One instance per device and direct queue. The host owns submission,
+    // frame fences and presentation. The packet must outlive the frame.
+    template<UINT Slots>
+    class Renderer
+    {
+        using Log = DxrReflections::LogFunction;
+        std::unique_ptr<DxrScene::Scene> scene;
+        DxrReflections::Pass<Slots> pass;
+        ID3D12Device* adapter = nullptr;
+        ID3D12CommandQueue* direct = nullptr;
+        bool independent = false;
+
+    public:
+        void SetAdapter(UINT vendor, UINT id, bool radv) { pass.SetAdapter(vendor,id,radv); }
+        bool Ready() const { return Frame() && scene->HasTop(); }
+        bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }
+        const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }
+        bool IndependentCameraRequested() const
+        {
+            const auto* f = Frame();
+            return f && IndependentCamera(f->Fx.Debug,scene->RasterDisabled());
+        }
+        void InvalidateHistory() { pass.InvalidateHistory(); }
+        void ReleasePasses() { pass.Release(); }
+
+        // Call after draining in-flight work, before unmapping the packet.
+        void Release()
+        {
+            ReleasePasses();
+            scene.reset();
+            direct = nullptr;
+            adapter = nullptr;
+        }
+
+        bool Update(Packet& packet, ID3D12Device* device, ID3D12CommandQueue* queue, Log log, bool warmingUp = false)
+        {
+            if (!device || !queue || !log || (direct && (direct!=queue || adapter!=device))) return false;
+            if (packet.Signature != Magic) return true; // producer has not published yet
+            if (!scene) scene = std::make_unique<DxrScene::Scene>();
+            adapter = device;
+            direct = queue;
+            scene->Update(packet,device,queue,log,warmingUp);
+            return !scene->Unavailable();
+        }
+
+        Result Render(ID3D12GraphicsCommandList*& cmd, UINT slot, const Targets& targets, Log log,
+                      const ScreenInputs* screen = nullptr, AsyncFog<Slots>* fog = nullptr)
+        {
+            Result result;
+            if (!Ready()) return result;
+            auto* output = targets.reflection ? targets.reflection : targets.hdr;
+            if (!cmd || !output || !log || slot>=Slots || !targets.width || !targets.height ||
+                (screen && (!targets.reflection || !screen->color || !screen->depth || !screen->normal ||
+                            !screen->specular || (screen->environment && !screen->environmentView))))
+            {
+                result.failed = true;
+                return result;
+            }
+            if (!screen)
+            {
+                const auto* frame = Frame();
+                auto valid = [&](ID3D12Resource* resource)
+                {
+                    const auto d = resource->GetDesc();
+                    return d.Width>=targets.width && d.Height>=targets.height &&
+                        d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT && d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        d.DepthOrArraySize==1 && d.SampleDesc.Count==1 && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                };
+                if (!frame || !(frame->SceneEpoch & RasterEpoch) || !CameraView(frame->Fx.Debug) ||
+                    !valid(output) || (targets.hdr && targets.hdr!=output && !valid(targets.hdr)))
+                {
+                    result.failed = true;
+                    return result;
+                }
+            }
+            const bool cameraOnly = screen == nullptr;
+            if (independent != cameraOnly)
+            {
+                independent = cameraOnly;
+                pass.InvalidateHistory();
+            }
+            const ScreenInputs empty{};
+            const auto& s = screen ? *screen : empty;
+            result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,
+                s.color,s.depth,s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
+                s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
+                targets.width,targets.height,targets.hdr,result.color,log,independent);
+            // Optional camera failures leave a live host's original colour intact.
+            result.failed = pass.Failed() || (independent && !targets.reflection && pass.CameraFailed());
+            result.pending = pass.PipelinesPending();
+            result.reflectionWritten = pass.ReflectionWritten();
+            if (pass.MotionReady()) result.reflectionMotion = pass.MotionTexture();
+            result.view = pass.ActiveSceneView();
+            if (result.view>=RasterView)
+            {
+                result.depth = pass.RasterDepth();
+                result.motion = pass.RasterMotion();
+            }
+            return result;
+        }
+
+        void ConfirmSubmission(const Result& result)
+        {
+            if (result.view==ReducedRasterView && pass.CanReduceRaster()) scene->ConfirmReducedRaster();
+        }
+        void MarkFailed() { if (scene) scene->MarkFailed(); }
+        static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)
+        {
+            DxrReflections::Pass<Slots>::TransitionLighting(cmd,resource,read);
+        }
+    };
+}

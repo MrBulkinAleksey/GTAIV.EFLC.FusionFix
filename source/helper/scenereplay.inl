@@ -5,7 +5,7 @@ namespace SceneReplay
     using RS::Archive::Require;
     using File = std::unique_ptr<std::FILE,decltype(&std::fclose)>;
     using Path = std::filesystem::path;
-    using Camera = DxrReflections::Pass<1>;
+    using Camera = RS::DX12::Renderer<1>;
 
     File Open(const Path& path, const wchar_t* mode)
     {
@@ -252,7 +252,6 @@ namespace SceneReplay
     struct Player
     {
         Device device;
-        DxrScene::Scene scene;
         Camera camera;
         ComPtr<ID3D12Resource> target;
 
@@ -265,18 +264,17 @@ namespace SceneReplay
 
         bool Draw(const RS::Archive::Record& r)
         {
-            if (!scene.HasTop()) return false;
+            if (!camera.Ready()) return false;
             if (!target || target->GetDesc().Width != r.width || target->GetDesc().Height != r.height)
                 target = Target(device,r.width,r.height);
             const auto deadline = GetTickCount64()+180000;
             do
             {
                 auto* cmd = device.BeginImmediate();
-                const auto result = camera.RenderCamera(cmd,device.queue.Get(),0,scene,target.Get(),Log);
+                const auto result = camera.Render(cmd,0,{r.width,r.height,target.Get()},Log);
                 RequireGpu(device.SubmitImmediate(),"offline scene camera");
-                if (result==Camera::CameraResult::Drawn) return true;
-                if (result==Camera::CameraResult::Empty) return false;
-                Require(result==Camera::CameraResult::Pending,"offline camera failed");
+                Require(!result.failed,"offline camera failed");
+                if (!result.pending) return result.color==target.Get();
                 Sleep(10);
             } while (GetTickCount64()<deadline);
             throw std::runtime_error("scene pipelines did not finish in time");
@@ -324,7 +322,7 @@ namespace SceneReplay
             return 0;
         }
         const uint32_t mode = argc>4 ? Number(argv[4]) : 21u;
-        Require(mode==15 || (mode>=17 && mode<=22),"choose view 15 or 17 through 22");
+        Require(RS::CameraView(mode),"choose view 15 or 17 through 22");
         uint32_t last = argc>5 ? Number(argv[5]) : 0;
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
@@ -356,8 +354,8 @@ namespace SceneReplay
             Require(sequence.Apply(f,settings.view),"invalid camera basis or light settings");
             Require(RS::SelectCamera(f,mode,drawn && (f.Flags & RS::ReflectionFlags::HistoryValid)),
                 "unsupported offline camera");
-            player->scene.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log,false);
-            Require(!player->scene.Unavailable(),"failed to restore scene");
+            Require(player->camera.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log),
+                "failed to restore scene");
             // Always consume preceding uploads, even for single-frame exports.
             if (i+history>=last) drawn = player->Draw(r);
         }

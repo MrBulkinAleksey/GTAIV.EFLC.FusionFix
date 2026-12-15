@@ -2468,7 +2468,7 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::ResetCache;
             if (Upscaler::SetRayTracingFrame)
             {
-                Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius);
+                frame.RtIndependentCamera = Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius);
                 PublishedRT = true;
             }
 

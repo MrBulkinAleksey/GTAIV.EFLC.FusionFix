@@ -113,10 +113,15 @@ namespace RenderScene
         return true;
     }
 
+    constexpr bool CameraView(uint32_t view)
+    {
+        return view == RasterView || (view >= 17 && view <= 22);
+    }
+
     // A standalone camera never samples a game's screen-space buffers.
     inline bool SelectCamera(FrameData& f, uint32_t view, bool history)
     {
-        if (view != RasterView && (view < 17 || view > 22)) return false;
+        if (!CameraView(view)) return false;
         f.SceneEpoch |= RasterEpoch;
         f.Fx.Debug = view;
         f.Water = 0;

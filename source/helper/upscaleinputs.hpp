@@ -130,6 +130,6 @@ public:
     void Transition(ID3D12GraphicsCommandList* cmd, bool read)
     {
         for (auto res : { motion.Get(), reactive.Get(), composition.Get() })
-            DxrReflections::Pass<Device::Frames>::TransitionLighting(cmd, res, read);
+            RenderScene::DX12::Renderer<Device::Frames>::TransitionLighting(cmd, res, read);
     }
 };

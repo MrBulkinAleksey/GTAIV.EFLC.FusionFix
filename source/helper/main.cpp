@@ -53,8 +53,7 @@
 #include "renderer/view.hpp"
 #include "materialstudy.hpp"
 #include "sceneimport.hpp"
-#include "dxrscene.hpp"
-#include "dxrreflections.hpp"
+#include "renderer_dx12.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace Protocol = UpscalerProtocol;
@@ -237,7 +236,7 @@ namespace
                 return true;
             }
         };
-        DxrReflections::AsyncFog<Frames> fog;
+        RenderScene::DX12::AsyncFog<Frames> fog;
         Ring direct;
         Ring compute;                       // its queue is empty when it could not be made
         Ring* current = &direct;            // the ring of the frame being recorded
@@ -1975,8 +1974,8 @@ namespace
         GtaIV::SceneSource gameScene;
         RenderScene::Recorder recorder;
         uint32_t capturedEpoch = 0;
-        std::unique_ptr<DxrScene::Scene> rayTracingScene;
-        DxrReflections::Pass<Device::Frames> rayTracingReflections;
+        RenderScene::DX12::Renderer<Device::Frames> renderer;
+        bool previousIndependent = false;
         uint32_t previousSceneView = 0;
         bool rayTracingFailed = false;
         DLSS dlss;
@@ -2053,7 +2052,7 @@ namespace
             fsr.Release();
             fsr.ReleaseFrameGeneration();
             inputs = {};
-            rayTracingReflections.InvalidateHistory();
+            renderer.InvalidateHistory();
             device.ReleaseTextures();
             backend = Protocol::Backend::None;
 
@@ -2064,15 +2063,15 @@ namespace
             OpenGameFence();
             const auto releaseUnusedRayTracing = [&]
             {
-                if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
-                    rayTracingReflections.Release();
                 if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
                 {
-                    rayTracingScene.reset();
+                    renderer.Release();
                     recorder.Stop();
                     gameScene.Reset();
                     rayTracingFailed = false;
                 }
+                else if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
+                    renderer.ReleasePasses();
             };
             releaseUnusedRayTracing();
             outputWidth = shared.OutputWidth ? shared.OutputWidth : width;
@@ -2311,8 +2310,7 @@ namespace
             rayTracingFailed = true;
             connection.shared->DXRAvailable = 0;
             RequireGpu(device.Flush(), "retire ray tracing");
-            rayTracingReflections.Release();
-            rayTracingScene.reset();
+            renderer.Release();
             recorder.Stop();
             gameScene.Reset();
         }
@@ -2327,20 +2325,17 @@ namespace
             const auto evaluateStart = GetTickCount64();
             if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
             {
-                if (!rayTracingScene)
-                    rayTracingScene = std::make_unique<DxrScene::Scene>();
                 if (auto* packet = gameScene.Acquire(shared.GameProcessId))
                 {
                     const bool updated = packet->Serial != packet->SeenSerial;
-                    rayTracingScene->Update(*packet,device.device.Get(),device.queue.Get(),Log,
+                    const bool available = renderer.Update(*packet,device.device.Get(),device.queue.Get(),Log,
                         dxrStartup == DxrStartup::Compiling);
                     recorder.Observe(*packet,dynamicResolution ? shared.RenderWidth : width,
                         dynamicResolution ? shared.RenderHeight : height,updated,
                         capturedEpoch != packet->Frame.SceneEpoch,shared.LogPath,Log);
                     capturedEpoch = packet->Frame.SceneEpoch;
+                    if (!available) ReleaseFailedRayTracing();
                 }
-                if (rayTracingScene->Unavailable())
-                    ReleaseFailedRayTracing();
             }
 
             FrameParams frame;
@@ -2371,18 +2366,20 @@ namespace
             frame.hudLess = shared.HudLess != 0;
 
             using T = Protocol::Texture;
+            const auto* rtFrame = renderer.Frame();
+            const bool independent = renderer.IndependentCameraRequested();
             const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
-                rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
-                device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
-            const bool dxrFrame = runRtReflections && rayTracingScene->Frame() &&
-                (rayTracingScene->Frame()->Flags & RayTracingSceneProtocol::ReflectionFlags::Enabled);
+                renderer.Ready() && device.Texture(T::RtReflection) &&
+                (independent || (device.Texture(T::RtNormal) && device.Texture(T::RtSpecular)));
+            const bool dxrFrame = runRtReflections && rtFrame &&
+                (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Enabled);
             const bool logDxrEvaluate = logFirstDxrEvaluate && dxrFrame;
             if (logDxrEvaluate) Log("DXR first scene ready for frame %llu, recording inputs", frame.frameId);
             shared.Progress = Protocol::EvaluateStage::BeginFrame;
             const auto beginFrameStart = GetTickCount64();
             const bool native = backend == Protocol::Backend::Native;
             const bool sideOutputs = native && shared.NativeSideOutputs;
-            bool wroteGlass = false;
+            RenderScene::DX12::Result rendered;
             ID3D12Resource* reflected = nullptr;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
             device.Stamp(cmd);
@@ -2391,70 +2388,90 @@ namespace
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
-                device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
-                const auto* rtFrame = rayTracingScene->Frame();
+                if (independent) device.Transition(cmd, true, { T::RtReflection });
+                else device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
                 const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
-                    rayTracingScene->HasStorefronts();
+                    renderer.HasStorefronts();
                 auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
-                auto glassColor = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor)
+                auto glassColor = !independent && rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor)
                     ? device.Texture(T::RtGlassSceneColor) : nullptr;
                 if (glass)
                     device.Transition(cmd, true, { T::RtGlassReflection });
                 if (glassColor)
                     device.Transition(cmd, true, { T::RtGlassSceneColor });
-                auto diffuse = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse)
+                auto diffuse = !independent && rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse)
                     ? device.Texture(T::RtDiffuse) : nullptr;
                 if (diffuse)
                     device.Transition(cmd, true, { T::RtDiffuse });
-                auto environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
+                auto environment = !independent && shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
                 if (environment) device.Transition(cmd, true, { T::RtEnvironment });
-                auto material = shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
+                auto material = !independent && shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
                 if (material) device.Transition(cmd, true, { T::RtMaterial });
-                auto water = rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
+                auto water = !independent && rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
                 if (water) device.Transition(cmd, true, { T::RtWater });
-                wroteGlass = rayTracingReflections.Execute(cmd, device.compute.queue ? &device.fog : nullptr, device.queue.Get(), device.direct.frame, *rayTracingScene,
-                    device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
-                    device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, material, water, environment, shared.Environment,
-                    device.Texture(T::Motion), frame.reactive ? device.Texture(T::Reactive) : nullptr, frame.width, frame.height,
-                    native ? device.Texture(T::Output) : nullptr, frame.litColor, Log);
+                RenderScene::DX12::ScreenInputs screen{};
+                if (!independent)
+                {
+                    screen.color = device.Texture(T::Color);
+                    screen.depth = device.Texture(T::Depth);
+                    screen.normal = device.Texture(T::RtNormal);
+                    screen.specular = device.Texture(T::RtSpecular);
+                    screen.ssr = device.Texture(T::RtSsr);
+                    screen.glassColor = glassColor;
+                    screen.diffuse = diffuse;
+                    screen.material = material;
+                    screen.water = water;
+                    screen.environment = environment;
+                    screen.environmentView = shared.Environment;
+                    screen.motion = device.Texture(T::Motion);
+                    screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
+                }
+                RenderScene::DX12::Targets targets{frame.width,frame.height,
+                    native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass};
+                rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
+                    independent ? nullptr : &screen,device.compute.queue ? &device.fog : nullptr);
+                frame.litColor = rendered.color;
                 if (environment) device.Transition(cmd, false, { T::RtEnvironment });
                 if (water) device.Transition(cmd, false, { T::RtWater });
                 if (material) device.Transition(cmd, false, { T::RtMaterial });
-                if (inputs.Available() && rayTracingReflections.MotionReady())
-                    reflected = rayTracingReflections.MotionTexture();
+                if (inputs.Available()) reflected = rendered.reflectionMotion;
                 if (diffuse)
                     device.Transition(cmd, false, { T::RtDiffuse });
                 if (glassColor)
                     device.Transition(cmd, false, { T::RtGlassSceneColor });
                 if (glass)
                     device.Transition(cmd, false, { T::RtGlassReflection });
-                device.Transition(cmd, false, { T::RtNormal, T::RtReflection, T::RtSsr });
+                if (independent) device.Transition(cmd, false, { T::RtReflection });
+                else device.Transition(cmd, false, { T::RtNormal, T::RtReflection, T::RtSsr });
             }
             // The optional PSO can become ready several frames after the
             // request. Reset on the actual colour switch in both directions.
-            const uint32_t sceneView = runRtReflections ? rayTracingReflections.ActiveSceneView() : 0u;
-            if (sceneView != previousSceneView)
+            const uint32_t sceneView = rendered.view;
+            const bool independentActive = independent && sceneView;
+            if (sceneView != previousSceneView || independentActive != previousIndependent)
             {
                 frame.reset = true;
                 previousSceneView = sceneView;
-                Log("DXR primary scene view %s (mode %u)", sceneView ? "active" : "off", sceneView);
+                previousIndependent = independentActive;
+                Log("DXR primary scene view %s (mode %u, independent %u)", sceneView ? "active" : "off",
+                    sceneView,unsigned(independentActive));
             }
             if (!native && sceneView >= RayTracingSceneProtocol::RasterView)
             {
-                frame.rasterDepth = rayTracingReflections.RasterDepth();
-                frame.rasterMotion = rayTracingReflections.RasterMotion();
+                frame.rasterDepth = rendered.depth;
+                frame.rasterMotion = rendered.motion;
                 frame.motion = frame.rasterMotion;
                 frame.reactive = false;
-                rayTracingReflections.TransitionLighting(cmd,frame.rasterDepth,true);
-                rayTracingReflections.TransitionLighting(cmd,frame.rasterMotion,true);
+                renderer.TransitionLighting(cmd,frame.rasterDepth,true);
+                renderer.TransitionLighting(cmd,frame.rasterMotion,true);
             }
             if (inputs.Available())
             {
-                if (reflected) rayTracingReflections.TransitionLighting(cmd, reflected, true);
+                if (reflected) renderer.TransitionLighting(cmd, reflected, true);
                 inputs.Dispatch(device, cmd, frame, reflected, false);
-                if (reflected) rayTracingReflections.TransitionLighting(cmd, reflected, false);
+                if (reflected) renderer.TransitionLighting(cmd, reflected, false);
             }
-            if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
+            if (runRtReflections && !independent) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
             if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
             shared.Progress = Protocol::EvaluateStage::Backend;
@@ -2488,18 +2505,18 @@ namespace
             if (frame.motion && frame.motion != frame.rasterMotion) inputs.Transition(cmd, false);
             if (frame.rasterDepth)
             {
-                rayTracingReflections.TransitionLighting(cmd,frame.rasterDepth,false);
-                rayTracingReflections.TransitionLighting(cmd,frame.rasterMotion,false);
+                renderer.TransitionLighting(cmd,frame.rasterDepth,false);
+                renderer.TransitionLighting(cmd,frame.rasterMotion,false);
             }
             if (!native && frame.litColor)
-                rayTracingReflections.TransitionLighting(cmd, frame.litColor, false);
+                renderer.TransitionLighting(cmd, frame.litColor, false);
             preparedFrameId = frame.frameId;
             preparedHudLess = frame.hudLess;
             device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
 
             if (!evaluated)
             {
-                rayTracingReflections.InvalidateHistory();
+                renderer.InvalidateHistory();
                 // Discard the failed SDK recording. The game's GPU may already be waiting for this output.
                 RequireGpu(SUCCEEDED(cmd->Close()), "discard evaluate");
                 device.direct.stampCounts[device.direct.frame] = 0;
@@ -2513,9 +2530,9 @@ namespace
             if (device.wine)
             {
                 if (!sideOutputs) device.CopyFromUav(cmd, T::Output);
-                if (evaluated && runRtReflections && rayTracingReflections.ReflectionWritten())
+                if (evaluated && runRtReflections && rendered.reflectionWritten)
                     device.CopyFromUav(cmd, T::RtReflection);
-                if (evaluated && wroteGlass)
+                if (evaluated && rendered.glassWritten)
                     device.CopyFromUav(cmd, T::RtGlassReflection);
             }
 
@@ -2541,7 +2558,7 @@ namespace
                         device.fog.done ? device.fog.done->GetCompletedValue() : 0ull, device.fog.serial);
                     RequireGpu(false, "DXR startup output");
                 }
-                if (evaluated && !rayTracingReflections.PipelinesPending())
+                if (evaluated && !rendered.pending)
                 {
                     if (dxrStartup == DxrStartup::Compiling)
                     {
@@ -2557,9 +2574,7 @@ namespace
                     }
                 }
             }
-            if (evaluated && sceneView == RayTracingSceneProtocol::ReducedRasterView && rayTracingScene &&
-                rayTracingReflections.CanReduceRaster())
-                rayTracingScene->ConfirmReducedRaster();
+            if (evaluated) renderer.ConfirmSubmission(rendered);
             shared.Progress = dxrStartup != DxrStartup::Ready && shared.DXRAvailable
                 ? Protocol::EvaluateStage::FinishWithoutScene : Protocol::EvaluateStage::Finish;
             const auto end = GetTickCount64();
@@ -2573,15 +2588,15 @@ namespace
                     upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
             }
             // Release() clears Failed(). Retire a failed DXR pass even if the upscaler also failed.
-            if (runRtReflections && rayTracingReflections.Failed())
+            if (runRtReflections && rendered.failed)
             {
-                rayTracingScene->MarkFailed();
+                renderer.MarkFailed();
                 ReleaseFailedRayTracing();
             }
             else if (!evaluated && runRtReflections)
             {
                 RequireGpu(device.Flush(), "discarded reflection history");
-                rayTracingReflections.Release();
+                renderer.ReleasePasses();
             }
             return evaluated;
         }
@@ -2795,7 +2810,7 @@ namespace
             device.adapter->GetDesc1(&adapterDesc);
             Log("Adapter: %ls", adapterDesc.Description);
             const bool radv = std::wcsstr(adapterDesc.Description, L"RADV") != nullptr;
-            rayTracingReflections.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv);
+            renderer.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv);
             if (radv) Log("RADV: using direct DXR reflection shading without material queues");
 
             // The runtimes are shipped in the game folder, next to vulkan.dll

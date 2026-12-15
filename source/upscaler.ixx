@@ -96,7 +96,8 @@ export namespace Upscaler
     };
     inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
     inline bool (*ObserveRayTracingLight)(const rage::CLightSource&, float twinSpacing) = nullptr;
-    inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius) = nullptr;
+    // Returns true when the camera needs only scene data for the current frame.
+    inline bool (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius) = nullptr;
     inline bool (*IsRayTracingReady)() = nullptr;
     inline bool (*RayTracingRequested)() = nullptr;
     inline void (*NotifyRayTracingEvaluated)(bool valid, uint32_t frame) = nullptr;
@@ -2078,6 +2079,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
         bool RtChangesColor = false;
+        bool RtIndependentCamera = false;
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
         IDirect3DTexture9* RtGlassSceneColor = nullptr; // lit opaque HDR scene, optional
@@ -2342,7 +2344,7 @@ export namespace Upscaler
         inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
         inputs[static_cast<size_t>(Protocol::Texture::Reactive)] = frame.Reactive;
         const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
-        if (rtActive)
+        if (rtActive && !frame.RtIndependentCamera)
         {
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;

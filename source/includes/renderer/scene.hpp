@@ -298,6 +298,12 @@ namespace RenderScene
     {
         constexpr uint32_t HiZ = 1u, Reservoirs = 2u, Spatial = 4u, Adaptive = 8u;
         constexpr uint32_t Repair = 16u, SkipScreen = 32u, SkipAO = 64u;
+        constexpr uint32_t ScreenInputs = 128u;
+    }
+
+    constexpr bool IndependentCamera(uint32_t view, uint32_t options)
+    {
+        return (view == 21u || view == 22u) && (options & RasterDisable::ScreenInputs);
     }
 
     namespace PerfDisable

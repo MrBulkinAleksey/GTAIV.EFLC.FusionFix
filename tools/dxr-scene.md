@@ -59,6 +59,21 @@ Mode 16 also logs the nearest missing and farther samples as normalized screen c
 
 Mode 23 can skip game-side SSR, SSGI, contact shadows, the SSR cloud map and ambient occlusion. The helper confirms a submitted frame only after a recent completed sample at the same resolution and scene epoch matches at least 95% of the game depth samples. Water and sky are excluded. This initial threshold needs in-game calibration. Readback lags by a frame slot. Camera cuts and gaps restore the passes. Base RAGE rendering still supplies comparison depth, the water guide and fallback. The renderer covers the resident DXR scene and does not reproduce every game effect.
 
+### Independent DX12 camera in GTA IV
+
+Use a matched ASI and helper. Enable DXR reflections and set the following under `[DEBUG]`. Reload with **Ctrl+Shift+F10**.
+
+```ini
+RayTracingDebugView = 21
+RayTracingIndependentCamera = 1
+```
+
+View 21 uses hybrid lighting. View 22 uses the experimental path tracer. Look for `DXR primary scene view active (mode 21, independent 1)` or its mode 22 equivalent in the helper log. Set `RayTracingIndependentCamera = 0` to compare against the same view with screen inputs. Use view 0 to return to ordinary gameplay. The switch leaves the other modes unchanged.
+
+The adapter sends mesh data, transforms, textures, materials, lights, camera and environment parameters. In these two modes it skips the extra shared normal, specular, SSR, diffuse, water, material ID, environment and glass scene colour transfers. The renderer produces HDR colour, depth and motion from its own visibility pass. There is no depth-based repair from the game's image or screen water mask. Gaps and objects behind missing geometry can become visible. Inspect car silhouettes, fences and water at a fixed camera position before comparing GPU times.
+
+RAGE still renders the original scene. The bridge keeps its base inputs for fallback, upscaling and presentation. The switch does not remove shared texture allocations. While the camera pipelines are pending the helper clears applicable reflection outputs and uses the game's original image. Switching the active camera resets temporal history.
+
 ### Raster comparisons
 
 Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual features. Changing this mask resets the raster history. Keep the chosen view in the INI when reloading.

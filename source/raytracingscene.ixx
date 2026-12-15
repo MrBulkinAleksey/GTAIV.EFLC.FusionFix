@@ -240,6 +240,7 @@ namespace
 
     // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
     Protocol::FrameData currentFrame{};
+    uint32_t currentRasterOptions = 0;
 
     struct PriorityPlane
     {
@@ -6051,7 +6052,7 @@ namespace
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
-        shared.RasterDisabled = disabledRaster.load();
+        shared.RasterDisabled = currentRasterOptions;
         if (snapshot && link.sent && snapshot->includeBuildings != link.sent->includeBuildings)
         {
             shared.Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
@@ -6397,7 +6398,9 @@ namespace
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
                     recordFrames = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingRecordFrames", 0), 0, 600));
-                    disabledRaster = uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & 127u;
+                    const bool independent = reader.ReadInteger("DEBUG", "RayTracingIndependentCamera", 0) != 0;
+                    disabledRaster = (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & 127u) |
+                        (independent ? Protocol::RasterDisable::ScreenInputs : 0u);
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
@@ -6547,6 +6550,8 @@ namespace
                 Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
                 {
                     currentFrame = frame;
+                    // Snapshot once for both the bridge copy list and the scene packet.
+                    currentRasterOptions = disabledRaster.load();
                     const auto camera = MakePriorityCamera(frame);
                     {
                         std::lock_guard lock(priorityCameraMutex);
@@ -6555,6 +6560,7 @@ namespace
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
                     if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
                         activeRadius.store(sceneRadius);
+                    return Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
                 };
                 Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t mask) -> bool
                 {

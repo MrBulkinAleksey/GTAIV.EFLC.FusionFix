@@ -310,32 +310,7 @@ namespace DxrReflections
             std::fill_n(timingWritten, FrameSlots, false);
         }
 
-        // Independent producers need only a resident scene and a writable
-        // RGBA16F target. Poll Pending after submitting the list, as in live use.
-        enum class CameraResult { Empty, Pending, Drawn, Failed };
-        CameraResult RenderCamera(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, UINT frameSlot,
-            const DxrScene::Scene& scene, ID3D12Resource* target, LogFunction log)
-        {
-            if (!scene.HasTop()) return CameraResult::Empty;
-            if (!target || !cmd || !queue || frameSlot >= FrameSlots ||
-                !(scene.Frame()->SceneEpoch & Protocol::RasterEpoch) ||
-                scene.Frame()->Fx.Debug < Protocol::RasterView || scene.Frame()->Fx.Debug == 16u ||
-                scene.Frame()->Fx.Debug > Protocol::LastSceneView) return CameraResult::Failed;
-            const auto d = target->GetDesc();
-            if (d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-                d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1 || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-                return CameraResult::Failed;
-            ID3D12Resource* lit = nullptr;
-            Execute(cmd,nullptr,queue,frameSlot,scene,
-                nullptr,nullptr,nullptr,nullptr,nullptr,target,
-                nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
-                UINT(d.Width),d.Height,target,lit,log,true);
-            if (failed || sceneViewFailed || raster.failed) return CameraResult::Failed;
-            // Allow optional volume and light-grid pipelines to converge even
-            // when the first export is also the only rendered frame.
-            if (pipelinesPending) return CameraResult::Pending;
-            return lit == target ? CameraResult::Drawn : CameraResult::Empty;
-        }
+        bool CameraFailed() const { return sceneViewFailed || raster.failed; }
 
         // True when this list wrote the optional storefront texture.
         bool Execute(ID3D12GraphicsCommandList*& cmd, AsyncFog<FrameSlots>* asyncFog, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
@@ -421,7 +396,19 @@ namespace DxrReflections
                         log("DXR scene view unavailable: %s", ex.what());
                     }
                 }
-                if (independent && (!rasterView || !sceneView)) return false;
+                if (independent && (!rasterView || !sceneView))
+                {
+                    // Show the original frame during camera pipeline compilation.
+                    // Live integrations must still retire last frame's side outputs.
+                    InvalidateHistory();
+                    if (output != nativeOutput && (frame->Flags & Protocol::ReflectionFlags::Reflections))
+                    {
+                        ClearOutput(cmd,output,0);
+                        clearedReflection = true;
+                    }
+                    if (glass) ClearOutput(cmd,glass,7);
+                    return glass != nullptr;
+                }
                 // Lighting-only sessions need none of the six full-size reflection UAVs.
                 // Keep allocated targets alive across toggles for in-flight descriptor slices.
                 const bool reflections = !sceneView && (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
@@ -668,6 +655,7 @@ namespace DxrReflections
                 cb.nearClip = frame->NearClip;
                 cb.farClip = frame->FarClip;
                 cb.flags = frame->Flags;
+                if (independent) cb.flags &= F::Enabled | F::Emissive | F::Fog | F::ResetCache;
                 if (!lighting) cb.flags &= ~(F::Lighting | F::Reservoirs);
                 if (sceneView)
                 {
@@ -1227,7 +1215,7 @@ namespace DxrReflections
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput, rasterGi && (cb.giMode & 3u));
 
                 if (glass && !traceGlass) ClearOutput(cmd, glass, 7);
-                if (!independent && sceneView && (frame->Flags & F::Reflections))
+                if (output != nativeOutput && sceneView && (frame->Flags & F::Reflections))
                 {
                     ClearOutput(cmd, output, 0);
                     clearedReflection = true;
