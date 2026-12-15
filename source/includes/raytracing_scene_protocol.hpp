@@ -321,6 +321,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t DescriptorBlocks = 8388608u;
         constexpr uint32_t NeeUploads = 16777216u;
         constexpr uint32_t SignWeights = 33554432u;
+        constexpr uint32_t LightingStores = 67108864u;
     }
 
     struct Effects

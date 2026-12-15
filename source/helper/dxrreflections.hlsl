@@ -4188,13 +4188,13 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
         dot(UnpackOctNormal(guide.xy), n) > 0.99;
 }
 
-float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue, bool building)
+float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue, bool building,
+    out float4 fastSample)
 {
     const float depth = dot(worldToClip[3].xyz, relativePos);
     const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
     lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -max(luma, 0.0001) : luma);
-    if (passOptions.y)
-        fastLighting[cell] = float4(clamp(sampleValue.rgb, -64.0, 64.0), 0.0);
+    fastSample = float4(clamp(sampleValue.rgb, -64.0, 64.0), 0.0);
     if (!(flags & FlagHistoryValid)) return sampleValue;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
     if (prev.w <= 0.01) return sampleValue;
@@ -4295,7 +4295,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             float floorNoise = 0.006 + 0.04 * RadiancePeak(abs(fast));
             float variance = lerp(recent.w, min(dot(delta,delta) / 3.0,
                 2.0 * recent.w + 4.0 * floorNoise * floorNoise), rate);
-            fastLighting[cell] = float4(fast, min(variance, 4096.0));
+            fastSample = float4(fast, min(variance, 4096.0));
             float band = floorNoise + 1.6 * sqrt(max(variance, 0.0));
             float3 difference = prior - fast;
             float ratio = RadiancePeak(abs(difference)) / band;
@@ -5131,27 +5131,29 @@ bool ShadeDiffuseHit(uint2 cell, RayDesc ray, bool coarse, inout HitInfo hit)
     return ResolveMaterial(ray,coarse,hit,instanceId,primitiveId,bary,InstanceTransform(instanceId),local);
 }
 
-[numthreads(8, 8, 1)]
-void TraceLighting(uint3 id : SV_DispatchThreadID)
+void ClearLightingSample(uint2 cell)
 {
-    if (any(id.xy * 2u >= renderSize)) return;
-    lightingDelta[id.xy] = 0.0;
+    lightingDelta[cell] = 0.0;
+    if (passOptions.y) fastLighting[cell] = float4(0,0,0,-1);
+    if (flags & FlagLightingHistory) lightingSurface[cell] = 0.0;
+}
+
+bool WriteLightingSample(uint3 id)
+{
     if (blockerCount && !reuseBlockers) localBlocker[id.xy] = 0u;
-    if (passOptions.y) fastLighting[id.xy] = float4(0,0,0,-1);
 #ifndef DEFERRED_DIFFUSE
     if (giMode) giReservoirs[id.xy * uint2(4,2) + uint2(3,0)] = 0u;
 #endif
-    if (flags & FlagLightingHistory) lightingSurface[id.xy] = 0.0;
     if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
     const uint2 pixel = LightingPixel(id.xy);
-    if (waterFlags && waterGuide[pixel].z > 0.0) return;
+    if (waterFlags && waterGuide[pixel].z > 0.0) return false;
     bool valid;
     const float3 relativePos = RelativeWorldAt(int2(pixel), valid);
-    if (!valid) return;
+    if (!valid) return false;
     const float3 eye = EyePosition();
     const float distanceToEye = length(relativePos);
     const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
-    if (fade <= 0.0) return;
+    if (fade <= 0.0) return false;
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(n, relativePos) > 0.0) n = -n;
     const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
@@ -5261,11 +5263,26 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     }
     const float shadow = shop.shadow + (1.0 - shop.shadow) * min(occlusion, 0.65);
     const float4 result = float4(indirect - windowAbsorption, shadow) * fade;
-    if (!all(isfinite(result))) return;
+    if (!all(isfinite(result))) return false;
     float4 filtered = result;
+    float4 fastSample = float4(0,0,0,-1);
     if (flags & FlagLightingHistory)
-        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building);
+        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building, fastSample);
+    if (passOptions.y) fastLighting[id.xy] = fastSample;
     lightingDelta[id.xy] = filtered;
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void TraceLighting(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy * 2u >= renderSize)) return;
+    // Each thread owns one cell. Keep reservoir and blocker initialization
+    // independent since their writes can be skipped even for valid samples.
+    const bool eager = (disabledOptimizations & 67108864u) != 0u;
+    if (eager) ClearLightingSample(id.xy);
+    const bool written = WriteLightingSample(id);
+    if (!written && !eager) ClearLightingSample(id.xy);
 }
 
 // The D3D9 water draw owns the visibility mask. Its depth is linear view Z,
