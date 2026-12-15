@@ -318,6 +318,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t StaticVisibility = 1048576u;
         constexpr uint32_t PoseCopies = 2097152u;
         constexpr uint32_t MeshMembership = 4194304u;
+        constexpr uint32_t DescriptorBlocks = 8388608u;
     }
 
     struct Effects

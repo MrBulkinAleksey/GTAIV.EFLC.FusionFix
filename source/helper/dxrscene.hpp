@@ -592,7 +592,41 @@ namespace DxrScene
             UINT index{};
         } spare[2];
         UINT packetIndex = 0, nextPacket = 0;
-        uint64_t packetDone = 0, revision = 0, currentRevision = 0;
+        uint64_t packetDone = 0, revision = 0, currentRevision = 0, fullRevision = 0;
+        static constexpr uint32_t DescsPerBlock = 64;
+        std::array<uint64_t, (Protocol::MaxInstances + DescsPerBlock - 1) / DescsPerBlock> blockRevision{};
+
+        // Each rotating upload buffer can be several scene builds behind.
+        // Merge adjacent changed blocks without reading write-combined memory.
+        void UploadDescriptors(D3D12_RAYTRACING_INSTANCE_DESC* dst, uint32_t count,
+            uint32_t dynamicCount, bool motion, bool blocks)
+        {
+            auto copy = [&](uint32_t first, uint32_t end)
+            {
+                const size_t bytes = (end - first) * sizeof(*dst);
+                std::memcpy(dst + first, previousDescs.data() + first, bytes);
+                instanceBytes += bytes;
+            };
+            if (!blocks || !currentRevision)
+                copy(0, motion && currentRevision && currentRevision >= fullRevision ? dynamicCount : count);
+            else
+            {
+                const uint32_t limit = (count + DescsPerBlock - 1) / DescsPerBlock;
+                for (uint32_t i = 0; i < limit;)
+                {
+                    if (blockRevision[i] <= currentRevision)
+                    {
+                        ++i;
+                        continue;
+                    }
+                    const auto first = i++;
+                    while (i < limit && blockRevision[i] > currentRevision) ++i;
+                    copy(first * DescsPerBlock, (std::min)(count, i * DescsPerBlock));
+                }
+            }
+            currentRevision = revision;
+        }
+
         uint64_t metaBytes = 0, metaCopies = 0, instanceBytes = 0;
         uint32_t previousDynamicCount = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
@@ -1570,7 +1604,8 @@ namespace DxrScene
             for (auto& p : spare) p = {};
             singlePacket = false;
             packetIndex = nextPacket = 0;
-            packetDone = revision = currentRevision = 0;
+            packetDone = revision = currentRevision = fullRevision = 0;
+            blockRevision.fill(0);
             subsetRevision = uploadedSubsetRevision = 0;
             previousDescs.clear();
             staticGridValid = false;
@@ -1835,6 +1870,7 @@ namespace DxrScene
             const bool motion = shared->MotionOnly && !(hardwareOpacity && shared->TextureBytes) && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
                 comparable && previousDynamicCount == shared->DynamicCount;
             previousDynamicCount = shared->DynamicCount;
+            ++revision;
             queryBoxes[1].clear();
             if (!motion)
             {
@@ -1845,7 +1881,7 @@ namespace DxrScene
                 emitters.clear();
                 ++emitterRevision;
                 movingGlass = false;
-                ++revision;
+                fullRevision = revision;
                 previousDescs.resize(shared->InstanceCount);
             }
             uint32_t changed = 0, changedMasks = 0;
@@ -1941,16 +1977,19 @@ namespace DxrScene
 #endif
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
-                if (comparable && std::memcmp(&previousDescs[placed], &desc, sizeof(desc)))
+                const bool different = !comparable || std::memcmp(&previousDescs[placed], &desc, sizeof(desc));
+                if (comparable && different)
                 {
                     ++changed;
+                    blockRevision[placed / DescsPerBlock] = revision;
                     const auto oldMask = previousDescs[placed].InstanceMask;
                     membershipChanged |= oldMask != desc.InstanceMask;
                     changedMasks |= oldMask | desc.InstanceMask;
                     for (int axis = 0; axis < 3; ++axis)
                         travel = std::max(travel, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
                 }
-                previousDescs[placed] = desc;
+                if (different || (disabled & Protocol::PerfDisable::DescriptorBlocks))
+                    previousDescs[placed] = desc;
                 if (found->second.dynamic) found->second.instanceMasks |= desc.InstanceMask;
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
@@ -2092,6 +2131,7 @@ namespace DxrScene
             lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
             lastMotionFrame = shared->Frame.FrameIndex;
             const uint32_t count = motion ? placedInstances : placed;
+            if (!comparable || count != placedInstances) blockRevision.fill(revision);
             // A full packet can change textures or metadata alone. An identical
             // descriptor list and unchanged BLAS leave every TLAS valid.
             const auto nextMode = disabled & (Protocol::PerfDisable::Subsets |
@@ -2108,10 +2148,8 @@ namespace DxrScene
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
                 auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
-                const uint32_t writes = motion && currentRevision == revision ? shared->DynamicCount : count;
-                std::memcpy(descs,previousDescs.data(),writes*sizeof(*descs));
-                currentRevision = revision;
-                instanceBytes += uint64_t(writes)*sizeof(*descs);
+                UploadDescriptors(descs, count, shared->DynamicCount, motion,
+                    !(disabled & Protocol::PerfDisable::DescriptorBlocks));
                 // GPU lists store indices only. A matching packet can use them
                 // with fresh transforms. CPU lists contain full descriptors.
                 if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision)
