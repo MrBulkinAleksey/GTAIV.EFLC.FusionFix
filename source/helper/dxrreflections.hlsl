@@ -208,7 +208,7 @@ ByteAddressBuffer instanceMeta : register(t6);
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 SamplerState anisoSampler : register(s1);
-Texture2D<float4> bindlessTextures[256] : register(t0, space1);
+Texture2D<float4> bindlessTextures[1088] : register(t0, space1);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
 Texture2D<float4> gbufferDiffuse : register(t11);
@@ -469,7 +469,7 @@ float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
         return float4(0.24, 0.24, 0.25, 0.0);
     if ((info.w & (1u << 16u)) != 0u)
     {
-        uint idx = (info.w >> 20u) & 255u;
+        uint idx = (info.w >> 20u) & 2047u;
         float4 s = bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(anisoSampler, uv, lod);
         if ((info.w & 1u) != 0u)
             s.rgb = DecodeSrgb(s.rgb);
@@ -533,7 +533,7 @@ float SampleTextureAlpha(uint slot, float2 uv)
         return 1.0;
     if ((info.w & (1u << 16u)) != 0u)
     {
-        uint idx = (info.w >> 20u) & 255u;
+        uint idx = (info.w >> 20u) & 2047u;
         return bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(anisoSampler, uv, 0.0).a;
     }
     const uint2 extent = info.yz;

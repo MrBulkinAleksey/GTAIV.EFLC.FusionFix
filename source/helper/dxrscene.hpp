@@ -1071,7 +1071,9 @@ namespace DxrScene
                 const uint64_t payloadBytes = Protocol::TexturePayloadBytes(record);
                 if (payloadBytes > shared->TextureBytes - pixelsOffset)
                     break;
-                if (bcFormat && tier == Protocol::TextureTier::Close && tierIndex < Protocol::MaxBindlessTextures)
+                const uint32_t bindlessIdx = tier == Protocol::TextureTier::Close ? tierIndex :
+                    tier == Protocol::TextureTier::Detailed ? (256u + tierIndex) : UINT32_MAX;
+                if (bcFormat && bindlessIdx < Protocol::MaxBindlessTextures)
                 {
                     const DXGI_FORMAT dxgiFmt = bcFormat == Protocol::TextureFlags::Bc1 ? DXGI_FORMAT_BC1_UNORM :
                         bcFormat == Protocol::TextureFlags::Bc2 ? DXGI_FORMAT_BC2_UNORM : DXGI_FORMAT_BC3_UNORM;
@@ -1128,10 +1130,10 @@ namespace DxrScene
                             }
                             Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             staging.push_back(std::move(texUpload));
-                            if (bindlessTextures[tierIndex])
-                                staging.push_back(std::move(bindlessTextures[tierIndex]));
-                            bindlessTextures[tierIndex] = std::move(tex);
-                            bindlessFormats[tierIndex] = dxgiFmt;
+                            if (bindlessTextures[bindlessIdx])
+                                staging.push_back(std::move(bindlessTextures[bindlessIdx]));
+                            bindlessTextures[bindlessIdx] = std::move(tex);
+                            bindlessFormats[bindlessIdx] = dxgiFmt;
                             ++bindlessVersion;
 
                             if (!textureSizes[index]) ++residentTextures;
@@ -1144,7 +1146,7 @@ namespace DxrScene
                             ++coverage[index].version;
                             const uint64_t mapOffset = uint64_t(index) * 16;
                             std::memcpy(dst + shared->TextureBytes + mapOffset, opacity, sizeof(opacity));
-                            const uint32_t header[4] = { 0u, record.Width, record.Height, record.Flags | (1u << 16u) | (tierIndex << 20u) };
+                            const uint32_t header[4] = { 0u, record.Width, record.Height, record.Flags | (1u << 16u) | (bindlessIdx << 20u) };
                             std::memcpy(dst + offset, header, sizeof(header));
                             if (!transitioned)
                             {

@@ -103,9 +103,11 @@ namespace RenderScene
         if (fmt)
         {
             const uint32_t mips = (t.Flags & TextureFlags::MipMask) >> TextureFlags::MipShift;
-            return t.Slot && t.Slot <= MaxTextureSlots && tier == TextureTier::Close &&
+            const uint32_t maxDim = tier == TextureTier::Close ? 2048u : 1024u;
+            return t.Slot && t.Slot <= MaxTextureSlots &&
+                (tier == TextureTier::Close || tier == TextureTier::Detailed) &&
                 t.Slot - TextureBase(tier) <= TextureSlots(budget, tier) &&
-                t.Width >= 4u && t.Height >= 4u && t.Width <= 2048u && t.Height <= 2048u &&
+                t.Width >= 4u && t.Height >= 4u && t.Width <= maxDim && t.Height <= maxDim &&
                 (t.Width & 3u) == 0u && (t.Height & 3u) == 0u &&
                 (fmt == TextureFlags::Bc1 || fmt == TextureFlags::Bc2 || fmt == TextureFlags::Bc3) &&
                 mips <= 12u;

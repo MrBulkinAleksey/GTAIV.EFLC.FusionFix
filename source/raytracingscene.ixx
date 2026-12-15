@@ -1071,10 +1071,12 @@ namespace
             format = SafeGetD3DFormat(reinterpret_cast<IDirect3DTexture9*>(key.d3d));
         if (!format) return 0;
 
-        // Native compressed BC1/BC2/BC3 bindless fast-path for Close-tier textures (up to 2048px + hardware mips).
-        const bool canBindlessBc = level == Protocol::TextureTier::Close && !key.lens && key.d3d &&
+        // Native compressed BC1/BC2/BC3 bindless fast-path for Close (up to 2048px) and Detailed (up to 1024px) tiers.
+        const uint32_t maxBcDim = level == Protocol::TextureTier::Close ? 2048u : 1024u;
+        const bool canBindlessBc = (level == Protocol::TextureTier::Close || level == Protocol::TextureTier::Detailed) &&
+            !key.lens && key.d3d &&
             (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5) &&
-            width >= 64u && height >= 64u && width <= 2048u && height <= 2048u &&
+            width >= 64u && height >= 64u && width <= maxBcDim && height <= maxBcDim &&
             (width & 3u) == 0u && (height & 3u) == 0u;
         if (canBindlessBc && sizeof(Protocol::TextureRecord) < Protocol::TextureCapacity - bytes)
         {
@@ -1088,9 +1090,10 @@ namespace
             if (TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, payload, avail, copiedMips, copiedBytes))
             {
                 const uint32_t cost = (std::max)(1u, static_cast<uint32_t>(copiedBytes / (64u * 64u * 4u)));
-                if (cost <= budget.close)
+                auto& bcBudget = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
+                if (cost <= bcBudget)
                 {
-                    budget.close -= cost;
+                    bcBudget -= cost;
                     uint32_t slot = Protocol::TextureBase(level) + static_cast<uint32_t>(tier.slots.size()) + 1u;
                     if (recycle != tier.slots.end())
                     {
