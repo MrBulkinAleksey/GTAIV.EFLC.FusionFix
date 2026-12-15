@@ -650,7 +650,7 @@ namespace DxrReflections
                         cb.flags &= ~F::Fog;
                         return;
                     }
-                    if (!froxels) froxels = CreateUavTexture(160, 90 * 33, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    if (!froxels) froxels = CreateUavTexture(160, 90, DXGI_FORMAT_R16G16B16A16_FLOAT, 33);
                 });
                 if (!previousLighting) cb.flags &= ~F::Reservoirs;
                 prepare(F::Reservoirs, [&]
@@ -1225,10 +1225,12 @@ namespace DxrReflections
                         asyncFog->pending = true;
                         cmd = asyncFog->tail.Get();
                         bind(cmd);
-                        UavBarrier(cmd, froxels.Get());
                     }
+                    // The direct queue joins async integration before this transition.
+                    if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), true);
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
+                    if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), false);
                     if (surfaceLighting && previousLighting)
                     {
                         if (fastLighting) fastLighting.Swap(oldFastLighting);
@@ -1314,7 +1316,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1024;
-        static constexpr UINT SrvCount = 20;
+        static constexpr UINT SrvCount = 21;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 32;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -1559,14 +1561,14 @@ namespace DxrReflections
             cmd->ResourceBarrier(1, &b);
         }
 
-        ComPtr<ID3D12Resource> CreateUavTexture(UINT w, UINT h, DXGI_FORMAT fmt)
+        ComPtr<ID3D12Resource> CreateUavTexture(UINT w, UINT h, DXGI_FORMAT fmt, UINT16 depth = 1)
         {
             const D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
             D3D12_RESOURCE_DESC desc{};
-            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Dimension = depth > 1 ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             desc.Width = w;
             desc.Height = h;
-            desc.DepthOrArraySize = 1;
+            desc.DepthOrArraySize = depth;
             desc.MipLevels = 1;
             desc.Format = fmt;
             desc.SampleDesc.Count = 1;
@@ -1820,6 +1822,14 @@ namespace DxrReflections
             params[4].Descriptor.ShaderRegister = 2;
             rsDesc.NumParameters = 5;
             rsDesc.pParameters = params;
+            D3D12_STATIC_SAMPLER_DESC volumeSampler{};
+            volumeSampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+            volumeSampler.AddressU = volumeSampler.AddressV = volumeSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            volumeSampler.MaxAnisotropy = 1;
+            volumeSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            volumeSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            rsDesc.NumStaticSamplers = 1;
+            rsDesc.pStaticSamplers = &volumeSampler;
             ComPtr<ID3DBlob> blob, err;
             Check(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "could not serialize DXR root signature");
             rootHash = PipelineCache::Hash(blob->GetBufferPointer(), blob->GetBufferSize());
@@ -2094,7 +2104,17 @@ namespace DxrReflections
             makeTexUav(UavBase + 14, lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 15, previousSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 16, probes.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 17, froxels.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC fogWrite{};
+            fogWrite.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            fogWrite.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            fogWrite.Texture3D.WSize = 33;
+            device->CreateUnorderedAccessView(froxels.Get(), nullptr, &fogWrite, CpuHandle(UavBase + 17));
+            D3D12_SHADER_RESOURCE_VIEW_DESC fogRead{};
+            fogRead.Format = fogWrite.Format;
+            fogRead.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            fogRead.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            fogRead.Texture3D.MipLevels = 1;
+            device->CreateShaderResourceView(froxels.Get(), &fogRead, CpuHandle(20));
             makeTexUav(UavBase + 18, reservoirs.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 19, previousReservoirs.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 20, waterDelta.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

@@ -310,6 +310,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t SparseLights = 4096u;
         constexpr uint32_t FogLights = 8192u;
         constexpr uint32_t FogBlockers = 16384u;
+        constexpr uint32_t FogFilter = 32768u;
     }
 
     struct Effects

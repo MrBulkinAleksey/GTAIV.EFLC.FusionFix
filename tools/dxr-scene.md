@@ -165,7 +165,7 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch or 8191 for all thirteen. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch or 65535 for all sixteen. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
@@ -182,6 +182,11 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 1024 | Concurrent fog integration | Async fog, total and resolve including the queue wait |
 | 2048 | Reuse of subset index packets and unchanged specialised TLAS | Subset reuse counts, instance upload KiB, scene CPU and TLAS time |
 | 4096 | Sparse cluster masks and clustered primary lamp selection | Trace including grid build, surface and total with bit 512 clear |
+| 8192 | Fog lamp masks by cell and height | Fog, trace for reflected air and total in a street with many lamps |
+| 16384 | Verified sun and lamp blockers along a fog column | Volume shadow segments and avoided traversals with ray counters on |
+| 32768 | Hardware trilinear filtering of the fog volume | Resolve and total at native resolution |
+
+Compare 0 and 57344 with volumetric fog active. Use 1024 and 58368 to time integration on the direct queue. Check daylight shadows under an overpass and headlight beams at night. Move up a ramp through the lamp height range and check sky edges while the adaptive budget changes. Both filter paths read the same 160 × 90 × 33 FP16 volume. The hardware sampler can round interpolation weights differently from the manual eight reads. Compare 0 and 32768 to isolate that difference. The fourth batch shares the new 3D resource layout even with all three switches off.
 
 To isolate the third batch, compare 0 against 6144. Rotate the camera from a stationary car, then drive through traffic. Check that moving panes, headlights and their shadows track each car. A packet can reuse indices while transforms change. The GPU still gathers current transforms before rebuilding affected structures. For the lighting comparison, use a night scene with many lamps and look for changes in the brightest two lights and window shadows. The sparse grid skips empty blocks of 32 lights in submission order.
 

@@ -4299,7 +4299,9 @@ float2 DiffuseSample(uint key)
 
 static const uint FlagReservoirs = 1u << 30;
 RWTexture2D<float4> probeAtlas : register(u16);
-RWTexture2D<float4> fogAtlas : register(u17);
+RWTexture3D<float4> fogOutput : register(u17);
+Texture3D<float4> fogVolume : register(t20);
+SamplerState fogSampler : register(s0);
 RWTexture2D<uint> reservoirs : register(u18);
 RWTexture2D<uint> oldReservoirs : register(u19);
 
@@ -4421,7 +4423,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     const float3 view = UnprojectRelative((float2(id.xy) + 0.5) * float2(renderSize) / float2(160,90) + jitter, 0.0, valid);
     const float3 dir = valid ? normalize(view) : float3(0,0,1);
     float4 integral = float4(0,0,0,1);
-    fogAtlas[id.xy] = integral;
+    fogOutput[uint3(id.xy,0u)] = integral;
     uint sunHint = 0u, lampHint = 0u;
     const float sunLimit = min(maxRayDistance,120.0);
     const float3 sunlight = sunColor * sunIntensity * (0.18 + 0.7 * pow(saturate(dot(dir,sunDirection)), 8.0));
@@ -4442,9 +4444,11 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         const float opacity = 1.0 - exp(-density * (endDistance - start));
         integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
         integral.a *= 1.0 - opacity;
-        fogAtlas[id.xy + uint2(0,k * 90u)] = integral;
+        fogOutput[uint3(id.xy,k)] = integral;
         start = endDistance;
     }
+    // Guard the last active slice against interpolation into old data.
+    if (slices < 32u) fogOutput[uint3(id.xy,slices+1u)] = integral;
 }
 
 float4 FogAt(uint2 pixel, float distanceToEye)
@@ -4452,6 +4456,9 @@ float4 FogAt(uint2 pixel, float distanceToEye)
     const float2 xy = clamp((float2(pixel) + 0.5) * float2(160,90) / float2(renderSize) - 0.5, 0.0, float2(159,89));
     const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
     const float z = sqrt(saturate(distanceToEye / 96.0)) * float(slices);
+    [branch]
+    if (!(disabledOptimizations & 32768u))
+        return fogVolume.SampleLevel(fogSampler,(float3(xy,z)+0.5)/float3(160,90,33),0.0);
     const uint slice = min(slices - 1u, uint(z));
     const uint2 a = uint2(xy), b = min(a + 1u, uint2(159,89));
     const float2 f = frac(xy);
@@ -4459,9 +4466,9 @@ float4 FogAt(uint2 pixel, float distanceToEye)
     [unroll]
     for (uint k = 0; k < 2; ++k)
     {
-        const uint row = (slice + k) * 90u;
-        const float4 top = lerp(fogAtlas[uint2(a.x,a.y+row)], fogAtlas[uint2(b.x,a.y+row)], f.x);
-        const float4 bottom = lerp(fogAtlas[uint2(a.x,b.y+row)], fogAtlas[uint2(b.x,b.y+row)], f.x);
+        const uint layer = slice + k;
+        const float4 top = lerp(fogVolume.Load(int4(a.x,a.y,layer,0)),fogVolume.Load(int4(b.x,a.y,layer,0)),f.x);
+        const float4 bottom = lerp(fogVolume.Load(int4(a.x,b.y,layer,0)),fogVolume.Load(int4(b.x,b.y,layer,0)),f.x);
         sum += lerp(top,bottom,f.y) * (k == 0 ? 1.0 - (z - slice) : z - slice);
     }
     return sum;
