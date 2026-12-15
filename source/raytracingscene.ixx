@@ -24,6 +24,7 @@ module;
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 #include "FusionLog.hpp"
@@ -508,7 +509,7 @@ namespace
         uint32_t newMeshLimit = StartupMeshBatchStep;
         std::shared_ptr<const Snapshot> sent;
         std::vector<uint32_t> dynamicSlots, remappedSlots;
-        DxrScene::InstanceIndex motionIndex;
+        DxrScene::InstanceIndex motionIndex, poseIndex;
         std::vector<SignBinding> signs;
         std::array<uintptr_t, Protocol::MaxEmissiveDraws> signTextures{};
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
@@ -5794,7 +5795,10 @@ namespace
             remapped.resize(link.dynamicSlots.size());
         }
         size_t bytes = 0;
-        std::unordered_set<uint64_t> posed;
+        std::optional<std::unordered_set<uint64_t>> posed;
+        const bool indexPoses = !(shared.Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::MeshMembership);
+        if (!indexPoses) posed.emplace();
+        bool poseIndexReady = false;
         for (size_t k = 0; k < next.instances.size(); ++k)
         {
             const size_t i = sameOrder || indexed ? k : after[k];
@@ -5824,9 +5828,21 @@ namespace
                 a.surfaceOverride != b.surfaceOverride || a.colorRgb8 != b.colorRgb8)
                 return false;
             if (link.dynamicSlots[j] == UINT32_MAX || !a.dynamicMeshId) continue;
-            if (!a.palette || a.palette->empty() ||
-                !posed.insert(a.dynamicMeshId).second)
-                return false;
+            if (!a.palette || a.palette->empty()) return false;
+            if (indexPoses)
+            {
+                if (!poseIndexReady)
+                {
+                    link.poseIndex.Reset(next.instances.size());
+                    poseIndexReady = true;
+                }
+                const auto key = DxrScene::InstanceIndex::Hash(a.dynamicMeshId, 0);
+                if (link.poseIndex.Find(key, false, [&](size_t slot)
+                    { return next.instances[slot].dynamicMeshId == a.dynamicMeshId; }) != DxrScene::InstanceIndex::Missing)
+                    return false;
+                link.poseIndex.Insert(key, i);
+            }
+            else if (!posed->insert(a.dynamicMeshId).second) return false;
             bytes += sizeof(Protocol::Geometry) + a.palette->size() * sizeof(SkinMatrix);
             if (bytes > Protocol::GeometryCapacity) return false;
         }
@@ -6289,7 +6305,7 @@ namespace
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
-                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 4194303u;
+                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 8388607u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);

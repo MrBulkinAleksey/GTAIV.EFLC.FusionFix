@@ -14,6 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 #include "raytracing_scene_protocol.hpp"
@@ -677,7 +678,7 @@ namespace DxrScene
         bool pressure = false;
         using TransformKey = std::pair<uint64_t, uint32_t>;
         std::vector<Protocol::Instance> lastTransforms;
-        InstanceIndex transformIndex;
+        InstanceIndex transformIndex, meshIndex;
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
         uint32_t lastMotionFrame = 0;
@@ -1648,7 +1649,7 @@ namespace DxrScene
             }
 
             // Only scan all instances for BLAS eviction on membership changes or periodically.
-            std::unordered_set<uint64_t> used;
+            std::optional<std::unordered_set<uint64_t>> used;
             bool evicted = false;
             uint64_t retiredBytes = 0;
             uint64_t retiredStorefrontBytes = 0;
@@ -1658,12 +1659,24 @@ namespace DxrScene
                 residentStorefrontBytes * 100 >= uint64_t(Protocol::StorefrontBlasBudgetBytes) * limit;
             // A full packet can drop a skinned BLAS. Never reuse that pose on its return.
             const bool scanInstances = hasNewMeshes || !shared->MotionOnly || buildTick % 120 == 0;
+            const bool indexMeshes = !(disabled & Protocol::PerfDisable::MeshMembership);
             if (scanInstances)
             {
-                used.reserve(bottoms.size() + 256);
+                if (indexMeshes) meshIndex.Reset(shared->InstanceCount);
+                else used.emplace().reserve(bottoms.size() + 256);
                 for (uint32_t i = 0; i < shared->InstanceCount; ++i)
-                    used.insert(shared->Instances[i].Id);
+                {
+                    const auto id = shared->Instances[i].Id;
+                    if (indexMeshes) meshIndex.Insert(InstanceIndex::Hash(id, 0), i);
+                    else used->insert(id);
+                }
             }
+            auto inUse = [&](uint64_t id)
+            {
+                if (!indexMeshes) return used->contains(id);
+                return meshIndex.Find(InstanceIndex::Hash(id, 0), false, [&](size_t i)
+                    { return shared->Instances[i].Id == id; }) != InstanceIndex::Missing;
+            };
             // Overlap packet validation and membership lookup with the previous
             // GPU submission. Wait before touching staging or command allocators.
             if (sparse) BeginPacket();
@@ -1673,7 +1686,7 @@ namespace DxrScene
                 for (auto it = bottoms.begin(); it != bottoms.end();)
                 {
                     auto& bottom = it->second;
-                    if (used.contains(it->first))
+                    if (inUse(it->first))
                     {
                         bottom.unusedSince = 0;
                         ++it;
@@ -1785,7 +1798,7 @@ namespace DxrScene
                         }
                     }
                 }
-                else if (used.contains(mesh.Id))
+                else if (inUse(mesh.Id))
                 {
                     if (shared->MeshResultCount == Protocol::MaxNewMeshes)
                         throw std::runtime_error("too many new scene meshes");
