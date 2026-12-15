@@ -1031,12 +1031,12 @@ float4 FilterPane(float2 uv, float depth, float tolerance)
 // windscreen to replay rows even when the final colour is interpolated.
 float PaneDepth(float2 uv)
 {
+    float depth = tex2Dlod(VehicleGlassTex, float4(uv, 0, 0)).a;
+    [branch] if (depth <= 0.0) return 0.0;
     float2 texel = vec2RayReflectionInvSize;
     float2 offset = frac(uv / texel) - 0.5;
     float2 stepUV = sign(offset) * texel;
     uv -= offset * texel;
-    float depth = tex2Dlod(VehicleGlassTex, float4(uv, 0, 0)).a;
-    if (depth <= 0.0) return 0.0;
     float3 neighbours = float3(
         tex2Dlod(VehicleGlassTex, float4(uv + float2(stepUV.x,0), 0, 0)).a,
         tex2Dlod(VehicleGlassTex, float4(uv + float2(0,stepUV.y), 0, 0)).a,
@@ -1058,6 +1058,20 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float3 n;
     float3 C = SSRSurface(uv, vPos, n);
     if (C.z > 35.0) return 0.0;
+    // Average decoded normals on the same smooth panel. Packed low bits
+    // cannot be interpolated before decoding, especially at half resolution.
+    [branch] if (fUseGBufferNormals > 0.0)
+    {
+        float3 sum = n * 2.0;
+        [loop] for (int k = 0; k < 4; ++k)
+        {
+            float2 axis = k < 2 ? float2(1,0) : float2(0,1);
+            float3 tap = GBufferNormal(uv + axis * vec2RayReflectionInvSize * (k % 2 == 0 ? 1.0 : -1.0));
+            float d = dot(tap,n);
+            sum += tap * (sign(d) * smoothstep(0.9996,0.99995,abs(d)));
+        }
+        n = normalize(sum);
+    }
     float3 dir = reflect(normalize(C), n);
     float3 start = C + n * 0.025;
     bool cameraOnly;
@@ -1069,10 +1083,14 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float last = 0.0, lastGap = 0.0, bestT = 0.0, bestGap = 1e5;
     float2 bracket = 0.0, gaps = 0.0;
     bool lastValid = false;
+    // A pane edge may cut a step before a sign change. Move the interior
+    // samples across frames so coverage doesn't snap to fixed distance bands.
+    float phase = fTemporalBlend > 0.0 && fStepJitter > 0.0 && any(vec2NoiseOffset != 0.0)
+        ? PixelJitter(vPos + vec2NoiseOffset) - 0.5 : 0.0;
     [loop] [fastopt]
     for (int i = 1; i <= 24; ++i)
     {
-        float u = float(i) / 24.0;
+        float u = (float(i) + (i == 24 ? 0.0 : phase)) / 24.0;
         float t = 0.04 + 4.96 * u * u;
         float3 p = start + t * dir;
         float4 old = origin + t * stepClip;
@@ -1080,10 +1098,10 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         float2 at = ViewToUV(p);
         float2 prev = old.xy / old.w * float2(0.5, -0.5) + 0.5 + motion;
         if (any(min(at, prev) <= 0.0) || any(max(at, prev) >= 1.0)) break;
-        float4 pane = tex2Dlod(VehicleGlassTex, float4(prev, 0, 0));
-        float gap = pane.a - old.w;
+        float paneDepth = PaneDepth(prev);
+        float gap = paneDepth - old.w;
         float opaque = LinearDepth(at);
-        bool valid = pane.a > 0.0 && p.z <= opaque + 0.025 + 0.002 * p.z;
+        bool valid = paneDepth > 0.0 && p.z <= opaque + 0.025 + 0.002 * p.z;
         if (valid && abs(gap) < abs(bestGap))
         {
             bestT = t;
@@ -1113,13 +1131,6 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         last = t;
     }
     if (bestT <= 0.0) return 0.0;
-    // A point-sampled endpoint can look like an exact hit and prevent
-    // every refined candidate from winning. Compare at the same precision.
-    float4 seed = origin + bestT * stepClip;
-    float2 seedUV = seed.xy / seed.w * float2(0.5,-0.5) + 0.5 + motion;
-    bestGap = PaneDepth(seedUV) - seed.w;
-    if (bestT == bracket.x) gaps.x = bestGap;
-    if (bestT == bracket.y) gaps.y = bestGap;
     [loop] [fastopt]
     for (int j = 0; j < 5; ++j)
     {
@@ -1158,7 +1169,7 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 colour = FilterPane(pos,refined.w + bestGap,tolerance);
     // Temporal accumulation integrates partial coverage at the silhouette.
     float coverage = colour.a * (1.0 - smoothstep(0.5 * tolerance,tolerance,abs(bestGap)));
-    float threshold = fTemporalBlend > 0.0 ? PixelJitter(vPos + vec2NoiseOffset) : 0.5;
+    float threshold = fTemporalBlend > 0.0 ? PixelJitter(vPos.yx + vec2NoiseOffset) : 0.5;
     if (coverage <= threshold) return 0.0;
     return float4(clamp(colour.rgb / max(colour.a,0.001),0.0,HISTORY_CLAMP), bestT);
 }

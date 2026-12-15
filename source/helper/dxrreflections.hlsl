@@ -2441,7 +2441,30 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     // when the optional pre-fog copy is unavailable.
     const bool hasPreFog = (flags & FlagHasGlassSceneColor) != 0u;
     light = clamp(hasPreFog ? glassSceneColor[pixel].rgb : sceneColor[pixel].rgb, 0.0, 8.0);
-    if (spread <= 0.0) return true;
+    // Resolve subpixel hits on polished paint and the windscreen bounce
+    // around texel centres. Reject neighbours on a different depth layer.
+    [branch] if (!storefront && spread <= 0.002)
+    {
+        const float2 offset = frac(pixelF) - 0.5;
+        const int2 stepDir = int2(sign(offset));
+        const float2 f = abs(offset);
+        float weight = (1.0 - f.x) * (1.0 - f.y);
+        float3 sum = light * weight;
+        [unroll] for (int i = 1; i <= 3; ++i)
+        {
+            const int2 side = int2(i & 1, i >> 1);
+            const int2 tap = pixel + side * stepDir;
+            if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+            bool tapValid;
+            const float3 other = RelativeWorldAt(tap, tapValid);
+            if (!tapValid || abs(length(other) - length(seen)) > max(0.03, expected * 0.005)) continue;
+            const float2 w = lerp(1.0 - f, f, float2(side));
+            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * (w.x * w.y);
+            weight += w.x * w.y;
+        }
+        light = sum / weight;
+        return true;
+    }
     const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, storefront ? 0.0 : 1.0, 8.0);
     [branch]
     if (radius >= 0.75)
@@ -3550,7 +3573,23 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         return;
     }
 
-    const float3 shading = mirror ? normal : ReflectionNormal(pixel, normal);
+    float3 shading = normal;
+    [branch] if (paint && mirror)
+    {
+        // Match the glass replay on smooth paint. A tiny change in the
+        // encoded hood normal can move a reflected pane by several pixels.
+        float3 sum = normal * 2.0;
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            const int2 axis = k < 2 ? int2(1,0) : int2(0,1);
+            const int2 tap = clamp(pixel + axis * ((k & 1) ? -1 : 1), int2(0,0), int2(renderSize) - 1);
+            const float3 n = DecodeGBufferNormal(gbufferNormal[tap]);
+            const float d = dot(n,normal);
+            sum += n * (sign(d) * smoothstep(0.9996,0.99995,abs(d)));
+        }
+        shading = normalize(sum);
+    }
+    else if (!mirror) shading = ReflectionNormal(pixel, normal);
     float3 reflDir = reflect(forward, shading);
     if (!mirror && (flags & FlagRoughRays) && rough > 0.06)
     {
@@ -3574,7 +3613,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     if (dot(reflDir, shading) > 0.0)
     {
         RayDesc ray;
-        ray.Origin = eye + (relativePos + normal * max(0.06, 0.003 * dist));
+        ray.Origin = eye + (relativePos + (paint && mirror ? shading : normal) * max(0.06, 0.003 * dist));
         ray.Direction = reflDir;
         ray.TMin = 0.06;
         const float savings = max(budgetPressure, (flags & FlagAdaptive) ? 0.45 : 0.0) *
