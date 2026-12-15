@@ -857,7 +857,37 @@ namespace
             if (FAILED(d3dTex->GetLevelDesc(0, &desc)))
                 return false;
             if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM)
+            {
+                // Support dynamic in-world render targets (e.g. TV screens, computer monitors)
+                // via GPU->systemmem readback for modest sizes.
+                if (desc.Pool == D3DPOOL_DEFAULT && (desc.Usage & D3DUSAGE_RENDERTARGET) &&
+                    (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8) &&
+                    desc.Width == width && desc.Height == height && width <= 512 && height <= 512)
+                {
+                    IDirect3DDevice9* dev = nullptr;
+                    IDirect3DSurface9* srcSurf = nullptr;
+                    IDirect3DSurface9* sysSurf = nullptr;
+                    bool ok = false;
+                    if (SUCCEEDED(d3dTex->GetDevice(&dev)) && dev &&
+                        SUCCEEDED(d3dTex->GetSurfaceLevel(0, &srcSurf)) && srcSurf &&
+                        SUCCEEDED(dev->CreateOffscreenPlainSurface(width, height, desc.Format, D3DPOOL_SYSTEMMEM, &sysSurf, nullptr)) && sysSurf &&
+                        SUCCEEDED(dev->GetRenderTargetData(srcSurf, sysSurf)))
+                    {
+                        D3DLOCKED_RECT lr{};
+                        if (SUCCEEDED(sysSurf->LockRect(&lr, nullptr, D3DLOCK_READONLY)))
+                        {
+                            ok = lr.pBits && lr.Pitch > 0 && DecodeRawPixels(static_cast<const uint8_t*>(lr.pBits),
+                                static_cast<uint32_t>(lr.Pitch), width, height, static_cast<uint32_t>(desc.Format), outW, outH, dstRgba, lens);
+                            sysSurf->UnlockRect();
+                        }
+                    }
+                    if (sysSurf) sysSurf->Release();
+                    if (srcSurf) srcSurf->Release();
+                    if (dev) dev->Release();
+                    return ok;
+                }
                 return false;
+            }
             if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format))
                 return false;
             // Use the game's filtered mip instead of decimating level zero. Lens atlases
@@ -3867,6 +3897,7 @@ namespace
         float uvMin[2], uvMax[2];
         uintptr_t d3dTex;
         uint32_t texW, texH;
+        bool isDecal;
     };
     struct PendingBillboardTex
     {
@@ -3894,12 +3925,14 @@ namespace
         if (!real || FAILED(real->GetVertexShader(&vs)) || !vs) return;
         const auto id = DrawCapture::ShaderNumber(vs,false);
         vs->Release();
-        if (!IsSpriteShader(id)) return;
+        const bool isSprite = IsSpriteShader(id);
         DWORD dst = 0;
         float world[4][4];
         if (FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) ||
             (dst != D3DBLEND_ONE && dst != D3DBLEND_INVSRCALPHA) ||
             FAILED(real->GetVertexShaderConstantF(0,world[0],4))) return;
+        // Also admit alpha-blended dynamic decal quads (skidmarks, bullet holes, blood, blast marks).
+        if (!isSprite && dst != D3DBLEND_INVSRCALPHA) return;
         IDirect3DVertexDeclaration9* decl = nullptr;
         if (FAILED(real->GetVertexDeclaration(&decl)) || !decl) return;
         D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH+1]{};
@@ -3917,7 +3950,8 @@ namespace
             if (e.Usage == D3DDECLUSAGE_COLOR && e.Type == D3DDECLTYPE_D3DCOLOR) color = e.Offset;
             if (e.Usage == D3DDECLUSAGE_TEXCOORD && (e.Type == D3DDECLTYPE_FLOAT2 || e.Type == D3DDECLTYPE_FLOAT4)) texcoord = e.Offset;
         }
-        if (pos > stride-12 || size > stride-8 || color > stride-4) return;
+        const bool worldQuadDecal = !isSprite && pos <= stride-12 && color <= stride-4 && texcoord <= stride-8;
+        if (!worldQuadDecal && (pos > stride-12 || size > stride-8 || color > stride-4)) return;
         uintptr_t boundD3D = 0;
         uint32_t boundW = 0, boundH = 0;
         IDirect3DBaseTexture9* baseTex = nullptr;
@@ -3953,7 +3987,32 @@ namespace
             if (address > UINTPTR_MAX-stride) continue;
             float p[3], corner[2];
             uint32_t argb = 0;
-            if (!Copy(p,uintptr_t(address)+pos,sizeof(p)) || !Copy(corner,uintptr_t(address)+size,sizeof(corner)) ||
+            if (worldQuadDecal)
+            {
+                float loP[3] = { 1e9f, 1e9f, 1e9f }, hiP[3] = { -1e9f, -1e9f, -1e9f };
+                const UINT vertsPerQuad = (!indices && vertices == triangles*2) ? 4u : 6u;
+                bool okQuad = Copy(&argb, uintptr_t(address) + color, 4) && (argb >> 24);
+                for (UINT v = 0; okQuad && v < vertsPerQuad; ++v)
+                {
+                    UINT vi = (!indices && vertices == triangles*2) ? (i/6)*4 + v : i + v;
+                    if (indices)
+                    {
+                        const UINT bytes = format == D3DFMT_INDEX16 ? 2 : 4;
+                        vi = 0;
+                        if (!Copy(&vi, uintptr_t(indices) + (i + v)*bytes, bytes)) { okQuad = false; break; }
+                    }
+                    if (vi < first || vi - first >= vertices) { okQuad = false; break; }
+                    float vp[3];
+                    if (!Copy(vp, uintptr_t(data) + size_t(vi)*stride + pos, sizeof(vp))) { okQuad = false; break; }
+                    for (int k = 0; k < 3; ++k) { loP[k] = (std::min)(loP[k], vp[k]); hiP[k] = (std::max)(hiP[k], vp[k]); }
+                }
+                if (!okQuad) continue;
+                for (int k = 0; k < 3; ++k) p[k] = 0.5f * (loP[k] + hiP[k]);
+                corner[0] = 0.5f * (hiP[0] - loP[0]);
+                corner[1] = 0.5f * (std::max)(hiP[1] - loP[1], hiP[2] - loP[2]);
+                if (corner[0] < 0.02f && corner[1] < 0.02f) continue;
+            }
+            else if (!Copy(p,uintptr_t(address)+pos,sizeof(p)) || !Copy(corner,uintptr_t(address)+size,sizeof(corner)) ||
                 !Copy(&argb,uintptr_t(address)+color,4) || !(argb >> 24)) continue;
             float uvMin[2] = { 0.0f, 0.0f }, uvMax[2] = { 1.0f, 1.0f };
             if (texcoord <= stride-8)
@@ -3996,7 +4055,7 @@ namespace
             }
             if (!std::ranges::all_of(s.Position,[](float v){ return std::abs(v) < 20000.f; })) continue;
             s.Opacity = (dst == D3DBLEND_ONE ? 1.f : -1.f)*float(argb >> 24)/255.f;
-            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1]),{uvMin[0],uvMin[1]},{uvMax[0],uvMax[1]},boundD3D,boundW,boundH});
+            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1]),{uvMin[0],uvMin[1]},{uvMax[0],uvMax[1]},boundD3D,boundW,boundH,worldQuadDecal});
         }
     }
 
@@ -4057,7 +4116,7 @@ namespace
                         texSlot = found->second.index;
                 }
                 b.TextureSlot = texSlot;
-                b.Flags = 3u;
+                b.Flags = it->isDecal ? 2u : 3u;
                 pendingBillboardTex[idx] = { it->d3dTex, it->texW, it->texH };
             }
             if (fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;

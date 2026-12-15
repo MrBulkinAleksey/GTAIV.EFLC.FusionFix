@@ -10,6 +10,7 @@ struct SceneBillboard
     uint textureSlot; uint flags;
 };
 StructuredBuffer<SceneBillboard> sceneBillboards : register(t22);
+Texture2D<float4> hudOverlayTex : register(t23);
 struct RasterSurface
 {
     uint4 geometry; // ray distance, oct normal, albedo RG, B and specular
@@ -1434,6 +1435,11 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
             colour = colour * absorb + scatter * (1.0 - absorb);
         }
     }
+    if ((giMode & 1048576u) && !(giMode & 524288u))
+    {
+        float4 hud = hudOverlayTex[p];
+        colour = lerp(colour, hud.rgb, saturate(hud.a));
+    }
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
 }
 
@@ -1734,6 +1740,11 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         finalRgb = lerp(finalRgb, vigColor * max(luma, 0.15), edge * postFxScreen.w);
     }
     finalRgb *= (1.0 - saturate(postFxGrade.w));
+    if (giMode & 1048576u)
+    {
+        float4 hud = hudOverlayTex[p];
+        finalRgb = lerp(finalRgb, hud.rgb, saturate(hud.a));
+    }
     litComposite[p] = float4(min(finalRgb, 65504.0), 1.0);
 #else
     if (any(p >= renderSize)) return;

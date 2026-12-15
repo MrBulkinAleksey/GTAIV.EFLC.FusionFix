@@ -256,6 +256,8 @@ namespace DxrReflections
         bool CanReduceRaster() const { return raster.canReduce; }
         ID3D12Resource* RasterDepth() const { return raster.deviceDepth.Get(); }
         ID3D12Resource* RasterMotion() const { return raster.motion.Get(); }
+        ID3D12Resource* hudOverlay = nullptr;
+        void SetHudOverlay(ID3D12Resource* overlay) { hudOverlay = overlay; }
         void SetExportGuides(bool enable) { raster.exportGuides = enable; }
         ID3D12Resource* RasterDiffuseAlbedo() const { return raster.diffuseAlbedo.Get(); }
         ID3D12Resource* RasterSpecularAlbedo() const { return raster.specularAlbedo.Get(); }
@@ -1165,6 +1167,8 @@ namespace DxrReflections
                     if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::PostFx) &&
                         raster.postFxExtract && raster.postFxCombine)
                         cb.giMode |= 524288u;
+                    if (hudOverlay)
+                        cb.giMode |= 1048576u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
                     if (cameraRays && singleStep && !(cb.giMode & 256u))
@@ -1736,7 +1740,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 23;
+        static constexpr UINT SrvCount = 24;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 49;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -2522,6 +2526,7 @@ namespace DxrReflections
                 bd.Buffer.StructureByteStride = sizeof(Protocol::Billboard);
                 device->CreateShaderResourceView(scene.BillboardBuffer(), &bd, CpuHandle(22));
             }
+            makeTexSrv(23, hudOverlay, DXGI_FORMAT_R8G8B8A8_UNORM);
             makeTexSrv(1, depth, DXGI_FORMAT_R32_FLOAT);
             makeTexSrv(2, color, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(3, normal, DXGI_FORMAT_B8G8R8A8_UNORM);

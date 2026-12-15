@@ -23,7 +23,7 @@ namespace RenderScene::DX12
         UINT width{}, height{};
         // A camera can write directly to a caller-owned HDR UAV. Integrations
         // with a separate reflection UAV may request internal HDR storage.
-        ID3D12Resource *hdr{}, *reflection{}, *glass{};
+        ID3D12Resource *hdr{}, *reflection{}, *glass{}, *hudOverlay{};
     };
 
     struct Result
@@ -116,6 +116,7 @@ namespace RenderScene::DX12
                     return result;
                 }
             }
+            pass.SetHudOverlay(targets.hudOverlay);
             const bool cameraOnly = screen == nullptr;
             if (independent != cameraOnly)
             {
