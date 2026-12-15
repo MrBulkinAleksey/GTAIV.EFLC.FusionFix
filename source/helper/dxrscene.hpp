@@ -413,13 +413,14 @@ namespace DxrScene
             sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
         ComPtr<ID3D12Resource> subsets[2], subsetScratch;
         UINT subsetCounts[2]{};
+        bool subsetsDisabled = false;
 
         // Append compact lists in the same rotating upload packet as the full
         // scene. Preserve InstanceID so both structures use identical metadata.
         void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count)
         {
             subsetCounts[0] = subsetCounts[1] = 0;
-            if (!subsetScratch || count < 512) return;
+            if (subsetsDisabled || !subsetScratch || count < 512) return;
             for (UINT i = 0; i < count; ++i)
             {
                 const auto& d = previousDescs[i];
@@ -1434,6 +1435,9 @@ namespace DxrScene
         {
             if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
                 throw std::runtime_error("invalid scene payload size");
+            const auto disabled = shared->Frame.Fx.DisabledOptimizations;
+            const bool sparse = !(disabled & Protocol::PerfDisable::SparseUploads);
+            if (!sparse) BeginPacket();
             // Read only CPU mirrors until the upload packet is actually needed.
             // Pre-scan GeometryData to size persistent dynamic buffers and check whether new meshes arrived.
             bool hasNewMeshes = false;
@@ -1490,7 +1494,7 @@ namespace DxrScene
             }
             // Overlap packet validation and membership lookup with the previous
             // GPU submission. Wait before touching staging or command allocators.
-            BeginPacket();
+            if (sparse) BeginPacket();
             if (scanInstances)
             {
                 const size_t beforeEvict = bottoms.size();
@@ -1860,7 +1864,7 @@ namespace DxrScene
                 if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)
                 {
                     residentMeta[placed] = meta;
-                    if (!rangeCount || (rangeCount < 24 && placed > ranges[rangeCount-1].end + 32))
+                    if (!rangeCount || (sparse && rangeCount < 24 && placed > ranges[rangeCount-1].end + 32))
                         ranges[rangeCount++] = {placed,placed+1};
                     else
                         ranges[rangeCount-1].end = placed+1;
@@ -1872,7 +1876,10 @@ namespace DxrScene
             const uint32_t count = motion ? placedInstances : placed;
             // A full packet can change textures or metadata alone. An identical
             // descriptor list and unchanged BLAS leave every TLAS valid.
-            const bool dirty = !comparable || count != placedInstances || changed || newBottoms || !updatedBottoms.empty();
+            const bool disableSubsets = (disabled & Protocol::PerfDisable::Subsets) != 0;
+            const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
+                newBottoms || !updatedBottoms.empty() || disableSubsets != subsetsDisabled;
+            subsetsDisabled = disableSubsets;
             if (dirty && count)
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");

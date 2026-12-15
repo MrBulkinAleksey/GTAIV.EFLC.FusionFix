@@ -222,6 +222,7 @@ namespace
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
     std::atomic<bool> profileRays{ false };
+    std::atomic<uint32_t> disabledOptimizations{ 0 };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
     uint64_t nextCollection = 0;
@@ -5672,6 +5673,7 @@ namespace
             std::memcpy(out.Fx.Blasts,blastEvents,sizeof(blastEvents));
         }
         out.Fx.Debug = currentFrame.Fx.Debug;
+        out.Fx.DisabledOptimizations = disabledOptimizations.load(std::memory_order_relaxed);
         {
             std::lock_guard lock(editorMutex);
             static uint32_t serial = 0;
@@ -6249,6 +6251,7 @@ namespace
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
+                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 31u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);

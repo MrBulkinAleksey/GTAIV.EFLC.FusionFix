@@ -162,3 +162,19 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 2. **History.** Drive from a bright street into shadow, switch headlights, stop and cut the camera. Look for trails in diffuse light, flashes on glass and stale shadows. The sharp layer isolates selected emitter and pane contributions using the existing hit guides. The diffuse estimate has a separate short history. These optional targets together cost about 15.8 MiB at 1920 × 1080 before allocation alignment.
 3. **Night lighting and fog.** Compare a quiet street with a dense intersection. Check fog in wet pavement, glass and water while rotating the camera. Record CPU frame time and GPU reflection and lighting times. At 64 or more lights the helper builds a tree each frame. Shaders use it outside the grid and in cells with more than 48 candidates. Reflected fog integrates one or two samples along the reflected segment. Check for changes at the grid boundary.
 4. **Water.** Start, turn and stop a speedboat, then move the camera along the wake. Check foam decay, spray occlusion against the hull, camera cuts and frame time near several boats. Compare a quay and a shallow beach with refraction and caustics on and off. Shore contact uses visible neighbours. Shallow breakers also use a bottom hit when available. Surf changes shading inside the water mask. Spray uses up to four clusters of six procedural drops per pixel.
+
+## Comparing DXR costs on one build
+
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 for the comparison with all five paths disabled. Both runs share the same metadata layout and SSR fix.
+
+| Value | Path disabled | Check in UpscalerHelper.log |
+| --- | --- | --- |
+| 1 | Empty glass and emitter segment rejection | Empty segments and trace time |
+| 2 | Compact glass and emitter TLAS | Subset counts, TLAS build and trace time |
+| 4 | Separate diffuse hit pass | Surface time including traversal, with diffuse GI and reservoirs active |
+| 8 | Dominant local light blocker reuse | Verified blockers, local shadow queries and surface time |
+| 16 | Overlapping scene scans, sparse metadata spans and full-packet TLAS reuse | Scene CPU, allocator wait, upload KiB and TLAS counts |
+
+Check the logged mask first. Allow at least one full 300-frame window after warmup. Compare average GPU time, p95, budget pressure and game frame time. The traversal timer is included in surface time. Scene build costs are logged separately. Repeat with `RayTracingRayCounters = 1` to investigate query counts. Keep counters off for timing runs. Restore the mask to 0 afterwards.
+
+For SSR, compare the windshield contour on the hood at both SSR quality levels in still frames and motion. Check the glass against an opaque pillar, another car and empty sky. Debug view 3 shows forward glass hits in yellow. Camera cuts should drop invalid replay history.

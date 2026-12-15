@@ -62,7 +62,7 @@ cbuffer SceneEffects : register(b2)
     SceneSprite farLights[128];
     SceneSprite particles[64];
     uint4 farSectors[64];
-    float4 waterWind;
+    float3 waterWind; uint disabledOptimizations;
     float4 particleShape[64];
     float4 blastEvents[8];
     uint4 damageTable[256];

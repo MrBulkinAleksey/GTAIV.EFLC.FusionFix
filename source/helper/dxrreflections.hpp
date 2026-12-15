@@ -265,6 +265,17 @@ namespace DxrReflections
             try
             {
                 slot = frameSlot;
+                const uint32_t disabled = frame->Fx.DisabledOptimizations;
+                if (disabled != lastDisabled)
+                {
+                    log("DXR performance comparison: disabled mask %u", disabled);
+                    lastDisabled = disabled;
+                    timingSamples = profiles = 0;
+                    std::fill_n(timingSumsMs, TimestampsPerFrame-1, 0.0);
+                    std::fill_n(events, EventCount, 0ull);
+                    std::fill_n(timingWritten, FrameSlots, false);
+                    std::fill_n(counterReady, FrameSlots, false);
+                }
                 if (!initialized)
                     Init(scene.Device5(), queue, log);
                 if (!coreReady && !PrepareCore(log))
@@ -633,7 +644,7 @@ namespace DxrReflections
                     if (giReservoirs) cb.giMode = lastGi ? 2u : 1u;
                 }
                 bool deferred = false;
-                if (cb.giMode && !deferredFailed)
+                if (cb.giMode && !deferredFailed && !(disabled & Protocol::PerfDisable::Deferred))
                 {
                     try
                     {
@@ -878,11 +889,16 @@ namespace DxrReflections
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
                 DxrScene::Scene::VisibilityGrid visibility;
-                scene.FillVisibility(visibility, cb.eyePosition);
+                if (disabled & Protocol::PerfDisable::EmptySegments)
+                {
+                    visibility = {};
+                    visibility.uncertain = 3u;
+                }
+                else scene.FillVisibility(visibility, cb.eyePosition);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, sizeof(visibility));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
-                if (surfaceLighting && blockers && (cb.flags & F::LocalShadows))
+                if (surfaceLighting && blockers && (cb.flags & F::LocalShadows) && !(disabled & Protocol::PerfDisable::Blockers))
                 {
                     changes.blockerCount = scene.PlacedInstances();
                     changes.reuseBlockers = blockersValid && (cb.flags & F::HistoryValid);
@@ -1216,7 +1232,7 @@ namespace DxrReflections
         bool lensReady[FrameSlots]{};
         uint32_t lensFrames[FrameSlots]{};
         uint64_t events[EventCount]{};
-        uint32_t profiles = 0;
+        uint32_t profiles = 0, lastDisabled = ~0u;
         double gpuMs[300]{}, budgetSum = 0;
         unsigned budgetSamples = 0;
         float pressure = 0, target = 0;

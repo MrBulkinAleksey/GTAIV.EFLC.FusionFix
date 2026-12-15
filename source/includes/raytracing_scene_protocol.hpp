@@ -293,6 +293,15 @@ namespace RayTracingSceneProtocol
         float Position[3], Radius;
         float Color[3], Opacity; // negative for alpha-composited particles
     };
+    namespace PerfDisable
+    {
+        constexpr uint32_t EmptySegments = 1u;
+        constexpr uint32_t Subsets = 2u;
+        constexpr uint32_t Deferred = 4u;
+        constexpr uint32_t Blockers = 8u;
+        constexpr uint32_t SparseUploads = 16u;
+    }
+
     struct Effects
     {
         float Rain[4]; // road, paint, cloth, falling rain
@@ -302,7 +311,8 @@ namespace RayTracingSceneProtocol
         Sprite Far[128];
         Sprite Particle[64];
         uint32_t Sectors[64][4];
-        float WaterWind[4]; // direction XY, weather strength, reserved
+        float WaterWind[3]; // direction XY, weather strength
+        uint32_t DisabledOptimizations; // formerly the reserved W component
         float ParticleShape[64][4]; // billboard half extents XY, native siren pull Z, reserved W
         float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
         uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
