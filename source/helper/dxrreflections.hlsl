@@ -3959,12 +3959,12 @@ void Trace(uint3 id : SV_DispatchThreadID)
 // The four queues group textured static meshes, vehicles, other dynamic
 // materials and misses. All lanes reach every barrier, including partial tiles.
 groupshared ReflectionJob reflectionJobs[64];
-groupshared uint materialCount[4], materialOrder[64];
+groupshared uint materialCounts, materialOrder[64];
 
 [numthreads(8,8,1)]
 void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    if (lane < 4u) materialCount[lane] = 0u;
+    if (!lane) materialCounts = 0u;
     GroupMemoryBarrierWithGroupSync();
     ReflectionJob job;
     GatherReflection(id,job);
@@ -3976,13 +3976,16 @@ void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         bin = (family & 4u) ? 1u : (family & (8u|32u)) ? 2u : 0u;
     }
     // Park the payload before the prefix sum. Only the lane index moves.
-    if (active)
-    {
-        reflectionJobs[lane] = job;
-        InterlockedAdd(materialCount[bin],1u,rank);
-    }
+    if (active) reflectionJobs[lane] = job;
+    // At most 64 lanes contribute, so byte counters never carry. One
+    // reservation per wave works on both wave32 and wave64.
+    uint vote = active ? (1u << (bin * 8u)) : 0u;
+    uint votes = WaveActiveSum(vote);
+    uint base = 0u;
+    if (WaveIsFirstLane()) InterlockedAdd(materialCounts,votes,base);
+    rank = ((WaveReadLaneFirst(base) + WavePrefixSum(vote)) >> (bin*8u)) & 255u;
     GroupMemoryBarrierWithGroupSync();
-    uint4 counts = uint4(materialCount[0],materialCount[1],materialCount[2],materialCount[3]);
+    uint4 counts = (uint4(materialCounts,materialCounts,materialCounts,materialCounts) >> uint4(0,8,16,24)) & 255u;
     uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
     if (active) materialOrder[first+rank] = lane;
     AllMemoryBarrierWithGroupSync();
@@ -4562,16 +4565,18 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         // Separable Gaussian factors. One exponential per pixel.
         const float g = exp(-0.5 / (spread * spread));
         const float gauss[3] = { 1.0, g, g*g*g*g };
-        [unroll]
+        // Keep only one row of taps live at once.
+        [loop]
         for (int y = -2; y <= 2; ++y)
         {
+            if (smallKernel && abs(y) > 1) continue;
             [unroll]
             for (int x = -2; x <= 2; ++x)
             {
                 if (x == 0 && y == 0) continue;
                 const int2 tap = int2(coord) + int2(x, y);
                 if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
-                if (smallKernel && max(abs(x), abs(y)) > 1) continue;
+                if (smallKernel && abs(x) > 1) continue;
                 const int k = centreIndex + y * 12 + x;
                 const float4 value = tileColor[k];
                 const float depthT = tileDepthNormalZ[k].x;
@@ -5005,9 +5010,10 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
     // Previous visibility alone never proves a hit here. The jittered sun
     // segment must cross a current opaque face, even after camera motion.
     CountEvent(44);
+    uint hint = 0u;
     if (blockerCount && reuseBlockers)
     {
-        const uint hint = shadowBlockers[slot];
+        hint = shadowBlockers[slot];
         if (OccludesSegment(hint, origin, dir, limit))
         {
             CountEvent(45);
@@ -5015,8 +5021,28 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
             return true;
         }
     }
+    // A disoccluded receiver can borrow a wall from the reflection pass.
+    // Revalidate against current geometry even for a retained static cluster.
+    uint cluster = blockerCount ? ClusterOffset(origin) : 0u;
+    if (cluster)
+    {
+        uint sharedKey;
+        InterlockedOr(sharedLightGrid[cluster+7u],0u,sharedKey);
+        if (sharedKey != hint && OccludesSegment(sharedKey,origin,dir,limit))
+        {
+            CountEvent(45);
+            building = (instanceMeta.Load(((sharedKey-1u)/4u)*MetaStride+88u) & 1u) != 0u;
+            shadowBlockers[slot] = sharedKey;
+            return true;
+        }
+    }
     uint key;
     bool blocked = QueryBlocker(origin, dir, limit, building, key);
+    if (cluster && building && key)
+    {
+        uint unused;
+        InterlockedCompareExchange(sharedLightGrid[cluster+7u],0u,key,unused);
+    }
     if (blockerCount) shadowBlockers[slot] = key;
     return blocked;
 }
@@ -5816,7 +5842,7 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray)
 // Pack live rays at the front of the tile in direction octants. Keep
 // full precision and the original cell so ShadeDiffuseHit reconstructs
 // exactly the same sample, including on partial tiles.
-groupshared uint diffuseBins[8];
+groupshared uint diffuseBins[2];
 groupshared float3 diffuseOrigins[64];
 groupshared float3 diffuseDirections[64];
 groupshared uint diffuseOwners[64];
@@ -5833,17 +5859,26 @@ void TraceDiffuseHits(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         giReservoirs[cell * uint2(4,2) + uint2(3,0)] = 0u;
     if (!(disabledOptimizations & 32u))
     {
-        if (lane < 8u) diffuseBins[lane] = 0u;
+        if (lane < 2u) diffuseBins[lane] = 0u;
         GroupMemoryBarrierWithGroupSync();
         uint bin = (ray.Direction.x < 0.0 ? 1u : 0u) | (ray.Direction.y < 0.0 ? 2u : 0u) |
             (ray.Direction.z < 0.0 ? 4u : 0u);
-        uint rank = 0u;
-        if (live) InterlockedAdd(diffuseBins[bin], 1u, rank);
+        uint shift = (bin & 3u)*8u;
+        uint2 vote = live ? (bin < 4u ? uint2(1,0) : uint2(0,1)) << shift : uint2(0,0);
+        uint2 votes = WaveActiveSum(vote);
+        uint2 base = 0u;
+        if (WaveIsFirstLane())
+        {
+            InterlockedAdd(diffuseBins[0],votes.x,base.x);
+            InterlockedAdd(diffuseBins[1],votes.y,base.y);
+        }
+        uint2 prefix = WaveReadLaneFirst(base) + WavePrefixSum(vote);
+        uint rank = (prefix[bin >> 2u] >> shift) & 255u;
         GroupMemoryBarrierWithGroupSync();
         uint count = 0u;
         [unroll] for (uint i = 0u; i < 8u; ++i)
         {
-            uint size = diffuseBins[i];
+            uint size = (diffuseBins[i >> 2u] >> ((i & 3u)*8u)) & 255u;
             if (i < bin) rank += size;
             count += size;
         }
