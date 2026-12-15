@@ -13,7 +13,8 @@ struct RasterState
     UINT reports = 0;
 } raster;
 
-static constexpr UINT PacketStride = 64 + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
+static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
+static constexpr UINT PacketStride = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
 
 void CreateRaster()
 {
@@ -99,8 +100,8 @@ void CreateRaster()
     memory.Type = D3D12_HEAP_TYPE_UPLOAD;
     Check(device->CreateCommittedResource(&memory,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_GENERIC_READ,
         nullptr,IID_PPV_ARGS(&r.upload)),"raster packet upload");
-    if (uint64_t(texWidth)*texHeight > UINT_MAX/48u) throw std::runtime_error("oversized G-buffer");
-    r.gbuffer = MakeBuffer(texWidth*texHeight*48u);
+    if (uint64_t(texWidth)*texHeight > UINT_MAX/64u) throw std::runtime_error("oversized G-buffer");
+    r.gbuffer = MakeBuffer(texWidth*texHeight*64u);
     r.deviceDepth = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R32_FLOAT);
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -117,7 +118,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
         if (!r.upload)
         {
             CreateRaster();
-            log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*92/1048576.0);
+            log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*108/1048576.0);
         }
         void* data = nullptr;
         if (r.pending[slot])
@@ -137,7 +138,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
         Check(r.upload->Map(0,&none,&data),"raster packet map");
         auto* bytes = static_cast<uint8_t*>(data)+PacketStride*slot;
         std::memset(bytes,0,64);
-        r.count = scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+64),mode==15);
+        r.count = scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15);
         std::memcpy(bytes+32,&r.count,4);
         std::memcpy(bytes+36,&mode,4);
         r.upload->Unmap(0,nullptr);
@@ -163,7 +164,7 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->SetComputeRootConstantBufferView(0,camera);
     cmd->SetComputeRootShaderResourceView(1,scene.InstanceMetaBuffer()->GetGPUVirtualAddress());
     cmd->SetComputeRoot32BitConstant(4,r.count,0);
-    cmd->SetComputeRootShaderResourceView(5,r.upload->GetGPUVirtualAddress()+offset+64);
+    cmd->SetComputeRootShaderResourceView(5,r.upload->GetGPUVirtualAddress()+offset+PacketHeader);
     cmd->SetComputeRootUnorderedAccessView(6,args->GetGPUVirtualAddress());
     cmd->SetPipelineState(r.cull.Get());
     cmd->Dispatch((r.count+63)/64,1,1);

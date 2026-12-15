@@ -225,6 +225,7 @@ namespace DxrReflections
 
         void InvalidateHistory()
         {
+            raster.lastMode = 0;
             hasHistory = false;
             gridReady = false;
             previousGlass = false;
@@ -676,7 +677,7 @@ namespace DxrReflections
                         return;
                     }
                     if (!froxels) froxels = CreateUavTexture(160, 90, DXGI_FORMAT_R16G16B16A16_FLOAT, 33);
-                    if (!fogCells && !fogCacheFailed && !frame->LegacyFog)
+                    if (lighting && !fogCells && !fogCacheFailed && !frame->LegacyFog)
                     {
                         try
                         {
@@ -1187,6 +1188,7 @@ namespace DxrReflections
                 if (sceneView)
                 {
                     UavBarrier(cmd, nullptr);
+                    InvalidateHistory();
                     if (rasterView)
                     {
                         cmd->SetPipelineState(raster.unpack.Get());
@@ -1217,7 +1219,6 @@ namespace DxrReflections
                     }
                     litColor = nativeOutput ? nativeOutput : litComposite.Get();
                     if (!nativeOutput) TransitionLighting(cmd, litColor, true);
-                    InvalidateHistory();
                     lastGi = false;
                     lastWater = 0;
                     sceneEpoch = frame->SceneEpoch;
@@ -2325,7 +2326,7 @@ namespace DxrReflections
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
             bufferView(35, receivers.Get(), 24);
-            bufferView(36, raster.gbuffer.Get(), 48);
+            bufferView(36, raster.gbuffer.Get(), 64);
             bufferView(37, raster.args.Get());
             makeTexUav(UavBase + 40, raster.deviceDepth.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 41, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);

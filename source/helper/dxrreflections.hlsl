@@ -1174,6 +1174,22 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {
             detail = SurfaceDetail(profile, uv, info.t);
+#ifdef DXR_RASTER
+            // The profile atlas stores relief contrast, not measured height.
+            // Offset only the tiled detail layer so cutouts and decals stay registered.
+            if (info.t < 10.0 && material.z && !isVehicle)
+            {
+                uint2 axes = surfaceUvs.Load2(material.z * 4u + primitiveId * 8u);
+                float3 t = mul((float3x3)objectToWorld,UnpackOctUint(axes.x));
+                float3 b = mul((float3x3)objectToWorld,UnpackOctUint(axes.y));
+                float2 slope = float2(dot(ray.Direction,t),dot(ray.Direction,b)) /
+                    max(float2(length(t),length(b)),0.0001);
+                float cosine = abs(dot(info.worldNormal,ray.Direction));
+                float fade = smoothstep(0.1,0.35,cosine)*(1.0-smoothstep(4.0,10.0,info.t));
+                float2 offset = slope*(0.003*detail.w*fade/max(cosine,0.35));
+                detail = SurfaceDetail(profile,uv-offset,info.t);
+            }
+#endif
             detail.z += specVariation;
             detail *= saturate((28.0-info.t)/16.0);
             info.worldNormal = normalize(info.worldNormal + 0.24 * float3(detail.xy, detail.x-detail.y));
@@ -2404,7 +2420,7 @@ float3 CachedBounce(float3 pos, float3 n)
 
 float3 ProbeLight(float3 position, float3 normal);
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false)
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -2423,9 +2439,16 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         diffuse = 0.0;
     }
 
+    // A continuation ray supplies the hemisphere at non-terminal path vertices.
+    if (directOnly)
+    {
+        diffuse = 0.0;
+        paintLight = 0.0;
+    }
+
     // Feed a bounded diffuse fraction back into the next generation.
     // The local albedo transfers hue. Metallic and specular energy stay out.
-    if (probeHistory && !(qualityFlags & 1u) && hit.t < 36.0)
+    if (!directOnly && probeHistory && !(qualityFlags & 1u) && hit.t < 36.0)
     {
         float3 bounce;
         if ((primary || reflection) && hit.t < 10.0 && budgetPressure < 0.5)
@@ -2659,7 +2682,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
     const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
     const float3 ibl = environment * fresnel * (1.0 - 0.75 * rough);
-    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl + paintLight, 0.0);
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + (directOnly ? 0.0 : ibl) + paintLight, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)

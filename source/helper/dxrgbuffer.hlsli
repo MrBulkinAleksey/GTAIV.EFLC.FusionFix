@@ -5,6 +5,7 @@ struct RasterSurface
 {
     uint4 geometry; // ray distance, oct normal, albedo RG, B and specular
     uint4 material; // roughness and metal, family and flags, owner, mesh
+    uint4 panes; // transmission RGB, reflection weight, pane distance and oct normal
     uint4 reprojection; // UV velocity, previous depth, instance, diffuse slot
 };
 RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
@@ -127,6 +128,17 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     }
     velocity = all(isfinite(velocity)) ? clamp(velocity,-1.0,1.0) : 0.0;
     s.reprojection.x = RasterHalf(velocity);
+    if (parity >= 21u)
+    {
+        VehiclePane pane;
+        float3 tint = TracePanes(ray,(solid || water) ? hit.t : ray.TMax,8u | StorefrontMask,true,pane);
+        s.panes.xy = uint2(RasterHalf(tint.rg),RasterHalf(float2(tint.b,pane.weight)));
+        if (pane.t > 0.0)
+        {
+            uint2 oct = uint2(round(saturate(PackOctNormal(pane.normal)*0.5+0.5)*65535.0));
+            s.panes.zw = uint2(asuint(pane.t),oct.x | (oct.y << 16u));
+        }
+    }
     rasterDepth[p] = deviceDepth;
     rasterMotion[p] = velocity;
     s.reprojection.z |= status << 16u;
@@ -181,9 +193,19 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex)
         float3 origin = ray.Origin + ray.Direction*h.t;
         if (glossy)
         {
-            float3 mirror = reflect(ray.Direction,n);
-            ray.Direction = normalize(lerp(mirror,DiffuseDirection(n,xi),saturate(h.roughness*h.roughness)));
-            throughput *= fresnel/chance;
+            // Invert the GGX normal CDF. D cancels against the reflected-direction PDF.
+            float a = max(0.002,h.roughness*h.roughness);
+            float a2 = a*a;
+            float sin2 = a2*xi.y / (1.0-xi.y+a2*xi.y);
+            float3 m = DiffuseDirection(n,float2(xi.x,saturate(sin2)));
+            float nv = saturate(-dot(ray.Direction,n));
+            float vm = saturate(-dot(ray.Direction,m));
+            ray.Direction = reflect(ray.Direction,m);
+            float nl = saturate(dot(ray.Direction,n));
+            if (min(vm,min(nv,nl)) <= 0.0) break;
+            float visibility = 0.5 / max(1e-6,nl*sqrt(a2+(1.0-a2)*nv*nv)+nv*sqrt(a2+(1.0-a2)*nl*nl));
+            float3 spec = lerp(f0,1.0,pow(1.0-vm,5.0));
+            throughput *= spec*(4.0*visibility*nl*vm/max(1e-6,chance*dot(n,m)));
         }
         else
         {
@@ -201,7 +223,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex)
         {
             float3 at = ray.Origin + h.t*ray.Direction;
             if (!ShadeTicker(h,at,-ray.Direction,light))
-                light = RebuiltLight(h,at,-ray.Direction,false,false,glossy);
+                light = RebuiltLight(h,at,-ray.Direction,false,false,glossy,false,k+1u < steps);
         }
         else if (ray.Direction.z > 0.0)
             light = SkyRadiance(ray.Direction);
@@ -281,7 +303,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float3 pos = ray.Origin+ray.Direction*hit.t;
         if (!ShadeTicker(hit,pos,-ray.Direction,colour))
         {
-            colour = RebuiltLight(hit,pos,-ray.Direction,false,true);
+            colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,indirect);
             if (indirect) bounce = RasterTransport(ray,hit,index);
         }
     }
@@ -314,7 +336,23 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float t;
         uint tag;
         float4 emission = ReflectionEmission(ray,reach,t,tag,hit.vehicleOwner);
-        colour *= PaneTransmission(ray,reach,8u | StorefrontMask)*emission.a;
+        float2 blueWeight = UnpackHalf2(s.panes.y);
+        colour *= float3(UnpackHalf2(s.panes.x),blueWeight.x)*emission.a;
+        if (blueWeight.y > 0.002 && s.panes.z != 0u)
+        {
+            float3 n = UnpackOctUint(s.panes.w);
+            RayDesc glassRay;
+            glassRay.Origin = ray.Origin + asfloat(s.panes.z)*ray.Direction + 0.012*n;
+            glassRay.Direction = reflect(ray.Direction,n);
+            glassRay.TMin = 0.02;
+            glassRay.TMax = min(40.0,maxRayDistance);
+            HitInfo other;
+            bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other);
+            float3 radiance = SkyRadiance(glassRay.Direction);
+            if (found)
+                radiance = RebuiltLight(other,glassRay.Origin+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
+            colour += blueWeight.y*radiance*PaneTransmission(glassRay,found ? other.t : glassRay.TMax,8u | StorefrontMask);
+        }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
         if (flags & FlagFog)
         {
