@@ -317,37 +317,50 @@ float SkyFbm(float2 p)
     return sum;
 }
 
-// Universal procedural Rayleigh/Mie sky and cloud dome for primary camera rays.
+// Universal procedural Rayleigh/Mie sky, moon and cloud dome for primary camera rays.
 float3 PrimarySkyRadiance(float3 dir)
 {
     float up = saturate(dir.z);
     float daylight = saturate(1.0-nightEmission);
+    float storm = saturate(wetness*0.75 + max(0.0,gridOrigin.z-0.65)*1.4);
     float3 zenith = max(skyZenithColor,float3(0.015,0.025,0.05)*nightEmission);
     float3 horizon = max(skyHorizonColor,float3(0.03,0.04,0.065)*nightEmission);
     float3 sky = lerp(horizon,zenith,pow(up,0.52));
+    // Desaturate and darken the upper sky slightly during rain/storm weather.
+    float luma = dot(sky,float3(0.2126,0.7152,0.0722));
+    sky = lerp(sky,luma.xxx*(0.68+0.22*(1.0-up)),storm*0.55);
 
     float sunCos = saturate(dot(dir,sunDirection));
     if (sunIntensity > 0.0)
     {
+        float sunVis = lerp(1.0,0.2,storm);
         float mie = pow(sunCos,8.0)*0.45 + pow(sunCos,64.0)*0.65;
-        float disc = smoothstep(0.9988,0.9997,sunCos)*8.0;
-        sky += sunColor*sunIntensity*(mie+disc);
+        float disc = smoothstep(0.9988,0.9997,sunCos)*8.0*sunVis;
+        sky += sunColor*sunIntensity*(mie*sunVis+disc);
     }
 
-    // Subtle stars at night above the horizon.
-    if (nightEmission > 0.35 && up > 0.08)
+    // Moon disc and stars at night above the horizon.
+    if (nightEmission > 0.25 && up > 0.04)
     {
-        float2 starCell = floor(dir.xy/(dir.z+0.2)*260.0);
-        float s = SkyHash(starCell);
-        if (s > 0.996)
-            sky += float3(0.75,0.82,1.0)*(s-0.996)*250.0*nightEmission*smoothstep(0.08,0.35,up);
+        float3 moonDir = normalize(float3(-sunDirection.x,-sunDirection.y,max(0.35,-sunDirection.z)));
+        float moonCos = saturate(dot(dir,moonDir));
+        float moonDisc = smoothstep(0.9992,0.9997,moonCos)*2.4;
+        float moonHalo = pow(moonCos,48.0)*0.18 + pow(moonCos,8.0)*0.04;
+        sky += float3(0.72,0.82,1.0)*(moonDisc+moonHalo)*nightEmission*(1.0-storm*0.75);
+        if (up > 0.08 && storm < 0.7)
+        {
+            float2 starCell = floor(dir.xy/(dir.z+0.2)*260.0);
+            float s = SkyHash(starCell);
+            if (s > 0.996)
+                sky += float3(0.75,0.82,1.0)*(s-0.996)*250.0*nightEmission*(1.0-storm)*smoothstep(0.08,0.35,up);
+        }
     }
 
-    // Procedural single-layer cloud dome with sun self-shadowing and silver lining.
+    // Procedural single-layer cloud dome synchronized to game time (waterTime).
     if (up > 0.02)
     {
-        float cover = clamp(gridOrigin.z,0.28,0.92);
-        float2 uv = dir.xy/(up+0.16)*1.45 + float2(0.00018,0.00009)*float(frame);
+        float cover = clamp(max(gridOrigin.z,wetness*0.85),0.28,0.95);
+        float2 uv = dir.xy/(up+0.16)*1.45 + float2(0.008,0.004)*waterTime;
         float d0 = SkyFbm(uv);
         float cloud = smoothstep(1.0-cover*0.82,1.0-cover*0.2,d0);
         if (cloud > 0.005)
@@ -355,10 +368,11 @@ float3 PrimarySkyRadiance(float3 dir)
             float2 sunStep = sunDirection.xy/max(length(sunDirection.xy),1e-3)*0.14;
             float dSun = SkyFbm(uv+sunStep);
             float lit = saturate(1.0-(dSun-d0)*2.4);
-            float silver = pow(sunCos,10.0)*0.75;
-            float3 cloudShade = lerp(horizon*(0.45+0.35*daylight),horizon*(0.9+0.3*daylight),lit);
-            float3 cloudSun = sunColor*sunIntensity*(0.55*lit+silver)*daylight;
-            float alpha = cloud*smoothstep(0.02,0.22,up)*0.88;
+            float silver = pow(sunCos,10.0)*0.75*(1.0-storm*0.7);
+            float stormDim = lerp(1.0,0.42,storm);
+            float3 cloudShade = lerp(horizon*(0.42+0.33*daylight),horizon*(0.9+0.3*daylight),lit)*stormDim;
+            float3 cloudSun = sunColor*sunIntensity*(0.55*lit+silver)*daylight*stormDim;
+            float alpha = cloud*smoothstep(0.02,0.22,up)*lerp(0.86,0.96,storm);
             sky = lerp(sky,cloudShade+cloudSun,alpha);
         }
     }
