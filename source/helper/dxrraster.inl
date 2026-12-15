@@ -6,6 +6,8 @@ struct RasterState
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
+    ComPtr<ID3D12Resource> worldCache;
+    bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
@@ -22,7 +24,7 @@ struct RasterState
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
-        uint64_t held, traced, rays, terminals, cached, queued;
+        uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames;
     } secondary{};
     double elapsed[7]{}, budgetSum = 0;
     UINT measurements = 0, overBudget = 0;
@@ -187,6 +189,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     }
     if (sample.cameraRays)
     {
+        if (sample.giMode & 1024u)
+        {
+            r.secondary.worldHits += counters[0];
+            ++r.secondary.worldFrames;
+        }
         r.secondary.queued += (sample.giMode & 256u) != 0;
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
@@ -203,10 +210,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
-        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60",
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled)",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
-            t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued));
+            t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued),
+            double(t.worldHits)/r.measurements,UINT(t.worldFrames));
         r.secondary = {};
     }
     if (adaptive)
@@ -248,6 +256,16 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
         {
             CreateRasterTargets();
             log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*72/1048576.0);
+        }
+        if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache) &&
+            !r.worldCache && !r.worldFailed)
+        {
+            try { r.worldCache = MakeBuffer(2u * 262144u * 16u); }
+            catch (const std::exception& ex)
+            {
+                r.worldFailed = true;
+                log("DX12 world cache unavailable, using direct evaluation: %s",ex.what());
+            }
         }
         if (!cameraRays && !r.visibility)
         {

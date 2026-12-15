@@ -995,7 +995,9 @@ namespace DxrReflections
                     std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
                     fog.previousSlices = lastFogSlices;
                 }
-                const bool hashLighting = rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
+                const bool worldCache = cameraRays && raster.worldCache &&
+                    (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache);
+                const bool hashLighting = worldCache || rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
@@ -1109,6 +1111,7 @@ namespace DxrReflections
                     if (!(options & Protocol::RasterDisable::BounceQueue) &&
                         (mixedLengths || (options & Protocol::RasterExperiment::ForceQueue))) cb.giMode |= 256u;
                     if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
+                    if (worldCache) cb.giMode |= 1024u;
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1621,7 +1624,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 22;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 42;
+        static constexpr UINT UavCount = 43;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -2459,6 +2462,7 @@ namespace DxrReflections
             bufferView(35, receivers.Get(), 24);
             bufferView(36, raster.gbuffer.Get(), 48);
             bufferView(37, raster.args.Get());
+            bufferView(42, raster.worldCache.Get(), 16);
             makeTexUav(UavBase + 40, raster.deviceDepth.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 41, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
             makeTexUav(UavBase + 38, raster.history[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

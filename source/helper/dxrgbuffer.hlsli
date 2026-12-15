@@ -9,6 +9,8 @@ struct RasterSurface
 };
 RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
 RWStructuredBuffer<uint> rasterCounts : register(u37);
+RWStructuredBuffer<uint4> worldBounce : register(u42);
+static const uint WorldSlots = 262144u;
 RWTexture2D<float4> rasterHistoryA : register(u38);
 RWTexture2D<float4> rasterHistoryB : register(u39);
 RWTexture2D<float> rasterDepth : register(u40);
@@ -82,6 +84,11 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
 {
     uint2 p = tid.xy;
     if (any(p >= renderSize)) return;
+    // Only the current bank is cleared. The barrier before secondary
+    // tracing completes this clear even for sub-512 render targets.
+    if (giMode & 1024u)
+        for (uint j = p.y*renderSize.x+p.x; j<WorldSlots; j+=renderSize.x*renderSize.y)
+            worldBounce[(frame&1u)*WorldSlots+j] = 0u;
     RayDesc ray = CameraSegment(p);
     float4 guide = 0.0;
     if (waterFlags && parity != 15u) guide = waterGuide[p];
@@ -292,6 +299,52 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     return true;
 }
 
+// Only material-resolved terminal hits enter this cache. It works outside
+// the camera frustum. Never extend a reused sample into a second frame.
+float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more)
+{
+    float3 light;
+    if (ShadeTicker(h,at,view,light)) return light;
+    if (!(giMode & 1024u) || more || glossy || !h.staticBuilding || h.dynamic || h.ticker ||
+        h.emissionChanged || h.foliage || h.customPbr || h.vehicleOwner || h.metallic > 0.05 ||
+        h.roughness < 0.55 || h.specular > 0.08 || dot(h.worldNormal,view) < 0.3)
+        return RebuiltLight(h,at,view,false,false,glossy,false,more);
+
+    // Hash the triangle, lighting revision, material and 12.5 cm world cell.
+    // Validate the full key and a finer normal bin after the table lookup.
+    uint material = Hash(h.triangleKey ^ Hash(h.slot) ^ Hash(h.diffuseSlot));
+    uint key = RadianceKey(int3(floor(at*8.0)),ScreenSlot(at,material),h.worldNormal,h.frontFace);
+    uint3 tint = uint3(round(saturate(h.albedo)*31.0));
+    uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*255.0));
+    uint tag = oct.x | (oct.y<<8u) | (tint.x<<16u) | (tint.y<<21u) | (tint.z<<26u);
+    uint slot = key & (WorldSlots-1u);
+    uint current = (frame&1u)*WorldSlots + slot;
+    float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
+    float3 sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
+    if (giMode & 4u)
+    {
+        uint4 old = worldBounce[current ^ WorldSlots];
+        if (old.x == key && old.w == (tag | 0x80000000u))
+        {
+            RasterCount(0u);
+            return max(0.0,float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u))+sky);
+        }
+    }
+    light = RebuiltLight(h,at,view,false);
+    if (all(isfinite(light)))
+    {
+        // Readers use the opposite bank. One lane owns the entire entry.
+        uint prior;
+        InterlockedCompareExchange(worldBounce[current].w,0u,tag | 0x80000000u,prior);
+        if (!prior)
+        {
+            float3 base = clamp(light-sky,-65504.0,65504.0);
+            worldBounce[current].xyz = uint3(key,RasterHalf(base.rg),f32tof16(base.b));
+        }
+    }
+    return light;
+}
+
 float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 p, bool reuse, uint steps)
 {
     float3 sum = 0.0, throughput = 1.0;
@@ -357,8 +410,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         {
             found = EvaluateSurface(ray,k>0u,endpoint,transform,h);
             float3 at = ray.Origin + h.t*ray.Direction;
-            if (found && !ShadeTicker(h,at,-ray.Direction,light))
-                light = RebuiltLight(h,at,-ray.Direction,false,false,glossy,false,k+1u < steps);
+            if (found) light = RasterEndpointLight(h,at,-ray.Direction,glossy,k+1u < steps);
         }
         if (!found && ray.Direction.z > 0.0)
             light = SkyRadiance(ray.Direction);
