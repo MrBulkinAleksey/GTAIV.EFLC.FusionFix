@@ -5773,9 +5773,51 @@ float4 WaterSpray(uint2 pixel, float3 relative, bool valid)
     return float4(tint,0.64*saturate(opacity));
 }
 
-[numthreads(8, 8, 1)]
-void ResolveLighting(uint3 id : SV_DispatchThreadID)
+// An 8x8 output group covers 4x4 half-resolution cells plus a one-cell
+// border. Keep full precision across lanes, including the history owner.
+struct ResolveTap
 {
+    float3 relativePos;
+    float3 normal;
+    float4 delta;
+    uint valid;
+};
+
+groupshared ResolveTap resolveTile[36];
+
+ResolveTap LoadResolveTap(int2 cell)
+{
+    ResolveTap sampleData = (ResolveTap)0;
+    if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) return sampleData;
+    int2 tap = int2(LightingPixel(uint2(cell)));
+    if (waterFlags && waterGuide[tap].z > 0.0) return sampleData;
+    bool ok;
+    sampleData.relativePos = RelativeWorldAt(tap,ok);
+    if (!ok) return sampleData;
+    sampleData.delta = lightingDelta[cell];
+    if (!all(isfinite(sampleData.delta))) return sampleData;
+    sampleData.normal = DecodeGBufferNormal(gbufferNormal[tap]);
+    sampleData.valid = 1u;
+    return sampleData;
+}
+
+[numthreads(8, 8, 1)]
+void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    const bool surface = (flags & (FlagProbes | FlagSunShadows | FlagLocalShadows |
+        FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive)) != 0u;
+    const bool tiled = surface && !(disabledOptimizations & 65536u);
+    // Only uniform constants control the barrier. Edge and water lanes
+    // must finish their loads before taking any per-pixel exit.
+    if (tiled)
+    {
+        if (lane < 36u)
+        {
+            int2 origin = int2(id.xy >> 3u) * 4 - 1;
+            resolveTile[lane] = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (any(id.xy >= renderSize)) return;
     const int2 pixel = int2(id.xy);
     const float4 source = sceneColor[pixel];
@@ -5798,10 +5840,15 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     float4 fog = float4(0,0,0,1);
     if (flags & FlagFog) fog = FogAt(id.xy, valid ? length(relativePos) : 96.0);
     float4 spray = WaterSpray(id.xy,relativePos,valid);
-    litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
-    if (!valid || !(flags & (FlagProbes | FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))) return;
     const float depth = dot(worldToClip[3].xyz, relativePos);
-    if (depth <= 0.01 || depth > 100.0) return;
+    if (!valid || !surface || depth <= 0.01 || depth > 100.0)
+    {
+        litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
+        return;
+    }
+    const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
+    const int2 localCell = int2((id.xy & 7u) >> 1u);
+    const int firstTap = localCell.y * 6 + localCell.x;
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     float4 sum = 0.0;
     float total = 0.0;
@@ -5813,22 +5860,21 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     for (int i = 0; i < 9; ++i)
     {
         const int2 cell = pixel / 2 + int2(i % 3 - 1, i / 3 - 1);
-        if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) continue;
+        ResolveTap sampleData;
+        [branch]
+        if (tiled) sampleData = resolveTile[firstTap + (i / 3) * 6 + i % 3];
+        else sampleData = LoadResolveTap(cell);
+        if (!sampleData.valid) continue;
         const int2 tap = int2(LightingPixel(uint2(cell)));
-        if (waterFlags && waterGuide[tap].z > 0.0) continue;
-        bool ok;
-        const float3 relativeTap = RelativeWorldAt(tap, ok);
-        if (!ok) continue;
-        const float planeError = abs(dot(relativeTap - relativePos, n)) / max(0.05, depth * 0.005);
-        const float similarity = saturate(dot(n, DecodeGBufferNormal(gbufferNormal[tap])));
+        const float planeError = abs(dot(sampleData.relativePos - relativePos, n)) / max(0.05, depth * 0.005);
+        const float similarity = saturate(dot(n, sampleData.normal));
         const float2 offset = float2(tap - pixel);
         const float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
-        const float4 sampleDelta = lightingDelta[cell];
-        if (!all(isfinite(sampleDelta))) continue;
+        const float4 sampleDelta = sampleData.delta;
         if (i == 4) centre = sampleDelta;
         sum += sampleDelta * w;
         total += w;
-        if (w > 0.01)
+        if (gi && w > 0.01)
         {
             const float3 positive = max(sampleDelta.rgb, 0.0);
             const float peak = RadiancePeak(positive);
@@ -5852,7 +5898,6 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     // At disocclusions there is no history. Two bright samples in the
     // same footprint can inflate each other's variance. Exclude both only
     // when the remaining taps still describe the receiving surface.
-    const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
     const uint2 home = id.xy / 2u;
     const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
     float others = positiveWeight - brightWeight;
