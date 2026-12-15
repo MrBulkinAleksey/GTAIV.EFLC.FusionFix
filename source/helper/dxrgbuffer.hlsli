@@ -441,6 +441,26 @@ float3 PrimarySkyRadiance(float3 dir)
             float alpha = cloud*smoothstep(0.02,0.22,up)*lerp(0.86,0.96,storm);
             sky = lerp(sky,cloudShade+cloudSun,alpha);
         }
+        // Periodic storm lightning flashes and jagged sky bolt during heavy storms.
+        if (wetness > 0.7 && gridOrigin.z > 0.85)
+        {
+            float cycle = floor(waterTime * 0.14);
+            float phase = frac(waterTime * 0.14);
+            float trigger = SkyHash(float2(cycle, 13.7));
+            if (trigger > 0.52 && phase < 0.055)
+            {
+                float flash = (smoothstep(0.0, 0.008, phase) * smoothstep(0.022, 0.008, phase) +
+                               0.75 * smoothstep(0.026, 0.034, phase) * smoothstep(0.055, 0.034, phase));
+                float boltAngle = (SkyHash(float2(cycle, 41.3)) * 2.0 - 1.0) * 3.14159265;
+                float2 boltDir = float2(cos(boltAngle), sin(boltAngle));
+                float align = saturate(dot(normalize(dir.xy + 1e-4), boltDir));
+                sky += float3(0.55, 0.72, 1.0) * flash * (0.45 + 1.8 * pow(align, 12.0)) * smoothstep(0.02, 0.25, up);
+                float jagged = sin(up * 34.0 + cycle * 7.1) * 0.014 + sin(up * 71.0) * 0.006;
+                float boltDist = abs(dot(normalize(dir.xy + 1e-4), float2(-boltDir.y, boltDir.x)) + jagged);
+                if (align > 0.85 && boltDist < 0.0045 && up > 0.05 && up < 0.55)
+                    sky += float3(1.8, 2.2, 3.2) * flash * smoothstep(0.0045, 0.0008, boltDist);
+            }
+        }
     }
     // If the host game supplied an HDR sky/environment map (t16), blend it
     // seamlessly above the horizon while keeping the procedural dome as fallback.
@@ -1400,8 +1420,17 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
             float fogWeight = (solid || water) ? 1.0 : saturate(1.0-saturate(ray.Direction.z)*4.0);
             fogWeight *= (1.0 - interiorFactor * 0.85);
             float trans = lerp(1.0,air.a,fogWeight);
+            // Modulate sunlit volumetric haze by procedural cloud breaks for volumetric godrays.
+            float3 fogScatter = air.rgb;
+            if ((giMode & 64u) && gridOrigin.z > 0.15 && sunDirection.z > 0.08 && interiorFactor < 0.5)
+            {
+                float3 samplePos = ray.Origin + ray.Direction * min(reach, 70.0) * 0.55;
+                float2 cloudUv = (samplePos.xy + sunDirection.xy * (120.0 / max(sunDirection.z, 0.15))) * 0.0028 + float2(0.008, 0.004) * waterTime;
+                float cloudMask = smoothstep(0.45, 0.75, SkyFbm(cloudUv));
+                fogScatter *= lerp(1.22, 0.62, cloudMask * saturate(gridOrigin.z));
+            }
             colour *= trans;
-            bounce = bounce*trans+air.rgb*fogWeight;
+            bounce = bounce*trans+fogScatter*fogWeight;
             specBounce *= trans;
         }
         // Keep primary shading and high-frequency pane reflections sharp.

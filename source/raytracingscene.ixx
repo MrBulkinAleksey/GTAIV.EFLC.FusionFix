@@ -5381,6 +5381,56 @@ namespace
                 inst.objectToWorld[2][2] = 1.0f;
                 stats.triangles += grassMesh->indices.size() / 3;
             }
+            // Elevated local water surfaces (swimming pools, park ponds, fountains with z > 0.25 m).
+            static std::shared_ptr<const Mesh> elevatedWaterMesh;
+            static uint64_t waterRefresh = 0;
+            static float waterOrigin[3]{};
+            const float wdx = centre[0] - waterOrigin[0], wdy = centre[1] - waterOrigin[1], wdz = centre[2] - waterOrigin[2];
+            if (!elevatedWaterMesh || now - waterRefresh >= 1500 || wdx * wdx + wdy * wdy + wdz * wdz > 36.0f)
+            {
+                waterRefresh = now;
+                std::copy_n(centre, 3, waterOrigin);
+                auto wmesh = std::make_shared<Mesh>();
+                for (int gy = -4; gy <= 4; ++gy)
+                {
+                    for (int gx = -4; gx <= 4; ++gx)
+                    {
+                        const float wx = std::floor(centre[0] * 0.25f) * 4.0f + float(gx) * 4.0f + 2.0f;
+                        const float wy = std::floor(centre[1] * 0.25f) * 4.0f + float(gy) * 4.0f + 2.0f;
+                        float wz = 0.0f;
+                        if (Natives::GetWaterHeightNoWaves(wx, wy, centre[2] + 6.0f, &wz) &&
+                            std::isfinite(wz) && wz > 0.25f && wz < centre[2] + 10.0f)
+                        {
+                            const uint32_t base = static_cast<uint32_t>(wmesh->positions.size());
+                            wmesh->positions.push_back({ wx - 2.0f, wy - 2.0f, wz });
+                            wmesh->positions.push_back({ wx + 2.0f, wy - 2.0f, wz });
+                            wmesh->positions.push_back({ wx + 2.0f, wy + 2.0f, wz });
+                            wmesh->positions.push_back({ wx - 2.0f, wy + 2.0f, wz });
+                            wmesh->indices.push_back(base + 0); wmesh->indices.push_back(base + 1); wmesh->indices.push_back(base + 2);
+                            wmesh->indices.push_back(base + 0); wmesh->indices.push_back(base + 2); wmesh->indices.push_back(base + 3);
+                        }
+                    }
+                }
+                if (!wmesh->indices.empty())
+                {
+                    wmesh->id = ++nextMeshId;
+                    wmesh->albedoRgb8 = 0x001A3642u;
+                    wmesh->materialFlags = Protocol::InstanceFlags::ThinGlass;
+                    elevatedWaterMesh = std::move(wmesh);
+                }
+                else
+                    elevatedWaterMesh.reset();
+            }
+            if (elevatedWaterMesh && !elevatedWaterMesh->indices.empty() && snapshot->instances.size() < Protocol::MaxInstances)
+            {
+                auto& inst = snapshot->instances.emplace_back();
+                inst.mesh = elevatedWaterMesh;
+                inst.flags = Protocol::InstanceFlags::Object;
+                inst.objectToWorld[0][0] = 1.0f;
+                inst.objectToWorld[1][1] = 1.0f;
+                inst.objectToWorld[2][2] = 1.0f;
+                stats.triangles += elevatedWaterMesh->indices.size() / 3;
+            }
         }
         // Keep only moving parts in the dynamic prefix. Consecutive materials
         // of a rigid submodel share one pose and reuse their existing BLAS.
