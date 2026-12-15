@@ -2893,6 +2893,49 @@ float3 SampleFogLights(float3 p, uint previous, uint2 old, inout uint seed,
     return result;
 }
 
+// Choose a nearby sign by projected area. The guided ray resolves its
+// animated texture, colour and occlusion, including cutouts in front of it.
+float3 FogSign(float3 p)
+{
+    if (!(flags & FlagEmissive) || !(flags & FlagHasEmissive)) return 0.0;
+    int2 cell = int2(floor((p.xy - gridOrigin.xy - 64.0) / 8.0));
+    if (any(cell < 0) || any(cell >= 32)) return 0.0;
+    uint4 ids = neeCells[cell.y * 32 + cell.x];
+    if (!any(ids)) return 0.0;
+    float best = 0.0, solidAngle = 0.0;
+    float3 delta = 0.0;
+    [unroll]
+    for (uint j = 0u; j < 4u; ++j)
+    {
+        if (!ids[j]) continue;
+        NeeTriangle tri = neeTriangles[max(1u,ids[j])-1u];
+        float3 d = tri.p - p + (tri.u + tri.v) / 3.0;
+        float d2 = dot(d,d);
+        if (d2 < 0.04 || d2 > 256.0) continue;
+        float projected = 0.5 * abs(dot(cross(tri.u,tri.v),d)) * rsqrt(d2);
+        float angle = projected / (d2 + tri.area);
+        if (angle * tri.gain > best)
+        {
+            best = angle * tri.gain;
+            delta = d;
+            solidAngle = angle;
+        }
+    }
+    if (best < 0.01) return 0.0;
+    RayDesc ray;
+    ray.Origin = p;
+    ray.TMin = 0.035;
+    ray.TMax = length(delta) + 0.03;
+    ray.Direction = normalize(delta);
+    float t;
+    uint animated;
+    CountEvent(20);
+    float3 emitted = TraceEmissive(ray,ray.TMax,t,animated,true,0u,true).rgb;
+    if (t <= 0.0 || !any(emitted > 0.0)) return 0.0;
+    CountEvent(21);
+    return emitted * (solidAngle / 3.141593);
+}
+
 // Only integrate from the reflector to the reflected object. The camera
 // segment is already in ResolveLighting. Alpha attenuates sharp sources too.
 float4 ReflectedAir(RayDesc ray, float reach)
@@ -4896,6 +4939,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             else previous = 0xffffffffu;
             uint2 meta;
             lamp = SampleFogLights(p,previous,history.zw,seed,lampHint,meta);
+            lamp += FogSign(p);
             if (previous != 0xffffffffu && !((history.z | meta.x) & 0x8000u) && any(lamp > 0.0))
             {
                 float3 old = FogIncident(history).rgb;
