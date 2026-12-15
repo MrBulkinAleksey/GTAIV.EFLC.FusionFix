@@ -4559,17 +4559,23 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint state = Hash(1u + address.x + address.y * 112u + frame * 0x9e3779b9u);
     if (!valid || Random(state) >= 0.75 * budgetPressure)
     {
-        uint slot;
-        InterlockedAdd(probeCount, 1u, slot);
+        // Reserve one contiguous run per active wave, including partial waves.
+        const uint lanes = WaveActiveCountBits(true);
+        uint start = 0u;
+        if (WaveIsFirstLane()) InterlockedAdd(probeCount, lanes, start);
+        const uint slot = WaveReadLaneFirst(start) + WavePrefixCountBits(true);
         probeJobs[slot] = lane | (valid ? 64u : 0u);
         probeAtlas[address] = float4(float3(tag), 1.0);
     }
     GroupMemoryBarrierWithGroupSync();
+    // Trace neighbouring cells in the same hemisphere together. The
+    // sample key and atlas destination still depend only on cell and axis.
+    const uint count = probeCount;
     [loop]
-    for (uint job = lane; job < probeCount * 6u; job += 64u)
+    for (uint job = lane; job < count * 6u; job += 64u)
     {
-        const uint item = probeJobs[job / 6u];
-        const uint k = job % 6u;
+        const uint k = job / count;
+        const uint item = probeJobs[job - k * count];
         const bool keep = (item & 64u) != 0u;
         const int3 cell = ProbeBase() + int3((id.xy & ~7u) + uint2(item & 7u, (item >> 3u) & 7u), id.z);
         const uint2 base = ProbeAddress(cell);
