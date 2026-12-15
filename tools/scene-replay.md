@@ -97,9 +97,11 @@ camera 0.5 0 0 5 0
 # sun azimuth ambient local fog
 lighting 1 90 1 1 1
 exposure 0
+# optional: upscale <off|auto|fsr|dlss> <native|quality|balanced|performance|ultra> [sharpness]
+# upscale auto quality 0.2
 ```
 
-Offsets are relative to each recorded camera before rotation, up to 100 metres per axis. Positive yaw turns right (±180°) and positive pitch looks up (±90°). Moving outside the captured area can reveal missing geometry. Sun azimuth rotates around world Z (±180°). Multipliers range from 0 to 16, with 1 preserving the recorded value. Local affects the light array. Exposure ranges from −8 to +8 EV before tone mapping in modes 15, 21 and 22. Omitted lines use recorded values and zero exposure adjustment.
+Offsets are relative to each recorded camera before rotation, up to 100 metres per axis. Positive yaw turns right (±180°) and positive pitch looks up (±90°). Moving outside the captured area can reveal missing geometry. Sun azimuth rotates around world Z (±180°). Multipliers range from 0 to 16, with 1 preserving the recorded value. Local affects the light array. Exposure ranges from −8 to +8 EV before tone mapping in modes 15, 21 and 22. The optional `upscale` line renders the DX12 camera at the quality preset's internal resolution with Halton jitter and upscales to the archive resolution using `RenderScene::DX12::Upscaler` (FSR or DLSS). Omitted lines use recorded values, zero exposure adjustment and native 1:1 rendering.
 
 ### Command line
 

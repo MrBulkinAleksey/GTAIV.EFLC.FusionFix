@@ -103,6 +103,13 @@ class Viewer:
                 field.pack(side="left", padx=(0, 12))
                 self.fields[label] = field
             if group == "exposure":
+                ttk.Label(line, text="Upscale", width=8).pack(side="left")
+                self.upscale_backend = ttk.Combobox(line, values=("off", "auto", "fsr", "dlss"), width=6, state="readonly")
+                self.upscale_backend.set("off")
+                self.upscale_backend.pack(side="left", padx=(0, 6))
+                self.upscale_quality = ttk.Combobox(line, values=("native", "quality", "balanced", "performance", "ultra"), width=11, state="readonly")
+                self.upscale_quality.set("quality")
+                self.upscale_quality.pack(side="left", padx=(0, 10))
                 for name, action in [("Save view", self.save_view), ("Load view", self.load_view),
                                      ("Pin A", self.pin), ("Clear A", self.unpin)]:
                     ttk.Button(line, text=name, command=action).pack(side="left", padx=2)
@@ -124,6 +131,8 @@ class Viewer:
         for specs in CONTROLS.values():
             for label, _, _, _, default in specs:
                 self.fields[label].set(default)
+        self.upscale_backend.set("off")
+        self.upscale_quality.set("quality")
 
     def settings(self):
         lines = []
@@ -135,6 +144,9 @@ class Viewer:
                     raise ValueError(f"{label} must be between {low} and {high}")
                 values.append(f"{value:.8g}")
             lines.append(" ".join([group, *values]))
+        backend = self.upscale_backend.get()
+        if backend and backend != "off":
+            lines.append(f"upscale {backend} {self.upscale_quality.get()}")
         return "\n".join(lines) + "\n"
 
     def save_view(self):
@@ -153,9 +165,16 @@ class Viewer:
             return
         try:
             values = {}
+            upscale = None
             for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
                 words = line.partition("#")[0].split()
                 if not words:
+                    continue
+                if words[0] == "upscale":
+                    if len(words) not in (3, 4) or words[1] not in ("off", "none", "auto", "fsr", "dlss") or \
+                       words[2] not in ("native", "quality", "balanced", "performance", "ultra"):
+                        raise ValueError(f"Invalid upscale line: {line}")
+                    upscale = ("off" if words[1] == "none" else words[1], words[2])
                     continue
                 specs = CONTROLS.get(words[0])
                 if not specs or len(words) != len(specs) + 1:
@@ -171,6 +190,9 @@ class Viewer:
         self.defaults()
         for label, value in values.items():
             self.fields[label].set(value)
+        if upscale:
+            self.upscale_backend.set(upscale[0])
+            self.upscale_quality.set(upscale[1])
         self.render()
 
     def pin(self):

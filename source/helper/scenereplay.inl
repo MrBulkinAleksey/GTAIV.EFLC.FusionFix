@@ -103,6 +103,9 @@ namespace SceneReplay
     {
         RS::ViewAdjustments view;
         float exposure = 0;
+        RS::DX12::UpscalerBackend upscale = RS::DX12::UpscalerBackend::None;
+        RS::DX12::QualityPreset quality = RS::DX12::QualityPreset::Quality;
+        float sharpness = 0;
     };
 
     Settings LoadSettings(const Path& path)
@@ -120,6 +123,29 @@ namespace SceneReplay
             if (type=="camera") row>>v.right>>v.forward>>v.up>>v.yaw>>v.pitch;
             else if (type=="lighting") row>>v.sun>>v.azimuth>>v.ambient>>v.local>>v.fog;
             else if (type=="exposure") row>>result.exposure;
+            else if (type=="upscale")
+            {
+                std::string backend, preset;
+                row>>backend>>preset;
+                if (backend=="off" || backend=="none") result.upscale = RS::DX12::UpscalerBackend::None;
+                else if (backend=="auto") result.upscale = RS::DX12::UpscalerBackend::Auto;
+                else if (backend=="fsr") result.upscale = RS::DX12::UpscalerBackend::FSR;
+                else if (backend=="dlss") result.upscale = RS::DX12::UpscalerBackend::DLSS;
+                else throw std::runtime_error("unknown upscale backend");
+                if (preset=="native") result.quality = RS::DX12::QualityPreset::Native;
+                else if (preset=="quality") result.quality = RS::DX12::QualityPreset::Quality;
+                else if (preset=="balanced") result.quality = RS::DX12::QualityPreset::Balanced;
+                else if (preset=="performance") result.quality = RS::DX12::QualityPreset::Performance;
+                else if (preset=="ultra") result.quality = RS::DX12::QualityPreset::UltraPerformance;
+                else throw std::runtime_error("unknown upscale quality");
+                float sharp = 0;
+                if (row>>sharp)
+                {
+                    Require(std::isfinite(sharp) && sharp>=0.f && sharp<=1.f,"invalid upscale sharpness");
+                    result.sharpness = sharp;
+                }
+                else row.clear();
+            }
             else throw std::runtime_error("unknown camera setting");
             std::string extra;
             Require(row && (!(row>>extra) || extra.starts_with('#')) && v.Valid() &&
@@ -254,6 +280,11 @@ namespace SceneReplay
         Device device;
         Camera camera;
         ComPtr<ID3D12Resource> target;
+        ComPtr<ID3D12Resource> displayTarget;
+        bool upscalerInitTried = false;
+        RS::DX12::UpscalerBackend configuredBackend = RS::DX12::UpscalerBackend::None;
+        uint32_t configuredRenderW = 0, configuredRenderH = 0;
+        uint32_t configuredDisplayW = 0, configuredDisplayH = 0;
 
         ~Player()
         {
@@ -262,19 +293,95 @@ namespace SceneReplay
             if (device.fenceEvent) CloseHandle(device.fenceEvent);
         }
 
-        bool Draw(const RS::Archive::Record& r)
+        ID3D12Resource* OutputTarget() const
+        {
+            return displayTarget ? displayTarget.Get() : target.Get();
+        }
+
+        void EnsureUpscalerInit()
+        {
+            if (upscalerInitTried) return;
+            upscalerInitTried = true;
+            wchar_t exePath[MAX_PATH]{};
+            GetModuleFileNameW(nullptr,exePath,MAX_PATH);
+            auto dir = Path(exePath).parent_path();
+            std::vector<std::wstring> search = { dir.wstring(), (dir / L"plugins").wstring() };
+            camera.GetUpscaler().Init(device.device.Get(),search,dir.wstring(),Log);
+        }
+
+        bool Draw(const RS::Archive::Record& r, const Settings& settings, bool resetHistory)
         {
             if (!camera.Ready()) return false;
-            if (!target || target->GetDesc().Width != r.width || target->GetDesc().Height != r.height)
-                target = Target(device,r.width,r.height);
+            const bool wantUpscale = settings.upscale != RS::DX12::UpscalerBackend::None;
+            RS::DX12::RenderDimensions renderDim{ r.width, r.height };
+            bool useUpscale = false;
+            if (wantUpscale)
+            {
+                EnsureUpscalerInit();
+                auto& up = camera.GetUpscaler();
+                if (up.HasFsr() || up.HasDlss())
+                {
+                    renderDim = RS::DX12::ComputeRenderSize(r.width,r.height,settings.quality);
+                    if (configuredBackend != settings.upscale ||
+                        configuredRenderW != renderDim.width || configuredRenderH != renderDim.height ||
+                        configuredDisplayW != r.width || configuredDisplayH != r.height)
+                    {
+                        auto* initCmd = device.BeginImmediate();
+                        if (up.CreateUpscaler(initCmd,settings.upscale,renderDim.width,renderDim.height,r.width,r.height,true,0,Log))
+                        {
+                            configuredBackend = settings.upscale;
+                            configuredRenderW = renderDim.width;
+                            configuredRenderH = renderDim.height;
+                            configuredDisplayW = r.width;
+                            configuredDisplayH = r.height;
+                        }
+                        else configuredBackend = RS::DX12::UpscalerBackend::None;
+                        RequireGpu(device.SubmitImmediate(),"offline upscaler create");
+                    }
+                    useUpscale = up.ActiveBackend() != RS::DX12::UpscalerBackend::None;
+                }
+            }
+            if (!useUpscale)
+            {
+                renderDim = { r.width, r.height };
+                displayTarget.Reset();
+            }
+            else if (!displayTarget || displayTarget->GetDesc().Width != r.width || displayTarget->GetDesc().Height != r.height)
+                displayTarget = Target(device,r.width,r.height);
+            if (!target || target->GetDesc().Width != renderDim.width || target->GetDesc().Height != renderDim.height)
+                target = Target(device,renderDim.width,renderDim.height);
             const auto deadline = GetTickCount64()+180000;
             do
             {
                 auto* cmd = device.BeginImmediate();
-                const auto result = camera.Render(cmd,0,{r.width,r.height,target.Get()},Log);
+                const auto result = camera.Render(cmd,0,{renderDim.width,renderDim.height,target.Get()},Log);
+                bool upscaled = false;
+                if (!result.failed && !result.pending && useUpscale && result.color && result.depth && result.motion)
+                {
+                    D3D12_RESOURCE_BARRIER toRead[3]{};
+                    ID3D12Resource* inputs[3] = { result.color, result.depth, result.motion };
+                    for (int k=0; k<3; ++k)
+                    {
+                        toRead[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        toRead[k].Transition.pResource = inputs[k];
+                        toRead[k].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        toRead[k].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    }
+                    cmd->ResourceBarrier(3,toRead);
+                    upscaled = camera.UpscaleResult(cmd,result,displayTarget.Get(),
+                        renderDim.width,renderDim.height,r.width,r.height,
+                        16.6667f,settings.sharpness,0.785398f,resetHistory,Log);
+                    for (int k=0; k<3; ++k)
+                        std::swap(toRead[k].Transition.StateBefore,toRead[k].Transition.StateAfter);
+                    cmd->ResourceBarrier(3,toRead);
+                }
                 RequireGpu(device.SubmitImmediate(),"offline scene camera");
                 Require(!result.failed,"offline camera failed");
-                if (!result.pending) return result.color==target.Get();
+                if (!result.pending)
+                {
+                    if (useUpscale && !upscaled) displayTarget.Reset();
+                    return result.color==target.Get();
+                }
                 Sleep(10);
             } while (GetTickCount64()<deadline);
             throw std::runtime_error("scene pipelines did not finish in time");
@@ -352,17 +459,26 @@ namespace SceneReplay
             }
             if (r.changed) materials.Apply(*packet);
             Require(sequence.Apply(f,settings.view),"invalid camera basis or light settings");
+            if (settings.upscale != RS::DX12::UpscalerBackend::None)
+            {
+                const auto dim = RS::DX12::ComputeRenderSize(r.width,r.height,settings.quality);
+                const auto j = RS::DX12::HaltonJitter(f.FrameIndex,dim.width,r.width);
+                f.PreviousJitter[0] = f.Jitter[0];
+                f.PreviousJitter[1] = f.Jitter[1];
+                f.Jitter[0] = j.x;
+                f.Jitter[1] = j.y;
+            }
             Require(RS::SelectCamera(f,mode,drawn && (f.Flags & RS::ReflectionFlags::HistoryValid)),
                 "unsupported offline camera");
             Require(player->camera.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log),
                 "failed to restore scene");
             // Always consume preceding uploads, even for single-frame exports.
-            if (i+history>=last) drawn = player->Draw(r);
+            if (i+history>=last) drawn = player->Draw(r,settings,!drawn);
         }
         Require(drawn,"no drawable geometry at selected frame");
         if (!preview)
         {
-            Save(player->device,player->target.Get(),output,mode,settings.exposure);
+            Save(player->device,player->OutputTarget(),output,mode,settings.exposure);
             Log("Scene replay complete: frame %u of %u, view %u",last,reader.Count(),mode);
             return 0;
         }
@@ -377,7 +493,7 @@ namespace SceneReplay
             if (version) name += L"."+std::to_wstring(version)+L".bmp";
             Path temp = name;
             temp += L".part";
-            Save(player->device,player->target.Get(),temp,view,exposure);
+            Save(player->device,player->OutputTarget(),temp,view,exposure);
             Require(MoveFileW(temp.c_str(),name.c_str())!=0,"cannot publish preview");
             Log("Scene preview %u ready: frame %u, view %u",version,last,view);
             ++version;
@@ -401,7 +517,7 @@ namespace SceneReplay
             Require(cameras.Apply(current,change.view) && RS::SelectCamera(current,next,false),
                 "invalid preview settings");
             player->camera.InvalidateHistory();
-            Require(player->Draw(selected),"no geometry in preview");
+            Require(player->Draw(selected,change,true),"no geometry in preview");
             publish(next,change.exposure);
         }
         return 0;
