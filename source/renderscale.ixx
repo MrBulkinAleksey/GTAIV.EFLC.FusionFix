@@ -79,6 +79,7 @@ namespace
     float effectPressure = 0.0f;
     uint64_t resizeAfter = 0;
     double averageMs = 0.0;
+    double windowTotal = 0, windowMin = 0, windowMax = 0, rayRatio = 0;
     unsigned samples = 0;
     struct Timer
     {
@@ -512,7 +513,7 @@ namespace
         fDynamicScale = dynamicLimit;
         adaptiveRayMs = 3.f;
         rayTimingRequested = false;
-        averageMs = 0;
+        averageMs = rayRatio = 0;
         effectPressure = 0;
         samples = 0;
         resizeAfter = 0;
@@ -538,6 +539,14 @@ namespace
                 if (ms > 0.1 && ms < 150.0)
                 {
                     averageMs = samples ? averageMs * 0.9 + ms * 0.1 : ms;
+                    if (!samples)
+                    {
+                        windowTotal = 0;
+                        windowMin = windowMax = ms;
+                    }
+                    windowTotal += ms;
+                    windowMin = (std::min)(windowMin, ms);
+                    windowMax = (std::max)(windowMax, ms);
                     ++samples;
                 }
             }
@@ -661,7 +670,7 @@ namespace
         timerUnsupported = timing = bDynamic = false;
         adaptiveRayMs = 3.f;
         rayTimingRequested = false;
-        averageMs = 0;
+        averageMs = rayRatio = 0;
         effectPressure = 0;
         samples = 0;
         resizeAfter = 0;
@@ -759,7 +768,11 @@ export namespace RenderScale
         adaptiveEffects = adaptive && adaptive->get() && targetFps && !timerUnsupported;
         if (!adaptiveEffects) effectPressure = 0;
         const bool adjustRays = rayTimingRequested && !timerUnsupported;
-        if (!adjustRays) adaptiveRayMs = 3.f;
+        if (!adjustRays)
+        {
+            adaptiveRayMs = 3.f;
+            rayRatio = 0;
+        }
         if (!bActive && !adaptiveEffects && !adjustRays) { samples = 0; return; }
         static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
         if (GetTickCount64() < resizeAfter) return;
@@ -778,10 +791,18 @@ export namespace RenderScale
             if (adjustRays)
             {
                 const float ceiling = (std::max)(3.f, 850.f / targetFps);
-                if (ratio > 1.0)
-                    adaptiveRayMs = (std::max)(3.f, adaptiveRayMs - 2.f);
-                else if (ratio < 0.90 && !effectPressure && (!bDynamic || fDynamicScale >= dynamicLimit))
-                    adaptiveRayMs = (std::min)(ceiling, adaptiveRayMs + 1.f);
+                // Drop both extremes. React to sustained overload sooner than
+                // spare capacity, and require the latest window to agree.
+                const double frameMs = 1000.0 / targetFps;
+                const double load = (windowTotal - windowMin - windowMax) / (samples - 2) / frameMs;
+                rayRatio = rayRatio ? rayRatio + (load - rayRatio) * (load > rayRatio ? 0.6 : 0.35) : load;
+                if (load > 1.30)
+                    adaptiveRayMs -= 1.25f;
+                else if (load > 1.04 && rayRatio > 1.04)
+                    adaptiveRayMs -= float(std::clamp((rayRatio - 1.02) * frameMs * 0.35, 0.15, 0.8));
+                else if (load < 0.89 && rayRatio < 0.89 && !effectPressure && (!bDynamic || fDynamicScale >= dynamicLimit))
+                    adaptiveRayMs += float(std::clamp((0.9 - rayRatio) * frameMs * 0.2, 0.125, 0.5));
+                adaptiveRayMs = std::clamp(adaptiveRayMs, 3.f, ceiling);
             }
             const bool over = ratio > 1.08, spare = ratio < 0.82;
             if (adaptiveEffects && over && effectPressure < 1.0f)

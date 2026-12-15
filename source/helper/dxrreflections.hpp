@@ -1896,7 +1896,10 @@ namespace DxrReflections
                 if (++budgetSamples >= 30)
                 {
                     const double ratio = budgetSum / budgetSamples;
-                    pressure = std::clamp(pressure + (ratio > 1.08 ? 0.125f : ratio < 0.92 ? -0.125f : 0.f), 0.f, 1.f);
+                    // Ease back into higher quality near the target. Large
+                    // headroom still releases a full step each window.
+                    const float step = ratio > 1.08 ? 0.125f : ratio < 0.78 ? -0.125f : ratio < 0.92 ? -0.0625f : 0.f;
+                    pressure = std::clamp(pressure + step, 0.f, 1.f);
                     budgetSum = 0;
                     budgetSamples = 0;
                 }
