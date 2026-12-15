@@ -79,7 +79,7 @@ cbuffer SceneEffects : register(b2)
     uint4 lensHistory[16]; // previous 1-based vehicle row in high half, changed channels in low half
     uint4 lampHistory[16]; // previous one-based aperture index, zero on a change
     uint4 signChanges[4];
-    uint nightChanged, blockerCount, reuseBlockers, gridInstanceCount;
+    uint nightChanged, blockerCount, reuseBlockers, gridState;
     float3 visibilityOrigin;
     uint uncertainBounds;
     uint4 visibilityColumns[128];
@@ -232,9 +232,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
 // Reflected fog lookups, accepted lookups, fresh reservoirs, successful merges.
-#define WATER_TILE_COUNT 50
+#define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 51
+#define LENS_START 53
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -1725,14 +1725,17 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
         uint word = id.z & 7u;
         uint3 cell = uint3(id.xy, id.z >> 3u);
         uint base = ClusterBase(cell);
-        if (word < 2u) sharedLightGrid[base+8u+word] = 0u;
+        if (gridState != 2u && word < 2u) sharedLightGrid[base+8u+word] = 0u;
         sharedLightGrid[base+word] = ClusterLightMask(cell,word);
         return;
     }
 
     uint base = ClusterBase(id);
-    sharedLightGrid[base+8u] = 0u;
-    sharedLightGrid[base+9u] = 0u;
+    if (gridState != 2u)
+    {
+        sharedLightGrid[base+8u] = 0u;
+        sharedLightGrid[base+9u] = 0u;
+    }
     if (passOptions.z && DenseLightCell(id.y / 2u * 16u + id.x / 2u))
     {
         float3 center = ClusterOrigin() + (float3(id)+0.5)*float3(12,12,8);
@@ -1755,7 +1758,7 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
 
 uint ClusterOffset(float3 pos)
 {
-    if (!gridInstanceCount) return 0u;
+    if (!gridState) return 0u;
     int3 cell = int3(floor((pos-ClusterOrigin())/float3(12,12,8)));
     if (any(cell < 0) || any(cell >= int3(32,32,8))) return 0u;
     return ClusterBase(uint3(cell))+1u;
@@ -1773,8 +1776,15 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind)
     uint key;
     if (offset)
     {
+        CountEvent(50);
         InterlockedOr(sharedLightGrid[slot],0u,key);
-        if (OccludesSegment(key,origin,dir,limit)) return true;
+        // Hints may come from another pass or frame. Test the current
+        // transform, opaque face and both endpoints before accepting one.
+        if (OccludesSegment(key,origin,dir,limit))
+        {
+            CountEvent(51);
+            return true;
+        }
     }
     // Keep a single inline ray query for both grid hits and misses.
     bool building;

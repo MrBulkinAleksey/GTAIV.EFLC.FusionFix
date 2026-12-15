@@ -218,6 +218,7 @@ namespace DxrReflections
         void InvalidateHistory()
         {
             hasHistory = false;
+            gridReady = false;
             previousGlass = false;
         }
 
@@ -266,6 +267,7 @@ namespace DxrReflections
             psoFog.Reset();
             psoBuildGrid.Reset();
             lightGrid.Reset();
+            gridReady = false;
             psoWater.Reset();
             classifyWater.Reset();
             waterTilesFailed = waterDetected = false;
@@ -1006,7 +1008,13 @@ namespace DxrReflections
                         if (Pipeline(psoBuildGrid, log, "BuildLightGrid", DxrBuildLightGridShader))
                         {
                             if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 11 * sizeof(uint32_t));
-                            changes.gridInstanceCount = scene.PlacedInstances();
+                            // State 1 clears the two hint words. State 2 keeps only
+                            // triangle candidates, never a previous visibility result.
+                            const bool retain = gridReady && !resetCache && (cb.flags & F::HistoryValid) &&
+                                !(disabled & Protocol::PerfDisable::Blockers) &&
+                                gridAnchor[0] == cb.gridOrigin[0] && gridAnchor[1] == cb.gridOrigin[1] &&
+                                std::abs(gridAnchor[2] - cb.eyePosition[2]) < 4.f;
+                            if (scene.PlacedInstances()) changes.gridState = retain ? 2u : 1u;
                         }
                     }
                     catch (const std::exception& ex)
@@ -1110,8 +1118,12 @@ namespace DxrReflections
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 0);
 
-                if (changes.gridInstanceCount)
+                gridReady = changes.gridState != 0;
+                if (gridReady)
                 {
+                    gridAnchor[0] = cb.gridOrigin[0];
+                    gridAnchor[1] = cb.gridOrigin[1];
+                    gridAnchor[2] = cb.eyePosition[2];
                     UavBarrier(cmd, lightGrid.Get());
                     cmd->SetPipelineState(psoBuildGrid.Get());
                     cmd->Dispatch(4, 4, (disabled & Protocol::PerfDisable::SparseLights) ? 64 : 8);
@@ -1316,7 +1328,7 @@ namespace DxrReflections
                     counterReady[slot] = profile;
                     waterProbeReady[slot] = detectWater;
                 }
-                const UINT paths = (sorted ? 1u : 0u) | (changes.gridInstanceCount ? 2u : 0u) |
+                const UINT paths = (sorted ? 1u : 0u) | (changes.gridState ? 2u : 0u) |
                     (asyncFog && asyncFog->pending ? 4u : 0u);
                 if (paths != lastPaths)
                 {
@@ -1380,7 +1392,7 @@ namespace DxrReflections
             LensMap lenses;
             uint32_t lamps[64];
             uint32_t signs[16];
-            uint32_t night, blockerCount, reuseBlockers, gridInstanceCount;
+            uint32_t night, blockerCount, reuseBlockers, gridState;
         };
         static_assert(Protocol::MaxEmissiveDraws == 512);
         static constexpr UINT64 VisibilityOffset = (HistoryOffset + sizeof(EmissionHistory) + 15) & ~UINT64(15);
@@ -1415,7 +1427,7 @@ namespace DxrReflections
         NeeCache nee;
         uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
-        static constexpr UINT EventCount = 51; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 53; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1558,6 +1570,8 @@ namespace DxrReflections
         float lastFogSlices = 0.f;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog, psoBuildGrid;
         ComPtr<ID3D12Resource> lightGrid;
+        bool gridReady = false;
+        float gridAnchor[3]{};
         ComPtr<ID3D12PipelineState> psoWater, classifyWater;
         bool waterProbeReady[FrameSlots]{};
         bool waterTilesFailed = false, waterDetected = false;
@@ -1762,6 +1776,9 @@ namespace DxrReflections
             if (events[40])
                 log("DXR cached local shadows per frame: %.0f queries, %.0f verified opaque blockers",
                     double(events[40])/profiles, double(events[41])/profiles);
+            if (events[50])
+                log("DXR secondary shadow grid per frame: %.0f segments, %.0f verified opaque blockers",
+                    double(events[50])/profiles, double(events[51])/profiles);
             if (events[46] || events[48])
                 log("DXR volume cache per frame: %.0f/%.0f reflected samples, %.0f fresh reservoirs, %.0f merged candidates",
                     double(events[47])/profiles, double(events[46])/profiles, double(events[48])/profiles, double(events[49])/profiles);
