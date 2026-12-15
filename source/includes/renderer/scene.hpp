@@ -307,6 +307,13 @@ namespace RenderScene
             SkipAO | StaticHistory | BounceQueue | BounceCache;
     }
 
+    namespace RasterExperiment
+    {
+        constexpr uint32_t Shift = 11u;
+        constexpr uint32_t ForceQueue = 1u << Shift;
+        constexpr uint32_t Mask = ForceQueue;
+    }
+
     constexpr bool IndependentCamera(uint32_t view, uint32_t options)
     {
         return (view == 21u || view == 22u) && (options & RasterDisable::ScreenInputs);

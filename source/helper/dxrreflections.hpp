@@ -1103,7 +1103,11 @@ namespace DxrReflections
                     if (frame->Fx.Debug >= 21u && raster.filter && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= 8u;
                     if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= 16u;
                     if (!(options & Protocol::RasterDisable::StaticHistory)) cb.giMode |= 128u;
-                    if (!(options & Protocol::RasterDisable::BounceQueue)) cb.giMode |= 256u;
+                    // PrepareBounce can produce mixed lengths only in adaptive PT
+                    // below the saturation point of its pressure smoothstep.
+                    const bool mixedLengths = frame->Fx.Debug == 22u && (cb.giMode & 16u) && cb.budgetPressure < 0.95f;
+                    if (!(options & Protocol::RasterDisable::BounceQueue) &&
+                        (mixedLengths || (options & Protocol::RasterExperiment::ForceQueue))) cb.giMode |= 256u;
                     if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
@@ -1353,7 +1357,7 @@ namespace DxrReflections
                             cmd->Dispatch(gx,gy,1);
                         }
                         rasterStamp(7);
-                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested,cameraRays};
+                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested,cameraRays,cb.giMode};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,8,
                                 raster.readback.Get(),128u*slot+64u);

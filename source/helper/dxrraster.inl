@@ -18,10 +18,11 @@ struct RasterState
         UINT width, height, options, perf, frame, epoch;
         float budget;
         bool cameraRays;
+        UINT giMode;
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
-        uint64_t held, traced, rays, terminals, cached;
+        uint64_t held, traced, rays, terminals, cached, queued;
     } secondary{};
     double elapsed[7]{}, budgetSum = 0;
     UINT measurements = 0, overBudget = 0;
@@ -186,6 +187,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     }
     if (sample.cameraRays)
     {
+        r.secondary.queued += (sample.giMode & 256u) != 0;
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
         r.secondary.rays += counters[8];
@@ -201,10 +203,10 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
-        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%)",
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
-            t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0);
+            t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued));
         r.secondary = {};
     }
     if (adaptive)

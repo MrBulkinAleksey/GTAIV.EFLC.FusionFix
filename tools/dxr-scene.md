@@ -109,6 +109,8 @@ Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**
 | 512 | Tile queues | Keep each secondary path on its original lane within the 16×8 group |
 | 1024 | Diffuse endpoint cache | Always shade the last diffuse hit from scratch in independent 21/22 |
 
+The scheduler groups paths only in adaptive view 22 below pressure 0.95. At higher pressure all paths have one segment. Fixed depth 22 uses up to three and Hybrid uses one. Set `RayTracingRasterExperiments = 1` to force the old queue for comparison. Disable bit 512 always wins. The bounce log reports how many frames used the queue in each 60-frame sample.
+
 Use 1792 to disable all three together. The independent camera adds internal bit 128 to the logged mask, giving 1920 for this comparison. After warm-up compare `DX12 bounce mode` and `DX12 GPU mode` over the same 60 frames. Held and traced count pixels per frame. Rays count continuation queries, excluding shadow and pane tests. The cache percentage uses final diffuse hits as its denominator.
 
 The cache reuses the current frame's direct light on static matte surfaces after checking triangle identity, depth and facing. It shares existing buffers. Highlight intensity and shadow boundaries can differ slightly from full shading. Compare with bit 1024 alone at a sunlit wall and along a shadow edge.

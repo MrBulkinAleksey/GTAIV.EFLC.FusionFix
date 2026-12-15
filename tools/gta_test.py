@@ -231,6 +231,10 @@ def compare(directory):
     mask = int(setting("RayTracingRasterDisable"))
     if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792):
         raise RuntimeError("Expected view 0 and a valid user raster disable mask")
+    experiments = int(setting("RayTracingRasterExperiments") or "0")
+    if experiments & ~1:
+        raise RuntimeError("Unknown raster experiment")
+    options = mask | (experiments << 11)
     debug("scene")
     directory.mkdir(parents=True, exist_ok=False)
     results = {}
@@ -239,6 +243,7 @@ def compare(directory):
         frozen = debug("freeze", on=True)
         frozen["original_independent_camera"] = original
         frozen["raster_disable"] = mask
+        frozen["raster_experiments"] = experiments
         (directory / "camera.json").write_text(json.dumps(frozen, indent=2))
         for mode in (0, 21, 22):
             if mode == 21 and original == "0":
@@ -248,17 +253,18 @@ def compare(directory):
             before = set(helper_tail())
             debug("dxr_view", mode=mode)
             print(f"Waiting for GPU samples in mode {mode}", flush=True)
-            block = wait_gpu(mode, before, mask)
+            block = wait_gpu(mode, before, options)
             folder = directory / str(mode)
             result = capture(folder, 60)
             lines = helper_tail()
             (folder / "helper.json").write_text(json.dumps(lines, indent=2))
             latest = next((x for x in reversed(lines) if "DX12 GPU mode " in x or "DXR GPU (" in x), "")
-            if not matching_timing(mode, latest, mask):
+            if not matching_timing(mode, latest, options):
                 raise RuntimeError(f"Lost mode {mode} during capture")
             result["raster_disable"] = mask
+            result["raster_experiments"] = experiments
             if mode:
-                tag = f"DX12 bounce mode {mode} disable {128 | mask} "
+                tag = f"DX12 bounce mode {mode} disable {128 | options} "
                 result["bounce"] = next((x for x in reversed(lines) if tag in x and x not in before), None)
             result["last_gpu_block"] = latest
             result["warmup"] = block
