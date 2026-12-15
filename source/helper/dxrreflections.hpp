@@ -1371,7 +1371,7 @@ namespace DxrReflections
         LightHistory lightHistory;
         NeeCache nee;
         Ripples ripples;
-        static constexpr UINT EventCount = 43; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 45; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1707,6 +1707,9 @@ namespace DxrReflections
             if (events[40])
                 log("DXR cached local shadows per frame: %.0f queries, %.0f verified opaque blockers",
                     double(events[40])/profiles, double(events[41])/profiles);
+            if (events[42])
+                log("DXR volume shadows per frame: %.0f segments, %.0f traversals avoided",
+                    double(events[42])/profiles, double(events[43])/profiles);
             if (events[36] || events[38])
                 log("DXR empty segments per frame: glass %.0f/%.0f, emitters %.0f/%.0f",
                     double(events[37])/profiles, double(events[36])/profiles, double(events[39])/profiles, double(events[38])/profiles);

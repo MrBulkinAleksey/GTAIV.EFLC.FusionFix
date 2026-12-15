@@ -81,7 +81,7 @@ cbuffer SceneEffects : register(b2)
     uint4 visibilityColumns[128];
     uint4 fogHeightMasks[18];
     uint4 fogWordMasks[16];
-    uint fogInstances, fogMaskEnabled, fogHasLamp, fogPadding;
+    uint sceneInstanceCount, fogMaskEnabled, fogHasLamp, fogPadding;
 };
 
 cbuffer Constants : register(b0)
@@ -224,9 +224,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Fresh GI paths, compatible candidates and verified reuse.
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
-#define WATER_TILE_COUNT 42
+#define WATER_TILE_COUNT 44
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 43
+#define LENS_START 45
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -2516,7 +2516,22 @@ float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWei
 
 static const uint FlagFog = 1u << 29;
 
-float3 FogLamp(float3 p)
+// One previous triangle per ray type and column. Only a verified
+// intersection can skip traversal, even if the brightest lamp changes.
+bool FogShadow(float3 p, float3 dir, float limit, inout uint hint)
+{
+    if (disabledOptimizations & 16384u) return TraceShadowAny(p,dir,limit);
+    CountEvent(42);
+    if (OccludesSegment(hint,p,dir,limit))
+    {
+        CountEvent(43);
+        return true;
+    }
+    bool building;
+    return QueryBlocker(p,dir,limit,building,hint);
+}
+
+float3 FogLamp(float3 p, inout uint hint, bool volume)
 {
     if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
     LightIterator it = BeginLights(p);
@@ -2556,8 +2571,14 @@ float3 FogLamp(float3 p)
     if (strongest > 0.002)
     {
         const float3 delta = target - p;
-        if (length(delta) <= 0.4) return direct;
-        if (!TraceShadowAny(p,normalize(delta),length(delta) - 0.35)) return direct;
+        float distanceToLamp = length(delta);
+        if (distanceToLamp <= 0.4) return direct;
+        float3 dir = normalize(delta);
+        float limit = distanceToLamp - 0.35;
+        bool blocked;
+        if (volume) blocked = FogShadow(p,dir,limit,hint);
+        else blocked = TraceShadowAny(p,dir,limit);
+        if (!blocked) return direct;
     }
     return 0.0;
 }
@@ -2591,7 +2612,11 @@ float4 ReflectedAir(RayDesc ray, float reach)
                 visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
             light += sunColor * (sunIntensity * phase * visibility);
         }
-        if (budgetPressure < 0.6 && opacity > 0.015 && lightCount) light += FogLamp(p);
+        if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)
+        {
+            uint unused = 0u;
+            light += FogLamp(p,unused,false);
+        }
         air.rgb += air.a * opacity * LimitRadiance(light, 4.0);
         air.a *= 1.0 - opacity;
     }
@@ -4214,7 +4239,7 @@ RWTexture2D<uint> localBlocker : register(u30);
 // both geometry and transform come from the current TLAS metadata.
 bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
 {
-    if (!key || (key-1u)/4u >= max(blockerCount,gridInstanceCount)) return false;
+    if (!key || (key-1u)/4u >= sceneInstanceCount) return false;
     uint address = ((key-1u)/4u) * MetaStride;
     uint offset = instanceMeta.Load(address+88u) >> 1u;
     if (!offset) return false;
@@ -4397,6 +4422,9 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     const float3 dir = valid ? normalize(view) : float3(0,0,1);
     float4 integral = float4(0,0,0,1);
     fogAtlas[id.xy] = integral;
+    uint sunHint = 0u, lampHint = 0u;
+    const float sunLimit = min(maxRayDistance,120.0);
+    const float3 sunlight = sunColor * sunIntensity * (0.18 + 0.7 * pow(saturate(dot(dir,sunDirection)), 8.0));
     float start = 0.0;
     const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
     [loop]
@@ -4406,9 +4434,11 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         const float3 p = EyePosition() + dir * (0.5 * (start + endDistance));
         const float density = AirDensity(p);
         float3 scatter = ambientColor * ambientScale;
-        if (sunIntensity > 0.0 && !TraceShadowAny(p, sunDirection, min(maxRayDistance, 120.0)))
-            scatter += sunColor * sunIntensity * (0.18 + 0.7 * pow(saturate(dot(dir,sunDirection)), 8.0));
-        scatter += FogLamp(p);
+        if (sunIntensity > 0.0)
+        {
+            if (!FogShadow(p,sunDirection,sunLimit,sunHint)) scatter += sunlight;
+        }
+        scatter += FogLamp(p,lampHint,true);
         const float opacity = 1.0 - exp(-density * (endDistance - start));
         integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
         integral.a *= 1.0 - opacity;
