@@ -2249,6 +2249,8 @@ float3 CachedBounce(float3 pos, float3 n)
         w.z * probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)].rgb);
 }
 
+float3 ProbeLight(float3 position, float3 normal);
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false)
 {
     const float3 normal = hit.worldNormal;
@@ -2270,8 +2272,15 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 
     // Feed a bounded diffuse fraction back into the next generation.
     // The local albedo transfers hue. Metallic and specular energy stay out.
-    if (probeHistory && hit.t < 36.0)
-        diffuse += 0.22 * saturate(albedo) * CachedBounce(worldPos,normal);
+    if (probeHistory && !(qualityFlags & 1u) && hit.t < 36.0)
+    {
+        float3 bounce;
+        if ((primary || reflection) && hit.t < 10.0 && budgetPressure < 0.5)
+            bounce = ProbeLight(worldPos,normal);
+        else
+            bounce = CachedBounce(worldPos,normal);
+        diffuse += 0.22 * (1.0-hit.metallic) * saturate(albedo) * bounce;
+    }
 
     // Sun / moon directional light matching deferred_lighting (albedo * c18.xyz * c18.w * nl, no / PI)
     if (sunIntensity > 0.0)
@@ -2279,7 +2288,21 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float nl = dot(normal, sunDirection);
         if (nl > 0.0 && !SecondaryShadow(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
         {
-            const float3 sunLight = sunColor * sunIntensity;
+            float3 sunLight = sunColor * sunIntensity;
+#ifndef DXR_COMPACT_TRACE
+            // Vehicle glass lives outside the opaque shadow TLAS. A seat can
+            // receive sunlight through a second window facing the sun.
+            if (!(qualityFlags & 2u) && hit.vehicleOwner && !nativePaint &&
+                (reflection || primary) && hit.t < 24.0)
+            {
+                RayDesc glassRay;
+                glassRay.Origin = worldPos + normal * 0.025;
+                glassRay.Direction = sunDirection;
+                glassRay.TMin = 0.015;
+                glassRay.TMax = min(8.0,maxRayDistance);
+                sunLight *= PaneTransmission(glassRay,glassRay.TMax);
+            }
+#endif
             // The game adds the sun after the shadow test, outside the
             // generic local-light rolloff and metallic diffuse attenuation.
             if (nativePaint)
@@ -3627,6 +3650,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         const int2 tap = int2(floor(previousPixel));
         bool stable = false;
         float variance = 1.0;
+        bool contact = false;
         const float speed = length(previousPixel - float2(pixel) - 0.5);
         // Keep geometry for moving emitters, but skip colour history when
         // motion, gloss or a newly active tile already requires a fresh ray.
@@ -3637,6 +3661,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
             const bool sameSurface = abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
             followEmitter = sameSurface && old.w <= TransientEmission;
+            contact = !(qualityFlags & 4u) && sameSurface && old.w > 0.0 && old.w < 1.2 && rough < 0.42;
             stable = sameSurface && !followEmitter && needsVariance;
             [branch] if (stable)
             {
@@ -3671,7 +3696,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             if (budget && budget < candidates)
             {
                 const float need = max(variance * 2.0, max(speed * 0.1, contribution));
-                const bool important = eligible && need > 0.3;
+                const bool important = eligible && (contact || need > 0.3);
                 const uint high = WaveActiveCountBits(important);
                 const uint low = candidates - high;
                 const uint highRank = WavePrefixCountBits(important);
@@ -3747,9 +3772,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     if (dot(reflDir, shading) > 0.0)
     {
         RayDesc ray;
-        ray.Origin = eye + (relativePos + (paint && mirror ? shading : normal) * max(0.06, 0.003 * dist));
+        const float bias = (qualityFlags & 4u) || !paint ? 0.06 : lerp(0.022,0.06,smoothstep(2.0,12.0,dist));
+        ray.Origin = eye + (relativePos + (paint && mirror ? shading : normal) * max(bias, 0.003 * dist));
         ray.Direction = reflDir;
-        ray.TMin = 0.06;
+        ray.TMin = bias;
         const float savings = max(budgetPressure, (flags & FlagAdaptive) ? 0.45 : 0.0) *
             smoothstep(25.0, 85.0, dist) * smoothstep(0.18, 0.5, rough);
         ray.TMax = maxRayDistance * (1.0 - 0.65 * savings);
@@ -4584,7 +4610,8 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const float4 other = tileGuide[k];
                 if (abs(GuideRoughness(other.w) - guide.w) > 0.12 || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
                 if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
-                const float range = abs(other.z-guide.z) / max(0.35,guide.z * (0.1+guide.w));
+                const float minRange = (qualityFlags & 4u) ? 0.35 : 0.09;
+                const float range = abs(other.z-guide.z) / max(minRange,guide.z * (0.1+guide.w));
                 const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
                 sum += value.rgb * w;
                 weight += w;
@@ -5435,6 +5462,7 @@ struct StorefrontLighting
 {
     float shadow;
     float3 nativeFill;
+    float3 absorption;
     float3 area;
     uint covered;
 };
@@ -5580,7 +5608,33 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     if (blockerCount && reuseBlockers) hints = shadowBlockers[slot];
     uint firstHint = hints & 65535u, secondHint = hints >> 16u;
     if (powerPair.x >= 0.002)
-        blocked += CachedShadow(firstHint, origin, lights[best.x].position, powerPair.x);
+    {
+        LocalLight lamp = lights[best.x];
+        float3 target = lamp.position;
+        float3 delta = target - origin;
+        float d = length(delta);
+        // Keep this sample independent of the reservoir RNG. A finite source
+        // produces a widening penumbra as the receiver leaves the blocker.
+        if (!(qualityFlags & 8u) && (flags & FlagLightingHistory) && d > 0.6 && budgetPressure < 0.85)
+        {
+            uint diskSeed = Hash(state ^ 0x31a789d5u);
+            float radius = (lamp.flags & LightFlagVehicle) ? 0.085 :
+                clamp(0.009 / max(lamp.inverseRadius,0.001),0.05,0.22);
+            target += LightDisk(delta/d,diskSeed) * radius;
+        }
+        blocked = CachedShadow(firstHint, origin, target, powerPair.x);
+        if (!(qualityFlags & 2u) && !blocked && d > 0.6 && d < 20.0 &&
+            budgetPressure < 0.65 && powerPair.x > incident * 0.12)
+        {
+            RayDesc pane;
+            pane.Origin = origin;
+            pane.Direction = normalize(target-origin);
+            pane.TMin = 0.04;
+            pane.TMax = length(target-origin)-0.35;
+            float3 loss = 1.0 - PaneTransmission(pane,pane.TMax);
+            shop.absorption = loss * lamp.color * (0.32 * powerPair.x / max(0.001,RadiancePeak(lamp.color)));
+        }
+    }
     if (powerPair.y >= 0.002)
     {
         if (disabledOptimizations & 256u)
@@ -6069,7 +6123,7 @@ bool WriteLightingSample(uint3 id)
         indirect += probes * gain * (1.0 - giReuse);
     }
     const float shadow = shop.shadow + (1.0 - shop.shadow) * min(occlusion, 0.65);
-    const float4 result = float4(indirect - windowAbsorption, shadow) * fade;
+    const float4 result = float4(indirect - windowAbsorption - shop.absorption, shadow) * fade;
     if (!all(isfinite(result))) return false;
     float4 filtered = result;
     float4 fastSample = float4(0,0,0,-1);
