@@ -5,6 +5,7 @@ struct RasterState
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade;
+    ComPtr<ID3D12Resource> deviceDepth, motion;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, pending[FrameSlots]{};
@@ -100,6 +101,8 @@ void CreateRaster()
         nullptr,IID_PPV_ARGS(&r.upload)),"raster packet upload");
     if (uint64_t(texWidth)*texHeight > UINT_MAX/48u) throw std::runtime_error("oversized G-buffer");
     r.gbuffer = MakeBuffer(texWidth*texHeight*48u);
+    r.deviceDepth = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R32_FLOAT);
+    r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
@@ -114,7 +117,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
         if (!r.upload)
         {
             CreateRaster();
-            log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*84/1048576.0);
+            log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*92/1048576.0);
         }
         void* data = nullptr;
         if (r.pending[slot])

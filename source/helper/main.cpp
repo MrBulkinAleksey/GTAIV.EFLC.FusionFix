@@ -706,6 +706,8 @@ namespace
 
     struct FrameParams
     {
+        ID3D12Resource* rasterDepth = nullptr;
+        ID3D12Resource* rasterMotion = nullptr;
         ID3D12Resource* litColor = nullptr;
         ID3D12Resource* motion = nullptr;
         ID3D12Resource* mask = nullptr;
@@ -857,7 +859,7 @@ namespace
             NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
             eval.Feature.pInColor = frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color);
             eval.Feature.pInOutput = d.Texture(Protocol::Texture::Output);
-            eval.pInDepth = d.Texture(Protocol::Texture::Depth);
+            eval.pInDepth = frame.rasterDepth ? frame.rasterDepth : d.Texture(Protocol::Texture::Depth);
             eval.pInMotionVectors = frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion);
             eval.InJitterOffsetX = frame.jitterX;
             eval.InJitterOffsetY = frame.jitterY;
@@ -1045,7 +1047,7 @@ namespace
             dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
             dispatch.commandList = cmd;
             dispatch.color = ffxApiGetResourceDX12(frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            dispatch.depth = ffxApiGetResourceDX12(frame.rasterDepth ? frame.rasterDepth : d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             dispatch.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             if (frame.mask || frame.reactive)
                 dispatch.reactive = ffxApiGetResourceDX12(frame.mask ? frame.mask : d.Texture(Protocol::Texture::Reactive), FFX_API_RESOURCE_STATE_COMPUTE_READ);
@@ -1158,7 +1160,7 @@ namespace
             prepare.cameraFar = frame.cameraFar;
             prepare.cameraFovAngleVertical = frame.cameraFovY;
             prepare.viewSpaceToMetersFactor = 1.0f;
-            prepare.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            prepare.depth = ffxApiGetResourceDX12(frame.rasterDepth ? frame.rasterDepth : d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             prepare.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             for (int i = 0; i < 3; ++i)
             {
@@ -2411,6 +2413,15 @@ namespace
                 previousSceneView = sceneView;
                 Log("DXR primary scene view %s (mode %u)", sceneView ? "active" : "off", sceneView);
             }
+            if (!native && sceneView >= RayTracingSceneProtocol::RasterView)
+            {
+                frame.rasterDepth = rayTracingReflections.RasterDepth();
+                frame.rasterMotion = rayTracingReflections.RasterMotion();
+                frame.motion = frame.rasterMotion;
+                frame.reactive = false;
+                rayTracingReflections.TransitionLighting(cmd,frame.rasterDepth,true);
+                rayTracingReflections.TransitionLighting(cmd,frame.rasterMotion,true);
+            }
             if (inputs.Available())
             {
                 if (reflected) rayTracingReflections.TransitionLighting(cmd, reflected, true);
@@ -2448,7 +2459,12 @@ namespace
                 generationStats.prepareGaps += preparedFrameId != 0 && frame.frameId != preparedFrameId + 1;
                 generationStats.hudLess += frame.hudLess;
             }
-            if (frame.motion) inputs.Transition(cmd, false);
+            if (frame.motion && frame.motion != frame.rasterMotion) inputs.Transition(cmd, false);
+            if (frame.rasterDepth)
+            {
+                rayTracingReflections.TransitionLighting(cmd,frame.rasterDepth,false);
+                rayTracingReflections.TransitionLighting(cmd,frame.rasterMotion,false);
+            }
             if (!native && frame.litColor)
                 rayTracingReflections.TransitionLighting(cmd, frame.litColor, false);
             preparedFrameId = frame.frameId;
@@ -2463,6 +2479,7 @@ namespace
                 device.direct.stampCounts[device.direct.frame] = 0;
                 cmd = device.BeginFrame(Device::Work::Evaluate);
                 frame.litColor = nullptr;
+                frame.rasterDepth = frame.rasterMotion = frame.motion = nullptr;
                 device.Transition(cmd, true, { T::Color, T::Output });
                 inputs.Dispatch(device, cmd, frame, nullptr, true);
                 device.Transition(cmd, false, { T::Color, T::Output });

@@ -5,12 +5,14 @@ struct RasterSurface
 {
     uint4 geometry; // ray distance, oct normal, albedo RG, B and specular
     uint4 material; // roughness and metal, family and flags, owner, mesh
-    uint4 reprojection; // previous UV, previous depth, instance, diffuse slot
+    uint4 reprojection; // UV velocity, previous depth, instance, diffuse slot
 };
 RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
 RWStructuredBuffer<uint> rasterCounts : register(u37);
 RWTexture2D<float4> rasterHistoryA : register(u38);
 RWTexture2D<float4> rasterHistoryB : register(u39);
+RWTexture2D<float> rasterDepth : register(u40);
+RWTexture2D<float2> rasterMotion : register(u41);
 
 uint RasterHalf(float2 v)
 {
@@ -103,6 +105,10 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         hit.dynamic = true;
         key = 0u;
     }
+    float2 currentUV = (float2(p)+0.5-jitter)/float2(renderSize);
+    float4 skyPrev = mul(relativeWorldToPreviousClip,float4(ray.Direction,0));
+    float2 velocity = skyPrev.w > 0.01 ? skyPrev.xy/skyPrev.w*float2(0.5,-0.5)+0.5-currentUV : 0.0;
+    float deviceDepth = 1.0;
     if (solid || water)
     {
         uint2 oct = uint2(round(saturate(PackOctNormal(hit.worldNormal)*0.5+0.5)*65535.0));
@@ -114,8 +120,15 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         s.material = uint4(RasterHalf(float2(hit.roughness,hit.metallic)),bits,hit.vehicleOwner,hit.meshKey);
         float4 old = mul(relativeWorldToPreviousClip,float4(ray.Direction*hit.t+hit.motion.xyz,1));
         float2 oldUV = old.xy/max(0.01,old.w)*float2(0.5,-0.5)+0.5;
-        s.reprojection = uint4(RasterHalf(oldUV),asuint(old.w),key,hit.diffuseSlot);
+        float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
+        deviceDepth = saturate(farClip*(z-nearClip)/max(1e-6,z*(farClip-nearClip)));
+        velocity = old.w > 0.01 ? oldUV-currentUV : 0.0;
+        s.reprojection = uint4(0u,asuint(old.w),key,hit.diffuseSlot);
     }
+    velocity = all(isfinite(velocity)) ? clamp(velocity,-1.0,1.0) : 0.0;
+    s.reprojection.x = RasterHalf(velocity);
+    rasterDepth[p] = deviceDepth;
+    rasterMotion[p] = velocity;
     s.reprojection.z |= status << 16u;
     rasterSurfaces[p.y*renderSize.x+p.x] = s;
 }
@@ -209,7 +222,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex)
 
 float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stable)
 {
-    float2 prev = UnpackHalf2(s.reprojection.x)*float2(renderSize)+previousJitter;
+    float2 prev = float2(p)+0.5-jitter+UnpackHalf2(s.reprojection.x)*float2(renderSize)+previousJitter;
     float expected = asfloat(s.reprojection.y);
     if (giMode && stable && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
     {
@@ -250,7 +263,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         }
         else if (solid)
         {
-            float2 motion = UnpackHalf2(s.reprojection.x)-(float2(p)+0.5-jitter)/float2(renderSize);
+            float2 motion = UnpackHalf2(s.reprojection.x);
             value = parity == 17u ? hit.albedo : parity == 18u ? hit.worldNormal*0.5+0.5 :
                 parity == 19u ? float3(hit.roughness,hit.metallic,hit.specular*4.0) :
                 float3(saturate(0.5+motion*16.0),hit.dynamic ? 1.0 : 0.0);

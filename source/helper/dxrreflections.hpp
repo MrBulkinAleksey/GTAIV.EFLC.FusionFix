@@ -234,6 +234,8 @@ namespace DxrReflections
         bool MotionReady() const { return wroteMotion; }
         uint32_t ActiveSceneView() const { return drawnView; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
+        ID3D12Resource* RasterDepth() const { return raster.deviceDepth.Get(); }
+        ID3D12Resource* RasterMotion() const { return raster.motion.Get(); }
         bool Failed() const { return failed; }
         bool PipelinesPending() const { return pipelinesPending && !failed; }
 
@@ -1486,7 +1488,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 22;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 40;
+        static constexpr UINT UavCount = 42;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -2324,6 +2326,8 @@ namespace DxrReflections
             bufferView(35, receivers.Get(), 24);
             bufferView(36, raster.gbuffer.Get(), 48);
             bufferView(37, raster.args.Get());
+            makeTexUav(UavBase + 40, raster.deviceDepth.Get(), DXGI_FORMAT_R32_FLOAT);
+            makeTexUav(UavBase + 41, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
             makeTexUav(UavBase + 38, raster.history[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 39, raster.history[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
