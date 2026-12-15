@@ -630,17 +630,15 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // The passes are timed apart only in the scene's clouds, not in the reflection map's.
     auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile)
     {
-        // Rays are world aligned. Refresh one quadrant per frame after a
-        // complete draw on allocation, camera cuts and gaps in cloud rendering.
-        const bool quadrant = target == R.RayCloudSurf && target && history && FrameHistory::CanReproject(R.nRayCloudFrame);
-        const uint32_t phase = FrameHistory::Frame() & 3u;
-        if (quadrant)
-        {
-            w *= 0.5f;
-            h *= 0.5f;
-        }
-        const float x0 = target == sceneSurface ? originX : quadrant && (phase & 1u) ? w : 0.0f;
-        const float y0 = target == sceneSurface ? originY : quadrant && (phase & 2u) ? h : 0.0f;
+        // Keep 256x256 new sky directions per steady frame at either size.
+        // Cuts, allocation and gaps need a complete world-aligned map.
+        const bool tile = target == R.RayCloudSurf && target && history && R.nRayCloudFrame &&
+            FrameHistory::CanReproject(R.nRayCloudFrame);
+        const UINT side = tile ? R.rayCloudSize / 256u : 1u;
+        const UINT phase = FrameHistory::Frame() % (side * side);
+        if (tile) w = h = 256.f;
+        const float x0 = target == sceneSurface ? originX : float(phase % side) * w;
+        const float y0 = target == sceneSurface ? originY : float(phase / side) * h;
         if (FAILED(pDevice->SetRenderTarget(0, target)))
             return false;
         D3DVIEWPORT9 viewport = { DWORD(x0), DWORD(y0), DWORD(w), DWORD(h), 0.0f, 1.0f };
@@ -653,12 +651,12 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         info.w -= y0 * info.y;
         effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info);
         ScreenQuad screenQuad = ScreenQuad::Rect(x0, y0, w, h, quadZ);
-        if (quadrant)
+        if (tile)
         {
             for (auto& vertex : screenQuad.vertices)
             {
-                vertex.u = (x0 + vertex.u * w) / PostFxResource::RayCloudSize;
-                vertex.v = (y0 + vertex.v * h) / PostFxResource::RayCloudSize;
+                vertex.u = (x0 + vertex.u * w) / R.rayCloudSize;
+                vertex.v = (y0 + vertex.v * h) / R.rayCloudSize;
             }
         }
         UINT passes = 0;
@@ -701,13 +699,22 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         // exposure so even rays outside the camera frustum can see the same cloud field.
         if (rayClouds)
         {
-            constexpr UINT size = PostFxResource::RayCloudSize;
-            if (!R.RayCloudTex && SUCCEEDED(RealDevice(pDevice)->CreateTexture(size, size, 1, D3DUSAGE_RENDERTARGET,
-                    D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.RayCloudTex, nullptr)))
+            const UINT desired = R.fineReflections ? 768u : 512u;
+            if (R.RayCloudTex && R.rayCloudSize != desired)
             {
-                if (FAILED(R.RayCloudTex->GetSurfaceLevel(0, &R.RayCloudSurf)))
+                SAFE_RELEASE(R.RayCloudSurf);
+                SAFE_RELEASE(R.RayCloudTex);
+            }
+            if (!R.RayCloudTex)
+            {
+                R.nRayCloudFrame = 0;
+                R.rayCloudSize = desired;
+                if (SUCCEEDED(RealDevice(pDevice)->CreateTexture(desired, desired, 1, D3DUSAGE_RENDERTARGET,
+                    D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.RayCloudTex, nullptr)) &&
+                    FAILED(R.RayCloudTex->GetSurfaceLevel(0, &R.RayCloudSurf)))
                     SAFE_RELEASE(R.RayCloudTex);
             }
+            const UINT size = R.rayCloudSize;
             if (R.RayCloudSurf && drawPass("RayClouds", R.RayCloudSurf, float(size), float(size), false, kProfCloudsDXR))
                 R.nRayCloudFrame = FrameHistory::Frame();
         }

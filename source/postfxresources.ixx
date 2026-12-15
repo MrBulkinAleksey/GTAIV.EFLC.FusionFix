@@ -799,7 +799,7 @@ public:
     uint32_t nCloudSkyRefFrame = 0;
     // The upper hemisphere for DXR sky misses, RGB premultiplied and A transmittance.
     bool fineReflections = true;
-    static constexpr UINT RayCloudSize = 512;
+    UINT rayCloudSize = 0;
     IDirect3DTexture9* RayCloudTex = nullptr;
     IDirect3DSurface9* RayCloudSurf = nullptr;
     uint32_t nRayCloudFrame = 0;

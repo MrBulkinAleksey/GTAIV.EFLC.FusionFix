@@ -3878,6 +3878,28 @@ float GuideRoughness(float w)
 
 // One specular bounce at a nearby windscreen or side window. Stop at
 // opaque geometry or sky, without recursively reflecting more panes.
+float3 PaneSky(float3 dir)
+{
+    float3 fallback = SkyRadiance(dir);
+    if ((qualityFlags & 536870912u) || environmentOrigin.w <= 0.0 || dir.z < 0.12) return fallback;
+    // Keep sky lighting continuous through the second windscreen bounce.
+    // Reject the whole footprint at a building edge or on an empty map.
+    uint width, height;
+    environmentMap.GetDimensions(width,height);
+    float2 uv = 0.5 + float2(dot(dir.xy,environmentBasis.xy),dot(dir.xy,environmentBasis.zw)) *
+        (0.5/(1.0+dir.z));
+    float2 p = uv * float2(width,height) - 0.5;
+    int2 at = int2(floor(p));
+    if (any(at < 0) || any(at+1 >= int2(width,height))) return fallback;
+    float4 a = environmentMap[at], b = environmentMap[at+int2(1,0)];
+    float4 c = environmentMap[at+int2(0,1)], d = environmentMap[at+1];
+    if (any(float4(a.w,b.w,c.w,d.w) != -1.0)) return fallback;
+    float2 f = frac(p);
+    float3 sky = lerp(lerp(a.rgb,b.rgb,f.x),lerp(c.rgb,d.rgb,f.x),f.y);
+    if (!all(isfinite(sky)) || RadiancePeak(sky) <= 0.0001) return fallback;
+    return lerp(fallback,max(0.0,sky),smoothstep(0.12,0.28,dir.z));
+}
+
 float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
 {
     RayDesc bounce;
@@ -3890,7 +3912,7 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
     float3 transmission = 1.0;
     if (!(qualityFlags & 32768u) && budgetPressure < 0.35)
         transmission = PaneTransmission(bounce,solid ? hit.t : bounce.TMax);
-    if (!solid) return transmission*SkyRadiance(bounce.Direction);
+    if (!solid) return transmission*PaneSky(bounce.Direction);
     float confidence;
     return transmission * ShadeHit(hit, bounce.Origin + hit.t * bounce.Direction, eye, -bounce.Direction,
                     0.002, false, confidence, 1.0, true);
@@ -4290,7 +4312,7 @@ void FinishReflection(ReflectionJob job)
             sharp *= through;
             if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
             {
-                if (hitDist < 0.0) radiance = SkyRadiance(ray.Direction);
+                if (hitDist < 0.0) radiance = PaneSky(ray.Direction);
                 const float weight = pane.weight * (1.0 - smoothstep(3.0, 5.0, pane.t));
                 const float3 reflected = VehiclePaneRadiance(ray, pane, eye);
                 radiance = radiance * through + reflected * weight;

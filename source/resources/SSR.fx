@@ -1400,6 +1400,16 @@ float4 SampleRayReflections(float2 uv, float2 vPos)
         float3 dir = reflect(normalize(ViewToWorld(C)), GBufferNormalWorld(uv));
         float2 cloudUV = 0.5 + 0.5 * dir.xy / (1.0 + max(dir.z, 0.0));
         float4 cloud = tex2Dlod(RayCloudTex, float4(cloudUV, 0, 0));
+        [branch] if (fFineReflections > 0.0 && fGlossCutoff >= 0.0)
+        {
+            // Filter premultiplied light and transmittance together.
+            float rough = 1.0 - saturate(tex2Dlod(SpecularTex,float4(uv,0,0)).g);
+            float2 r = rough * rough * (float2(2.0,1.0) / 768.0);
+            cloud = (2.0*cloud + tex2Dlod(RayCloudTex,float4(cloudUV+r,0,0)) +
+                tex2Dlod(RayCloudTex,float4(cloudUV-r,0,0)) +
+                tex2Dlod(RayCloudTex,float4(cloudUV+float2(-r.y,r.x),0,0)) +
+                tex2Dlod(RayCloudTex,float4(cloudUV+float2(r.y,-r.x),0,0))) / 6.0;
+        }
         float skyWeight = (coveredWeight - hitWeight) * saturate(dir.z * 5.0);
         // RGB already includes opacity. Alpha stores transmittance.
         raySum += cloud.rgb * (skyWeight * fRayCloudBrightness);
