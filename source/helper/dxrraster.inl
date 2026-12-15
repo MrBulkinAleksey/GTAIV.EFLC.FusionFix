@@ -9,12 +9,13 @@ struct RasterState
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
-    bool failed = false, pending[FrameSlots]{};
+    bool failed = false, canReduce = false, pending[FrameSlots]{};
     UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
-    UINT reports = 0, lastDisabled = 0;
+    UINT reports = 0, lastDisabled = 0, reportMode = 0;
+    bool reportReduced = false;
     struct Sample
     {
-        UINT width, height, options, perf;
+        UINT width, height, options, perf, frame, epoch;
         float budget;
     } samples[FrameSlots]{};
     double elapsed[5]{};
@@ -180,6 +181,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
             log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*92/1048576.0);
         }
         void* data = nullptr;
+        r.canReduce = false;
         if (r.pending[slot])
         {
             D3D12_RANGE read{slot*128u,slot*128u+128u}, none{};
@@ -187,9 +189,27 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
             {
                 const auto* v = static_cast<const UINT*>(data)+slot*32;
                 ReadRasterTime(v,mode,scene,log);
-                if (r.reports++ % 120 == 0)
-                    log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u",
-                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[12],v[13]);
+                const auto& sample = r.samples[slot];
+                const UINT reference = v[1]+v[2]+v[3]+v[4];
+                const auto* frame = scene.Frame();
+                r.canReduce = mode == Protocol::ReducedRasterView && v[9] == mode && reference &&
+                    v[1] >= 0.95 * reference && frame->FrameIndex-sample.frame <= FrameSlots &&
+                    frame->SceneEpoch == sample.epoch && (frame->Flags & Protocol::ReflectionFlags::HistoryValid) &&
+                    sample.width == activeWidth && sample.height == activeHeight && sample.options == scene.RasterDisabled();
+                if (r.reports++ % 120 == 0 || r.reportMode != v[9] || r.reportReduced != r.canReduce)
+                {
+                    r.reportMode = v[9];
+                    r.reportReduced = r.canReduce;
+                    log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u, match %.1f%%, reduce %u",
+                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[12],v[13],
+                        reference ? 100.0*v[1]/reference : 0.0,UINT(r.canReduce));
+                    if (v[9] == 16u)
+                        for (UINT i=14; i<=15; ++i)
+                            if (const UINT code = v[i])
+                                log("DX12 nearest %s at UV %.3f %.3f, distance %.2f m (capped at 163.82 m)",
+                                    i == 14 ? "missing" : "farther",(double(code&511u)+0.5)/512.0,
+                                    (double((code>>9)&511u)+0.5)/512.0,(16383u-(code>>18))*0.01);
+                }
                 r.readback->Unmap(0,&none);
             }
             r.pending[slot] = false;

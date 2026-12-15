@@ -2531,7 +2531,8 @@ namespace
                     }
                 }
             }
-            if (evaluated && sceneView == RayTracingSceneProtocol::ReducedRasterView && rayTracingScene)
+            if (evaluated && sceneView == RayTracingSceneProtocol::ReducedRasterView && rayTracingScene &&
+                rayTracingReflections.CanReduceRaster())
                 rayTracingScene->ConfirmReducedRaster();
             shared.Progress = dxrStartup != DxrStartup::Ready && shared.DXRAvailable
                 ? Protocol::EvaluateStage::FinishWithoutScene : Protocol::EvaluateStage::Finish;

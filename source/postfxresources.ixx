@@ -341,6 +341,11 @@ public:
             Upscaler::ReducedRasterReady(FrameHistory::Frame(), mask);
     }
 
+    static bool SkipRasterAO()
+    {
+        return ReducedRasterActive(RayTracingSceneProtocol::RasterDisable::SkipAO);
+    }
+
     static uint32_t RTWaterFlags()
     {
         namespace W = RayTracingSceneProtocol::WaterFlags;

@@ -91,6 +91,16 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     uint status = water ? 6u : !valid ? (solid ? 5u : 0u) : !solid ? 2u :
         hit.t > reference+tolerance ? 3u : hit.t < reference-tolerance ? 4u : 1u;
     [unroll] for (uint j=1u; j<=6u; ++j) if (status == j) RasterCount(j);
+    // In depth view preserve the nearest gap and the nearest surface hidden
+    // by missing foreground geometry. Priority is inverse distance in cm.
+    if (parity == 16u && (status == 2u || status == 3u))
+    {
+        uint2 location = min(511u,p*512u/renderSize);
+        uint priority = 16383u-min(16382u,uint(reference*100.0));
+        uint code = (priority<<18u) | (location.y<<9u) | location.x;
+        if (status == 2u) InterlockedMax(rasterCounts[14],code);
+        else InterlockedMax(rasterCounts[15],code);
+    }
     RasterSurface s = (RasterSurface)0;
     if (water)
     {
@@ -127,7 +137,8 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     velocity = all(isfinite(velocity)) ? clamp(velocity,-1.0,1.0) : 0.0;
     s.panes.w = RasterHalf(velocity);
     s.panes.x = status;
-    if (parity >= 21u)
+    bool repair = parity >= 21u && (giMode & 32u) && (status == 2u || status == 3u);
+    if (parity >= 21u && !repair)
     {
         VehiclePane pane;
         float3 tint = TracePanes(ray,(solid || water) ? hit.t : ray.TMax,8u | StorefrontMask,true,pane);
@@ -144,7 +155,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     rasterDepth[p] = deviceDepth;
     rasterMotion[p] = velocity;
     // RAGE may still have the nearer surface while mesh streaming catches up.
-    if (parity >= 21u && (giMode & 32u) && (status == 2u || status == 3u))
+    if (repair)
     {
         s.material.y |= 1u<<31;
         rasterDepth[p] = depthTex[p];

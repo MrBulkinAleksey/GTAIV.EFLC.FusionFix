@@ -237,6 +237,7 @@ namespace DxrReflections
         bool MotionReady() const { return wroteMotion; }
         uint32_t ActiveSceneView() const { return drawnView; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
+        bool CanReduceRaster() const { return raster.canReduce; }
         ID3D12Resource* RasterDepth() const { return raster.deviceDepth.Get(); }
         ID3D12Resource* RasterMotion() const { return raster.motion.Get(); }
         bool Failed() const { return failed; }
@@ -1295,7 +1296,7 @@ namespace DxrReflections
                             cmd->Dispatch(gx,gy,1);
                         }
                         rasterStamp(5);
-                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,requested};
+                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,6,
                                 raster.readback.Get(),128u*slot+64u);

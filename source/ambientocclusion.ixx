@@ -75,7 +75,7 @@ static bool AOTargetsReady()
 
 export void RenderAmbientOcclusion()
 {
-    if (PostFxResources.ReducedRasterActive(64u)) // RasterDisable::SkipAO
+    if (PostFxResources.SkipRasterAO())
     {
         PostFxResources.nAOAccumFrame = PostFxResources.nAOAppliedFrame = 0;
         return;
