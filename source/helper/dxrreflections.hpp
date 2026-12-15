@@ -974,6 +974,21 @@ namespace DxrReflections
                             cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
                 if (hashLighting) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
+                // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
+                // comparing the full hashes before packing the shader keys.
+                const bool trackCells = surfaceLighting && fastLighting && reuse && (cb.flags & F::DiffuseGI)
+                    && !(cb.qualityFlags & 1048576u);
+                const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
+                    && (cb.flags & 0x80000000u) && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
+                for (unsigned i = 0; i < 256; ++i)
+                {
+                    const uint32_t key = cb.cellKeys[i];
+                    const bool stable = compareCells && key == lastCellKeys[i];
+                    lastCellKeys[i] = key;
+                    cb.cellKeys[i] = (key & 0x7fffffffu) | (stable ? 0x80000000u : 0u);
+                }
+                std::memcpy(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
+                haveCellKeys = false;
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 // Both reservoirs refer to the same previous frame's lamp ranking.
@@ -1387,6 +1402,7 @@ namespace DxrReflections
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
                 lastLightingEpoch = cb.cacheEpoch;
+                haveCellKeys = trackCells;
                 lastQualityFlags = cb.qualityFlags;
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
@@ -1468,7 +1484,7 @@ namespace DxrReflections
         uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
         static constexpr UINT WaterCount = 52;
-        static constexpr UINT EventCount = 60; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 61; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1629,6 +1645,9 @@ namespace DxrReflections
         bool initialized = false;
         bool failed = false;
         bool hasHistory = false;
+        uint32_t lastCellKeys[256]{};
+        float lastGridXY[2]{};
+        bool haveCellKeys = false;
         uint32_t lastFrame = 0, lastSampling = 0, lastLightingEpoch = 0, lastQualityFlags = 0;
         bool lastEnvironment = false, reportedEnvironment = false;
         bool cacheCleared = false;
@@ -1799,9 +1818,9 @@ namespace DxrReflections
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
                 events[2]/profiles, events[3]/profiles, events[10]/profiles, events[4]/profiles, events[5]/profiles,
                 events[8]/profiles, events[7] ? events[6]*100.0/events[7] : 0.0, events[7]/profiles);
-            log("DXR reuse per frame: surface %llu/%llu, hybrid skips %llu, stable tile skips %llu, GI links %llu/%llu, specular rays %llu",
+            log("DXR reuse per frame: surface %llu/%llu, hybrid skips %llu, stable tile skips %llu, GI links %llu/%llu, specular rays %llu, lighting skips %llu",
                 events[54]/profiles, events[53]/profiles, events[55]/profiles, events[56]/profiles,
-                events[58]/profiles, events[57]/profiles, events[59]/profiles);
+                events[58]/profiles, events[57]/profiles, events[59]/profiles, events[60]/profiles);
             if (events[27] || events[31])
                 log("DXR environment per frame: %llu eligible, %llu sky skips, %llu facade skips, %llu bounded rays, %llu rejected or unavailable",
                     events[27]/profiles, events[28]/profiles, events[29]/profiles, events[30]/profiles, events[31]/profiles);

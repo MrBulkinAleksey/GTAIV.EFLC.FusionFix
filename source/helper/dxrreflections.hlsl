@@ -238,7 +238,7 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Secondary shadow segments in the grid and verified opaque blockers.
 #define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 60
+#define LENS_START 61
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -2700,7 +2700,7 @@ uint ScreenSlot(float3 position, uint slot)
 {
     const LightIterator grid = BeginLights(position);
     const uint i = grid.cellBase / 2u;
-    return slot ^ cacheEpoch ^ (grid.inGrid ? cellKeys[i / 4u][i & 3u] : 0u);
+    return slot ^ cacheEpoch ^ (grid.inGrid ? (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) : 0u);
 }
 
 // Intersect the live grid just in front of the solid ticker backing. The
@@ -2880,7 +2880,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         if (grid.inGrid)
         {
             const uint i = grid.cellBase / 2u;
-            const uint salt = cellKeys[i / 4u][i & 3u] ^ cacheEpoch ^ (storefront ? 0x7d91386du : 0x7345a339u);
+            const uint salt = (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) ^ cacheEpoch ^ (storefront ? 0x7d91386du : 0x7345a339u);
             const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ salt, hit.worldNormal, hit.frontFace);
             float3 cached;
             if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
@@ -6254,11 +6254,41 @@ RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
     return DiffuseSegment(origin, DiffuseDirection(n, DiffuseSample(key)));
 }
 
+// A five-frame cycle visits all four receiver offsets. Nonadjacent
+// phases force a fresh trace after every reused sample, even as pressure changes.
+static const uint ReusedDiffuseTag = 1u << 17; // outside instance and face bits
+bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
+{
+    const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
+    if ((flags & required) != required || !passOptions.y || (qualityFlags & 1048576u) ||
+        debugView || areaCount || dist < 12.0 || dist > 35.0) return false;
+    const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
+    if (phase != 0u && !(phase == 2u && budgetPressure >= 0.5)) return false;
+    int2 tile = int2(floor((EyePosition().xy + relative.xy - gridOrigin.xy) / 24.0));
+    if (any(tile < 0) || any(tile >= 16)) return false;
+    uint i = tile.y * 16 + tile.x;
+    if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || receiverReactive[pixel] > 0.02 ||
+        (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u) return false;
+    float4 prev = mul(relativeWorldToPreviousClip, float4(relative, 1.0));
+    if (prev.w <= 0.01) return false;
+    float2 projected = PreviousReceiver(pixel, prev);
+    if (!all(isfinite(projected)) || length(projected - (float2(pixel) + 0.5)) > 1.25) return false;
+    if (any(PreviousCell(projected) != int2(cell))) return false;
+    float4 guide = previousSurface[cell];
+    float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
+    if (abs(guide.z - prev.w) > prev.w * 0.002 || dot(UnpackOctNormal(guide.xy), n) < 0.99 ||
+        abs(abs(guide.w) - luma) > 0.04 * max(luma, 0.1)) return false;
+    float4 recent = oldFastLighting[cell], slow = previousLighting[cell];
+    return all(isfinite(slow)) && recent.a >= 0.0 && recent.a < 0.0004 &&
+        RadiancePeak(abs(recent.rgb - slow.rgb)) < 0.02;
+}
+
 // Before reservoir generation its destination is free. Eight full-precision
 // words per cell keep the traversal state out of the lighting shader.
 // Previous reservoirs are separate and stay readable throughout both passes.
-bool GatherDiffuseRay(uint2 cell, out RayDesc ray)
+bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out bool recycled)
 {
+    recycled = false;
     ray = (RayDesc)0;
     if (any(cell * 2u >= renderSize)) return false;
     uint2 pixel = LightingPixel(cell);
@@ -6269,6 +6299,8 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray)
     if (!valid || dist >= 100.0 - 40.0 * budgetPressure) return false;
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(n,relative) > 0.0) n = -n;
+    recycled = CanReuseLighting(cell, pixel, relative, dist, n);
+    if (recycled) return false;
     float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
     ray = DiffuseRay(cell,origin,n);
     return true;
@@ -6287,11 +6319,12 @@ void TraceDiffuseHits(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     uint2 cell = id.xy;
     RayDesc ray;
-    bool live = GatherDiffuseRay(cell, ray);
+    bool recycled;
+    bool live = GatherDiffuseRay(cell, ray, recycled);
     // Each inactive receiver owns its empty tag. Active tags are written
     // only by the tracing lane, so redistribution needs no device barrier.
     if (!live && all(cell * 2u < renderSize))
-        giReservoirs[cell * uint2(4,2) + uint2(3,0)] = 0u;
+        giReservoirs[cell * uint2(4,2) + uint2(3,0)] = recycled ? ReusedDiffuseTag : 0u;
     if (!(disabledOptimizations & 32u))
     {
         if (lane < 2u) diffuseBins[lane] = 0u;
@@ -6433,6 +6466,24 @@ bool WriteLightingSample(uint3 id)
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(n, relativePos) > 0.0) n = -n;
     const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
+#ifdef DEFERRED_DIFFUSE
+    const uint2 hitTag = id.xy * uint2(4,2) + uint2(3,0);
+    const bool recycled = giReservoirs[hitTag] == ReusedDiffuseTag;
+#else
+    const bool recycled = CanReuseLighting(id.xy, pixel, relativePos, distanceToEye, n);
+#endif
+    if (recycled)
+    {
+#ifdef DEFERRED_DIFFUSE
+        giReservoirs[hitTag] = 0u;
+#endif
+        lightingDelta[id.xy] = previousLighting[id.xy];
+        fastLighting[id.xy] = oldFastLighting[id.xy];
+        float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
+        lightingSurface[id.xy] = float4(PackOctNormal(n), dot(worldToClip[3].xyz, relativePos), luma);
+        CountEvent(60);
+        return true;
+    }
     float3 windowAbsorption = 0.0;
     float occlusion = 0.0;
     bool building = false;
