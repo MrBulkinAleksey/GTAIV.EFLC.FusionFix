@@ -3721,7 +3721,11 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float4 color = 0.0;
     float4 geometry = 0.0;
 
-    if (current.a > 0.0)
+    // A traced miss has no surface radiance to accumulate. Preserve its
+    // signed guide for environment validation and resolve the sky in game.
+    if (current.a > 0.0 && guide.z < 0.0 && !transientHit)
+        geometry = float4(guide.xy, current.a, guide.z);
+    else if (current.a > 0.0)
     {
         bool valid;
         const float3 relativePos = RelativeWorldAt(int2(coord), valid);
@@ -3814,14 +3818,9 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
                         dot(normal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
-                    if (!transientHit && (movingHit || guide.w < 0.2))
-                    {
-                        if (currentHit && oldHit)
-                        {
-                            if (abs(guide.z - old.w) > max(0.2, min(guide.z, old.w) * 0.08)) continue;
-                        }
-                        else if (currentHit != oldHit) continue;
-                    }
+                    if (!transientHit && currentHit != oldHit) continue;
+                    if (!transientHit && currentHit && (movingHit || guide.w < 0.2) &&
+                        abs(guide.z - old.w) > max(0.2, min(guide.z, old.w) * 0.08)) continue;
                     const float4 oldColor = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
                     // A car can move across the receiver with unchanged lights.
                     if (transientHit && (oldColor.a < 0.9 ||

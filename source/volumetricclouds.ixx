@@ -630,8 +630,17 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // The passes are timed apart only in the scene's clouds, not in the reflection map's.
     auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile)
     {
-        // Only the reflection's own viewport starts away from the target's corner.
-        const float x0 = target == sceneSurface ? originX : 0.0f, y0 = target == sceneSurface ? originY : 0.0f;
+        // Rays are world aligned. Refresh one quadrant per frame after a
+        // complete draw on allocation, camera cuts and gaps in cloud rendering.
+        const bool quadrant = target == R.RayCloudSurf && target && history && FrameHistory::CanReproject(R.nRayCloudFrame);
+        const uint32_t phase = FrameHistory::Frame() & 3u;
+        if (quadrant)
+        {
+            w *= 0.5f;
+            h *= 0.5f;
+        }
+        const float x0 = target == sceneSurface ? originX : quadrant && (phase & 1u) ? w : 0.0f;
+        const float y0 = target == sceneSurface ? originY : quadrant && (phase & 2u) ? h : 0.0f;
         if (FAILED(pDevice->SetRenderTarget(0, target)))
             return false;
         D3DVIEWPORT9 viewport = { DWORD(x0), DWORD(y0), DWORD(w), DWORD(h), 0.0f, 1.0f };
@@ -643,7 +652,15 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         info.z -= x0 * info.x;
         info.w -= y0 * info.y;
         effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info);
-        const ScreenQuad screenQuad = ScreenQuad::Rect(x0, y0, w, h, quadZ);
+        ScreenQuad screenQuad = ScreenQuad::Rect(x0, y0, w, h, quadZ);
+        if (quadrant)
+        {
+            for (auto& vertex : screenQuad.vertices)
+            {
+                vertex.u = (x0 + vertex.u * w) / PostFxResource::RayCloudSize;
+                vertex.v = (y0 + vertex.v * h) / PostFxResource::RayCloudSize;
+            }
+        }
         UINT passes = 0;
         // By handle: the effect is large address aware, a name would be taken for one.
         effect->SetTechnique(effect->GetTechniqueByName(techniqueName));

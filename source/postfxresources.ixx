@@ -798,7 +798,7 @@ public:
     // The frame it was last drawn in, 0 never: the reflections take the sky's hue from it.
     uint32_t nCloudSkyRefFrame = 0;
     // The upper hemisphere for DXR sky misses, RGB premultiplied and A transmittance.
-    static constexpr UINT RayCloudSize = 256;
+    static constexpr UINT RayCloudSize = 512;
     IDirect3DTexture9* RayCloudTex = nullptr;
     IDirect3DSurface9* RayCloudSurf = nullptr;
     uint32_t nRayCloudFrame = 0;

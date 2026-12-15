@@ -817,7 +817,10 @@ float4 RayClouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
     float2 p = uv * 2.0 - 1.0;
     float r2 = dot(p, p);
     float3 dir = float3(2.0 * p, 1.0 - r2) / (1.0 + r2);
-    return Light(March(vpos, dir, 1e9, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
+    float4 cloud = Light(March(vpos, dir, 1e9, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
+    // An invalid or unlit sample must not occlude the native reflection map.
+    cloud.rgb = Finite(cloud.rgb);
+    return any(cloud.rgb > 0.0) && cloud.a >= 0.0 && cloud.a <= 1.0 ? cloud : float4(0,0,0,1);
 }
 
 // The march at half size, its sums in two targets: (transmittance, sun, shade, silver) and (glow,
