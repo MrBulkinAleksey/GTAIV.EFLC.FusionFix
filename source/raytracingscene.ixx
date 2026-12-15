@@ -257,6 +257,7 @@ namespace
         Vector eye{};
         bool storefronts = false;
         bool adaptive = false;
+        float lodPressure = 0.f;
         bool water = false;
     };
     std::mutex priorityCameraMutex;
@@ -1269,6 +1270,8 @@ namespace
             return {};
         camera.water = frame.Water != 0;
         camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;
+        if (camera.adaptive && !(disabledQuality.load(std::memory_order_relaxed) & 2048u) && std::isfinite(frame.EffectPressure))
+            camera.lodPressure = std::clamp(frame.EffectPressure,0.f,1.f);
         camera.storefronts = (frame.Flags & Protocol::ReflectionFlags::Storefronts) != 0;
 
         const auto& clip = frame.WorldToClip;
@@ -4576,6 +4579,7 @@ namespace
                 const Candidate* parent = nullptr;
                 bool keepDetail = false;
                 bool useParent = false;
+                bool protectedDetail = false;
                 uint32_t transition = 0;
                 uint8_t nativeAlpha = 0;
                 float nearest = 1.e9f;
@@ -4589,6 +4593,7 @@ namespace
                     auto& g = lodGroups[candidate.parent];
                     g.keepDetail |= !(candidate.flags & Protocol::InstanceFlags::Building);
                     g.nearest = (std::min)(g.nearest, candidate.distanceSquared);
+                    g.protectedDetail |= staticCache.visibleUntil.contains(candidate.entity);
                     const auto alpha = SceneCEBase() ? Read<uint8_t>(candidate.entity + 0x63) : uint8_t(255);
                     g.nativeAlpha = (std::max)(g.nativeAlpha, alpha);
                 }
@@ -4603,7 +4608,11 @@ namespace
                 if (candidate.flags & Protocol::InstanceFlags::Building)
                 {
                     const float distance = std::sqrt((std::min)(candidate.distanceSquared,g.nearest));
-                    const float radiusHD = std::sqrt(DetailedBuildingRadiusSquared);
+                    // Preserve native fades, reflected geometry, casters and
+                    // recently visible groups. Only shift the fallback LOD band.
+                    const float pressure = camera.frustum.count && !g.protectedDetail &&
+                        !staticCache.visibleUntil.contains(candidate.entity) ? camera.lodPressure : 0.f;
+                    const float radiusHD = std::sqrt(DetailedBuildingRadiusSquared) - 16.f*pressure;
                     const bool native = g.nativeAlpha > 0 && g.nativeAlpha < 239;
                     const int detail = native ? g.nativeAlpha :
                         int(255.f * std::clamp((radiusHD+18.f-distance)/36.f,0.f,1.f));

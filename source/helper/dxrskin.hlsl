@@ -65,13 +65,13 @@ void Faces(uint i : SV_DispatchThreadID)
     posed.Store(vertices * 12 + 4*i, packed);
 }
 
-// Three exclusive block offsets per 64 input descriptors. Two ballot words
+// Four exclusive block offsets per 64 input descriptors. Two ballot words
 // per list preserve source order across wave sizes and partial groups.
-groupshared uint membership[6];
+groupshared uint membership[8];
 [numthreads(64,1,1)]
 void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    if (lane < 6u) membership[lane] = 0u;
+    if (lane < 8u) membership[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint mask = 0u;
     if (i < vertices) mask = bindMesh.Load(i*64u+48u) >> 24u;
@@ -79,15 +79,17 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint bit = 1u << (lane & 31u);
     bool pane = (mask & 14u) != 0u && !(mask & 4u) && (indices & 65535u) != 0u;
     bool emitter = (mask & 4u) != 0u && (indices >> 16u) != 0u;
-    bool caster = (mask & 1u) != 0u && bones != 0u;
+    bool caster = (mask & 1u) != 0u && (bones & 65535u) != 0u;
+    bool world = (mask & 25u) != 0u && (bones >> 16u) != 0u;
     if (pane) InterlockedOr(membership[word],bit);
     if (emitter) InterlockedOr(membership[2u+word],bit);
     if (caster) InterlockedOr(membership[4u+word],bit);
+    if (world) InterlockedOr(membership[6u+word],bit);
     GroupMemoryBarrierWithGroupSync();
-    if (!(pane || emitter || caster)) return;
-    uint3 starts = palette.Load3((i >> 6u)*12u);
+    if (!(pane || emitter || caster || world)) return;
+    uint4 starts = palette.Load4((i >> 6u)*16u);
     starts.yz += uint2(indices & 65535u, (indices & 65535u)+(indices >> 16u));
-    [unroll] for (uint k=0u; k<3u; ++k)
+    [unroll] for (uint k=0u; k<4u; ++k)
     {
         if (!(membership[2u*k+word] & bit)) continue;
         uint slot = starts[k] + countbits(membership[2u*k+word] & (bit-1u));

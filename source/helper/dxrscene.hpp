@@ -470,7 +470,8 @@ namespace DxrScene
         ComPtr<ID3D12Resource> compactInstances, shadowTop;
         ComPtr<ID3D12PipelineState> gatherPipeline;
         bool gatherFailed = false, shadowFailed = false, gpuLists = false;
-        uint32_t shadowCount = 0, subsetMode = 0;
+        uint32_t shadowCount = 0, subsetMode = 0, worldCount = 0;
+        static constexpr UINT FullWorld = 0x80000000u;
         uint64_t subsetRevision = 0, uploadedSubsetRevision = 0;
         unsigned reusedIndices = 0, reusedStructures = 0;
 
@@ -485,7 +486,7 @@ namespace DxrScene
                 pso.pRootSignature = skinRoot.Get();
                 pso.CS = { DxrGatherInstancesShader, sizeof(DxrGatherInstancesShader) };
                 Check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&gatherPipeline)), "instance gather");
-                compactInstances = Buffer(InstanceBytes,false,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                compactInstances = Buffer(InstanceBytes + IndexOffset,false,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 return true;
             }
             catch (const std::exception&) { gatherFailed = true; return false; }
@@ -495,12 +496,14 @@ namespace DxrScene
         // per GPU group while the main list is being updated.
         struct SubsetBlock
         {
-            int panes = 0, emitters = 0, shadows = 0;
+            int panes = 0, emitters = 0, shadows = 0, world = 0;
             void Adjust(UINT mask, int delta)
             {
                 if (mask & 4u) emitters += delta;
                 else if (mask & 10u) panes += delta;
                 if (mask & 1u) shadows += delta;
+                // Main queries include solids, thin panes and decal layers.
+                if (mask & 25u) world += delta;
             }
         };
         std::array<SubsetBlock,(Protocol::MaxInstances+63)/64> subsetBlocks{};
@@ -509,7 +512,7 @@ namespace DxrScene
         // shadow hierarchy when removing non-casters saves at least 1/8.
         void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count)
         {
-            subsetCounts[0] = subsetCounts[1] = shadowCount = 0;
+            subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = 0;
             gpuLists = false;
             if (count < 512) return;
             const bool gatherGlassAndEmitters = !subsetsDisabled && subsetScratch;
@@ -522,7 +525,9 @@ namespace DxrScene
                 *offsets++ = subsetCounts[0];
                 *offsets++ = subsetCounts[1];
                 *offsets++ = shadowCount;
+                *offsets++ = UINT(InstanceBytes/64) + worldCount;
                 const auto& block = subsetBlocks[i/64];
+                worldCount += block.world;
                 if (gatherGlassAndEmitters)
                 {
                     subsetCounts[0] += block.panes;
@@ -530,11 +535,17 @@ namespace DxrScene
                 }
                 if (shadow) shadowCount += block.shadows;
             }
+            // Remove special-only draws only when all of their queries
+            // have dedicated acceleration structures. Preserve InstanceID.
+            if (!gatherGlassAndEmitters || (subsetMode & FullWorld) ||
+                subsetCounts[0] > SubsetCapacity || subsetCounts[1] > SubsetCapacity ||
+                count-worldCount < 128u)
+                worldCount = 0;
             for (auto& n : subsetCounts) if (n > SubsetCapacity) n = 0;
             if (shadowCount*8u > count*7u) shadowCount = 0;
             const bool gpu = !(subsetMode & Protocol::PerfDisable::GpuGather);
             gpuLists = gpu && (shadowCount || subsetCounts[0]+subsetCounts[1] >= 256) && PrepareGather();
-            if (!gpuLists) shadowCount = 0;
+            if (!gpuLists) shadowCount = worldCount = 0;
             if (shadowCount && !shadowTop)
             {
                 try { shadowTop = Buffer(top->GetDesc().Width,false,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE); }
@@ -561,7 +572,8 @@ namespace DxrScene
             list->SetComputeRootShaderResourceView(0,instances->GetGPUVirtualAddress());
             list->SetComputeRootShaderResourceView(1,instances->GetGPUVirtualAddress()+IndexOffset);
             list->SetComputeRootUnorderedAccessView(2,compactInstances->GetGPUVirtualAddress());
-            const UINT args[]{count,subsetCounts[0] | (subsetCounts[1]<<16u),shadowCount};
+            const UINT args[]{count,subsetCounts[0] | (subsetCounts[1]<<16u),
+                shadowCount | (worldCount << 16u)};
             list->SetComputeRoot32BitConstants(3,3,args,0);
             list->SetPipelineState(gatherPipeline.Get());
             list->Dispatch((count+63)/64,1,1);
@@ -574,7 +586,7 @@ namespace DxrScene
             if (!count) return;
             const UINT activeMasks = (subsetCounts[0] ? 10u : 0u) | (subsetCounts[1] ? 4u : 0u) |
                 (shadowCount ? 1u : 0u);
-            if (gpuLists && (activeMasks & changedMasks)) CompactInstances(sourceCount);
+            if (gpuLists && !worldCount && (activeMasks & changedMasks)) CompactInstances(sourceCount);
             auto address = gpuLists ? compactInstances->GetGPUVirtualAddress() :
                 instances->GetGPUVirtualAddress()+IndexOffset;
             for (UINT i = 0; i < 3; ++i)
@@ -1605,7 +1617,8 @@ namespace DxrScene
             if (buildCount)
                 log("DXR scene upload per build: metadata %.1f KiB in %.1f spans, instances %.1f KiB",
                     double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount);
-            log("DXR subset reuse: %u index packets, %u TLAS builds avoided", reusedIndices, reusedStructures);
+            log("DXR subset reuse: %u prefix packets, %u TLAS builds avoided, main instances %u/%u",
+                reusedIndices, reusedStructures, worldCount ? worldCount : placedInstances, placedInstances);
             reusedIndices = reusedStructures = 0;
             if (visibilityBuilds || visibilityHits)
                 log("DXR static visibility: %u rebuilds, %u reused grids", visibilityBuilds, visibilityHits);
@@ -2256,8 +2269,9 @@ namespace DxrScene
             if (!comparable || count != placedInstances) blockRevision.fill(revision);
             // A full packet can change textures or metadata alone. An identical
             // descriptor list and unchanged BLAS leave every TLAS valid.
-            const auto nextMode = disabled & (Protocol::PerfDisable::Subsets |
-                Protocol::PerfDisable::GpuGather | Protocol::PerfDisable::ShadowTop | Protocol::PerfDisable::ReuseSubsets);
+            const auto nextMode = (disabled & (Protocol::PerfDisable::Subsets |
+                Protocol::PerfDisable::GpuGather | Protocol::PerfDisable::ShadowTop | Protocol::PerfDisable::ReuseSubsets)) |
+                ((shared->Frame.Fx.Paint.DisabledQuality & 1024u) ? FullWorld : 0u);
             const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
                 newBottoms || !updatedBottoms.empty() || nextMode != subsetMode;
             membershipChanged |= count != placedInstances || nextMode != subsetMode ||
@@ -2266,6 +2280,7 @@ namespace DxrScene
             if (membershipChanged || newBottoms) changedMasks = 15u;
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
+            const auto priorWorldCount = worldCount;
             if (dirty && count)
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
@@ -2280,7 +2295,7 @@ namespace DxrScene
                 {
                     GatherSubsets(descs,count);
                     uploadedSubsetRevision = gpuLists ? subsetRevision : 0;
-                    instanceBytes += gpuLists ? 12ull*((count+63)/64) :
+                    instanceBytes += gpuLists ? 16ull*((count+63)/64) :
                         uint64_t(subsetCounts[0]+subsetCounts[1])*sizeof(*descs);
                 }
                 instances->Unmap(0, nullptr);
@@ -2329,7 +2344,7 @@ namespace DxrScene
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-                if (motion && drift < 32.0f && refits < 240)
+                if (motion && !membershipChanged && priorWorldCount == worldCount && drift < 32.0f && refits < 240)
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                     build.SourceAccelerationStructureData = top->GetGPUVirtualAddress();
@@ -2343,8 +2358,10 @@ namespace DxrScene
                     refits = 0;
                 }
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-                build.Inputs.NumDescs = placed;
-                build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();
+                if (worldCount) CompactInstances(placed);
+                build.Inputs.NumDescs = worldCount ? worldCount : placed;
+                build.Inputs.InstanceDescs = worldCount ?
+                    compactInstances->GetGPUVirtualAddress() + InstanceBytes : instances->GetGPUVirtualAddress();
                 build.DestAccelerationStructureData = top->GetGPUVirtualAddress();
                 build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
