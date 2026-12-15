@@ -1027,6 +1027,27 @@ float4 FilterPane(float2 uv, float depth, float tolerance)
                 lerp(PaneTap(float2(a.x,b.y),depth,tolerance), PaneTap(b,depth,tolerance), f.x), f.y);
 }
 
+// Use a continuous depth inside the pane. A point depth snaps a sloping
+// windscreen to replay rows even when the final colour is interpolated.
+float PaneDepth(float2 uv)
+{
+    float2 texel = vec2RayReflectionInvSize;
+    float2 offset = frac(uv / texel) - 0.5;
+    float2 stepUV = sign(offset) * texel;
+    uv -= offset * texel;
+    float depth = tex2Dlod(VehicleGlassTex, float4(uv, 0, 0)).a;
+    if (depth <= 0.0) return 0.0;
+    float3 neighbours = float3(
+        tex2Dlod(VehicleGlassTex, float4(uv + float2(stepUV.x,0), 0, 0)).a,
+        tex2Dlod(VehicleGlassTex, float4(uv + float2(0,stepUV.y), 0, 0)).a,
+        tex2Dlod(VehicleGlassTex, float4(uv + stepUV, 0, 0)).a);
+    float2 f = abs(offset);
+    float3 weights = float3(f.x * (1.0-f.y), (1.0-f.x) * f.y, f.x * f.y);
+    float3 delta = neighbours - depth;
+    weights *= step(abs(delta), 0.025 + 0.002 * depth) * step(fNearPlane, neighbours);
+    return depth + dot(weights, delta) / ((1.0-f.x) * (1.0-f.y) + dot(weights, float3(1,1,1)));
+}
+
 // Forward windows have no opaque depth. Follow the reflected ray from
 // vehicle paint through last frame's glass, up to the nearest opaque blocker.
 // The receiver's motion approximates its own windscreen's displacement.
@@ -1046,7 +1067,7 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 stepClip = dir.x * vec4ViewToPrevClip[0] + dir.y * vec4ViewToPrevClip[1]
                     + dir.z * vec4ViewToPrevClip[2];
     float last = 0.0, lastGap = 0.0, bestT = 0.0, bestGap = 1e5;
-    float2 bracket = 0.0;
+    float2 bracket = 0.0, gaps = 0.0;
     bool lastValid = false;
     [loop] [fastopt]
     for (int i = 1; i <= 24; ++i)
@@ -1073,6 +1094,7 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         if (valid && lastValid && gap * lastGap <= 0.0)
         {
             bracket = float2(last,t);
+            gaps = float2(lastGap,gap);
             if (abs(lastGap) < abs(gap))
             {
                 bestGap = lastGap;
@@ -1091,14 +1113,24 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         last = t;
     }
     if (bestT <= 0.0) return 0.0;
+    // A point-sampled endpoint can look like an exact hit and prevent
+    // every refined candidate from winning. Compare at the same precision.
+    float4 seed = origin + bestT * stepClip;
+    float2 seedUV = seed.xy / seed.w * float2(0.5,-0.5) + 0.5 + motion;
+    bestGap = PaneDepth(seedUV) - seed.w;
+    if (bestT == bracket.x) gaps.x = bestGap;
+    if (bestT == bracket.y) gaps.y = bestGap;
     [loop] [fastopt]
     for (int j = 0; j < 5; ++j)
     {
         if (bracket.y <= bracket.x) break;
-        float mid = (bracket.x + bracket.y) * 0.5;
+        // Interpolate the signed depth error and keep the search inside
+        // the bracket even when a depth discontinuity biases one endpoint.
+        float fraction = abs(gaps.x) / max(abs(gaps.x) + abs(gaps.y), 1e-6);
+        float mid = lerp(bracket.x, bracket.y, clamp(fraction, 0.1, 0.9));
         float4 clipPos = origin + mid * stepClip;
         float2 coord = clipPos.xy / clipPos.w * float2(0.5,-0.5) + 0.5 + motion;
-        float depth = tex2Dlod(VehicleGlassTex, float4(coord,0,0)).a;
+        float depth = PaneDepth(coord);
         if (depth <= 0.0) break;
         float gap = depth - clipPos.w;
         if (abs(gap) < abs(bestGap))
@@ -1106,8 +1138,17 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             bestGap = gap;
             bestT = mid;
         }
-        if (gap * lastGap > 0.0) bracket.x = mid;
-        else bracket.y = mid;
+        if (abs(gap) < 0.0001) break;
+        if (gap * gaps.x > 0.0)
+        {
+            bracket.x = mid;
+            gaps.x = gap;
+        }
+        else
+        {
+            bracket.y = mid;
+            gaps.y = gap;
+        }
     }
     float4 refined = origin + bestT * stepClip;
     float tolerance = 0.025 + 0.002 * refined.w;
