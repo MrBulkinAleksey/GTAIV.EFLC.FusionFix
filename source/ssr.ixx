@@ -413,6 +413,9 @@ export void RenderScreenSpaceReflections()
                 denoisedSurf && denoisedTex && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
                 FrameHistory::CanReproject(R.vehicleGlassFrame))
             {
+                const bool accumulateGlass = temporal && R.bSSRAccumHalf == half &&
+                    FrameHistory::CanReproject(R.nSSRAccumFrame);
+                effect->SetFloat(h.fTemporalBlend, accumulateGlass ? R.fSSRTemporalBlend : 0.0f);
                 effect->SetTexture(h.vehicleGlassTex, R.vehicleGlassTex);
                 glass = draw(5, denoisedSurf);
             }

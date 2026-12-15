@@ -1008,6 +1008,25 @@ float4 MarchDepth_PS(float2 uv : TEXCOORD0) : COLOR0
     return pow(fFarDivNear, min(min(a, b), min(c, d))) * fNearPlane;
 }
 
+// Depth is stored in alpha. Filter colour only over the same pane so
+// neither the clear background nor a second window bleeds across its edge.
+float4 PaneTap(float2 uv, float depth, float tolerance)
+{
+    float4 tap = tex2Dlod(VehicleGlassTex, float4(uv, 0, 0));
+    float valid = tap.a > 0.0 && abs(tap.a - depth) <= tolerance ? 1.0 : 0.0;
+    return float4(tap.rgb, 1.0) * valid;
+}
+
+float4 FilterPane(float2 uv, float depth, float tolerance)
+{
+    float2 texel = vec2RayReflectionInvSize; // replay always uses full resolution
+    float2 f = frac(uv / texel - 0.5);
+    float2 a = uv - texel * f;
+    float2 b = a + texel;
+    return lerp(lerp(PaneTap(a,depth,tolerance), PaneTap(float2(b.x,a.y),depth,tolerance), f.x),
+                lerp(PaneTap(float2(a.x,b.y),depth,tolerance), PaneTap(b,depth,tolerance), f.x), f.y);
+}
+
 // Forward windows have no opaque depth. Follow the reflected ray from
 // vehicle paint through last frame's glass, up to the nearest opaque blocker.
 // The receiver's motion approximates its own windscreen's displacement.
@@ -1026,7 +1045,9 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
                   + start.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
     float4 stepClip = dir.x * vec4ViewToPrevClip[0] + dir.y * vec4ViewToPrevClip[1]
                     + dir.z * vec4ViewToPrevClip[2];
-    float last = 0.0;
+    float last = 0.0, lastGap = 0.0, bestT = 0.0, bestGap = 1e5;
+    float2 bracket = 0.0;
+    bool lastValid = false;
     [loop] [fastopt]
     for (int i = 1; i <= 24; ++i)
     {
@@ -1039,14 +1060,66 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         float2 prev = old.xy / old.w * float2(0.5, -0.5) + 0.5 + motion;
         if (any(min(at, prev) <= 0.0) || any(max(at, prev) >= 1.0)) break;
         float4 pane = tex2Dlod(VehicleGlassTex, float4(prev, 0, 0));
-        float thickness = 0.025 + 0.002 * old.w + 0.55 * (t - last) * abs(stepClip.w);
+        float gap = pane.a - old.w;
         float opaque = LinearDepth(at);
-        if (pane.a > 0.0 && abs(pane.a - old.w) <= thickness && p.z <= opaque + thickness)
-            return float4(clamp(pane.rgb, 0.0, HISTORY_CLAMP), t);
+        bool valid = pane.a > 0.0 && p.z <= opaque + 0.025 + 0.002 * p.z;
+        if (valid && abs(gap) < abs(bestGap))
+        {
+            bestT = t;
+            bestGap = gap;
+        }
+        // A sloping windscreen can cross in either direction. Keep the
+        // bracket in ray distance, not in projected depth.
+        if (valid && lastValid && gap * lastGap <= 0.0)
+        {
+            bracket = float2(last,t);
+            if (abs(lastGap) < abs(gap))
+            {
+                bestGap = lastGap;
+                bestT = last;
+            }
+            else
+            {
+                bestGap = gap;
+                bestT = t;
+            }
+            break;
+        }
         if (p.z > opaque + 0.06) break;
+        lastValid = valid;
+        lastGap = gap;
         last = t;
     }
-    return 0.0;
+    if (bestT <= 0.0) return 0.0;
+    [loop] [fastopt]
+    for (int j = 0; j < 5; ++j)
+    {
+        if (bracket.y <= bracket.x) break;
+        float mid = (bracket.x + bracket.y) * 0.5;
+        float4 clipPos = origin + mid * stepClip;
+        float2 coord = clipPos.xy / clipPos.w * float2(0.5,-0.5) + 0.5 + motion;
+        float depth = tex2Dlod(VehicleGlassTex, float4(coord,0,0)).a;
+        if (depth <= 0.0) break;
+        float gap = depth - clipPos.w;
+        if (abs(gap) < abs(bestGap))
+        {
+            bestGap = gap;
+            bestT = mid;
+        }
+        if (gap * lastGap > 0.0) bracket.x = mid;
+        else bracket.y = mid;
+    }
+    float4 refined = origin + bestT * stepClip;
+    float tolerance = 0.025 + 0.002 * refined.w;
+    float3 pointOnRay = start + bestT * dir;
+    if (abs(bestGap) > tolerance || pointOnRay.z > LinearDepth(ViewToUV(pointOnRay)) + tolerance) return 0.0;
+    float2 pos = refined.xy / refined.w * float2(0.5,-0.5) + 0.5 + motion;
+    float4 colour = FilterPane(pos,refined.w + bestGap,tolerance);
+    // Temporal accumulation integrates partial coverage at the silhouette.
+    float coverage = colour.a * (1.0 - smoothstep(0.5 * tolerance,tolerance,abs(bestGap)));
+    float threshold = fTemporalBlend > 0.0 ? PixelJitter(vPos + vec2NoiseOffset) : 0.5;
+    if (coverage <= threshold) return 0.0;
+    return float4(clamp(colour.rgb / max(colour.a,0.001),0.0,HISTORY_CLAMP), bestT);
 }
 
 // What SSRTrace_PS writes into both its targets where SSRSurfaceWeight is 0: the passes after it
