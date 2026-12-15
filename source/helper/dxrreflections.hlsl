@@ -2732,6 +2732,13 @@ LightIterator BeginFogLights(float3 p, out uint fogSlice)
         it.pendingWords = (packed >> (8u * (cell & 3u))) & 255u;
         int slab = int(floor((p.z - eyePosition.z + 48.0) / 12.0));
         fogSlice = slab >= 0 && slab < 8 ? uint(slab) : 8u;
+        // The high byte is the union of occupied slabs for this XY cell.
+        // Outside the slab range keep the unbounded ninth height mask.
+        if (fogSlice < 8u)
+        {
+            uint slabs = windowMasks[cell >> 2u][cell & 3u] >> 24u;
+            if (!(slabs & (1u << fogSlice))) it.pendingWords = 0u;
+        }
     }
 #endif
     return it;
@@ -2945,13 +2952,26 @@ bool FogLampVisible(float3 p, float3 delta, inout uint hint)
     return !FogShadow(p,delta/d,d-0.35,hint);
 }
 
+bool ReadFogHistory(float3 p, out uint3 cell, out uint4 history)
+{
+    cell = 0u;
+    history = 0u;
+    float3 coord;
+    if (!PreviousFogCoord(p, coord)) return false;
+    cell = uint3(coord + 0.5);
+    history = oldFogCells[FogAddress(cell.xy,cell.z)];
+    return true;
+}
+
 // One fresh importance sample of the complete light list plus temporal
 // and spatial reservoirs. Visibility is always evaluated at the new point.
 // Metadata stores index, sample count, flash bit, identity, W and direction.
-float3 SampleFogLights(float3 p, uint previous, uint2 old, inout uint seed,
-    inout uint hint, out uint2 meta)
+float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
+    out uint2 meta, out uint4 history, out bool hasHistory)
 {
     meta = 0u;
+    history = 0u;
+    hasHistory = false;
     if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
     uint slice;
     LightIterator it = BeginFogLights(p,slice);
@@ -2979,15 +2999,17 @@ float3 SampleFogLights(float3 p, uint previous, uint2 old, inout uint seed,
         CountEvent(48);
         r.samples = 1u;
         float fresh = r.sum;
-        if (previous != 0xffffffffu)
+        uint3 previous;
+        hasHistory = ReadFogHistory(p,previous,history);
+        if (hasHistory)
         {
-            MergeFogLight(r,old,p,fresh,seed);
-            int2 cell = int2(previous % 160u, (previous / 160u) % 90u);
+            MergeFogLight(r,history.zw,p,fresh,seed);
+            int2 cell = int2(previous.xy);
             int2 stepXY = (seed & 1u) ? int2(1,0) : int2(0,1);
             int2 tap = cell + ((seed & 2u) ? stepXY : -stepXY);
             if (all(tap >= 0) && all(tap < int2(160,90)))
             {
-                uint neighbour = FogAddress(uint2(tap),previous / 14400u);
+                uint neighbour = FogAddress(uint2(tap),previous.z);
                 MergeFogLight(r,oldFogCells[neighbour].zw,p,fresh,seed);
             }
         }
@@ -5068,19 +5090,19 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         float3 lamp;
         if (fogCache)
         {
-            uint previous = 0xffffffffu;
-            uint4 history = 0u;
-            float3 coord;
-            if (PreviousFogCoord(p,coord))
-            {
-                uint3 cell = uint3(coord + 0.5);
-                previous = FogAddress(cell.xy,cell.z);
-                history = oldFogCells[previous];
-            }
             uint2 meta;
-            lamp = SampleFogLights(p,previous,history.zw,seed,lampHint,meta);
+            uint4 history;
+            bool hasHistory;
+            lamp = SampleFogLights(p,seed,lampHint,meta,history,hasHistory);
             lamp += FogSign(p);
-            if (previous != 0xffffffffu && !((history.z | meta.x) & 0x8000u) && any(lamp > 0.0))
+            // A sign can light a cell without an ordinary lamp reservoir.
+            // Empty cells and flash-only cells never consume history.
+            if (meta.x == 0u && any(lamp > 0.0))
+            {
+                uint3 cell;
+                hasHistory = ReadFogHistory(p,cell,history);
+            }
+            if (hasHistory && !((history.z | meta.x) & 0x8000u) && any(lamp > 0.0))
             {
                 float3 old = FogIncident(history).rgb;
                 float change = abs(RadiancePeak(lamp)-RadiancePeak(old)) / max(0.02,RadiancePeak(lamp));

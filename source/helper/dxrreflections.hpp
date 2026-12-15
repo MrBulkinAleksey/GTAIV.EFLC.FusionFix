@@ -96,7 +96,7 @@ namespace DxrReflections
         Protocol::TickerData tickers;
         Protocol::WindowEmitter windows[Protocol::MaxWindows];
         static_assert(Protocol::MaxWindows <= 16 && Protocol::MaxLights <= 256);
-        uint32_t windowMasks[256]; // low 16 window bits, then eight emergency light words
+        uint32_t windowMasks[256]; // 16 window bits, 8 emergency word bits, 8 fog height bits
         uint32_t previousToCurrent[Protocol::MaxLights / 2];
         float environment[8];
     };
@@ -887,6 +887,7 @@ namespace DxrReflections
                 {
                     const auto& l = frame->Lights[i];
                     const float r = l.InverseRadius > 0.0f ? 1.0f / l.InverseRadius : 1e20f;
+                    uint32_t fogSlabs = 0;
                     if (fog.enabled && !(l.Flags & Protocol::LightFlags::Fill))
                     {
                         fog.anyLamp = 1;
@@ -895,9 +896,15 @@ namespace DxrReflections
                         // Widen each 12 m slab at its boundaries. Preserve the
                         // shader's exact sphere and spot tests for candidates.
                         const float z = l.Position[2] - cb.eyePosition[2];
+                        // The paired headlamp offsets are horizontal. Both
+                        // apertures use the same spot falloff in height.
+                        const float reach = (l.Flags & Protocol::LightFlags::Spot) ? r * 0.651f : r;
                         for (unsigned h = 0; h < 8; ++h)
-                            if (std::abs(z - (12.f * h - 42.f)) <= r + 6.05f)
+                            if (std::abs(z - (12.f * h - 42.f)) <= reach + 6.05f)
+                            {
                                 fog.height[h][i / 32] |= bit;
+                                fogSlabs |= 1u << (24u + h);
+                            }
                     }
                     if (l.Flags & Protocol::LightFlags::Emergency)
                     {
@@ -924,6 +931,7 @@ namespace DxrReflections
                         {
                             const int index = y * 16 + x;
                             cb.masks[index][i / 32] |= 1u << (i % 32);
+                            cb.windowMasks[index] |= fogSlabs;
                             if (l.Flags & Protocol::LightFlags::Emergency)
                                 cb.windowMasks[index] |= 1u << (16u + i / 32u);
                             if (reuse || reflections || traceWater || cb.giMode) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
