@@ -45,6 +45,7 @@
 #include "dxr_ResolveVisibility.h"
 #include "dxr_ShadeRaster.h"
 #include "dxr_TraceRasterBounce.h"
+#include "dxr_SingleRasterBounce.h"
 #include "dxr_IntersectRasterBounce.h"
 #include "dxr_ResolveRasterBounce.h"
 #include "dxr_ShadeRasterBounce.h"
@@ -1117,8 +1118,15 @@ namespace DxrReflections
                     if (worldCache) cb.giMode |= 1024u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
-                    if (cameraRays && singleStep && !(cb.giMode & 256u) && raster.splitReady &&
-                        (options & Protocol::RasterExperiment::SplitBounce)) cb.giMode |= 2048u;
+                    if (cameraRays && singleStep && !(cb.giMode & 256u))
+                    {
+                        if (options & Protocol::RasterExperiment::SplitBounce)
+                        {
+                            if (raster.splitReady) cb.giMode |= 2048u;
+                        }
+                        else if ((options & Protocol::RasterExperiment::SingleBounce) && raster.singleBounce)
+                            cb.giMode |= 4096u;
+                    }
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1363,7 +1371,7 @@ namespace DxrReflections
                             }
                             else
                             {
-                                cmd->SetPipelineState(raster.bounce.Get());
+                                cmd->SetPipelineState((cb.giMode & 4096u) ? raster.singleBounce.Get() : raster.bounce.Get());
                                 cmd->Dispatch((width+15)/16,(height+7)/8,1);
                             }
                         }

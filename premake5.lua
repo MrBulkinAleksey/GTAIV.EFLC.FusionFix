@@ -350,6 +350,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_5 -E ResolveVisibility -D DXR_RASTER=1 -O3 -WX -Vn DxrResolveVisibilityShader -Fh \"../build/dxr_ResolveVisibility.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ShadeRaster -D DXR_RASTER=1 -O3 -WX -Vn DxrShadeRasterShader -Fh \"../build/dxr_ShadeRaster.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceRasterBounce -D DXR_RASTER=1 -O3 -WX -Vn DxrTraceRasterBounceShader -Fh \"../build/dxr_TraceRasterBounce.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E TraceRasterBounce -D DXR_RASTER=1 -D DXR_SINGLE_BOUNCE=1 -O3 -WX -Vn DxrSingleRasterBounceShader -Fh \"../build/dxr_SingleRasterBounce.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E IntersectRasterBounce -D DXR_RASTER=1 -O3 -WX -Vn DxrIntersectRasterBounceShader -Fh \"../build/dxr_IntersectRasterBounce.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ResolveRasterBounce -D DXR_RASTER=1 -O3 -WX -Vn DxrResolveRasterBounceShader -Fh \"../build/dxr_ResolveRasterBounce.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ShadeRasterBounce -D DXR_RASTER=1 -O3 -WX -Vn DxrShadeRasterBounceShader -Fh \"../build/dxr_ShadeRasterBounce.h\" \"../source/helper/dxrreflections.hlsl\"",

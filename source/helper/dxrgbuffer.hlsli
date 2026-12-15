@@ -413,7 +413,12 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
     RayDesc ray = camera;
     uint seed = Hash(pixelIndex ^ (frame*0x85ebca6bu));
 
+#ifdef DXR_SINGLE_BOUNCE
+    // Keep the full-precision hit in registers, without loop-carried state.
+    [unroll] for (uint k=0; k<1u; ++k)
+#else
     [loop] for (uint k=0; k<steps; ++k)
+#endif
     {
         float3 n = h.worldNormal;
         bool glossy;
@@ -618,9 +623,11 @@ void StoreSignal(uint2 p, float4 value)
     else rasterHistoryA[p] = value;
 }
 
+#ifndef DXR_SINGLE_BOUNCE
 // Each tile owns its queues. No global append buffer or CPU readback.
 groupshared uint bounceCounts;
 groupshared uint bouncePixels[128];
+#endif
 
 uint PrepareBounce(uint2 p)
 {
@@ -656,6 +663,11 @@ uint PrepareBounce(uint2 p)
         }
     }
     RasterCount(15u);
+#ifdef DXR_SINGLE_BOUNCE
+    // Adaptive PT at saturated pressure always shortens to one segment.
+    if (parity == 22u) RasterCount(13u);
+    return 1u;
+#else
     uint steps = parity == 22u ? 3u : 1u;
     if (steps > 1u && (giMode & 16u))
     {
@@ -670,6 +682,7 @@ uint PrepareBounce(uint2 p)
         if (steps < 3u) RasterCount(13u);
     }
     return steps;
+#endif
 }
 
 // Only the final owner writes a reservoir. A lane can hand its work to
@@ -821,6 +834,10 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (!steps && all(p < renderSize) && (giMode & 3u) && RasterRepresentative(p))
         ClearBounceCell(p);
 
+#ifdef DXR_SINGLE_BOUNCE
+    // The host selects this variant only for uniform one-segment paths.
+    if (steps) FinishRasterBounce(p,1u,false);
+#else
     [branch] if (giMode & 256u)
     {
         if (!lane) bounceCounts = 0u;
@@ -852,6 +869,7 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     else if (!steps) return;
 
     FinishRasterBounce(p,steps,false);
+#endif
 }
 
 [numthreads(8,8,1)]
