@@ -4419,21 +4419,28 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
     return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && uvT.z > 0.055 && uvT.z < limit-0.015;
 }
 
+bool LocalShadowSegment(inout uint key, float3 origin, float3 dir, float limit)
+{
+    if (blockerCount)
+    {
+        CountEvent(40);
+        if (OccludesSegment(key,origin,dir,limit))
+        {
+            CountEvent(41);
+            return true;
+        }
+    }
+    // Share one inline ray query across both modes.
+    bool building;
+    return QueryBlocker(origin,dir,limit,building,key);
+}
+
 float CachedShadow(inout uint key, float3 origin, float3 target, float power)
 {
-    if (!blockerCount) return BlockedPower(origin,target,power);
     float3 delta = target-origin;
     float dist = length(delta);
     if (dist <= 0.4) return 0.0;
-    CountEvent(40);
-    float3 dir = delta/dist;
-    if (OccludesSegment(key,origin,dir,dist-0.35))
-    {
-        CountEvent(41);
-        return power;
-    }
-    bool building;
-    bool blocked = QueryBlocker(origin,dir,dist-0.35,building,key);
+    bool blocked = LocalShadowSegment(key,origin,delta/dist,dist-0.35);
     if (key > 65535u) key = 0u;
     return blocked ? power : 0.0;
 }
@@ -4660,6 +4667,9 @@ float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool s
     const float2 corner = UnpackHalf2(pane.cornerUV);
     const float2 du = UnpackHalf2(pane.acrossUV) - corner;
     const float2 dv = UnpackHalf2(pane.verticalUV) - corner;
+    // Keep the hint local to this rectangle. A new direction must still
+    // intersect an opaque triangle before its own endpoint.
+    uint hint = 0u;
     float4 sum = 0.0;
     [loop]
     for (uint k = 0; k < (split ? 2u : 4u); ++k)
@@ -4678,7 +4688,7 @@ float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool s
         const float cosine = saturate(dot(n,dir)) * abs(dot(dir.xy,lateral));
         if (cosine <= 0.001) continue;
         // Emissive transport needs visibility even with native lamp shadows disabled.
-        if (TraceShadowAny(origin,dir,dist - 0.12))
+        if (LocalShadowSegment(hint,origin,dir,dist - 0.12))
         {
             sum.w += 1.0; // visibility-only fallback during the distance transition
             continue;
@@ -4754,6 +4764,7 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
     const float2 axis = float2(lamp.outerCos, lamp.innerCos);
     const float2 halfAxis = axis * min(1.0, 0.18 / max(length(axis), 0.001));
     const float halfHeight = min(lamp.pad.x, 0.18);
+    uint hint = 0u;
     float blocked = 0.0;
     [loop]
     for (uint i = 0; i < (split ? 2u : 4u); ++i)
@@ -4770,7 +4781,7 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
         const float3 delta = target - origin;
         const float dist = length(delta);
         if (dist <= 0.2 || dot(n, delta) <= 0.0) continue;
-        if (TraceShadowAny(origin, delta / dist, dist - 0.12)) blocked += split ? 0.5 : 0.25;
+        if (LocalShadowSegment(hint, origin, delta / dist, dist - 0.12)) blocked += split ? 0.5 : 0.25;
     }
     return blocked;
 }

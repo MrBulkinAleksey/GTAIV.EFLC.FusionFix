@@ -182,7 +182,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 1 | Empty glass and emitter segment rejection | Empty segments and trace time |
 | 2 | Compact glass and emitter TLAS | Subset counts, TLAS build and trace time |
 | 4 | Separate diffuse hit pass | Surface time including traversal, with diffuse GI and reservoirs active |
-| 8 | All primary local light blocker reuse | Verified blockers, local shadow queries and surface time |
+| 8 | Primary local light and storefront blocker reuse | Verified blockers, local shadow queries and surface time |
 | 16 | Overlapping scene scans, sparse metadata spans and full-packet TLAS reuse | Scene CPU, allocator wait, upload KiB and TLAS counts |
 | 32 | Deferred material queues within 8×8 reflection tiles | Sorted hits, trace time and p95 on wet roads and traffic |
 | 64 | Separate shadow TLAS | Shadow instance count, TLAS build and surface time |
@@ -210,6 +210,8 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 268435456 | Static visibility reuse across full packets | Static visibility rebuilds and hits with bits 1 and 1048576 clear |
 | 536870912 | Reuse of transformed emitter triangles | DXR emitter geometry rebuilds and full packets reused |
 | 1073741824 | In-packet texture slot reuse | Game DXR.Publish time and texture slot hits in RayTracing.Transfers |
+
+Compare 0 and 8 near a lit storefront with local shadows enabled. Move past a pillar in front of the window and check penumbra edges. The local shadow counters include segments to textured panes and window fills. A verified blocker saves one traversal. This switch also controls the two dominant lamp hints.
 
 Compare 0 and 1073741824 on a route with repeated vehicles, storefronts and buildings. Use RayTracingSceneLog to check the full packet count and the fraction of texture requests satisfied by the packet cache when enabled. Approach and leave a detailed surface to check promotions, including vehicle lenses and paint. Both runs share the BLAS membership tracking and combined texture header reads.
 
