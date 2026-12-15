@@ -2510,12 +2510,13 @@ public:
                 rtInput.DofFocus = 4.5f;
                 rtInput.DofStrength = 0.55f;
             }
-            rtInput.PostFxGrade[0] = 0.0f;  // desaturation
-            rtInput.PostFxGrade[1] = 1.0f;  // contrast
-            rtInput.PostFxGrade[2] = 0.14f; // bloom scale
-            rtInput.PostFxScreen[0] = 1.0f;
-            rtInput.PostFxScreen[1] = 1.0f;
-            rtInput.PostFxScreen[2] = 1.0f;
+            const auto tcGrade = TimeCycle::SampleGrading ? TimeCycle::SampleGrading() : TimeCycle::Grading{};
+            rtInput.PostFxGrade[0] = tcGrade.valid ? tcGrade.desaturation : 0.0f;
+            rtInput.PostFxGrade[1] = tcGrade.valid ? tcGrade.contrast : 1.0f;
+            rtInput.PostFxGrade[2] = tcGrade.valid ? tcGrade.bloomScale : 0.14f;
+            rtInput.PostFxScreen[0] = tcGrade.valid ? tcGrade.colorTint[0] : 1.0f;
+            rtInput.PostFxScreen[1] = tcGrade.valid ? tcGrade.colorTint[1] : 1.0f;
+            rtInput.PostFxScreen[2] = tcGrade.valid ? tcGrade.colorTint[2] : 1.0f;
             if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Fog) && rtTargets.BuildFogCloud)
                 rtTargets.BuildFogCloud(rtInput);
             rtInput.ScreenGIIntensity = rtTargets.ScreenGIIntensity;

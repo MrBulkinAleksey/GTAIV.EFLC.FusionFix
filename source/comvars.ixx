@@ -2328,6 +2328,15 @@ export namespace TimeCycle
     void (__cdecl* Initialise)() = nullptr;
     void (__cdecl* InitialiseModifiers)() = nullptr;
     float* m_InteriorBlendStrength = nullptr;
+    struct Grading
+    {
+        float colorTint[3] = { 1.0f, 1.0f, 1.0f };
+        float desaturation = 0.0f;
+        float contrast = 1.0f;
+        float bloomScale = 0.14f;
+        bool valid = false;
+    };
+    Grading (*SampleGrading)() = nullptr;
 }
 
 export namespace CWeather

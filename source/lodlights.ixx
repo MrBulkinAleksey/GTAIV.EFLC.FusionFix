@@ -684,6 +684,55 @@ public:
 
             auto pattern = find_pattern("05 ? ? ? ? 50 8D 4C 24 60", "05 ? ? ? ? D9 5C 24 04 8D 4C 24 38 D9");
             mTimeCycle = *pattern.get_first<Timecycle*>(1);
+            TimeCycle::SampleGrading = []() -> TimeCycle::Grading
+            {
+                TimeCycle::Grading g{};
+                if (!mTimeCycle || !CClock::ms_nGameClockHours || !CWeather::OldWeatherType || !CWeather::NewWeatherType)
+                    return g;
+                const int32_t hour = std::clamp<int32_t>(CClock::GetHours(), 0, 23);
+                const int32_t nextHour = (hour + 1) % 24;
+                const float hFrac = CClock::ms_nGameClockMinutes ? std::clamp(float(CClock::GetMinutes()) / 60.0f, 0.0f, 1.0f) : 0.0f;
+                const int32_t idx0 = Timecycle::GameTimeToTimecycTimeIndex(hour);
+                const int32_t idx1 = Timecycle::GameTimeToTimecycTimeIndex(nextHour);
+                const uint32_t w0 = (std::min)(uint32_t(*CWeather::OldWeatherType), uint32_t(NUM_WEATHERS - 1));
+                const uint32_t w1 = (std::min)(uint32_t(*CWeather::NewWeatherType), uint32_t(NUM_WEATHERS - 1));
+                const float wt = CWeather::InterpolationValue ? std::clamp(*CWeather::InterpolationValue, 0.0f, 1.0f) : 0.0f;
+                auto sample = [&](int32_t ti, uint32_t wi, float& r, float& gr, float& b, float& desat, float& cont, float& bloom) {
+                    const auto& p = mTimeCycle->mParams[ti][wi];
+                    r = float((p.mColorCorrection >> 16) & 255u) / 255.0f;
+                    gr = float((p.mColorCorrection >> 8) & 255u) / 255.0f;
+                    b = float(p.mColorCorrection & 255u) / 255.0f;
+                    desat = p.mDesaturation;
+                    cont = p.mContrast;
+                    bloom = p.mBloomIntensity;
+                };
+                float r0, g0, b0, d0, c0, bl0;
+                float r1, g1, b1, d1, c1, bl1;
+                float r2, g2, b2, d2, c2, bl2;
+                float r3, g3, b3, d3, c3, bl3;
+                sample(idx0, w0, r0, g0, b0, d0, c0, bl0);
+                sample(idx0, w1, r1, g1, b1, d1, c1, bl1);
+                sample(idx1, w0, r2, g2, b2, d2, c2, bl2);
+                sample(idx1, w1, r3, g3, b3, d3, c3, bl3);
+                auto bilerp = [&](float a, float b, float c, float d) {
+                    const float x0 = a + (b - a) * wt;
+                    const float x1 = c + (d - c) * wt;
+                    return x0 + (x1 - x0) * hFrac;
+                };
+                const float tr = bilerp(r0, r1, r2, r3);
+                const float tg = bilerp(g0, g1, g2, g3);
+                const float tb = bilerp(b0, b1, b2, b3);
+                // Normalize tint so overall luminance stays neutral while preserving TimeCycle hue.
+                const float avg = (std::max)(0.25f, (tr + tg + tb) * (1.0f / 3.0f));
+                g.colorTint[0] = std::clamp(tr / avg, 0.72f, 1.28f);
+                g.colorTint[1] = std::clamp(tg / avg, 0.72f, 1.28f);
+                g.colorTint[2] = std::clamp(tb / avg, 0.72f, 1.28f);
+                g.desaturation = std::clamp(bilerp(d0, d1, d2, d3) * 0.55f, 0.0f, 0.75f);
+                g.contrast = std::clamp(bilerp(c0, c1, c2, c3), 0.80f, 1.30f);
+                g.bloomScale = std::clamp(bilerp(bl0, bl1, bl2, bl3) * 0.18f, 0.06f, 0.30f);
+                g.valid = true;
+                return g;
+            };
 
             // movss xmm2, [0x128e340] in CE 0xc09440, as coronas.ixx finds it
             if (auto camera = hook::pattern("F3 0F 10 05 ? ? ? ? F3 0F 10 15 ? ? ? ? F3 0F 10 0D ? ? ? ? 56 8B 75 0C"); !camera.empty())
