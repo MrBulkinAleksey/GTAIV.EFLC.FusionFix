@@ -238,7 +238,7 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Secondary shadow segments in the grid and verified opaque blockers.
 #define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 62
+#define LENS_START 64
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -3894,8 +3894,6 @@ float GuideRoughness(float w)
     return frac(abs(w));
 }
 
-// One specular bounce at a nearby windscreen or side window. Stop at
-// opaque geometry or sky, without recursively reflecting more panes.
 float3 PaneSky(float3 dir)
 {
     float3 fallback = SkyRadiance(dir);
@@ -3918,6 +3916,8 @@ float3 PaneSky(float3 dir)
     return lerp(fallback,max(0.0,sky),smoothstep(0.12,0.28,dir.z));
 }
 
+// One specular bounce at a nearby windscreen or side window. Stop at
+// opaque geometry or sky, without recursively reflecting more panes.
 float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
 {
     RayDesc bounce;
@@ -6320,12 +6320,15 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         if (!(qualityFlags & 2097152u) && passOptions.y && (flags & FlagAdaptive) &&
             all(center == int2(cell)) && length(projected - (float2(pixel)+0.5)) < 1.5)
         {
+            uint originalCandidates = candidates;
             float4 moments = oldFastLighting[cell];
             float noise = 0.006 + 0.04 * RadiancePeak(abs(moments.rgb));
             if (moments.w >= 0.0 && moments.w < noise*noise && receiverReactive[pixel] < 0.02)
                 candidates = 1u;
             else if (moments.w > 4.0*noise*noise && budgetPressure < 0.75)
                 candidates = max(candidates, extended && budgetPressure < 0.5 ? 3u : 2u);
+            if (candidates < originalCandidates) CountEvent(62);
+            if (candidates > originalCandidates) CountEvent(63);
         }
         [loop] for (uint j = 0; j < candidates; ++j)
         {
@@ -6463,9 +6466,8 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
         RadiancePeak(abs(recent.rgb - slow.rgb)) < 0.02;
 }
 
-// Before reservoir generation its destination is free. Eight full-precision
-// words per cell keep the traversal state out of the lighting shader.
-// Previous reservoirs are separate and stay readable throughout both passes.
+// Full-precision camera-relative position and normal reproduce the
+// same ray during shading, even at shallow incidence on close surfaces.
 struct PreparedReceiver
 {
     float3 relative;
@@ -6478,6 +6480,8 @@ uint ReceiverIndex(uint2 cell)
     return cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
 }
 
+// The current GI reservoir doubles as an eight-word hit record before
+// resampling. Invalid and recycled tags never refer to a real instance.
 bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
 {
     inactiveTag = (qualityFlags & 33554432u) ? 0u : InvalidDiffuseTag;
