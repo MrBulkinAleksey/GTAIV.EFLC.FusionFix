@@ -611,7 +611,7 @@ float3 VehicleLampVertex(uint rgba, uint base)
 
 // Distance-only queries retain alpha testing. Neither AO nor emissive occlusion
 // needs material maps, geometric normals or previous transforms after the hit.
-bool TraceDistance(RayDesc ray, out float distanceHit)
+bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
 {
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
@@ -623,6 +623,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit)
     }
     distanceHit = -1.0;
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    if (staticOnly && !(instanceMeta.Load(q.CommittedInstanceID()*MetaStride + 88u) & 1u)) return false;
     distanceHit = q.CommittedRayT();
     return true;
 }
@@ -5912,6 +5913,7 @@ struct GiPath
     float3 radiance;
     float geometry;
     uint age;
+    uint tail;
 };
 
 static const float GiIncidentLimit = 1.5;
@@ -5940,6 +5942,55 @@ float GiGeometry(float3 n, float3 direction, float3 hitNormal, float d2)
     return saturate(dot(n,direction)) * saturate(dot(hitNormal,-direction)) / max(d2,0.01);
 }
 
+// Encode the next vertex with an 8-bit cosine direction index and
+// an 8-bit distance. Use the same quantized normal for both traversals.
+RayDesc GiTailRay(float3 position, float3 normal, uint tail)
+{
+    uint seed = tail & 255u;
+    float2 uv = float2(frac(float(seed)*0.61803399), (float(seed)+0.5)/256.0);
+    float2 oct = round(saturate(PackOctNormal(normal)*0.5+0.5)*1023.0);
+    float3 axis = UnpackOctNormal(oct*(2.0/1023.0)-1.0);
+    RayDesc ray;
+    ray.Origin = position + 0.035*axis;
+    ray.Direction = DiffuseDirection(axis,uv);
+    ray.TMin = 0.035;
+    ray.TMax = (tail >> 8u) ? float(tail >> 8u)/32.0 + 0.021 : 7.95;
+    return ray;
+}
+
+uint GiStamp(GiPath path)
+{
+    uint key = ScreenSlot(path.position,0u);
+    if (path.tail)
+    {
+        RayDesc ray = GiTailRay(path.position,path.normal,path.tail);
+        key ^= Hash(ScreenSlot(ray.Origin + ray.Direction*(float(path.tail >> 8u)/32.0),0u));
+    }
+    return key;
+}
+
+void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
+{
+    if (!hit.staticBuilding || hit.foliage || hit.t > 6.0 || hit.metallic > 0.1 ||
+        hit.roughness < 0.45 || budgetPressure >= 0.75 || (seed & 7u)) return;
+    uint index = (seed >> 3u) & 255u;
+    RayDesc ray = GiTailRay(path.position,path.normal,index);
+    CountEvent(57);
+    float d;
+    if (!TraceDistance(ray,d,true) || d < 0.12) return;
+    float3 pos = ray.Origin + ray.Direction*d;
+    float3 light;
+    float confidence;
+    if (!ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence) || confidence < 0.8) return;
+    // The local path replaces part of the probe estimate. Clamp the
+    // contribution before adding it to the reservoir's proposal energy.
+    float3 local = LimitRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
+    float3 estimate = CachedBounce(path.position,path.normal)*saturate(hit.albedo);
+    float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
+    path.radiance = LimitRadiance(max(0.0,path.radiance + gain*(local-min(local,estimate))),MaxGiBounce);
+    path.tail = index | (uint(round(d*32.0)) << 8u);
+}
+
 float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
     RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction)
 {
@@ -5953,7 +6004,10 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     chosen.geometry = GiGeometry(n, ray.Direction, chosen.normal, hit.t * hit.t);
     chosen.age = 0;
     if (chosen.geometry < 1e-5 || !all(isfinite(fresh))) return fresh;
-    float sum = RadiancePeak(fresh);
+    bool extended = !(qualityFlags & 4096u);
+    chosen.tail = 0u;
+    if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u));
+    float sum = RadiancePeak(chosen.radiance);
     uint samples = 1;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
     if (giMode == 2u && (flags & FlagHistoryValid) && prev.w > 0.01)
@@ -5962,9 +6016,10 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         const int2 center = PreviousCell(projected);
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         const int2 offset = (frame & 2u) ? side : -side;
-        [loop] for (uint j = 0; j < (budgetPressure > 0.5 ? 1u : 2u); ++j)
+        uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
+        [loop] for (uint j = 0; j < candidates; ++j)
         {
-            int2 tap = center + (j == 0 ? int2(0,0) : offset);
+            int2 tap = center + (j == 0 ? int2(0,0) : j == 1 ? offset : int2(-offset.y,offset.x));
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
             float4 guide = previousSurface[tap];
             if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.06,0.012 * prev.w) ||
@@ -5977,13 +6032,15 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
             GiPath candidate;
             candidate.position = asfloat(uint3(oldGiReservoirs[a], oldGiReservoirs[a + int2(1,0)],
                 oldGiReservoirs[a + int2(2,0)]));
-            if (ScreenSlot(candidate.position, 0u) != oldGiReservoirs[a + int2(3,1)]) continue;
+            uint data = oldGiReservoirs[a + int2(2,1)];
+            candidate.tail = extended ? data >> 16u : 0u;
             float3 d = candidate.position - origin;
             float d2 = dot(d,d);
             if (d2 < 0.0225 || d2 > 256.0) continue;
             candidate.normal = UnpackOctNormal(float2(tag & 1023u, (tag >> 10u) & 1023u) * (2.0/1023.0) - 1.0);
             candidate.geometry = GiGeometry(n, d * rsqrt(d2), candidate.normal, d2);
-            float oldGeometry = asfloat(oldGiReservoirs[a + int2(2,1)]);
+            if (GiStamp(candidate) != oldGiReservoirs[a + int2(3,1)]) continue;
+            float oldGeometry = extended ? f16tof32(data & 65535u) : asfloat(data);
             float jacobian = candidate.geometry / max(oldGeometry, 1e-5);
             if (jacobian < 0.33 || jacobian > 3.0) continue;
             uint rg = oldGiReservoirs[a + int2(0,1)];
@@ -6012,6 +6069,14 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         testRay.TMax = distanceToHit + 0.025;
         float t;
         if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > 0.024) return fresh;
+        if (chosen.tail)
+        {
+            RayDesc link = GiTailRay(chosen.position,chosen.normal,chosen.tail);
+            float lengthNow;
+            if (!TraceDistance(link,lengthNow,true) ||
+                abs(lengthNow-float(chosen.tail >> 8u)/32.0) > 0.02) return fresh;
+            CountEvent(58);
+        }
         CountEvent(26);
     }
     // Store the same energy that can reach the receiver. Otherwise a
@@ -6027,8 +6092,9 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     giReservoirs[dest + uint2(3,0)] = oct.x | (oct.y << 10u) | (chosen.age << 20u) | (samples << 24u);
     giReservoirs[dest + uint2(0,1)] = rgb.x | (rgb.y << 16u);
     giReservoirs[dest + uint2(1,1)] = rgb.z | (f32tof16(normalization) << 16u);
-    giReservoirs[dest + uint2(2,1)] = asuint(chosen.geometry);
-    giReservoirs[dest + uint2(3,1)] = ScreenSlot(chosen.position,0u);
+    giReservoirs[dest + uint2(2,1)] = extended ?
+        (f32tof16(chosen.geometry) | (chosen.tail << 16u)) : asuint(chosen.geometry);
+    giReservoirs[dest + uint2(3,1)] = GiStamp(chosen);
     reuseFraction = 1.0 - 1.0 / samples;
     return chosen.radiance * normalization;
 }
