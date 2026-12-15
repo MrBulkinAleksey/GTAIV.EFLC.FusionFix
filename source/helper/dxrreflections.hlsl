@@ -179,6 +179,7 @@ static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
 
 RaytracingAccelerationStructure scene : register(t0);
+RaytracingAccelerationStructure shadowScene : register(t19);
 RaytracingAccelerationStructure paneScene : register(t17);
 RaytracingAccelerationStructure emitterScene : register(t18);
 Texture2D<float> depthTex : register(t1);
@@ -1513,7 +1514,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     // Only non-opaque candidates need a texture lookup. Even a short
     // headlight ray can cross a chain-link fence or an LOD transition.
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
-    masked.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+    masked.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
     while (masked.Proceed())
     {
         if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&

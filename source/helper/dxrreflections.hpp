@@ -1188,7 +1188,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1024;
-        static constexpr UINT SrvCount = 19;
+        static constexpr UINT SrvCount = 20;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 31;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -1877,6 +1877,9 @@ namespace DxrReflections
             device->CreateShaderResourceView(nullptr, &tlasSrv, CpuHandle(17));
             tlasSrv.RaytracingAccelerationStructure.Location = scene.EmitterTop()->GetGPUVirtualAddress();
             device->CreateShaderResourceView(nullptr, &tlasSrv, CpuHandle(18));
+
+            tlasSrv.RaytracingAccelerationStructure.Location = scene.ShadowTop()->GetGPUVirtualAddress();
+            device->CreateShaderResourceView(nullptr, &tlasSrv, CpuHandle(19));
 
             auto makeTexSrv = [&](UINT slot, ID3D12Resource* res, DXGI_FORMAT fmt)
             {

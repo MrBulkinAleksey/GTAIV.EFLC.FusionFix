@@ -301,6 +301,8 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Blockers = 8u;
         constexpr uint32_t SparseUploads = 16u;
         constexpr uint32_t Sort = 32u;
+        constexpr uint32_t ShadowTop = 64u;
+        constexpr uint32_t GpuGather = 128u;
     }
 
     struct Effects

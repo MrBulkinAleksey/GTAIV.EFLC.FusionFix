@@ -64,3 +64,15 @@ void Faces(uint i : SV_DispatchThreadID)
     }
     posed.Store(vertices * 12 + 4*i, packed);
 }
+
+// Input t0 is the full D3D12 instance list. t1 contains compact source
+// indices in the order of the full list. Copy all flags, 64-bit addresses
+// and original InstanceIDs verbatim, including instances in two subsets.
+[numthreads(64,1,1)]
+void GatherInstances(uint lane : SV_DispatchThreadID)
+{
+    if (lane >= vertices) return;
+    uint source = palette.Load(lane*4u)*64u;
+    [unroll] for (uint j=0; j<64u; j+=16u)
+        posed.Store4(lane*64u+j,bindMesh.Load4(source+j));
+}
