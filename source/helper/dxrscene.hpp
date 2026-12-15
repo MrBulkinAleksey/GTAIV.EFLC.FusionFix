@@ -491,7 +491,7 @@ namespace DxrScene
             catch (const std::exception&) { gatherFailed = true; return false; }
         }
 
-        // Reuse the rotating upload tail for 32-bit indices. Only build a
+        // Reuse the rotating upload tail for block offsets. Only build a
         // shadow hierarchy when removing non-casters saves at least 1/8.
         void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count)
         {
@@ -501,8 +501,16 @@ namespace DxrScene
             const bool gatherGlassAndEmitters = !subsetsDisabled && subsetScratch;
             const bool shadow = !(subsetMode & Protocol::PerfDisable::ShadowTop) && !shadowFailed;
             if (!gatherGlassAndEmitters && !shadow) return;
+            static_assert(SubsetCapacity <= 65535);
+            auto* offsets = reinterpret_cast<uint32_t*>(mapped + Protocol::MaxInstances);
             for (UINT i = 0; i < count; ++i)
             {
+                if (!(i & 63u))
+                {
+                    *offsets++ = subsetCounts[0];
+                    *offsets++ = subsetCounts[1];
+                    *offsets++ = shadowCount;
+                }
                 const auto mask = previousDescs[i].InstanceMask;
                 if (gatherGlassAndEmitters && (mask & 14u)) ++subsetCounts[(mask & 4u) ? 1 : 0];
                 if (shadow && (mask & 1u)) ++shadowCount;
@@ -518,18 +526,16 @@ namespace DxrScene
                 catch (const std::exception&) { shadowFailed = true; shadowCount = 0; }
             }
             if (!shadowCount && !subsetCounts[0] && !subsetCounts[1]) return;
-            auto* indices = reinterpret_cast<uint32_t*>(mapped + Protocol::MaxInstances);
+            if (gpuLists) return;
             UINT cursor[3]{0,subsetCounts[0],subsetCounts[0]+subsetCounts[1]};
             for (UINT i = 0; i < count; ++i)
             {
                 const auto& d = previousDescs[i];
-                if (shadowCount && (d.InstanceMask & 1u)) indices[cursor[2]++] = i;
                 if (!(d.InstanceMask & 14u)) continue;
                 UINT group = (d.InstanceMask & 4u) ? 1u : 0u;
                 if (!subsetCounts[group]) continue;
                 UINT slot = cursor[group]++;
-                if (gpuLists) indices[slot] = i;
-                else mapped[Protocol::MaxInstances + slot] = d;
+                mapped[Protocol::MaxInstances + slot] = d;
             }
         }
 
@@ -540,20 +546,20 @@ namespace DxrScene
             list->SetComputeRootShaderResourceView(0,instances->GetGPUVirtualAddress());
             list->SetComputeRootShaderResourceView(1,instances->GetGPUVirtualAddress()+IndexOffset);
             list->SetComputeRootUnorderedAccessView(2,compactInstances->GetGPUVirtualAddress());
-            const UINT args[]{count,0,0};
+            const UINT args[]{count,subsetCounts[0] | (subsetCounts[1]<<16u),shadowCount};
             list->SetComputeRoot32BitConstants(3,3,args,0);
             list->SetPipelineState(gatherPipeline.Get());
             list->Dispatch((count+63)/64,1,1);
             Transition(compactInstances.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
-        void BuildSubsets(UINT changedMasks)
+        void BuildSubsets(UINT changedMasks, UINT sourceCount)
         {
             const UINT count = subsetCounts[0]+subsetCounts[1]+shadowCount;
             if (!count) return;
             const UINT activeMasks = (subsetCounts[0] ? 10u : 0u) | (subsetCounts[1] ? 4u : 0u) |
                 (shadowCount ? 1u : 0u);
-            if (gpuLists && (activeMasks & changedMasks)) CompactInstances(count);
+            if (gpuLists && (activeMasks & changedMasks)) CompactInstances(sourceCount);
             auto address = gpuLists ? compactInstances->GetGPUVirtualAddress() :
                 instances->GetGPUVirtualAddress()+IndexOffset;
             for (UINT i = 0; i < 3; ++i)
@@ -2240,7 +2246,7 @@ namespace DxrScene
                 auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
                 UploadDescriptors(descs, count, shared->DynamicCount, motion,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
-                // GPU lists store indices only. A matching packet can use them
+                // GPU lists store block offsets. A matching packet can use them
                 // with fresh transforms. CPU lists contain full descriptors.
                 if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision)
                     ++reusedIndices;
@@ -2248,8 +2254,8 @@ namespace DxrScene
                 {
                     GatherSubsets(descs,count);
                     uploadedSubsetRevision = gpuLists ? subsetRevision : 0;
-                    instanceBytes += uint64_t(subsetCounts[0]+subsetCounts[1]+shadowCount)*
-                        (gpuLists ? 4 : sizeof(*descs));
+                    instanceBytes += gpuLists ? 12ull*((count+63)/64) :
+                        uint64_t(subsetCounts[0]+subsetCounts[1])*sizeof(*descs);
                 }
                 instances->Unmap(0, nullptr);
             }
@@ -2317,7 +2323,7 @@ namespace DxrScene
                 build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(top.Get());
-                BuildSubsets(changedMasks);
+                BuildSubsets(changedMasks,count);
             }
             if (buildQueries)
             {

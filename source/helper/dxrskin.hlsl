@@ -65,14 +65,34 @@ void Faces(uint i : SV_DispatchThreadID)
     posed.Store(vertices * 12 + 4*i, packed);
 }
 
-// Input t0 is the full D3D12 instance list. t1 contains compact source
-// indices in the order of the full list. Copy all flags, 64-bit addresses
-// and original InstanceIDs verbatim, including instances in two subsets.
+// Three exclusive block offsets per 64 input descriptors. Two ballot words
+// per list preserve source order across wave sizes and partial groups.
+groupshared uint membership[6];
 [numthreads(64,1,1)]
-void GatherInstances(uint lane : SV_DispatchThreadID)
+void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    if (lane >= vertices) return;
-    uint source = palette.Load(lane*4u)*64u;
-    [unroll] for (uint j=0; j<64u; j+=16u)
-        posed.Store4(lane*64u+j,bindMesh.Load4(source+j));
+    if (lane < 6u) membership[lane] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint mask = 0u;
+    if (i < vertices) mask = bindMesh.Load(i*64u+48u) >> 24u;
+    uint word = lane >> 5u;
+    uint bit = 1u << (lane & 31u);
+    bool pane = (mask & 14u) != 0u && !(mask & 4u) && (indices & 65535u) != 0u;
+    bool emitter = (mask & 4u) != 0u && (indices >> 16u) != 0u;
+    bool caster = (mask & 1u) != 0u && bones != 0u;
+    if (pane) InterlockedOr(membership[word],bit);
+    if (emitter) InterlockedOr(membership[2u+word],bit);
+    if (caster) InterlockedOr(membership[4u+word],bit);
+    GroupMemoryBarrierWithGroupSync();
+    if (!(pane || emitter || caster)) return;
+    uint3 starts = palette.Load3((i >> 6u)*12u);
+    starts.yz += uint2(indices & 65535u, (indices & 65535u)+(indices >> 16u));
+    [unroll] for (uint k=0u; k<3u; ++k)
+    {
+        if (!(membership[2u*k+word] & bit)) continue;
+        uint slot = starts[k] + countbits(membership[2u*k+word] & (bit-1u));
+        if (word != 0u) slot += countbits(membership[2u*k]);
+        [unroll] for (uint j=0; j<64u; j+=16u)
+            posed.Store4(slot*64u+j,bindMesh.Load4(i*64u+j));
+    }
 }
