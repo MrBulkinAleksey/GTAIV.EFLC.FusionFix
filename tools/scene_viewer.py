@@ -31,7 +31,7 @@ def helper_path(path):
     return "Z:" + str(path.resolve()).replace("/", chr(92))
 
 
-def preview(path, box):
+def preview(path, box, focus):
     # The helper writes 32-bit top-down BI_RGB. Build a scaled PPM for Tk
     # without a separate image library or decoding a full-size Tk image.
     with path.open("rb") as stream:
@@ -43,15 +43,21 @@ def preview(path, box):
             raise ValueError("Unexpected replay output format")
         step = max(1, (width + box[0] - 1) // box[0], (height + box[1] - 1) // box[1])
         w, h = (width + step - 1) // step, (height + step - 1) // step
+        x0 = y0 = 0
+        if focus is not None:
+            step = 1
+            w, h = min(width, box[0]), min(height, box[1])
+            x0 = max(0, min(width - w, round(width * focus[0]) - w // 2))
+            y0 = max(0, min(height - h, round(height * focus[1]) - h // 2))
         data = bytearray(w * h * 3)
-        for out_y, y in enumerate(range(0, height, step)):
-            stream.seek(offset + y * width * 4)
-            row = stream.read(width * 4)
+        for out_y in range(h):
+            stream.seek(offset + ((y0 + out_y * step) * width + x0) * 4)
+            row = stream.read((width if step > 1 else w) * 4)
             start = out_y * w * 3
             end = start + w * 3
             for channel in range(3):
                 data[start + channel:end:3] = row[2 - channel::4 * step]
-    return tk.PhotoImage(data=f"P6\n{w} {h}\n255\n".encode() + data, format="PPM")
+    return tk.PhotoImage(data=f"P6\n{w} {h}\n255\n".encode() + data, format="PPM"), (width, height)
 
 
 class Viewer:
@@ -61,7 +67,7 @@ class Viewer:
         self.job = self.scene = self.image = self.report = self.overrides = None
         self.sequence = 0
         self.session = self.session_frame = None
-        self.pinned = self.resize_job = None
+        self.focus = self.pinned = self.resize_job = None
         self.split = .5
         self.fields = {}
         self.current_label = self.pin_label = ""
@@ -98,13 +104,14 @@ class Viewer:
                 for name, action in [("Save view", self.save_view), ("Load view", self.load_view),
                                      ("Pin A", self.pin), ("Clear A", self.unpin)]:
                     ttk.Button(line, text=name, command=action).pack(side="left", padx=2)
-                ttk.Label(line, text="Drag the preview to compare A and B.").pack(side="left", padx=10)
+                ttk.Label(line, text="Drag to compare. Right-click for 1:1 / fit.").pack(side="left", padx=10)
         self.frame = tk.Scale(root, from_=1, to=1, orient="horizontal", label="Frame", resolution=1)
         self.frame.pack(fill="x", padx=8)
         self.status = tk.StringVar(value="Open a trusted local .ffscene recording.")
         ttk.Label(root, textvariable=self.status, padding=8).pack(side="bottom", fill="x")
         self.display = tk.Canvas(root, bg="#171b21", highlightthickness=0)
         self.display.pack(expand=True, fill="both")
+        self.display.bind("<Button-3>", self.zoom)
         self.display.bind("<Button-1>", self.drag)
         self.display.bind("<B1-Motion>", self.drag)
         self.display.bind("<Configure>", self.resize)
@@ -191,12 +198,12 @@ class Viewer:
             return
         w, h = self.display.winfo_width(), self.display.winfo_height()
         box = (max(1, w), max(1, h))
-        self.photo = preview(self.image, box)
+        self.photo, resolution = preview(self.image, box, self.focus)
         self.origin = ((w-self.photo.width())//2, (h-self.photo.height())//2)
         self.display.create_image(*self.origin, anchor="nw", image=self.photo)
         if self.pinned:
-            self.reference = preview(self.pinned, box)
-            if (self.photo.width(), self.photo.height()) != (self.reference.width(), self.reference.height()):
+            self.reference, reference_size = preview(self.pinned, box, self.focus)
+            if resolution != reference_size:
                 self.status.set("Preview sizes differ. Clear A or choose the same resolution.")
                 return
             self.overlay = tk.PhotoImage(width=self.photo.width(), height=self.photo.height())
@@ -206,6 +213,18 @@ class Viewer:
                 self.status.set(f"A  {self.pin_label}   |   B  {self.current_label}")
         elif not self.job:
             self.status.set(self.current_label)
+
+    def zoom(self, event):
+        if not self.image:
+            return
+        if self.focus is None:
+            x, y = event.x - self.origin[0], event.y - self.origin[1]
+            if not (0 <= x < self.photo.width() and 0 <= y < self.photo.height()):
+                return
+            self.focus = (x / self.photo.width(), y / self.photo.height())
+        else:
+            self.focus = None
+        self.refresh()
 
     def drag(self, event):
         if self.pinned and self.overlay:
@@ -234,7 +253,7 @@ class Viewer:
             if old:
                 old.unlink(missing_ok=True)
         self.scene = Path(path).resolve()
-        self.image = self.report = self.overrides = self.pinned = None
+        self.focus = self.image = self.report = self.overrides = self.pinned = None
         self.defaults()
         self.refresh()
         self.launch("--scene-info", ".txt")

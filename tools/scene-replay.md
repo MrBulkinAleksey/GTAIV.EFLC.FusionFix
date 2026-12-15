@@ -32,7 +32,28 @@ python3 tools/scene_viewer.py street.ffscene --helper /path/to/GTAIV.EFLC.Fusion
 
 Windows runs the helper directly. On Linux use the same Wine prefix and VKD3D-Proton runtime as the game, with the normal Wine Z drive mapping. The viewer inherits `WINEPREFIX` and accepts `--wine /path/to/wine`. Rendering requires DXR 1.1. The report command does not create a graphics device.
 
-The viewer selects the last frame initially. Use **Frame**, **History** and **Render** to reproduce a particular camera. History is the number of preceding frames to shade for temporal reuse. Zero still restores all preceding geometry and texture uploads. Each render starts a separate helper process and reads the stream from its beginning. This is a frame browser, so long sequences and initial pipeline creation can take time. **Save BMP** exports the full resolution. **Report** saves the asset list. **Materials** opens an override list and **Reset** removes it.
+The viewer selects the last frame initially. Use **Frame**, **History** and **Render** to reproduce a particular camera. History is the number of preceding frames to shade for temporal reuse. Zero still restores all preceding geometry and texture uploads. For repeated edits to one frame with zero history and no material overrides, the viewer keeps the helper and GPU scene alive where pipe input is available. Each edit starts from the original camera and lights with temporal history cleared. Changing frames, enabling history or using **Materials** replays the archive from the beginning. Long sequences and initial pipeline creation can take time. **Report** saves asset IDs and per-frame camera and lighting data.
+
+### Compare sunlight on a car
+
+1. Choose **21 Hybrid** and press **Render**. Click **Pin A** once the frame appears.
+2. Set **Sun ×** to 0 to isolate the contribution of sunlight, or change **Azimuth °** to 90 to rotate the sun. Press **Enter** to render B.
+3. Drag the divider with the left mouse button. A appears on the left and B on the right. Right-click a window or highlight to inspect the same area in both images at 1:1. Right-click again to fit. Comparison requires matching source dimensions.
+4. **Save BMP** exports the full current image B, independent of the divider and zoom. **Clear A** releases the reference. **Reset** restores recorded settings and removes material overrides.
+
+**Save view** and **Load view** use the following text format. The example moves the camera half a metre right, turns it five degrees right and rotates the sun by 90 degrees.
+
+```text
+# right forward up yaw pitch
+camera 0.5 0 0 5 0
+# sun azimuth ambient local fog
+lighting 1 90 1 1 1
+exposure 0
+```
+
+Offsets are relative to each recorded camera before rotation, up to 100 metres per axis. Positive yaw turns right (±180°) and positive pitch looks up (±90°). Moving outside the captured area can reveal missing geometry. Sun azimuth rotates around world Z (±180°). Multipliers range from 0 to 16, with 1 preserving the recorded value. Local affects the light array. Exposure ranges from −8 to +8 EV before tone mapping in modes 15, 21 and 22. Omitted lines use recorded values and zero exposure adjustment.
+
+### Command line
 
 For direct use from PowerShell, choose new output names. The helper leaves existing files untouched and writes a sibling log with an extra `.log` extension. Wait for the process to finish before reading the output.
 
@@ -41,9 +62,10 @@ $helper = ".\GTAIV.EFLC.FusionFix.exe"
 Start-Process -FilePath $helper -ArgumentList "--scene-info street.ffscene report.txt" -Wait
 Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene hybrid.bmp 21 0 8" -Wait
 Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene path.bmp 22 120 4 materials.txt" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene relit.bmp 21 120 0 - view.txt" -Wait
 ```
 
-The replay arguments are input, output BMP, optional view (default 21), one-based frame (0 selects the last), history length (default 0) and optional material list. Exit status 0 indicates success. Supported views are 15 static, 17 albedo, 18 normals, 19 surface, 20 motion, 21 hybrid and 22 path tracing.
+The replay arguments are input, output BMP, optional view (default 21), one-based frame (0 selects the last), history length (default 0), optional material list and optional view settings file. Use `-` to skip the material list when passing view settings. Exit status 0 indicates success. Supported views are 15 static, 17 albedo, 18 normals, 19 surface, 20 motion, 21 hybrid and 22 path tracing.
 
 The archive contains game-provided scene data, including lights, poses, camera transforms, effects and uploaded textures. It excludes shared screen textures, water coverage, original colour and depth, UI, upscaling and presentation. Sky can show through missing geometry. Comparison view 16 and reduced-pass view 23 require the game. The BMP uses fixed tone mapping for lit views and a display gamma curve. Renderer timings here include a different workload from live gameplay. Verify performance and final appearance in the game.
 
@@ -67,6 +89,7 @@ The public C++20 headers live in `source/includes/renderer/`. They have no Windo
 - `scene.hpp` defines the versioned packet, mesh flags, texture tiers, instance data, camera, environment, lights and optional effects.
 - `writer.hpp` provides a full-frame writer, mesh and pose serialization and texture validation. GTA IV retains its own admission policy and uses the shared mesh serializer.
 - `materials.hpp` applies overrides to private packets before the GPU scene consumes them.
+- `view.hpp` adjusts the camera and lighting and tracks the preceding edited projection for motion reprojection.
 - `archive.hpp` describes frame records and implements decoding and validation. Only producer-owned data is recorded.
 
 Allocate one value-initialized `RenderScene::Packet` on the heap per stream. Use `RenderScene::Writer::Begin(epoch, frameIndex)` and populate the returned frame. Supply the camera in a Z-up world with metre units, row-major matrices, column-vector multiplication, translation-free projection and inverse, near and far clip planes, jitter in pixels, sky colours and light parameters. Set a new epoch on a world reset and resend all resources. The budget is fixed for the session.
