@@ -247,6 +247,45 @@ namespace DxrScene
             size_t firstTriangle, triangleCount;
             bool night;
         };
+        // Two 16x16 grids. Each word covers 32 vertical slices. A ray
+        // leaving the grid always uses the ordinary hardware query.
+        struct VisibilityGrid
+        {
+            float origin[3];
+            uint32_t uncertain;
+            uint32_t columns[2][256];
+        };
+        static_assert(sizeof(VisibilityGrid) == 2064);
+
+        void FillVisibility(VisibilityGrid& grid, const float* eye) const
+        {
+            grid = {};
+            for (int k = 0; k < 3; ++k)
+                grid.origin[k] = std::floor(eye[k] / 8.f) * 8.f - (k == 2 ? 64.f : 128.f);
+            for (const auto& boxes : queryBoxes)
+                for (const auto& box : boxes)
+                {
+                    if (!box.valid)
+                    {
+                        grid.uncertain |= 1u << box.kind;
+                        continue;
+                    }
+                    int lo[3], hi[3];
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float step = k == 2 ? 4.f : 16.f;
+                        const float count = k == 2 ? 32.f : 16.f;
+                        lo[k] = int(std::clamp(std::floor((box.lo[k]-grid.origin[k])/step),0.f,count));
+                        hi[k] = int(std::clamp(std::floor((box.hi[k]-grid.origin[k])/step),-1.f,count-1.f));
+                    }
+                    if (lo[2] > hi[2]) continue;
+                    const auto bits = (~0u << lo[2]) & (~0u >> (31-hi[2]));
+                    for (int y = lo[1]; y <= hi[1]; ++y)
+                        for (int x = lo[0]; x <= hi[0]; ++x)
+                            grid.columns[box.kind][16*y+x] |= bits;
+                }
+        }
+
         const std::vector<SignBounds>& Signs() const { return signs; }
 
         const std::vector<EmitterTriangle>& EmitterTriangles() const { return emitters; }
@@ -263,6 +302,13 @@ namespace DxrScene
         }
 
     private:
+        struct QueryBox
+        {
+            float lo[3], hi[3];
+            unsigned kind;
+            bool valid;
+        };
+        std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         struct GlassBounds
         {
             float corners[8][3]{};
@@ -286,6 +332,37 @@ namespace DxrScene
             bool dynamic = false;
             bool deform = false;
             std::vector<uint8_t> pose; // exact GPU skin input for the resident BLAS
+
+            bool LocalBounds(float (&out)[2][3]) const
+            {
+                std::memcpy(out, bounds, sizeof(bounds));
+                if (!dynamic) return true;
+                if (pose.empty() || pose.size() % 48) return false;
+                // Trilinear dents and normalised skin weights are convex
+                // combinations. Include bind positions for unweighted vertices.
+                if (deform && pose.size() < 48 + 27*12) return false;
+                for (size_t i = deform ? 48 : 0; i < (deform ? 48 + 27*12 : pose.size()); i += deform ? 12 : 48)
+                {
+                    float m[12]{};
+                    std::memcpy(m, pose.data()+i, deform ? 12 : 48);
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        float lo = deform ? bounds[0][a]+m[a] : m[9+a];
+                        float hi = deform ? bounds[1][a]+m[a] : m[9+a];
+                        if (!deform)
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                const float u = m[3*k+a]*bounds[0][k], v = m[3*k+a]*bounds[1][k];
+                                lo += (std::min)(u,v);
+                                hi += (std::max)(u,v);
+                            }
+                        if (!std::isfinite(lo) || !std::isfinite(hi)) return false;
+                        out[0][a] = (std::min)(out[0][a],lo);
+                        out[1][a] = (std::max)(out[1][a],hi);
+                    }
+                }
+                return true;
+            }
             bool cutout = false;
             uint32_t opacitySlot = 0, opacityVersion = 0;
             bool emissive = false;
@@ -973,7 +1050,7 @@ namespace DxrScene
             if (opacitySlot) entry.opacityVersion=coverage[opacitySlot-1].version;
             entry.emissive = emissive;
             entry.storefront = storefront;
-            if ((storefront || emissive) && mesh.Vertices)
+            if (mesh.Vertices)
             {
                 for (int axis = 0; axis < 3; ++axis)
                 {
@@ -1466,8 +1543,10 @@ namespace DxrScene
             // A packet may predate the last change of membership. Restore its static tail once.
             const bool motion = shared->MotionOnly && !(hardwareOpacity && shared->TextureBytes) && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
                 shared->InstanceCount == placedInstances && previousDescs.size() == placedInstances;
+            queryBoxes[1].clear();
             if (!motion)
             {
+                queryBoxes[0].clear();
                 glassBounds.clear();
                 signs.clear();
                 emitters.clear();
@@ -1572,6 +1651,27 @@ namespace DxrScene
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
                 InstanceMeta meta{};
                 const auto& bottom = found->second;
+                if (desc.InstanceMask & 12u)
+                {
+                    auto& box = queryBoxes[i < shared->DynamicCount].emplace_back();
+                    box.kind = (desc.InstanceMask & 8u) ? 0u : 1u;
+                    float local[2][3];
+                    box.valid = bottom.LocalBounds(local);
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        const auto& row = desc.Transform[a];
+                        float lo = row[3]-0.05f, hi = row[3]+0.05f;
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            float u = row[k]*local[0][k], v = row[k]*local[1][k];
+                            lo += (std::min)(u,v);
+                            hi += (std::max)(u,v);
+                        }
+                        box.lo[a] = lo;
+                        box.hi[a] = hi;
+                        box.valid &= std::isfinite(lo) && std::isfinite(hi);
+                    }
+                }
                 const auto tris = static_cast<uint32_t>(bottom.normals.size());
                 // The static tail survives motion packets. Exclude traffic lenses and moving lights.
                 const auto signalGroup = instance.MaterialSlots & (65535u & ~Protocol::SignalDisc);

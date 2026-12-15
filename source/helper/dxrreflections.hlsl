@@ -75,7 +75,10 @@ cbuffer SceneEffects : register(b2)
     uint4 lensHistory[16]; // previous 1-based vehicle row in high half, changed channels in low half
     uint4 lampHistory[16]; // previous one-based aperture index, zero on a change
     uint4 signChanges[4];
-    uint nightChanged;
+    uint nightChanged; uint3 emissionPadding;
+    float3 visibilityOrigin;
+    uint uncertainBounds;
+    uint4 visibilityColumns[128];
 };
 
 cbuffer Constants : register(b0)
@@ -215,9 +218,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Fresh GI paths, compatible candidates and verified reuse.
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
-#define WATER_TILE_COUNT 36
+#define WATER_TILE_COUNT 40
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 37
+#define LENS_START 41
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -620,6 +623,32 @@ uint MergeEmissionTag(uint prior, uint tag)
 // Forward emissive materials are blended over the solid scene and never block a reflection or a shadow ray.
 // Night materials and strong neon signs use SRCALPHA/ONE; ordinary emissive materials use SRCALPHA/INVSRCALPHA.
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
+uint OccupiedColumn(uint2 cell, uint kind)
+{
+    uint i = kind * 256u + cell.y * 16u + cell.x;
+    return visibilityColumns[i >> 2u][i & 3u];
+}
+
+// Test the entire swept box of a short segment. Longer or uncertain
+// segments keep the hardware path without truncating their range.
+bool EmptySegment(RayDesc ray, uint kind)
+{
+    CountEvent(36u + 2u * kind);
+    if (uncertainBounds & (1u << kind)) return false;
+    float3 a = (ray.Origin - visibilityOrigin) * float3(0.0625,0.0625,0.25);
+    float3 b = a + ray.Direction * ray.TMax * float3(0.0625,0.0625,0.25);
+    if (any(min(a,b) < 0.0) || any(max(a,b) >= float3(16,16,32))) return false;
+    uint3 lo = uint3(min(a,b)), hi = uint3(max(a,b));
+    if (any(hi.xy - lo.xy > 1u)) return false;
+    uint mask = (0xffffffffu << lo.z) & (0xffffffffu >> (31u-hi.z));
+    uint occupiedBits = OccupiedColumn(lo.xy,kind) | OccupiedColumn(hi.xy,kind);
+    if (all(lo.xy != hi.xy))
+        occupiedBits |= OccupiedColumn(uint2(lo.x,hi.y),kind) | OccupiedColumn(uint2(hi.x,lo.y),kind);
+    if (occupiedBits & mask) return false;
+    CountEvent(37u + 2u * kind);
+    return true;
+}
+
 float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out uint animatedHit, bool lighting, uint vehicleOwner = 0u, bool guided = false, bool mainReflection = false)
 {
     animatedHit = 0u;
@@ -628,6 +657,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
     // Only the struck car's own recessed lenses may sit behind its housing.
     ray.TMax = min(ray.TMax, solidDistance + (vehicleOwner ? 0.16 : 0.03));
     if (ray.TMax <= ray.TMin) return float4(0.0, 0.0, 0.0, 1.0);
+    if (EmptySegment(ray,1u)) return float4(0,0,0,1);
     RayQuery<RAY_FLAG_NONE> query;
     CountEvent(8);
     query.TraceRayInline(scene, RAY_FLAG_NONE, EmissiveMask, ray);
@@ -1349,6 +1379,7 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
     pane = (VehiclePane)0;
     ray.TMax = min(ray.TMax, limit);
     if (ray.TMax <= ray.TMin) return 1.0;
+    if (mask == 8u && EmptySegment(ray,0u)) return 1.0;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;

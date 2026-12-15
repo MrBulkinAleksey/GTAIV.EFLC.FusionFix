@@ -849,6 +849,9 @@ namespace DxrReflections
                 if (simulateWaves)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
                         &ripples.surface, sizeof(ripples.surface));
+                DxrScene::Scene::VisibilityGrid visibility;
+                scene.FillVisibility(visibility, cb.eyePosition);
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, sizeof(visibility));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
                 if (reflections && scene.HasEmissive())
@@ -1143,7 +1146,9 @@ namespace DxrReflections
             uint32_t night;
         };
         static_assert(Protocol::MaxEmissiveDraws == 512);
-        static constexpr UINT64 ConstantStride = (HistoryOffset + sizeof(EmissionHistory) + 255) & ~UINT64(255);
+        static constexpr UINT64 VisibilityOffset = (HistoryOffset + sizeof(EmissionHistory) + 15) & ~UINT64(15);
+        static_assert(VisibilityOffset - EffectsOffset == 62752);
+        static constexpr UINT64 ConstantStride = (VisibilityOffset + sizeof(DxrScene::Scene::VisibilityGrid) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);
@@ -1161,7 +1166,7 @@ namespace DxrReflections
         LightHistory lightHistory;
         NeeCache nee;
         Ripples ripples;
-        static constexpr UINT EventCount = 37; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 41; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1487,6 +1492,9 @@ namespace DxrReflections
                 log("DXR sign sampling per frame: %llu triangle rays (%llu lit), %llu bounds rays (%llu lit), %llu visibility queries, %llu avoided",
                     events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles,
                     events[32]/profiles, (events[20] + events[22] - events[32])/profiles);
+            if (events[36] || events[38])
+                log("DXR empty segments per frame: glass %.0f/%.0f, emitters %.0f/%.0f",
+                    double(events[37])/profiles, double(events[36])/profiles, double(events[39])/profiles, double(events[38])/profiles);
             if (events[11] || events[EventCount - 1])
                 log("DXR water per frame: %.1f occupied tiles, %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
                     double(events[EventCount - 1])/profiles, events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
