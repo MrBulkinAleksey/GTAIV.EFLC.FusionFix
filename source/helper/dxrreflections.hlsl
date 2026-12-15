@@ -1081,6 +1081,8 @@ float VertexDamage(uint row, uint data)
 
 bool TraceShadowAny(float3 origin, float3 dir, float maxDist);
 
+float FoamNoise(float2 p);
+
 bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instanceId,
     uint primitiveId, float2 bary, float3x4 objectToWorld, float3 objectPosition)
 {
@@ -1292,6 +1294,18 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         float3 origin = ray.Origin + ray.Direction * info.t + info.worldNormal * 0.04;
         if (TraceShadowAny(origin,float3(0,0,1),24.0)) damp = 0.0;
+        else if (!(qualityFlags & 32u) && !cloth && !coarse)
+        {
+            // Keep paint variations attached to the car. Recesses in the
+            // road retain a thicker film as the exposed areas dry.
+            float2 uv = isVehicle ? objectPosition.xy*3.0 : origin.xy;
+            float depth = 0.68*FoamNoise(uv*0.52) + 0.32*FoamNoise(uv*2.35);
+            float drying = saturate(damp - surfaceWetness.w);
+            float film = saturate(damp + (depth-0.5) * (0.32+0.9*drying) * saturate(4.0*damp));
+            float fade = 1.0-smoothstep(14.0,28.0,info.t);
+            damp = lerp(damp,film,fade);
+            wetLimit *= lerp(1.0,1.22-0.58*film,fade);
+        }
     }
 #endif
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : wetLimit), damp);

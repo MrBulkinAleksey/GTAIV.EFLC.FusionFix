@@ -29,6 +29,14 @@ namespace DxrReflections
         };
         std::unordered_map<uint32_t, Source> previous;
         std::vector<Impulse> waves;
+        // Samples retain their original track even after a turn or despawn.
+        struct Trail
+        {
+            float x, y, nx, ny, speed, strength;
+            uint32_t born;
+        };
+        Trail trails[256]{};
+        unsigned nextTrail = 0;
         uint32_t last = 0, consumed[8]{};
 
         // Double-buffered, 0.75 m water-height grid. Shift by whole cells
@@ -175,8 +183,11 @@ namespace DxrReflections
                 swell->tick = time;
                 field->tick = time;
                 waves.clear();
+                std::fill_n(trails,256,Trail{});
+                nextTrail = 0;
                 previous.clear();
             }
+            const bool extended = !(effects.Paint.DisabledQuality & 64u);
             for (auto* layer : {field.get(),swell.get()})
                 layer->Move(int(std::floor(eye[0]/layer->cell))-Side/2,int(std::floor(eye[1]/layer->cell))-Side/2);
             for (unsigned i=0;i<8;++i)
@@ -190,7 +201,16 @@ namespace DxrReflections
                 waves.push_back({contact,0.16f});
                 for (auto layer:{field.get(),swell.get()})
                 {
-                    layer->Push(b[0],b[1],-0.1f);
+                    layer->Push(b[0],b[1],-0.1f,extended ? 0.65f : 0.f);
+                    if (extended)
+                    {
+                        for (int j=0; j<24; ++j)
+                        {
+                            const float angle = j*0.2617994f;
+                            const float radius = 3.5f*layer->cell;
+                            layer->Push(b[0]+radius*std::cos(angle),b[1]+radius*std::sin(angle),-0.014f,0.42f);
+                        }
+                    }
                     for (int j=0;j<12;++j)
                     {
                         const float angle=j*0.5235988f;
@@ -201,6 +221,25 @@ namespace DxrReflections
             if (time - last >= 100u || previous.empty())
             {
                 last = time;
+                if (extended)
+                {
+                    for (auto& sample : trails)
+                    {
+                        if (!sample.strength) continue;
+                        const float age = float(time-sample.born)*0.001f;
+                        if (age >= 6.f) { sample.strength = 0.f; continue; }
+                        const float width = 1.2f + age*sample.speed;
+                        const float fade = 1.f-age/6.f;
+                        const float amplitude = sample.strength*fade*fade;
+                        for (float side : {-1.f,1.f})
+                        {
+                            const float x = sample.x + side*sample.nx*width;
+                            const float y = sample.y + side*sample.ny*width;
+                            field->Push(x,y,0.08f*amplitude,0.85f*amplitude);
+                            swell->Push(x,y,0.045f*amplitude);
+                        }
+                    }
+                }
                 std::erase_if(previous, [&](const auto& pair) { return time - pair.second.time > 350u; });
                 for (const auto& inst : scene.MovingInstances())
                 {
@@ -245,6 +284,9 @@ namespace DxrReflections
                     if (kind == 3 && speed > 0.3f)
                     {
                         const float inv = 1.f/std::sqrt(dx*dx+dy*dy);
+                        if (extended && speed > 2.f)
+                            trails[nextTrail++ % 256u] = {p.x-dx*inv*1.6f,p.y-dy*inv*1.6f,
+                                -dy*inv,dx*inv,(std::min)(4.8f,0.354f*speed),strength,time};
                         // Deposit along the swept track so fast hulls leave a
                         // continuous pair of waves instead of isolated dots.
                         const int steps = std::clamp(int(std::ceil(1.f/(inv*Cell))),1,8);
