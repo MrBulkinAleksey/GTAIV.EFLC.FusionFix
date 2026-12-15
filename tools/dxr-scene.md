@@ -230,4 +230,6 @@ Fog can overlap on the compute queue when ray counters are off. In this mode the
 
 Check the logged mask first. Allow at least one full 300-frame window after warmup. Compare average GPU time, p95, budget pressure and game frame time. The traversal timer is included in surface time. Scene build costs are logged separately. Repeat with `RayTracingRayCounters = 1` to investigate query counts. Keep counters off for timing runs. Restore the mask to 0 afterwards.
 
+Look across the hood at a sloping windscreen with a bright façade reflected in the glass. Pan slowly up and down and watch for horizontal steps that stick to screen rows. Repeat with DXR adaptive sampling under load, then with SSR alone. Compare the pane against the roof pillars and check that the rear window heater lines stay attached to the glass.
+
 For SSR, compare the windshield contour on the hood at both SSR quality levels in still frames and motion. Check the glass against an opaque pillar, another car and empty sky. Debug view 3 shows forward glass hits in yellow. Camera cuts should drop invalid replay history.

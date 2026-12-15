@@ -3481,6 +3481,22 @@ float3 SharpRadiance(uint2 coord)
     return UnpackCacheHdr(float3(rgb) / 1023.0);
 }
 
+// Keep the pane bounce separate from the temporal residual on every
+// sampling lattice. Adaptive waves can mix checker and sparse fills.
+void StoreFilledReflection(uint2 texel, float rough, float viewDepth, float2 normal, bool hit,
+    float hitWeight, float hitSum, float3 sum, float3 sharpSum, bool dynamicTap, bool transientTap)
+{
+    if (rough >= 0.2) sum += sharpSum;
+    else if (passOptions.x && hit && any(sharpSum > 0.0))
+    {
+        uint3 packed = uint3(round(PackCacheHdr(sharpSum / hitWeight) * 1023.0));
+        mirrorLayer[texel] = packed.x | (packed.y << 10) | (packed.z << 20);
+    }
+    outputReflection[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
+    reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0,
+        PackGuideRoughness(rough, dynamicTap, hit && transientTap));
+}
+
 void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
 {
     bool valid;
@@ -3511,21 +3527,16 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
             dynamicTap = dynamicTap || guide.w < 0.0;
             transientTap = transientTap || guide.w < -1.0;
             sum += value.rgb;
-            if (rough < 0.2) sharpSum += SharpRadiance(tap);
+            // Only mirror taps can carry this layer. Allow FP16 rounding
+            // of the guide around the paint cutoff.
+            if (GuideRoughness(guide.w) < 0.201) sharpSum += SharpRadiance(tap);
             hitSum += guide.z;
             hitWeight += 1.0;
         }
     }
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
-    if (passOptions.x && hit && any(sharpSum > 0.0))
-    {
-        uint3 packed = uint3(round(PackCacheHdr(sharpSum / hitWeight) * 1023.0));
-        mirrorLayer[texel] = packed.x | (packed.y << 10) | (packed.z << 20);
-    }
-    outputReflection[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
-    reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0,
-        PackGuideRoughness(rough, dynamicTap, hit && transientTap));
+    StoreFilledReflection(texel, rough, viewDepth, normal, hit, hitWeight, hitSum, sum, sharpSum, dynamicTap, transientTap);
 }
 
 [numthreads(8, 8, 1)]
@@ -3556,7 +3567,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
 
     const int2 base = int2(id.xy) & ~(stride - 1);
     const float2 f = float2(int2(id.xy) - base) / float(stride);
-    float3 sum = 0.0;
+    float3 sum = 0.0, sharpSum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0, best = 0.0;
     float2 normal = 0.0;
     bool dynamicTap = false, transientTap = false;
@@ -3582,16 +3593,15 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         {
             dynamicTap = dynamicTap || guide.w < 0.0;
             transientTap = transientTap || guide.w < -1.0;
-            sum += (value.rgb + SharpRadiance(tap)) * weight;
+            sum += value.rgb * weight;
+            if (GuideRoughness(guide.w) < 0.201) sharpSum += SharpRadiance(tap) * weight;
             hitSum += guide.z * weight;
             hitWeight += weight;
         }
     }
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
-    outputReflection[id.xy] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
-    reflectionGuide[id.xy] = float4(normal, hit ? hitSum / hitWeight : -1.0,
-        PackGuideRoughness(rough, dynamicTap, hit && transientTap));
+    StoreFilledReflection(id.xy, rough, viewDepth, normal, hit, hitWeight, hitSum, sum, sharpSum, dynamicTap, transientTap);
 }
 
 // Only current-frame inputs share a footprint. Reprojected history
