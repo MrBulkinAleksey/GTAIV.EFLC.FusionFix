@@ -1110,6 +1110,28 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         const uint3 packedUv = surfaceUvs.Load3(material.x * 4u + primitiveId * 12u);
         float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
             UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
+        // Dry opaque world hits with no auxiliary maps only need albedo.
+        // Match the common family clamps and retain all cache identifiers.
+        const uint family = stamp.w & 0x00ffffffu;
+        const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !stamp.y &&
+            !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
+            !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
+        [branch] if (!(qualityFlags & 16777216u) && coarse && plainWorld &&
+            (surfaceWetness.x <= 0.0 || (surface.x & 1u)))
+        {
+            float3 base = SampleTexturePool(diffuseSlot,uv);
+            if (surface.x & 64u) base *= UnpackRgba8(surface.z).rgb;
+            info.albedo = clamp(base, 0.02, 0.92);
+            info.staticBuilding = (stamp.z & 1u) != 0u;
+            info.textured = true;
+            info.diffuseSlot = diffuseSlot;
+            info.meshKey = meta.x;
+            info.triangleKey = triIndex;
+            info.family = family;
+            info.roughness = (family & 524288u) ? 0.67 : (family & 8388608u) ? 0.58 : 0.45;
+            info.slot = meta.w;
+            return true;
+        }
         const bool emissive = ((meta.y >> 24) & 32u) != 0u;
         const uint normalSlot = emissive ? 0u : material.w & 65535u;
         const uint specSlot = emissive ? 0u : material.w >> 16;
