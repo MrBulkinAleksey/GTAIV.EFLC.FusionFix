@@ -61,7 +61,7 @@ namespace RenderScene
         constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
         constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 or auxiliary UV after UVs
-        constexpr uint32_t HasNormals = 1u << 9; // static object-space oct32 after UVs and colors
+        constexpr uint32_t HasNormals = 1u << 9; // bind or object-space oct32 after UVs and colors
         constexpr uint32_t Tangents = 1u << 7;
         constexpr uint32_t Emissive = 1u << 6; // non-opaque candidates must not be reported twice
     }

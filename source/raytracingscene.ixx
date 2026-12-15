@@ -232,7 +232,7 @@ namespace
     std::atomic<bool> legacyFog{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
-    bool vertexNormals = true;
+    bool vertexNormals = true, dynamicNormals = true;
     uint64_t nextCollection = 0;
     uint64_t nextLog = 0;
     uint64_t nextMeshId = 0;
@@ -2766,9 +2766,14 @@ namespace
                     }
                     if (!morph.empty()) source.morphHash = hash | 1u;
                 }
-                // Bind-pose normals cannot follow skinning or displacement.
-                // Keep geometry that fits the copy budget without the optional channel.
-                if (!vertexNormals || source.hasSkinning || source.storefront || source.decal || source.emissive || source.Bytes() > CopyBudget)
+                // The bind stream is sent once. Subsequent poses carry only the palette.
+                // Leave room for the first pose. Dented rigid meshes also need
+                // the protocol's placeholder weight stream. Prefer the mesh if
+                // the optional normals would overflow an empty packet.
+                const size_t poseReserve = source.hasSkinning ? 192u * sizeof(SkinMatrix) :
+                    allowSkinned ? 8u * sizeof(SkinMatrix) + source.vertexCount * sizeof(SkinVertex) : 0u;
+                if (!vertexNormals || (source.hasSkinning && !dynamicNormals) || source.storefront ||
+                    source.decal || source.emissive || source.Bytes() + poseReserve > CopyBudget)
                     source.captureNormals = false;
                 const auto entry = cache.find(source);
                 if (entry != cache.end())
@@ -6237,6 +6242,7 @@ namespace
             uint32_t diffuse = 0, diffuseRequested = 0, normal = 0, normalSources = 0;
             uint32_t spec = 0, specSources = 0, dynamic = 0;
             uint32_t normalRequests = 0, specRequests = 0;
+            uint32_t skinned = 0, dented = 0, skinNormals = 0, dentNormals = 0, posedMaps = 0;
             std::array<uint32_t,D3DDECLTYPE_UNUSED> fallbackTypes{};
         } counts;
         link.moreToSend = false;
@@ -6250,7 +6256,8 @@ namespace
                 const uint32_t boneCount = isDynamic ? uint32_t(instance.palette->size()) : 0u;
                 const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
                 const auto& posVec = mesh.positions;
-                const bool hasNormals = !isDynamic && !mesh.normals.empty() && mesh.normals.size() == posVec.size();
+                const bool allowNormals = !isDynamic || dynamicNormals;
+                const bool hasNormals = allowNormals && !mesh.normals.empty() && mesh.normals.size() == posVec.size();
                 const auto known = link.meshCosts.find(meshId);
                 const bool firstInstance = known == link.meshCosts.end() || known->second.admitted != nextGeneration;
                 auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
@@ -6276,7 +6283,7 @@ namespace
                     const bool hasColors = mesh.colors.size() == posVec.size() && !mesh.colors.empty();
                     const uint32_t profile = (mesh.pbr >> 24) & 7u;
                     const bool atlasDetail = (mesh.surface & Protocol::SurfaceFlags::Pbr) && profile >= 1u && profile <= 4u;
-                    const bool tangents = hasUvs && !isDynamic && !mesh.storefront && !mesh.emissive &&
+                    const bool tangents = hasUvs && allowNormals && !mesh.storefront && !mesh.emissive &&
                         (mesh.normalTexture || atlasDetail);
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
                         (hasColors ? Protocol::GeometryFlags::HasColors : 0u) |
@@ -6439,7 +6446,7 @@ namespace
                 }
                 if (diffuseSlot && !mesh.emissive && instance.detailedTexture)
                 {
-                    if (!isDynamic && mesh.normalTexture)
+                    if (allowNormals && mesh.normalTexture)
                         out.MaterialSlots = PublishTexture(mesh.normalTexture, instance.closeTexture, serial, now, decodeBudget, texBytes);
                     if (mesh.specTexture)
                         out.MaterialSlots |= PublishTexture(mesh.specTexture, instance.closeTexture, serial, now, decodeBudget, texBytes) << 16;
@@ -6449,8 +6456,22 @@ namespace
                     counts.dynamic += isDynamic;
                     counts.uv += !mesh.uvs.empty();
                     counts.secondUV += (mesh.surface & Protocol::SurfaceFlags::SecondUV) != 0;
-                    if (!isDynamic && mesh.skin.empty() && !mesh.storefront && !mesh.decal && !mesh.emissive)
+                    if (!mesh.storefront && !mesh.decal && !mesh.emissive)
                     {
+                        if (isDynamic)
+                        {
+                            if (instance.deform)
+                            {
+                                ++counts.dented;
+                                counts.dentNormals += hasNormals;
+                            }
+                            else
+                            {
+                                ++counts.skinned;
+                                counts.skinNormals += hasNormals;
+                            }
+                            counts.posedMaps += mesh.normalTexture && (out.MaterialSlots & 65535u);
+                        }
                         ++counts.eligible;
                         if (hasNormals) ++counts.smooth;
                         else if (mesh.normalType < counts.fallbackTypes.size()) ++counts.fallbackTypes[mesh.normalType];
@@ -6464,7 +6485,7 @@ namespace
                     if (!mesh.emissive && mesh.normalTexture)
                     {
                         ++counts.normalSources;
-                        counts.normalRequests += diffuseSlot && instance.detailedTexture && !isDynamic;
+                        counts.normalRequests += diffuseSlot && instance.detailedTexture && allowNormals;
                         counts.normal += (out.MaterialSlots & 65535u) != 0;
                     }
                     if (!mesh.emissive && mesh.specTexture)
@@ -6492,6 +6513,8 @@ namespace
                 serial, counts.dynamic, counts.uv, counts.secondUV, counts.smooth, counts.eligible, counts.noNormal,
                 counts.diffuse, counts.diffuseRequested,
                 counts.normal, counts.normalRequests, counts.normalSources, counts.spec, counts.specRequests, counts.specSources);
+            FusionLog::Write("RayTracing", "Coverage", "serial %u, smooth skinned %u/%u, dented %u/%u, dynamic normal maps %u\n",
+                serial, counts.skinNormals, counts.skinned, counts.dentNormals, counts.dented, counts.posedMaps);
             for (size_t type = 0; type < counts.fallbackTypes.size(); ++type)
                 if (counts.fallbackTypes[type])
                     FusionLog::Write("RayTracing", "Coverage", "serial %u, NORMAL0 type %zu, geometric fallback %u\n",
@@ -6545,7 +6568,9 @@ namespace
                 ReadSceneRules(ini);
                 IniReload::Add(ReadSceneRules);
                 debugSceneLog = ini.ReadInteger("DEBUG", "RayTracingSceneLog", 0) != 0;
-                vertexNormals = ini.ReadInteger("DEBUG", "RayTracingVertexNormals", 1) != 0;
+                const int normals = ini.ReadInteger("DEBUG", "RayTracingVertexNormals", 1);
+                vertexNormals = normals != 0;
+                dynamicNormals = normals == 1;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));

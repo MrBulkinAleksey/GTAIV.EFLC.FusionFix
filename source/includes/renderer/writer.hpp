@@ -61,7 +61,7 @@ namespace RenderScene
         if (src.positions.size() != count*12 || src.indices.size() != (update ? 0 : mesh.Indices*4ull) ||
             src.uv.size() != ((mesh.Flags & F::HasUvs) ? count*4 : 0) ||
             src.colors.size() != ((mesh.Flags & F::HasColors) ? count*4 : 0) ||
-            (dynamic && (mesh.Flags & F::HasNormals)) ||
+            (update && (mesh.Flags & F::HasNormals)) ||
             src.normals.size() != ((mesh.Flags & F::HasNormals) ? count*4 : 0) ||
             src.skin.size() != (dynamic && !deform ? count*8 : 0)) return false;
 

@@ -153,7 +153,7 @@ namespace RenderScene::Archive
             offset += sizeof(m);
             const auto payload = GeometryPayload(m);
             Require(payload <= p.GeometryBytes-offset && m.Vertices && m.Indices && m.Indices%3 == 0 &&
-                !((m.Flags & GeometryFlags::HasNormals) && (m.Flags & (GeometryFlags::Dynamic | GeometryFlags::VertexUpdate))) &&
+                !((m.Flags & GeometryFlags::HasNormals) && (m.Flags & GeometryFlags::VertexUpdate)) &&
                 m.Reserved <= 192,"invalid geometry record");
             if (!(m.Flags & GeometryFlags::VertexUpdate))
                 for (uint32_t j=0; j<m.Indices; ++j)

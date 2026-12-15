@@ -414,7 +414,16 @@ namespace DxrScene
             std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
             bool colors = false, tangents = false;
             uint32_t smoothOffset = 0;
-            uint32_t Words() const { return static_cast<uint32_t>(normals.size() + uvs.size()); }
+            // dxrskin.hlsl writes faces, optional corners and tangent pairs contiguously.
+            static constexpr uint32_t Corners = 1u, TangentPairs = 2u;
+            uint32_t poseFlags = 0;
+            static uint32_t PoseWords(uint32_t flags, uint32_t count)
+            {
+                return count/3u + ((flags & Corners) ? count : 0u) +
+                    ((flags & TangentPairs) ? count/3u*2u : 0u);
+            }
+            uint32_t NormalWords() const { return PoseWords(poseFlags, indices); }
+            uint32_t Words() const { return NormalWords() + uint32_t(uvs.size()); }
             uint32_t triangleOffset = 0, blockerOffset = 0, rasterOffset = 0;
             bool dynamic = false;
             bool deform = false;
@@ -623,8 +632,8 @@ namespace DxrScene
             list->SetComputeRootShaderResourceView(1,instances->GetGPUVirtualAddress()+IndexOffset);
             list->SetComputeRootUnorderedAccessView(2,compactInstances->GetGPUVirtualAddress());
             const UINT args[]{count,subsetCounts[0] | (subsetCounts[1]<<16u),
-                shadowCount | (worldCount << 16u)};
-            list->SetComputeRoot32BitConstants(3,3,args,0);
+                shadowCount | (worldCount << 16u),0u};
+            list->SetComputeRoot32BitConstants(3,4,args,0);
             list->SetPipelineState(gatherPipeline.Get());
             list->Dispatch((count+63)/64,1,1);
             Transition(compactInstances.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1111,7 +1120,7 @@ namespace DxrScene
                 params[1].Descriptor.ShaderRegister = 1;
                 params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
                 params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-                params[3].Constants.Num32BitValues = 3;
+                params[3].Constants.Num32BitValues = 4;
                 D3D12_ROOT_SIGNATURE_DESC desc{};
                 desc.NumParameters = 4;
                 desc.pParameters = params;
@@ -1129,7 +1138,7 @@ namespace DxrScene
         }
 
         D3D12_RESOURCE_STATES Skin(ID3D12Resource* input, ID3D12Resource* output, D3D12_GPU_VIRTUAL_ADDRESS palette,
-            uint32_t vertices, uint32_t indices, uint32_t bones, D3D12_RESOURCE_STATES before)
+            uint32_t vertices, uint32_t indices, uint32_t bones, uint32_t poseFlags, D3D12_RESOURCE_STATES before)
         {
             EnsureGeometryPipelines();
             if (before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
@@ -1138,8 +1147,8 @@ namespace DxrScene
             list->SetComputeRootShaderResourceView(0, input->GetGPUVirtualAddress());
             list->SetComputeRootShaderResourceView(1, palette);
             list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
-            const uint32_t counts[]{ vertices, indices, bones };
-            list->SetComputeRoot32BitConstants(3, 3, counts, 0);
+            const uint32_t counts[]{ vertices, indices, bones, poseFlags };
+            list->SetComputeRoot32BitConstants(3, 4, counts, 0);
             list->SetPipelineState(skinVertices.Get());
             list->Dispatch((vertices + 63) / 64, 1, 1);
             Barrier(output);
@@ -1269,8 +1278,13 @@ namespace DxrScene
                 constexpr uint64_t alignMask = Protocol::BlasAlignment - 1;
                 return (size + alignMask) & ~alignMask;
             };
-            const auto bindBytes = indexBytes + vertexBytes + uint64_t(mesh.Vertices)*8;
-            const auto posedBytes = vertexBytes + uint64_t(mesh.Indices / 3)*4;
+            const bool posedNormals = dynamic && (mesh.Flags & Protocol::GeometryFlags::HasNormals);
+            const uint64_t vertexNormalBytes = posedNormals ? uint64_t(mesh.Vertices)*4 : 0;
+            const bool posedTangents = dynamic && hasUvs && (mesh.Flags & Protocol::GeometryFlags::Tangents);
+            const uint32_t poseFlags = (posedNormals ? Bottom::Corners : 0u) | (posedTangents ? Bottom::TangentPairs : 0u);
+            const uint64_t bindAttributes = indexBytes + uint64_t(mesh.Vertices)*20;
+            const auto bindBytes = bindAttributes + vertexNormalBytes + (posedTangents ? uint64_t(mesh.Vertices)*4 : 0);
+            const auto posedBytes = vertexBytes + Bottom::PoseWords(poseFlags,mesh.Indices)*4ull + vertexNormalBytes;
             const auto bytes = allocationBytes(sizes.ResultDataMaxSizeInBytes) +
                 (dynamic ? allocationBytes(posedBytes) + allocationBytes(bindBytes) :
                  (shared->Frame.SceneEpoch & Protocol::RasterEpoch) ? vertexBytes + indexBytes : 0u);
@@ -1302,7 +1316,7 @@ namespace DxrScene
             const bool tangents = hasUvs && !dynamic && (mesh.Flags & Protocol::GeometryFlags::Tangents);
             const uint32_t tangentBase = triCount * (hasColors ? 6u : 3u);
             const uint32_t smoothBase = tangentBase + (tangents ? triCount * 2u : 0u);
-            const auto* smooth = (mesh.Flags & Protocol::GeometryFlags::HasNormals) ?
+            const auto* smooth = !dynamic && (mesh.Flags & Protocol::GeometryFlags::HasNormals) ?
                 reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes +
                     uint64_t(mesh.Vertices)*4*(int(hasUvs)+int(hasColors))) : nullptr;
             std::vector<uint32_t> uvs(smoothBase + (smooth ? triCount * 3u : 0u), 0u);
@@ -1393,10 +1407,13 @@ namespace DxrScene
             auto dst = static_cast<uint8_t*>(mapped);
             if (dynamic)
             {
-                const auto weights = data + vertexBytes + indexBytes + uint64_t(mesh.Vertices) * 4 * (int(hasUvs) + int(hasColors));
+                const auto bindNormals = data + vertexBytes + indexBytes + uint64_t(mesh.Vertices)*4*(int(hasUvs)+int(hasColors));
+                const auto weights = bindNormals + vertexNormalBytes;
                 std::memcpy(dst, idx, indexBytes);
                 std::memcpy(dst + indexBytes, data, vertexBytes);
                 std::memcpy(dst + indexBytes + vertexBytes, weights, uint64_t(mesh.Vertices)*8);
+                if (posedNormals) std::memcpy(dst + bindAttributes, bindNormals, vertexNormalBytes);
+                if (posedTangents) std::memcpy(dst + bindAttributes + vertexNormalBytes, vertUvs, uint64_t(mesh.Vertices)*4);
                 palette = weights + uint64_t(mesh.Vertices)*8;
                 std::memcpy(dst + paletteOffset, palette, mesh.Reserved * 48);
             }
@@ -1411,7 +1428,7 @@ namespace DxrScene
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), 0, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 vertexState = Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,
-                    mesh.Vertices, mesh.Indices, (mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    mesh.Vertices, mesh.Indices, (mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved, poseFlags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
                 inputs->IndexBuffer = persistentIb->GetGPUVirtualAddress();
             }
@@ -1459,6 +1476,7 @@ namespace DxrScene
             entry.smoothOffset = smooth ? smoothBase : 0u;
             entry.tangents = tangents;
             entry.dynamic = dynamic;
+            entry.poseFlags = poseFlags;
             entry.deform = (mesh.Flags & Protocol::GeometryFlags::Deform) != 0;
             if (palette) entry.pose.assign(palette, palette + mesh.Reserved * 48);
             if (palette && !entry.deform)
@@ -1513,7 +1531,7 @@ namespace DxrScene
             constexpr UINT PositionSize = 3 * sizeof(float);
             std::memcpy(dynMapped + dynUploadCursor, palette, bones * 48);
             bottom.vertexState = Skin(bottom.indexBuffer.Get(), bottom.vertexBuffer.Get(), dynamicUpload->GetGPUVirtualAddress() + dynUploadCursor,
-                bottom.vertices, bottom.indices, deform ? 0u : bones, bottom.vertexState);
+                bottom.vertices, bottom.indices, deform ? 0u : bones, bottom.poseFlags, bottom.vertexState);
             dynUploadCursor += bones * 48;
 
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
@@ -1644,12 +1662,12 @@ namespace DxrScene
             uint64_t bytes = 0;
             for (const auto* mesh : added)
             {
-                if (!packed || !mesh->dynamic) bytes += mesh->normals.size() * 4ull;
+                if (!packed || !mesh->dynamic) bytes += mesh->NormalWords() * 4ull;
                 bytes += mesh->uvs.size() * 4ull;
             }
             // Only dynamic meshes can receive a pose update.
             if (!packed && !repack)
-                for (const auto* mesh : updated) bytes += mesh->normals.size() * 4ull;
+                for (const auto* mesh : updated) bytes += mesh->NormalWords() * 4ull;
             attributeUploads += bytes;
             void* mapped = nullptr;
             if (bytes)
@@ -1666,7 +1684,7 @@ namespace DxrScene
             uint64_t cursor = 0;
             auto write = [&](const Bottom& mesh, bool full)
             {
-                const auto normalBytes = mesh.normals.size() * 4;
+                const auto normalBytes = mesh.NormalWords() * 4ull;
                 const auto uvBytes = full ? mesh.uvs.size() * 4 : 0;
                 const UINT64 offset = mesh.triangleOffset * 4ull;
                 if (mesh.dynamic)
@@ -1897,7 +1915,7 @@ namespace DxrScene
                     const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
                     const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
                     const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
-                    if ((dynamic && (mesh.Flags & Protocol::GeometryFlags::HasNormals)) ||
+                    if ((isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasNormals)) ||
                         ((mesh.Flags & Protocol::GeometryFlags::Deform) && mesh.Reserved != 8) ||
                         (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
                         !mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
@@ -2386,10 +2404,14 @@ namespace DxrScene
                     }
                 }
                 meta.triangleOffset = bottom.triangleOffset;
-                meta.uvOffset = meta.triangleOffset + tris;
+                meta.uvOffset = meta.triangleOffset + bottom.NormalWords();
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
-                if (bottom.smoothOffset)
+                if (bottom.poseFlags & Bottom::TangentPairs)
+                    meta.tangentOffset = meta.uvOffset - tris*2u;
+                if (bottom.poseFlags & Bottom::Corners)
+                    meta.motionAndNormals = (meta.triangleOffset + tris) << 1;
+                else if (bottom.smoothOffset)
                     meta.motionAndNormals = (meta.uvOffset + bottom.smoothOffset) << 1;
                 meta.materialSlots = instance.MaterialSlots;
                 std::memcpy(meta.current, instance.Transform, sizeof(meta.current));
