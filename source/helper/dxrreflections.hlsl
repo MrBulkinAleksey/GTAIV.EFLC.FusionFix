@@ -5193,7 +5193,7 @@ float3 WindowLight(float3 origin, float3 n, uint seed, uint covered)
     const int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
     if (any(cell < 0) || any(cell >= 16)) return 0.0;
     const uint index = cell.y * 16 + cell.x;
-    uint mask = windowMasks[index >> 2u][index & 3u] & ~covered;
+    uint mask = windowMasks[index >> 2u][index & 3u] & 0xffffu & ~covered;
     float best = 0.0;
     uint selected = 0u;
     [loop]
@@ -6400,15 +6400,23 @@ float3 ResolveWater(uint2 pixel, float4 guide)
 // channel and remove only the blocked fraction, outside the temporal filter.
 float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, float3 headroom)
 {
+    const float3 position = EyePosition() + relativePos;
+    const LightIterator grid = BeginLights(position);
+    uint words = flashWords;
+    if (grid.inGrid && !(disabledOptimizations & 4096u))
+    {
+        // This byte is built alongside the exact light masks. No emergency
+        // word in range means no per-pixel search or shadow work.
+        uint cell = grid.cellBase >> 1u;
+        words = (windowMasks[cell >> 2u][cell & 3u] >> 16u) & 255u;
+        if (!words) return 0.0;
+    }
     const float distanceToEye = length(relativePos);
     const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
     if (fade <= 0.0) return 0.0;
     if (dot(n, relativePos) > 0.0) n = -n;
-    const float3 position = EyePosition() + relativePos;
     const float3 origin = EyePosition() + (relativePos + n * max(0.035, distanceToEye * 0.001));
-    const LightIterator grid = BeginLights(position);
     float3 incident = 0.0, blocked = 0.0;
-    uint words = flashWords;
     [loop]
     while (words != 0u)
     {

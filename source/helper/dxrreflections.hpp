@@ -95,7 +95,8 @@ namespace DxrReflections
         uint32_t flashMasks[8];
         Protocol::TickerData tickers;
         Protocol::WindowEmitter windows[Protocol::MaxWindows];
-        uint32_t windowMasks[256];
+        static_assert(Protocol::MaxWindows <= 16 && Protocol::MaxLights <= 256);
+        uint32_t windowMasks[256]; // low 16 window bits, then eight emergency light words
         uint32_t previousToCurrent[Protocol::MaxLights / 2];
         float environment[8];
     };
@@ -923,6 +924,8 @@ namespace DxrReflections
                         {
                             const int index = y * 16 + x;
                             cb.masks[index][i / 32] |= 1u << (i % 32);
+                            if (l.Flags & Protocol::LightFlags::Emergency)
+                                cb.windowMasks[index] |= 1u << (16u + i / 32u);
                             if (reuse || reflections || traceWater || cb.giMode) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
                         }
                 }
