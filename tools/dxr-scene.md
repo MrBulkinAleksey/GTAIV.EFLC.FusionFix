@@ -191,7 +191,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 512 | Shared 3D lamp masks and secondary shadow hints | Shared light grid, trace including grid build, surface and total |
 | 1024 | Concurrent fog integration | Async fog, total and resolve including the queue wait |
 | 2048 | Reuse of subset index packets and unchanged specialised TLAS | Subset reuse counts, instance upload KiB, scene CPU and TLAS time |
-| 4096 | Sparse cluster masks and clustered primary lamp selection | Trace including grid build, surface and total with bit 512 clear |
+| 4096 | Sparse lamp masks, dense tree leaf masks and clustered primary lamp selection | Trace including grid build, surface and total with bit 512 clear in a night scene with at least 64 lamps and more than 48 in one 24 m cell |
 | 8192 | Fog lamp masks by cell and height | Fog, trace for reflected air and total in a street with many lamps |
 | 16384 | Verified sun and lamp blockers along a fog column | Volume shadow segments and avoided traversals with ray counters on |
 | 32768 | Hardware trilinear filtering of the fog volume | Resolve and total at native resolution |
