@@ -171,7 +171,7 @@ During warmup the game collects the helper response before it queues the depende
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch or 33554431 for all twenty-five. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch or 268435455 for all twenty-eight. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
@@ -200,6 +200,11 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 4194304 | Reusable mesh membership and pose checks | DXR.Publish and scene CPU time with pedestrians and repeated meshes |
 | 8388608 | Per-buffer tracking of changed instance descriptors | Instance KiB in DXR scene upload per build, including subset lists |
 | 16777216 | Reuse of emitter sampling data in each frame buffer | Helper CPU time with a steady view and during sign changes |
+| 33554432 | Skip diffuse proposal weights on emitter misses | Surface time near illuminated signs and on open streets |
+| 67108864 | Skip initial clears of valid lighting cells | Surface time with nearby geometry filling the screen |
+| 134217728 | Reuse matching lighting history taps and skip zero weights | Surface time with motion and at rest |
+
+Compare 0 and 234881024 with lighting history, diffuse GI and emissive lighting enabled. Use the same camera and compare surface time, diffuse traversal and total DXR p95 over several 300-frame samples at similar budget pressure. Check moving headlights, signs, water edges, distant silhouettes and the first frames after a camera cut. Both modes trace the diffuse emitter query before the guided query and combine fast history writes into one final store.
 
 Compare 0 and 29360128 over the same drive, including a stop by illuminated signs and a transition to a street without signs. Check moving vehicles, pedestrians and light from signs after a camera cut and world reload. Descriptor uploads merge adjacent blocks of 64 records. Each frame buffer can skip a 52 KiB copy when its emitter data is current. The comparison retains version bookkeeping.
 

@@ -4233,19 +4233,26 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     float shortWeight = 0.0;
     float3 positiveSum = 0.0;
     float weight = 0.0;
+    const bool reuseTaps = !(disabledOptimizations & 134217728u);
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
         const int2 corner = int2(i & 1, i >> 1);
         const int2 at = base + corner;
         if (any(at < 0) || any(at * 2 >= int2(renderSize))) continue;
-        const float4 g = previousSurface[at];
+        // The nearest shadow sample often coincides with one GI corner.
+        // Match the integer address, including after jitter and motion.
+        const bool sameTap = reuseTaps && all(at == tap);
+        float4 g = guide;
+        [branch] if (!sameTap) g = previousSurface[at];
         if (g.z <= 0.0 || abs(g.z - prev.w) > depthLimit) continue;
         const float alignment = smoothstep(0.86, 0.98, dot(UnpackOctNormal(g.xy), n));
         const float reactive = abs(abs(g.w) - luma) / max(0.04, max(abs(g.w), luma));
         const float2 w = lerp(1.0 - f, f, float2(corner));
         const float k = w.x * w.y * alignment * (1.0 - smoothstep(0.12, 0.55, reactive));
-        const float3 rgb = previousLighting[at].rgb;
+        [branch] if (reuseTaps && k == 0.0) continue;
+        float3 rgb = history.rgb;
+        [branch] if (!sameTap) rgb = previousLighting[at].rgb;
         if (!all(isfinite(rgb))) continue;
         sum += rgb * k;
         if (passOptions.y)
