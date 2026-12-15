@@ -1,6 +1,8 @@
 #pragma once
 
 #include "scene.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <span>
 
@@ -10,6 +12,32 @@ namespace RenderScene
     template<class Container> Bytes Raw(const Container& data)
     {
         return std::as_bytes(std::span(data.data(),data.size()));
+    }
+
+    inline uint32_t PackOctNormal(float x, float y, float z)
+    {
+        const float len = std::sqrt(x * x + y * y + z * z);
+        if (!std::isfinite(len) || len <= 1e-8f)
+            return 0x7fff7fffu;
+        x /= len;
+        y /= len;
+        z /= len;
+        const float inv = 1.0f / (std::abs(x) + std::abs(y) + std::abs(z));
+        float ox = x * inv;
+        float oy = y * inv;
+        if (z < 0.0f)
+        {
+            const float nx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+            const float ny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+            ox = nx;
+            oy = ny;
+        }
+        const auto enc = [](float v) -> uint32_t
+        {
+            const float u = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
+            return static_cast<uint32_t>(std::lround(u * 65535.0f)) & 0xffffu;
+        };
+        return enc(ox) | (enc(oy) << 16);
     }
 
     struct MeshView

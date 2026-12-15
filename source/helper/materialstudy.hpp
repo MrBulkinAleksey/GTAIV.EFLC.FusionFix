@@ -40,9 +40,12 @@ namespace MaterialStudy
                 indices.insert(indices.end(),{a,a+slices,b,b,a+slices,b+slices});
             }
         }
+        std::vector<uint32_t> normals;
+        for (size_t i=0; i<positions.size(); i+=3)
+            normals.push_back(RS::PackOctNormal(positions[i],positions[i+1],positions[i+2]));
         for (uint64_t id=1; id<=3; ++id)
-            Require(writer.Mesh({id,south+1,uint32_t(indices.size()),0,0},
-                {RS::Raw(positions),RS::Raw(indices)}),"sphere upload failed");
+            Require(writer.Mesh({id,south+1,uint32_t(indices.size()),RS::GeometryFlags::HasColors,0},
+                {RS::Raw(positions),RS::Raw(indices),{},RS::Raw(normals)}),"sphere upload failed");
 
         const std::array<float,12> floor{-8,-8,0, 8,-8,0, 8,8,0, -8,8,0};
         const std::array<uint32_t,6> triangles{0,1,2,0,2,3};
@@ -103,6 +106,7 @@ namespace MaterialStudy
                 item.Flags = RS::InstanceFlags::Object;
                 item.AlbedoRgb8 = rgb;
                 const bool floor = id==4;
+                if (!floor) item.Surface = RS::SurfaceFlags::PbrMaps;
                 for (int k=0; k<3; ++k) item.Transform[k][k] = floor ? 1.f : 0.85f;
                 item.Transform[0][3] = x;
                 item.Transform[1][3] = y;

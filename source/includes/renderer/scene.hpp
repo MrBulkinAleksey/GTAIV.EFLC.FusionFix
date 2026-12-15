@@ -158,6 +158,9 @@ namespace RenderScene
         constexpr uint32_t LodParent = 512u;
         constexpr uint32_t FamilyShift = 11; // 3 bits for map placement overrides
         constexpr uint32_t Pbr = 1u << 14;
+        // MaterialSlots carries linear tangent normal (low) and roughness G / metallic B (high).
+        // Optional HasColors stream carries packed octahedral object-space normals.
+        constexpr uint32_t PbrMaps = 1u << 15;
         constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 

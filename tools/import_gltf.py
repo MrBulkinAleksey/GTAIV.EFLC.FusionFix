@@ -58,7 +58,7 @@ class Model:
             data = bytes(chunks[b"JSON"])
         self.doc = json.loads(data)
         require(self.doc["asset"]["version"] == "2.0", "Expected glTF 2.0")
-        unsupported = set(self.doc.get("extensionsRequired", [])) - {"KHR_lights_punctual"}
+        unsupported = set(self.doc.get("extensionsRequired", [])) - {"KHR_lights_punctual", "KHR_texture_transform"}
         require(not unsupported, f"Unsupported required extensions {sorted(unsupported)}")
         self.buffers = []
         for i, desc in enumerate(self.doc.get("buffers", [])):
@@ -149,40 +149,75 @@ class Model:
                 "Export static triangle primitives without morph targets")
         attributes = primitive["attributes"]
         pos = self.array(attributes["POSITION"], "VEC3")
+        normals = self.array(attributes["NORMAL"], "VEC3") if "NORMAL" in attributes else None
+        require(normals is None or len(normals) == len(pos), "Mismatched vertex normals")
         indices = (self.array(primitive["indices"], "SCALAR").ravel()
                    if "indices" in primitive else np.arange(len(pos)))
         require(len(indices) % 3 == 0 and indices.max() < len(pos), "Invalid triangle indices")
         mat = self.doc["materials"][primitive["material"]] if "material" in primitive else {}
-        require(mat.get("alphaMode", "OPAQUE") == "OPAQUE", "Only opaque materials are supported")
+        mode = mat.get("alphaMode", "OPAQUE")
+        require(mode in ("OPAQUE", "MASK"), "Alpha blending needs a separate transparent pass")
         pbr = mat.get("pbrMetallicRoughness", {}) if "material" in primitive else {"metallicFactor": 0}
-        color = np.asarray(pbr.get("baseColorFactor", [1]*4))[:3]
-        require(color.shape == (3,) and ((color >= 0) & (color <= 1)).all(), "Invalid base colour")
-        rgb = sum(round(float(v)*255) << (8*i) for i, v in enumerate(color))
-        texture = 0
-        uv = None
-        if "baseColorTexture" in pbr:
-            ref = pbr["baseColorTexture"]
-            require("KHR_texture_transform" not in ref.get("extensions", {}), "Bake texture transforms first")
+        color = np.asarray(pbr.get("baseColorFactor", [1]*4))
+        require(color.shape == (4,) and ((color >= 0) & (color <= 1)).all(), "Invalid base colour")
+        rgb = sum(round(float(v)*255) << (8*i) for i, v in enumerate(color[:3]))
+        cutoff = mat.get("alphaCutoff", 0.5)
+        require(math.isfinite(cutoff) and cutoff >= 0, "Invalid alpha cutoff")
+        if mode == "MASK" and color[3] < cutoff:
+            return  # Even a fully covered texel would be rejected.
+        masked = mode == "MASK" and cutoff > 0 and "baseColorTexture" in pbr
+        uv_key = None
+
+        def register(ref, role, *params):
+            nonlocal uv_key
+            if ref is None:
+                return 0
+            transform = ref.get("extensions", {}).get("KHR_texture_transform", {})
+            key = (transform.get("texCoord", ref.get("texCoord", 0)),
+                   tuple(transform.get("offset", [0, 0])), tuple(transform.get("scale", [1, 1])),
+                   transform.get("rotation", 0))
+            require(uv_key is None or uv_key == key, "Bake material maps to one shared UV layout")
+            uv_key = key
             source = self.doc["textures"][ref["index"]]["source"]
-            texture = self.images.setdefault(source, len(self.images)+1)
-            uv = self.array(attributes["TEXCOORD_" + str(ref.get("texCoord", 0))], "VEC2")
+            return self.images.setdefault((source, role, params), len(self.images)+1)
+
+        mask = (float(color[3]), cutoff) if masked else ()
+        texture = register(pbr.get("baseColorTexture"), "color", *mask)
+        normal_ref = mat.get("normalTexture", {})
+        scale = normal_ref.get("scale", 1)
+        require(math.isfinite(scale), "Invalid normal map scale")
+        normal = register(normal_ref or None, "normal", scale)
+        metallic = register(pbr.get("metallicRoughnessTexture"), "material")
+        uv = None
+        if uv_key is not None:
+            # The shader uses the diffuse slot as the entry point for all maps.
+            if not texture:
+                texture = self.images.setdefault((None, "color", ()), len(self.images)+1)
+            coord, offset, stretch, angle = uv_key
+            uv = self.array(attributes["TEXCOORD_" + str(coord)], "VEC2")
+            c, s = math.cos(angle), math.sin(angle)
+            uv = (uv * stretch) @ np.array([[c, s], [-s, c]]) + offset
             require(len(uv) == len(pos) and np.abs(uv).max() <= 65504, "Invalid UV coordinates")
-        if ("metallicRoughnessTexture" in pbr or "COLOR_0" in attributes or
-                any(k in mat for k in ("normalTexture", "emissiveTexture", "occlusionTexture", "extensions"))):
-            self.warnings.add("Only base colour texture and scalar PBR factors were imported.")
+        if ("COLOR_0" in attributes or any(k in mat for k in
+                ("emissiveTexture", "emissiveFactor", "occlusionTexture", "extensions"))):
+            self.warnings.add("Vertex colours, emission, occlusion and material extensions are omitted.")
         # Compact large primitives before handing them to the 4 MiB upload stream.
-        for start in range(0, len(indices), 180000):
-            subset, remapped = np.unique(indices[start:start+180000], return_inverse=True)
+        # Up to 20 bytes per vertex and 4 per index in the unshared case.
+        batch = 174000
+        for start in range(0, len(indices), batch):
+            subset, remapped = np.unique(indices[start:start+batch], return_inverse=True)
             # Shared accessors may contain vertices belonging to distant objects.
             used = pos[subset]
             lo, hi = used.min(axis=0), used.max(axis=0)
             centre = transforms[:, :, :3] @ ((lo+hi)*0.5) + transforms[:, :, 3]
             extent = abs(transforms[:, :, :3]) @ ((hi-lo)*0.5)
             self.bounds.append((np.min(centre-extent, axis=0), np.max(centre+extent, axis=0)))
-            yield (struct.pack("<5I2f", len(subset), remapped.size, len(transforms), texture, rgb,
+            yield (struct.pack("<8I2f", len(subset), remapped.size, len(transforms), texture, rgb,
+                               normal, metallic, int(masked) | (2 if normals is not None else 0),
                                pbr.get("roughnessFactor", 1), pbr.get("metallicFactor", 1)),
                    transforms.astype("<f4").tobytes(), used.astype("<f4", copy=False).tobytes(),
-                   remapped.astype("<u4").tobytes(), uv[subset].astype("<f2").tobytes() if texture else b"")
+                   remapped.astype("<u4").tobytes(), uv[subset].astype("<f2").tobytes() if texture else b"",
+                   normals[subset].astype("<f4", copy=False).tobytes() if normals is not None else b"")
 
     def write(self, out):
         scene = self.doc["scenes"][self.doc.get("scene", 0)]
@@ -205,23 +240,37 @@ class Model:
                     out.writelines(parts)
                     require(out.tell() <= 384 << 20, "Import exceeds the geometry budget")
         require(chunks, "The selected scene contains no meshes")
-        require(len(self.images) <= 384, "Too many base colour textures")
-        for index, ordinal in self.images.items():
+        require(len(self.images) <= 384, "Too many texture variants")
+        for (index, role, params), ordinal in self.images.items():
+            if index is None:
+                out.write(struct.pack("<4I", 1, 1, 1, 0xffffffff))
+                continue
             from PIL import Image
             desc = self.doc["images"][index]
             data = resource(self.root, desc["uri"]) if "uri" in desc else self.view(desc["bufferView"])
             with Image.open(io.BytesIO(data), formats=["PNG", "JPEG"]) as image:
                 side = 512 if ordinal <= 64 else 256
-                image.thumbnail((side, side), Image.Resampling.LANCZOS)
-                out.write(struct.pack("<II", *image.size))
-                out.write(image.convert("RGB").convert("RGBA").tobytes())
+                # Discard unused alpha before filtering linear data maps.
+                pixels = image.convert("RGBA" if role == "color" and params else "RGB")
+                pixels.thumbnail((side, side), Image.Resampling.LANCZOS)
+                rgba = np.array(pixels.convert("RGBA"))
+                if role == "color" and params:
+                    factor, cutoff = params
+                    rgba[:, :, 3] = np.where(rgba[:, :, 3] / 255.0 * factor >= cutoff, 255, 0)
+                elif role == "normal":
+                    xyz = rgba[:, :, :3].astype(float) / 127.5 - 1
+                    xyz[:, :, :2] *= params[0]
+                    xyz /= np.maximum(1e-8, np.linalg.norm(xyz, axis=2, keepdims=True))
+                    rgba[:, :, :3] = np.rint((xyz+1)*127.5).astype(np.uint8)
+                out.write(struct.pack("<3I", *pixels.size, int(role == "color")))
+                out.write(rgba.tobytes())
         minimum = np.min([b[0] for b in self.bounds], axis=0)
         maximum = np.max([b[1] for b in self.bounds], axis=0)
         radius = np.linalg.norm(maximum-minimum)*0.5
         require(radius > 0, "Empty scene bounds")
         sun = self.sun if self.sun is not None else (-0.48, -0.64, 0.6, 2.5, 2.3, 2.1)
         out.seek(0)
-        out.write(struct.pack("<4s3I10f", b"FFG1", chunks, len(self.images), len(self.lights),
+        out.write(struct.pack("<4s3I10f", b"FFG2", chunks, len(self.images), len(self.lights),
                               *((minimum+maximum)*0.5), radius, *sun))
         if self.doc.get("animations"):
             self.warnings.add("Animation tracks were ignored. The initial node transforms were used.")

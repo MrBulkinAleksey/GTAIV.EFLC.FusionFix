@@ -38,8 +38,8 @@ namespace SceneReplay
                 auto size = size_t(t.Width)*t.Height*4;
                 auto hash = RS::TextureKey(t,std::as_bytes(std::span(packet.TextureData+pos,size)));
                 if (textures.insert(hash).second)
-                    std::fprintf(file.get(),"texture %016llx %u %u slot %u\n",
-                        static_cast<unsigned long long>(hash),t.Width,t.Height,t.Slot);
+                    std::fprintf(file.get(),"texture %016llx %u %u slot %u %s\n",
+                        static_cast<unsigned long long>(hash),t.Width,t.Height,t.Slot,(t.Flags & 1) ? "sRGB" : "linear");
                 pos += size;
             }
             for (uint32_t j=0; j<packet.InstanceCount; ++j)
@@ -49,6 +49,16 @@ namespace SceneReplay
                     std::fprintf(file.get(),"mesh %016llx slot %u flags %08x\n",
                         static_cast<unsigned long long>(item.Id),item.DiffuseTextureSlot,item.Flags);
             }
+        }
+        // The first appearance of a mesh can precede its texture uploads.
+        meshes.clear();
+        for (uint32_t j=0; j<packet.InstanceCount; ++j)
+        {
+            const auto& item = packet.Instances[j];
+            if (!(item.Surface & RS::SurfaceFlags::Pbr) || !meshes.insert(item.Id).second) continue;
+            const auto maps = (item.Surface & RS::SurfaceFlags::PbrMaps) ? item.MaterialSlots : 0u;
+            std::fprintf(file.get(),"final material %016llx base %u normal %u roughMetal %u\n",
+                static_cast<unsigned long long>(item.Id),item.DiffuseTextureSlot,maps & 65535u,maps >> 16);
         }
         Require(std::fflush(file.get())==0 && !std::ferror(file.get()),"scene report write failed");
     }

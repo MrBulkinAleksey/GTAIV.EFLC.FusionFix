@@ -885,32 +885,6 @@ namespace DxrScene
                 throw std::runtime_error(message);
         }
 
-        static uint32_t PackOctNormal(float x, float y, float z)
-        {
-            const float len = std::sqrt(x * x + y * y + z * z);
-            if (len <= 1e-8f)
-                return 0x7fff7fffu;
-            x /= len;
-            y /= len;
-            z /= len;
-            const float inv = 1.0f / (std::abs(x) + std::abs(y) + std::abs(z));
-            float ox = x * inv;
-            float oy = y * inv;
-            if (z < 0.0f)
-            {
-                const float nx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
-                const float ny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
-                ox = nx;
-                oy = ny;
-            }
-            const auto enc = [](float v) -> uint32_t
-            {
-                const float u = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
-                return static_cast<uint32_t>(std::lround(u * 65535.0f)) & 0xffffu;
-            };
-            return enc(ox) | (enc(oy) << 16);
-        }
-
         ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state, bool allowUav = true)
         {
             const D3D12_HEAP_PROPERTIES heap{ upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT,
@@ -1334,7 +1308,7 @@ namespace DxrScene
                     const float* p2 = verts + i2 * 3;
                     const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
                     const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
-                    normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                    normals[t] = Protocol::PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
                     if (!dynamic && !cutout && !emissive && !storefront)
                     {
                         const float x = uy*vz-uz*vy, y = uz*vx-ux*vz, z = ux*vy-uy*vx;
@@ -1382,8 +1356,8 @@ namespace DxrScene
                         const float eu = halfValue(vertUvs[i2]) - halfValue(vertUvs[i0]);
                         const float ev = halfValue(vertUvs[i2] >> 16) - halfValue(vertUvs[i0] >> 16);
                         const float sign = du * ev < dv * eu ? -1.0f : 1.0f;
-                        uvs[tangentBase + t * 2] = PackOctNormal(sign*(ux*ev-vx*dv), sign*(uy*ev-vy*dv), sign*(uz*ev-vz*dv));
-                        uvs[tangentBase + t * 2 + 1] = PackOctNormal(sign*(vx*du-ux*eu), sign*(vy*du-uy*eu), sign*(vz*du-uz*eu));
+                        uvs[tangentBase + t * 2] = Protocol::PackOctNormal(sign*(ux*ev-vx*dv), sign*(uy*ev-vy*dv), sign*(uz*ev-vz*dv));
+                        uvs[tangentBase + t * 2 + 1] = Protocol::PackOctNormal(sign*(vx*du-ux*eu), sign*(vy*du-uy*eu), sign*(vz*du-uz*eu));
                     }
                 }
                 else

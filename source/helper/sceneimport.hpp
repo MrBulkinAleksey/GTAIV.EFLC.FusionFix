@@ -38,7 +38,7 @@ namespace SceneImport
     inline void Convert(std::FILE* source, std::FILE* dest, RS::Packet& packet)
     {
         Input input(source);
-        Require(input.Word()==0x31474646u,"invalid model signature");
+        Require(input.Word()==0x32474646u,"invalid model signature");
         const auto meshes = input.Word(), textures = input.Word(), lights = input.Word();
         constexpr auto closeCount = RS::TextureSlots(RS::DefaultBlasBudgetMiB,RS::TextureTier::Close);
         auto slot = [](uint32_t ordinal)
@@ -91,9 +91,18 @@ namespace SceneImport
             }
             for (const auto& light : local) Require(writer.Illuminate(light),"invalid local light");
         };
+        uint32_t uploaded = 0;
         auto flush = [&]
         {
-            for (const auto& item : items) Require(writer.Place(item,false),"too many placements");
+            // Keep staging ordinals until the corresponding texture upload.
+            auto resident = [&](uint32_t i) { return i && i<=uploaded ? slot(i) : 0u; };
+            for (auto item : items)
+            {
+                item.DiffuseTextureSlot = resident(item.DiffuseTextureSlot);
+                item.MaterialSlots = resident(item.MaterialSlots & 65535u) |
+                    (resident(item.MaterialSlots >> 16) << 16);
+                Require(writer.Place(item,false),"too many placements");
+            }
             materials.Apply(packet);
             Require(writer.Publish(21,false),"cannot publish imported scene");
             RS::Archive::Validate(packet);
@@ -105,8 +114,15 @@ namespace SceneImport
         {
             const auto vertices = input.Word(), indices = input.Word(), copies = input.Word();
             const auto texture = input.Word(), tint = input.Word();
+            const auto normal = input.Word(), packed = input.Word(), flags = input.Word();
+            const bool masked = flags & 1u, smooth = flags & 2u;
+            Require(normal<=textures && packed<=textures && flags<=3 &&
+                (texture || !(normal || packed || masked)),"invalid material slots");
             const auto rough = input.Scalar(), metal = input.Scalar();
             RS::Geometry g{id,vertices,indices,texture ? RS::GeometryFlags::HasUvs : 0u,0};
+            if (normal) g.Flags |= RS::GeometryFlags::Tangents;
+            if (smooth) g.Flags |= RS::GeometryFlags::HasColors;
+            if (masked) g.Flags |= RS::GeometryFlags::Cutout;
             Require(copies && copies<=RS::MaxInstances-items.size() && texture<=textures &&
                 vertices && indices && !(indices%3) && sizeof(g)+RS::GeometryPayload(g)<=RS::GeometryCapacity &&
                 materials.SetSurface(id,rough,metal,0.04f),"invalid imported primitive");
@@ -116,23 +132,37 @@ namespace SceneImport
                 for (auto& row : item.Transform) for (auto& v : row) v = input.Scalar();
                 item.Id = id;
                 item.Flags = RS::InstanceFlags::Object;
-                item.Surface = RS::SurfaceFlags::Opaque;
+                item.Surface = masked ? 0u : RS::SurfaceFlags::Opaque;
+                if (normal || packed || smooth) item.Surface |= RS::SurfaceFlags::PbrMaps;
+                item.MaterialSlots = normal | (packed << 16);
                 // Zero is the ABI sentinel for missing albedo.
                 item.AlbedoRgb8 = tint ? tint : 0x010101u;
                 if (texture)
                 {
-                    item.DiffuseTextureSlot = slot(texture);
+                    item.DiffuseTextureSlot = texture;
                     item.Surface |= RS::SurfaceFlags::Tint;
                     item.Tint = tint;
                 }
             }
             std::vector<float> positions(vertices*3);
-            std::vector<uint32_t> faces(indices), uv(texture ? vertices : 0);
+            std::vector<uint32_t> faces(indices), uv(texture ? vertices : 0), normals(smooth ? vertices : 0);
             input.Read(positions.data(),positions.size()*sizeof(float));
             for (auto v : positions) Require(std::isfinite(v),"invalid vertex");
             input.Read(faces.data(),faces.size()*sizeof(uint32_t));
             if (texture) input.Read(uv.data(),uv.size()*sizeof(uint32_t));
-            RS::MeshView data{RS::Raw(positions),RS::Raw(faces),RS::Raw(uv)};
+            if (smooth)
+            {
+                std::vector<float> xyz(vertices*3);
+                input.Read(xyz.data(),xyz.size()*sizeof(float));
+                for (uint32_t j=0; j<vertices; ++j)
+                {
+                    const auto* n = xyz.data()+3*j;
+                    const float lengthSq = n[0]*n[0]+n[1]*n[1]+n[2]*n[2];
+                    Require(std::isfinite(lengthSq) && lengthSq>1e-16f,"invalid vertex normal");
+                    normals[j] = RS::PackOctNormal(n[0],n[1],n[2]);
+                }
+            }
+            RS::MeshView data{RS::Raw(positions),RS::Raw(faces),RS::Raw(uv),RS::Raw(normals)};
             if (!writer.Mesh(g,data))
             {
                 flush();
@@ -147,8 +177,8 @@ namespace SceneImport
         }
         for (uint32_t i=1; i<=textures; ++i)
         {
-            RS::TextureRecord record{slot(i),input.Word(),input.Word(),1};
-            Require(RS::ValidTexture(record,packet.Frame.BlasBudgetMiB),"invalid texture dimensions");
+            RS::TextureRecord record{slot(i),input.Word(),input.Word(),input.Word()};
+            Require(record.Flags<=1 && RS::ValidTexture(record,packet.Frame.BlasBudgetMiB),"invalid texture dimensions");
             std::vector<uint8_t> pixels(record.Width*record.Height*4);
             input.Read(pixels.data(),pixels.size());
             if (!writer.Texture(record,RS::Raw(pixels)))
@@ -157,6 +187,7 @@ namespace SceneImport
                 begin();
                 Require(writer.Texture(record,RS::Raw(pixels)),"texture exceeds packet capacity");
             }
+            uploaded = i;
         }
         Require(std::fgetc(source)==EOF && !std::ferror(source),"unexpected model data");
         flush();

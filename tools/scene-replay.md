@@ -22,7 +22,7 @@ Generation and inspection are CPU-only. Expect 25 frames at 1280×720, four inst
 | 3 | Right blue sphere | 0.76 | 0 |
 | 4 | Tiled floor | 0.32 | 0 |
 
-Compare modes 21 and 22 with **Pin A**. To isolate the cool light on the right, set **Local ×** to 0 and render again. To compare the two outer spheres with the same roughness, load a material list containing `surface 1 0.76 1 0.04`. The demo covers opaque PBR materials and rigid motion. Use a street recording for vehicle glass, paint and other game-specific features.
+Compare modes 21 and 22 with **Pin A**. To isolate the cool light on the right, set **Local ×** to 0 and render again. To compare the two outer spheres with the same roughness, load a material list containing `surface 1 0.76 1 0.04`. The demo covers smooth vertex normals on the spheres, opaque PBR materials and rigid motion. Use a street recording for vehicle glass, paint and other game-specific features.
 
 ## Import a static glTF scene
 
@@ -42,9 +42,12 @@ python3 tools/import_gltf.py garage.gltf garage.ffscene --helper /path/to/GTAIV.
 The importer uses the default scene or scene 0, converts Y-up to Z-up in metres and fits a new camera to the transformed bounds. **Use the last frame with History 0**. Earlier frames hold partial uploads for the same static model. Large primitives split into multiple mesh IDs. Use **Report** for the IDs and texture keys. For a first check compare **17 Albedo** and **19 Surface** before switching to **21 Hybrid** or **22 Path tracing**.
 
 - Supported inputs include triangle lists, shared meshes, indexed or unindexed float positions, interleaved buffers, float or normalized unsigned UVs, local files below the model directory and base64 data URIs.
-- Opaque surfaces use base colour factors, PNG or JPEG base colour maps, scalar roughness and metallic factors. The first 64 unique maps fit within 512×512 and the next 320 within 256×256. Sampling follows the renderer defaults. The renderer derives geometric normals. Vertex colours, authored normals, normal maps, metallic-roughness maps, emission and occlusion maps are omitted.
+- Materials support `OPAQUE` and `MASK`. The importer combines base colour alpha and `alphaCutoff` into a binary mask after resizing. Hybrid and path tracing can trace through rejected pixels. Static mode 15 can show sky in those holes. Translucent `BLEND` materials are rejected.
+- Base colour maps use sRGB. Normal and metallic-roughness maps use linear data. The shader multiplies roughness by green and metallic by blue, including when a material list changes the factors. The importer applies `normalTexture.scale`. The renderer interpolates float vertex normals when supplied and derives the tangent frame per triangle from UVs. Coarse rays can omit normal map detail.
+- All maps on one primitive must share the same UV set and `KHR_texture_transform`. Offset, scale and rotation are baked into the UVs. PNG and JPEG images use the renderer's wrapping sampler. The first 64 variants fit within 512×512 and the next 320 within 256×256. Using one image with different thresholds or map roles can allocate multiple variants. Materials with data maps alone share a white base texture.
+- Check **18 Normals** for smooth shading and **19 Surface** for roughness in red and metallic in green. In the report, `final material` lists the base, normal and packed metallic-roughness slots after the last upload. A zero slot indicates an absent map. The original `mesh` line describes the first appearance, which may precede texture uploads.
 - `KHR_lights_punctual` supplies one directional and up to 256 point or spot lights. The importer sends RGB times intensity to the existing shader and uses four scene radii for an unspecified local range. Photometric matching is approximate. A default sun is added when no directional light exists. Adjust **Sun ×**, **Local ×** and **EV** as needed.
-- Bake skins, morph targets, mirrored or transformed texture coordinates and compressed meshes before export. Use opaque materials. Animation tracks and authored cameras are ignored. Sparse accessors and unsupported required extensions are rejected.
+- Bake skins, morph targets and compressed meshes before export. Vertex colours, authored tangents, emission, occlusion, animation tracks and authored cameras are ignored. Sparse accessors and unsupported required extensions are rejected.
 - The limit is 16,384 placements after splitting. Archive size, packet count and GPU geometry budgets still apply. The model may exceed the DXR memory budget even if conversion succeeds.
 
 ## Record a street
@@ -125,7 +128,7 @@ surface 0123456789abcdef 0.22 0.95 0.04
 texture 67aabbcc00112233 256 256 paint.rgba
 ```
 
-Use a filename without spaces for pixel data. The file must contain exactly width × height × 4 bytes in RGBA order with the original colour-space convention. The replacement preserves slot dimensions and participates in opacity-map generation. Colour and texture keys use the original bytes. Slots can be reused during streaming. A mesh override applies to all its non-emissive instances. Each scalar is in [0,1]. An override replaces any previous procedural material profile. The original archive is never modified.
+Use a filename without spaces for pixel data. Imported mask replacements should use alpha values of 0 or 255. The file must contain exactly width × height × 4 bytes in RGBA order with the original colour-space convention. The replacement preserves slot dimensions and participates in opacity-map generation. Colour and texture keys use the original bytes. Slots can be reused during streaming. A mesh override applies to all its non-emissive instances. Each scalar is in [0,1]. An override replaces any previous procedural material profile. The original archive is never modified.
 
 ## Adapter boundary
 
@@ -140,6 +143,8 @@ The public C++20 headers live in `source/includes/renderer/`. They have no Windo
 See `source/helper/materialstudy.hpp` for a complete producer using only the public C++20 headers. It accepts a file and a value-initialized packet and has no GPU or game dependencies.
 
 Allocate one value-initialized `RenderScene::Packet` on the heap per stream. Use `RenderScene::Writer::Begin(epoch, frameIndex)` and populate the returned frame. Supply the camera in a Z-up world with metre units, row-major matrices, column-vector multiplication, translation-free projection and inverse, near and far clip planes, jitter in pixels, sky colours and light parameters. Set a new epoch on a world reset and resend all resources. The budget is fixed for the session.
+
+For a custom PBR material, combine `SurfaceFlags::Pbr` and `SurfaceFlags::PbrMaps` on the instance. Use the low and high 16 bits of `MaterialSlots` for tangent normal and metallic-roughness slots respectively. A normal map needs `GeometryFlags::Tangents` and UVs. Both map types need a nonzero diffuse texture slot. With these surface flags the optional `GeometryFlags::HasColors` stream stores one `PackOctNormal` word per vertex in object space. This stream also works on untextured smooth meshes. Use a matching helper when replaying new materials.
 
 Submit model-space float3 positions, uint32 triangle indices and optional packed half2 UVs through `Mesh`. Use stable IDs and send a full dynamic mesh before any palette-only update. Use `Texture` for one-based RGBA8 texture slots. Add moving instances before static instances with `Place`. Each instance needs its mesh ID and object-to-world 3×4 transform. Add local lights with `Illuminate`. Check every return value. Defer excess uploads and read mesh admission feedback in the packet after submission. `Publish(view, history)` advances the serial numbers. It does not provide synchronization across threads or processes.
 

@@ -1100,6 +1100,25 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
+    const bool pbrMaps = (surface.x & 0xc000u) == 0xc000u;
+    [branch] if (pbrMaps)
+    {
+        const uint baseNormal = instanceMeta.Load(address + 20u);
+        if (baseNormal)
+        {
+            const uint3 codes = surfaceUvs.Load3(baseNormal*4u + primitiveId*12u);
+            const float3 localNormal = UnpackOctUint(codes.x)*(1.0-bary.x-bary.y) +
+                UnpackOctUint(codes.y)*bary.x + UnpackOctUint(codes.z)*bary.y;
+            // Inverse transpose up to scale. Orient the result against the ray,
+            // including mirrored instances, as for the geometric fallback.
+            const float3 a = objectToWorld[0].xyz, b = objectToWorld[1].xyz, c = objectToWorld[2].xyz;
+            const float3 smoothNormal = float3(dot(cross(b,c),localNormal),
+                dot(cross(c,a),localNormal),dot(cross(a,b),localNormal));
+            if (dot(smoothNormal,smoothNormal) > 1e-20)
+                info.worldNormal = normalize(smoothNormal) * (dot(smoothNormal,ray.Direction)>0.0 ? -1.0 : 1.0);
+        }
+    }
+    float2 roughMetal = 1.0;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     info.vehicleOwner = isVehicle ? surface.w : 0u;
     info.specular = 0.04;
@@ -1155,11 +1174,15 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             {
                 const float3 t = normalize(tangent - n * dot(tangent, n));
                 const float3 b = cross(n, t) * sign(dot(cross(n, t), bitangent));
-                info.worldNormal = normalize(n * max(0.35, sqrt(saturate(1.0 - dot(xy, xy)))) + (t * xy.x + b * xy.y) * 0.65);
+                const float nz = sqrt(saturate(1.0 - dot(xy, xy)));
+                info.worldNormal = normalize(n * max(pbrMaps ? 0.0 : 0.35, nz) +
+                    (t * xy.x + b * xy.y) * (pbrMaps ? 1.0 : 0.65));
             }
         }
         float specVariation = 0.0;
-        if (!coarse && specSlot)
+        if (pbrMaps && specSlot)
+            roughMetal = SampleTexturePool(specSlot,uv).gb;
+        else if (!coarse && specSlot)
         {
             const float3 spec = SampleTexturePool(specSlot, uv);
             const uint channel = (meta.w >> 27u) & 3u;
@@ -1309,9 +1332,9 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         const uint3 codes = uint3(meta.w, meta.w >> 8u, meta.w >> 16u) & 255u;
         const float3 values = (float3(codes) - 1.0) / 254.0;
-        if (codes.x) info.roughness = max(0.045, values.x);
+        if (codes.x) info.roughness = max(0.045, values.x * roughMetal.x);
         if (profile >= 1u && profile <= 4u) wetLimit = values.y;
-        else if (codes.y) info.metallic = values.y;
+        else if (codes.y) info.metallic = values.y * roughMetal.y;
         if (codes.z) info.specular = values.z;
     }
     if (profile >= 1u && profile <= 4u)
