@@ -343,6 +343,8 @@ namespace DxrScene
             float lo[3], hi[3];
             unsigned kind;
             bool valid;
+
+            bool operator==(const QueryBox&) const = default;
         };
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         mutable VisibilityGrid staticGrid{};
@@ -1872,10 +1874,10 @@ namespace DxrScene
             previousDynamicCount = shared->DynamicCount;
             ++revision;
             queryBoxes[1].clear();
+            size_t staticBoxes = 0;
             if (!motion)
             {
-                staticGridValid = false;
-                queryBoxes[0].clear();
+                if (disabled & Protocol::PerfDisable::StableVisibility) staticGridValid = false;
                 glassBounds.clear();
                 signs.clear();
                 emitters.clear();
@@ -1997,7 +1999,7 @@ namespace DxrScene
                 const auto& bottom = found->second;
                 if (desc.InstanceMask & 12u)
                 {
-                    auto& box = queryBoxes[i < shared->DynamicCount].emplace_back();
+                    QueryBox box{};
                     box.kind = (desc.InstanceMask & 8u) ? 0u : 1u;
                     float local[2][3];
                     box.valid = bottom.LocalBounds(local);
@@ -2014,6 +2016,25 @@ namespace DxrScene
                         box.lo[a] = lo;
                         box.hi[a] = hi;
                         box.valid &= std::isfinite(lo) && std::isfinite(hi);
+                    }
+                    if (i < shared->DynamicCount)
+                        queryBoxes[1].push_back(box);
+                    else
+                    {
+                        // Only the ordered static bounds and the grid origin
+                        // determine the cached columns. Compare before replacing.
+                        auto& boxes = queryBoxes[0];
+                        if (staticBoxes == boxes.size())
+                        {
+                            boxes.push_back(box);
+                            staticGridValid = false;
+                        }
+                        else if (!staticGridValid || !(boxes[staticBoxes] == box))
+                        {
+                            boxes[staticBoxes] = box;
+                            staticGridValid = false;
+                        }
+                        ++staticBoxes;
                     }
                 }
                 const auto tris = static_cast<uint32_t>(bottom.normals.size());
@@ -2127,6 +2148,11 @@ namespace DxrScene
                         ranges[rangeCount-1].end = placed+1;
                 }
                 ++placed;
+            }
+            if (!motion && staticBoxes < queryBoxes[0].size())
+            {
+                queryBoxes[0].resize(staticBoxes);
+                staticGridValid = false;
             }
             lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
             lastMotionFrame = shared->Frame.FrameIndex;
