@@ -29,7 +29,9 @@ namespace RenderScene
     constexpr uint32_t TextureSide(TextureTier tier) { return 64u << uint32_t(tier); }
     constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, TextureTier tier)
     {
-        constexpr uint32_t counts[TextureTierCount] = { 2816, 1536, 320, 64 };
+        // Preserve MaxTextureSlots == 4736 while giving 4x more 512px Close slots
+        // and 2.6x more 256px Detailed slots for primary-camera texture sharpness.
+        constexpr uint32_t counts[TextureTierCount] = { 2368, 1280, 832, 256 };
         return counts[uint32_t(tier)] * blasBudgetMiB / DefaultBlasBudgetMiB;
     }
     // Slot IDs keep fixed ranges, while the actual GPU allocation scales with the budget.

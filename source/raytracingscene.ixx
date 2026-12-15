@@ -215,8 +215,8 @@ namespace
     constexpr uint16_t ModelCount = 31000;
     constexpr uint64_t CollectionInterval = 0;
     constexpr uint64_t UnusedLifetime = 5000;
-    constexpr float CloseTextureRadiusSquared = 14.0f * 14.0f;
-    constexpr float DetailedTextureRadiusSquared = 30.0f * 30.0f;
+    constexpr float CloseTextureRadiusSquared = 24.0f * 24.0f;
+    constexpr float DetailedTextureRadiusSquared = 55.0f * 55.0f;
     constexpr float DetailedBuildingRadiusSquared = 100.0f * 100.0f;
 
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
@@ -2113,7 +2113,7 @@ namespace
         uint8_t buildingBone = 0;
     };
 
-    enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts };
+    enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts, PedProp };
 
     bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha = false)
     {
@@ -2254,15 +2254,16 @@ namespace
                     const bool emissive = signal || additiveBlend || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
                         EffectNamed(shader, "gta_glass_emissive", true);
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture;
+                    const bool pedPropForward = selection == DrawableMeshes::PedProp && forward;
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
-                    if (forward && !storefront && !opaqueFragment && !emissive && !overlay &&
+                    if (forward && !storefront && !opaqueFragment && !emissive && !overlay && !pedPropForward &&
                         !(MaterialFamily(shader, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
                     {
                         ++skipped;
                         continue;
                     }
-                    result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || (emissive && !reflectiveFixture),
+                    result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || pedPropForward || (emissive && !reflectiveFixture),
                         (bucket == 2 || overlay) && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal, bone });
                 }
             }
@@ -3226,7 +3227,7 @@ namespace
             if (!drawable) continue;
             const auto texture = textures ? LookupInDictionary(Read<uintptr_t>(textures), slot.texture) : 0;
             const auto diffuse = texture ? ResolveGrcTexture(texture) : 0;
-            for (auto& mesh : ReadMeshes(drawable, ped.model, now, stats, false))
+            for (auto& mesh : ReadMeshes(drawable, ped.model, now, stats, false, DrawableMeshes::PedProp, true))
             {
                 if (snapshot.instances.size() >= Protocol::MaxInstances) return;
                 auto& instance = snapshot.instances.emplace_back();
@@ -6448,9 +6449,9 @@ namespace
                 if (diffuseSlot && !mesh.emissive && instance.detailedTexture)
                 {
                     if (allowNormals && mesh.normalTexture)
-                        out.MaterialSlots = PublishTexture(mesh.normalTexture, instance.closeTexture, serial, now, decodeBudget, texBytes);
+                        out.MaterialSlots = PublishTexture(mesh.normalTexture, instance.detailedTexture, serial, now, decodeBudget, texBytes, false, instance.closeTexture);
                     if (mesh.specTexture)
-                        out.MaterialSlots |= PublishTexture(mesh.specTexture, instance.closeTexture, serial, now, decodeBudget, texBytes) << 16;
+                        out.MaterialSlots |= PublishTexture(mesh.specTexture, instance.detailedTexture, serial, now, decodeBudget, texBytes, false, instance.closeTexture) << 16;
                 }
                 if (audit)
                 {
