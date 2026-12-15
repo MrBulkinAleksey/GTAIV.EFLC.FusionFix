@@ -348,9 +348,8 @@ float3 RelativeWorldAt(int2 pixel, out bool valid)
     return UnprojectRelative(float2(pixel) + 0.5, z, valid);
 }
 
-float ReceiverRoughness(int2 pixel, float3 worldNormal, out bool reflective)
+float ReceiverRoughness(float4 spec, float3 worldNormal, out bool reflective)
 {
-    const float4 spec = gbufferSpecular[pixel];
     // Match SSR.fx::SSRSurfaceWeight exactly: SSR_PS multiplies the final reflection (SSR + DXR) by surfaceWeight,
     // which is 0 when min(spec.r, spec.b) == 0, when dry and gloss <= glossCutoff (0.50), or when wet and
     // (worldNormal.z <= 0.75 || gloss <= 0.20). Skipping those pixels avoids tracing rays that are discarded anyway.
@@ -3502,7 +3501,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         normal = -normal;
 
     bool reflective;
-    const float rough = ReceiverRoughness(pixel, normal, reflective);
+    const float4 material = gbufferSpecular[pixel];
+    const float rough = ReceiverRoughness(material, normal, reflective);
 
     if (!reflective)
     {
@@ -3518,17 +3518,22 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Reproject the receiver before thinning. Trace newly uncovered geometry at full rate.
         const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
         const float2 uv = prev.xy / max(prev.w, 0.01) * float2(0.5, -0.5) + 0.5;
-        const int2 tap = int2(floor(uv * float2(renderSize) + previousJitter));
+        const float2 previousPixel = uv * float2(renderSize) + previousJitter;
+        const int2 tap = int2(floor(previousPixel));
         bool stable = false;
         float variance = 1.0;
-        const float speed = length(uv * float2(renderSize) + previousJitter - float2(pixel) - 0.5);
+        const float speed = length(previousPixel - float2(pixel) - 0.5);
+        // Keep geometry for moving emitters, but skip colour history when
+        // motion, gloss or a newly active tile already requires a fresh ray.
+        bool needsVariance = rough >= 0.10 && speed <= 8.0;
+        if (flags & FlagTiles) needsVariance = needsVariance && (workList[AgeAddress(id.xy >> 3u)] & 255u) >= 3u;
         if ((flags & FlagHistoryValid) && prev.w > 0.01 && all(tap >= 0) && all(tap < int2(renderSize)))
         {
             const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
             const bool sameSurface = abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
             followEmitter = sameSurface && old.w <= TransientEmission;
-            stable = sameSurface && !followEmitter;
-            if (stable)
+            stable = sameSurface && !followEmitter && needsVariance;
+            [branch] if (stable)
             {
                 const int2 side = min(tap + int2(1,0), int2(renderSize) - 1);
                 const float4 a = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
@@ -3537,11 +3542,9 @@ void GatherReflection(uint3 id, out ReflectionJob job)
                 if (a.a > 0.08 && a.a < 0.9) stable = false;
             }
         }
-        if ((flags & FlagTiles) && (workList[AgeAddress(id.xy >> 3u)] & 255u) < 3u) stable = false;
         const float strength = max(budgetPressure, (flags & FlagAdaptive) ? 0.5 : 0.0);
-        const float4 material = gbufferSpecular[pixel];
         const float contribution = min(material.r, material.b) * (1.0 - rough);
-        const bool urgent = !stable || rough < 0.10 || speed > 8.0 || variance > 0.45;
+        const bool urgent = !stable || variance > 0.45;
         if (urgent)
         {
             if (followEmitter || (flags & FlagAdaptive)) skip = 0;
@@ -3558,15 +3561,21 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             // within this wave without increasing the number chosen by the coarse policy.
             const bool eligible = !urgent && !IsAnchor(id.xy);
             const uint budget = WaveActiveCountBits(eligible && skip == 0);
-            const float need = max(variance * 2.0, max(speed * 0.1, contribution));
-            const bool important = eligible && need > 0.3;
-            const uint high = WaveActiveCountBits(important);
-            const uint low = WaveActiveCountBits(eligible && !important);
-            const uint highRank = WavePrefixCountBits(important);
-            const uint lowRank = WavePrefixCountBits(eligible && !important);
-            const uint rank = important ? (highRank + frame) % max(high,1u) :
-                high + (lowRank + frame) % max(low,1u);
-            if (eligible) skip = rank < budget ? 0 : (skip == 0 ? 2 : skip);
+            const uint candidates = WaveActiveCountBits(eligible);
+            // An empty or full budget leaves the original mask unchanged.
+            if (budget && budget < candidates)
+            {
+                const float need = max(variance * 2.0, max(speed * 0.1, contribution));
+                const bool important = eligible && need > 0.3;
+                const uint high = WaveActiveCountBits(important);
+                const uint low = candidates - high;
+                const uint highRank = WavePrefixCountBits(important);
+                const uint lowRank = WavePrefixCountBits(eligible && !important);
+                const uint groupSize = important ? high : low;
+                const uint rank = (important ? 0u : high) +
+                    ((important ? highRank : lowRank) + frame) % max(groupSize,1u);
+                if (eligible) skip = rank < budget ? 0 : (skip == 0 ? 2 : skip);
+            }
         }
         // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
         if (skip == 4 && ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u)) skip = 0;
@@ -3952,7 +3961,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     const int2 pixel = int2(id.xy);
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     bool reflective;
-    const float rough = ReceiverRoughness(pixel, n, reflective);
+    const float rough = ReceiverRoughness(gbufferSpecular[pixel], n, reflective);
     if (!reflective) return;
 
     if (stride == 1)
