@@ -1330,8 +1330,11 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     }
     else if (stamp.w & 2048u)
     {
-        info.specular = clamp(info.specular, 0.045, 0.09);
-        info.roughness = clamp(info.roughness * 0.65, 0.16, 0.44);
+        if (!info.customPbr)
+        {
+            info.specular = clamp(info.specular, 0.06, 0.14);
+            info.roughness = clamp(info.roughness * 0.45, 0.04, 0.24);
+        }
     }
     else if (stamp.w & 512u)
     {

@@ -698,7 +698,14 @@ namespace DxrReflections
                 {
                     cb.flags &= ~(F::Profile | F::HistoryValid);
                     if (frame->Fx.Debug == Protocol::SceneView || rasterView) cb.flags |= frame->Flags & F::Emissive;
-                    if (rasterView && frame->Fx.Debug >= 21u) cb.flags |= frame->Flags & F::Fog;
+                    if (rasterView && frame->Fx.Debug >= 21u)
+                    {
+                        cb.flags |= frame->Flags & F::Fog;
+                        // Independent DX12 camera always renders volumetric fog whenever
+                        // the scene supplies non-zero fog density (no RAGE fog fallback).
+                        if (cameraRays && (frame->FogDensity > 0.f || frame->FogLightDensity > 0.f))
+                            cb.flags |= F::Fog;
+                    }
                 }
                 // Keep individual optional passes independent on low-memory devices.
                 auto prepare = [&](uint32_t flag, auto create)
