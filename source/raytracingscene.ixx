@@ -6105,7 +6105,8 @@ namespace
         const auto view = currentFrame.Fx.Debug;
         shared.RecordFrames = view >= Protocol::RasterView ? recordFrames.load() : 0u;
         const bool raster = view >= Protocol::RasterView &&
-            (shared.RecordFrames || !Protocol::IndependentCamera(view,currentRasterOptions));
+            (shared.RecordFrames || !Protocol::IndependentCamera(view,currentRasterOptions) ||
+             (view == 21u && (currentRasterOptions & Protocol::RasterExperiment::RasterPrimary)));
         // A recording needs a fresh resource stream, including unchanged textures.
         constexpr uint32_t captureEpoch = 0x40000000u;
         const uint32_t epoch = (snapshot ? snapshot->sceneEpoch : 0) |

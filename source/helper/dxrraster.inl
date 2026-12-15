@@ -255,7 +255,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     r.budgetSum = 0;
 }
 
-bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, LogFunction log)
+bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, bool rasterPrimary, LogFunction log)
 {
     auto& r = raster;
     if (r.failed) return false;
@@ -353,7 +353,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
                 log("DX12 split bounce unavailable, keeping unified pass: %s",ex.what());
             }
         }
-        if (!cameraRays && !r.visibility)
+        if ((!cameraRays || rasterPrimary) && !r.visibility)
         {
             CreateRasterVisibility(log);
             log("DX12 raster visibility and depth %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*20/1048576.0);
@@ -383,9 +383,10 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
                 {
                     r.reportMode = v[9];
                     r.reportReduced = r.canReduce;
+                    const bool rayPrimary = sample.cameraRays && !(sample.giMode & 65536u);
                     log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u, match %.1f%%, reduce %u",
-                        v[9],sample.cameraRays ? 0u : v[0]+v[10],sample.cameraRays ? 0u : v[8],
-                        v[1],v[2],v[3],v[4],v[5],v[6],v[7],sample.cameraRays ? 0u : v[11],
+                        v[9],rayPrimary ? 0u : v[0]+v[10],rayPrimary ? 0u : v[8],
+                        v[1],v[2],v[3],v[4],v[5],v[6],v[7],rayPrimary ? 0u : v[11],
                         v[9] == 16u ? 0u : v[12],v[9] == 16u ? 0u : v[13],
                         reference ? 100.0*v[1]/reference : 0.0,UINT(r.canReduce));
                     if (v[9] >= 21u)
@@ -410,11 +411,12 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
         Check(r.upload->Map(0,&none,&data),"raster packet map");
         auto* bytes = static_cast<uint8_t*>(data)+PacketStride*slot;
         std::memset(bytes,0,64);
-        r.count = cameraRays ? 0u : scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15);
+        const bool useRasterPackets = !cameraRays || rasterPrimary;
+        r.count = useRasterPackets ? scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15) : 0u;
         std::memcpy(bytes+32,&r.count,4);
         std::memcpy(bytes+36,&mode,4);
         r.upload->Unmap(0,nullptr);
-        return cameraRays ? scene.PlacedInstances() != 0 : r.count != 0;
+        return useRasterPackets ? r.count != 0 : scene.PlacedInstances() != 0;
     }
     catch (const std::exception& ex)
     {

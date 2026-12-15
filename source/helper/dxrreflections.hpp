@@ -387,12 +387,15 @@ namespace DxrReflections
                 bool sceneView = false;
                 const bool rasterView = frame->Fx.Debug >= Protocol::RasterView;
                 const bool cameraRays = independent && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u);
+                const bool rasterPrimary = cameraRays && frame->Fx.Debug == 21u &&
+                    (scene.RasterDisabled() & Protocol::RasterExperiment::RasterPrimary) &&
+                    (frame->SceneEpoch & Protocol::RasterEpoch);
                 if (frame->Fx.Debug >= Protocol::SceneView && !sceneViewFailed)
                 {
                     try
                     {
                         if (rasterView ? frame->NearClip > 0 && frame->FarClip > frame->NearClip &&
-                            PrepareRaster(scene,frame->Fx.Debug,cameraRays,log) :
+                            PrepareRaster(scene,frame->Fx.Debug,cameraRays,rasterPrimary,log) :
                             Pipeline(psoScene, log, "TraceScene", DxrTraceSceneShader))
                         {
                             if (!nativeOutput && !litComposite)
@@ -1121,6 +1124,7 @@ namespace DxrReflections
                     if (worldCache) cb.giMode |= 1024u;
                     if (cameraRays && (options & Protocol::RasterExperiment::FastDiffuse)) cb.giMode |= 8192u;
                     if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::DemodFilter)) cb.giMode |= 16384u;
+                    if (rasterPrimary) cb.giMode |= 65536u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
                     if (cameraRays && singleStep && !(cb.giMode & 256u))

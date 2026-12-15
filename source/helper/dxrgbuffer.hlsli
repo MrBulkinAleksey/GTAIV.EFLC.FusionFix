@@ -122,7 +122,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // the same acceleration structure and alpha rules as TraceScene.
     bool solid;
     uint face = 0u;
-    [branch] if ((giMode & 64u) && (parity == 21u || parity == 22u))
+    [branch] if ((giMode & 64u) && !(giMode & 65536u) && (parity == 21u || parity == 22u))
     {
         SurfaceHit primary;
         float3x4 transform;
@@ -138,7 +138,18 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         }
     }
     else
+    {
         solid = RasterHit(rasterVisibility[p],ray,hit);
+        if (solid && (giMode & 65536u) && (giMode & 512u) && !hit.dynamic && !hit.vehicleOwner && !hit.foliage &&
+            !hit.customPbr && !hit.ticker && !hit.emissionChanged && !(hit.family & 2048u) &&
+            hit.roughness >= 0.45 && hit.metallic <= 0.05 && hit.specular <= 0.08)
+        {
+            uint4 raw = rasterVisibility[p];
+            uint id = raw.x & 65535u;
+            if (id && id <= 16384u && raw.y < 262143u)
+                face = ((raw.y + 1u) << 14u) | (id - 1u);
+        }
+    }
     bool water = covered && !solid;
     bool valid = false;
     float reference = 0.0;
