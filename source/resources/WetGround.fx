@@ -88,6 +88,12 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     o.specular = tex2D(SpecularTex, uv);
 
     float raw = tex2D(DepthTex, uv).r;
+    float z = pow(abs(fFarDivNear), raw) * fNearPlane;
+    float3 v = float3((vpos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
+    // Evaluate derivatives before the divergent material and sky exits.
+    // Camera-relative coordinates retain precision on distant streets.
+    float3 tangentX = ddx(v * z), tangentY = ddy(v * z);
+    float3 face = cross(tangentX, tangentY);
     [branch]
     if (raw <= 0.0 || raw >= 0.99999)
         return o; // sky
@@ -134,16 +140,19 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
         return o;
     }
 
-    float z = pow(abs(fFarDivNear), raw) * fNearPlane;
-    float3 v = float3((vpos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
+
     float3 dir = float3(dot(v, vec4WorldX.xyz), dot(v, vec4WorldY.xyz), dot(v, vec4WorldZ.xyz));
     float3 P = float3(vec4WorldX.w, vec4WorldY.w, vec4WorldZ.w) + dir * z;
     float distance = length(dir * z);
 
-    // Ground faces up; walls keep a third of the darkening and no sheen or puddles. Puddles fade out
-    // from about 3 degrees of slope to 6.
+    // Texture relief must not punch holes in a pool. Use the actual slope
+    // except at silhouettes and degenerate quads. Reject undersides.
+    float area2 = dot(face, face);
+    float up = saturate(abs(dot(face, vec4WorldZ.xyz)) * rsqrt(max(area2, 1e-20)));
+    float depthGap = max(abs(tangentX.z), abs(tangentY.z)) / max(z, 0.01);
+    float slope = area2 > 1e-20 && depthGap < 0.08 ? up : N.z;
     float ground = smoothstep(0.7, 0.95, N.z);
-    float flat = smoothstep(0.9945, 0.9986, N.z);
+    float flat = smoothstep(0.988, 0.9986, slope) * smoothstep(0.65, 0.88, N.z);
 
     // Two octaves of the map, the second breaking up the first's edges.
     float n = tex2D(NoiseTex, P.xy * vec4Shape.x).r * 0.8 + tex2D(NoiseTex, P.xy * vec4Shape.x * 3.7 + 0.31).r * 0.2;

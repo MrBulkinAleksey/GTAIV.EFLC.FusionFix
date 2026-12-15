@@ -260,8 +260,10 @@ namespace DxrReflections
                 {
                     const auto start = GetTickCount64();
                     CreateReflectionTargets(texWidth, texHeight);
+                    try { mirrorLayer = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R32_UINT); }
+                    catch (const std::exception& ex) { log("DXR sharp layer unavailable: %s", ex.what()); }
                     log("DXR reflection buffers MiB (estimated): guide/motion/history %.1f, radiance cache %.1f",
-                        double(texWidth) * texHeight * 48 / 1048576.0, double(RadianceWidth) * RadianceHeight * 4 / 1048576.0);
+                        double(texWidth) * texHeight * (mirrorLayer ? 52 : 48) / 1048576.0, double(RadianceWidth) * RadianceHeight * 4 / 1048576.0);
                     log("DXR reflection targets %ux%u allocated in %llu ms", texWidth, texHeight, GetTickCount64() - start);
                 }
 
@@ -758,6 +760,8 @@ namespace DxrReflections
 
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
+                const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u, 0u, 0u, 0u };
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
                 // Lit camera rays use ordinary emission. Keep reflection
@@ -1033,13 +1037,14 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 17;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 27;
+        static constexpr UINT UavCount = 28;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 11;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
-        static constexpr UINT64 EffectsOffset = RippleOffset + sizeof(Ripples::Data);
+        static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);
+        static constexpr UINT64 EffectsOffset = OptionsOffset + 256;
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);
@@ -1195,6 +1200,7 @@ namespace DxrReflections
         uint32_t timingSamples = 0;
 
         ComPtr<ID3D12Resource> reflectionGuide, reflectionMotion, lightingDelta, litComposite;
+        ComPtr<ID3D12Resource> mirrorLayer;
         ComPtr<ID3D12Resource> historyA, historyB, geometryA, geometryB;
         ComPtr<ID3D12Resource> radianceCache;
 
@@ -1613,6 +1619,7 @@ namespace DxrReflections
             unavailable = 0;
             glassHitDistance.Reset();
             previousGlass=false;
+            mirrorLayer.Reset();
             historyA.Reset();
             historyB.Reset();
             geometryA.Reset();
@@ -1743,6 +1750,7 @@ namespace DxrReflections
             makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 27, mirrorLayer.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 26, glassHitDistance.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 7, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 8, reflectionMotion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

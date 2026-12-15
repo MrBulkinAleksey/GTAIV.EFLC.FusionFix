@@ -202,6 +202,7 @@ RWTexture2D<float4> reflectionGeometryA : register(u4);
 RWTexture2D<float4> reflectionGeometryB : register(u5);
 RWTexture2D<uint> radianceCache : register(u6);
 RWTexture2D<float4> outputGlassReflection : register(u7);
+RWTexture2D<uint> mirrorLayer : register(u27);
 RWTexture2D<float> glassHitDistance : register(u26);
 // xyz is previous minus current hit position. Negative w marks an untraced checker/2x2/4x4 pixel.
 RWTexture2D<float4> reflectionMotion : register(u8);
@@ -1340,6 +1341,7 @@ struct VehiclePane
     float t;
     float3 normal;
     float weight;
+    float4 motion;
 };
 
 float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane)
@@ -1381,6 +1383,16 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
         {
             pane.t = q.CandidateTriangleRayT();
             pane.normal = normal;
+            pane.motion = 0;
+            uint2 stamp = instanceMeta.Load2(address + 80u);
+            if (stamp.x == frame && stamp.y)
+            {
+                float3 world = ray.Origin + pane.t * ray.Direction;
+                float4 local = float4(mul(q.CandidateWorldToObject3x4(), float4(world,1)),1);
+                float3 prev = float3(dot(asfloat(instanceMeta.Load4(address+32u)),local),
+                    dot(asfloat(instanceMeta.Load4(address+48u)),local), dot(asfloat(instanceMeta.Load4(address+64u)),local));
+                if (length(prev-world) < 8.0) pane.motion = float4(prev-world,1);
+            }
             pane.weight = coverage * (2.0 * fresnel / (1.0 + fresnel));
         }
         through *= lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
@@ -1657,6 +1669,7 @@ cbuffer NeeGuides : register(b1)
     float4 rippleSources[32];
     float4 ripplePower[8];
     uint4 rippleCells[256];
+    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, reserved
 };
 
 // Convert the area density to solid angle for every proposal covering this
@@ -2593,6 +2606,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
     if (!RemapTile(id)) return;
     if (any(id.xy >= renderSize)) return;
     reflectionMotion[id.xy] = 0.0;
+    if (passOptions.x) mirrorLayer[id.xy] = 0;
     const bool ssr = IsSsrSkipped(id.xy);
     if ((flags & FlagProfile) && !(flags & FlagTiles))
     {
@@ -2717,6 +2731,11 @@ void Trace(uint3 id : SV_DispatchThreadID)
             dot(normal, UnpackOctNormal(old.xy)) > 0.94;
         if (followEmitter) skip = 0;
     }
+    // Use one deterministic centre sample on nearby mirror lobes. Retain
+    // the adaptive checkerboard when the frame is already over budget.
+    const bool paint = dist < 35.0 && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
+    const bool mirror = rough <= 0.055 || (paint && rough < 0.2);
+    if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
     if (skip != 0)
     {
         reflectionMotion[id.xy] = float4(0, 0, 0, -float(skip));
@@ -2725,9 +2744,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    const float3 shading = ReflectionNormal(pixel, normal);
+    const float3 shading = mirror ? normal : ReflectionNormal(pixel, normal);
     float3 reflDir = reflect(forward, shading);
-    if ((flags & FlagRoughRays) && rough > 0.06)
+    if (!mirror && (flags & FlagRoughRays) && rough > 0.06)
     {
         uint state = Hash(id.x + id.y * renderSize.x + frame * 0x9e3779b9u);
         const float angle = Random(state) * 6.2831853;
@@ -2840,6 +2859,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
                 (dynamicEmission == 1u && hit.vehicleOwner != 0u);
             reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
         }
+        float3 sharp = solid && hit.ticker ? radiance : 0.0;
         float3 foregroundFlash = 0.0;
         if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {
@@ -2854,6 +2874,7 @@ void Trace(uint3 id : SV_DispatchThreadID)
                 if (!dynamicEmission) reflectionMotion[id.xy] = 0.0;
             }
             const float3 combined = CompositeEmission(radiance, emission, dynamicEmission, confidence);
+            sharp = sharp * emission.a + max(0.0, combined - radiance * emission.a);
             if (dynamicEmission == SirenTag && emissionDistance < hitDist)
             {
                 // Glass behind a flash still tints the background. Only
@@ -2863,24 +2884,35 @@ void Trace(uint3 id : SV_DispatchThreadID)
             }
             else radiance = combined;
         }
-        const bool paint = dist < 35.0 && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
         if ((hitDist > 0.0 || paint) && (!debugView || debugView == 6u))
         {
             VehiclePane pane;
             float3 through = TracePanes(ray, hitDist > 0.0 ? hitDist : min(ray.TMax, 5.0), 8u, paint, pane);
+            sharp *= through;
             if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
             {
                 if (hitDist < 0.0) radiance = SkyRadiance(ray.Direction);
                 const float weight = pane.weight * (1.0 - smoothstep(3.0, 5.0, pane.t));
                 const float3 reflected = VehiclePaneRadiance(ray, pane, eye);
                 radiance = radiance * through + reflected * weight;
-                if (!dynamicEmission && weight > 0.1)
-                    reflectionMotion[id.xy] = 0.0;
+                sharp += reflected * weight;
+                if (hitDist < 0.0 || weight > 0.5)
+                {
+                    if (!dynamicEmission) reflectionMotion[id.xy] = pane.motion;
+                    hitDist = pane.t;
+                }
                 movingHit = true;
-                if (hitDist < 0.0 || weight > 0.5) hitDist = pane.t;
             }
             else radiance *= through;
             radiance += foregroundFlash;
+        }
+        // Keep the deterministic lobe separate from stochastic lighting.
+        // Reconstruct checker holes per layer, then filter only the residual.
+        if (passOptions.x && mirror && hitDist > 0.0 && !debugView && any(sharp > 0.0))
+        {
+            uint3 packed = uint3(round(PackCacheHdr(min(sharp, max(radiance,0.0))) * 1023.0));
+            mirrorLayer[id.xy] = packed.x | (packed.y << 10) | (packed.z << 20);
+            radiance = max(0.0, radiance - UnpackCacheHdr(float3(packed) / 1023.0));
         }
         // Pass lens radiance or a source tag through the motion UAV. History
         // stays in scene units so the same colour/depth tests run in view 6.
@@ -2895,6 +2927,14 @@ void Trace(uint3 id : SV_DispatchThreadID)
     reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, PackGuideRoughness(rough, movingHit, dynamicEmission != 0u));
 }
 
+float3 SharpRadiance(uint2 coord)
+{
+    if (!passOptions.x) return 0.0;
+    uint word = mirrorLayer[coord];
+    uint3 rgb = uint3(word, word >> 10u, word >> 20u) & 1023u;
+    return UnpackCacheHdr(float3(rgb) / 1023.0);
+}
+
 void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
 {
     bool valid;
@@ -2904,7 +2944,7 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
     if (viewDepth <= 0.01 || viewDepth > 65000.0) return;
     const float tolerance = max(0.08, 0.02 * viewDepth);
 
-    float3 sum = 0.0;
+    float3 sum = 0.0, sharpSum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0;
     float2 normal = 0.0;
     bool dynamicTap = false, transientTap = false;
@@ -2925,12 +2965,18 @@ void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
             dynamicTap = dynamicTap || guide.w < 0.0;
             transientTap = transientTap || guide.w < -1.0;
             sum += value.rgb;
+            if (rough < 0.2) sharpSum += SharpRadiance(tap);
             hitSum += guide.z;
             hitWeight += 1.0;
         }
     }
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
+    if (passOptions.x && hit && any(sharpSum > 0.0))
+    {
+        uint3 packed = uint3(round(PackCacheHdr(sharpSum / hitWeight) * 1023.0));
+        mirrorLayer[texel] = packed.x | (packed.y << 10) | (packed.z << 20);
+    }
     outputReflection[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
     reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0,
         PackGuideRoughness(rough, dynamicTap, hit && transientTap));
@@ -2990,7 +3036,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         {
             dynamicTap = dynamicTap || guide.w < 0.0;
             transientTap = transientTap || guide.w < -1.0;
-            sum += value.rgb * weight;
+            sum += (value.rgb + SharpRadiance(tap)) * weight;
             hitSum += guide.z * weight;
             hitWeight += weight;
         }
@@ -3291,6 +3337,21 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     if (centre.a <= 0.08)
     {
+        // The distant sky has angular motion only. Camera translation
+        // must not drag it across a smooth receiver.
+        if (enhanced && (flags & FlagHistoryValid) && tileGuide[centreIndex].z < 0.0)
+        {
+            bool skyValid;
+            float3 relative = RelativeWorldAt(int2(coord), skyValid);
+            float4 clip = mul(relativeWorldToPreviousClip, float4(relative, 0.0));
+            if (skyValid && clip.w > 0.01)
+            {
+                float2 oldUv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
+                float2 nowUv = (float2(coord) + 0.5 - jitter) / float2(renderSize);
+                if (all(oldUv >= 0.0) && all(oldUv <= 1.0))
+                    reflectionMotion[coord] = float4(oldUv - nowUv, 0.0, saturate(1.0 - 4.0 * GuideRoughness(tileGuide[centreIndex].w)));
+            }
+        }
         // Negative alpha encodes a traced sky miss at depthC (distinct from 0 = untraced/disoccluded).
         outputReflection[coord] = float4(0.0, 0.0, 0.0, -depthC);
         return;
@@ -3368,7 +3429,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Bound each sample before the game reprojects it. Ordinary surfaces
     // retain the SSR ceiling. Native stop lamps can exceed 20 in this buffer.
     const float ceiling = overlay && displacement.w == 0.0 ? clamp(displacement.y, 8.0, 32.0) : 8.0;
-    outputReflection[coord] = float4(min(sum / weight, ceiling), depthC);
+    outputReflection[coord] = float4(min(sum / weight + SharpRadiance(coord), ceiling), depthC);
 }
 
 // Half-resolution incident diffuse radiance and fractional occlusion of the already shaded HDR input.

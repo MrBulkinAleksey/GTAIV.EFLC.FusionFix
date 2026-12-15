@@ -562,7 +562,7 @@ public:
     float fWetPuddleReflection = 1.0f;
     float fWetFilmReflection = 1.0f;
     float fWetPuddleSpecular = 0.09f;
-    float fWetPuddleRoughness = 0.10f;
+    float fWetPuddleRoughness = 0.04f;
     float fWetGroundPuddles = 0.35f;
     float fWetGroundPuddleSize = 24.0f;
     float fWetGroundRipples = 1.0f;
@@ -2263,7 +2263,7 @@ public:
             IniFloat("WEATHER", "WetPuddleReflection", &PostFxResource::fWetPuddleReflection, 1.0f, 0.0f, 2.0f),
             IniFloat("WEATHER", "WetFilmReflection", &PostFxResource::fWetFilmReflection, 1.0f, 0.0f, 2.0f),
             IniFloat("WEATHER", "WetPuddleSpecular", &PostFxResource::fWetPuddleSpecular, 0.09f, 0.0f, 1.0f),
-            IniFloat("WEATHER", "WetPuddleRoughness", &PostFxResource::fWetPuddleRoughness, 0.10f, 0.0f, 1.0f),
+            IniFloat("WEATHER", "WetPuddleRoughness", &PostFxResource::fWetPuddleRoughness, 0.04f, 0.0f, 1.0f),
             IniFloat("WEATHER", "WetGroundPuddles", &PostFxResource::fWetGroundPuddles, 0.35f, 0.0f, 1.0f),
             IniFloat("WEATHER", "WetGroundPuddleSize", &PostFxResource::fWetGroundPuddleSize, 24.0f, 2.0f, 500.0f),
             IniFloat("WEATHER", "WetGroundRipples", &PostFxResource::fWetGroundRipples, 1.0f, 0.0f, 3.0f),
