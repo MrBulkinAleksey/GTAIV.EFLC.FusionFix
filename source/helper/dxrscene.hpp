@@ -202,10 +202,10 @@ namespace DxrScene
             for (uint32_t i = 0; i < placedInstances; ++i)
             {
                 if (!(previousDescs[i].InstanceMask & 1u)) continue;
-                const auto it = bottoms.find(rasterIds[i]);
+                const auto it = bottoms.find(rasterIds[i].id);
                 if (it == bottoms.end()) continue;
                 const auto& mesh = it->second;
-                const bool moving = mesh.dynamic || i < previousDynamicCount;
+                const bool moving = mesh.dynamic || rasterIds[i].moving;
                 if (staticOnly && moving) continue;
                 RasterPacket p{};
                 p.instance = i;
@@ -375,6 +375,7 @@ namespace DxrScene
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
+        void ConfirmReducedRaster() const { shared->RasterSerial = shared->FrameSerial; }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
         const Protocol::FrameData* Frame() const
         {
@@ -890,7 +891,8 @@ namespace DxrScene
         }
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
-        std::vector<uint64_t> rasterIds;
+        struct RasterInstance { uint64_t id; bool moving; };
+        std::vector<RasterInstance> rasterIds;
         uint32_t lastMotionFrame = 0;
 
         static void Check(HRESULT hr, const char* message)
@@ -1313,7 +1315,8 @@ namespace DxrScene
             const auto bindBytes = indexBytes + vertexBytes + uint64_t(mesh.Vertices)*8;
             const auto posedBytes = vertexBytes + uint64_t(mesh.Indices / 3)*4;
             const auto bytes = allocationBytes(sizes.ResultDataMaxSizeInBytes) +
-                (dynamic ? allocationBytes(posedBytes) + allocationBytes(bindBytes) : 0u);
+                (dynamic ? allocationBytes(posedBytes) + allocationBytes(bindBytes) :
+                 (shared->Frame.SceneEpoch & Protocol::RasterEpoch) ? vertexBytes + indexBytes : 0u);
             const uint32_t worldBudget = (blasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
             const uint64_t limit = storefront ? Protocol::StorefrontBlasBudgetBytes : worldBudget;
             const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
@@ -2469,7 +2472,7 @@ namespace DxrScene
                     else
                         ranges[rangeCount-1].end = placed+1;
                 }
-                if (!rasterIds.empty()) rasterIds[placed] = instance.Id;
+                if (!rasterIds.empty()) rasterIds[placed] = {instance.Id, i < dynamic};
                 ++placed;
             }
             if (!reuseStatic)

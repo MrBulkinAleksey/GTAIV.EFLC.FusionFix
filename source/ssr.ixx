@@ -191,7 +191,7 @@ export void RenderScreenSpaceReflections()
     const bool ssrOn = R.SSREnabled();
     const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RTReflectionTex &&
                       R.RTReflectionTex->mD3DTexture && FrameHistory::CanReproject(R.nRTReflectionFrame);
-    if (!ssrOn && !rtOn)
+    if (R.ReducedRasterActive() || (!ssrOn && !rtOn))
     {
         SSRTrace::Line("ssr: left, off in the menu");
         clearSSR();

@@ -375,7 +375,8 @@ namespace DxrReflections
                 {
                     try
                     {
-                        if (rasterView ? PrepareRaster(scene,frame->Fx.Debug,log) :
+                        if (rasterView ? frame->NearClip > 0 && frame->FarClip > frame->NearClip &&
+                            PrepareRaster(scene,frame->Fx.Debug,log) :
                             Pipeline(psoScene, log, "TraceScene", DxrTraceSceneShader))
                         {
                             if (!nativeOutput && !litComposite)

@@ -346,8 +346,8 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_0 -E CullScene -O3 -WX -Vn DxrCullSceneShader -Fh \"../build/dxr_CullScene.h\" \"../source/helper/dxrraster.hlsl\"",
       "\"%DXC%\" -nologo -T vs_6_0 -E RasterVS -O3 -WX -Vn DxrRasterVSShader -Fh \"../build/dxr_RasterVS.h\" \"../source/helper/dxrraster.hlsl\"",
       "\"%DXC%\" -nologo -T ps_6_0 -E RasterPS -O3 -WX -Vn DxrRasterPSShader -Fh \"../build/dxr_RasterPS.h\" \"../source/helper/dxrraster.hlsl\"",
-      "\"%DXC%\" -nologo -T cs_6_5 -E ResolveVisibility -O3 -WX -Vn DxrResolveVisibilityShader -Fh \"../build/dxr_ResolveVisibility.h\" \"../source/helper/dxrreflections.hlsl\"",
-      "\"%DXC%\" -nologo -T cs_6_5 -E ShadeRaster -O3 -WX -Vn DxrShadeRasterShader -Fh \"../build/dxr_ShadeRaster.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E ResolveVisibility -D DXR_RASTER=1 -O3 -WX -Vn DxrResolveVisibilityShader -Fh \"../build/dxr_ResolveVisibility.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E ShadeRaster -D DXR_RASTER=1 -O3 -WX -Vn DxrShadeRasterShader -Fh \"../build/dxr_ShadeRaster.h\" \"../source/helper/dxrreflections.hlsl\"",
    }
 
    local gamedir = envdir("GTAIV_DIR")

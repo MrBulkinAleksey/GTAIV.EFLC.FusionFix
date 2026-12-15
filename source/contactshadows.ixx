@@ -138,6 +138,12 @@ export void RenderContactShadows()
     const bool accumWasValid = FrameHistory::CanReproject(R.nContactAccumFrame);
     R.nContactAccumFrame = 0;
 
+    if (R.ReducedRasterActive())
+    {
+        R.LocalContactShadowConsts[6] = 0.0f;
+        return;
+    }
+
     // For the light shaders, whatever becomes of the sun's pass below.
     {
         rage::grcViewport* camera = rage::GetCurrentViewport();

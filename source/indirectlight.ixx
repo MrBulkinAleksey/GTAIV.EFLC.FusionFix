@@ -128,7 +128,7 @@ export void RenderIndirectLight()
     rage::grcViewport* vp = rage::GetCurrentViewport();
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
-    if (!R.SSGIEnabled() || R.fGIIntensity <= 0.0f || !pDevice || !vp || !effect || !h.techSSGI || !h.techSSRTemporal ||
+    if (R.ReducedRasterActive() || !R.SSGIEnabled() || R.fGIIntensity <= 0.0f || !pDevice || !vp || !effect || !h.techSSGI || !h.techSSRTemporal ||
         !R.mDepthRT || !R.SSRHistoryTex || !R.GIRawSurf || !R.GIDenoisedSurf || !R.GIAccumSurf[0] || !R.GIAccumSurf[1])
     {
         R.nGIAccumFrame = 0;

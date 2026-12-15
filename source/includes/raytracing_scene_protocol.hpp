@@ -7,10 +7,11 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 36;
+    constexpr uint32_t Version = 37;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
-    constexpr uint32_t LastSceneView = 23;
+    constexpr uint32_t ReducedRasterView = 23;
+    constexpr uint32_t LastSceneView = ReducedRasterView;
     constexpr uint32_t RasterEpoch = 0x80000000u;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
@@ -446,6 +447,7 @@ namespace RayTracingSceneProtocol
         Instance Instances[MaxInstances];
         uint8_t GeometryData[GeometryCapacity];
         uint8_t TextureData[TextureCapacity];
+        uint32_t RasterSerial; // last successfully submitted reduced raster frame
         uint32_t LocalShadowSerial; // last packet with a recorded local lighting pass
     };
     static_assert(sizeof(Geometry) == 24);

@@ -2531,6 +2531,8 @@ namespace
                     }
                 }
             }
+            if (evaluated && sceneView == RayTracingSceneProtocol::ReducedRasterView && rayTracingScene)
+                rayTracingScene->ConfirmReducedRaster();
             shared.Progress = dxrStartup != DxrStartup::Ready && shared.DXRAvailable
                 ? Protocol::EvaluateStage::FinishWithoutScene : Protocol::EvaluateStage::Finish;
             const auto end = GetTickCount64();

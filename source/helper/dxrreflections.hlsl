@@ -7687,4 +7687,6 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     litComposite[id.xy] = float4(lerp(lit * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
 }
 
+#ifdef DXR_RASTER
 #include "dxrgbuffer.hlsli"
+#endif

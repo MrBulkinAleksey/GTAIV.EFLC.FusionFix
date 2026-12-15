@@ -6566,6 +6566,14 @@ namespace
                     if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
                         activeRadius.store(sceneRadius);
                 };
+                Upscaler::ReducedRasterReady = [](uint32_t frame) -> bool
+                {
+                    const auto* packet = link.shared;
+                    return packet && helperReady.load() && reflectionsEnabled.load() &&
+                        packet->Result == Protocol::Status::Ready && packet->FrameSerial &&
+                        packet->RasterSerial == packet->FrameSerial && packet->Frame.Fx.Debug == Protocol::ReducedRasterView &&
+                        packet->Frame.FrameIndex + 1u == frame;
+                };
                 Upscaler::IsRayTracingReady = []() -> bool
                 {
                     return reflectionsEnabled.load() && helperReady.load();

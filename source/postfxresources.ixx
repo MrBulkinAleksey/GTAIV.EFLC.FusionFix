@@ -334,6 +334,13 @@ public:
     uint32_t waterGuideFrame = 0;
     float waterGuideCamera[16]{};
     uint32_t waterGuideCaptures = 0, waterGuideFailures = 0;
+    static bool ReducedRasterActive()
+    {
+        return Upscaler::RayReflectionView.load() == RayTracingSceneProtocol::ReducedRasterView &&
+            Upscaler::ReducedRasterReady && !FrameHistory::IsCameraCut() &&
+            Upscaler::ReducedRasterReady(FrameHistory::Frame());
+    }
+
     static uint32_t RTWaterFlags()
     {
         namespace W = RayTracingSceneProtocol::WaterFlags;
