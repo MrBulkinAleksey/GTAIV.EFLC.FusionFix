@@ -1540,10 +1540,12 @@ cbuffer NeeGuides : register(b1)
     float4 ripplePower[8];
     uint4 rippleCells[256];
     uint4 sprayMotion[8];
-    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, reserved
+    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, spray
     float4 lightNodes[256]; // min position / max power, max position / min inverse radius
     uint4 lightOrder[64];
     uint4 denseLightCells[2];
+    uint4 foamRows[72];
+    uint4 sprayTiles[64];
 };
 
 struct LightIterator
@@ -4706,6 +4708,22 @@ float2 WakeSlope(float3 pos, bool broad)
     return slope*saturate(min(edge.x,edge.y)*0.2);
 }
 
+float FoamTap(uint k)
+{
+    uint word = foamRows[k >> 5u][(k >> 3u) & 3u];
+    return float((word >> ((k & 7u)*4u)) & 15u) / 15.0;
+}
+
+float WakeFoam(float2 pos)
+{
+    float2 p = ((pos-wakeGrid.xy)*wakeGrid.z-0.5)*0.5;
+    if (wakeGrid.w < 0.5 || any(p < 0.0) || any(p >= 47.0)) return 0.0;
+    uint k = uint(p.y)*48u + uint(p.x);
+    float2 f = frac(p);
+    return lerp(lerp(FoamTap(k),FoamTap(k+1u),f.x),
+        lerp(FoamTap(k+48u),FoamTap(k+49u),f.x),f.y);
+}
+
 float2 RippleSlope(float3 pos)
 {
     int2 cell = int2(floor((pos.xy - gridOrigin.xy - 64.0) / 8.0));
@@ -4872,8 +4890,10 @@ float WaterContact(float3 relativePos, float2 offset)
     return (1.0 - smoothstep(0.08,0.42,length(hit.xy))) * (1.0 - smoothstep(0.12,0.48,abs(hit.z)));
 }
 
-float ShoreFoam(float3 relativePos, float2 slope, float dist)
+float ShoreFoam(float3 relativePos, float2 slope, float dist, out float2 breaker)
 {
+    breaker = 0.0;
+    float2 shore = 0.0;
     if (dist > 42.0) return 0.0;
     float contact = 0.0;
     [unroll]
@@ -4881,7 +4901,9 @@ float ShoreFoam(float3 relativePos, float2 slope, float dist)
     {
         const float angle = i * 0.785398163;
         const float2 axis = float2(cos(angle),sin(angle));
-        contact += WaterContact(relativePos,axis * ((i & 1) ? 0.32 : 0.16));
+        float weight = WaterContact(relativePos,axis * ((i & 1) ? 0.32 : 0.16));
+        shore += axis * weight;
+        contact += weight;
     }
     if (contact <= 0.0) return 0.0;
     const float2 p = (EyePosition().xy + relativePos.xy) + slope * 0.12;
@@ -4890,8 +4912,13 @@ float ShoreFoam(float3 relativePos, float2 slope, float dist)
     const float swell = FoamNoise(p * 2.7 + drift * 0.45);
     const float2 q = float2(p.x + p.y,p.y - p.x);
     const float bubbles = FoamNoise(q * 9.0 - drift + swell * 1.5);
-    const float band = saturate(contact * 0.38 + (swell - 0.5) * 0.6);
-    return 0.78 * band * smoothstep(0.16,0.72,bubbles + band * 0.24) * (1.0 - smoothstep(22.0,42.0,dist));
+    const float fade = 1.0 - smoothstep(22.0,42.0,dist);
+    const float runup = saturate(contact*0.32);
+    const float phase = waterTime*2.51327412 - runup*3.0 + swell;
+    const float crest = smoothstep(-0.2,0.9,sin(phase));
+    breaker = shore/max(1.0,length(shore)) * (cos(phase)*runup*fade*(0.035+0.055*saturate(waterWind.z)));
+    const float band = saturate(runup*(0.65+0.7*crest) + (swell-0.5)*0.6);
+    return 0.78 * band * smoothstep(0.16,0.72,bubbles + band * 0.24) * fade;
 }
 
 // Water tiles follow the two full-resolution reflection lists.
@@ -4955,7 +4982,9 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     const float3 pos = EyePosition() + relativePos;
     const float3 view = relativePos / dist;
     float2 nearWake, ripple;
-    const float3 n = SurfaceWaveNormal(g.xy, pos, nearWake, ripple);
+    float2 breaker;
+    float surf = ShoreFoam(relativePos,g.xy,dist,breaker);
+    const float3 n = normalize(SurfaceWaveNormal(g.xy,pos,nearWake,ripple)+float3(breaker,0.0));
     const float cosine = saturate(dot(-view,n));
     if (cosine <= 0.0) return;
     CountEvent(11);
@@ -5042,6 +5071,15 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             CountEvent(15);
             kind |= 4u;
             moving = moving || bottom.dynamic;
+            // Reuse the refraction hit for shallow, gently sloping beaches.
+            const float drop = -ray.Direction.z * bottom.t;
+            if (drop < 1.2 && !bottom.dynamic)
+            {
+                const float grain = FoamNoise(pos.xy*3.4);
+                const float front = sin(waterTime*2.51327412 + drop*6.0 + grain);
+                surf = max(surf, smoothstep(0.55,0.98,front)*(1.0-smoothstep(0.2,1.2,drop)) *
+                    (1.0-smoothstep(22.0,42.0,dist))*grain*0.68);
+            }
             const float3 transmission = exp(-bottom.t * WaterExtinction) *
                 ((1.0 - fresnel) * (1.0 - smoothstep(25.0,45.0,dist)));
             if (refracting)
@@ -5056,10 +5094,11 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    const float wakeFoam = smoothstep(0.038,0.105,length(nearWake)) *
+    const float wakeFoam = max(WakeFoam(pos.xy),smoothstep(0.038,0.105,length(nearWake))) *
         (0.25 + 0.5 * FoamNoise(pos.xy*1.6 - waterWind.xy*sin(waterTime*0.2513274))) *
         (1.0-smoothstep(16.0,36.0,dist));
-    const float foam = max(ShoreFoam(relativePos,g.xy,dist),wakeFoam);
+    const float foam = max(surf,wakeFoam);
+    moving = moving || foam > 0.01 || dot(breaker,breaker) > 0.000025;
     if (foam > 0.0)
     {
         const float3 direct = !blocked && sunDirection.z > 0.0 ? sunColor * sunIntensity * nl : 0.0;
@@ -5180,6 +5219,66 @@ float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, flo
     return min(available, headroom) * (blocked / max(incident, 1e-6)) * fade;
 }
 
+// Evaluate small ballistic spray clusters only in tiles covered by live impacts.
+// The same ray distance test clips drops against water, hulls and the shoreline.
+float4 WaterSpray(uint2 pixel, float3 relative, bool valid)
+{
+    if (!passOptions.w) return 0.0;
+    uint2 tile = pixel*16u/renderSize;
+    uint mask = sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
+    if (!mask) return 0.0;
+    bool ok;
+    float3 ray = UnprojectRelative(float2(pixel)+0.5,0.0,ok);
+    if (!ok || dot(ray,ray) < 1e-12) return 0.0;
+    ray = normalize(ray);
+    float limit = valid ? length(relative) : 50.0;
+    float opacity = 0.0, nearest = limit;
+    uint budget = 4u;
+    [loop] while (mask && budget)
+    {
+        uint j = firstbitlow(mask);
+        mask &= mask-1u;
+        float4 src = rippleSources[j];
+        float3 origin = src.xyz-EyePosition();
+        float along = dot(origin,ray);
+        float3 offset = origin-ray*along;
+        if (along < -3.0 || along > limit+3.0 || dot(offset,offset) > 9.0) continue;
+        --budget;
+        uint packed = sprayMotion[j>>2u][j&3u];
+        uint seed = Hash((packed>>16u) ^ asuint(src.x) ^ Hash(asuint(src.y)));
+        float heading = float(packed & 32767u)/5215.0-3.141593;
+        float power = saturate(ripplePower[j>>2u][j&3u]*10.0);
+        float t = src.w;
+        [unroll] for (uint k = 0; k < 6u; ++k)
+        {
+            float angle = Random(seed)*6.2831853;
+            if (packed & 32768u) angle = heading + ((k&1u) ? 1.0 : -1.0)*(1.3+angle*0.18);
+            float speed = 1.2+Random(seed)*1.8;
+            float height = (2.1+Random(seed)*2.1)*t*power-4.905*t*t;
+            if (height <= 0.0) continue;
+            float2 lateral = float2(cos(angle),sin(angle))*speed + waterWind.xy*0.25*saturate(waterWind.z);
+            float3 dropPos = origin+float3(lateral*t,height);
+            float depth = dot(dropPos,ray);
+            if (depth <= 0.1 || depth >= limit) continue;
+            float radius = 0.026 + 0.075*t;
+            float3 delta = dropPos-depth*ray;
+            float r2 = dot(delta,delta)/(radius*radius);
+            if (r2 >= 1.0) continue;
+            nearest = min(nearest,depth);
+            opacity += (1.0-r2)*power *
+                smoothstep(0.0,0.12,height)*(1.0-smoothstep(0.45,0.8,t));
+        }
+    }
+    float3 tint = max(0.0,ambientColor*ambientScale+sunColor*sunIntensity*saturate(sunDirection.z));
+    tint *= float3(0.8,0.87,0.9);
+    if (opacity > 0.0 && (flags & FlagFog))
+    {
+        float4 air = FogAt(pixel,nearest);
+        tint = tint*air.a+air.rgb;
+    }
+    return float4(tint,0.64*saturate(opacity));
+}
+
 [numthreads(8, 8, 1)]
 void ResolveLighting(uint3 id : SV_DispatchThreadID)
 {
@@ -5193,8 +5292,10 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
         {
             const float3 litWater = max(0.0, source.rgb + ResolveWater(id.xy,guide));
             float4 air = float4(0,0,0,1);
-            if (flags & FlagFog) air = FogAt(id.xy,length(WaterRelative(id.xy,guide.z)));
-            litComposite[id.xy] = float4(litWater * air.a + air.rgb, source.a);
+            float3 waterPos = WaterRelative(id.xy,guide.z);
+            if (flags & FlagFog) air = FogAt(id.xy,length(waterPos));
+            float4 spray = WaterSpray(id.xy,waterPos,true);
+            litComposite[id.xy] = float4(lerp(litWater * air.a + air.rgb,spray.rgb,spray.a), source.a);
             return;
         }
     }
@@ -5202,7 +5303,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     const float3 relativePos = RelativeWorldAt(pixel, valid);
     float4 fog = float4(0,0,0,1);
     if (flags & FlagFog) fog = FogAt(id.xy, valid ? length(relativePos) : 96.0);
-    litComposite[id.xy] = float4(source.rgb * fog.a + fog.rgb, source.a);
+    float4 spray = WaterSpray(id.xy,relativePos,valid);
+    litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
     if (!valid || !(flags & (FlagProbes | FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))) return;
     const float depth = dot(worldToClip[3].xyz, relativePos);
     if (depth <= 0.01 || depth > 100.0) return;
@@ -5313,5 +5415,5 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID)
     const float3 remaining = max(0.0, shadowable - flashShadow) * (1.0 - correction.w);
     const float3 adjustment = max(tint * correction.rgb, -0.9 * remaining);
     const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + adjustment;
-    litComposite[id.xy] = float4(lit * fog.a + fog.rgb, source.a);
+    litComposite[id.xy] = float4(lerp(lit * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
 }

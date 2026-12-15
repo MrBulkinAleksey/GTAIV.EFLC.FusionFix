@@ -825,6 +825,9 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
 
+                const bool spray = simulateWaves && ripples.PrepareDetails(cb.eyePosition, cb.worldToClip);
+                if (simulateWaves)
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + DetailsOffset, &ripples.details, sizeof(ripples.details));
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 const bool useTree = cb.lightCount >= 64;
@@ -835,7 +838,7 @@ namespace DxrReflections
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
                 }
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
-                    surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u, 0u };
+                    surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u, spray ? 1u : 0u };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1122,7 +1125,8 @@ namespace DxrReflections
         static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);
         static_assert(OptionsOffset - NeeOffset == 58112); // NeeGuides up to passOptions
         static constexpr UINT64 TreeOffset = OptionsOffset + 16;
-        static constexpr UINT64 EffectsOffset = (TreeOffset + sizeof(LightTree) + 255) & ~UINT64(255);
+        static constexpr UINT64 DetailsOffset = TreeOffset + sizeof(LightTree);
+        static constexpr UINT64 EffectsOffset = (DetailsOffset + sizeof(Ripples::Details) + 255) & ~UINT64(255);
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);

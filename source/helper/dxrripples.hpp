@@ -24,6 +24,8 @@ namespace DxrReflections
         {
             Source origin;
             float amplitude;
+            float heading = 0.f;
+            bool hull = false;
         };
         std::unordered_map<uint32_t, Source> previous;
         std::vector<Impulse> waves;
@@ -41,13 +43,13 @@ namespace DxrReflections
             const uint32_t step;
             const float decay;
             const uint32_t lifetime;
-            float h[Side*Side]{}, v[Side*Side]{}, tmp[Side*Side]{};
+            float h[Side*Side]{}, v[Side*Side]{}, foam[Side*Side]{}, tmp[Side*Side]{};
             int ox = 0, oy = 0;
             uint32_t tick = 0, activeUntil = 0;
             void Move(int x, int y)
             {
                 if (x == ox && y == oy) return;
-                for (auto* values : {h,v})
+                for (auto* values : {h,v,foam})
                 {
                     std::fill_n(tmp,Side*Side,0.f);
                     for (int j = 0; j < Side; ++j)
@@ -61,12 +63,13 @@ namespace DxrReflections
                 ox = x;
                 oy = y;
             }
-            void Push(float x, float y, float amount)
+            void Push(float x, float y, float amount, float bubbles = 0.f)
             {
                 int i = int(std::round(x/cell)) - ox, j = int(std::round(y/cell)) - oy;
                 if (i < 2 || j < 2 || i >= Side-2 || j >= Side-2) return;
                 int k = j*Side+i;
                 v[k] += amount;
+                foam[k] = (std::min)(1.f,foam[k]+bubbles);
                 for (int d : {-Side,Side,-1,1}) v[k+d] -= amount*0.25f;
                 activeUntil = tick + lifetime;
             }
@@ -78,7 +81,14 @@ namespace DxrReflections
                         const int k = y*Side+x;
                         const float laplace = h[k-1]+h[k+1]+h[k-Side]+h[k+Side]-4*h[k];
                         const float damping = x < 5 || x >= Side-5 || y < 5 || y >= Side-5 ? 0.68f : decay;
-                        v[k] = std::clamp((v[k]+0.12f*laplace)*damping,-0.10f,0.10f);
+                        // Longer waves travel faster. Both coefficients stay below the 2D stability limit.
+                        const float propagation = cell > Cell ? 0.19f : 0.105f;
+                        v[k] = std::clamp((v[k]+propagation*laplace)*damping,-0.10f,0.10f);
+                        if (cell == Cell)
+                        {
+                            const float crest = (std::max)(0.f,-laplace-0.09f);
+                            foam[k] = std::clamp(foam[k]*0.978f + 1.8f*crest,0.f,1.f);
+                        }
                     }
                 for (int k = 0; k < Side*Side; ++k)
                     h[k] = std::clamp(h[k]+v[k],-0.18f,0.18f);
@@ -101,9 +111,60 @@ namespace DxrReflections
             float impulses[32][4]; // xyz world position, signed age (negative for pedestrians)
             float amplitudes[32];
             uint32_t masks[1024];
-            uint32_t padding[32];
+            uint32_t sprayMotion[32];
         } data{};
         static_assert(sizeof(Data) == 4864);
+
+        struct Details
+        {
+            uint32_t foam[288]; // 48 x 48, four bits per cell
+            uint32_t tiles[256]; // 16 x 16 screen tiles, one bit per spray source
+        } details{};
+        static_assert(sizeof(Details) == 2176);
+
+        bool PrepareDetails(const float* eye, const float clip[4][4])
+        {
+            details = {};
+            if (surface.nearWater.active)
+                for (int i = 0; i < 48*48; ++i)
+                {
+                    const auto* f = field->foam + 2*(i%48 + Side*(i/48));
+                    const float density = (f[0]+f[1]+f[Side]+f[Side+1])*0.25f;
+                    details.foam[i/8] |= uint32_t(std::round(density*15.f)) << (4*(i%8));
+                }
+            bool visible = false;
+            for (uint32_t i = 0; i < waves.size(); ++i)
+            {
+                const auto& w = waves[i];
+                if (w.amplitude < 0.045f || data.impulses[i][3] >= 0.8f) continue;
+                const float x = w.origin.x-eye[0], y = w.origin.y-eye[1], z = w.origin.z-eye[2];
+                if (x*x+y*y+z*z > 45.f*45.f) continue;
+                auto project = [&](int row) { return x*clip[row][0]+y*clip[row][1]+z*clip[row][2]; };
+                const float depth = project(3);
+                constexpr float radius = 3.f;
+                if (depth <= -radius) continue;
+                int lo[2]{}, hi[2]{15,15};
+                if (depth > radius)
+                    for (int a = 0; a < 2; ++a)
+                    {
+                        const float center = project(a)/depth * (a ? -1.f : 1.f);
+                        const auto* r = clip[a];
+                        const float scale = std::sqrt(r[0]*r[0]+r[1]*r[1]+r[2]*r[2]);
+                        const float extent = (scale+std::abs(center))*radius/(depth-radius)+0.01f;
+                        lo[a] = int(std::clamp((1.f+center-extent)*8.f,0.f,16.f));
+                        hi[a] = int(std::clamp((1.f+center+extent)*8.f+1.f,0.f,16.f))-1;
+                    }
+                data.sprayMotion[i] = (w.origin.time & 65535u) << 16;
+                if (w.hull) data.sprayMotion[i] |= 32768u | (uint32_t((w.heading+3.141593f)*5215.f) & 32767u);
+                for (int v = lo[1]; v <= hi[1]; ++v)
+                    for (int u = lo[0]; u <= hi[0]; ++u)
+                    {
+                        details.tiles[v*16+u] |= 1u << i;
+                        visible = true;
+                    }
+            }
+            return visible;
+        }
 
         uint32_t Prepare(const DxrScene::Scene& scene, const float* eye, const float* grid, uint32_t time, bool reset, const RayTracingSceneProtocol::Effects& effects)
         {
@@ -161,7 +222,7 @@ namespace DxrReflections
                     if (old.kind == 7u && kind != 4u && fall > 1.2f && fall < 45.f)
                     {
                         const float impact = std::clamp(fall * 0.012f,0.025f,0.12f);
-                        field->Push(p.x,p.y,impact);
+                        field->Push(p.x,p.y,impact,impact*8.f);
                         swell->Push(p.x,p.y,impact*0.55f);
                         waves.push_back({p,impact});
                     }
@@ -192,15 +253,21 @@ namespace DxrReflections
                             for (int j = 0; j < steps; ++j)
                             {
                                 const float t = float(j)/steps;
-                                field->Push(p.x-dx*t-(dx*1.6f+side*dy)*inv,
-                                    p.y-dy*t-(dy*1.6f-side*dx)*inv,strength/steps);
+                                const float ux = dx*inv, uy = dy*inv;
+                                const float sternX = p.x-dx*t-ux*1.6f;
+                                const float sternY = p.y-dy*t-uy*1.6f;
+                                const float spread = 1.f+0.65f*t;
+                                field->Push(sternX-side*uy*spread,sternY+side*ux*spread,
+                                    strength/steps,8.f*strength);
+                                if (side > 0.f)
+                                    field->Push(sternX,sternY,-strength/steps,5.f*strength);
                             }
                             swell->Push(p.x-(dx*3.f+side*dy*2.f)*inv,
                                 p.y-(dy*3.f-side*dx*2.f)*inv,strength*0.8f);
                         }
                     }
                     else field->Push(p.x,p.y,strength*0.62f);
-                    waves.push_back({p, strength});
+                    waves.push_back({p, strength, kind == 3 ? std::atan2(dy,dx) : 0.f, kind == 3});
                 }
             }
             auto advance = [time](Field& layer, Grid& output) {
@@ -225,6 +292,7 @@ namespace DxrReflections
                         layer.activeUntil = 0;
                         std::fill_n(layer.h, Side*Side, 0.f);
                         std::fill_n(layer.v, Side*Side, 0.f);
+                        std::fill_n(layer.foam, Side*Side, 0.f);
                     }
                 }
             };
