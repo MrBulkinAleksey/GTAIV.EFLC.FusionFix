@@ -306,6 +306,8 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t SecondShadow = 256u;
         constexpr uint32_t LightGrid = 512u;
         constexpr uint32_t AsyncFog = 1024u;
+        constexpr uint32_t ReuseSubsets = 2048u;
+        constexpr uint32_t SparseLights = 4096u;
     }
 
     struct Effects

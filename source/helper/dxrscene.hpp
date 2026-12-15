@@ -329,6 +329,7 @@ namespace DxrScene
             ComPtr<ID3D12Resource> result;
             uint64_t bytes;
             uint32_t unusedSince = 0;
+            uint32_t instanceMasks = 0; // conservative union for in-place BLAS updates
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
             std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
             bool colors = false, tangents = false;
@@ -424,6 +425,8 @@ namespace DxrScene
         ComPtr<ID3D12PipelineState> gatherPipeline;
         bool gatherFailed = false, shadowFailed = false, gpuLists = false;
         uint32_t shadowCount = 0, subsetMode = 0;
+        uint64_t subsetRevision = 0, uploadedSubsetRevision = 0;
+        unsigned reusedIndices = 0, reusedStructures = 0;
 
         bool PrepareGather()
         {
@@ -498,11 +501,13 @@ namespace DxrScene
             Transition(compactInstances.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
-        void BuildSubsets()
+        void BuildSubsets(UINT changedMasks)
         {
             const UINT count = subsetCounts[0]+subsetCounts[1]+shadowCount;
             if (!count) return;
-            if (gpuLists) CompactInstances(count);
+            const UINT activeMasks = (subsetCounts[0] ? 10u : 0u) | (subsetCounts[1] ? 4u : 0u) |
+                (shadowCount ? 1u : 0u);
+            if (gpuLists && (activeMasks & changedMasks)) CompactInstances(count);
             auto address = gpuLists ? compactInstances->GetGPUVirtualAddress() :
                 instances->GetGPUVirtualAddress()+IndexOffset;
             for (UINT i = 0; i < 3; ++i)
@@ -510,6 +515,14 @@ namespace DxrScene
                 const bool shadow = i == 2;
                 const UINT n = shadow ? shadowCount : subsetCounts[i];
                 if (!n) continue;
+                const auto source = address;
+                address += n * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                const UINT mask = shadow ? 1u : (i ? 4u : 10u);
+                if (!(changedMasks & mask))
+                {
+                    ++reusedStructures;
+                    continue;
+                }
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = shadow ?
@@ -518,8 +531,7 @@ namespace DxrScene
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                 build.Inputs.NumDescs = n;
-                build.Inputs.InstanceDescs = address;
-                address += n * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                build.Inputs.InstanceDescs = source;
                 build.DestAccelerationStructureData = (shadow ? shadowTop.Get() : subsets[i].Get())->GetGPUVirtualAddress();
                 if (shadow) Barrier(topScratch.Get());
                 build.ScratchAccelerationStructureData = (shadow ? topScratch.Get() : subsetScratch.Get())->GetGPUVirtualAddress();
@@ -541,7 +553,7 @@ namespace DxrScene
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12Resource> instances, metaUpload, dynamicUpload, normalPatchUpload;
             std::vector<ComPtr<ID3D12Resource>> staging;
-            uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{};
+            uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{}, subsetRevision{};
             UINT index{};
         } spare[2];
         UINT packetIndex = 0, nextPacket = 0;
@@ -596,6 +608,7 @@ namespace DxrScene
                 swap(staging, p.staging);
                 swap(packetDone, p.done);
                 swap(currentRevision, p.revision);
+                swap(uploadedSubsetRevision, p.subsetRevision);
             }
             else if (spare[0].allocator || spare[1].allocator)
             {
@@ -1461,6 +1474,8 @@ namespace DxrScene
             if (buildCount)
                 log("DXR scene upload per build: metadata %.1f KiB in %.1f spans, instances %.1f KiB",
                     double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount);
+            log("DXR subset reuse: %u index packets, %u TLAS builds avoided", reusedIndices, reusedStructures);
+            reusedIndices = reusedStructures = 0;
             metaBytes = metaCopies = instanceBytes = 0;
             if (updatedPoses || reusedPoses)
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
@@ -1484,6 +1499,7 @@ namespace DxrScene
             singlePacket = false;
             packetIndex = nextPacket = 0;
             packetDone = revision = currentRevision = 0;
+            subsetRevision = uploadedSubsetRevision = 0;
             previousDescs.clear();
             drift = 0;
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
@@ -1741,7 +1757,9 @@ namespace DxrScene
                 ++revision;
                 previousDescs.resize(shared->InstanceCount);
             }
-            uint32_t changed = 0;
+            uint32_t changed = 0, changedMasks = 0;
+            for (const auto* bottom : updatedBottoms) changedMasks |= bottom->instanceMasks;
+            bool membershipChanged = !comparable;
             float travel = 0;
             // Stable slots give direct access to the previous transform on motion packets.
             // Only reconstruct an identity lookup when membership changes.
@@ -1821,10 +1839,14 @@ namespace DxrScene
                 if (comparable && std::memcmp(&previousDescs[placed], &desc, sizeof(desc)))
                 {
                     ++changed;
+                    const auto oldMask = previousDescs[placed].InstanceMask;
+                    membershipChanged |= oldMask != desc.InstanceMask;
+                    changedMasks |= oldMask | desc.InstanceMask;
                     for (int axis = 0; axis < 3; ++axis)
                         travel = std::max(travel, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
                 }
                 previousDescs[placed] = desc;
+                if (found->second.dynamic) found->second.instanceMasks |= desc.InstanceMask;
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
                 InstanceMeta meta{};
@@ -1956,9 +1978,13 @@ namespace DxrScene
             // A full packet can change textures or metadata alone. An identical
             // descriptor list and unchanged BLAS leave every TLAS valid.
             const auto nextMode = disabled & (Protocol::PerfDisable::Subsets |
-                Protocol::PerfDisable::GpuGather | Protocol::PerfDisable::ShadowTop);
+                Protocol::PerfDisable::GpuGather | Protocol::PerfDisable::ShadowTop | Protocol::PerfDisable::ReuseSubsets);
             const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
                 newBottoms || !updatedBottoms.empty() || nextMode != subsetMode;
+            membershipChanged |= count != placedInstances || nextMode != subsetMode ||
+                (nextMode & Protocol::PerfDisable::ReuseSubsets) != 0;
+            if (membershipChanged) ++subsetRevision;
+            if (membershipChanged || newBottoms) changedMasks = 15u;
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             if (dirty && count)
@@ -1968,9 +1994,18 @@ namespace DxrScene
                 const uint32_t writes = motion && currentRevision == revision ? shared->DynamicCount : count;
                 std::memcpy(descs,previousDescs.data(),writes*sizeof(*descs));
                 currentRevision = revision;
-                GatherSubsets(descs,count);
-                instanceBytes += uint64_t(writes)*sizeof(*descs) +
-                    uint64_t(subsetCounts[0]+subsetCounts[1]+shadowCount)*(gpuLists ? 4 : sizeof(*descs));
+                instanceBytes += uint64_t(writes)*sizeof(*descs);
+                // GPU lists store indices only. A matching packet can use them
+                // with fresh transforms. CPU lists contain full descriptors.
+                if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision)
+                    ++reusedIndices;
+                else
+                {
+                    GatherSubsets(descs,count);
+                    uploadedSubsetRevision = gpuLists ? subsetRevision : 0;
+                    instanceBytes += uint64_t(subsetCounts[0]+subsetCounts[1]+shadowCount)*
+                        (gpuLists ? 4 : sizeof(*descs));
+                }
                 instances->Unmap(0, nullptr);
             }
             uint64_t dirtyBytes = 0;
@@ -2037,7 +2072,7 @@ namespace DxrScene
                 build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(top.Get());
-                BuildSubsets();
+                BuildSubsets(changedMasks);
             }
             if (buildQueries)
             {
