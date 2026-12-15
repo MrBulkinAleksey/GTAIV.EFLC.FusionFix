@@ -3152,7 +3152,10 @@ float FogSunPhase(float cosine)
 {
     if (!fogCache) return 0.18 + 0.7 * pow(saturate(cosine),8.0);
     // Two successive HG scattering events have anisotropy g squared.
-    float phase = 0.11 + 0.095 * FogPhase(cosine,0.56);
+    float lobe = FogPhase(cosine,0.56);
+    if (!(qualityFlags & 1073741824u) && fogLightDensity > 0.0)
+        lobe = lerp(lobe,FogPhase(cosine,0.72),0.18);
+    float phase = 0.11 + 0.095 * lobe;
     if (!(qualityFlags & 16u))
         phase += min(0.05, 0.95 * max(0.0,eyePosition.w+fogLightDensity)) * FogPhase(cosine,0.56*0.56);
     return phase;
@@ -3162,7 +3165,11 @@ float FogLocalPhase(float3 view, uint packed)
 {
     if (!packed) return 1.0;
     float2 oct = float2(packed & 255u, packed >> 8u) * (2.0 / 255.0) - 1.0;
-    return 0.55 + 0.45 * FogPhase(dot(view,UnpackOctNormal(oct)),0.32);
+    float cosine = dot(view,UnpackOctNormal(oct));
+    float lobe = FogPhase(cosine,0.32);
+    if (!(qualityFlags & 1073741824u) && fogLightDensity > 0.0)
+        lobe = lerp(lobe,FogPhase(cosine,0.57),0.25);
+    return 0.55 + 0.45 * lobe;
 }
 
 // Interpolate the tetrahedron enclosing the reflected point. Each vertex
@@ -3352,6 +3359,17 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
             if (any(a > 0.0) && !FogLampVisible(p,delta,hint)) a = 0.0;
             uint secondHint = hint;
             if (any(b > 0.0) && !FogLampVisible(p,other,secondHint)) b = 0.0;
+            if (!(qualityFlags & 1073741824u))
+            {
+                // Both the camera and reflected volume must see the direction
+                // of the surviving headlamp when a post hides its partner.
+                float3 source = delta * RadiancePeak(a) + other * RadiancePeak(b);
+                if (dot(source,source) > 1e-8)
+                {
+                    uint2 direction = uint2(round(saturate(PackOctNormal(source)*0.5+0.5)*255.0));
+                    meta.y = (meta.y & 65535u) | (direction.x << 16u) | (direction.y << 24u);
+                }
+            }
             result = LimitRadiance((a+b)*(0.5*w),8.0);
         }
         else if (FogLampVisible(p,delta,hint)) result = LimitRadiance(c*w,8.0);
@@ -5656,6 +5674,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     float4 integral = float4(0,0,0,1);
     fogOutput[uint3(id.xy,0u)] = integral;
     uint sunHint = 0u, lampHint = 0u, coveredThrough = 0u;
+    float lastVisibility = -1.0;
     const float sunLimit = min(maxRayDistance,120.0);
     const float3 sunlight = sunColor * sunIntensity * FogSunPhase(dot(dir,sunDirection));
     uint seed = Hash(1u + id.x + id.y * 160u + frame * 0x9e3779b9u);
@@ -5669,7 +5688,20 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         const float2 weights = AirWeights(p,endDistance - start);
         float visibility = 0.0;
         if (sunIntensity > 0.0)
+        {
             visibility = FogSunBlocked(p,dir,sunLimit,k,slices,sunHint,coveredThrough) ? 0.0 : 1.0;
+            // Refine a shaft boundary inside the entering half of this
+            // interval. Keep the centre test for detecting the next edge.
+            float centreVisibility = visibility;
+            if (!(qualityFlags & 1073741824u) && lastVisibility >= 0.0 && visibility != lastVisibility &&
+                endDistance-start > 0.6 && budgetPressure < 0.6 && weights.y > 0.0)
+            {
+                float3 early = p - dir*(0.25*(endDistance-start));
+                float earlyVisibility = TraceShadowAny(early,sunDirection,sunLimit) ? 0.0 : 1.0;
+                visibility = lerp(visibility,earlyVisibility,0.375);
+            }
+            lastVisibility = centreVisibility;
+        }
         float3 lamp;
         if (fogCache)
         {
