@@ -1,0 +1,138 @@
+#pragma once
+
+#include "scene.hpp"
+#include <array>
+#include <cmath>
+
+namespace RenderScene
+{
+    // All changes are relative to the authored camera and light rig.
+    struct ViewAdjustments
+    {
+        float right = 0, forward = 0, up = 0, yaw = 0, pitch = 0;
+        float sun = 1, azimuth = 0, ambient = 1, local = 1, fog = 1;
+
+        bool Valid() const
+        {
+            auto gain = [](float x) { return x >= 0 && x <= 16; };
+            return std::abs(right) <= 100 && std::abs(forward) <= 100 && std::abs(up) <= 100 &&
+                std::abs(yaw) <= 180 && std::abs(pitch) <= 90 && std::abs(azimuth) <= 180 &&
+                gain(sun) && gain(ambient) && gain(local) && gain(fog);
+        }
+    };
+
+    class ViewSequence
+    {
+        using Vec = std::array<double,3>;
+        struct Projection
+        {
+            Vec rows[4]{};
+            double offsets[4]{};
+            Vec eye{};
+        } previous;
+        bool havePrevious = false;
+        static constexpr double Degrees = 0.017453292519943295;
+
+        static double Dot(const Vec& a, const Vec& b)
+        {
+            return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+        }
+
+        static bool Normalize(Vec& v)
+        {
+            const double n = std::sqrt(Dot(v,v));
+            if (!(n > 1e-10) || !std::isfinite(n)) return false;
+            for (auto& x : v) x /= n;
+            return true;
+        }
+
+        // Rotate a vector in an orthonormal plane, preserving camera handedness.
+        static Vec Rotate(Vec v, const Vec& a, const Vec& b, double angle)
+        {
+            const auto x = Dot(v,a), y = Dot(v,b);
+            const auto c = std::cos(angle), s = std::sin(angle);
+            for (int i=0; i<3; ++i)
+                v[i] += (x*(c-1)-y*s)*a[i] + (x*s+y*(c-1))*b[i];
+            return v;
+        }
+
+        bool Move(FrameData& f, const ViewAdjustments& view)
+        {
+            auto& inv = f.ClipToRelativeWorld;
+            auto& vp = f.WorldToClip;
+            Vec right{inv[0][0],inv[1][0],inv[2][0]};
+            Vec up{inv[0][1],inv[1][1],inv[2][1]};
+            Vec forward{vp[3][0],vp[3][1],vp[3][2]};
+            if (!Normalize(forward) || !Normalize(right) || !Normalize(up) ||
+                std::abs(Dot(right,up)) > 0.001 || std::abs(Dot(forward,right)) > 0.001 ||
+                std::abs(Dot(forward,up)) > 0.001) return false;
+            const auto turned = Rotate(forward,forward,right,view.yaw*Degrees);
+            auto rotate = [&](Vec v)
+            {
+                return Rotate(Rotate(v,forward,right,view.yaw*Degrees),turned,up,view.pitch*Degrees);
+            };
+            Vec eye{f.EyePosition[0],f.EyePosition[1],f.EyePosition[2]};
+            Projection current;
+            for (int i=0; i<3; ++i)
+            {
+                f.EyePosition[i] = float(eye[i]+view.right*right[i]+view.forward*forward[i]+view.up*up[i]);
+                current.eye[i] = f.EyePosition[i];
+            }
+            // VP maps absolute positions. Its inverse here is translation-free.
+            // Rotate VP rows and inverse columns by the same world rotation.
+            for (int i=0; i<4; ++i)
+            {
+                Vec row{vp[i][0],vp[i][1],vp[i][2]};
+                current.offsets[i] = vp[i][3]+Dot(row,eye);
+                current.rows[i] = rotate(row);
+                const auto column = rotate({inv[0][i],inv[1][i],inv[2][i]});
+                for (int j=0; j<3; ++j)
+                {
+                    vp[i][j] = float(current.rows[i][j]);
+                    inv[j][i] = float(column[j]);
+                }
+                vp[i][3] = float(current.offsets[i]-Dot(current.rows[i],current.eye));
+            }
+            const auto& old = havePrevious && (f.Flags & ReflectionFlags::HistoryValid) ? previous : current;
+            Vec delta{};
+            for (int i=0; i<3; ++i) delta[i] = current.eye[i]-old.eye[i];
+            for (int i=0; i<4; ++i)
+            {
+                for (int j=0; j<3; ++j) f.RelativeWorldToPreviousClip[i][j] = float(old.rows[i][j]);
+                f.RelativeWorldToPreviousClip[i][3] = float(old.offsets[i]+Dot(old.rows[i],delta));
+            }
+            previous = current;
+            havePrevious = true;
+            return true;
+        }
+
+    public:
+        // Call once per decoded frame, before building the acceleration structures.
+        bool Apply(FrameData& f, const ViewAdjustments& view)
+        {
+            if (!view.Valid() || f.LightCount > MaxLights) return false;
+            if (view.right || view.forward || view.up || view.yaw || view.pitch)
+            {
+                if (!Move(f,view)) return false;
+            }
+            else havePrevious = false;
+            if (view.azimuth)
+            {
+                const double angle = view.azimuth*Degrees;
+                const auto x = f.SunDirection[0], y = f.SunDirection[1];
+                f.SunDirection[0] = float(x*std::cos(angle)-y*std::sin(angle));
+                f.SunDirection[1] = float(x*std::sin(angle)+y*std::cos(angle));
+            }
+            f.SunIntensity *= view.sun;
+            f.AmbientScale *= view.ambient;
+            for (auto& v : f.Fx.Paint.Ambient) v *= view.ambient;
+            for (auto& v : f.Fx.Paint.Hemisphere) v *= view.ambient;
+            for (uint32_t i=0; i<f.LightCount; ++i)
+                for (auto& channel : f.Lights[i].Color) channel *= view.local;
+            f.FogDensity *= view.fog;
+            f.FogLightDensity *= view.fog;
+            if (!view.fog) f.Flags &= ~ReflectionFlags::Fog;
+            return true;
+        }
+    };
+}

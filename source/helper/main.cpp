@@ -50,6 +50,7 @@
 #include "gtaivscene.hpp"
 #include "scenerecorder.hpp"
 #include "renderer/materials.hpp"
+#include "renderer/view.hpp"
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
 

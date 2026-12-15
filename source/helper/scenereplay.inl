@@ -25,6 +25,10 @@ namespace SceneReplay
             std::fprintf(file.get(),"frame %u %ux%u source %u instances %u moving %u lights %u geometry %u textures %u\n",
                 i+1,r.width,r.height,packet.Frame.FrameIndex,packet.InstanceCount,packet.DynamicCount,
                 packet.Frame.LightCount,r.geometry,r.textures);
+            const auto& f = packet.Frame;
+            std::fprintf(file.get(),"eye %.4f %.4f %.4f sun %.4f %.4f %.4f intensity %.4f ambient %.4f fog %.6f\n",
+                f.EyePosition[0],f.EyePosition[1],f.EyePosition[2],f.SunDirection[0],f.SunDirection[1],
+                f.SunDirection[2],f.SunIntensity,f.AmbientScale,f.FogDensity);
             if (!r.changed) continue;
             for (size_t pos=0; pos<packet.TextureBytes;)
             {
@@ -85,6 +89,36 @@ namespace SceneReplay
         return result;
     }
 
+    struct Settings
+    {
+        RS::ViewAdjustments view;
+        float exposure = 0;
+    };
+
+    Settings LoadSettings(const Path& path)
+    {
+        Settings result;
+        auto& v = result.view;
+        std::ifstream input(path);
+        Require(input.is_open(),"cannot open camera settings");
+        std::string line;
+        while (std::getline(input,line))
+        {
+            std::istringstream row(line);
+            std::string type;
+            if (!(row>>type) || type.starts_with('#')) continue;
+            if (type=="camera") row>>v.right>>v.forward>>v.up>>v.yaw>>v.pitch;
+            else if (type=="lighting") row>>v.sun>>v.azimuth>>v.ambient>>v.local>>v.fog;
+            else if (type=="exposure") row>>result.exposure;
+            else throw std::runtime_error("unknown camera setting");
+            std::string extra;
+            Require(row && (!(row>>extra) || extra.starts_with('#')) && v.Valid() &&
+                std::abs(result.exposure) <= 8,"invalid camera or lighting settings");
+        }
+        Require(!input.bad(),"camera settings read failed");
+        return result;
+    }
+
     void SelectDevice(Device& device, Camera& camera)
     {
         ComPtr<IDXGIFactory6> factory;
@@ -126,7 +160,7 @@ namespace SceneReplay
         return result;
     }
 
-    void Save(Device& device, ID3D12Resource* target, const Path& output, UINT view)
+    void Save(Device& device, ID3D12Resource* target, const Path& output, UINT view, float exposure)
     {
         const auto d = target->GetDesc();
         UINT64 bytes = 0;
@@ -169,12 +203,13 @@ namespace SceneReplay
         info.biPlanes = 1;
         info.biBitCount = 32;
         info.biCompression = BI_RGB;
+        const float gain = std::exp2(exposure);
         std::vector<uint8_t> lut(65536);
         for (UINT i=0; i<0x7c00u; ++i)
         {
             int e = int(i>>10);
             float v = std::ldexp(float((i&1023u)+(e ? 1024u : 0u)),e ? e-25 : -24);
-            if (view==15 || view>=21) v = v/(1.f+v);
+            if (view==15 || view>=21) v = gain*v/(1.f+gain*v);
             lut[i] = uint8_t(std::lround(255.f*std::pow((std::min)(1.f,v),1.f/2.2f)));
         }
         std::vector<uint32_t> row(width);
@@ -238,7 +273,7 @@ namespace SceneReplay
 
     int Run(int argc, wchar_t** argv)
     {
-        Require(argc>=4 && argc<=8,"expected input, output, optional mode, frame, history, overrides");
+        Require(argc>=4 && argc<=9,"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
         auto input = Open(argv[2],L"rb");
         RS::Archive::Reader reader(input.get());
@@ -254,7 +289,9 @@ namespace SceneReplay
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
         const uint32_t history = argc>6 ? Number(argv[6]) : 0;
-        auto materials = argc>7 ? LoadOverrides(argv[7]) : RS::MaterialLibrary{};
+        auto materials = argc>7 && std::wstring_view(argv[7])!=L"-" ? LoadOverrides(argv[7]) : RS::MaterialLibrary{};
+        const auto settings = argc>8 ? LoadSettings(argv[8]) : Settings{};
+        RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
         bool drawn = false;
@@ -263,6 +300,7 @@ namespace SceneReplay
             const auto r = reader.Next(*packet);
             auto& f = packet->Frame;
             if (r.changed) materials.Apply(*packet);
+            Require(sequence.Apply(f,settings.view),"invalid camera basis or light settings");
             Require(RS::SelectCamera(f,mode,drawn && (f.Flags & RS::ReflectionFlags::HistoryValid)),
                 "unsupported offline camera");
             player->scene.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log,false);
@@ -271,7 +309,7 @@ namespace SceneReplay
             if (i+history>=last) drawn = player->Draw(r);
         }
         Require(drawn,"no drawable geometry at selected frame");
-        Save(player->device,player->target.Get(),output,mode);
+        Save(player->device,player->target.Get(),output,mode,settings.exposure);
         Log("Scene replay complete: frame %u of %u, view %u",last,reader.Count(),mode);
         return 0;
     }
