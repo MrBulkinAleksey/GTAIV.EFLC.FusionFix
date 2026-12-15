@@ -21,6 +21,7 @@
 #include "dxr_TileArgs.h"
 #include "dxr_Trace.h"
 #include "dxr_TraceSorted.h"
+#include "dxr_BuildLightGrid.h"
 #include "dxr_CompactTrace.h"
 #include <cstdio>
 #include "dxr_FillReflection.h"
@@ -221,6 +222,8 @@ namespace DxrReflections
             deferredFailed = false;
             psoProbes.Reset();
             psoFog.Reset();
+            psoBuildGrid.Reset();
+            lightGrid.Reset();
             psoWater.Reset();
             classifyWater.Reset();
             waterTilesFailed = waterDetected = false;
@@ -901,6 +904,19 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, sizeof(visibility));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
+                if (!sceneView && cb.lightCount >= 8 && (reflections || (cb.flags & F::DiffuseGI)) &&
+                    !(disabled & Protocol::PerfDisable::LightGrid))
+                {
+                    try
+                    {
+                        if (Pipeline(psoBuildGrid, log, "BuildLightGrid", DxrBuildLightGridShader))
+                        {
+                            if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 10 * sizeof(uint32_t));
+                            changes.gridInstanceCount = scene.PlacedInstances();
+                        }
+                    }
+                    catch (const std::exception&) { changes.gridInstanceCount = 0; }
+                }
                 if (surfaceLighting && blockers && (cb.flags & F::LocalShadows) && !(disabled & Protocol::PerfDisable::Blockers))
                 {
                     changes.blockerCount = scene.PlacedInstances();
@@ -991,6 +1007,13 @@ namespace DxrReflections
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 0);
 
+                if (changes.gridInstanceCount)
+                {
+                    UavBarrier(cmd, lightGrid.Get());
+                    cmd->SetPipelineState(psoBuildGrid.Get());
+                    cmd->Dispatch(4, 4, 64);
+                    UavBarrier(cmd, lightGrid.Get());
+                }
                 if (tiled || profile || tiledWater || detectWater)
                 {
                     UavBarrier(cmd, tiledWater ? nullptr : workList.Get());
@@ -1190,7 +1213,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 20;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 31;
+        static constexpr UINT UavCount = 32;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -1214,7 +1237,7 @@ namespace DxrReflections
             LensMap lenses;
             uint32_t lamps[64];
             uint32_t signs[16];
-            uint32_t night, blockerCount, reuseBlockers, reserved;
+            uint32_t night, blockerCount, reuseBlockers, gridInstanceCount;
         };
         static_assert(Protocol::MaxEmissiveDraws == 512);
         static constexpr UINT64 VisibilityOffset = (HistoryOffset + sizeof(EmissionHistory) + 15) & ~UINT64(15);
@@ -1374,7 +1397,8 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
         bool giFailed = false, lastGi = false;
         ComPtr<ID3D12Resource> probes, froxels, reservoirs, previousReservoirs;
-        ComPtr<ID3D12PipelineState> psoProbes, psoFog;
+        ComPtr<ID3D12PipelineState> psoProbes, psoFog, psoBuildGrid;
+        ComPtr<ID3D12Resource> lightGrid;
         ComPtr<ID3D12PipelineState> psoWater, classifyWater;
         bool waterProbeReady[FrameSlots]{};
         bool waterTilesFailed = false, waterDetected = false;
@@ -1949,6 +1973,7 @@ namespace DxrReflections
                 device->CreateUnorderedAccessView(resource, nullptr, &view, CpuHandle(UavBase + index));
             };
             bufferView(11, workList.Get());
+            bufferView(31, lightGrid.Get());
             bufferView(12, dispatchArgs.Get());
             makeTexUav(UavBase + 13, previousLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 14, lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

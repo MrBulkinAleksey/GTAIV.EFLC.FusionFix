@@ -303,6 +303,9 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Sort = 32u;
         constexpr uint32_t ShadowTop = 64u;
         constexpr uint32_t GpuGather = 128u;
+        constexpr uint32_t SecondShadow = 256u;
+        constexpr uint32_t LightGrid = 512u;
+        constexpr uint32_t AsyncFog = 1024u;
     }
 
     struct Effects

@@ -75,7 +75,7 @@ cbuffer SceneEffects : register(b2)
     uint4 lensHistory[16]; // previous 1-based vehicle row in high half, changed channels in low half
     uint4 lampHistory[16]; // previous one-based aperture index, zero on a change
     uint4 signChanges[4];
-    uint nightChanged, blockerCount, reuseBlockers, reservedVisibility;
+    uint nightChanged, blockerCount, reuseBlockers, gridInstanceCount;
     float3 visibilityOrigin;
     uint uncertainBounds;
     uint4 visibilityColumns[128];
@@ -1641,8 +1641,75 @@ cbuffer NeeGuides : register(b1)
     uint4 sprayTiles[64];
 };
 
+// Eight lamp words and two opaque triangle hints per cluster. RebuiltLight
+// is shared by reflections and diffuse hits. Never cache view-dependent RGB.
+RWStructuredBuffer<uint> sharedLightGrid : register(u31);
+
+uint ClusterBase(uint3 cell)
+{
+    return 10u * (cell.x + 32u * (cell.y + 32u * cell.z));
+}
+
+float3 ClusterOrigin()
+{
+    return float3(gridOrigin.xy, eyePosition.z - 32.0);
+}
+
+[numthreads(8,8,1)]
+void BuildLightGrid(uint3 id : SV_DispatchThreadID)
+{
+    uint word = id.z & 7u;
+    uint3 cell = uint3(id.xy, id.z >> 3u);
+    uint base = ClusterBase(cell);
+    if (word < 2u) sharedLightGrid[base+8u+word] = 0u;
+    uint mask = 0u;
+    if (word*32u < lightCount)
+    {
+        uint coarse = (cell.y / 2u * 16u + cell.x / 2u) * 2u;
+        uint bits = lightMasks[coarse + (word >> 2u)][word & 3u];
+        float3 center = ClusterOrigin() + (float3(cell)+0.5)*float3(12,12,8);
+        [loop]
+        while (bits)
+        {
+            uint bit = firstbitlow(bits);
+            bits &= bits-1u;
+            uint i = word*32u + bit;
+            if (i >= lightCount) break;
+            float3 d = max(0.0,abs(lights[i].position-center)-float3(6.02,6.02,4.02));
+            float inv = lights[i].inverseRadius;
+            if (dot(d,d)*inv*inv <= 1.0001) mask |= 1u << bit;
+        }
+    }
+    sharedLightGrid[base+word] = mask;
+}
+
+uint ClusterOffset(float3 pos)
+{
+    if (!gridInstanceCount) return 0u;
+    int3 cell = int3(floor((pos-ClusterOrigin())/float3(12,12,8)));
+    if (any(cell < 0) || any(cell >= int3(32,32,8))) return 0u;
+    return ClusterBase(uint3(cell))+1u;
+}
+
+bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
+
+bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind)
+{
+    uint offset = ClusterOffset(origin);
+    if (!offset) return TraceShadowAny(origin,dir,limit);
+    uint slot = offset+7u+kind;
+    uint key;
+    InterlockedOr(sharedLightGrid[slot],0u,key);
+    if (OccludesSegment(key,origin,dir,limit)) return true;
+    bool building;
+    bool blocked = QueryBlocker(origin,dir,limit,building,key);
+    if (key) InterlockedExchange(sharedLightGrid[slot],key,offset);
+    return blocked;
+}
+
 struct LightIterator
 {
+    uint cluster;
     uint cellBase;
     uint remaining;
     uint word;
@@ -1708,7 +1775,9 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0)
     while (iter.remaining == 0u)
     {
         if (iter.word * 32u >= lightCount) return false;
-        iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
+        if (iter.cluster)
+            iter.remaining = sharedLightGrid[iter.cluster-1u+iter.word];
+        else iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
         ++iter.word;
     }
     index = (iter.word - 1u) * 32u + firstbitlow(iter.remaining);
@@ -1949,14 +2018,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
-        if (nl > 0.0 && !TraceShadowAny(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0)))
+        if (nl > 0.0 && !SecondaryShadow(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0),0u))
         {
             const float3 sunLight = sunColor * sunIntensity;
             diffuse += albedo * sunLight * nl;
             highlight += sunLight * GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness);
         }
         else if (hit.foliage && nl < 0.0 &&
-                 !TraceShadowAny(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0)))
+                 !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0),0u))
         {
             // Thin cutout leaves transmit tinted backlight without changing alpha.
             diffuse += albedo * sunColor * sunIntensity * (-nl * 0.28);
@@ -1979,6 +2048,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #endif
 
     LightIterator iter = BeginLights(worldPos);
+    if (iter.inGrid && !iter.tree) iter.cluster = ClusterOffset(worldPos);
     uint i;
     [loop]
     while (NextLight(iter, i))
@@ -2018,7 +2088,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (light.flags & LightFlagEmergency)
         {
             const float dist = sqrt(distSq);
-            if (!TraceShadowAny(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35)))
+            if (!SecondaryShadow(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35),1u))
             {
                 const float3 rad = light.color * atten;
                 diffuse += albedo * rad;
@@ -2086,7 +2156,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if ((primary || rank == 0u) && hit.t < 50.0)
         {
             const float dist = length(toLight);
-            if (TraceShadowAny(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35)))
+            if (SecondaryShadow(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35),1u))
                 continue;
             if (hit.t < 35.0 && (primary || budgetPressure < 0.5) && dist > 0.4)
             {
@@ -4063,7 +4133,7 @@ RWTexture2D<uint> localBlocker : register(u30);
 // both geometry and transform come from the current TLAS metadata.
 bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
 {
-    if (!key || (key-1u)/4u >= blockerCount) return false;
+    if (!key || (key-1u)/4u >= max(blockerCount,gridInstanceCount)) return false;
     uint address = ((key-1u)/4u) * MetaStride;
     uint offset = instanceMeta.Load(address+88u) >> 1u;
     if (!offset) return false;
@@ -4084,7 +4154,7 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
     return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && uvT.z > 0.055 && uvT.z < limit-0.015;
 }
 
-float DominantShadow(uint2 cell, float3 origin, float3 target, float power)
+float CachedShadow(inout uint key, float3 origin, float3 target, float power)
 {
     if (!blockerCount) return BlockedPower(origin,target,power);
     float3 delta = target-origin;
@@ -4092,7 +4162,6 @@ float DominantShadow(uint2 cell, float3 origin, float3 target, float power)
     if (dist <= 0.4) return 0.0;
     CountEvent(40);
     float3 dir = delta/dist;
-    uint key = reuseBlockers ? localBlocker[cell] : 0u;
     if (OccludesSegment(key,origin,dir,dist-0.35))
     {
         CountEvent(41);
@@ -4100,7 +4169,7 @@ float DominantShadow(uint2 cell, float3 origin, float3 target, float power)
     }
     bool building;
     bool blocked = QueryBlocker(origin,dir,dist-0.35,building,key);
-    localBlocker[cell] = key;
+    if (key > 65535u) key = 0u;
     return blocked ? power : 0.0;
 }
 
@@ -4573,10 +4642,19 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
         shop.shadow *= 0.9 / incident;
     }
     float blocked = 0.0;
+    uint hints = 0u;
+    if (blockerCount && reuseBlockers) hints = localBlocker[cell];
+    uint firstHint = hints & 65535u, secondHint = hints >> 16u;
     if (powerPair.x >= 0.002)
-        blocked += DominantShadow(cell, origin, lights[best.x].position, powerPair.x);
+        blocked += CachedShadow(firstHint, origin, lights[best.x].position, powerPair.x);
     if (powerPair.y >= 0.002)
-        blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
+    {
+        if (disabledOptimizations & 256u)
+            blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
+        else
+            blocked += CachedShadow(secondHint, origin, lights[best.y].position, powerPair.y);
+    }
+    if (blockerCount) localBlocker[cell] = firstHint | (secondHint << 16u);
     const float scale = 0.45 / incident;
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     float sum = total;
