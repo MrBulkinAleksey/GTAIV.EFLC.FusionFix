@@ -190,6 +190,8 @@ namespace SceneReplay
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         dst.PlacedFootprint = layout;
         cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+        cmd->ResourceBarrier(1,&barrier);
         RequireGpu(device.SubmitImmediate(),"scene readback");
         const auto width = UINT(d.Width);
         BITMAPFILEHEADER header{};
@@ -289,16 +291,29 @@ namespace SceneReplay
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
         const uint32_t history = argc>6 ? Number(argv[6]) : 0;
+        const bool preview = std::wstring_view(argv[1])==L"--scene-preview";
+        Require(!preview || (!history && argc==9),"preview requires a settings path and zero history");
         auto materials = argc>7 && std::wstring_view(argv[7])!=L"-" ? LoadOverrides(argv[7]) : RS::MaterialLibrary{};
         const auto settings = argc>8 ? LoadSettings(argv[8]) : Settings{};
         RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
+        // Retain original camera data for single-frame comparisons. Reapplying
+        // controls to already adjusted values would accumulate rotations and gain.
+        auto original = std::make_unique<RS::FrameData>();
+        auto preceding = std::make_unique<RS::FrameData>();
+        RS::Archive::Record selected{};
         bool drawn = false;
         for (uint32_t i=1; i<=last; ++i)
         {
             const auto r = reader.Next(*packet);
             auto& f = packet->Frame;
+            if (preview && i+1==last) *preceding = f;
+            if (preview && i==last)
+            {
+                *original = f;
+                selected = r;
+            }
             if (r.changed) materials.Apply(*packet);
             Require(sequence.Apply(f,settings.view),"invalid camera basis or light settings");
             Require(RS::SelectCamera(f,mode,drawn && (f.Flags & RS::ReflectionFlags::HistoryValid)),
@@ -309,8 +324,50 @@ namespace SceneReplay
             if (i+history>=last) drawn = player->Draw(r);
         }
         Require(drawn,"no drawable geometry at selected frame");
-        Save(player->device,player->target.Get(),output,mode,settings.exposure);
-        Log("Scene replay complete: frame %u of %u, view %u",last,reader.Count(),mode);
+        if (!preview)
+        {
+            Save(player->device,player->target.Get(),output,mode,settings.exposure);
+            Log("Scene replay complete: frame %u of %u, view %u",last,reader.Count(),mode);
+            return 0;
+        }
+
+        // A private pipe carries a single view ID per request. Publish each
+        // completed bitmap with a rename so a viewer cannot read partial rows.
+        input.reset();
+        uint32_t version = 0;
+        auto publish = [&](UINT view, float exposure)
+        {
+            Path name = output;
+            if (version) name += L"."+std::to_wstring(version)+L".bmp";
+            Path temp = name;
+            temp += L".part";
+            Save(player->device,player->target.Get(),temp,view,exposure);
+            Require(MoveFileW(temp.c_str(),name.c_str())!=0,"cannot publish preview");
+            Log("Scene preview %u ready: frame %u, view %u",version,last,view);
+            ++version;
+        };
+        publish(mode,settings.exposure);
+        HANDLE commands = GetStdHandle(STD_INPUT_HANDLE);
+        if (!commands || commands==INVALID_HANDLE_VALUE || GetFileType(commands)!=FILE_TYPE_PIPE) return 0;
+        BYTE next = 0;
+        DWORD read = 0;
+        while (ReadFile(commands,&next,1,&read,nullptr) && read==1)
+        {
+            auto change = LoadSettings(argv[8]);
+            RS::ViewSequence cameras;
+            auto& current = packet->Frame;
+            if (last>1)
+            {
+                current = *preceding;
+                Require(cameras.Apply(current,change.view),"invalid previous camera");
+            }
+            current = *original;
+            Require(cameras.Apply(current,change.view) && RS::SelectCamera(current,next,false),
+                "invalid preview settings");
+            player->camera.InvalidateHistory();
+            Require(player->Draw(selected),"no geometry in preview");
+            publish(next,change.exposure);
+        }
         return 0;
     }
 

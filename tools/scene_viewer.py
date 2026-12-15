@@ -60,6 +60,7 @@ class Viewer:
         self.root, self.helper, self.folder = root, helper, folder
         self.job = self.scene = self.image = self.report = self.overrides = None
         self.sequence = 0
+        self.session = self.session_frame = None
         self.pinned = self.resize_job = None
         self.split = .5
         self.fields = {}
@@ -165,7 +166,8 @@ class Viewer:
     def pin(self):
         if self.job or not self.image:
             return
-        self.unpin()
+        if self.pinned and self.pinned != self.image:
+            self.pinned.unlink(missing_ok=True)
         self.pinned = self.image
         self.pin_label = self.current_label
         self.refresh()
@@ -227,6 +229,10 @@ class Viewer:
         path = path or filedialog.askopenfilename(filetypes=[("Scene archive", "*.ffscene")])
         if not path:
             return
+        self.stop_session()
+        for old in (self.image, self.pinned, self.report):
+            if old:
+                old.unlink(missing_ok=True)
         self.scene = Path(path).resolve()
         self.image = self.report = self.overrides = self.pinned = None
         self.defaults()
@@ -265,7 +271,40 @@ class Viewer:
             return
         args.extend([helper_path(self.overrides) if self.overrides else "-", helper_path(config)])
         self.pending_label = f"{self.mode.get()} · frame {args[1]} · history {history} · render {self.sequence+1}"
-        self.launch("--scene-replay", ".bmp", *args)
+        # A material list may reference edited files, so only retain a GPU
+        # scene when there are no external overrides and no temporal warm-up.
+        retain = not self.overrides and not int(history)
+        if retain and self.session_frame == args[1] and self.session.poll() is None:
+            try:
+                self.session.stdin.write(bytes([int(args[0])]))
+                self.session.stdin.flush()
+            except OSError:
+                self.stop_session()
+            else:
+                self.sequence += 1
+                self.session_index += 1
+                self.job = self.session
+                self.output = Path(f"{self.session_base}.{self.session_index}.bmp")
+                self.status.set(f"Using resident scene · {self.pending_label}")
+                self.root.after(50, self.poll)
+                return
+        self.stop_session()
+        self.launch("--scene-preview" if retain else "--scene-replay", ".bmp", *args)
+
+    def stop_session(self):
+        session = self.session
+        self.session = self.session_frame = None
+        if session is None:
+            return
+        try:
+            session.stdin.close()
+        except OSError:
+            pass
+        try:
+            session.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            session.terminate()
+            session.wait()
 
     def launch(self, command, suffix, *args):
         self.sequence += 1
@@ -273,20 +312,26 @@ class Viewer:
         self.status.set(f"{self.scene.name} · " + (self.pending_label if args else "Reading archive…"))
         try:
             cmd = [*self.launcher, str(self.helper), command, helper_path(self.scene), helper_path(self.output), *args]
-            self.job = subprocess.Popen(cmd, cwd=self.helper.parent)
+            retain = command == "--scene-preview"
+            self.job = subprocess.Popen(cmd, cwd=self.helper.parent, stdin=subprocess.PIPE if retain else None)
+            if retain:
+                self.session, self.session_frame = self.job, args[1]
+                self.session_base, self.session_index = self.output, 0
         except OSError as error:
             messagebox.showerror("Helper", str(error))
             return
         self.root.after(150, self.poll)
 
     def poll(self):
-        if self.job.poll() is None:
-            self.root.after(150, self.poll)
+        retained = self.job is self.session
+        result = self.job.poll()
+        if result is None and not (retained and self.output.exists()):
+            self.root.after(100, self.poll)
             return
-        result, self.job = self.job.returncode, None
+        self.job = None
         try:
             if result or not self.output.exists():
-                log = Path(str(self.output) + ".log")
+                log = Path(str(self.session_base if retained else self.output) + ".log")
                 detail = log.read_text(errors="replace")[-1400:] if log.exists() else ""
                 raise ValueError(f"Helper exit code {result}\n{detail}")
             if self.output.suffix == ".txt":
@@ -324,6 +369,7 @@ class Viewer:
         if self.job and self.job.poll() is None:
             self.job.terminate()
             self.job.wait()
+        self.stop_session()
         self.root.destroy()
 
 
