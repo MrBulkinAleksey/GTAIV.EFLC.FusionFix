@@ -187,6 +187,49 @@ namespace DxrScene
         uint32_t SurfaceUvWords() const { return normalWords; }
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
         uint32_t PlacedInstances() const { return placedInstances; }
+        struct RasterPacket
+        {
+            uint32_t instance, flags;
+            uint64_t vertices, indices;
+            uint32_t count, reserved;
+            float low[3], high[3];
+        };
+        static_assert(sizeof(RasterPacket) == 56);
+        uint32_t RasterPackets(RasterPacket* out, bool staticOnly) const
+        {
+            if (!(sceneEpoch & Protocol::RasterEpoch) || rasterIds.size() < placedInstances) return 0;
+            uint32_t count = 0;
+            for (uint32_t i = 0; i < placedInstances; ++i)
+            {
+                if (!(previousDescs[i].InstanceMask & 1u)) continue;
+                const auto it = bottoms.find(rasterIds[i]);
+                if (it == bottoms.end()) continue;
+                const auto& mesh = it->second;
+                const bool moving = mesh.dynamic || i < previousDynamicCount;
+                if (staticOnly && moving) continue;
+                RasterPacket p{};
+                p.instance = i;
+                p.count = mesh.indices;
+                // Posed vertices can escape the bind bounds.
+                p.flags = (mesh.dynamic ? 1u : 0u) | (moving ? 2u : 0u) |
+                    (mesh.cutout || (residentMeta[i].surface & Protocol::SurfaceFlags::LodTransition) ? 4u : 0u);
+                if (mesh.dynamic)
+                {
+                    p.vertices = mesh.vertexBuffer->GetGPUVirtualAddress();
+                    p.indices = mesh.indexBuffer->GetGPUVirtualAddress();
+                }
+                else
+                {
+                    if (!mesh.rasterOffset) continue;
+                    p.vertices = normalBuffer->GetGPUVirtualAddress() + 4ull*(mesh.triangleOffset + mesh.rasterOffset);
+                    p.indices = p.vertices + 12ull*mesh.vertices;
+                }
+                std::memcpy(p.low,mesh.bounds[0],sizeof(p.low));
+                std::memcpy(p.high,mesh.bounds[1],sizeof(p.high));
+                out[count++] = p;
+            }
+            return count;
+        }
         // Conservative lower bounds on view depth. A box crossing the camera plane
         // covers the screen, since projecting just its positive-w corners would clip it.
         bool ProjectGlass(float (&depth)[36][64]) const
@@ -380,7 +423,7 @@ namespace DxrScene
             std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
             bool colors = false, tangents = false;
             uint32_t Words() const { return static_cast<uint32_t>(normals.size() + uvs.size()); }
-            uint32_t triangleOffset = 0, blockerOffset = 0;
+            uint32_t triangleOffset = 0, blockerOffset = 0, rasterOffset = 0;
             bool dynamic = false;
             bool deform = false;
             std::vector<uint8_t> pose; // exact GPU skin input for the resident BLAS
@@ -847,6 +890,7 @@ namespace DxrScene
         }
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
+        std::vector<uint64_t> rasterIds;
         uint32_t lastMotionFrame = 0;
 
         static void Check(HRESULT hr, const char* message)
@@ -1430,6 +1474,14 @@ namespace DxrScene
                 entry.blockerOffset = static_cast<uint32_t>(uvs.size());
                 uvs.resize(uvs.size() + sizeof(blockers)/sizeof(uint32_t));
                 std::memcpy(uvs.data()+entry.blockerOffset, blockers, sizeof(blockers));
+            }
+            if (!dynamic && (shared->Frame.SceneEpoch & Protocol::RasterEpoch))
+            {
+                // Relocate with the existing attribute arena, including repacks.
+                entry.rasterOffset = uint32_t(entry.normals.size() + uvs.size());
+                const auto first = uvs.size();
+                uvs.resize(first + (vertexBytes + indexBytes) / 4);
+                std::memcpy(uvs.data()+first,data,vertexBytes+indexBytes);
             }
             entry.uvs = std::move(uvs);
             entry.colors = hasColors;
@@ -2171,6 +2223,8 @@ namespace DxrScene
             uint32_t emissives = 0;
             if (!reuseStatic) staticStorefronts = staticEmissives = 0;
             else movingGlass = false;
+            if (sceneEpoch & Protocol::RasterEpoch) rasterIds.resize(total);
+            else rasterIds.clear();
             const auto writeCount = reuseStatic ? dynamic : total;
             for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
             {
@@ -2415,6 +2469,7 @@ namespace DxrScene
                     else
                         ranges[rangeCount-1].end = placed+1;
                 }
+                if (!rasterIds.empty()) rasterIds[placed] = instance.Id;
                 ++placed;
             }
             if (!reuseStatic)

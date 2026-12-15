@@ -6024,7 +6024,10 @@ namespace
         if (matched) ++matchedFrames;
         else ++unmatchedFrames;
         auto snapshot = matched ? renderedScene.snapshot : published.load();
-        const uint32_t epoch = snapshot ? snapshot->sceneEpoch : 0;
+        // Regenerate the resident mesh stream when entering or leaving the
+        // experimental renderer. The ordinary BLAS path drops static vertices.
+        const uint32_t epoch = (snapshot ? snapshot->sceneEpoch : 0) |
+            (currentFrame.Fx.Debug >= Protocol::RasterView ? Protocol::RasterEpoch : 0u);
         const bool sceneChanged = epoch != link.sceneEpoch;
         if (sceneChanged)
         {
