@@ -408,6 +408,14 @@ float3 PrimarySkyRadiance(float3 dir)
             sky = lerp(sky,cloudShade+cloudSun,alpha);
         }
     }
+    // If the host game supplied an HDR sky/environment map (t16), blend it
+    // seamlessly above the horizon while keeping the procedural dome as fallback.
+    if (environmentOrigin.w > 0.0 && dir.z >= 0.12)
+    {
+        float3 envSky = PaneSky(dir);
+        if (all(isfinite(envSky)) && RadiancePeak(envSky) > 0.0001)
+            sky = lerp(sky,envSky,smoothstep(0.12,0.28,dir.z));
+    }
     return max(sky,0.0);
 }
 
