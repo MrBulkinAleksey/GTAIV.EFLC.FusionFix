@@ -9,7 +9,7 @@ struct RasterState
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
-    bool failed = false, canReduce = false, pending[FrameSlots]{};
+    bool failed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
     UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
     UINT reports = 0, lastDisabled = 0, reportMode = 0;
     bool reportReduced = false;
@@ -18,7 +18,7 @@ struct RasterState
         UINT width, height, options, perf, frame, epoch;
         float budget;
     } samples[FrameSlots]{};
-    double elapsed[5]{};
+    double elapsed[5]{}, budgetSum = 0;
     UINT measurements = 0;
     float pressure = 0;
     Sample window{};
@@ -28,7 +28,7 @@ struct RasterState
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT PacketStride = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
 
-void CreateRaster()
+void CreateRaster(LogFunction log)
 {
     auto& r = raster;
     D3D12_ROOT_PARAMETER params[9]{};
@@ -67,7 +67,8 @@ void CreateRaster()
     cs.CS = {DxrCullSceneShader,sizeof(DxrCullSceneShader)};
     Check(device->CreateComputePipelineState(&cs,IID_PPV_ARGS(&r.cull)),"raster culling");
     cs.CS = {DxrBuildRasterHiZShader,sizeof(DxrBuildRasterHiZShader)};
-    Check(device->CreateComputePipelineState(&cs,IID_PPV_ARGS(&r.hierarchy)),"raster Hi-Z");
+    if (FAILED(device->CreateComputePipelineState(&cs,IID_PPV_ARGS(&r.hierarchy))))
+        log("DX12 Hi-Z pipeline unavailable, using frustum culling only");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
     p.pRootSignature = r.root.Get();
     p.VS = {DxrRasterVSShader,sizeof(DxrRasterVSShader)};
@@ -138,18 +139,24 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         sample.width != activeWidth || sample.height != activeHeight ||
         sample.options != scene.RasterDisabled() || sample.perf != frame->Fx.DisabledOptimizations) return;
     if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
-        r.window.options != sample.options || r.window.perf != sample.perf || r.window.budget != sample.budget)
+        r.window.options != sample.options || r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
+        (r.window.budget > 0) != (sample.budget > 0))
     {
         r.windowMode = mode;
         r.window = sample;
         r.measurements = 0;
         r.pressure = 0;
+        r.budgetSum = 0;
         std::fill_n(r.elapsed,5,0.0);
     }
     uint64_t ticks[6];
     std::memcpy(ticks,counters+16,sizeof(ticks));
     for (UINT i=0; i<5; ++i) if (ticks[i+1]<ticks[i]) return;
     for (UINT i=0; i<5; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
+    // Dynamic resolution may adjust the time allowance every few frames.
+    // Normalize each sample against its own submitted target.
+    if (sample.budget > 0)
+        r.budgetSum += double(ticks[5]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
     if (++r.measurements < 60) return;
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
@@ -158,11 +165,12 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.elapsed[3],r.elapsed[4],total,r.pressure);
     if (sample.budget > 0 && mode == 22u && !(sample.options & Protocol::RasterDisable::Adaptive))
     {
-        const double ratio = total/sample.budget;
+        const double ratio = r.budgetSum/r.measurements;
         r.pressure = std::clamp(r.pressure + (ratio > 1.08 ? 0.125f : ratio < 0.86 ? -0.125f : 0.f),0.f,1.f);
     }
     std::fill_n(r.elapsed,5,0.0);
     r.measurements = 0;
+    r.budgetSum = 0;
 }
 
 bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
@@ -173,11 +181,21 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
     {
         if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader) ||
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
-        if (mode >= 21u && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial) &&
-            !Pipeline(r.filter,log,"FilterRaster",DxrFilterRasterShader)) return false;
+        if (mode >= 21u && !r.filterFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial))
+        {
+            try
+            {
+                if (!Pipeline(r.filter,log,"FilterRaster",DxrFilterRasterShader)) return false;
+            }
+            catch (const std::exception& ex)
+            {
+                r.filterFailed = true;
+                log("DX12 spatial filter unavailable, using temporal only: %s",ex.what());
+            }
+        }
         if (!r.upload)
         {
-            CreateRaster();
+            CreateRaster(log);
             log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*92/1048576.0);
         }
         void* data = nullptr;
@@ -284,7 +302,7 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
         cmd->ResourceBarrier(1,&b);
         BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
     };
-    const bool hiz = r.count >= 256 && !(scene.RasterDisabled() & Protocol::RasterDisable::HiZ);
+    const bool hiz = r.hierarchy && r.count >= 256 && !(scene.RasterDisabled() & Protocol::RasterDisable::HiZ);
     draw(hiz ? 1 : 0);
     if (hiz)
     {

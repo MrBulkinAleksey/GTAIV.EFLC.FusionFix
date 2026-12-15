@@ -362,8 +362,11 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 if (steps > 1u && (giMode & 16u))
                 {
                     float speed = length(UnpackHalf2(s.panes.w)*float2(renderSize));
-                    if (speed > 12.0 || z > 80.0 || budgetPressure > 0.8) steps = 1u;
-                    else if (speed > 3.0 || z > 32.0 || budgetPressure > 0.45) steps = 2u;
+                    // Stagger the transition instead of changing every path at once.
+                    float demand = max(smoothstep(1.0,13.0,speed),smoothstep(20.0,90.0,z));
+                    demand = max(demand,smoothstep(0.12,0.95,budgetPressure));
+                    float threshold = float(Hash(index ^ (frame*0x27d4eb2du)) & 65535u)/65536.0;
+                    steps = 3u-uint(floor(2.0*demand+threshold));
                     if (steps < 3u) RasterCount(13u);
                 }
                 bounce = RasterTransport(ray,hit,index,p,reuse,steps);

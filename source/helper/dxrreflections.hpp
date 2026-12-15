@@ -786,7 +786,8 @@ namespace DxrReflections
                 const bool pathBudget = rasterView && sceneView && frame->Fx.Debug == 22u && requested > 0 &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) &&
                     raster.windowMode == frame->Fx.Debug && raster.window.options == scene.RasterDisabled() &&
-                    raster.window.width == width && raster.window.height == height && raster.window.budget == requested;
+                    raster.window.perf == disabled && raster.window.epoch == frame->SceneEpoch &&
+                    raster.window.width == width && raster.window.height == height && raster.window.budget > 0;
                 cb.budgetPressure = (std::max)(sceneView && rasterView ? (pathBudget ? raster.pressure : 0.f) : pressure, sharedPressure);
                 if (tiled && cb.budgetPressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 lastPressure = cb.budgetPressure > 0;
@@ -1061,7 +1062,7 @@ namespace DxrReflections
                     cb.giMode = consecutive ? 4u : 0u;
                     if (rasterGi && !giFailed && giReservoirs && raster.guide)
                         cb.giMode |= consecutive ? 2u : 1u;
-                    if (frame->Fx.Debug >= 21u && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= 8u;
+                    if (frame->Fx.Debug >= 21u && raster.filter && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= 8u;
                     if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= 16u;
                     if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
