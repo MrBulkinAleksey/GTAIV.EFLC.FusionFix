@@ -179,7 +179,7 @@ Check overlapping headlights and a flashing emergency vehicle passing a coloured
 
 ## Comparing light, glass and water
 
-Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual changes. A change discards history. Let the camera settle before comparing. Use 127 to disable the first seven additions. Use 262016 to disable the next eleven, or 262143 for both groups. The switches retain the shared shader code and storage layouts. For a comparison of the entire build, use the package from `d22eb3f6`.
+Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual changes. A change discards history. Let the camera settle before comparing. Use 127 to disable the first seven additions. Use 262016 to disable the next eleven, or 262143 for both groups. Use 1835008 for the three scene and lighting changes below, or 2097151 for all three groups. The switches retain the shared shader code and storage layouts. For a comparison of the entire build, use the package from `d22eb3f6`.
 
 | Value | Disabled feature | Comparison |
 | --- | --- | --- |
@@ -201,8 +201,17 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 32768 | Two glass displacements and reflected tint | Look through both side windows from the bonnet and rotate the camera. |
 | 65536 | Sun focusing by nearby curved vehicle glass | In bright sunlight check the ground behind a windshield. Flat panes should retain ordinary transmission. |
 | 131072 | Material-specific wet response | Compare masonry, cloth, paint and metal during rain and drying. |
+| 262144 | Stable dynamic and static slots | Wait for a full scene packet. Compare `DXR scene slots`, metadata uploads and scene CPU time while driving. |
+| 524288 | Full-packet TLAS updates and the relative compaction threshold | Compare `DXR TLAS decisions`, rebuilds, updates, build and trace time with traffic at the instance cap. |
+| 1048576 | One-frame surface lighting reuse | Enable adaptive GI and ray counters in the normal view. Compare `lighting skips`, diffuse traversal and surface shading while panning past sunlit walls and moving shadows. |
 
-The triangle cache reserves 2 MiB for static matte hits. It keys samples by triangle, material, world cell, view, normal and local light state. Road entries expire after three frames and other entries after ten. The GPU can remove storefront-only and emission-only records from the main TLAS when dedicated lists cover them and at least 128 records can be removed. The CPU still provides exact sizes. Main compaction uses an additional 1 MiB of descriptor storage. Tile coverage takes eight bytes per 8 × 8 tile.
+The triangle cache reserves 2 MiB for static matte hits. It keys samples by triangle, material, world cell, view, normal and local light state. Road entries expire after three frames and other entries after ten. The GPU can remove storefront-only and emission-only records from the main TLAS when dedicated lists cover them and at least 128 records and 1/16 of the list can be removed. The CPU still provides exact sizes. Main compaction uses an additional 1 MiB of descriptor storage. Tile coverage takes eight bytes per 8 × 8 tile.
+
+The main TLAS keeps a dynamic prefix and a static range. A full packet can update it after warmup if the layout stays compatible and changes stay within the movement and replacement limits. Streaming and changes in instance count may still require a rebuild. The static range can retain its ordering even when a texture upload requires refreshing its metadata.
+
+Stable lighting reuse covers receivers 12–35 m away. A five-frame pattern selects one phase below 0.5 pressure and two nonconsecutive phases at or above 0.5. Reprojection, local light and caster hashes, depth, normals, luminance and short-term variance must pass. Check for one-frame lag at shadow boundaries. Debug views disable this path.
+
+With `RayTracedTargetMs = 0`, the automatic controller removes the fastest and slowest samples from each 30-sample window. It reduces the target above 104% of frame time and restores it below 89% when resolution and effect quality have recovered. Compare the same camera path over several windows. A positive target holds the requested milliseconds fixed for timing comparisons. The helper still adjusts pressure against that target.
 
 The extra GI segment uses one in eight eligible proposals below 0.75 pressure. A fresh segment requires a static hit with a reliable screen sample. Its direction and distance share one word with the geometry term. Reuse checks both endpoints. Glossy links and paired headlamp shadows run below 0.6 pressure. The second glass displacement and the beam area estimate run below 0.35. These are bounded approximations.
 
