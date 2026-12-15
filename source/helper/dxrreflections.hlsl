@@ -3761,15 +3761,37 @@ void Temporal(uint3 id : SV_DispatchThreadID)
 // padded dispatch groups and lanes outside a partial last tile.
 groupshared float4 tileColor[144];
 groupshared float4 tileGuide[144];
-groupshared float tileDepth[144];
+groupshared float2 tileDepthNormalZ[144];
 groupshared uint needHalo;
 
 void LoadFilterTap(uint index, int2 p)
 {
     const int2 q = clamp(p, int2(0,0), int2(renderSize) - 1);
     tileColor[index] = parity == 0u ? reflectionHistoryB[q] : reflectionHistoryA[q];
-    tileDepth[index] = parity == 0u ? reflectionGeometryB[q].z : reflectionGeometryA[q].z;
-    tileGuide[index] = reflectionGuide[q];
+    const float depth = parity == 0u ? reflectionGeometryB[q].z : reflectionGeometryA[q].z;
+    float4 guide = reflectionGuide[q];
+    float normalZ = 0.0;
+    if (!(disabledOptimizations & 131072u))
+    {
+        const float3 normal = UnpackOctNormal(guide.xy);
+        guide.xy = normal.xy;
+        normalZ = normal.z;
+    }
+    tileDepthNormalZ[index] = float2(depth,normalZ);
+    tileGuide[index] = guide;
+}
+
+float3 FilterNormal(float2 xy, int index)
+{
+    if (disabledOptimizations & 131072u) return UnpackOctNormal(xy);
+    return float3(xy,tileDepthNormalZ[index].y);
+}
+
+// Bits identify the left, right, top and bottom edges reached by a 5x5 filter.
+uint FilterEdges(uint x, uint y, uint upper)
+{
+    return (x < 2u ? 1u : x >= upper ? 2u : 0u) |
+           (y < 2u ? 4u : y >= upper ? 8u : 0u);
 }
 
 [numthreads(8, 8, 1)]
@@ -3781,8 +3803,11 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (lane == 0u) needHalo = 0u;
     LoadFilterTap(uint(centreIndex), int2(id.xy));
     GroupMemoryBarrierWithGroupSync();
-    if (tileGuide[centreIndex].w >= 0.25 && tileColor[centreIndex].a > 0.08 && tileDepth[centreIndex] > 0.0)
-        InterlockedOr(needHalo, 1u);
+    const bool spatial = dispatched && all(id.xy < renderSize) && tileGuide[centreIndex].w >= 0.25 &&
+        tileColor[centreIndex].a > 0.08 && tileDepthNormalZ[centreIndex].x > 0.0;
+    const uint edges = (disabledOptimizations & 131072u) ? 15u : FilterEdges(lane % 8u,lane / 8u,6u);
+    const uint waveEdges = WaveActiveBitOr(spatial ? edges : 0u);
+    if (waveEdges && WaveIsFirstLane()) InterlockedOr(needHalo,waveEdges);
     GroupMemoryBarrierWithGroupSync();
     if (needHalo != 0u)
     {
@@ -3791,7 +3816,11 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             const uint x = j < 48u ? j % 12u : (j % 4u) + ((j & 2u) ? 8u : 0u);
             const uint y = j < 48u ? j / 12u + (j >= 24u ? 8u : 0u) : 2u + (j - 48u) / 4u;
-            LoadFilterTap(y * 12u + x, origin + int2(x, y));
+            // Corner samples require both adjacent edges. The union can
+            // overfetch corners but never drops a tap requested by a lane.
+            const uint required = FilterEdges(x,y,10u);
+            if ((needHalo & required) == required)
+                LoadFilterTap(y * 12u + x, origin + int2(x, y));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -3808,7 +3837,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         return;
     }
     const float4 centre = tileColor[centreIndex];
-    const float depthC = tileDepth[centreIndex];
+    const float depthC = tileDepthNormalZ[centreIndex].x;
     if (depthC <= 0.0)
     {
         outputReflection[coord] = 0.0;
@@ -3852,7 +3881,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float4 guide = tileGuide[centreIndex];
     const bool movingHit = guide.w < 0.0;
     guide.w = GuideRoughness(guide.w);
-    const float3 normal = UnpackOctNormal(guide.xy);
+    const float3 normal = FilterNormal(guide.xy,centreIndex);
     if (enhanced && (flags & FlagHistoryValid) && guide.z > 0.0 && guide.w < 0.25 && (!movingHit || displacement.w > 0.0))
     {
         bool valid;
@@ -3906,10 +3935,10 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 if (smallKernel && max(abs(x), abs(y)) > 1) continue;
                 const int k = centreIndex + y * 12 + x;
                 const float4 value = tileColor[k];
-                const float depthT = tileDepth[k];
+                const float depthT = tileDepthNormalZ[k].x;
                 if (value.a <= 0.08 || depthT <= 0.0 || abs(depthT - depthC) > tolerance) continue;
                 const float4 other = tileGuide[k];
-                if (abs(GuideRoughness(other.w) - guide.w) > 0.12 || dot(normal, UnpackOctNormal(other.xy)) < 0.9) continue;
+                if (abs(GuideRoughness(other.w) - guide.w) > 0.12 || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
                 if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
                 const float range = abs(other.z-guide.z) / max(0.35,guide.z * (0.1+guide.w));
                 const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
