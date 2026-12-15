@@ -6363,15 +6363,18 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out bool recycled)
 // Pack live rays at the front of the tile in direction octants. Keep
 // full precision and the original cell so ShadeDiffuseHit reconstructs
 // exactly the same sample, including on partial tiles.
-groupshared uint diffuseBins[2];
-groupshared float3 diffuseOrigins[64];
-groupshared float3 diffuseDirections[64];
-groupshared uint diffuseOwners[64];
+groupshared uint diffuseBins[4];
+groupshared float3 diffuseOrigins[128];
+groupshared float3 diffuseDirections[128];
+groupshared uint diffuseOwners[128];
 
-[numthreads(8, 8, 1)]
-void TraceDiffuseHits(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+[numthreads(16, 8, 1)]
+void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    uint2 cell = id.xy;
+    // Consecutive sets of 64 lanes own neighbouring 8x8 tiles. A shared
+    // octant queue packs their sparse rays into the same active waves.
+    const uint2 first = group.xy * uint2(16,8);
+    uint2 cell = first + uint2((lane & 7u) + ((lane >> 6u) * 8u), (lane >> 3u) & 7u);
     RayDesc ray;
     bool recycled;
     bool live = GatherDiffuseRay(cell, ray, recycled);
@@ -6381,26 +6384,36 @@ void TraceDiffuseHits(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         giReservoirs[cell * uint2(4,2) + uint2(3,0)] = recycled ? ReusedDiffuseTag : 0u;
     if (!(disabledOptimizations & 32u))
     {
-        if (lane < 2u) diffuseBins[lane] = 0u;
+        const uint partition = (qualityFlags & 8388608u) ? lane >> 6u : 0u;
+        const uint baseBin = partition*2u;
+        const uint firstLane = partition*64u;
+        if (lane < 4u) diffuseBins[lane] = 0u;
         GroupMemoryBarrierWithGroupSync();
         uint bin = (ray.Direction.x < 0.0 ? 1u : 0u) | (ray.Direction.y < 0.0 ? 2u : 0u) |
             (ray.Direction.z < 0.0 ? 4u : 0u);
         uint shift = (bin & 3u)*8u;
         uint2 vote = live ? (bin < 4u ? uint2(1,0) : uint2(0,1)) << shift : uint2(0,0);
-        uint2 votes = WaveActiveSum(vote);
-        uint2 base = 0u;
-        if (WaveIsFirstLane())
+        uint before = 0u;
+        if (WaveActiveAllEqual(baseBin))
         {
-            InterlockedAdd(diffuseBins[0],votes.x,base.x);
-            InterlockedAdd(diffuseBins[1],votes.y,base.y);
+            uint2 votes = WaveActiveSum(vote);
+            uint2 base = 0u;
+            if (WaveIsFirstLane())
+            {
+                InterlockedAdd(diffuseBins[baseBin],votes.x,base.x);
+                InterlockedAdd(diffuseBins[baseBin+1u],votes.y,base.y);
+            }
+            uint2 prefix = WaveReadLaneFirst(base) + WavePrefixSum(vote);
+            before = prefix[bin >> 2u];
         }
-        uint2 prefix = WaveReadLaneFirst(base) + WavePrefixSum(vote);
-        uint rank = (prefix[bin >> 2u] >> shift) & 255u;
+        else if (live)
+            InterlockedAdd(diffuseBins[baseBin + (bin >> 2u)],1u << shift,before);
+        uint rank = firstLane + ((before >> shift) & 255u);
         GroupMemoryBarrierWithGroupSync();
         uint count = 0u;
         [unroll] for (uint i = 0u; i < 8u; ++i)
         {
-            uint size = (diffuseBins[i >> 2u] >> ((i & 3u)*8u)) & 255u;
+            uint size = (diffuseBins[baseBin + (i >> 2u)] >> ((i & 3u)*8u)) & 255u;
             if (i < bin) rank += size;
             count += size;
         }
@@ -6411,9 +6424,9 @@ void TraceDiffuseHits(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             diffuseOwners[rank] = lane;
         }
         GroupMemoryBarrierWithGroupSync();
-        if (lane >= count) return;
+        if (lane >= firstLane + count) return;
         uint owner = diffuseOwners[lane];
-        cell = (id.xy & ~7u) + uint2(owner & 7u, owner >> 3u);
+        cell = first + uint2((owner & 7u) + ((owner >> 6u) * 8u), (owner >> 3u) & 7u);
         ray = DiffuseSegment(diffuseOrigins[lane], diffuseDirections[lane]);
     }
     else if (!live) return;

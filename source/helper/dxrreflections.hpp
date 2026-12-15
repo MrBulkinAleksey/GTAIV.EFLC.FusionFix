@@ -1293,7 +1293,7 @@ namespace DxrReflections
                     if (deferred)
                     {
                         cmd->SetPipelineState(psoDiffuseHits.Get());
-                        cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+                        cmd->Dispatch((width + 31) / 32, (height + 15) / 16, 1);
                         UavBarrier(cmd, giReservoirs.Get());
                     }
                     if (queryHeap)
