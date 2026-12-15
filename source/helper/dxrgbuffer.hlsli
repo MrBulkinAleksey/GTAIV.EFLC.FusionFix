@@ -1492,3 +1492,39 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     }
 #endif
 }
+
+// Universal 2-pass HDR bloom PostFX reusing the dead opposite history texture
+// as scratch (zero extra VRAM, live temporal history stays untouched).
+[numthreads(8,8,1)]
+void PostFxRaster(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+#ifdef DXR_POSTFX_COMBINE
+    static const int2 taps[9] = {
+        int2(0,0), int2(2,0), int2(-2,0), int2(0,2), int2(0,-2),
+        int2(4,4), int2(-4,4), int2(4,-4), int2(-4,-4)
+    };
+    static const float weights[9] = { 0.24, 0.12, 0.12, 0.12, 0.12, 0.07, 0.07, 0.07, 0.07 };
+    float3 bloom = 0.0;
+    [unroll] for (uint k=0u; k<9u; ++k)
+    {
+        int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
+        bloom += ScratchSignal(uint2(q)).rgb * weights[k];
+    }
+    float4 cur = litComposite[p];
+    litComposite[p] = float4(min(cur.rgb + bloom * 0.14, 65504.0), cur.a);
+#else
+    static const int2 taps[5] = { int2(0,0), int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };
+    float3 acc = 0.0;
+    [unroll] for (uint k=0u; k<5u; ++k)
+    {
+        int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
+        float3 c = min(litComposite[uint2(q)].rgb, 12.0);
+        float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float knee = max(0.0, luma - 1.25) / max(luma, 1e-4);
+        acc += c * knee * (k == 0u ? 0.36 : 0.16);
+    }
+    StoreScratchSignal(p, float4(acc, 0.0));
+#endif
+}

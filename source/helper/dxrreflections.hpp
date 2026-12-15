@@ -55,6 +55,8 @@
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 #include "dxr_FilterRasterWide.h"
+#include "dxr_PostFxExtract.h"
+#include "dxr_PostFxCombine.h"
 
 namespace DxrReflections
 {
@@ -1143,6 +1145,9 @@ namespace DxrReflections
                     if (rasterPrimary && raster.count > 0) cb.giMode |= 65536u;
                     if (raster.exportGuides && raster.diffuseAlbedo && raster.specularAlbedo && raster.normalRoughness)
                         cb.giMode |= 262144u;
+                    if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::PostFx) &&
+                        raster.postFxExtract && raster.postFxCombine)
+                        cb.giMode |= 524288u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
                     if (cameraRays && singleStep && !(cb.giMode & 256u))
@@ -1441,6 +1446,15 @@ namespace DxrReflections
                                 cmd->SetPipelineState(raster.filterWide.Get());
                                 cmd->Dispatch(gx,gy,1);
                             }
+                        }
+                        if (cb.giMode & 524288u)
+                        {
+                            UavBarrier(cmd,nullptr);
+                            cmd->SetPipelineState(raster.postFxExtract.Get());
+                            cmd->Dispatch(gx,gy,1);
+                            UavBarrier(cmd,nullptr);
+                            cmd->SetPipelineState(raster.postFxCombine.Get());
+                            cmd->Dispatch(gx,gy,1);
                         }
                         rasterStamp(7);
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested,cameraRays,cb.giMode};

@@ -339,8 +339,9 @@ namespace RenderScene
         constexpr uint32_t DemodFilter = 32u << Shift;
         constexpr uint32_t CompactedBounce = 64u << Shift;
         constexpr uint32_t RasterPrimary = 128u << Shift;
+        constexpr uint32_t PostFx = 256u << Shift;
         constexpr uint32_t Mask = ForceQueue | WorldCache | SplitBounce | SingleBounce |
-            FastDiffuse | DemodFilter | CompactedBounce | RasterPrimary;
+            FastDiffuse | DemodFilter | CompactedBounce | RasterPrimary | PostFx;
     }
 
     constexpr bool IndependentCamera(uint32_t view, uint32_t options)

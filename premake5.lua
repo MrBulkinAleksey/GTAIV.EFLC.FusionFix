@@ -360,6 +360,8 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_5 -E CompositeRaster -D DXR_RASTER=1 -O3 -WX -Vn DxrCompositeRasterShader -Fh \"../build/dxr_CompositeRaster.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E FilterRaster -D DXR_RASTER=1 -O3 -WX -Vn DxrFilterRasterShader -Fh \"../build/dxr_FilterRaster.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E FilterRaster -D DXR_RASTER=1 -D DXR_FILTER_WIDE=1 -O3 -WX -Vn DxrFilterRasterWideShader -Fh \"../build/dxr_FilterRasterWide.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E PostFxRaster -D DXR_RASTER=1 -O3 -WX -Vn DxrPostFxExtractShader -Fh \"../build/dxr_PostFxExtract.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E PostFxRaster -D DXR_RASTER=1 -D DXR_POSTFX_COMBINE=1 -O3 -WX -Vn DxrPostFxCombineShader -Fh \"../build/dxr_PostFxCombine.h\" \"../source/helper/dxrreflections.hlsl\"",
    }
 
    local gamedir = envdir("GTAIV_DIR")
