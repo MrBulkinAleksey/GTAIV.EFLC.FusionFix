@@ -1666,6 +1666,16 @@ float3 ClusterOrigin()
     return float3(gridOrigin.xy, eyePosition.z - 32.0);
 }
 
+// Only surface lighting uses this grid. Spot attenuation reaches zero
+// at squared normalized distance 1 - sqrt(1/3). Leave a rounding margin.
+bool ReachesCluster(uint i, float3 center)
+{
+    float3 d = max(0.0,abs(lights[i].position-center)-float3(6.02,6.02,4.02));
+    float inv = lights[i].inverseRadius;
+    float limit = (lights[i].flags & LightFlagSpot) ? 0.423 : 1.0001;
+    return dot(d,d)*inv*inv <= limit;
+}
+
 uint ClusterLightMask(uint3 cell, uint word)
 {
     uint mask = 0u;
@@ -1681,9 +1691,7 @@ uint ClusterLightMask(uint3 cell, uint word)
             bits &= bits-1u;
             uint i = word*32u + bit;
             if (i >= lightCount) break;
-            float3 d = max(0.0,abs(lights[i].position-center)-float3(6.02,6.02,4.02));
-            float inv = lights[i].inverseRadius;
-            if (dot(d,d)*inv*inv <= 1.0001) mask |= 1u << bit;
+            if (ReachesCluster(i,center)) mask |= 1u << bit;
         }
     }
     return mask;
@@ -1694,8 +1702,8 @@ bool DenseLightCell(uint key)
     return (denseLightCells[key >> 7u][(key >> 5u) & 3u] & (1u << (key & 31u))) != 0u;
 }
 
-// Sparse headers select nonempty lamp words in submission order. Dense
-// clusters store two words of leaves in depth-first order instead.
+// Both headers select nonempty lamp words. Dense bits address positions
+// in depth-first tree order, sparse bits address submission indices.
 static const uint ClusterHeaders = 32u*32u*8u*10u;
 static const uint DenseCluster = 0x80000000u;
 
@@ -1709,7 +1717,7 @@ uint ClusterLeafMask(float3 center, uint firstLeaf)
         float4 low = lightNodes[2u * node];
         float4 high = lightNodes[2u * node + 1u];
         // Expand each leaf box by the cluster half extents and the same
-        // rounding margin as ClusterLightMask. Receivers retest exact bounds.
+        // rounding margin as ReachesCluster. Receivers retest exact bounds.
         float3 d = max(0.0, max(low.xyz - center, center - high.xyz) - float3(6.02,6.02,4.02));
         if (low.w > 0.0 && dot(d,d) * high.w * high.w <= 1.0001)
             mask |= 1u << bit;
@@ -1739,9 +1747,35 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
     if (passOptions.z && DenseLightCell(id.y / 2u * 16u + id.x / 2u))
     {
         float3 center = ClusterOrigin() + (float3(id)+0.5)*float3(12,12,8);
-        sharedLightGrid[base] = ClusterLeafMask(center, 0u);
-        sharedLightGrid[base+1u] = ClusterLeafMask(center, 32u);
-        sharedLightGrid[ClusterHeaders+base/10u] = DenseCluster;
+        // Expand each surviving leaf once per cluster. Preserve tree order
+        // for reservoir sampling and never touch the two shadow hints.
+        uint header = DenseCluster;
+        uint word = 0u, mask = 0u;
+        [unroll] for (uint halfIndex = 0u; halfIndex < 2u; ++halfIndex)
+        {
+            uint leaves = ClusterLeafMask(center, halfIndex * 32u);
+            [loop] while (leaves)
+            {
+                uint leaf = firstbitlow(leaves) + halfIndex * 32u;
+                leaves &= leaves - 1u;
+                uint end = (leaf + 1u) * lightCount / 64u;
+                [loop] for (uint j = leaf * lightCount / 64u; j < end; ++j)
+                {
+                    uint i = lightOrder[j >> 2u][j & 3u];
+                    if (!ReachesCluster(i,center)) continue;
+                    if ((j >> 5u) != word)
+                    {
+                        if (mask) sharedLightGrid[base+word] = mask;
+                        word = j >> 5u;
+                        mask = 0u;
+                    }
+                    header |= 1u << word;
+                    mask |= 1u << (j & 31u);
+                }
+            }
+        }
+        if (mask) sharedLightGrid[base+word] = mask;
+        sharedLightGrid[ClusterHeaders+base/10u] = header;
         return;
     }
     uint words = 0u;
@@ -1835,14 +1869,8 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
         uint header = sharedLightGrid[ClusterHeaders+base/10u];
         // Fall back to the original iterator if the two grid resolutions
         // rounded to different cell types at a boundary.
-        if (iter.tree != (header == DenseCluster)) return iter;
-        if (iter.tree)
-        {
-            iter.node = sharedLightGrid[base];
-            iter.pendingWords = sharedLightGrid[base+1u];
-        }
-        else
-            iter.pendingWords = header;
+        if (iter.tree != ((header & DenseCluster) != 0u)) return iter;
+        iter.pendingWords = header & 255u;
     }
     iter.cluster = offset;
     return iter;
@@ -1854,45 +1882,26 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
 bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, uint fogSlice = 9u)
 {
     index = 0u;
-    if (iter.tree)
+    if (iter.tree && !iter.cluster)
     {
         [loop]
         while (!iter.remaining)
         {
             uint node = iter.node;
-            if (iter.cluster)
-            {
-                // In clustered tree mode node and pendingWords hold the low
-                // and high leaf masks. Always exhaust the lower half first.
-                if (iter.node)
-                {
-                    node = 64u + firstbitlow(iter.node);
-                    iter.node &= iter.node - 1u;
-                }
-                else
-                {
-                    if (!iter.pendingWords) return false;
-                    node = 96u + firstbitlow(iter.pendingWords);
-                    iter.pendingWords &= iter.pendingWords - 1u;
-                }
-            }
-            else if (!node) return false;
+            if (!node) return false;
             float4 low = lightNodes[2u * node];
             float4 high = lightNodes[2u * node + 1u];
             float3 delta = max(0.0, max(low.xyz - iter.position, iter.position - high.xyz));
             float range = saturate(1.0 - dot(delta,delta) * high.w * high.w);
             bool visit = low.w * range * range > threshold;
-            if (!iter.cluster)
+            if (visit && node < 64u)
             {
-                if (visit && node < 64u)
-                {
-                    iter.node = 2u * node;
-                    continue;
-                }
-                // Climb past completed right children to the next sibling.
-                uint ancestor = node >> firstbitlow(~node);
-                iter.node = ancestor == 0u ? 0u : ancestor + 1u;
+                iter.node = 2u * node;
+                continue;
             }
+            // Climb past completed right children to the next sibling.
+            uint ancestor = node >> firstbitlow(~node);
+            iter.node = ancestor == 0u ? 0u : ancestor + 1u;
             if (visit)
             {
                 uint leaf = node - 64u;
@@ -1933,6 +1942,7 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
     }
     index = (iter.word - 1u) * 32u + firstbitlow(iter.remaining);
     iter.remaining &= iter.remaining - 1u;
+    if (iter.tree) index = lightOrder[index >> 2u][index & 3u];
     return index < lightCount;
 }
 
