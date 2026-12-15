@@ -1047,14 +1047,16 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + FogOffset, &fog, sizeof(fog));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
-                if (!gridFailed && !sceneView && cb.lightCount >= 8 && (reflections || (cb.flags & F::DiffuseGI)) &&
+                const bool sunGrid = surfaceLighting && blockers && (cb.flags & F::SunShadows) && cb.sunIntensity > 0 &&
+                    !(cb.qualityFlags & 4194304u) && !(disabled & Protocol::PerfDisable::Blockers);
+                if (!gridFailed && !sceneView && (sunGrid || (cb.lightCount >= 8 && (reflections || (cb.flags & F::DiffuseGI)))) &&
                     !(disabled & Protocol::PerfDisable::LightGrid))
                 {
                     try
                     {
                         if (Pipeline(psoBuildGrid, log, "BuildLightGrid", DxrBuildLightGridShader))
                         {
-                            if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 11 * sizeof(uint32_t));
+                            if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 15 * sizeof(uint32_t));
                             // State 1 clears the two hint words. State 2 keeps only
                             // triangle candidates, never a previous visibility result.
                             const bool retain = gridReady && !resetCache && (cb.flags & F::HistoryValid) &&
@@ -1484,7 +1486,7 @@ namespace DxrReflections
         uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
         static constexpr UINT WaterCount = 52;
-        static constexpr UINT EventCount = 61; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 62; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1818,9 +1820,9 @@ namespace DxrReflections
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
                 events[2]/profiles, events[3]/profiles, events[10]/profiles, events[4]/profiles, events[5]/profiles,
                 events[8]/profiles, events[7] ? events[6]*100.0/events[7] : 0.0, events[7]/profiles);
-            log("DXR reuse per frame: surface %llu/%llu, hybrid skips %llu, stable tile skips %llu, GI links %llu/%llu, specular rays %llu, lighting skips %llu",
+            log("DXR reuse per frame: surface %llu/%llu, hybrid skips %llu, stable tile skips %llu, GI links %llu/%llu, specular rays %llu, lighting skips %llu, world sun hits %llu",
                 events[54]/profiles, events[53]/profiles, events[55]/profiles, events[56]/profiles,
-                events[58]/profiles, events[57]/profiles, events[59]/profiles, events[60]/profiles);
+                events[58]/profiles, events[57]/profiles, events[59]/profiles, events[60]/profiles, events[61]/profiles);
             if (events[27] || events[31])
                 log("DXR environment per frame: %llu eligible, %llu sky skips, %llu facade skips, %llu bounded rays, %llu rejected or unavailable",
                     events[27]/profiles, events[28]/profiles, events[29]/profiles, events[30]/profiles, events[31]/profiles);

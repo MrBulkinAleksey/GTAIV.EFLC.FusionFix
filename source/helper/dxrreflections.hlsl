@@ -238,7 +238,7 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Secondary shadow segments in the grid and verified opaque blockers.
 #define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 61
+#define LENS_START 62
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -1827,6 +1827,14 @@ bool DenseLightCell(uint key)
 // Both headers select nonempty lamp words. Dense bits address positions
 // in depth-first tree order, sparse bits address submission indices.
 static const uint ClusterHeaders = 32u*32u*8u*10u;
+// Four extra words per cluster form a world-aligned 64 x 64 x 8
+// ring of 4 m cells. Aliases only replace hints, never visibility.
+static const uint SunHints = 32u*32u*8u*11u;
+uint SunHintIndex(float3 origin)
+{
+    uint3 xyz = uint3(int3(floor(origin / 4.0))) & uint3(63,63,7);
+    return SunHints + xyz.x + 64u*(xyz.y + 64u*xyz.z);
+}
 static const uint DenseCluster = 0x80000000u;
 
 uint ClusterLeafMask(float3 center, uint firstLeaf)
@@ -1850,6 +1858,11 @@ uint ClusterLeafMask(float3 center, uint firstLeaf)
 [numthreads(8,8,1)]
 void BuildLightGrid(uint3 id : SV_DispatchThreadID)
 {
+    if (gridState != 2u && id.z < 8u && !(qualityFlags & 4194304u))
+    {
+        uint at = SunHints + 4u*(id.x + 32u*(id.y + 32u*id.z));
+        [unroll] for (uint j = 0; j < 4u; ++j) sharedLightGrid[at+j] = 0u;
+    }
     if (disabledOptimizations & 4096u)
     {
         uint word = id.z & 7u;
@@ -5353,8 +5366,28 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
             return true;
         }
     }
+    const bool useWorld = blockerCount && gridState && !(qualityFlags & 4194304u);
+    const uint worldSlot = SunHintIndex(origin);
+    uint cached = 0u;
+    if (useWorld)
+    {
+        InterlockedOr(sharedLightGrid[worldSlot], 0u, cached);
+        if (cached != hint && OccludesSegment(cached, origin, dir, limit))
+        {
+            building = (instanceMeta.Load(((cached-1u)/4u)*MetaStride+88u) & 1u) != 0u;
+            shadowBlockers[slot] = cached;
+            CountEvent(45);
+            CountEvent(61);
+            return true;
+        }
+    }
     uint key;
     bool blocked = QueryBlocker(origin, dir, limit, building, key);
+    if (useWorld && building && key && cached != key)
+    {
+        uint unused;
+        InterlockedCompareExchange(sharedLightGrid[worldSlot], cached, key, unused);
+    }
     if (cluster && building && key)
     {
         uint unused;
