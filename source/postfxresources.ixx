@@ -905,7 +905,8 @@ public:
     float CloudLightDir[3] = {};
     uint32_t nCloudLightFrame = 0;
     // The game's own deferred_lighting globals (c18 gDirectionalColour, c37 gLightAmbient0, c38 gLightAmbient1)
-    // captured in BindLightingInputs so DXR reflections match the HDR brightness of SSR day and night.
+    // captured together with c17 on the main directional draw.
+    float GameDirLightDirection[3] = {};
     float GameDirLightColor[3] = {};
     float GameDirLightIntensity = 0.0f;
     float GameDirSpecular = -1.0f;

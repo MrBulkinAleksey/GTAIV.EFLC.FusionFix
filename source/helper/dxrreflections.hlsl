@@ -3105,7 +3105,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     if (solid)
     {
         const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
-        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence);
+        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence, 1.0, true);
         light = InspectHit(hit, light);
     }
     float emissionDistance;
@@ -3391,7 +3391,7 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
         return SkyRadiance(bounce.Direction);
     float confidence;
     return ShadeHit(hit, bounce.Origin + hit.t * bounce.Direction, eye, -bounce.Direction,
-                    0.002, false, confidence);
+                    0.002, false, confidence, 1.0, true);
 }
 
 struct ReflectionJob
@@ -6115,7 +6115,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             float confidence = 0.0;
             if (solid)
             {
-                radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,EyePosition(),-ray.Direction,rough,false,confidence);
+                radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,EyePosition(),-ray.Direction,rough,false,confidence,1.0,true);
                 // Reflect the remote hit through the tangent plane. A moving
                 // object can reuse the previous target only with known motion.
                 virtualWaterHit += reflect(hit.t*ray.Direction + hit.paneOffset + hit.motion.xyz,n);

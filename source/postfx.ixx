@@ -25,6 +25,7 @@ export module postfx;
 import common;
 import comvars;
 import d3dx9_43;
+import drawcapture;
 import framegeneration;
 import framehistory;
 import hdr;
@@ -739,6 +740,7 @@ private:
             if (i < std::size(kSections))
                 ProfilerMark(device, kSections[i], begin);
         };
+        DrawCapture::AddObserver(&CaptureDirectionalLight);
         RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;
         RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
         {
@@ -837,15 +839,13 @@ private:
                 const auto& sunsetCol = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
                 const float usedLen = std::sqrt(R.CloudLastUsedSun[0] * R.CloudLastUsedSun[0] +
                     R.CloudLastUsedSun[1] * R.CloudLastUsedSun[1] + R.CloudLastUsedSun[2] * R.CloudLastUsedSun[2]);
-                // Prefer the game's own deferred_lighting globals (c17/c18/c37) captured in BindLightingInputs:
-                // they are already in RAGE's exact linear HDR units for both daytime sun and nighttime moon/ambient,
-                // so off-screen DXR hits match on-screen SSR brightness seamlessly.
-                const bool hasGameLights = R.nGameLightsFrame != 0;
+                // Only trust a complete snapshot from the directional draw.
+                const bool hasGameLights = R.nGameLightsFrame && FrameHistory::Frame() - R.nGameLightsFrame <= 1u;
                 if (hasGameLights)
                 {
                     for (int i = 0; i < 3; ++i)
                     {
-                        out.SunDirection[i] = R.CloudLightDir[i];
+                        out.SunDirection[i] = R.GameDirLightDirection[i];
                         out.SunColor[i] = R.GameDirLightColor[i];
                         // Blend slight downward hemisphere delta (c38) into base ambient (c37)
                         out.AmbientColor[i] = (std::max)(0.02f, R.GameAmbient0[i] + R.GameAmbient1[i] * 0.15f);
@@ -853,8 +853,7 @@ private:
                     out.SunIntensity = R.GameDirLightIntensity;
                     // Reconstruct hidden bodywork with the same directional and
                     // hemisphere constants as the visible deferred pass.
-                    if (R.nCloudLightFrame == R.nGameLightsFrame && R.GameDirSpecular >= 0.f &&
-                        FrameHistory::Frame() - R.nGameLightsFrame <= 2u)
+                    if (R.GameDirSpecular >= 0.f)
                     {
                         auto& paint = out.Paint;
                         for (int i = 0; i < 3; ++i)
@@ -2080,6 +2079,11 @@ private:
                 const auto& sky = rage::grmShaderInfo::getShaderParamData(R.CloudSkyColorIdx);
                 const auto& moon = rage::grmShaderInfo::getShaderParamData(R.CloudMoonPositionIdx);
                 const float* k = R.CloudShadowConsts;
+                log.Component("DXR");
+                log.Printf("directional draw frame %u now %u, sun %.3f %.3f %.3f, RGB %.3f %.3f %.3f x %.3f, spec %.3f\n",
+                    R.nGameLightsFrame, FrameHistory::Frame(), R.GameDirLightDirection[0], R.GameDirLightDirection[1],
+                    R.GameDirLightDirection[2], R.GameDirLightColor[0], R.GameDirLightColor[1], R.GameDirLightColor[2],
+                    R.GameDirLightIntensity, R.GameDirSpecular);
                 log.Component("Clouds");
                 log.Printf("clouds lit from %.3f %.3f %.3f; the sky's sun %.3f %.3f %.3f; the game's light %.3f %.3f %.3f (frame %u, now %u); sky axis signs %+.0f %+.0f\n",
                         R.CloudLastUsedSun[0], R.CloudLastUsedSun[1], R.CloudLastUsedSun[2], R.CloudLastSkySun[0], R.CloudLastSkySun[1],
@@ -3089,6 +3093,44 @@ private:
     }
 
 public:
+    // BindLightingInputs runs before RAGE has installed the sun shader.
+    // Read the real device once the directional pass has its G-buffer bound.
+    static void CaptureDirectionalLight(IDirect3DDevice9* device, D3DPRIMITIVETYPE, UINT)
+    {
+        if (nLightingStage != 1 || !device) return;
+        auto& R = PostFxResources;
+        const auto frame = FrameHistory::Frame();
+        if (R.nGameLightsFrame == frame || !R.mDiffuseRT || !R.mNormalRT || !R.mSpecularRT) return;
+        auto bound = [&](DWORD sampler, IDirect3DBaseTexture9* expected)
+        {
+            IDirect3DBaseTexture9* texture = nullptr;
+            if (!expected || FAILED(device->GetTexture(sampler, &texture))) return false;
+            const bool match = texture == expected;
+            SAFE_RELEASE(texture);
+            return match;
+        };
+        if (!bound(0, R.mDiffuseRT->mD3DTexture) || !bound(1, R.mNormalRT->mD3DTexture) ||
+            !bound(2, R.mSpecularRT->mD3DTexture)) return;
+        float direct[2][4]{}, ambient[2][4]{};
+        if (FAILED(device->GetPixelShaderConstantF(17, direct[0], 2)) ||
+            FAILED(device->GetPixelShaderConstantF(37, ambient[0], 2))) return;
+        const auto& light = direct[0];
+        const float len = std::sqrt(light[0]*light[0] + light[1]*light[1] + light[2]*light[2]);
+        if (!(len > 0.9f && len < 1.1f && direct[1][3] >= 0.f && direct[1][3] < 64.f)) return;
+        for (int i = 0; i < 3; ++i)
+            if (!std::isfinite(direct[1][i]) || !std::isfinite(ambient[0][i]) || !std::isfinite(ambient[1][i])) return;
+        for (int i = 0; i < 3; ++i)
+        {
+            R.GameDirLightDirection[i] = -light[i] / len;
+            R.GameDirLightColor[i] = (std::max)(0.f, direct[1][i]);
+            R.GameAmbient0[i] = (std::max)(0.f, ambient[0][i]);
+            R.GameAmbient1[i] = std::clamp(ambient[1][i], -32.f, 32.f);
+        }
+        R.GameDirSpecular = light[3] >= 0.f && light[3] < 64.f ? light[3] : -1.f;
+        R.GameDirLightIntensity = direct[1][3];
+        R.nGameLightsFrame = frame;
+    }
+
     // What deferred_lighting reads besides the game's own inputs: s3 the SSR result (the cleared
     // SSR target while SSR is off, else a transparent 1x1), s9 the contact shadows while they
     // are valid, s8 the indirect light, c202-c204 the local light contact shadow constants, and
@@ -3096,8 +3138,7 @@ public:
     static void BindLightingInputs(IDirect3DDevice9* pDevice)
     {
         auto& R = PostFxResources;
-        // gDirectionalLight (c17), gDirectionalColour (c18), gLightAmbient0 (c37), gLightAmbient1 (c38)
-        // are RAGE globals in the same registers for every lighting shader.
+        // Cloud direction is also needed before the directional draw.
         {
             float light[4] = {};
             if (SUCCEEDED(pDevice->GetPixelShaderConstantF(17, light, 1)))
@@ -3107,25 +3148,8 @@ public:
                 {
                     for (int i = 0; i < 3; ++i)
                         R.CloudLightDir[i] = -light[i] / len;
-                    R.GameDirSpecular = std::isfinite(light[3]) && light[3] >= 0.f && light[3] < 64.f ? light[3] : -1.f;
                     R.nCloudLightFrame = FrameHistory::Frame();
                 }
-            }
-            float dirCol[4] = {}, amb0[4] = {}, amb1[4] = {};
-            if (SUCCEEDED(pDevice->GetPixelShaderConstantF(18, dirCol, 1)) &&
-                SUCCEEDED(pDevice->GetPixelShaderConstantF(37, amb0, 1)) &&
-                SUCCEEDED(pDevice->GetPixelShaderConstantF(38, amb1, 1)) &&
-                std::isfinite(dirCol[3]) && dirCol[3] >= 0.0f && dirCol[3] < 64.0f &&
-                std::isfinite(amb0[0]) && amb0[0] >= 0.0f && amb0[0] < 64.0f)
-            {
-                for (int i = 0; i < 3; ++i)
-                {
-                    R.GameDirLightColor[i] = (std::max)(0.0f, dirCol[i]);
-                    R.GameAmbient0[i] = (std::max)(0.0f, amb0[i]);
-                    R.GameAmbient1[i] = std::isfinite(amb1[i]) ? std::clamp(amb1[i], -32.0f, 32.0f) : 0.0f;
-                }
-                R.GameDirLightIntensity = dirCol[3];
-                R.nGameLightsFrame = FrameHistory::Frame();
             }
         }
         // globalScalars.w, the game's scale of its reflections (set from 0xaf3af6 each frame), for SSR on car bodies.
