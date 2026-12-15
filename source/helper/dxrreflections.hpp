@@ -1232,40 +1232,44 @@ namespace DxrReflections
                 if (lighting)
                 {
                     if (reflections && !traceGlass) UavBarrier(cmd, nullptr);
-                    if (cb.flags & F::Probes)
+                    auto updateProbes = [&](ID3D12GraphicsCommandList* target)
                     {
-                        cmd->SetPipelineState(psoProbes.Get());
-                        cmd->Dispatch(2, 2, 8);
-                        UavBarrier(cmd, nextProbes.Get());
+                        if (!(cb.flags & F::Probes)) return;
+                        UavBarrier(target, nextProbes.Get());
+                        target->SetPipelineState(psoProbes.Get());
+                        target->Dispatch(2, 2, 8);
+                        UavBarrier(target, nextProbes.Get());
+                    };
+                    auto integrate = [&](ID3D12GraphicsCommandList* target)
+                    {
+                        if (!(cb.flags & F::Fog)) return;
+                        if (fog.cache) UavBarrier(target, fogCells.Get());
+                        target->SetPipelineState(psoFog.Get());
+                        target->Dispatch(20, 12, 1);
+                        UavBarrier(target, froxels.Get());
+                        if (fog.cache) UavBarrier(target, fogCells.Get());
+                    };
+                    // Both dispatches read the last completed probe atlas.
+                    // Counter collection writes the direct queue's work list.
+                    bool overlap = false;
+                    if ((cb.flags & (F::Fog | F::Probes)) && asyncFog && !profile &&
+                        !(disabled & Protocol::PerfDisable::AsyncFog) && asyncFog->Prepare(device, slot))
+                    {
+                        auto* target = asyncFog->integrate.Get();
+                        bind(target);
+                        updateProbes(target);
+                        integrate(target);
+                        overlap = SUCCEEDED(target->Close());
+                        if (!overlap)
+                        {
+                            asyncFog->tail->Close();
+                            asyncFog->failed = true;
+                        }
                     }
+                    if (!overlap) updateProbes(cmd);
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 6);
-                    bool overlapFog = false;
-                    if (cb.flags & F::Fog)
-                    {
-                        auto integrate = [&](ID3D12GraphicsCommandList* target)
-                        {
-                            if (fog.cache) UavBarrier(target, fogCells.Get());
-                            target->SetPipelineState(psoFog.Get());
-                            target->Dispatch(20, 12, 1);
-                            UavBarrier(target, froxels.Get());
-                            if (fog.cache) UavBarrier(target, fogCells.Get());
-                        };
-                        // Counter collection writes the direct queue's work list.
-                        if (asyncFog && !profile && !(disabled & Protocol::PerfDisable::AsyncFog) &&
-                            asyncFog->Prepare(device, slot))
-                        {
-                            bind(asyncFog->integrate.Get());
-                            integrate(asyncFog->integrate.Get());
-                            overlapFog = SUCCEEDED(asyncFog->integrate->Close());
-                            if (!overlapFog)
-                            {
-                                asyncFog->tail->Close();
-                                asyncFog->failed = true;
-                            }
-                        }
-                        if (!overlapFog) integrate(cmd);
-                    }
+                    if (!overlap) integrate(cmd);
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 7);
                     if (deferred)
@@ -1298,7 +1302,7 @@ namespace DxrReflections
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 10);
-                    if (overlapFog)
+                    if (overlap)
                     {
                         Check(cmd->Close(), "DXR pre-resolve list");
                         asyncFog->pending = true;
@@ -1360,12 +1364,13 @@ namespace DxrReflections
                     waterProbeReady[slot] = detectWater;
                 }
                 const UINT paths = (sorted ? 1u : 0u) | (changes.gridState ? 2u : 0u) |
-                    (asyncFog && asyncFog->pending ? 4u : 0u);
+                    (asyncFog && asyncFog->pending ? ((cb.flags & F::Fog ? 4u : 0u) |
+                        (cb.flags & F::Probes ? 8u : 0u)) : 0u);
                 if (paths != lastPaths)
                 {
                     lastPaths = paths;
-                    log("DXR active paths: sorted hits %u, shared light grid %u, async fog %u",
-                        paths & 1u, (paths >> 1u) & 1u, paths >> 2u);
+                    log("DXR active paths: sorted hits %u, shared light grid %u, async fog %u, async probes %u",
+                        paths & 1u, (paths >> 1u) & 1u, (paths >> 2u) & 1u, paths >> 3u);
                 }
                 probeReady = lighting && (cb.flags & F::Probes);
                 if (probeReady) probes.Swap(nextProbes);

@@ -1819,8 +1819,10 @@ uint ClusterOffset(float3 pos)
 
 bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
 
-bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind)
+bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass)
 {
+    // Probes may run before the direct queue has populated sharedLightGrid.
+    if (probePass) return TraceShadowAny(origin,dir,limit);
 #ifdef DXR_DIRECT_TRACE
     return TraceShadowAny(origin,dir,limit);
 #else
@@ -2247,7 +2249,7 @@ float3 CachedBounce(float3 pos, float3 n)
         w.z * probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)].rgb);
 }
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false)
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -2275,7 +2277,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
-        if (nl > 0.0 && !SecondaryShadow(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0),0u))
+        if (nl > 0.0 && !SecondaryShadow(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
         {
             const float3 sunLight = sunColor * sunIntensity;
             // The game adds the sun after the shadow test, outside the
@@ -2290,7 +2292,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             }
         }
         else if (hit.foliage && nl < 0.0 &&
-                 !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0),0u))
+                 !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
         {
             // Thin cutout leaves transmit tinted backlight without changing alpha.
             diffuse += albedo * sunColor * sunIntensity * (-nl * 0.28);
@@ -2315,7 +2317,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #ifdef DXR_DIRECT_TRACE
     LightIterator iter = BeginLights(worldPos);
 #else
-    LightIterator iter = BeginSurfaceLights(worldPos);
+    LightIterator iter = BeginLights(worldPos);
+    if (!probePass) iter = BeginSurfaceLights(worldPos);
 #endif
     uint i;
     [loop]
@@ -2356,7 +2359,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (light.flags & LightFlagEmergency)
         {
             const float dist = sqrt(distSq);
-            if (!SecondaryShadow(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35),1u))
+            if (!SecondaryShadow(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35),1u,probePass))
             {
                 const float3 rad = light.color * atten;
                 diffuse += albedo * rad;
@@ -2424,7 +2427,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if ((primary || rank == 0u) && hit.t < 50.0)
         {
             const float dist = length(toLight);
-            if (SecondaryShadow(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35),1u))
+            if (SecondaryShadow(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35),1u,probePass))
                 continue;
             if (hit.t < 35.0 && (primary || budgetPressure < 0.5) && dist > 0.4)
             {
@@ -5113,7 +5116,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (TraceMaterial(ray, RAY_FLAG_NONE, true, hit))
         {
             d = hit.t;
-            incident = RebuiltLight(hit, origin + ray.Direction * d, -ray.Direction, false);
+            incident = RebuiltLight(hit, origin + ray.Direction * d, -ray.Direction, false, false, false, true);
         }
         const uint2 at = base + uint2(k + 1u, 0);
         float4 value = float4(LimitRadiance(max(incident, 0.0), 2.0), d);
