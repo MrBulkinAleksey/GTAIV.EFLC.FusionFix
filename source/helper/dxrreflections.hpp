@@ -20,6 +20,7 @@
 #include "dxr_Classify.h"
 #include "dxr_TileArgs.h"
 #include "dxr_Trace.h"
+#include "dxr_DirectTrace.h"
 #include "dxr_TraceSorted.h"
 #include "dxr_BuildLightGrid.h"
 #include "dxr_CompactTrace.h"
@@ -196,7 +197,11 @@ namespace DxrReflections
     class Pass
     {
     public:
-        void SetAdapter(UINT vendor, UINT id) { adapterKey = (uint64_t(vendor) << 32) | id; }
+        void SetAdapter(UINT vendor, UINT id, bool radv)
+        {
+            adapterKey = (uint64_t(vendor) << 32) | id;
+            directTrace = radv;
+        }
 
         static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)
         {
@@ -221,6 +226,7 @@ namespace DxrReflections
         uint32_t ActiveSceneView() const { return drawnView; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
         bool Failed() const { return failed; }
+        bool PipelinesPending() const { return pipelinesPending && !failed; }
 
         void Release()
         {
@@ -296,6 +302,7 @@ namespace DxrReflections
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
         {
+            pipelinesPending = false;
             wroteMotion = clearedReflection = false;
             drawnView = 0;
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
@@ -1118,7 +1125,7 @@ namespace DxrReflections
                 // Without reflection dispatches retain ordering against the preceding frame.
                 if (!reflections) UavBarrier(cmd, nullptr);
                 bool sorted = false;
-                if (reflections && !compactTrace && !sortedFailed && !(disabled & Protocol::PerfDisable::Sort))
+                if (reflections && !directTrace && !compactTrace && !sortedFailed && !(disabled & Protocol::PerfDisable::Sort))
                 {
                     try { sorted = Pipeline(psoSorted, log, "TraceSorted", DxrTraceSortedShader); }
                     catch (const std::exception& ex)
@@ -1362,7 +1369,8 @@ namespace DxrReflections
 
         PipelineCompiler compiler;
         uint64_t adapterKey = 0, rootHash = 0;
-        bool compactTrace = false, coreReady = false, clearedReflection = false;
+        bool pipelinesPending = false;
+        bool directTrace = false, compactTrace = false, coreReady = false, clearedReflection = false;
         D3D12_PIPELINE_STATE_FLAGS pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
         ID3D12Device5* device = nullptr;
         ComPtr<ID3D12RootSignature> rootSig;
@@ -1582,7 +1590,9 @@ namespace DxrReflections
         template<size_t N>
         bool Pipeline(ComPtr<ID3D12PipelineState>& target, LogFunction log, const char* stage, const unsigned char (&code)[N])
         {
-            return compiler.Poll(target, device, rootSig.Get(), adapterKey, rootHash, pipelineFlags, log, stage, code);
+            const bool ready = compiler.Poll(target, device, rootSig.Get(), adapterKey, rootHash, pipelineFlags, log, stage, code);
+            if (!ready) pipelinesPending = true;
+            return ready;
         }
 
         bool PrepareCore(LogFunction log)
@@ -1605,7 +1615,13 @@ namespace DxrReflections
             }
             if (!compactTrace)
             {
-                try { ready &= Pipeline(psoTrace, log, "Trace", DxrTraceShader); }
+                try
+                {
+                    // RADV startup can stall before the full Trace PSO returns.
+                    // Keep the full material model and use ordinary light lists.
+                    if (directTrace) ready &= Pipeline(psoTrace, log, "DirectTrace", DxrDirectTraceShader);
+                    else ready &= Pipeline(psoTrace, log, "Trace", DxrTraceShader);
+                }
                 catch (const std::runtime_error& ex)
                 {
                     if (FAILED(device->GetDeviceRemovedReason())) throw;

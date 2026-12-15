@@ -1725,16 +1725,23 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
 
 bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind)
 {
+#ifdef DXR_DIRECT_TRACE
+    return TraceShadowAny(origin,dir,limit);
+#else
     uint offset = ClusterOffset(origin);
-    if (!offset) return TraceShadowAny(origin,dir,limit);
     uint slot = offset+7u+kind;
     uint key;
-    InterlockedOr(sharedLightGrid[slot],0u,key);
-    if (OccludesSegment(key,origin,dir,limit)) return true;
+    if (offset)
+    {
+        InterlockedOr(sharedLightGrid[slot],0u,key);
+        if (OccludesSegment(key,origin,dir,limit)) return true;
+    }
+    // Keep a single inline ray query for both grid hits and misses.
     bool building;
     bool blocked = QueryBlocker(origin,dir,limit,building,key);
-    if (key) InterlockedExchange(sharedLightGrid[slot],key,offset);
+    if (offset && key) InterlockedExchange(sharedLightGrid[slot],key,offset);
     return blocked;
+#endif
 }
 
 struct LightIterator
@@ -2113,7 +2120,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     uint chosen = 0xffffffffu;
 #endif
 
+#ifdef DXR_DIRECT_TRACE
+    LightIterator iter = BeginLights(worldPos);
+#else
     LightIterator iter = BeginSurfaceLights(worldPos);
+#endif
     uint i;
     [loop]
     while (NextLight(iter, i))
@@ -2538,6 +2549,7 @@ float3 FogLamp(float3 p, inout uint hint, bool volume)
     // The async volume starts before BuildLightGrid. Only read immutable
     // constants here. Dense tree nodes retain their original visit order.
     uint fogSlice = 9u;
+#ifndef DXR_DIRECT_TRACE
     if (fogMaskEnabled && it.inGrid && !it.tree)
     {
         uint cell = it.cellBase >> 1u;
@@ -2547,6 +2559,7 @@ float3 FogLamp(float3 p, inout uint hint, bool volume)
         int slab = int(floor((p.z - eyePosition.z + 48.0) / 12.0));
         fogSlice = slab >= 0 && slab < 8 ? uint(slab) : 8u;
     }
+#endif
     float strongest = 0.0;
     float3 direct = 0.0, target = p;
     uint i;

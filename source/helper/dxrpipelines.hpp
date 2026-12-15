@@ -101,7 +101,7 @@ namespace DxrReflections
                     });
                 Job job([this, dev, rootHash,
                     signature = Microsoft::WRL::ComPtr<ID3D12RootSignature>(root),
-                    bytes = &code[0], flags, stage]
+                    bytes = &code[0], flags, stage, log]
                 {
                     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                     desc.pRootSignature = signature.Get();
@@ -109,8 +109,10 @@ namespace DxrReflections
                     desc.Flags = flags;
                     Result built{};
                     const auto start = GetTickCount64();
+                    log("DXR driver begin %s", stage);
                     const auto hr = cache.Create(dev.Get(), desc, rootHash, built.pipeline.GetAddressOf(), built.hit);
                     built.milliseconds = GetTickCount64() - start;
+                    log("DXR driver end %s in %llu ms (0x%08lX)", stage, built.milliseconds, static_cast<unsigned long>(hr));
                     if (FAILED(hr))
                     {
                         char message[160]{};

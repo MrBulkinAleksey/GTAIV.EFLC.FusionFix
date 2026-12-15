@@ -75,7 +75,7 @@ namespace DxrScene
                 CloseHandle(mapping);
         }
 
-        void Update(uint32_t process, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log)
+        void Update(uint32_t process, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log, bool warmingUp)
         {
             if (!shared)
             {
@@ -121,8 +121,15 @@ namespace DxrScene
                 LARGE_INTEGER begin{}, end{};
                 QueryPerformanceCounter(&begin);
                 if (firstBuild) log("DXR opacity maps: %s",hardwareOpacity ? "hardware + shader" : "shader");
-                const auto built = Build();
+                const auto built = Build(warmingUp);
                 QueryPerformanceCounter(&end);
+                const unsigned paths = unsigned(gpuLists) | (shadowCount ? 2u : 0u);
+                if (paths != lastSubsetPaths)
+                {
+                    lastSubsetPaths = paths;
+                    log("DXR scene submitted: GPU gather %u, shadow instances %u, frame %u",
+                        unsigned(gpuLists), shadowCount, shared->Frame.FrameIndex);
+                }
                 const uint64_t elapsed = end.QuadPart - begin.QuadPart;
                 buildTicks += elapsed;
                 maxBuildTicks = (std::max)(maxBuildTicks, elapsed);
@@ -1526,11 +1533,16 @@ namespace DxrScene
             residentMeta.clear();
         }
 
-        uint32_t Build()
+        unsigned lastSubsetPaths = ~0u;
+
+        uint32_t Build(bool warmingUp)
         {
             if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
                 throw std::runtime_error("invalid scene payload size");
-            const auto disabled = shared->Frame.Fx.DisabledOptimizations;
+            // Avoid compiling the optional gather pipeline on the recording
+            // thread while the driver is still creating the initial DXR PSOs.
+            const auto disabled = shared->Frame.Fx.DisabledOptimizations |
+                (warmingUp ? Protocol::PerfDisable::GpuGather : 0u);
             const bool sparse = !(disabled & Protocol::PerfDisable::SparseUploads);
             if (!sparse) BeginPacket();
             // Read only CPU mirrors until the upload packet is actually needed.

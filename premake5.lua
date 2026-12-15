@@ -324,6 +324,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_5 -E Classify -O3 -WX -Vn DxrClassifyShader -Fh \"../build/dxr_Classify.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TileArgs -O3 -WX -Vn DxrTileArgsShader -Fh \"../build/dxr_TileArgs.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E Trace -O3 -WX -Vn DxrTraceShader -Fh \"../build/dxr_Trace.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E Trace -O3 -D DXR_DIRECT_TRACE=1 -WX -Vn DxrDirectTraceShader -Fh \"../build/dxr_DirectTrace.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceSorted -O3 -WX -Vn DxrTraceSortedShader -Fh \"../build/dxr_TraceSorted.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E BuildLightGrid -O3 -WX -Vn DxrBuildLightGridShader -Fh \"../build/dxr_BuildLightGrid.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E Trace -O1 -D DXR_COMPACT_TRACE=1 -WX -Vn DxrCompactTraceShader -Fh \"../build/dxr_CompactTrace.h\" \"../source/helper/dxrreflections.hlsl\"",

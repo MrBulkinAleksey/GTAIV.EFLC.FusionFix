@@ -57,7 +57,7 @@ namespace UpscalerProtocol
         Hide,           // ConfigureFlags::HelperPresent: the game presents itself, the helper's window hidden until the next Present
     };
 
-    // FinishWithoutScene keeps the startup allowance until DXR has work.
+    // FinishWithoutScene keeps startup protection through pending DXR pipelines and their first GPU completion.
     enum class EvaluateStage : uint32_t
     {
         Pending, Scene, BeginFrame, Lighting, Backend, Submit, Finish, FinishWithoutScene

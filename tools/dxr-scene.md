@@ -163,6 +163,12 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 3. **Night lighting and fog.** Compare a quiet street with a dense intersection. Check fog in wet pavement, glass and water while rotating the camera. Record CPU frame time and GPU reflection and lighting times. At 64 or more lights the helper builds a tree each frame. Shaders use it outside the grid and in cells with more than 48 candidates. Reflected fog integrates one or two samples along the reflected segment. Check for changes at the grid boundary.
 4. **Water.** Start, turn and stop a speedboat, then move the camera along the wake. Check foam decay, spray occlusion against the hull, camera cuts and frame time near several boats. Compare a quay and a shallow beach with refraction and caustics on and off. Shore contact uses visible neighbours. Shallow breakers also use a bottom hit when available. Surf changes shading inside the water mask. Spray uses up to four clusters of six procedural drops per pixel.
 
+## Checking DXR world startup
+
+The first successful upscale can occur before any DXR pipeline has finished compiling. In the helper log, compare each `DXR driver begin` with its corresponding `DXR driver end`. The rendering thread reports ready pipelines separately. When the adapter name contains RADV, the primary reflection shader uses DirectTrace with the full material model, ordinary lamp lists and no material sorting. Bit 32 therefore has no effect on that path.
+
+During warmup the game collects the helper response before it queues the dependent output copy. The helper checks GPU completion and postpones optional GPU instance gathering until the requested pipelines are ready. The `DXR startup GPU complete` line marks the return to normal submission. For stalls, retain both Upscaler and UpscalerHelper logs including UpscalerHelperPrevious if present.
+
 ## Comparing DXR costs on one build
 
 Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch or 524287 for all nineteen. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.

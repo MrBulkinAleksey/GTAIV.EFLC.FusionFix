@@ -10,6 +10,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cstdlib>
+#include <cwchar>
 #include <shellapi.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -1974,6 +1975,8 @@ namespace
         uint32_t maxWidth = 0, maxHeight = 0;
         bool dynamicResolution = false;
         bool logFirstDxrEvaluate = false;
+        enum class DxrStartup { Compiling, FirstGather, Ready };
+        DxrStartup dxrStartup = DxrStartup::Ready;
 
         bool Duplicate(HANDLE source, uint64_t& target)
         {
@@ -2277,6 +2280,7 @@ namespace
 
             backend = shared.ConfigureBackend;
             logFirstDxrEvaluate = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
+            dxrStartup = logFirstDxrEvaluate ? DxrStartup::Compiling : DxrStartup::Ready;
             device.asyncGeneration = fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
             connection.Message("%s ready at %ux%u -> %ux%u%s%s", backendName, width, height, outputWidth, outputHeight,
                 !fsr.HasFrameGeneration() ? "" : (flags & Protocol::ConfigureFlags::EightBitFrames) ? ", with frame generation (8-bit frames" : ", with frame generation (16-bit frames",
@@ -2305,7 +2309,8 @@ namespace
             {
                 if (!rayTracingScene)
                     rayTracingScene = std::make_unique<DxrScene::Scene>();
-                rayTracingScene->Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log);
+                rayTracingScene->Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log,
+                    dxrStartup == DxrStartup::Compiling);
                 if (rayTracingScene->Unavailable())
                     ReleaseFailedRayTracing();
             }
@@ -2341,8 +2346,9 @@ namespace
             const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
                 rayTracingScene && rayTracingScene->HasTop() && device.Texture(T::RtNormal) &&
                 device.Texture(T::RtSpecular) && device.Texture(T::RtReflection);
-            const bool logDxrEvaluate = logFirstDxrEvaluate && runRtReflections && rayTracingScene->Frame() &&
+            const bool dxrFrame = runRtReflections && rayTracingScene->Frame() &&
                 (rayTracingScene->Frame()->Flags & RayTracingSceneProtocol::ReflectionFlags::Enabled);
+            const bool logDxrEvaluate = logFirstDxrEvaluate && dxrFrame;
             if (logDxrEvaluate) Log("DXR first scene ready for frame %llu, recording inputs", frame.frameId);
             shared.Progress = Protocol::EvaluateStage::BeginFrame;
             const auto beginFrameStart = GetTickCount64();
@@ -2479,7 +2485,36 @@ namespace
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
-            shared.Progress = logFirstDxrEvaluate && !logDxrEvaluate && shared.DXRAvailable
+            // A cleared reflection while PSOs compile is a successful upscale,
+            // but the first actual dispatch still needs the startup watchdog.
+            // During this handshake the game has not queued its output wait.
+            if (dxrStartup != DxrStartup::Ready && dxrFrame)
+            {
+                if (!device.cpuSync && !device.WaitFence(device.outputFence.Get(), shared.SignalValue, 5000))
+                {
+                    Log("DXR startup stall frame %llu: input %llu/%llu, output %llu/%llu, fog %llu/%llu",
+                        frame.frameId, device.inputFence->GetCompletedValue(), shared.WaitValue,
+                        device.outputFence->GetCompletedValue(), shared.SignalValue,
+                        device.fog.done ? device.fog.done->GetCompletedValue() : 0ull, device.fog.serial);
+                    RequireGpu(false, "DXR startup output");
+                }
+                if (evaluated && !rayTracingReflections.PipelinesPending())
+                {
+                    if (dxrStartup == DxrStartup::Compiling)
+                    {
+                        // Keep the first packet eligible for GPU gather under
+                        // the same timeout as the initial reflection dispatch.
+                        dxrStartup = DxrStartup::FirstGather;
+                        Log("DXR pipelines ready on frame %llu, enabling scene gather", frame.frameId);
+                    }
+                    else
+                    {
+                        dxrStartup = DxrStartup::Ready;
+                        Log("DXR startup GPU complete on frame %llu", frame.frameId);
+                    }
+                }
+            }
+            shared.Progress = dxrStartup != DxrStartup::Ready && shared.DXRAvailable
                 ? Protocol::EvaluateStage::FinishWithoutScene : Protocol::EvaluateStage::Finish;
             const auto end = GetTickCount64();
             static ULONGLONG nextSlowLog = 0;
@@ -2713,7 +2748,9 @@ namespace
             DXGI_ADAPTER_DESC1 adapterDesc{};
             device.adapter->GetDesc1(&adapterDesc);
             Log("Adapter: %ls", adapterDesc.Description);
-            rayTracingReflections.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId);
+            const bool radv = std::wcsstr(adapterDesc.Description, L"RADV") != nullptr;
+            rayTracingReflections.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv);
+            if (radv) Log("RADV: using direct DXR reflection shading without material queues");
 
             // The runtimes are shipped in the game folder, next to vulkan.dll
             std::vector<std::wstring> searchPaths = { shared.GameDirectory, shared.PluginsDirectory };

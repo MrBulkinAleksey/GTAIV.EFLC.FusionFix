@@ -1857,8 +1857,8 @@ namespace
 
     void EvaluationSucceeded()
     {
-        // Upscaling may succeed for several frames before the first TLAS.
-        // Only the helper knows which frame actually ran the DXR pass.
+        // The helper may be upscaling while it builds the scene and compiles
+        // DXR pipelines. Keep dependent output waits off the GPU until ready.
         firstEvaluation = firstDxrPending && helper.shared->Progress == Protocol::EvaluateStage::FinishWithoutScene;
         firstDxrPending = false;
         if (!helper.shared->DXRAvailable) dxrAvailable = false;
