@@ -1568,14 +1568,29 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
 #endif
 }
 
-// Universal 2-pass HDR bloom PostFX reusing the dead opposite history texture
-// as scratch (zero extra VRAM, live temporal history stays untouched).
+// Universal 2-pass HDR PostFX (Bloom + Auto-Exposure + LDS Motion Blur & far DoF)
+// reusing the dead opposite history texture as scratch (zero extra VRAM).
+#ifdef DXR_POSTFX_COMBINE
+groupshared float3 postFxTileRgb[12][12];
+groupshared float postFxTileDist[12][12];
+#endif
 [numthreads(8,8,1)]
-void PostFxRaster(uint3 tid : SV_DispatchThreadID)
+void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID)
 {
     uint2 p = tid.xy;
-    if (any(p >= renderSize)) return;
 #ifdef DXR_POSTFX_COMBINE
+    uint2 groupOrigin = tid.xy - gtid.xy;
+    uint linearId = gtid.y * 8u + gtid.x;
+    for (uint idx = linearId; idx < 144u; idx += 64u)
+    {
+        uint ly = idx / 12u;
+        uint lx = idx % 12u;
+        int2 src = clamp(int2(groupOrigin) + int2(lx, ly) - int2(2, 2), int2(0, 0), int2(renderSize) - 1);
+        postFxTileRgb[ly][lx] = litComposite[uint2(src)].rgb;
+        postFxTileDist[ly][lx] = asfloat(rasterSurfaces[uint(src.y) * renderSize.x + uint(src.x)].geometry.x);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(p >= renderSize)) return;
     static const int2 taps[9] = {
         int2(0,0), int2(2,0), int2(-2,0), int2(0,2), int2(0,-2),
         int2(4,4), int2(-4,4), int2(4,-4), int2(-4,-4)
@@ -1587,7 +1602,48 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID)
         int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
         bloom += ScratchSignal(uint2(q)).rgb * weights[k];
     }
-    float4 cur = litComposite[p];
+    int2 c = int2(gtid.xy) + int2(2, 2);
+    float3 base = postFxTileRgb[c.y][c.x];
+    float centerDist = postFxTileDist[c.y][c.x];
+    // Per-pixel camera + object motion blur inside the shared 12x12 tile.
+    RasterSurface surf = rasterSurfaces[p.y * renderSize.x + p.x];
+    float2 vel = UnpackHalf2(surf.panes.w) * float2(renderSize) + previousJitter - jitter;
+    float speed = length(vel);
+    if (speed > 1.5 && speed < 96.0)
+    {
+        float2 stepDir = (vel / speed) * min(speed * 0.22, 2.0);
+        float3 mbSum = base;
+        float mbW = 1.0;
+        [unroll] for (int s = -2; s <= 2; ++s)
+        {
+            if (s == 0) continue;
+            int2 q = clamp(int2(round(float2(c) + stepDir * (float(s) * 0.5))), int2(0, 0), int2(11, 11));
+            float qDist = postFxTileDist[q.y][q.x];
+            if (centerDist > 0.0 && qDist > 0.0 && qDist < centerDist * 0.7) continue;
+            mbSum += postFxTileRgb[q.y][q.x];
+            mbW += 1.0;
+        }
+        float mbBlend = saturate((speed - 1.5) / 6.0) * 0.6;
+        base = lerp(base, mbSum / mbW, mbBlend);
+    }
+    // Subtle far-distance Depth of Field (foreground-protected via tile depth).
+    float coc = centerDist > 90.0 ? saturate((centerDist - 90.0) / 180.0) * 0.35 : 0.0;
+    if (coc > 0.02)
+    {
+        static const int2 dofOff[4] = { int2(1,1), int2(-1,1), int2(1,-1), int2(-1,-1) };
+        float3 dofSum = base;
+        float dofW = 1.0;
+        [unroll] for (uint d = 0u; d < 4u; ++d)
+        {
+            int2 q = c + dofOff[d];
+            if (postFxTileDist[q.y][q.x] > 75.0)
+            {
+                dofSum += postFxTileRgb[q.y][q.x];
+                dofW += 1.0;
+            }
+        }
+        base = lerp(base, dofSum / dofW, coc);
+    }
     float adapt = 1.0;
     uint samples = rasterCounts[25u];
     if (samples > 16u)
@@ -1596,8 +1652,9 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID)
         float avgLuma = exp2(avgLog);
         adapt = lerp(1.0, clamp(0.28 / max(avgLuma, 0.03), 0.65, 1.85), 0.45);
     }
-    litComposite[p] = float4(min((cur.rgb + bloom * 0.14) * adapt, 65504.0), cur.a);
+    litComposite[p] = float4(min((base + bloom * 0.14) * adapt, 65504.0), 1.0);
 #else
+    if (any(p >= renderSize)) return;
     static const int2 taps[5] = { int2(0,0), int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };
     float3 acc = 0.0;
     float centerLuma = 0.0;
