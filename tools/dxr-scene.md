@@ -179,7 +179,7 @@ Check overlapping headlights and a flashing emergency vehicle passing a coloured
 
 ## Comparing light, glass and water
 
-Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual changes. A change discards history. Let the camera settle before comparing. The value 127 disables all seven additions while keeping the new scheduling and buffer layouts.
+Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual changes. A change discards history. Let the camera settle before comparing. Use 127 to disable the first seven additions. Use 262016 to disable the next eleven, or 262143 for both groups. The switches retain the shared shader code and storage layouts. For a comparison of the entire build, use the package from `d22eb3f6`.
 
 | Value | Disabled feature | Comparison |
 | --- | --- | --- |
@@ -190,6 +190,23 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 16 | Additional fog scattering | With nonlegacy volume fog, compare sun shafts and overlapping headlamps. Check that flashing lights leave no trail. |
 | 32 | Variable water film on reflected surfaces | Stop the rain and compare drying across pavement and moving paint. |
 | 64 | Spreading tracks and additional blast foam | Turn a fast boat, then inspect the old trajectory and a nearby explosion. Compare from the same distance. |
+| 128 | Static triangle lighting cache | Turn away from a matte building on a wet street. Check the reflected wall and shadows from passing traffic. |
+| 256 | Shared SSR coverage and confident boundary skips | Enable tile classification and SSR. Slowly turn past a car window and a puddle edge. |
+| 512 | Additional 4 × 4 sampling | Use adaptive rays and tiles under budget pressure. Look at distant rough surfaces and silhouettes. |
+| 1024 | Main TLAS compaction | Keep specialised TLAS and GPU gathering enabled. Compare main instance counts, TLAS time and trace time by shop windows and vehicle lights. |
+| 2048 | Earlier use of distant parent meshes | Under effect pressure, turn past buildings just outside the original view. Allow the static scene to refresh. |
+| 4096 | Second GI segment and extra neighbour | Use diffuse GI and reservoirs in a coloured alley. Check light leaking through walls as vehicles pass. |
+| 8192 | Glossy and close diffuse transfer | Compare the pavement next to a glossy car in sunlight. |
+| 16384 | Independent headlamp visibility in fog | Move an obstruction across one side of a paired beam in nonlegacy volumetric fog. |
+| 32768 | Two glass displacements and reflected tint | Look through both side windows from the bonnet and rotate the camera. |
+| 65536 | Sun focusing by nearby curved vehicle glass | In bright sunlight check the ground behind a windshield. Flat panes should retain ordinary transmission. |
+| 131072 | Material-specific wet response | Compare masonry, cloth, paint and metal during rain and drying. |
+
+The triangle cache reserves 2 MiB for static matte hits. It keys samples by triangle, material, world cell, view, normal and local light state. Road entries expire after three frames and other entries after ten. The GPU can remove storefront-only and emission-only records from the main TLAS when dedicated lists cover them and at least 128 records can be removed. The CPU still provides exact sizes. Main compaction uses an additional 1 MiB of descriptor storage. Tile coverage takes eight bytes per 8 × 8 tile.
+
+The extra GI segment uses one in eight eligible proposals below 0.75 pressure. A fresh segment requires a static hit with a reliable screen sample. Its direction and distance share one word with the geometry term. Reuse checks both endpoints. Glossy links and paired headlamp shadows run below 0.6 pressure. The second glass displacement and the beam area estimate run below 0.35. These are bounded approximations.
+
+Enable `RayTracingRayCounters` for a diagnostic run. In `DXR reuse per frame`, surface counts show hits and attempts. Hybrid and stable tile skips count additional ray eliminations. GI links show successful reconnections and fresh extension attempts separately. They can come from different frames. Disable counters for timing.
 
 Probe updates write a second 112 × 128 FP16 atlas. Readers use the previous completed atlas. Repeated diffuse bounces converge over frames. A change in nearby lamps or moving casters raises update priority within the wave budget. The main and reflected fog paths approximate multiple scattering using the previous light field and a wider solar phase function.
 
