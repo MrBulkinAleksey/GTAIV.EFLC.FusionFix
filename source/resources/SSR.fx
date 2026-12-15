@@ -586,12 +586,20 @@ float MarchDepth(float2 uv)
     return fMarchFullDepth > 0.0 ? LinearDepth(uv) : tex2Dlod(MarchDepthTex, float4(uv, 0, 0)).r;
 }
 
+// A valid DXR frame does not guarantee a usable hit at this pixel.
+// Keep thin-object traversal and screen-space fill available inside puddles in hybrid mode.
+bool PreferRayFallback(float2 uv)
+{
+    if (!HasCurrentRayFrame()) return false;
+    return wetReflectionScale.z <= 0.0 || tex2Dlod(WetMaskTex, float4(uv, 0, 0)).r <= 0.0;
+}
+
 // Marches the reflected ray of the surface at C with normal n. The hit is (where to read it in
 // HistoryTex, confidence 0..1, the ray's length over fMaxDistance), 0 for a miss; HitColour
 // turns it into a colour.
 // jitter in (0, 1] shifts every step of this pixel's ray by up to one step.
 // distanceFade: reflections fade out towards this distance from the surface, 0 disables.
-float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
+float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool preferRay)
 {
     ReflectionRay ray;
     if (!SetupReflectionRay(C, n, ray))
@@ -629,7 +637,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
     // view space point at t is P0 + (P1 - P0) * t * invZ1 * rayZ, so its distance from P0 takes
     // two multiplications instead of building the point and its length every step.
     float hidden = 0.0;
-    const bool passThin = fPassThinObjects > 0.0 && !HasCurrentRayFrame();
+    const bool passThin = fPassThinObjects > 0.0 && !preferRay;
     float firstHidden = -1.0;
     float prevU = 0.0;
 
@@ -1011,7 +1019,7 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     // While accumulating, vec2NoiseOffset moves every pixel's steps on each frame, so the
     // accumulation averages the steps out and fewer of them do.
     float jitter = fStepJitter > 0.0 ? PixelJitter(vPos + vec2NoiseOffset) : 1.0;
-    float4 hit = TraceHit(C, n, jitter, fDistanceFade);
+    float4 hit = TraceHit(C, n, jitter, fDistanceFade, PreferRayFallback(uv));
     o.distance = hit.z > 0.0 ? hit.w : 0.0;
     // Debug view 3 (for now): what the ray hit in place of the hit, which SSR_PS passes on, see
     // SSRDebug_PS.
@@ -1036,7 +1044,7 @@ static const float kFallbackBelow = 0.1;
 float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (HasCurrentRayFrame() || NoSurface(trace) || trace.a >= kFallbackBelow)
+    if (NoSurface(trace) || trace.a >= kFallbackBelow || PreferRayFallback(uv))
         return 0.0;
     float3 n;
     float3 C = SSRSurface(uv, vPos, n);
@@ -1056,7 +1064,7 @@ float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // through where SSR finds nothing over a wide area. Reads the last step from SSRFallbackTex.
 float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
-    if (HasCurrentRayFrame()) return 0.0;
+    if (PreferRayFallback(uv)) return 0.0;
     float2x2 turn = FillTurn(vPos);
     float4 own = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
@@ -1220,7 +1228,23 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         return hit;
     float4 r = NoSurface(hit) ? 0.0 : hit;
     if (fDebugMode < -0.5) r.rgb = float3(0,0,1);
-    float dxrCovered = 0.0;
+    float2 mask = 0.0;
+    [branch]
+    if (wetReflectionScale.z > 0.0)
+        mask = tex2Dlod(WetMaskTex, float4(uv, 0, 0)).rg;
+
+    // Give the same screen reflection priority with DXR on and off.
+    // Fade back to the normal hybrid path at the puddle boundary.
+    float screenFill = currentRayFrame ? mask.x : 1.0;
+    [branch]
+    if (screenFill > 0.0 && max(fFallback, fNeighbourFill) > 0.0 && r.a < kFallbackBelow)
+    {
+        float4 fallback = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
+        float fill = screenFill * fallback.a * (1.0 - r.a) * saturate(1.0 - r.a / kFallbackBelow);
+        float a = r.a + fill;
+        r.rgb = a > 1e-4 ? (r.rgb * r.a + fallback.rgb * fill) / a : 0.0;
+        r.a = a;
+    }
     [branch]
     if (currentRayFrame && r.a < 1.0)
     {
@@ -1236,17 +1260,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             float a = r.a + fill;
             r.rgb = a > 1e-4 ? (r.rgb * r.a + dxr.rgb * fill) / a : 0.0;
             r.a = a;
-            dxrCovered = dxr.a;
         }
-    }
-    [branch]
-    if (!currentRayFrame && dxrCovered <= 0.01 && max(fFallback, fNeighbourFill) > 0.0 && r.a < 1.0)
-    {
-        float4 fallback = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
-        float fill = fallback.a * (1.0 - r.a) * saturate(1.0 - r.a / kFallbackBelow);
-        float a = r.a + fill;
-        r.rgb = a > 1e-4 ? (r.rgb * r.a + fallback.rgb * fill) / a : 0.0;
-        r.a = a;
     }
     // On wet ground the game's reflection strength, which deferred_lighting multiplies SSR by,
     // is that of dry asphalt, so the reflection is drawn brighter there.
@@ -1266,19 +1280,17 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     [branch]
     if (wetReflectionScale.z > 0.0)
     {
-        float2 mask = tex2Dlod(WetMaskTex, float4(uv, 0, 0)).rg;
         // Keep more sky at grazing angles. The deferred pass already scales
         // specular intensity, so use only a gentle Fresnel modulation here.
         float3 view = normalize(float3((vPos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0));
         float grazing = 1.0 - saturate(abs(dot(view, GBufferNormal(uv))));
         float fresnel = grazing * grazing * grazing * grazing * grazing;
-        // The film keeps its original response. Puddles already have
-        // specular gain in deferred lighting. Roll off the combined SSR/DXR
-        // peak with one RGB scale to keep neon colours and relative contrast.
-        float film = wetReflectionScale.y * (1.0 - 0.40 * (1.0 - 0.25 * fresnel) *
-            (1.0 - smoothstep(1.0, 3.0, wetPeak)));
-        float puddle = wetReflectionScale.x * (0.62 + 0.16 * fresnel) /
-            (1.0 + 0.35 * max(wetPeak - 0.6, 0.0));
+        // Preserve contrast through the midtones. Compress only HDR peaks
+        // with a common RGB scale so reflected signs retain their hue.
+        float attenuation = (1.0 - 0.25 * fresnel) * (1.0 - smoothstep(1.0, 3.0, wetPeak));
+        float film = wetReflectionScale.y * (1.0 - 0.40 * attenuation);
+        float puddle = wetReflectionScale.x * (1.0 - 0.20 * attenuation) /
+            (1.0 + 0.15 * max(wetPeak - 2.0, 0.0));
         r.rgb *= lerp((1.0 + wetBoost) * lerp(1.0, film, mask.y), puddle, mask.x);
     }
     else
@@ -1365,7 +1377,7 @@ float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
     if (!traceSSR) return 0.0;
     n = (dot(n, C) > 0.0) ? -n : n;
 
-    float4 r = HitColour(TraceHit(C, n, 1.0, 0.0), fWaterBlur);
+    float4 r = HitColour(TraceHit(C, n, 1.0, 0.0, HasCurrentRayFrame()), fWaterBlur);
 
     // DXR fills by SSR confidence, independent of how reflective the water is.
     // Match TraceWater's Fresnel response when replacing the original reflection.
