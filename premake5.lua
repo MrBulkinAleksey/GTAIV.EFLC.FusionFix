@@ -302,7 +302,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
    -- Must not overwrite the plugin's GTAIV.EFLC.FusionFix.pdb in the same folder
    symbolspath "$(OutDir)GTAIV.EFLC.FusionFix.Helper.pdb"
 
-   files { "source/helper/*.cpp", "source/helper/*.hpp" }
+   files { "source/helper/*.cpp", "source/helper/*.hpp", "source/includes/renderer/*.hpp", "source/helper/*.inl" }
    files { "source/includes/upscaler_protocol.hpp", "source/includes/raytracing_scene_protocol.hpp" }
    files { "source/resources/Versioninfo.rc" }
 

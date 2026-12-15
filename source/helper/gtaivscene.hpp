@@ -1,0 +1,39 @@
+#pragma once
+
+#include <windows.h>
+#include "raytracing_scene_protocol.hpp"
+
+namespace GtaIV
+{
+    class SceneSource
+    {
+        HANDLE mapping = nullptr;
+        RenderScene::Packet* packet = nullptr;
+
+    public:
+        SceneSource() = default;
+        SceneSource(const SceneSource&) = delete;
+        SceneSource& operator=(const SceneSource&) = delete;
+        ~SceneSource() { Reset(); }
+
+        void Reset()
+        {
+            if (packet) UnmapViewOfFile(packet);
+            if (mapping) CloseHandle(mapping);
+            packet = nullptr;
+            mapping = nullptr;
+        }
+
+        RenderScene::Packet* Acquire(uint32_t process)
+        {
+            if (packet) return packet;
+            wchar_t name[96];
+            RayTracingSceneProtocol::MappingName(name,process);
+            mapping = OpenFileMappingW(FILE_MAP_WRITE,FALSE,name);
+            if (!mapping) return nullptr;
+            packet = static_cast<RenderScene::Packet*>(MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,sizeof(*packet)));
+            if (!packet) Reset();
+            return packet;
+        }
+    };
+}

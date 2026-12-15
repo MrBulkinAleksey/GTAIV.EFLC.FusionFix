@@ -44,6 +44,7 @@
 #include "upscaler_protocol.hpp"
 #include "PrepareInputs.h"
 #include "SpatialFallback.h"
+#include "gtaivscene.hpp"
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
 
@@ -1961,6 +1962,7 @@ namespace
         Connection connection;
         Device device;
         UpscaleInputs inputs;
+        GtaIV::SceneSource gameScene;
         std::unique_ptr<DxrScene::Scene> rayTracingScene;
         DxrReflections::Pass<Device::Frames> rayTracingReflections;
         uint32_t previousSceneView = 0;
@@ -2055,6 +2057,7 @@ namespace
                 if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
                 {
                     rayTracingScene.reset();
+                    gameScene.Reset();
                     rayTracingFailed = false;
                 }
             };
@@ -2297,6 +2300,7 @@ namespace
             RequireGpu(device.Flush(), "retire ray tracing");
             rayTracingReflections.Release();
             rayTracingScene.reset();
+            gameScene.Reset();
         }
 
         bool Evaluate()
@@ -2311,8 +2315,9 @@ namespace
             {
                 if (!rayTracingScene)
                     rayTracingScene = std::make_unique<DxrScene::Scene>();
-                rayTracingScene->Update(shared.GameProcessId, device.device.Get(), device.queue.Get(), Log,
-                    dxrStartup == DxrStartup::Compiling);
+                if (auto* packet = gameScene.Acquire(shared.GameProcessId))
+                    rayTracingScene->Update(*packet,device.device.Get(),device.queue.Get(),Log,
+                        dxrStartup == DxrStartup::Compiling);
                 if (rayTracingScene->Unavailable())
                     ReleaseFailedRayTracing();
             }

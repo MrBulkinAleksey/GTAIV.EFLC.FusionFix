@@ -174,7 +174,7 @@ namespace DxrReflections
             return visible;
         }
 
-        uint32_t Prepare(const DxrScene::Scene& scene, const float* eye, const float* grid, uint32_t time, bool reset, const RayTracingSceneProtocol::Effects& effects)
+        uint32_t Prepare(const DxrScene::Scene& scene, const float* eye, const float* grid, uint32_t time, bool reset, const RenderScene::Effects& effects)
         {
             if (!field || reset || time-last > 500u)
             {
@@ -243,7 +243,7 @@ namespace DxrReflections
                 std::erase_if(previous, [&](const auto& pair) { return time - pair.second.time > 350u; });
                 for (const auto& inst : scene.MovingInstances())
                 {
-                    namespace I = RayTracingSceneProtocol::InstanceFlags;
+                    namespace I = RenderScene::InstanceFlags;
                     if (!inst.Owner || !inst.Contact || !(inst.Flags & (I::Ped | I::Vehicle | I::Object)) || (inst.Flags & I::VehiclePart)) continue;
                     Source p{inst.Transform[0][3], inst.Transform[1][3], inst.WaterZ, time, inst.Transform[2][3]-inst.WaterZ, inst.Contact};
                     const float x = p.x - eye[0], y = p.y - eye[1];

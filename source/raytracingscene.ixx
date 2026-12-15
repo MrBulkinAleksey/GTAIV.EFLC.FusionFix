@@ -16,6 +16,7 @@ module;
 #include <mutex>
 #include <numeric>
 #include <raytracing_scene_protocol.hpp>
+#include <renderer/writer.hpp>
 #include <dxr_instance_index.hpp>
 #include <surface_atlas.hpp>
 #include <surface_catalog.hpp>
@@ -6191,10 +6192,6 @@ namespace
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
                         geomFlags, boneCount
                     };
-                    const size_t vertices = posVec.size() * sizeof(posVec.front());
-                    const size_t indices = mesh.indices.size() * sizeof(mesh.indices.front());
-                    const size_t uvBytes = hasUvs ? mesh.uvs.size() * sizeof(uint32_t) : 0;
-                    const size_t colorBytes = hasColors ? mesh.colors.size() * sizeof(uint32_t) : 0;
                     const size_t payload = sizeof(record) + size_t(Protocol::GeometryPayload(record));
                     if (payload > Protocol::GeometryCapacity)
                         continue;
@@ -6207,23 +6204,15 @@ namespace
                         link.moreToSend = true;
                         continue;
                     }
-                    auto* data = shared.GeometryData + bytes;
-                    std::memcpy(data, &record, sizeof(record));
-                    std::memcpy(data + sizeof(record), posVec.data(), vertices);
-                    std::memcpy(data + sizeof(record) + vertices, mesh.indices.data(), indices);
-                    if (hasUvs)
-                        std::memcpy(data + sizeof(record) + vertices + indices, mesh.uvs.data(), uvBytes);
-                    if (hasColors)
-                        std::memcpy(data + sizeof(record) + vertices + indices + uvBytes, mesh.colors.data(), colorBytes);
+                    RenderScene::MeshView source{RenderScene::Raw(posVec),RenderScene::Raw(mesh.indices)};
+                    if (hasUvs) source.uv = RenderScene::Raw(mesh.uvs);
+                    if (hasColors) source.colors = RenderScene::Raw(mesh.colors);
                     if (isDynamic)
                     {
-                        auto* skin = data + sizeof(record) + vertices + indices + uvBytes + colorBytes;
-                        const size_t skinBytes = posVec.size() * sizeof(SkinVertex);
-                        if (instance.deform) std::memset(skin, 0, skinBytes);
-                        else std::memcpy(skin, mesh.skin.data(), skinBytes);
-                        std::memcpy(skin + skinBytes, instance.palette->data(), boneCount * sizeof(SkinMatrix));
+                        if (!instance.deform) source.skin = RenderScene::Raw(mesh.skin);
+                        source.palette = RenderScene::Raw(*instance.palette);
                     }
-                    bytes += payload;
+                    if (!RenderScene::AppendGeometry(shared,bytes,record,source)) continue;
                     ++newMeshes;
                 }
                 else if (isDynamic && firstInstance)
@@ -6233,15 +6222,9 @@ namespace
                         Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
                         (instance.deform ? Protocol::GeometryFlags::Deform : 0u), boneCount
                     };
-                    const size_t vertices = boneCount * sizeof(SkinMatrix);
-                    if (sizeof(record) + vertices <= Protocol::GeometryCapacity - bytes)
-                    {
-                        auto* data = shared.GeometryData + bytes;
-                        std::memcpy(data, &record, sizeof(record));
-                        std::memcpy(data + sizeof(record), instance.palette->data(), vertices);
-                        bytes += sizeof(record) + vertices;
-                    }
-                    else
+                    RenderScene::MeshView source;
+                    source.palette = RenderScene::Raw(*instance.palette);
+                    if (!RenderScene::AppendGeometry(shared,bytes,record,source))
                     {
                         // Never pair an old pose with the new transform. Leave this mesh out until it fits.
                         link.moreToSend = true;

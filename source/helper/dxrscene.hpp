@@ -18,7 +18,7 @@
 #include <optional>
 #include <unordered_set>
 #include <vector>
-#include "raytracing_scene_protocol.hpp"
+#include "renderer/writer.hpp"
 #include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
 
@@ -27,7 +27,7 @@
 // half2 UVs, diffuse textures, and per-instance metadata are uploaded alongside the TLAS for DXR reflection shading.
 namespace DxrScene
 {
-    namespace Protocol = RayTracingSceneProtocol;
+    namespace Protocol = RenderScene;
     using Microsoft::WRL::ComPtr;
     using LogFunction = void (*)(const char*, ...);
 
@@ -72,29 +72,13 @@ namespace DxrScene
                     WaitForSingleObject(event, 2000);
                 CloseHandle(event);
             }
-            if (shared)
-                UnmapViewOfFile(shared);
-            if (mapping)
-                CloseHandle(mapping);
         }
 
-        void Update(uint32_t process, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log, bool warmingUp)
+        // The adapter retains the packet through Execute and completion feedback.
+        // GPU staging owns its copies after submission.
+        void Update(Protocol::Packet& packet, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log, bool warmingUp)
         {
-            if (!shared)
-            {
-                wchar_t name[96];
-                Protocol::MappingName(name, process);
-                mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
-                if (!mapping)
-                    return;
-                shared = static_cast<Protocol::Shared*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Protocol::Shared)));
-                if (!shared)
-                {
-                    CloseHandle(mapping);
-                    mapping = nullptr;
-                    return;
-                }
-            }
+            shared = &packet;
             if (shared->Signature != Protocol::Magic ||
                 shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed)
                 return;
@@ -485,8 +469,7 @@ namespace DxrScene
             ComPtr<ID3D12Resource> indexBuffer;
             uint64_t updateScratchBytes = 0;
         };
-        HANDLE mapping = nullptr;
-        Protocol::Shared* shared = nullptr;
+        Protocol::Packet* shared = nullptr;
         ComPtr<ID3D12Device5> device;
         ID3D12CommandQueue* queue = nullptr;
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -1077,18 +1060,11 @@ namespace DxrScene
                 Protocol::TextureRecord record{};
                 std::memcpy(&record, shared->TextureData + offset, sizeof(record));
                 const size_t pixelsOffset = offset + sizeof(record);
-                if (!record.Slot || record.Slot > Protocol::MaxTextureSlots)
-                    break;
+                if (!Protocol::ValidTexture(record,blasBudgetMiB)) break;
                 const uint32_t index = record.Slot - 1;
-                using Tier = Protocol::TextureTier;
-                const auto tier = index >= Protocol::TextureBase(Tier::Close) ? Tier::Close :
-                    index >= Protocol::TextureBase(Tier::Detailed) ? Tier::Detailed :
-                    index >= Protocol::TextureBase(Tier::Standard) ? Tier::Standard : Tier::Fallback;
+                const auto tier = Protocol::TierForSlot(record.Slot);
                 const uint32_t tierIndex = index - Protocol::TextureBase(tier);
                 const uint32_t maxSide = Protocol::TextureSide(tier);
-                if (tierIndex >= Protocol::TextureSlots(blasBudgetMiB, tier) ||
-                    !record.Width || !record.Height || record.Width > maxSide || record.Height > maxSide)
-                    break;
                 const uint32_t pixelBytes = record.Width * record.Height * 4;
                 if (pixelBytes > shared->TextureBytes - pixelsOffset)
                     break;

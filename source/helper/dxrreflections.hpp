@@ -48,7 +48,7 @@
 
 namespace DxrReflections
 {
-    namespace Protocol = RayTracingSceneProtocol;
+    namespace Protocol = RenderScene;
     using Microsoft::WRL::ComPtr;
     using LogFunction = void (*)(const char*, ...);
 

@@ -1,0 +1,465 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+namespace RenderScene
+{
+    constexpr uint32_t Magic = 0x46525441; // FRTA
+    constexpr uint32_t Version = 39;
+    constexpr uint32_t SceneView = 8; // full-frame primary rays
+    constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
+    constexpr uint32_t ReducedRasterView = 23;
+    constexpr uint32_t LastSceneView = ReducedRasterView;
+    constexpr uint32_t RasterEpoch = 0x80000000u;
+    constexpr size_t MaxInstances = 16384;
+    constexpr size_t GeometryCapacity = 4u << 20;
+    constexpr size_t TextureCapacity = 2u << 20;
+    constexpr uint32_t MaxNewMeshes = 96;
+    constexpr uint32_t BlasAlignment = 64u << 10;
+    constexpr uint32_t MinBlasBudgetMiB = 64;
+    constexpr uint32_t DefaultBlasBudgetMiB = 384;
+    constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
+    constexpr uint32_t MaxLights = 256;
+    constexpr float StorefrontRange = 80.0f;
+
+    enum class TextureTier : uint32_t { Fallback, Standard, Detailed, Close, Count };
+    constexpr uint32_t TextureTierCount = uint32_t(TextureTier::Count);
+    constexpr uint32_t TextureSide(TextureTier tier) { return 64u << uint32_t(tier); }
+    constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, TextureTier tier)
+    {
+        constexpr uint32_t counts[TextureTierCount] = { 2816, 1536, 320, 64 };
+        return counts[uint32_t(tier)] * blasBudgetMiB / DefaultBlasBudgetMiB;
+    }
+    // Slot IDs keep fixed ranges, while the actual GPU allocation scales with the budget.
+    constexpr uint32_t TextureBase(TextureTier tier)
+    {
+        uint32_t base = 0;
+        for (uint32_t i = 0; i < uint32_t(tier); ++i)
+            base += TextureSlots(DefaultBlasBudgetMiB, TextureTier(i));
+        return base;
+    }
+    constexpr uint32_t MaxTextureSlots = TextureBase(TextureTier::Count);
+    constexpr uint32_t TexturePoolOffset(uint32_t budget, TextureTier tier)
+    {
+        uint32_t bytes = 0;
+        for (uint32_t i = 0; i < uint32_t(tier); ++i)
+        {
+            const auto side = TextureSide(TextureTier(i));
+            bytes += TextureSlots(budget, TextureTier(i)) * side * side * 4u;
+        }
+        return bytes;
+    }
+
+    namespace GeometryFlags
+    {
+        constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
+        constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
+        constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
+        constexpr uint32_t Deform = 1u << 8; // eight matrices for bounds and a 3x3x3 displacement field
+        constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
+        constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
+        constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 or auxiliary UV after UVs
+        constexpr uint32_t Tangents = 1u << 7;
+        constexpr uint32_t Emissive = 1u << 6; // non-opaque candidates must not be reported twice
+    }
+
+    static_assert(!(GeometryFlags::Deform & (GeometryFlags::HasUvs | GeometryFlags::Cutout |
+        GeometryFlags::Dynamic | GeometryFlags::VertexUpdate | GeometryFlags::Storefront |
+        GeometryFlags::HasColors | GeometryFlags::Tangents | GeometryFlags::Emissive)));
+
+    // Geometry is model-space float3 positions, uint32 indices, and optional uint32 packed half2 UVs per vertex.
+    struct Geometry
+    {
+        uint64_t Id;
+        uint32_t Vertices;
+        uint32_t Indices;
+        uint32_t Flags;
+        uint32_t Reserved;
+    };
+
+    // Dynamic meshes append 8 bytes of weights and bone indices per vertex on first
+    // use, then Reserved float4x3 matrices. Refits only publish those matrices.
+    inline uint64_t GeometryPayload(const Geometry& g)
+    {
+        const uint64_t bones = uint64_t(g.Reserved) * 48;
+        if (g.Flags & GeometryFlags::VertexUpdate) return bones;
+        const uint64_t stride = 12 + ((g.Flags & GeometryFlags::HasUvs) ? 4 : 0) +
+            ((g.Flags & GeometryFlags::HasColors) ? 4 : 0) + ((g.Flags & GeometryFlags::Dynamic) ? 8 : 0);
+        return stride * g.Vertices + uint64_t(g.Indices) * 4 + bones;
+    }
+
+    struct TextureRecord
+    {
+        uint32_t Slot;  // 1-based, assigned by the game and reused when no instance in this snapshot references its old contents
+        uint32_t Width;
+        uint32_t Height;
+        uint32_t Flags; // bit 0: sRGB
+        // Followed by Width * Height * 4 RGBA8 bytes
+    };
+
+    namespace InstanceFlags
+    {
+        constexpr uint32_t Building = 1u << 0;
+        constexpr uint32_t Object = 1u << 1;
+        constexpr uint32_t Vehicle = 1u << 2;
+        constexpr uint32_t Ped = 1u << 3;
+        constexpr uint32_t Storefront = 1u << 4;
+        constexpr uint32_t Emissive = 1u << 5;
+        constexpr uint32_t EmissiveOnly = 1u << 6;
+        constexpr uint32_t EmissiveNight = 1u << 7;
+        // Higher flags travel in the extraFlags at byte 92 of the helper instance metadata.
+        constexpr uint32_t Ticker = 1u << 8;
+        constexpr uint32_t Foliage = 1u << 10;
+        constexpr uint32_t CarPaint = 1u << 11;
+        constexpr uint32_t VehiclePart = 1u << 12;
+        constexpr uint32_t VehicleLamp = 1u << 13;
+        constexpr uint32_t Hair = 1u << 14;
+        constexpr uint32_t Fence = 1u << 15;
+        constexpr uint32_t Grass = 1u << 16;
+        constexpr uint32_t ThinGlass = 1u << 17;
+        constexpr uint32_t Metal = 1u << 18;
+        constexpr uint32_t Masonry = 1u << 19;
+        constexpr uint32_t Fabric = 1u << 20;
+        constexpr uint32_t Plastic = 1u << 21;
+        constexpr uint32_t Layer = 1u << 22;
+        constexpr uint32_t Road = 1u << 23;
+        // Upper byte indexes the vehicle dimmer table (one based).
+
+        constexpr uint32_t WindowPane = 1u << 9; // already sampled by the dedicated glass area lights
+    }
+
+    // Updated with FrameSerial, independently of mesh and transform uploads.
+    constexpr uint32_t MaxEmissiveDraws = 512;
+    struct EmissiveDraw
+    {
+        float U[3], Strength;
+        float V[3], Active; // 0 = original material, 1 = captured, 2 = recently changed
+    };
+    static_assert(sizeof(EmissiveDraw) == 32);
+
+    // Low bits of MaterialSlots on emissive geometry only. Keep the high word for UV animation.
+    constexpr uint32_t SignalDisc = 1u << 13; // PS 11B over a reflective fixture
+    constexpr uint32_t Additive = 1u << 15; // SRCALPHA / ONE
+    constexpr uint32_t UnscaledAdditive = Additive | (1u << 14); // ONE / ONE
+
+    namespace SurfaceFlags
+    {
+        constexpr uint32_t Dry = 1u;
+        constexpr uint32_t Opaque = 2u;
+        constexpr uint32_t SecondUV = 4u;
+        constexpr uint32_t Livery = 8u;
+        constexpr uint32_t Skin = 16u;
+        constexpr uint32_t Interior = 32u;
+        constexpr uint32_t Tint = 64u;
+        constexpr uint32_t DamageWeights = 128u;
+        constexpr uint32_t RemoveBake = 256u;
+        constexpr uint32_t LodParent = 512u;
+        constexpr uint32_t FamilyShift = 11; // 3 bits for map placement overrides
+        constexpr uint32_t Pbr = 1u << 14;
+        constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
+    }
+
+    struct Instance
+    {
+        uint64_t Id;
+        float Transform[3][4];
+        uint32_t Flags;
+        uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
+        uint32_t MaterialSlots; // normal/specular slots, or traffic group (low) and 1-based emissive draw (high)
+        uint32_t Owner; // instance identity for rigid motion
+        uint32_t DiffuseTextureSlot; // 0 = none
+        uint32_t Reserved; // emissive multiplier as float bits, or packed PBR override on non-emissive surfaces
+        uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
+        float WaterZ;
+        uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
+        uint32_t Tint, Damage; // RGB tint, then damage texture slot and one-based palette row
+    };
+
+    namespace LightFlags
+    {
+        constexpr uint32_t Spot = 1u << 0;
+        constexpr uint32_t Fill = 1u << 1;
+        constexpr uint32_t Vehicle = 1u << 2;
+        constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
+        constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
+        constexpr uint32_t DxrContact = 1u << 8; // native contact disabled for this light
+        constexpr uint32_t OutdoorFill = 1u << 7; // drawn exterior point fill without a pane
+        constexpr uint32_t Cinematic = 1u << 6;
+        constexpr uint32_t Window = 1u << 5; // fill with area shadow geometry
+    }
+
+    struct Light
+    {
+        float Position[3];
+        float InverseRadius;
+        float Color[3];      // linear RGB * intensity
+        uint32_t Flags;      // LightFlags
+        // Window point fills reuse Direction for the pane center, OuterCos/InnerCos
+        // for its horizontal half-axis and Pad[0] for its vertical half-height.
+        float Direction[3];  // unit direction for spot lights
+        float OuterCos;      // cos(outerCone)
+        float InnerCos;      // cos(innerCone)
+        float HalfSpacing; // shared headlight beam, zero for single lamps
+        // Window Pad[1] is the one-based published pane for a drawn fill, zero for shadow-only.
+        // Vehicle spots instead use Pad[0] for an exactly representable pool reference
+        // and beam channel. Zero means no verified owner (including older senders).
+        float Pad[2];
+    };
+
+    namespace ReflectionFlags
+    {
+        constexpr uint32_t Enabled = 1u << 0;
+        constexpr uint32_t FastChecker = 1u << 1;
+        constexpr uint32_t HistoryValid = 1u << 2;
+        constexpr uint32_t ResetCache = 1u << 3;
+        constexpr uint32_t HasSsrMask = 1u << 4;
+        constexpr uint32_t Storefronts = 1u << 5;
+        constexpr uint32_t HasGlassSceneColor = 1u << 6; // shared pre-fog scene colour is available
+        constexpr uint32_t HasEmissive = 1u << 7;
+        constexpr uint32_t AmbientOcclusion = 1u << 8;
+        constexpr uint32_t SunShadows = 1u << 9;
+        constexpr uint32_t LocalShadows = 1u << 10;
+        constexpr uint32_t DiffuseGI = 1u << 11;
+        constexpr uint32_t Emissive = 1u << 12;
+        constexpr uint32_t Adaptive = 1u << 13;
+        constexpr uint32_t RoughRays = 1u << 14;
+        constexpr uint32_t HasDiffuse = 1u << 15;
+        constexpr uint32_t EnhancedInputs = 1u << 16;
+        constexpr uint32_t Tiles = 1u << 17;
+        constexpr uint32_t GlassCull = 1u << 18;
+        constexpr uint32_t AsyncBuild = 1u << 19;
+        constexpr uint32_t Budget = 1u << 20;
+        constexpr uint32_t Filter = 1u << 21;
+        constexpr uint32_t Profile = 1u << 22;
+        constexpr uint32_t Reflections = 1u << 24;
+        constexpr uint32_t ScreenAO = 1u << 25;
+        constexpr uint32_t ScreenGI = 1u << 26;
+        constexpr uint32_t Probes = 1u << 28;
+        constexpr uint32_t Fog = 1u << 29;
+        constexpr uint32_t Reservoirs = 1u << 30;
+        constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive | Probes | Fog;
+    }
+
+    namespace WaterFlags
+    {
+        constexpr uint32_t Reflection = 1u;
+        constexpr uint32_t Shadow = 2u;
+        constexpr uint32_t Refraction = 4u;
+        constexpr uint32_t Caustics = 8u;
+        constexpr uint32_t GuideOnly = 16u; // scene inspection with ordinary water effects off
+    }
+
+    // Five rows of native billboard dots, one byte per column. Each straight
+    // run has its own world origin and column step, including around corners.
+    constexpr uint32_t MaxTickerRuns = 96;
+    constexpr uint32_t MaxTickerColumns = 4096;
+    struct TickerRun
+    {
+        float Origin[3], RowPitch;
+        float Step[3];
+        uint32_t Range; // low word first column, high word count
+    };
+    struct TickerData
+    {
+        uint32_t Count, Columns, Dots, LensReplayMask; // shared scene colour includes vehicle lenses (1), traffic signals (2), sirens (4)
+        TickerRun Runs[MaxTickerRuns];
+        uint8_t Masks[MaxTickerColumns];
+    };
+    static_assert(sizeof(TickerData) == 16 + 96 * 32 + 4096);
+
+    constexpr uint32_t MaxWindows = 16;
+    struct WindowEmitter
+    {
+        float Center[3], HalfHeight;
+        float Axis[2], Strength, VerticalSign;
+        uint32_t TextureSlot, CornerUV, AcrossUV, VerticalUV;
+    };
+    static_assert(sizeof(WindowEmitter) == 48);
+
+    // Scene parameters that vary independently of the BLAS. Mirrored by SceneEffects (b2).
+    struct AreaEmitter
+    {
+        float Center[3], Shape; // 0 off, 1 rectangle, 2 disc, 3 cylinder
+        float Axis[3], Width;
+        float Color[3], Height;
+        float Reach, Pad[3];
+    };
+    struct Sprite
+    {
+        float Position[3], Radius;
+        float Color[3], Opacity; // negative for alpha-composited particles
+    };
+    namespace RasterDisable
+    {
+        constexpr uint32_t HiZ = 1u, Reservoirs = 2u, Spatial = 4u, Adaptive = 8u;
+        constexpr uint32_t Repair = 16u, SkipScreen = 32u, SkipAO = 64u;
+    }
+
+    namespace PerfDisable
+    {
+        constexpr uint32_t EmptySegments = 1u;
+        constexpr uint32_t Subsets = 2u;
+        constexpr uint32_t Deferred = 4u;
+        constexpr uint32_t Blockers = 8u;
+        constexpr uint32_t SparseUploads = 16u;
+        constexpr uint32_t Sort = 32u;
+        constexpr uint32_t ShadowTop = 64u;
+        constexpr uint32_t GpuGather = 128u;
+        constexpr uint32_t SecondShadow = 256u;
+        constexpr uint32_t LightGrid = 512u;
+        constexpr uint32_t AsyncFog = 1024u;
+        constexpr uint32_t ReuseSubsets = 2048u;
+        constexpr uint32_t SparseLights = 4096u;
+        constexpr uint32_t FogLights = 8192u;
+        constexpr uint32_t FogBlockers = 16384u;
+        constexpr uint32_t FogFilter = 32768u;
+        constexpr uint32_t ResolveTile = 65536u;
+        constexpr uint32_t FilterTile = 131072u;
+        constexpr uint32_t TemporalTile = 262144u;
+        constexpr uint32_t InstanceIndex = 524288u;
+        constexpr uint32_t StaticVisibility = 1048576u;
+        constexpr uint32_t PoseCopies = 2097152u;
+        constexpr uint32_t MeshMembership = 4194304u;
+        constexpr uint32_t DescriptorBlocks = 8388608u;
+        constexpr uint32_t NeeUploads = 16777216u;
+        constexpr uint32_t SignWeights = 33554432u;
+        constexpr uint32_t LightingStores = 67108864u;
+        constexpr uint32_t LightingTaps = 134217728u;
+        constexpr uint32_t StableVisibility = 268435456u;
+        constexpr uint32_t EmitterGeometry = 536870912u;
+        constexpr uint32_t TextureLookups = 1073741824u;
+    }
+
+    struct PaintLighting
+    {
+        float Ambient[3], SpecularScale;
+        float Hemisphere[3], SunGGX;
+        float Gain, Fresnel, StretchSquared, Peak;
+        float DiffuseScale, DiffuseBias, Valid;
+        uint32_t DisabledQuality; // previously padding, zero enables all extensions
+    };
+    static_assert(sizeof(PaintLighting) == 64);
+
+    struct Effects
+    {
+        float Rain[4]; // road, paint, cloth, falling rain
+        uint32_t Debug, Areas, Distant, Particles;
+        float Dimmers[64][16]; // 15 channels and fallback draw gain
+        AreaEmitter Area[8];
+        Sprite Far[128];
+        Sprite Particle[64];
+        uint32_t Sectors[64][4];
+        float WaterWind[3]; // direction XY, weather strength
+        uint32_t DisabledOptimizations; // formerly the reserved W component
+        float ParticleShape[64][4]; // billboard half extents XY, native siren pull Z, reserved W
+        float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
+        uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
+        PaintLighting Paint;
+    };
+    static_assert(sizeof(Effects) == 17136);
+
+    struct FogCloudTile
+    {
+        float Slope[2], InvStep[2];
+        uint8_t Shade[64];
+    };
+    static_assert(sizeof(FogCloudTile) == 80);
+
+    struct FrameData
+    {
+        // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
+        float ClipToRelativeWorld[4][4]; // inverse of the translation-free view-projection
+        float EyePosition[3];
+        float ScreenGIRange;
+        float WorldToClip[4][4];
+        float RelativeWorldToPreviousClip[4][4]; // relative to the current eye, projected into the previous frame
+        float Jitter[2];
+        float PreviousJitter[2];
+        float SunDirection[3];    // unit vector pointing TOWARDS the sun (world Z-up)
+        float SunIntensity;
+        float SunColor[3];
+        float AmbientScale;
+        float SkyZenithColor[3];
+        float MaxRayDistance;
+        float SkyHorizonColor[3];
+        float FullRoughness;      // roughness below which receivers trace at full grid
+        float AmbientColor[3];
+        float GlossCutoff;
+        float Wetness;
+        float NearClip;
+        float FarClip;
+        uint32_t FrameIndex;
+        uint32_t Flags;           // ReflectionFlags
+        uint32_t LightCount;
+        uint32_t BlasBudgetMiB;   // fixed for the session, includes persistent buffers for dynamic BLAS
+        uint32_t SceneEpoch;     // changes when the game discards all collected scene data
+        float NightEmission;     // gDayNightEffects.w from a recent draw, or a time-of-day fallback
+        float GlassRoughness;
+        float TargetMs;          // reflection and lighting passes per rendered frame
+        float ScreenGIRayLength;
+        float EffectPressure;
+        float FogDensity;
+        float CloudCover;
+        float ScreenGIIntensity;
+        uint32_t Water;
+        float WaterIntensity;
+        uint32_t SignalRows; // two bits per traffic group, refreshed even on motion-only frames
+        uint32_t WaterTimeMs; // game clock for shoreline foam, formerly padding
+        Light Lights[MaxLights];
+        TickerData Tickers;
+        WindowEmitter Windows[MaxWindows];
+        Effects Fx;
+        FogCloudTile FogCloud;
+        uint32_t LegacyFog;
+        float FogLightDensity; // formerly reserved, zero preserves the original light response
+    };
+
+    enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
+    struct MeshResult
+    {
+        uint64_t Id;
+        uint32_t RequiredBytes; // UINT32_MAX if the mesh cannot be built
+        uint32_t Resident;      // 1 if the BLAS is ready, otherwise 0
+    };
+
+    // The existing upscaler request/response events synchronize the entire payload. The game publishes after
+    // collecting the previous Evaluate, and the helper reads before answering the next one.
+    struct Packet
+    {
+        uint32_t Signature;
+        uint32_t Serial;
+        uint32_t GeometryBytes;
+        uint32_t TextureBytes;
+        uint32_t InstanceCount;
+        Status Result;
+        uint32_t SeenSerial;
+        uint32_t BuiltInstances;
+        uint32_t ResidentMeshes;
+        uint32_t MeshResultCount;
+        uint32_t FrameSerial;
+        uint32_t SkippedByBudget;
+        uint32_t DynamicCount; // prefix before the immutable world instances
+        uint32_t MotionOnly;   // same instance order, materials and textures
+        MeshResult MeshResults[MaxNewMeshes];
+        FrameData Frame;
+        EmissiveDraw Emission[MaxEmissiveDraws];
+        Instance Instances[MaxInstances];
+        uint8_t GeometryData[GeometryCapacity];
+        uint8_t TextureData[TextureCapacity];
+        uint32_t RecordFrames; // optional bounded recording request, zero disables
+        uint32_t RasterDisabled;
+        uint32_t RasterSerial; // last successfully submitted reduced raster frame
+        uint32_t LocalShadowSerial; // last packet with a recorded local lighting pass
+    };
+    static_assert(std::is_standard_layout_v<Packet> && std::is_trivially_copyable_v<Packet>);
+    static_assert(sizeof(Geometry) == 24);
+    static_assert(sizeof(TextureRecord) == 16);
+    static_assert(sizeof(Instance) == 104);
+    static_assert(sizeof(Light) == 64);
+    static_assert(offsetof(FrameData, Lights) == 384);
+    static_assert(sizeof(MeshResult) == 16);
+    static_assert(offsetof(Packet, Frame) % 8 == 0);
+    static_assert(offsetof(Packet, Instances) % 8 == 0);
+}

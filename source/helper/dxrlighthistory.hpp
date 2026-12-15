@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include "raytracing_scene_protocol.hpp"
+#include "renderer/scene.hpp"
 
 namespace DxrReflections
 {
@@ -11,8 +11,8 @@ namespace DxrReflections
     // The game can change every index when selecting its 256 highest priority lights.
     class LightHistory
     {
-        using Light = RayTracingSceneProtocol::Light;
-        static constexpr uint32_t Capacity = RayTracingSceneProtocol::MaxLights;
+        using Light = RenderScene::Light;
+        static constexpr uint32_t Capacity = RenderScene::MaxLights;
         static_assert(Capacity == 256); // reservoir index is eight bits
         Light previous[Capacity]{};
         uint32_t previousCount = 0;
@@ -40,13 +40,13 @@ namespace DxrReflections
 
         static bool Eligible(const Light& l)
         {
-            namespace F = RayTracingSceneProtocol::LightFlags;
+            namespace F = RenderScene::LightFlags;
             return !(l.Flags & (F::Emergency | F::Fill));
         }
 
         static bool Compatible(const Light& a, const Light& b)
         {
-            namespace F = RayTracingSceneProtocol::LightFlags;
+            namespace F = RenderScene::LightFlags;
             if ((a.Flags & F::Cinematic) && a.Pad[0] != b.Pad[0]) return false;
             if (a.Flags != b.Flags || a.InverseRadius != b.InverseRadius ||
                 a.OuterCos != b.OuterCos || a.InnerCos != b.InnerCos || a.HalfSpacing != b.HalfSpacing)
@@ -72,7 +72,7 @@ namespace DxrReflections
         // Pad[1] is private to the helper's copy. Its 16-bit identity survives reordering.
         void Prepare(Light (&lights)[Capacity], uint32_t count, uint32_t (&mapping)[Capacity / 2])
         {
-            namespace F = RayTracingSceneProtocol::LightFlags;
+            namespace F = RenderScene::LightFlags;
             std::fill_n(mapping, Capacity / 2, 0u);
             Match current[Capacity], old[Capacity];
             uint32_t order[Capacity], size = 0;
