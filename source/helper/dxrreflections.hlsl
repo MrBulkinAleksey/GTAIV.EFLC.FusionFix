@@ -2937,7 +2937,11 @@ float FogSunTransmission(float3 p)
 float FogSunPhase(float cosine)
 {
     if (!fogCache) return 0.18 + 0.7 * pow(saturate(cosine),8.0);
-    return 0.11 + 0.095 * FogPhase(cosine,0.56);
+    // Two successive HG scattering events have anisotropy g squared.
+    float phase = 0.11 + 0.095 * FogPhase(cosine,0.56);
+    if (!(qualityFlags & 16u))
+        phase += min(0.05, 0.95 * max(0.0,eyePosition.w+fogLightDensity)) * FogPhase(cosine,0.56*0.56);
+    return phase;
 }
 
 float FogLocalPhase(float3 view, uint packed)
@@ -3048,8 +3052,9 @@ bool ReadFogHistory(float3 p, out uint3 cell, out uint4 history)
 // and spatial reservoirs. Visibility is always evaluated at the new point.
 // Metadata stores index, sample count, flash bit, identity, W and direction.
 float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
-    out uint2 meta, out uint4 history, out bool hasHistory)
+    out uint2 meta, out uint4 history, out bool hasHistory, out float3 scattered)
 {
+    scattered = 0.0;
     meta = 0u;
     history = 0u;
     hasHistory = false;
@@ -3091,7 +3096,16 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
             if (all(tap >= 0) && all(tap < int2(160,90)))
             {
                 uint neighbour = FogAddress(uint2(tap),previous.z);
-                MergeFogLight(r,oldFogCells[neighbour].zw,p,fresh,seed);
+                uint4 adjacent = oldFogCells[neighbour];
+                MergeFogLight(r,adjacent.zw,p,fresh,seed);
+                // Reuse the spatial reservoir tap for one additional transport
+                // step. The previous incident field includes earlier orders.
+                if (!(qualityFlags & 16u) && !((adjacent.z | history.z) & 0x8000u))
+                {
+                    float density = max(0.0,eyePosition.w + fogLightDensity);
+                    float gain = min(0.19, density * 5.0);
+                    scattered = gain * LimitRadiance(FogIncident(adjacent).rgb, min(2.0,2.0*fresh));
+                }
             }
         }
         LocalLight lamp = lights[r.id];
@@ -5122,22 +5136,29 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const int3 tag = ProbeBase() + int3(id);
     const uint2 address = ProbeAddress(tag);
     bool valid = false;
+    // An 11-bit stamp is exact in FP16. A collision only delays refresh.
+    float epoch = float(cacheEpoch & 2047u);
+    bool changed = false;
     if (probeHistory)
-        valid = all(probeAtlas[address].xyz == float3(tag));
-    nextProbeAtlas[address] = float4(float3(tag), 1.0);
+    {
+        float4 oldTag = probeAtlas[address];
+        valid = all(oldTag.xyz == float3(tag));
+        changed = oldTag.w != epoch;
+    }
+    nextProbeAtlas[address] = float4(float3(tag), epoch);
     uint state = Hash(1u + address.x + address.y * 112u + frame * 0x9e3779b9u);
     // Give near-field probes more updates at the same expected budget.
     // The central 8x8x4 cells are exactly one eighth of the grid.
     bool nearEye = all(id.xy >= 4u) && all(id.xy < 12u) && id.z >= 2u && id.z < 6u;
     float skipRate = (flags & FlagAdaptive) ? (nearEye ? 0.40 : 0.80) : 0.75;
-    if (!valid || Random(state) >= skipRate * budgetPressure)
+    if (!valid || changed || Random(state) >= skipRate * budgetPressure)
     {
         // Reserve one contiguous run per active wave, including partial waves.
         const uint lanes = WaveActiveCountBits(true);
         uint start = 0u;
         if (WaveIsFirstLane()) InterlockedAdd(probeCount, lanes, start);
         const uint slot = WaveReadLaneFirst(start) + WavePrefixCountBits(true);
-        probeJobs[slot] = lane | (valid ? 64u : 0u);
+        probeJobs[slot] = lane | (valid ? 64u : 0u) | (changed ? 128u : 0u);
     }
     else
     {
@@ -5177,7 +5198,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (keep)
         {
             const float4 old = probeAtlas[at];
-            value = lerp(old, value, abs(old.w - d) > 4.0 ? 0.16 : 0.08);
+            value = lerp(old, value, (item & 128u) ? 0.32 : (abs(old.w - d) > 4.0 ? 0.16 : 0.08));
         }
         nextProbeAtlas[at] = value;
     }
@@ -5256,7 +5277,9 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             uint2 meta;
             uint4 history;
             bool hasHistory;
-            lamp = SampleFogLights(p,seed,lampHint,meta,history,hasHistory);
+            float3 scattered;
+            lamp = SampleFogLights(p,seed,lampHint,meta,history,hasHistory,scattered);
+            if (!(meta.x & 0x8000u)) lamp += scattered;
             lamp += FogSign(p);
             if (probeHistory && endDistance < 32.0)
                 lamp += 0.08 * (1.0 - smoothstep(20.0,32.0,endDistance)) * CachedBounce(p,-dir);
