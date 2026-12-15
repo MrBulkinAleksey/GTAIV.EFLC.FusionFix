@@ -157,6 +157,9 @@ def control(action):
 
 
 def debug(command, timeout=15, **fields):
+    # The profiler has a separate server-side deadline (30 s by default).
+    if command == "profiler":
+        fields["timeout"] = min(120, max(1, int(timeout) - 5))
     with socket.create_connection(("127.0.0.1", 5051), timeout) as sock:
         sock.sendall((json.dumps(dict(fields, cmd=command, id=1)) + "\n").encode())
         with sock.makefile("rb") as stream:
@@ -207,7 +210,7 @@ def capture(directory, frames):
     (directory / "scene.json").write_text(json.dumps(scene, indent=2))
     shot = debug("screenshot", max_width=3840, timeout=30)
     (directory / "frame.png").write_bytes(base64.b64decode(shot["data"], validate=True))
-    profile = debug("profiler", timeout=40)
+    profile = debug("profiler", timeout=90)
     (directory / "gpu.json").write_text(json.dumps(profile, indent=2))
     cpu = debug("cpu_scopes", timeout=40, frames=frames)
     (directory / "cpu.json").write_text(json.dumps(cpu, indent=2))
