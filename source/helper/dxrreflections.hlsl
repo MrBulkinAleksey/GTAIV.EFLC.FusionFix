@@ -5448,11 +5448,20 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
         if (disabledOptimizations & 256u)
             blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
         else
+        {
+            // A newly selected second lamp may share a nearby wall with
+            // the first. Only try it when there is no dedicated candidate.
+            if (!secondHint) secondHint = firstHint;
             blocked += CachedShadow(secondHint, origin, lights[best.y].position, powerPair.y);
+        }
     }
     if (blockerCount) shadowBlockers[slot] = firstHint | (secondHint << 16u);
     const float scale = 0.45 / incident;
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
+    // Keep at most one candidate live through reservoir selection. Only
+    // use keys produced by the current pair, never their visibility bits.
+    const uint pairHint = powerPair.x >= 0.002 && firstHint ? firstHint :
+        (powerPair.y >= 0.002 && !(disabledOptimizations & 256u) ? secondHint : 0u);
     float sum = total;
     uint samples = 1;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
@@ -5487,7 +5496,9 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
                 continue;
             }
             if (any(candidate == best) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) continue;
-            const float power = LampPower(lamp,position,n);
+            // The chosen sample already has its power at this receiver,
+            // including when it came from an earlier neighbour.
+            const float power = candidate == chosen ? chosenPower : LampPower(lamp,position,n);
             const float oldWeight = asfloat(oldReservoirs[address + int2(1,0)]);
             if (power <= 0.0 || !isfinite(oldWeight) || oldWeight <= 0.0) continue;
             const float weight = min(power * oldWeight, total * 2.0) * float(count);
@@ -5506,8 +5517,12 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     const float estimate = sum / float(samples);
     reservoirs[dest] = chosen | (samples << 8u) | (uint(lights[chosen].pad.y) << 16u);
     reservoirs[dest + uint2(1,0)] = asuint(estimate / max(1e-6, chosenPower));
-    // Visibility is always refreshed, including for a reused lamp.
-    blocked += BlockedPower(origin, lights[chosen].position, min(total, estimate));
+    // LocalShadowSegment checks the actual segment to the selected lamp
+    // and falls back to traversal. Keep BlockedPower's energy cutoff.
+    const float power = min(total, estimate);
+    uint candidateHint = pairHint;
+    if (power >= 0.002)
+        blocked += CachedShadow(candidateHint, origin, lights[chosen].position, power);
     return blocked * scale;
 }
 
