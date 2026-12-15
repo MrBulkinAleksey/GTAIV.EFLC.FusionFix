@@ -75,6 +75,11 @@ static bool AOTargetsReady()
 
 export void RenderAmbientOcclusion()
 {
+    if (PostFxResources.ReducedRasterActive(64u)) // RasterDisable::SkipAO
+    {
+        PostFxResources.nAOAccumFrame = PostFxResources.nAOAppliedFrame = 0;
+        return;
+    }
     static auto AO = FusionFixSettings.GetRef("PREF_SAO");
     if (PostFxResources.AOEffect && PostFxResources.AOEnabled && AO->get() && AOTargetsReady())
     { // AO

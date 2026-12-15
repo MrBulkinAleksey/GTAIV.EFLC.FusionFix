@@ -334,11 +334,11 @@ public:
     uint32_t waterGuideFrame = 0;
     float waterGuideCamera[16]{};
     uint32_t waterGuideCaptures = 0, waterGuideFailures = 0;
-    static bool ReducedRasterActive()
+    static bool ReducedRasterActive(uint32_t mask = RayTracingSceneProtocol::RasterDisable::SkipScreen)
     {
         return Upscaler::RayReflectionView.load() == RayTracingSceneProtocol::ReducedRasterView &&
             Upscaler::ReducedRasterReady && !FrameHistory::IsCameraCut() &&
-            Upscaler::ReducedRasterReady(FrameHistory::Frame());
+            Upscaler::ReducedRasterReady(FrameHistory::Frame(), mask);
     }
 
     static uint32_t RTWaterFlags()

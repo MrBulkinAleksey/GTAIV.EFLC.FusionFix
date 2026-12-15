@@ -10,7 +10,7 @@ struct RasterState
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, pending[FrameSlots]{};
     UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
-    UINT reports = 0;
+    UINT reports = 0, lastDisabled = 0;
 } raster;
 
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
@@ -100,8 +100,8 @@ void CreateRaster()
     memory.Type = D3D12_HEAP_TYPE_UPLOAD;
     Check(device->CreateCommittedResource(&memory,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_GENERIC_READ,
         nullptr,IID_PPV_ARGS(&r.upload)),"raster packet upload");
-    if (uint64_t(texWidth)*texHeight > UINT_MAX/64u) throw std::runtime_error("oversized G-buffer");
-    r.gbuffer = MakeBuffer(texWidth*texHeight*64u);
+    if (uint64_t(texWidth)*texHeight > UINT_MAX/48u) throw std::runtime_error("oversized G-buffer");
+    r.gbuffer = MakeBuffer(texWidth*texHeight*48u);
     r.deviceDepth = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R32_FLOAT);
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -118,7 +118,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
         if (!r.upload)
         {
             CreateRaster();
-            log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*108/1048576.0);
+            log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*92/1048576.0);
         }
         void* data = nullptr;
         if (r.pending[slot])

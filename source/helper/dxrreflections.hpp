@@ -1030,8 +1030,12 @@ namespace DxrReflections
                 cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
                 if (rasterView && sceneView)
                 {
-                    cb.giMode = !resetCache && (frame->Flags & F::HistoryValid) && raster.lastMode == frame->Fx.Debug &&
+                    const auto options = scene.RasterDisabled();
+                    const bool consecutive = !resetCache && (frame->Flags & F::HistoryValid) &&
+                        raster.lastMode == frame->Fx.Debug && raster.lastDisabled == options &&
                         raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
+                    cb.giMode = consecutive ? 4u : 0u;
+                    if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
@@ -1209,6 +1213,7 @@ namespace DxrReflections
                         raster.pending[slot] = true;
                         raster.lastFrame = cb.frame;
                         raster.lastMode = frame->Fx.Debug;
+                        raster.lastDisabled = scene.RasterDisabled();
                         raster.lastWidth = width;
                         raster.lastHeight = height;
                     }
@@ -2326,7 +2331,7 @@ namespace DxrReflections
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
             bufferView(35, receivers.Get(), 24);
-            bufferView(36, raster.gbuffer.Get(), 64);
+            bufferView(36, raster.gbuffer.Get(), 48);
             bufferView(37, raster.args.Get());
             makeTexUav(UavBase + 40, raster.deviceDepth.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 41, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);

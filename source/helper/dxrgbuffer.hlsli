@@ -4,9 +4,8 @@ Texture2D<uint4> rasterVisibility : register(t21);
 struct RasterSurface
 {
     uint4 geometry; // ray distance, oct normal, albedo RG, B and specular
-    uint4 material; // roughness and metal, family and flags, owner, mesh
-    uint4 panes; // transmission RGB, reflection weight, pane distance and oct normal
-    uint4 reprojection; // UV velocity, previous depth, instance, diffuse slot
+    uint4 material; // roughness and metal, family and flags, owner, previous depth
+    uint4 panes; // RGB10 tint or debug status, pane distance, oct normal, half2 velocity
 };
 RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
 RWStructuredBuffer<uint> rasterCounts : register(u37);
@@ -118,30 +117,40 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         uint bits = (hit.family & 0xffffffu) | (hit.dynamic ? 1u<<24 : 0u) | (hit.ticker ? 1u<<25 : 0u) |
             (hit.customPbr ? 1u<<26 : 0u) | (hit.foliage ? 1u<<27 : 0u) | (water ? 1u<<28 : 0u) |
             (hit.frontFace ? 1u<<29 : 0u) | (hit.staticBuilding ? 1u<<30 : 0u);
-        s.material = uint4(RasterHalf(float2(hit.roughness,hit.metallic)),bits,hit.vehicleOwner,hit.meshKey);
         float4 old = mul(relativeWorldToPreviousClip,float4(ray.Direction*hit.t+hit.motion.xyz,1));
+        s.material = uint4(RasterHalf(float2(hit.roughness,hit.metallic)),bits,hit.vehicleOwner,asuint(old.w));
         float2 oldUV = old.xy/max(0.01,old.w)*float2(0.5,-0.5)+0.5;
         float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
         deviceDepth = saturate(farClip*(z-nearClip)/max(1e-6,z*(farClip-nearClip)));
         velocity = old.w > 0.01 ? oldUV-currentUV : 0.0;
-        s.reprojection = uint4(0u,asuint(old.w),key,hit.diffuseSlot);
     }
     velocity = all(isfinite(velocity)) ? clamp(velocity,-1.0,1.0) : 0.0;
-    s.reprojection.x = RasterHalf(velocity);
+    s.panes.w = RasterHalf(velocity);
+    s.panes.x = status;
     if (parity >= 21u)
     {
         VehiclePane pane;
         float3 tint = TracePanes(ray,(solid || water) ? hit.t : ray.TMax,8u | StorefrontMask,true,pane);
-        s.panes.xy = uint2(RasterHalf(tint.rg),RasterHalf(float2(tint.b,pane.weight)));
+        uint3 rgb = uint3(round(saturate(tint)*1023.0));
+        s.panes.x = rgb.x | (rgb.y<<10u) | (rgb.z<<20u);
+        // Keep the glass weight at half precision alongside the previous view depth.
+        s.material.w = RasterHalf(float2(asfloat(s.material.w),pane.weight));
         if (pane.t > 0.0)
         {
             uint2 oct = uint2(round(saturate(PackOctNormal(pane.normal)*0.5+0.5)*65535.0));
-            s.panes.zw = uint2(asuint(pane.t),oct.x | (oct.y << 16u));
+            s.panes.yz = uint2(asuint(pane.t),oct.x | (oct.y << 16u));
         }
     }
     rasterDepth[p] = deviceDepth;
     rasterMotion[p] = velocity;
-    s.reprojection.z |= status << 16u;
+    // RAGE may still have the nearer surface while mesh streaming catches up.
+    if (parity >= 21u && (giMode & 32u) && (status == 2u || status == 3u))
+    {
+        s.material.y |= 1u<<31;
+        rasterDepth[p] = depthTex[p];
+        float2 gameMotion = receiverMotion[p];
+        rasterMotion[p] = all(isfinite(gameMotion)) ? clamp(gameMotion,-1.0,1.0) : 0.0;
+    }
     rasterSurfaces[p.y*renderSize.x+p.x] = s;
 }
 
@@ -165,9 +174,6 @@ HitInfo RasterMaterial(RasterSurface s)
     h.frontFace = (bits & (1u<<29)) != 0u;
     h.staticBuilding = (bits & (1u<<30)) != 0u;
     h.vehicleOwner = s.material.z;
-    h.meshKey = s.material.w;
-    h.diffuseSlot = s.reprojection.w;
-    h.textured = h.diffuseSlot != 0u;
     return h;
 }
 
@@ -244,9 +250,9 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex)
 
 float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stable)
 {
-    float2 prev = float2(p)+0.5-jitter+UnpackHalf2(s.reprojection.x)*float2(renderSize)+previousJitter;
-    float expected = asfloat(s.reprojection.y);
-    if (giMode && stable && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
+    float2 prev = float2(p)+0.5-jitter+UnpackHalf2(s.panes.w)*float2(renderSize)+previousJitter;
+    float expected = f16tof32(s.material.w & 65535u);
+    if ((giMode & 4u) && stable && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
     {
         uint2 tap = uint2(prev);
         float4 old = (frame & 1u) ? rasterHistoryA[tap] : rasterHistoryB[tap];
@@ -269,6 +275,13 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     if (any(p >= renderSize)) return;
     uint index = p.y*renderSize.x+p.x;
     RasterSurface s = rasterSurfaces[index];
+    if (s.material.y & (1u<<31))
+    {
+        if (frame & 1u) rasterHistoryB[p] = 0.0;
+        else rasterHistoryA[p] = 0.0;
+        litComposite[p] = sceneColor[p];
+        return;
+    }
     HitInfo hit = RasterMaterial(s);
     bool solid = hit.t > 0.0;
     bool water = (s.material.y & (1u<<28)) != 0u;
@@ -278,14 +291,14 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float3 value = 0.0;
         if (parity == 16u)
         {
-            uint state = s.reprojection.z >> 16u;
+            uint state = s.panes.x;
             value = state == 1u ? float3(0.16,0.16,0.16) : state == 2u ? float3(1,0,0) :
                 state == 3u ? float3(1,0.32,0) : state == 4u ? float3(0,0.9,0.65) :
                 state == 5u ? float3(0.9,0,1) : state == 6u ? float3(0,0.35,0.8) : 0.0;
         }
         else if (solid)
         {
-            float2 motion = UnpackHalf2(s.reprojection.x);
+            float2 motion = UnpackHalf2(s.panes.w);
             value = parity == 17u ? hit.albedo : parity == 18u ? hit.worldNormal*0.5+0.5 :
                 parity == 19u ? float3(hit.roughness,hit.metallic,hit.specular*4.0) :
                 float3(saturate(0.5+motion*16.0),hit.dynamic ? 1.0 : 0.0);
@@ -336,13 +349,14 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float t;
         uint tag;
         float4 emission = ReflectionEmission(ray,reach,t,tag,hit.vehicleOwner);
-        float2 blueWeight = UnpackHalf2(s.panes.y);
-        colour *= float3(UnpackHalf2(s.panes.x),blueWeight.x)*emission.a;
-        if (blueWeight.y > 0.002 && s.panes.z != 0u)
+        float paneWeight = f16tof32(s.material.w>>16u);
+        uint tint = s.panes.x;
+        colour *= float3(tint&1023u,(tint>>10u)&1023u,(tint>>20u)&1023u)*(emission.a/1023.0);
+        if (paneWeight > 0.002 && s.panes.y != 0u)
         {
-            float3 n = UnpackOctUint(s.panes.w);
+            float3 n = UnpackOctUint(s.panes.z);
             RayDesc glassRay;
-            glassRay.Origin = ray.Origin + asfloat(s.panes.z)*ray.Direction + 0.012*n;
+            glassRay.Origin = ray.Origin + asfloat(s.panes.y)*ray.Direction + 0.012*n;
             glassRay.Direction = reflect(ray.Direction,n);
             glassRay.TMin = 0.02;
             glassRay.TMax = min(40.0,maxRayDistance);
@@ -351,7 +365,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             float3 radiance = SkyRadiance(glassRay.Direction);
             if (found)
                 radiance = RebuiltLight(other,glassRay.Origin+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
-            colour += blueWeight.y*radiance*PaneTransmission(glassRay,found ? other.t : glassRay.TMax,8u | StorefrontMask);
+            colour += paneWeight*radiance*PaneTransmission(glassRay,found ? other.t : glassRay.TMax,8u | StorefrontMask);
         }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
         if (flags & FlagFog)

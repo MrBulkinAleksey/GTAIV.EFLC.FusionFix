@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 37;
+    constexpr uint32_t Version = 38;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -296,6 +296,12 @@ namespace RayTracingSceneProtocol
         float Position[3], Radius;
         float Color[3], Opacity; // negative for alpha-composited particles
     };
+    namespace RasterDisable
+    {
+        constexpr uint32_t HiZ = 1u, Reservoirs = 2u, Spatial = 4u, Adaptive = 8u;
+        constexpr uint32_t Repair = 16u, SkipScreen = 32u, SkipAO = 64u;
+    }
+
     namespace PerfDisable
     {
         constexpr uint32_t EmptySegments = 1u;
@@ -447,6 +453,7 @@ namespace RayTracingSceneProtocol
         Instance Instances[MaxInstances];
         uint8_t GeometryData[GeometryCapacity];
         uint8_t TextureData[TextureCapacity];
+        uint32_t RasterDisabled;
         uint32_t RasterSerial; // last successfully submitted reduced raster frame
         uint32_t LocalShadowSerial; // last packet with a recorded local lighting pass
     };
