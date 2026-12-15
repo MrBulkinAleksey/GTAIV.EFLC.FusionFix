@@ -883,6 +883,8 @@ public:
     HRESULT hrCloudsEffect = S_OK;
     IDirect3DTexture9* CloudNoiseTexture = nullptr;
     IDirect3DTexture9* CloudNoiseTex();
+    std::vector<uint8_t> fogNoise[9];
+    void BuildFogCloud(RayTracingSceneProtocol::FrameData& frame) const;
     bool bCloudNoiseBound = false;
     bool bCloudNoiseSurvived = false;
     // s12's SRGBTEXTURE, MAXMIPLEVEL, MINFILTER and MIPMAPLODBIAS before the shadows set theirs, for the log.
@@ -2480,6 +2482,59 @@ public:
     }
 };
 
+// Sample the same moving deck as deferred_lighting_sun_under_clouds.
+// Project the 96 m fog sphere onto the deck. Along each horizontal axis
+// its shadow extends by radius * sqrt(1 + slope^2). Eight samples across
+// the footprint fit in the remaining scene constants without a GPU readback.
+void PostFxResource::BuildFogCloud(RayTracingSceneProtocol::FrameData& frame) const
+{
+    const auto* c = CloudShadowConsts;
+    if (!CloudNoiseTexture || !(c[1] > 0.f) || !(c[3] > 0.f) ||
+        !(frame.SunIntensity > 0.f) || !(frame.SunDirection[2] > 0.f) ||
+        !(c[2] > frame.EyePosition[2]) || !(frame.FogDensity > 0.f)) return;
+    for (float v : CloudShadowConsts) if (!std::isfinite(v)) return;
+    for (float v : frame.EyePosition) if (!std::isfinite(v)) return;
+    for (float v : frame.SunDirection) if (!std::isfinite(v)) return;
+    const float lod = std::clamp(c[9],0.f,8.f);
+    const unsigned lo = unsigned(lod), hi = (std::min)(lo + 1u,8u);
+    if (fogNoise[lo].empty() || fogNoise[hi].empty() || fogNoise[6].empty()) return;
+    auto noise = [&](unsigned level, float u, float v)
+    {
+        const auto& mip = fogNoise[level];
+        const int n = 1024 >> level;
+        const float x = (u - std::floor(u)) * n - 0.5f;
+        const float y = (v - std::floor(v)) * n - 0.5f;
+        const int i = int(std::floor(x)), j = int(std::floor(y));
+        auto at = [&](int a, int b) { return float(mip[(b & (n-1))*n + (a & (n-1))]); };
+        return std::lerp(std::lerp(at(i,j),at(i+1,j),x-i),
+                         std::lerp(at(i,j+1),at(i+1,j+1),x-i),y-j) / 255.f;
+    };
+    auto& tile = frame.FogCloud;
+    const float z = (std::max)(frame.SunDirection[2],0.05f);
+    float center[2];
+    for (int a = 0; a < 2; ++a)
+    {
+        float slope = frame.SunDirection[a] / z;
+        tile.Slope[a] = slope;
+        tile.InvStep[a] = 3.5f / (96.f * std::sqrt(1.f + slope*slope));
+        center[a] = frame.EyePosition[a] + (c[2] - frame.EyePosition[2]) * slope;
+    }
+    for (unsigned y = 0; y < 8; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+        {
+            float u = (center[0] + (float(x)-3.5f) / tile.InvStep[0]) * c[3] + c[4];
+            float v = (center[1] + (float(y)-3.5f) / tile.InvStep[1]) * c[3] + c[5];
+            const float weather = 2.f * noise(6,u*0.08f+0.31f,v*0.08f+0.31f) - 1.f;
+            const float cover = std::clamp(c[6] * (1.f + c[7] * weather),0.f,1.f);
+            const float du = std::sin(v * 31.4159265f + c[10]) * c[11];
+            const float dv = std::cos(u * 25.1327412f - c[10]*1.2f) * c[11];
+            const float n = std::lerp(noise(lo,u+du,v+dv),noise(hi,u+du,v+dv),lod-lo);
+            float shade = std::clamp((n + cover - 1.f) / (std::max)(cover,0.01f) - 0.05f,0.f,1.f);
+            shade = c[1] * std::lerp(std::pow(shade,0.4f),1.f,c[8]);
+            tile.Shade[y*8+x] = uint8_t(std::clamp(shade,0.f,1.f)*255.f + 0.5f);
+        }
+}
+
 // The cloud deck's noise for the cloud shadows and the volumetric clouds: 1024 x 1024, tiling.
 // - Heaps: each of 6 x 6 cells a tile holds one heap at a random point, of a random radius, falling
 //   off from its middle; smaller heaps from 12 x 12 cells add to them. On a 16 km tile a heap is one
@@ -2583,15 +2638,20 @@ IDirect3DTexture9* PostFxResource::CloudNoiseTex()
     // Each mip a box filter of the one above, so a wider mip gives the shadow a softer edge.
     for (DWORD level = 0, n = size; level < CloudNoiseTexture->GetLevelCount(); ++level, n /= 2)
     {
+        if (level < 9) fogNoise[level].resize(n*n);
         D3DLOCKED_RECT locked = {};
         if (FAILED(CloudNoiseTexture->LockRect(level, &locked, nullptr, 0)))
+        {
+            if (level < 9) fogNoise[level].clear();
             continue;
+        }
         for (DWORD y = 0; y < n; ++y)
         {
             auto row = static_cast<uint8_t*>(locked.pBits) + y * locked.Pitch;
             for (DWORD x = 0; x < n; ++x)
             {
                 const float v = std::clamp(value[y * n + x], 0.0f, 1.0f);
+                if (level < 9) fogNoise[level][y*n+x] = uint8_t(v * 255.f + 0.5f);
                 if (wide)
                     reinterpret_cast<uint16_t*>(row)[x] = static_cast<uint16_t>(v * 65535.0f + 0.5f);
                 else

@@ -2428,6 +2428,8 @@ public:
             }
             rtInput.WaterTimeMs = CTimer::m_snTimeInMilliseconds ? *CTimer::m_snTimeInMilliseconds : 0u;
             rtInput.CloudCover = rtTargets.CloudCover;
+            if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Fog) && rtTargets.BuildFogCloud)
+                rtTargets.BuildFogCloud(rtInput);
             rtInput.ScreenGIIntensity = rtTargets.ScreenGIIntensity;
             if (frame.EnhancedInputs)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::EnhancedInputs;

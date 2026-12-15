@@ -87,6 +87,8 @@ cbuffer SceneEffects : register(b2)
     uint4 fogWordMasks[16];
     uint sceneInstanceCount, fogMaskEnabled, fogHasLamp, fogCache;
     float3 fogPreviousEye; float fogPreviousSlices;
+    float2 fogCloudSlope, fogCloudInvStep;
+    uint4 fogCloudShade[4];
 };
 
 cbuffer Constants : register(b0)
@@ -2761,6 +2763,24 @@ float FogPhase(float cosine, float g)
     return (1.0 - g*g) * rsqrt(d) / d;
 }
 
+float FogCloudTexel(uint2 xy)
+{
+    uint word = fogCloudShade[xy.y >> 1u][(xy.y & 1u)*2u + (xy.x >> 2u)];
+    return float((word >> (8u * (xy.x & 3u))) & 255u) / 255.0;
+}
+
+float FogSunTransmission(float3 p)
+{
+    if (fogCloudInvStep.x <= 0.0) return 1.0;
+    float3 d = p - EyePosition();
+    float2 xy = clamp(3.5 + (d.xy - d.z * fogCloudSlope) * fogCloudInvStep,0.0,7.0);
+    uint2 a = uint2(xy), b = min(a + 1u,7u);
+    float2 f = frac(xy);
+    float top = lerp(FogCloudTexel(a),FogCloudTexel(uint2(b.x,a.y)),f.x);
+    float bottom = lerp(FogCloudTexel(uint2(a.x,b.y)),FogCloudTexel(b),f.x);
+    return 1.0 - lerp(top,bottom,f.y);
+}
+
 float FogSunPhase(float cosine)
 {
     if (!fogCache) return 0.18 + 0.7 * pow(saturate(cosine),8.0);
@@ -2968,7 +2988,7 @@ float4 ReflectedAir(RayDesc ray, float reach)
             float visibility = cached ? incident.a : 0.5;
             if (!cached && budgetPressure < 0.6 && opacity > 0.015)
                 visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
-            light += sunColor * (sunIntensity * phase * visibility);
+            light += sunColor * (sunIntensity * phase * visibility * FogSunTransmission(p));
         }
         if (cached) light += incident.rgb;
         else if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)
@@ -4950,7 +4970,8 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             lamp *= FogLocalPhase(dir,meta.y >> 16u);
         }
         else lamp = FogLamp(p,lampHint,true);
-        float3 scatter = ambientColor * ambientScale + sunlight * visibility + lamp;
+        float3 scatter = ambientColor * ambientScale + lamp;
+        if (visibility > 0.0) scatter += sunlight * (visibility * FogSunTransmission(p));
         const float opacity = 1.0 - exp(-density * (endDistance - start));
         integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
         integral.a *= 1.0 - opacity;

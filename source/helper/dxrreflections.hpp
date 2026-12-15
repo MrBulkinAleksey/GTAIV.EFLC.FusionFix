@@ -873,6 +873,7 @@ namespace DxrReflections
                 fog.instances = scene.PlacedInstances();
                 fog.enabled = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
                 fog.cache = lighting && fog.enabled && fogCells;
+                if (fog.cache) fog.cloud = frame->FogCloud;
                 if (fog.cache && (cb.flags & F::HistoryValid) && lastFogSlices > 0.f)
                 {
                     std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
@@ -1389,8 +1390,9 @@ namespace DxrReflections
             uint32_t height[9][8], words[64];
             uint32_t instances, enabled, anyLamp, cache;
             float previousEye[3], previousSlices;
+            Protocol::FogCloudTile cloud;
         };
-        static_assert(sizeof(FogGuides) == 576);
+        static_assert(sizeof(FogGuides) == 656);
         static constexpr UINT64 FogOffset = VisibilityOffset + sizeof(DxrScene::Scene::VisibilityGrid);
         static constexpr UINT64 ConstantStride = (FogOffset + sizeof(FogGuides) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);

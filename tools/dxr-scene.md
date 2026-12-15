@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 35). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 36). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 ## Sunlit vehicle paint
 

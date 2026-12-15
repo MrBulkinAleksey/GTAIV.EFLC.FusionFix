@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 35;
+    constexpr uint32_t Version = 36;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t LastSceneView = 14; // depth, albedo, normals, surface, meshes, textures
     constexpr size_t MaxInstances = 16384;
@@ -355,6 +355,13 @@ namespace RayTracingSceneProtocol
     };
     static_assert(sizeof(Effects) == 17136);
 
+    struct FogCloudTile
+    {
+        float Slope[2], InvStep[2];
+        uint8_t Shade[64];
+    };
+    static_assert(sizeof(FogCloudTile) == 80);
+
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
@@ -399,6 +406,7 @@ namespace RayTracingSceneProtocol
         TickerData Tickers;
         WindowEmitter Windows[MaxWindows];
         Effects Fx;
+        FogCloudTile FogCloud;
     };
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };

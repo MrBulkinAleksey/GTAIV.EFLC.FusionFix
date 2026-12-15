@@ -780,6 +780,7 @@ private:
                 auto& R = PostFxResources;
                 const bool reflections = R.RTReflectionsEnabled();
                 out.FeatureFlags = R.RTFeatureFlags();
+                out.BuildFogCloud = [](auto& frame) { PostFxResources.BuildFogCloud(frame); };
                 out.WaterFlags = R.RTWaterFlags();
                 out.WaterIntensity = R.fRTWaterIntensity;
                 out.WaterWind = std::clamp(R.Cloud.wind, 0.0f, 2.0f);
