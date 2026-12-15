@@ -114,8 +114,9 @@ namespace RenderSkip
     constexpr float TurnCos = 0.99966f;     // 1.5 degrees
     constexpr float MoveSquared = 1.0f;     // metres
 
-    enum Kind : uint8_t { None, CascadeTarget, CascadeAtlas, WaterReflection, ReflectionMap, LampShadow, Kinds };
-    constexpr const char* KindNames[Kinds] = { "other", "cascades", "cascade atlas", "water reflection", "reflection map", "lamp shadows" };
+    enum Kind : uint8_t { None, CascadeTarget, CascadeAtlas, WaterReflection, ReflectionMap, LampShadow, DeferredGbuffer, Kinds };
+    constexpr const char* KindNames[Kinds] = { "other", "cascades", "cascade atlas", "water reflection", "reflection map", "lamp shadows", "deferred gbuffer" };
+    bool bSkipRage3D = false;
 
     // A pass drawn every other frame: the scene frame it was decided for, and where the camera was when it was drawn
     struct HalfRate
@@ -319,6 +320,8 @@ namespace RenderSkip
                 kind = ReflectionMap;
             else if (!strncmp(name, "SHADOW_MAP_COLOUR", 17))
                 kind = LampShadow;
+            else if (!strncmp(name, "_DEFERRED_GBUFFER_", 18))
+                kind = DeferredGbuffer;
         }
         return kind;
     }
@@ -783,6 +786,8 @@ namespace RenderSkip
             return bReflectionsHalfRate && SkipThisFrame(kind) ? Drop::Everything : Drop::Nothing;
         case LampShadow:
             return (pSkipIndependentPasses && pSkipIndependentPasses()) ? Drop::Draws : Drop::Nothing;
+        case DeferredGbuffer:
+            return (bSkipRage3D && pSkipIndependentPasses && pSkipIndependentPasses()) ? Drop::Draws : Drop::Nothing;
         default: return Drop::Nothing;
         }
     }
@@ -1447,6 +1452,7 @@ public:
             bFarCascadesHalfRate = iniReader.ReadInteger("PERFORMANCE", "FarCascadesHalfRate", 1) != 0;
             bMidCascadeHalfRate = iniReader.ReadInteger("PERFORMANCE", "MidCascadeHalfRate", 0) != 0;
             bTrace = iniReader.ReadInteger("DEBUG", "RenderSkipTrace", 0) != 0;
+            bSkipRage3D = iniReader.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
             CoronaRender::pPassDropped = &DropsDraws;
             fSunLowBelow = iniReader.ReadFloat("PERFORMANCE", "SunShadowsMinElevation", 8.0f);
             // At init: the hook that fills the parameters walks the same vector
@@ -1464,6 +1470,7 @@ public:
                 bWaterReflectionWhenSeen = ini.ReadInteger("PERFORMANCE", "WaterReflectionWhenSeen", 1) != 0;
                 bFarCascadesHalfRate = ini.ReadInteger("PERFORMANCE", "FarCascadesHalfRate", 1) != 0;
                 bMidCascadeHalfRate = ini.ReadInteger("PERFORMANCE", "MidCascadeHalfRate", 0) != 0;
+                bSkipRage3D = ini.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
                 fSunLowBelow = ini.ReadFloat("PERFORMANCE", "SunShadowsMinElevation", 8.0f);
                 nFarDivisor = uint32_t(std::max(1, ini.ReadInteger("SHADOWS", "FarCascadesResolution", 2)));
             });

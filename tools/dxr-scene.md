@@ -104,6 +104,7 @@ Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**
 | 8 | Adaptive secondary rays | Trace every eligible pixel in 21–23. In 22 allow up to three continuations regardless of movement, distance or budget. Low throughput can still end a path early |
 | 16 | Missing geometry repair | Compare unfilled gaps against mode 16 |
 | 32 | SSR, SSGI, contact, cloud and RAGE shadow/reflection skips | In 23 and independent 21/22 keep these game passes running, including sun cascades, lamp shadow maps, water/env reflection maps and independent camera reflection captures |
+| `RayTracingSkipRage3D=1` (`[DEBUG]`, live-reloadable) | Opt-in full RAGE 3D G-buffer bypass | When an independent DX12 camera (21/22) is confirmed active, drops `_DEFERRED_GBUFFER_*` 3D draws so only DX12 + 2D HUD render |
 | 64 | AO skip | In 23 and independent 21/22 keep game AO running |
 | 256 | Stationary history | Restore the strict jitter test even below 0.1 pixel of physical motion |
 | 512 | Tile queues | Keep each secondary path on its original lane within the 16×8 group |
