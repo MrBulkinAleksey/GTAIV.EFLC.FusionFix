@@ -387,7 +387,7 @@ public:
         D3DXHANDLE techSkinLight, techSkinScatter, techSkinScatterFinal, techSkinDebug;
         D3DXHANDLE techGIContactDenoise, techGIContactTemporal, techGIContactUpsample, ContactInTex2D, ContactHistTex2D, fContactBlend;
         D3DXHANDLE rayFrameStamp, WetMaskTex2D, wetReflectionScale;
-        D3DXHANDLE RayCloudTex2D, fRayCloudBrightness;
+        D3DXHANDLE RayCloudTex2D, fRayCloudBrightness, fineReflections;
         D3DXHANDLE RayReflectionsTex2D, fUseRayReflections, vec2RayReflectionInvSize;
     } SSREffectHandles = {};
 
@@ -798,6 +798,7 @@ public:
     // The frame it was last drawn in, 0 never: the reflections take the sky's hue from it.
     uint32_t nCloudSkyRefFrame = 0;
     // The upper hemisphere for DXR sky misses, RGB premultiplied and A transmittance.
+    bool fineReflections = true;
     static constexpr UINT RayCloudSize = 512;
     IDirect3DTexture9* RayCloudTex = nullptr;
     IDirect3DSurface9* RayCloudSurf = nullptr;
@@ -1906,6 +1907,7 @@ public:
                 h.WetMaskTex2D = SSREffect->GetParameterByName(nullptr, "WetMaskTex2D");
                 h.wetReflectionScale = SSREffect->GetParameterByName(nullptr, "wetReflectionScale");
                 h.RayCloudTex2D = SSREffect->GetParameterByName(nullptr, "RayCloudTex2D");
+                h.fineReflections = SSREffect->GetParameterByName(nullptr, "fFineReflections");
                 h.fRayCloudBrightness = SSREffect->GetParameterByName(nullptr, "fRayCloudBrightness");
                 h.RayReflectionsTex2D = SSREffect->GetParameterByName(nullptr, "RayReflectionsTex2D");
                 h.fUseRayReflections = SSREffect->GetParameterByName(nullptr, "fUseRayReflections");
@@ -2384,6 +2386,7 @@ public:
         fVehicleBoxShadowScale[0] = std::clamp(iniReader.ReadFloat("NIGHTSHADOWS", "VehicleBoxShadowsLength", 1.0f), 0.3f, 1.2f);
         fVehicleBoxShadowScale[1] = std::clamp(iniReader.ReadFloat("NIGHTSHADOWS", "VehicleBoxShadowsWidth", 0.95f), 0.3f, 1.2f);
         fVehicleBoxShadowScale[2] = std::clamp(iniReader.ReadFloat("NIGHTSHADOWS", "VehicleBoxShadowsHeight", 0.95f), 0.3f, 1.2f);
+        fineReflections = !(iniReader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0) & 536870912);
         PostFxProfiler::bEnabled = iniReader.ReadInteger("DEBUG", "PostFxProfiler", 0) != 0;
         nWetGroundMaterials = iniReader.ReadInteger("WEATHER", "WetGroundMaterials", 1) & 0xFF;
     }

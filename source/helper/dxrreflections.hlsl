@@ -2439,7 +2439,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
-        if (nl > 0.0 && !SecondaryShadow(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
+        // Limit the lateral displacement of the shadow origin on curved
+        // close bodywork. Advance the remaining bias along the sun ray.
+        float3 sunOrigin = worldPos + normal * 0.06;
+        if (!(qualityFlags & 536870912u) && nativePaint && hit.t < 18.0)
+            sunOrigin = worldPos + normal * 0.022 + sunDirection * 0.035;
+        if (nl > 0.0 && !SecondaryShadow(sunOrigin, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
         {
             float3 sunLight = sunColor * sunIntensity;
 #ifndef DXR_COMPACT_TRACE
@@ -2657,7 +2662,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl + paintLight, 0.0);
 }
 
-bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence)
+bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)
 {
     light = 0.0;
     confidence = 0.0;
@@ -2677,7 +2682,10 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     if (!valid) return false;
     const float expected = length(relativeHit);
     const float mismatch = abs(length(seen) - expected);
-    const float tolerance = max(0.15, 0.025 * expected);
+    // A pane or the far side of the door can sit inside the usual
+    // tolerance. Reject a different material before borrowing its shadows.
+    if (paintHit && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) != 2u) return false;
+    const float tolerance = paintHit ? max(0.045,0.006*expected) : max(0.15, 0.025 * expected);
     if (mismatch > tolerance) return false;
 
     const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
@@ -2713,6 +2721,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             const int2 side = int2(i & 1, i >> 1);
             const int2 tap = pixel + side * stepDir;
             if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+            if (paintHit && (uint(materialId[tap] * 255.0 + 0.5) & 7u) != 2u) continue;
             bool tapValid;
             const float3 other = RelativeWorldAt(tap, tapValid);
             if (!tapValid || abs(length(other) - length(seen)) > max(0.03, expected * 0.005)) continue;
@@ -2836,7 +2845,11 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     confidence = 0.0;
     bool onScreen = false;
     if (!hit.customPbr)
-        onScreen = ScreenLightAt(hitPos, eye, spread, storefront, hit.ticker, screenLight, confidence);
+    {
+        const bool paintHit = !(qualityFlags & 536870912u) && reflection && (hit.family & 2048u) && !storefront;
+        onScreen = ScreenLightAt(hitPos, eye, paintHit ? min(spread,0.002) : spread,
+            storefront, hit.ticker, screenLight, confidence, paintHit);
+    }
     if (onScreen)
     {
         if (confidence < 1.0)
@@ -4064,6 +4077,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const bool paint = dist < 35.0 && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
     const bool mirror = rough <= 0.055 || (paint && rough < 0.2);
     if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
+    if (!(qualityFlags & 536870912u) && paint && mirror && dist < 4.0) skip = 0;
     if (skip != 0)
     {
         reflectionMotion[id.xy] = float4(0, 0, 0, -float(skip));
@@ -4078,13 +4092,15 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Match the glass replay on smooth paint. A tiny change in the
         // encoded hood normal can move a reflected pane by several pixels.
         float3 sum = normal * 2.0;
-        [unroll] for (int k = 0; k < 4; ++k)
+        const int taps = !(qualityFlags & 536870912u) && dist < 12.0 ? 8 : 4;
+        [loop] for (int k = 0; k < taps; ++k)
         {
-            const int2 axis = k < 2 ? int2(1,0) : int2(0,1);
+            const int2 axis = k < 2 ? int2(1,0) : k < 4 ? int2(0,1) : k < 6 ? int2(1,1) : int2(1,-1);
             const int2 tap = clamp(pixel + axis * ((k & 1) ? -1 : 1), int2(0,0), int2(renderSize) - 1);
+            if (taps == 8 && (uint(materialId[tap]*255.0+0.5) & 7u) != 2u) continue;
             const float3 n = DecodeGBufferNormal(gbufferNormal[tap]);
             const float d = dot(n,normal);
-            sum += n * (sign(d) * smoothstep(0.9996,0.99995,abs(d)));
+            sum += n * ((k < 4 ? 1.0 : 0.5) * sign(d) * smoothstep(0.9996,0.99995,abs(d)));
         }
         shading = normalize(sum);
     }

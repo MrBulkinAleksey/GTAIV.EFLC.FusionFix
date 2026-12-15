@@ -260,6 +260,7 @@ sampler2D RayCloudTex
     MipFilter = NONE;
 };
 uniform float fRayCloudBrightness;
+uniform float fFineReflections;
 
 // Last frame's DXR reflection radiance (.rgb) and linear view depth (.a), at render size.
 sampler2D RayReflectionsTex
@@ -1063,12 +1064,16 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     [branch] if (fUseGBufferNormals > 0.0)
     {
         float3 sum = n * 2.0;
-        [loop] for (int k = 0; k < 4; ++k)
+        int taps = fFineReflections > 0.0 && dot(C,C) < 144.0 ? 8 : 4;
+        [loop] for (int k = 0; k < taps; ++k)
         {
-            float2 axis = k < 2 ? float2(1,0) : float2(0,1);
-            float3 tap = GBufferNormal(uv + axis * vec2RayReflectionInvSize * (k % 2 == 0 ? 1.0 : -1.0));
+            float2 axis = k < 2 ? float2(1,0) : k < 4 ? float2(0,1) : k < 6 ? float2(1,1) : float2(1,-1);
+            float2 at = uv + axis * vec2RayReflectionInvSize * (k % 2 == 0 ? 1.0 : -1.0);
+            float3 tap = GBufferNormal(at);
             float d = dot(tap,n);
-            sum += tap * (sign(d) * smoothstep(0.9996,0.99995,abs(d)));
+            float category = floor(tex2Dlod(SkinIDTex,float4(at,0,0)).r * 255.0 + 0.5);
+            float w = taps == 8 && fmod(category,8.0) != 2.0 ? 0.0 : k < 4 ? 1.0 : 0.5;
+            sum += tap * (w * sign(d) * smoothstep(0.9996,0.99995,abs(d)));
         }
         n = normalize(sum);
     }

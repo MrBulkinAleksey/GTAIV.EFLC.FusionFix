@@ -342,6 +342,7 @@ export void RenderScreenSpaceReflections()
     const bool rayClouds = rtOn && R.fGameReflectionScale > 0.0f && hasNormals && R.VolumetricCloudsOn() && R.bVolumetricCloudsReflections &&
                            R.RayCloudTex && R.nRayCloudFrame == R.nRTReflectionFrame;
     effect->SetTexture(h.RayCloudTex2D, rayClouds ? R.RayCloudTex : nullptr);
+    if (h.fineReflections) effect->SetFloat(h.fineReflections, R.fineReflections ? 1.f : 0.f);
     effect->SetFloat(h.fRayCloudBrightness, rayClouds ? R.fVolumetricCloudsReflectionBrightness : 0.0f);
     if (h.RayReflectionsTex2D)
         effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RTReflectionTex->mD3DTexture : nullptr);
