@@ -482,8 +482,9 @@ namespace
 
         struct MeshCost
         {
-            uint32_t bytes;
-            uint64_t lastSeen;
+            uint32_t bytes = Protocol::BlasAlignment;
+            uint64_t lastSeen = 0;
+            uint64_t admitted = 0; // zero means never admitted or rejected by the helper
         };
         struct TextureSlot
         {
@@ -514,7 +515,7 @@ namespace
         std::array<uintptr_t, Protocol::MaxEmissiveDraws> signTextures{};
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
         uint64_t fastPackets = 0, fullPackets = 0, remapAttempts = 0, remapSuccesses = 0;
-        std::unordered_set<uint64_t> resident;
+        uint64_t fullGeneration = 1;
         std::array<TextureTier, Protocol::TextureTierCount> textures;
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
         size_t textureBytes = 0;
@@ -535,7 +536,7 @@ namespace
             signTextures.fill(0);
             windowSlots.clear();
             signSamples.clear();
-            resident.clear();
+            fullGeneration = 1;
             for (auto& tier : textures) tier = {};
             failedTextures.clear();
             textureBytes = 0;
@@ -5972,13 +5973,13 @@ namespace
             for (uint32_t i = 0; i < (std::min)(shared.MeshResultCount, Protocol::MaxNewMeshes); ++i)
             {
                 const auto& result = shared.MeshResults[i];
-                const auto previous = link.meshCosts.find(result.Id);
-                const uint32_t oldCost = previous == link.meshCosts.end() ? Protocol::BlasAlignment : previous->second.bytes;
-                costsChanged |= oldCost != result.RequiredBytes;
-                link.meshCosts.insert_or_assign(result.Id, Connection::MeshCost{ result.RequiredBytes, now });
+                auto& cost = link.meshCosts[result.Id];
+                costsChanged |= cost.bytes != result.RequiredBytes;
+                cost.bytes = result.RequiredBytes;
+                cost.lastSeen = now;
                 if (!result.Resident)
                 {
-                    link.resident.erase(result.Id);
+                    cost.admitted = 0;
                     // The preceding build can defer allocations while retired BLAS still use its budget.
                     link.moreToSend |= result.RequiredBytes != UINT32_MAX;
                 }
@@ -6037,8 +6038,9 @@ namespace
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
         TextureDecodeBudget decodeBudget;
-        std::unordered_set<uint64_t> used;
-        used.reserve(link.resident.size() + 256);
+        // Motion packets retain the last full membership. Within this build
+        // the next generation marks only meshes that passed every budget.
+        const auto nextGeneration = link.fullGeneration + 1;
         size_t bytes = 0;
         size_t texBytes = 0;
         uint32_t instances = 0;
@@ -6057,14 +6059,15 @@ namespace
                 const uint32_t boneCount = isDynamic ? uint32_t(instance.palette->size()) : 0u;
                 const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
                 const auto& posVec = mesh.positions;
-                const bool firstInstance = !used.contains(meshId);
+                const auto known = link.meshCosts.find(meshId);
+                const bool firstInstance = known == link.meshCosts.end() || known->second.admitted != nextGeneration;
                 auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
                 uint32_t requiredBytes = 0;
                 if (firstInstance)
                 {
                     // Charge each unique BLAS once, including residents. Unselected residents can then be evicted.
                     requiredBytes = Protocol::BlasAlignment;
-                    if (const auto known = link.meshCosts.find(meshId); known != link.meshCosts.end())
+                    if (known != link.meshCosts.end())
                     {
                         known->second.lastSeen = now;
                         requiredBytes = known->second.bytes;
@@ -6075,7 +6078,7 @@ namespace
                         continue;
                     }
                 }
-                if (firstInstance && !link.resident.contains(meshId))
+                if (firstInstance && (known == link.meshCosts.end() || known->second.admitted != link.fullGeneration))
                 {
                     const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
                     const bool hasColors = mesh.colors.size() == posVec.size() && !mesh.colors.empty();
@@ -6174,7 +6177,10 @@ namespace
                 if (firstInstance)
                 {
                     freeBytes -= requiredBytes;
-                    used.insert(meshId);
+                    if (known == link.meshCosts.end())
+                        link.meshCosts.emplace(meshId, Connection::MeshCost{requiredBytes, now, nextGeneration});
+                    else
+                        known->second.admitted = nextGeneration;
                 }
                 if (index < link.dynamicSlots.size()) link.dynamicSlots[index] = instances;
                 auto& out = shared.Instances[instances++];
@@ -6270,7 +6276,7 @@ namespace
         }
         shared.Serial = serial;
         link.sent = std::move(snapshot);
-        link.resident = std::move(used);
+        link.fullGeneration = nextGeneration;
         reportedTextureCount.store(textureCount, std::memory_order_relaxed);
         reportedTextureBytes.store(link.textureBytes, std::memory_order_relaxed);
     }
