@@ -7686,3 +7686,5 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + adjustment;
     litComposite[id.xy] = float4(lerp(lit * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
 }
+
+#include "dxrgbuffer.hlsli"

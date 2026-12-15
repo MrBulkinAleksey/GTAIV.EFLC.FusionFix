@@ -1,0 +1,313 @@
+// The visibility pass owns opaque coverage. Only rejected cutouts need a
+// continuation query. The material pass and all lighting use the same IDs.
+Texture2D<uint4> rasterVisibility : register(t21);
+struct RasterSurface
+{
+    uint4 geometry; // ray distance, oct normal, albedo RG, B and specular
+    uint4 material; // roughness and metal, family and flags, owner, mesh
+    uint4 reprojection; // previous UV, previous depth, instance, diffuse slot
+};
+RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
+RWStructuredBuffer<uint> rasterCounts : register(u37);
+RWTexture2D<float4> rasterHistoryA : register(u38);
+RWTexture2D<float4> rasterHistoryB : register(u39);
+
+uint RasterHalf(float2 v)
+{
+    uint2 packed = f32tof16(v);
+    return packed.x | (packed.y << 16u);
+}
+
+RayDesc CameraSegment(uint2 p)
+{
+    bool valid;
+    float3 nearPos = UnprojectRelative(float2(p)+0.5,0.0,valid);
+    RayDesc ray;
+    ray.Origin = EyePosition();
+    ray.TMin = valid ? max(1e-5,length(nearPos)) : 0.01;
+    ray.Direction = valid ? nearPos/ray.TMin : float3(0,0,1);
+    ray.TMax = max(ray.TMin+1.0,farClip*ray.TMin/max(nearClip,1e-5));
+    return ray;
+}
+
+void RasterCount(uint kind)
+{
+    uint n = WaveActiveCountBits(true);
+    if (WaveIsFirstLane()) InterlockedAdd(rasterCounts[kind],n);
+}
+
+bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint key)
+{
+    hit = (HitInfo)0;
+    key = packed.x & 65535u;
+    if (!key) return false;
+    float t = asfloat(packed.w) / max(1e-6,dot(worldToClip[3].xyz,ray.Direction));
+    if (t <= ray.TMin || t >= ray.TMax) return false;
+    uint id = key-1u;
+    float2 bary = float2(packed.z & 65535u,packed.z >> 16u) / 65535.0;
+    if ((packed.x & 0x40000u) && !AcceptCandidateAlpha(id,packed.y,bary,ray.Direction))
+    {
+        if (parity == 15u) return false;
+        RasterCount(7u);
+        SurfaceHit behind;
+        float3x4 transform;
+        if (!IntersectMaterial(ray,RAY_FLAG_NONE,false,false,behind,transform)) return false;
+        key = behind.instanceId+1u;
+        return EvaluateSurface(ray,false,behind,transform,hit);
+    }
+    float3x4 m = InstanceTransform(id);
+    // Invert the affine transform, including mirrored and nonuniform scales.
+    float3 a = m[0].xyz, b = m[1].xyz, c = m[2].xyz;
+    float det = dot(a,cross(b,c));
+    if (abs(det) < 1e-10) return false;
+    float3 offset = (ray.Origin-float3(m[0].w,m[1].w,m[2].w)) + t*ray.Direction;
+    float3 local = (offset.x*cross(b,c)+offset.y*cross(c,a)+offset.z*cross(a,b))/det;
+    hit.t = t;
+    hit.dynamic = (packed.x & 0x20000u) != 0u;
+    hit.frontFace = (packed.x & 0x80000000u) != 0u;
+    return ResolveMaterial(ray,false,hit,id,packed.y,bary,m,local);
+}
+
+[numthreads(8,8,1)]
+void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    RayDesc ray = CameraSegment(p);
+    float4 guide = 0.0;
+    if (waterFlags && parity != 15u) guide = waterGuide[p];
+    float waterT = guide.z/max(1e-6,dot(worldToClip[3].xyz,ray.Direction));
+    bool covered = waterT > ray.TMin && waterT < ray.TMax && all(isfinite(guide));
+    if (covered) ray.TMax = waterT;
+    HitInfo hit;
+    uint key;
+    bool solid = RasterHit(rasterVisibility[p],ray,hit,key);
+    bool water = covered && !solid;
+    bool valid;
+    float reference = length(RelativeWorldAt(int2(p),valid));
+    float tolerance = max(0.05,0.005*reference);
+    uint status = water ? 6u : !valid ? (solid ? 5u : 0u) : !solid ? 2u :
+        hit.t > reference+tolerance ? 3u : hit.t < reference-tolerance ? 4u : 1u;
+    [unroll] for (uint j=1u; j<=6u; ++j) if (status == j) RasterCount(j);
+    RasterSurface s = (RasterSurface)0;
+    if (water)
+    {
+        hit = (HitInfo)0;
+        hit.t = waterT;
+        float2 wake, ripple;
+        hit.worldNormal = SurfaceWaveNormal(guide.xy,ray.Origin+waterT*ray.Direction,wake,ripple);
+        if (dot(hit.worldNormal,ray.Direction) >= 0.0 || reflect(ray.Direction,hit.worldNormal).z <= 0.0)
+            hit.worldNormal = float3(0,0,1);
+        hit.specular = 0.0204;
+        hit.roughness = 0.045;
+        hit.dynamic = true;
+        key = 0u;
+    }
+    if (solid || water)
+    {
+        uint2 oct = uint2(round(saturate(PackOctNormal(hit.worldNormal)*0.5+0.5)*65535.0));
+        s.geometry = uint4(asuint(hit.t),oct.x | (oct.y << 16u),RasterHalf(hit.albedo.rg),
+            RasterHalf(float2(hit.albedo.b,hit.specular)));
+        uint bits = (hit.family & 0xffffffu) | (hit.dynamic ? 1u<<24 : 0u) | (hit.ticker ? 1u<<25 : 0u) |
+            (hit.customPbr ? 1u<<26 : 0u) | (hit.foliage ? 1u<<27 : 0u) | (water ? 1u<<28 : 0u) |
+            (hit.frontFace ? 1u<<29 : 0u) | (hit.staticBuilding ? 1u<<30 : 0u);
+        s.material = uint4(RasterHalf(float2(hit.roughness,hit.metallic)),bits,hit.vehicleOwner,hit.meshKey);
+        float4 old = mul(relativeWorldToPreviousClip,float4(ray.Direction*hit.t+hit.motion.xyz,1));
+        float2 oldUV = old.xy/max(0.01,old.w)*float2(0.5,-0.5)+0.5;
+        s.reprojection = uint4(RasterHalf(oldUV),asuint(old.w),key,hit.diffuseSlot);
+    }
+    s.reprojection.z |= status << 16u;
+    rasterSurfaces[p.y*renderSize.x+p.x] = s;
+}
+
+HitInfo RasterMaterial(RasterSurface s)
+{
+    HitInfo h = (HitInfo)0;
+    h.t = asfloat(s.geometry.x);
+    h.worldNormal = UnpackOctUint(s.geometry.y);
+    float2 bs = UnpackHalf2(s.geometry.w);
+    h.albedo = float3(UnpackHalf2(s.geometry.z),bs.x);
+    h.specular = bs.y;
+    float2 rm = UnpackHalf2(s.material.x);
+    h.roughness = rm.x;
+    h.metallic = rm.y;
+    uint bits = s.material.y;
+    h.family = bits & 0xffffffu;
+    h.dynamic = (bits & (1u<<24)) != 0u;
+    h.ticker = (bits & (1u<<25)) != 0u;
+    h.customPbr = (bits & (1u<<26)) != 0u;
+    h.foliage = (bits & (1u<<27)) != 0u;
+    h.frontFace = (bits & (1u<<29)) != 0u;
+    h.staticBuilding = (bits & (1u<<30)) != 0u;
+    h.vehicleOwner = s.material.z;
+    h.meshKey = s.material.w;
+    h.diffuseSlot = s.reprojection.w;
+    h.textured = h.diffuseSlot != 0u;
+    return h;
+}
+
+// The primary hit comes from rasterization. Sample one continuation per
+// vertex, alternating glossy and cosine lobes with probability compensation.
+float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex)
+{
+    float3 sum = 0.0, throughput = 1.0;
+    HitInfo h = firstHit;
+    RayDesc ray = camera;
+    uint seed = Hash(pixelIndex ^ (frame*0x85ebca6bu));
+    uint steps = parity == 22u ? 3u : 1u;
+    [loop] for (uint k=0; k<steps; ++k)
+    {
+        float3 n = h.worldNormal;
+        float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
+        float3 fresnel = lerp(f0,1.0,pow(1.0-saturate(-dot(ray.Direction,n)),5.0));
+        float3 diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
+        float specWeight = RadiancePeak(fresnel);
+        float chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
+        bool glossy = Random(seed) < chance;
+        float2 xi = DiffuseSample(pixelIndex ^ (k*0x51d7348du));
+        float3 origin = ray.Origin + ray.Direction*h.t;
+        if (glossy)
+        {
+            float3 mirror = reflect(ray.Direction,n);
+            ray.Direction = normalize(lerp(mirror,DiffuseDirection(n,xi),saturate(h.roughness*h.roughness)));
+            throughput *= fresnel/chance;
+        }
+        else
+        {
+            ray.Direction = DiffuseDirection(n,xi);
+            throughput *= diffuse/(1.0-chance);
+        }
+        if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) break;
+        ray.Origin = origin+n*0.025;
+        ray.TMin = 0.025;
+        ray.TMax = min(maxRayDistance,glossy ? 64.0 : 20.0);
+        bool found = TraceMaterial(ray,RAY_FLAG_NONE,k>0u,h);
+        float reach = found ? h.t : ray.TMax;
+        float3 light = 0.0;
+        if (found)
+        {
+            float3 at = ray.Origin + h.t*ray.Direction;
+            if (!ShadeTicker(h,at,-ray.Direction,light))
+                light = RebuiltLight(h,at,-ray.Direction,false,false,glossy);
+        }
+        else if (ray.Direction.z > 0.0)
+            light = SkyRadiance(ray.Direction);
+        float distanceHit;
+        uint animated;
+        float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner);
+        float3 through = PaneTransmission(ray,reach,8u | StorefrontMask);
+        float3 emitted = 0.0;
+        if (distanceHit >= 0.0)
+            emitted = emission.rgb * PaneTransmission(ray,distanceHit,8u | StorefrontMask);
+        float4 air = ReflectedAir(ray,reach);
+        sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
+        if (!found || h.ticker) break;
+        throughput *= through*emission.a*air.a;
+    }
+    return LimitRadiance(max(0.0,sum),4.0);
+}
+
+float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stable)
+{
+    float2 prev = UnpackHalf2(s.reprojection.x)*float2(renderSize)+previousJitter;
+    float expected = asfloat(s.reprojection.y);
+    if (giMode && stable && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
+    {
+        uint2 tap = uint2(prev);
+        float4 old = (frame & 1u) ? rasterHistoryA[tap] : rasterHistoryB[tap];
+        if (all(isfinite(old)) && old.w > 0.0 && abs(old.w-expected) < max(0.025,expected*0.003))
+        {
+            float confidence = 1.0-smoothstep(0.5,12.0,length(prev-float2(p)-0.5));
+            light = lerp(light,old.rgb,lerp(0.35,parity == 22u ? 0.94 : 0.86,confidence));
+        }
+    }
+    float4 value = float4(light,stable ? z : 0.0);
+    if (frame & 1u) rasterHistoryB[p] = value;
+    else rasterHistoryA[p] = value;
+    return light;
+}
+
+[numthreads(8,8,1)]
+void ShadeRaster(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    uint index = p.y*renderSize.x+p.x;
+    RasterSurface s = rasterSurfaces[index];
+    HitInfo hit = RasterMaterial(s);
+    bool solid = hit.t > 0.0;
+    bool water = (s.material.y & (1u<<28)) != 0u;
+    RayDesc ray = CameraSegment(p);
+    if (parity >= 16u && parity <= 20u)
+    {
+        float3 value = 0.0;
+        if (parity == 16u)
+        {
+            uint state = s.reprojection.z >> 16u;
+            value = state == 1u ? float3(0.16,0.16,0.16) : state == 2u ? float3(1,0,0) :
+                state == 3u ? float3(1,0.32,0) : state == 4u ? float3(0,0.9,0.65) :
+                state == 5u ? float3(0.9,0,1) : state == 6u ? float3(0,0.35,0.8) : 0.0;
+        }
+        else if (solid)
+        {
+            float2 motion = UnpackHalf2(s.reprojection.x)-(float2(p)+0.5-jitter)/float2(renderSize);
+            value = parity == 17u ? hit.albedo : parity == 18u ? hit.worldNormal*0.5+0.5 :
+                parity == 19u ? float3(hit.roughness,hit.metallic,hit.specular*4.0) :
+                float3(saturate(0.5+motion*16.0),hit.dynamic ? 1.0 : 0.0);
+        }
+        litComposite[p] = float4(value,1);
+        return;
+    }
+
+    float reach = solid ? hit.t : ray.TMax;
+    float3 colour = SkyRadiance(ray.Direction);
+    bool indirect = parity >= 21u;
+    float3 bounce = 0.0;
+    if (solid && !water)
+    {
+        float3 pos = ray.Origin+ray.Direction*hit.t;
+        if (!ShadeTicker(hit,pos,-ray.Direction,colour))
+        {
+            colour = RebuiltLight(hit,pos,-ray.Direction,false,true);
+            if (indirect) bounce = RasterTransport(ray,hit,index);
+        }
+    }
+    if (indirect)
+    {
+        float z = reach*dot(worldToClip[3].xyz,ray.Direction);
+        if (!all(isfinite(bounce))) bounce = 0.0;
+        colour += RasterHistory(p,s,bounce,z,solid && !hit.dynamic && !hit.ticker && !water);
+    }
+    if (water)
+    {
+        float3 pos = ray.Origin+ray.Direction*hit.t;
+        RayDesc reflected;
+        reflected.Origin = pos+float3(0,0,0.045);
+        reflected.Direction = reflect(ray.Direction,hit.worldNormal);
+        reflected.TMin = 0.05;
+        reflected.TMax = maxRayDistance;
+        HitInfo remote;
+        bool found = TraceMaterial(reflected,RAY_FLAG_NONE,false,remote);
+        float3 reflectedLight = SkyRadiance(reflected.Direction);
+        if (found)
+            reflectedLight = RebuiltLight(remote,reflected.Origin+remote.t*reflected.Direction,-reflected.Direction,false,false,true);
+        float d = found ? remote.t : reflected.TMax;
+        reflectedLight *= PaneTransmission(reflected,d,8u|StorefrontMask);
+        float fresnel = 0.0204+0.9796*pow(1.0-saturate(-dot(ray.Direction,hit.worldNormal)),5.0);
+        colour = lerp(SceneWaterTransmission(pos,ray.Direction,hit.worldNormal),reflectedLight,fresnel);
+    }
+    if (parity != 15u)
+    {
+        float t;
+        uint tag;
+        float4 emission = ReflectionEmission(ray,reach,t,tag,hit.vehicleOwner);
+        colour *= PaneTransmission(ray,reach,8u | StorefrontMask)*emission.a;
+        if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
+        if (flags & FlagFog)
+        {
+            float4 air = FogAt(p,reach);
+            colour = colour*air.a+air.rgb;
+        }
+    }
+    litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
+}

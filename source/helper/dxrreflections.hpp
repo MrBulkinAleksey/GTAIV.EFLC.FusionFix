@@ -38,6 +38,11 @@
 #include "dxr_ShadeLighting.h"
 #include "dxr_ResolveLighting.h"
 #include "dxr_TraceScene.h"
+#include "dxr_CullScene.h"
+#include "dxr_RasterVS.h"
+#include "dxr_RasterPS.h"
+#include "dxr_ResolveVisibility.h"
+#include "dxr_ShadeRaster.h"
 
 namespace DxrReflections
 {
@@ -363,11 +368,13 @@ namespace DxrReflections
                 }
                 // Keep the normal path alive until the optional primary-ray PSO is ready.
                 bool sceneView = false;
+                const bool rasterView = frame->Fx.Debug >= Protocol::RasterView;
                 if (frame->Fx.Debug >= Protocol::SceneView && !sceneViewFailed)
                 {
                     try
                     {
-                        if (Pipeline(psoScene, log, "TraceScene", DxrTraceSceneShader))
+                        if (rasterView ? PrepareRaster(scene,frame->Fx.Debug,log) :
+                            Pipeline(psoScene, log, "TraceScene", DxrTraceSceneShader))
                         {
                             if (!nativeOutput && !litComposite)
                                 litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -601,7 +608,8 @@ namespace DxrReflections
                 if (tiledWater) cb.waterHistory |= 2u;
                 cb.waterIntensity = frame->WaterIntensity;
                 cb.waterTime = float(frame->WaterTimeMs % 1000000u) * 0.001f;
-                cb.parity = parity;
+                // Primary raster views do not use the reflection ping-pong buffers.
+                cb.parity = sceneView && rasterView ? frame->Fx.Debug : parity;
                 cb.jitter[0] = frame->Jitter[0];
                 cb.jitter[1] = frame->Jitter[1];
                 cb.previousJitter[0] = frame->PreviousJitter[0];
@@ -629,12 +637,13 @@ namespace DxrReflections
                 if (sceneView)
                 {
                     cb.flags &= ~(F::Profile | F::HistoryValid);
-                    if (frame->Fx.Debug == Protocol::SceneView) cb.flags |= frame->Flags & F::Emissive;
+                    if (frame->Fx.Debug == Protocol::SceneView || rasterView) cb.flags |= frame->Flags & F::Emissive;
+                    if (rasterView && frame->Fx.Debug >= 21u) cb.flags |= frame->Flags & F::Fog;
                 }
                 // Keep individual optional passes independent on low-memory devices.
                 auto prepare = [&](uint32_t flag, auto create)
                 {
-                    if (!lighting || !(cb.flags & flag)) return;
+                    if ((!lighting && !(sceneView && rasterView && flag == F::Fog)) || !(cb.flags & flag)) return;
                     if (!(unavailable & flag))
                     {
                         try { create(); }
@@ -808,7 +817,7 @@ namespace DxrReflections
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
-                const bool simulateWaves = cb.waterFlags && (!sceneView || frame->Fx.Debug == Protocol::SceneView);
+                const bool simulateWaves = cb.waterFlags && (!sceneView || rasterView || frame->Fx.Debug == Protocol::SceneView);
                 if (simulateWaves)
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         sceneView ? resetCache : !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
@@ -1015,6 +1024,11 @@ namespace DxrReflections
                 if (!trackLights || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
                 cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
+                if (rasterView && sceneView)
+                {
+                    cb.giMode = !resetCache && (frame->Flags & F::HistoryValid) && raster.lastMode == frame->Fx.Debug &&
+                        raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
+                }
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
                 {
@@ -1041,7 +1055,7 @@ namespace DxrReflections
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
                 // Lit camera rays use ordinary emission. Keep reflection
                 // overrides off while the optional scene pipeline is pending.
-                if (frame->Fx.Debug == Protocol::SceneView || (!sceneView && frame->Fx.Debug >= Protocol::SceneView))
+                if (rasterView || frame->Fx.Debug == Protocol::SceneView || (!sceneView && frame->Fx.Debug >= Protocol::SceneView))
                     std::memset(effects + offsetof(Protocol::Effects, Debug), 0, sizeof(frame->Fx.Debug));
                 if (simulateWaves)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
@@ -1161,6 +1175,7 @@ namespace DxrReflections
                     target->SetComputeRootDescriptorTable(1, GpuHandle(0));
                     target->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
                 };
+                if (sceneView && rasterView) DrawVisibility(cmd,scene,address);
                 bind(cmd);
 
                 const UINT gx = (width + 7) / 8;
@@ -1169,8 +1184,34 @@ namespace DxrReflections
                 if (sceneView)
                 {
                     UavBarrier(cmd, nullptr);
-                    cmd->SetPipelineState(psoScene.Get());
-                    cmd->Dispatch(gx, gy, 1);
+                    if (rasterView)
+                    {
+                        cmd->SetPipelineState(raster.unpack.Get());
+                        cmd->Dispatch(gx,gy,1);
+                        UavBarrier(cmd,raster.gbuffer.Get());
+                        if (cb.flags & F::Fog)
+                        {
+                            cmd->SetPipelineState(psoFog.Get());
+                            cmd->Dispatch(20,12,1);
+                            TransitionLighting(cmd,froxels.Get(),true);
+                        }
+                        cmd->SetPipelineState(raster.shade.Get());
+                        cmd->Dispatch(gx,gy,1);
+                        if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
+                        BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
+                        cmd->CopyBufferRegion(raster.readback.Get(),64u*slot,raster.args.Get(),0,64);
+                        BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
+                        raster.pending[slot] = true;
+                        raster.lastFrame = cb.frame;
+                        raster.lastMode = frame->Fx.Debug;
+                        raster.lastWidth = width;
+                        raster.lastHeight = height;
+                    }
+                    else
+                    {
+                        cmd->SetPipelineState(psoScene.Get());
+                        cmd->Dispatch(gx, gy, 1);
+                    }
                     litColor = nativeOutput ? nativeOutput : litComposite.Get();
                     if (!nativeOutput) TransitionLighting(cmd, litColor, true);
                     InvalidateHistory();
@@ -1443,9 +1484,9 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 21;
+        static constexpr UINT SrvCount = 22;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 36;
+        static constexpr UINT UavCount = 40;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -2080,8 +2121,11 @@ namespace DxrReflections
             initialized = true;
         }
 
+        #include "dxrraster.inl"
+
         void ReleaseSizeDependent()
         {
+            raster = RasterState{};
             workList.Reset();
             dispatchArgs.Reset();
             reflectionGuide.Reset();
@@ -2216,6 +2260,7 @@ namespace DxrReflections
                 desc.Texture2D.MipLevels = 1;
                 device->CreateShaderResourceView(res, &desc, CpuHandle(slot));
             };
+            makeTexSrv(21, raster.visibility.Get(), DXGI_FORMAT_R32G32B32A32_UINT);
             makeTexSrv(1, depth, DXGI_FORMAT_R32_FLOAT);
             makeTexSrv(2, color, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(3, normal, DXGI_FORMAT_B8G8R8A8_UNORM);
@@ -2277,6 +2322,10 @@ namespace DxrReflections
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
             bufferView(35, receivers.Get(), 24);
+            bufferView(36, raster.gbuffer.Get(), 48);
+            bufferView(37, raster.args.Get());
+            makeTexUav(UavBase + 38, raster.history[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 39, raster.history[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());
