@@ -491,6 +491,20 @@ namespace DxrScene
             catch (const std::exception&) { gatherFailed = true; return false; }
         }
 
+        // DXR needs exact NumDescs on the CPU. Maintain just three totals
+        // per GPU group while the main list is being updated.
+        struct SubsetBlock
+        {
+            int panes = 0, emitters = 0, shadows = 0;
+            void Adjust(UINT mask, int delta)
+            {
+                if (mask & 4u) emitters += delta;
+                else if (mask & 10u) panes += delta;
+                if (mask & 1u) shadows += delta;
+            }
+        };
+        std::array<SubsetBlock,(Protocol::MaxInstances+63)/64> subsetBlocks{};
+
         // Reuse the rotating upload tail for block offsets. Only build a
         // shadow hierarchy when removing non-casters saves at least 1/8.
         void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count)
@@ -503,17 +517,18 @@ namespace DxrScene
             if (!gatherGlassAndEmitters && !shadow) return;
             static_assert(SubsetCapacity <= 65535);
             auto* offsets = reinterpret_cast<uint32_t*>(mapped + Protocol::MaxInstances);
-            for (UINT i = 0; i < count; ++i)
+            for (UINT i = 0; i < count; i += 64)
             {
-                if (!(i & 63u))
+                *offsets++ = subsetCounts[0];
+                *offsets++ = subsetCounts[1];
+                *offsets++ = shadowCount;
+                const auto& block = subsetBlocks[i/64];
+                if (gatherGlassAndEmitters)
                 {
-                    *offsets++ = subsetCounts[0];
-                    *offsets++ = subsetCounts[1];
-                    *offsets++ = shadowCount;
+                    subsetCounts[0] += block.panes;
+                    subsetCounts[1] += block.emitters;
                 }
-                const auto mask = previousDescs[i].InstanceMask;
-                if (gatherGlassAndEmitters && (mask & 14u)) ++subsetCounts[(mask & 4u) ? 1 : 0];
-                if (shadow && (mask & 1u)) ++shadowCount;
+                if (shadow) shadowCount += block.shadows;
             }
             for (auto& n : subsetCounts) if (n > SubsetCapacity) n = 0;
             if (shadowCount*8u > count*7u) shadowCount = 0;
@@ -1954,6 +1969,7 @@ namespace DxrScene
             uint32_t changed = 0, changedMasks = 0;
             for (const auto* bottom : updatedBottoms) changedMasks |= bottom->instanceMasks;
             bool membershipChanged = !comparable;
+            if (!comparable) subsetBlocks.fill(SubsetBlock{});
             float travel = 0;
             // Stable slots give direct access to the previous transform on motion packets.
             // Only reconstruct an identity lookup when membership changes.
@@ -2050,11 +2066,17 @@ namespace DxrScene
                     ++changed;
                     blockRevision[placed / DescsPerBlock] = revision;
                     const auto oldMask = previousDescs[placed].InstanceMask;
-                    membershipChanged |= oldMask != desc.InstanceMask;
+                    if (oldMask != desc.InstanceMask)
+                    {
+                        membershipChanged = true;
+                        subsetBlocks[placed/64].Adjust(oldMask,-1);
+                        subsetBlocks[placed/64].Adjust(desc.InstanceMask,1);
+                    }
                     changedMasks |= oldMask | desc.InstanceMask;
                     for (int axis = 0; axis < 3; ++axis)
                         travel = std::max(travel, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
                 }
+                if (!comparable) subsetBlocks[placed/64].Adjust(desc.InstanceMask,1);
                 if (different || (disabled & Protocol::PerfDisable::DescriptorBlocks))
                     previousDescs[placed] = desc;
                 if (found->second.dynamic) found->second.instanceMasks |= desc.InstanceMask;
@@ -2227,6 +2249,10 @@ namespace DxrScene
             lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
             lastMotionFrame = shared->Frame.FrameIndex;
             const uint32_t count = motion ? placedInstances : placed;
+            // Some requested BLAS may not be resident on a full packet.
+            if (comparable)
+                for (uint32_t i = count; i < placedInstances; ++i)
+                    subsetBlocks[i/64].Adjust(previousDescs[i].InstanceMask,-1);
             if (!comparable || count != placedInstances) blockRevision.fill(revision);
             // A full packet can change textures or metadata alone. An identical
             // descriptor list and unchanged BLAS leave every TLAS valid.
