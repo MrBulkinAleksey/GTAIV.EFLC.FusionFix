@@ -6731,6 +6731,15 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
 }
 
 // Session-only lights, edited through the existing localhost debug server.
+export void SetRayRecording(uint32_t frames)
+{
+    if (frames > 600u) throw std::runtime_error("expected 0 to 600 frames");
+    if (frames && debugView.load() < RayTracingSceneProtocol::RasterView)
+        throw std::runtime_error("activate a raster view before recording");
+    if (frames && recordFrames.load()) throw std::runtime_error("send record 0 to rearm first");
+    recordFrames.store(frames);
+}
+
 export void SetRayView(uint32_t mode)
 {
     if (mode > RayTracingSceneProtocol::LastSceneView) throw std::runtime_error("invalid DXR view");

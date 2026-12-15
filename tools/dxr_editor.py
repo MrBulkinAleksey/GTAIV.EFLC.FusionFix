@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--port", type=int, default=5051)
     parser.add_argument("--file", type=Path, help="Record successful light edits in a local JSON preset")
     commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("record").add_argument("frames", type=int, help="Record 1-600 frames, 0 to stop and rearm")
     commands.add_parser("view").add_argument("mode", choices=VIEWS)
     commands.add_parser("load").add_argument("preset", type=Path)
     commands.add_parser("inspect").add_argument("uv", nargs=2, type=float)
@@ -38,6 +39,11 @@ def main():
     edit.add_argument("--size", nargs=2, type=float, default=[1, 1], help="Half extents or radii in metres")
     edit.add_argument("--range", type=float, default=12)
     args = parser.parse_args()
+    if args.action == "record":
+        if not 0 <= args.frames <= 600:
+            parser.error("record requires 0 to 600 frames")
+        print(call(args.port, "dxr_record", frames=args.frames))
+        return
     if args.action == "view":
         print(call(args.port, "dxr_view", mode=VIEWS.index(args.mode)))
         return
