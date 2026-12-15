@@ -227,13 +227,32 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     {
         hit = (HitInfo)0;
         hit.t = waterT;
+        float3 waterPos = ray.Origin + waterT * ray.Direction;
         float2 wake, ripple;
-        hit.worldNormal = SurfaceWaveNormal(guide.xy,ray.Origin+waterT*ray.Direction,wake,ripple);
+        hit.worldNormal = SurfaceWaveNormal(guide.xy,waterPos,wake,ripple);
         if (dot(hit.worldNormal,ray.Direction) >= 0.0 || reflect(ray.Direction,hit.worldNormal).z <= 0.0)
             hit.worldNormal = float3(0,0,1);
         hit.specular = 0.0204;
         hit.roughness = 0.045;
+        // Shoreline foam where seabed or seawall is within 0.55 m below water surface.
+        if ((giMode & 64u) && TraceShadowAny(waterPos - float3(0,0,0.03), float3(0,0,-1), 0.55))
+        {
+            float foamWave = 0.5 + 0.5 * sin(waterPos.x * 2.1 + waterPos.y * 1.7 + waterTime * 2.4);
+            float foam = saturate(0.28 + 0.35 * foamWave);
+            hit.albedo = float3(0.68, 0.74, 0.78) * foam;
+            hit.roughness = lerp(0.045, 0.38, foam);
+        }
         hit.dynamic = true;
+    }
+    // Keep sheltered surfaces under bridges, roofs and tunnels dry when raining.
+    if ((giMode & 64u) && solid && !water && wetness > 0.1 && hit.worldNormal.z > 0.65 && !hit.dynamic && hit.roughness < 0.38)
+    {
+        float3 wp = ray.Origin + hit.t * ray.Direction + hit.worldNormal * 0.12;
+        if (TraceShadowAny(wp, float3(0, 0, 1), 45.0))
+        {
+            hit.roughness = max(hit.roughness, 0.58);
+            hit.specular = min(hit.specular, 0.045);
+        }
     }
     float2 currentUV = (float2(p)+0.5-jitter)/float2(renderSize);
     float4 skyPrev = mul(relativeWorldToPreviousClip,float4(ray.Direction,0));
@@ -459,6 +478,7 @@ float3 RainStreaks(RayDesc ray, float reach)
         float dropHash = SkyHash(float2(cid,rid+float(k)*97.0));
         if (dropHash > 0.84)
         {
+            if (TraceShadowAny(hitPos + float3(0, 0, 0.2), float3(0, 0, 1), 45.0)) continue;
             float width = smoothstep(0.42,0.08,abs(cf-0.5));
             float streak = smoothstep(0.0,0.2,rf)*smoothstep(1.0,0.45,rf);
             float fade = saturate((reach-dist)*0.25)*(1.0-0.25*float(k));
@@ -1393,8 +1413,24 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
         if (!(giMode & 8u) || !stable) colour += filtered + filteredSpec;
         if ((giMode & 64u) && billboardCount)
             RenderBillboards(ray,reach,colour);
-        if ((giMode & 64u) && wetness > 0.35 && !water)
+        if ((giMode & 64u) && wetness > 0.35 && !water && EyePosition().z >= 0.0)
             colour += RainStreaks(ray,reach);
+        // Underwater absorption and animated seabed caustics when camera is submerged.
+        if ((giMode & 64u) && EyePosition().z < -0.05)
+        {
+            float3 hitPos = ray.Origin + ray.Direction * reach;
+            if (solid && hitPos.z < 0.0 && hit.worldNormal.z > 0.1)
+            {
+                float c1 = sin(hitPos.x * 2.7 + waterTime * 1.9 + sin(hitPos.y * 2.1 - waterTime * 1.3));
+                float c2 = cos(hitPos.y * 3.1 - waterTime * 2.2 + cos(hitPos.x * 2.4 + waterTime * 1.5));
+                float caustic = pow(saturate(0.5 + 0.5 * c1 * c2), 4.0) * saturate(hit.worldNormal.z);
+                float depthFade = exp(hitPos.z * 0.14);
+                colour += hit.albedo * sunColor * sunIntensity * caustic * depthFade * 0.55;
+            }
+            float3 absorb = exp(-min(reach, 80.0) * float3(0.14, 0.065, 0.045));
+            float3 scatter = float3(0.018, 0.075, 0.105) * (0.25 + 0.75 * saturate(sunDirection.z));
+            colour = colour * absorb + scatter * (1.0 - absorb);
+        }
     }
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
 }
