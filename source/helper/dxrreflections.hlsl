@@ -4866,11 +4866,21 @@ float BlockedPower(float3 origin, float3 target, float power)
 // Even texels hold two lamp hints, odd texels one full-width sun hint.
 RWTexture2D<uint> shadowBlockers : register(u30);
 
+bool InsideShadowFace(float3 s, float3 e1, float3 e2, float3 q, float3 dir, float det, float limit)
+{
+    float3 h = cross(s,e1);
+    float3 uvT = float3(dot(s,q),dot(h,dir),dot(h,e2))/det;
+    // Leave grazing rays, shared edges and endpoints to hardware.
+    return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && uvT.z > 0.055 && uvT.z < limit-0.015;
+}
+
 // The key is only a hint. Test a real, currently opaque triangle against
 // this frame's finite segment. Even a reused instance index is safe because
 // both geometry and transform come from the current TLAS metadata.
-bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
+bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
+    bool checkEnd, float3 endOrigin, out bool coversSpan)
 {
+    coversSpan = false;
     if (!key || (key-1u)/4u >= sceneInstanceCount) return false;
     uint address = ((key-1u)/4u) * MetaStride;
     uint offset = instanceMeta.Load(address+88u) >> 1u;
@@ -4885,11 +4895,48 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
     float3 q = cross(dir,e2);
     float det = dot(e1,q);
     if (abs(det) < max(1e-5,0.015*length(e1)*length(e2))) return false;
-    float3 s = origin - mul(m,float4(a,1));
-    float3 h = cross(s,e1);
-    float3 uvT = float3(dot(s,q),dot(h,dir),dot(h,e2))/det;
-    // Leave grazing rays, shared edges and endpoints to hardware.
-    return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && uvT.z > 0.055 && uvT.z < limit-0.015;
+    float3 vertex = mul(m,float4(a,1));
+    if (!InsideShadowFace(origin - vertex,e1,e2,q,dir,det,limit)) return false;
+    if (checkEnd) coversSpan = InsideShadowFace(endOrigin - vertex,e1,e2,q,dir,det,limit);
+    return true;
+}
+
+bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
+{
+    bool unused;
+    return OccludesSpan(key,origin,dir,limit,false,origin,unused);
+}
+
+// The sun has a fixed direction and reach throughout this column. The
+// barycentrics and intersection distance are affine in the ray origin.
+// Two interior hits on the same opaque face certify the interval between
+// them, even though the depth slices are spaced quadratically.
+bool FogSunBlocked(float3 p, float3 view, float limit, uint k, uint slices,
+    inout uint hint, inout uint coveredThrough)
+{
+    if (disabledOptimizations & 16384u) return TraceShadowAny(p,sunDirection,limit);
+    CountEvent(42);
+    if (k <= coveredThrough)
+    {
+        CountEvent(43);
+        return true;
+    }
+    if (hint)
+    {
+        uint last = min(k + 3u,slices);
+        float start = 96.0 * float((last-1u)*(last-1u)) / float(slices*slices);
+        float endDistance = 96.0 * float(last*last) / float(slices*slices);
+        float3 endOrigin = EyePosition() + view * (0.5 * (start + endDistance));
+        bool covered;
+        if (OccludesSpan(hint,p,sunDirection,limit,last > k,endOrigin,covered))
+        {
+            if (covered) coveredThrough = last;
+            CountEvent(43);
+            return true;
+        }
+    }
+    bool building;
+    return QueryBlocker(p,sunDirection,limit,building,hint);
 }
 
 bool LocalShadowSegment(inout uint key, float3 origin, float3 dir, float limit)
@@ -5091,7 +5138,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     const float3 dir = valid ? normalize(view) : float3(0,0,1);
     float4 integral = float4(0,0,0,1);
     fogOutput[uint3(id.xy,0u)] = integral;
-    uint sunHint = 0u, lampHint = 0u;
+    uint sunHint = 0u, lampHint = 0u, coveredThrough = 0u;
     const float sunLimit = min(maxRayDistance,120.0);
     const float3 sunlight = sunColor * sunIntensity * FogSunPhase(dot(dir,sunDirection));
     uint seed = Hash(1u + id.x + id.y * 160u + frame * 0x9e3779b9u);
@@ -5105,7 +5152,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         const float2 weights = AirWeights(p,endDistance - start);
         float visibility = 0.0;
         if (sunIntensity > 0.0)
-            visibility = FogShadow(p,sunDirection,sunLimit,sunHint) ? 0.0 : 1.0;
+            visibility = FogSunBlocked(p,dir,sunLimit,k,slices,sunHint,coveredThrough) ? 0.0 : 1.0;
         float3 lamp;
         if (fogCache)
         {
