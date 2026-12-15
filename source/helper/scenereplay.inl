@@ -288,8 +288,26 @@ namespace SceneReplay
             return 0;
         }
         auto input = Open(argv[2],L"rb");
-        RS::Archive::Reader reader(input.get());
         auto packet = std::make_unique<RS::Packet>();
+        if (std::wstring_view(argv[1])==L"--scene-import")
+        {
+            Require(argc==4,"expected staged model and output");
+            auto file = Open(output,L"wbx");
+            try
+            {
+                SceneImport::Convert(input.get(),file.get(),*packet);
+                Require(std::fclose(file.release())==0,"cannot close imported archive");
+            }
+            catch (...)
+            {
+                file.reset();
+                DeleteFileW(output.c_str());
+                throw;
+            }
+            Log("Imported scene written: %u instances",packet->InstanceCount);
+            return 0;
+        }
+        RS::Archive::Reader reader(input.get());
         if (std::wstring_view(argv[1])==L"--scene-info")
         {
             Inspect(reader,*packet,output);

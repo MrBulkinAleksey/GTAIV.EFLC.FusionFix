@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -66,6 +67,7 @@ class Viewer:
         self.root, self.helper, self.folder = root, helper, folder
         self.job = self.scene = self.image = self.report = self.overrides = None
         self.sequence = 0
+        self.staged = self.generated = None
         self.session = self.session_frame = None
         self.focus = self.pinned = self.resize_job = None
         self.split = .5
@@ -251,14 +253,34 @@ class Viewer:
     def open(self, path=None):
         if self.job:
             return
-        path = path or filedialog.askopenfilename(filetypes=[("Scene archive", "*.ffscene")])
+        path = path or filedialog.askopenfilename(filetypes=[
+            ("Scenes and models", "*.ffscene *.gltf *.glb"), ("Scene archive", "*.ffscene"),
+            ("glTF model", "*.gltf *.glb")])
         if not path:
             return
         self.stop_session()
+        path = Path(path).resolve()
+        if path.suffix.lower() in (".gltf", ".glb"):
+            self.sequence += 1
+            self.output = self.folder / f"{self.sequence}.bin"
+            self.status.set(f"Importing {path.name}…")
+            script = Path(__file__).with_name("import_gltf.py")
+            try:
+                with self.output.with_suffix(".err").open("wb") as errors:
+                    self.job = subprocess.Popen([sys.executable, "-X", "utf8", str(script),
+                                                 str(path), str(self.output), "--stage"], stderr=errors)
+            except OSError as error:
+                messagebox.showerror("glTF", str(error))
+                return
+            self.root.after(100, self.poll)
+            return
         for old in (self.image, self.pinned, self.report):
             if old:
                 old.unlink(missing_ok=True)
-        self.scene = Path(path).resolve()
+        if self.generated and self.generated != path:
+            self.generated.unlink(missing_ok=True)
+            self.generated = None
+        self.scene = path
         self.focus = self.image = self.report = self.overrides = self.pinned = None
         self.defaults()
         self.refresh()
@@ -334,7 +356,10 @@ class Viewer:
     def launch(self, command, suffix, *args):
         self.sequence += 1
         self.output = self.folder / f"{self.sequence}{suffix}"
-        if command == "--scene-demo":
+        if command == "--scene-import":
+            source = helper_path(self.staged)
+            self.status.set("Writing scene archive…")
+        elif command == "--scene-demo":
             source = "materials"
             self.status.set("Generating material study…")
         else:
@@ -360,12 +385,27 @@ class Viewer:
             return
         self.job = None
         try:
+            if self.output.suffix == ".bin":
+                detail = self.output.with_suffix(".err").read_text(encoding="utf-8", errors="replace").strip()
+                if result or not self.output.exists():
+                    self.output.unlink(missing_ok=True)
+                    raise ValueError(detail[-1400:] or "glTF conversion failed")
+                if detail:
+                    messagebox.showwarning("glTF", detail[-1400:])
+                self.history.set(0)
+                self.staged = self.output
+                self.launch("--scene-import", ".ffscene")
+                return
+            if self.staged:
+                self.staged.unlink(missing_ok=True)
+                self.staged = None
             if result or not self.output.exists():
                 log = Path(str(self.session_base if retained else self.output) + ".log")
                 detail = log.read_text(errors="replace")[-1400:] if log.exists() else ""
                 raise ValueError(f"Helper exit code {result}\n{detail}")
             if self.output.suffix == ".ffscene":
                 self.open(self.output)
+                self.generated = self.scene
                 return
             if self.output.suffix == ".txt":
                 with self.output.open(encoding="ascii") as report:

@@ -24,6 +24,29 @@ Generation and inspection are CPU-only. Expect 25 frames at 1280×720, four inst
 
 Compare modes 21 and 22 with **Pin A**. To isolate the cool light on the right, set **Local ×** to 0 and render again. To compare the two outer spheres with the same roughness, load a material list containing `surface 1 0.76 1 0.04`. The demo covers opaque PBR materials and rigid motion. Use a street recording for vehicle glass, paint and other game-specific features.
 
+## Import a static glTF scene
+
+Choose **Open scene** and select a trusted local `.glb` or `.gltf`. The viewer runs `tools/import_gltf.py` in a separate Python process, then the matching helper writes a temporary archive. Import needs NumPy and Pillow. Existing recordings and **Demo** still work without those Python packages.
+
+```sh
+python3 -m pip install numpy "Pillow>=9.1"
+python3 tools/scene_viewer.py garage.glb --helper /path/to/GTAIV.EFLC.FusionFix.exe
+```
+
+For a permanent archive, choose a new output name. Conversion itself needs no graphics device. The helper uses the same Wine setup as the viewer on Linux.
+
+```sh
+python3 tools/import_gltf.py garage.gltf garage.ffscene --helper /path/to/GTAIV.EFLC.FusionFix.exe
+```
+
+The importer uses the default scene or scene 0, converts Y-up to Z-up in metres and fits a new camera to the transformed bounds. **Use the last frame with History 0**. Earlier frames hold partial uploads for the same static model. Large primitives split into multiple mesh IDs. Use **Report** for the IDs and texture keys. For a first check compare **17 Albedo** and **19 Surface** before switching to **21 Hybrid** or **22 Path tracing**.
+
+- Supported inputs include triangle lists, shared meshes, indexed or unindexed float positions, interleaved buffers, float or normalized unsigned UVs, local files below the model directory and base64 data URIs.
+- Opaque surfaces use base colour factors, PNG or JPEG base colour maps, scalar roughness and metallic factors. The first 64 unique maps fit within 512×512 and the next 320 within 256×256. Sampling follows the renderer defaults. The renderer derives geometric normals. Vertex colours, authored normals, normal maps, metallic-roughness maps, emission and occlusion maps are omitted.
+- `KHR_lights_punctual` supplies one directional and up to 256 point or spot lights. The importer sends RGB times intensity to the existing shader and uses four scene radii for an unspecified local range. Photometric matching is approximate. A default sun is added when no directional light exists. Adjust **Sun ×**, **Local ×** and **EV** as needed.
+- Bake skins, morph targets, mirrored or transformed texture coordinates and compressed meshes before export. Use opaque materials. Animation tracks and authored cameras are ignored. Sparse accessors and unsupported required extensions are rejected.
+- The limit is 16,384 placements after splitting. Archive size, packet count and GPU geometry budgets still apply. The model may exceed the DXR memory budget even if conversion succeeds.
+
 ## Record a street
 
 Install the full ASI and helper package. Enable DXR reflections and enter gameplay. Start with a stationary view, wait for the street to stream in, then pan past two vehicles. For a first recording use these settings under `[DEBUG]` and reload with **Ctrl+Shift+F10**.
