@@ -407,7 +407,8 @@ namespace RayTracingSceneProtocol
         WindowEmitter Windows[MaxWindows];
         Effects Fx;
         FogCloudTile FogCloud;
-        uint32_t LegacyFog, ReservedFog;
+        uint32_t LegacyFog;
+        float FogLightDensity; // formerly reserved, zero preserves the original light response
     };
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };

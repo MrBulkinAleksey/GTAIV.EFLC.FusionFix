@@ -1323,6 +1323,7 @@ public:
     float fRTReflectionsRadius = 300.0f;
     float fRTGlassRoughness = 0.12f;
     float fRTWaterIntensity = 1.0f;
+    float fRTVolumeLightBoost = 2.0f;
     float fRTGlassBlend = 0.25f;
     // SSRWetGround: while it rains, SSR on ground facing up that is under the
     // gloss cutoff, drawn this many times brighter (fWetGroundBoost in SSR.fx); 0 turns it off. The
@@ -2322,6 +2323,7 @@ public:
             IniFloat("REFLECTIONS", "RayTracedReflectionsFullRoughness", &PostFxResource::fRTReflectionsFullRoughness, 0.28f, 0.05f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedReflectionsRadius", &PostFxResource::fRTReflectionsRadius, 200.0f, 25.0f, 600.0f),
             IniFloat("REFLECTIONS", "RayTracedGlassRoughness", &PostFxResource::fRTGlassRoughness, 0.12f, 0.0f, 1.0f),
+            IniFloat("REFLECTIONS", "RayTracedVolumeLightBoost", &PostFxResource::fRTVolumeLightBoost, 2.0f, 0.0f, 5.0f),
             IniFloat("REFLECTIONS", "RayTracedWaterIntensity", &PostFxResource::fRTWaterIntensity, 1.0f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedGlassBlend", &PostFxResource::fRTGlassBlend, 0.25f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterIntensity", &PostFxResource::fSSRWaterIntensity, 1.0f, 0.0f, 1.0f),
@@ -2492,7 +2494,7 @@ void PostFxResource::BuildFogCloud(RayTracingSceneProtocol::FrameData& frame) co
     const auto* c = CloudShadowConsts;
     if (!CloudNoiseTexture || !(c[1] > 0.f) || !(c[3] > 0.f) ||
         !(frame.SunIntensity > 0.f) || !(frame.SunDirection[2] > 0.f) ||
-        !(c[2] > frame.EyePosition[2]) || !(frame.FogDensity > 0.f)) return;
+        !(c[2] > frame.EyePosition[2]) || !(frame.FogDensity > 0.f || frame.FogLightDensity > 0.f)) return;
     for (float v : CloudShadowConsts) if (!std::isfinite(v)) return;
     for (float v : frame.EyePosition) if (!std::isfinite(v)) return;
     for (float v : frame.SunDirection) if (!std::isfinite(v)) return;

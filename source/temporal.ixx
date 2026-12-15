@@ -2416,6 +2416,7 @@ public:
             rtInput.TargetMs = RenderScale::RayTargetMs((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Budget) != 0);
             rtInput.EffectPressure = RenderScale::EffectPressure();
             rtInput.FogDensity = rtTargets.FogDensity;
+            rtInput.FogLightDensity = rtTargets.FogLightDensity;
             frame.EnableWater = rtTargets.WaterFlags != 0;
             D3DSURFACE_DESC water{};
             if (rtTargets.Water && SUCCEEDED(rtTargets.Water->GetLevelDesc(0, &water)) &&

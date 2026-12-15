@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <raytracing_scene_protocol.hpp>
 #include "nightshadows/ShadowLookupLayout.hpp"
 #include <d3dx9tex.h>
 #include <algorithm>
@@ -794,6 +795,9 @@ private:
                 out.ScreenGIIntensity = R.fGIIntensity;
                 const float density = R.bInteriorScene ? 0.0008f : 0.0015f + 0.0025f * std::clamp(R.fWetness, 0.0f, 1.0f);
                 out.FogDensity = (std::max)(0.0f, density - AerialExtinction());
+                // Aerial perspective already attenuates the background, but
+                // has no visibility term for local beams or sun shafts.
+                out.FogLightDensity = density * R.fRTVolumeLightBoost;
                 out.CloudCover = std::clamp(R.Cloud.coverage, 0.0f, 1.0f);
                 out.ScreenGIRayLength = R.fGIRayLength;
                 if ((!reflections && !out.WaterFlags && !R.RTLightingEnabled(out.FeatureFlags)) || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
@@ -2080,6 +2084,9 @@ private:
                 const auto& moon = rage::grmShaderInfo::getShaderParamData(R.CloudMoonPositionIdx);
                 const float* k = R.CloudShadowConsts;
                 log.Component("DXR");
+                log.Printf("volume fog %u, light boost %.2f, aerial extinction %.6f\n",
+                    unsigned((R.RTFeatureFlags() & RayTracingSceneProtocol::ReflectionFlags::Fog) != 0),
+                    R.fRTVolumeLightBoost, AerialExtinction());
                 log.Printf("directional draw frame %u now %u, sun %.3f %.3f %.3f, RGB %.3f %.3f %.3f x %.3f, spec %.3f\n",
                     R.nGameLightsFrame, FrameHistory::Frame(), R.GameDirLightDirection[0], R.GameDirLightDirection[1],
                     R.GameDirLightDirection[2], R.GameDirLightColor[0], R.GameDirLightColor[1], R.GameDirLightColor[2],

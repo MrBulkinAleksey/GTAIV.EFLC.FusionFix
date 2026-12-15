@@ -150,6 +150,7 @@ cbuffer Constants : register(b0)
     uint4 previousToCurrent[32]; // eight one-based indices per vector, zero expires a sample
     float4 environmentOrigin; // w = age + 1, zero for full DXR
     float4 environmentBasis;
+    float fogLightDensity; // extra direct scattering per metre, independent of extinction
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -2785,10 +2786,22 @@ float3 FogLamp(float3 p, inout uint hint, bool volume)
     return 0.0;
 }
 
-float AirDensity(float3 p)
+// Integrate extinction and extra direct light over the same air profile.
+// The mean transmittance estimate needs no second exponential and remains
+// defined when aerial perspective already accounts for all extinction.
+float2 AirWeights(float3 p, float ds)
 {
     float variation = 1.0 + 0.18 * sin(dot(p.xy, float2(0.075,0.043))) * sin(p.z * 0.12 + p.x * 0.045);
-    return eyePosition.w * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
+    float path = ds * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
+    float opacity = 1.0 - exp(-eyePosition.w * path);
+    return float2(opacity, fogLightDensity * path * (1.0 - 0.5 * opacity));
+}
+
+// Local beams are short. Sun shafts can span the whole view, so give
+// them a smaller gain and limit hot spots without changing their hue.
+float3 BeamScatter(float3 lamp, float3 sun, float weight)
+{
+    return weight * LimitRadiance(lamp + 0.55 * sun, 2.0);
 }
 
 // Unintegrated incident light. Both queues read the last completed volume,
@@ -3079,7 +3092,7 @@ float3 FogSign(float3 p)
 float4 ReflectedAir(RayDesc ray, float reach)
 {
     float4 air = float4(0,0,0,1);
-    if (!(flags & FlagFog) || debugView || reach < 0.5 || eyePosition.w <= 0.0) return air;
+    if (!(flags & FlagFog) || debugView || reach < 0.5 || (eyePosition.w <= 0.0 && fogLightDensity <= 0.0)) return air;
     float span = min(reach, 96.0);
     uint steps = budgetPressure < 0.35 && span > 18.0 ? 2u : 1u;
     float ds = span / float(steps);
@@ -3087,8 +3100,9 @@ float4 ReflectedAir(RayDesc ray, float reach)
     for (uint j = 0; j < steps; ++j)
     {
         float3 p = ray.Origin + (float(j) + 0.5) * ds * ray.Direction;
-        float opacity = 1.0 - exp(-ds * AirDensity(p));
-        float3 light = ambientColor * ambientScale;
+        float2 weights = AirWeights(p,ds);
+        float opacity = weights.x;
+        float3 sun = 0.0, lamp = 0.0;
         CountEvent(46);
         float4 incident;
         bool cached = ReflectedFogSample(p,ray.Direction,incident);
@@ -3099,15 +3113,19 @@ float4 ReflectedAir(RayDesc ray, float reach)
             float visibility = cached ? incident.a : 0.5;
             if (!cached && budgetPressure < 0.6 && opacity > 0.015)
                 visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
-            light += sunColor * (sunIntensity * phase * visibility * FogSunTransmission(p));
+            sun = sunColor * (sunIntensity * phase * visibility * FogSunTransmission(p));
         }
-        if (cached) light += incident.rgb;
+        if (cached) lamp = incident.rgb;
         else if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)
         {
             uint unused = 0u;
-            light += FogLamp(p,unused,false);
+            lamp = FogLamp(p,unused,false);
         }
-        air.rgb += air.a * opacity * LimitRadiance(light, 4.0);
+        // Never amplify the half-visible fallback outside the old volume.
+        float3 light = ambientColor * ambientScale + sun + lamp;
+        float3 extra = (cached || (budgetPressure < 0.6 && opacity > 0.015)) ?
+            BeamScatter(lamp,sun,weights.y) : 0.0;
+        air.rgb += air.a * (opacity * LimitRadiance(light, 4.0) + extra);
         air.a *= 1.0 - opacity;
     }
     return air;
@@ -5083,7 +5101,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     {
         const float endDistance = 96.0 * float(k*k) / float(slices*slices);
         const float3 p = EyePosition() + dir * (0.5 * (start + endDistance));
-        const float density = AirDensity(p);
+        const float2 weights = AirWeights(p,endDistance - start);
         float visibility = 0.0;
         if (sunIntensity > 0.0)
             visibility = FogShadow(p,sunDirection,sunLimit,sunHint) ? 0.0 : 1.0;
@@ -5112,11 +5130,11 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             lamp *= FogLocalPhase(dir,meta.y >> 16u);
         }
         else lamp = FogLamp(p,lampHint,true);
-        float3 scatter = ambientColor * ambientScale + lamp;
-        if (visibility > 0.0) scatter += sunlight * (visibility * FogSunTransmission(p));
-        const float opacity = 1.0 - exp(-density * (endDistance - start));
-        integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
-        integral.a *= 1.0 - opacity;
+        float3 sun = 0.0;
+        if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p));
+        float3 scatter = ambientColor * ambientScale + lamp + sun;
+        integral.rgb += integral.a * (weights.x * LimitRadiance(scatter, 4.0) + BeamScatter(lamp,sun,weights.y));
+        integral.a *= 1.0 - weights.x;
         fogOutput[uint3(id.xy,k)] = integral;
         start = endDistance;
     }

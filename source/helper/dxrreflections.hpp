@@ -99,9 +99,10 @@ namespace DxrReflections
         uint32_t windowMasks[256]; // 16 window bits, 8 emergency word bits, 8 fog height bits
         uint32_t previousToCurrent[Protocol::MaxLights / 2];
         float environment[8];
+        float fogLightDensity, padding[3];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32 + 16);
     static_assert(sizeof(Constants) <= 65536);
 
     // Balanced tree over at most 256 lights. Keep the original indices
@@ -727,7 +728,9 @@ namespace DxrReflections
                 cb.eyePosition[3] = frame->FogDensity;
                 cb.gridOrigin[2] = frame->CloudCover;
                 cb.gridOrigin[3] = frame->ScreenGIIntensity;
-                if (frame->FogDensity <= 0.0f) cb.flags &= ~F::Fog;
+                if (!frame->LegacyFog && fogCells && std::isfinite(frame->FogLightDensity))
+                    cb.fogLightDensity = std::clamp(frame->FogLightDensity, 0.f, 0.02f);
+                if (frame->FogDensity <= 0.0f && cb.fogLightDensity <= 0.0f) cb.flags &= ~F::Fog;
                 if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
                 if (resetCache) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 const bool captureLenses = reflections && frame->Fx.Debug == 7u && workList && counters;
