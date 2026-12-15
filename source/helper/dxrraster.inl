@@ -4,7 +4,7 @@ struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, filter;
+    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
@@ -18,7 +18,7 @@ struct RasterState
         UINT width, height, options, perf, frame, epoch;
         float budget;
     } samples[FrameSlots]{};
-    double elapsed[5]{}, budgetSum = 0;
+    double elapsed[7]{}, budgetSum = 0;
     UINT measurements = 0;
     float pressure = 0;
     Sample window{};
@@ -128,7 +128,7 @@ void CreateRaster(LogFunction log)
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
-// Six direct-queue timestamps fit after each 64-byte telemetry header.
+// Eight direct-queue timestamps fit after each 64-byte telemetry header.
 // Read only the fenced slot. The fog interval includes any remaining queue wait.
 void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scene, LogFunction log)
 {
@@ -147,33 +147,33 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.measurements = 0;
         r.pressure = 0;
         r.budgetSum = 0;
-        std::fill_n(r.elapsed,5,0.0);
+        std::fill_n(r.elapsed,7,0.0);
     }
-    uint64_t ticks[6];
+    uint64_t ticks[8];
     std::memcpy(ticks,counters+16,sizeof(ticks));
-    for (UINT i=0; i<5; ++i) if (ticks[i+1]<ticks[i]) return;
-    for (UINT i=0; i<5; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
+    for (UINT i=0; i<7; ++i) if (ticks[i+1]<ticks[i]) return;
+    for (UINT i=0; i<7; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
     if (sample.budget > 0)
-        r.budgetSum += double(ticks[5]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
+        r.budgetSum += double(ticks[7]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
     if (++r.measurements < 60) return;
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
-    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, lighting %.3f, filter %.3f, total %.3f ms, pressure %.2f",
+    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
         mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2],
-        r.elapsed[3],r.elapsed[4],total,r.pressure);
+        r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],total,r.pressure);
     if (sample.budget > 0 && mode == 22u && !(sample.options & Protocol::RasterDisable::Adaptive))
     {
         const double ratio = r.budgetSum/r.measurements;
         r.pressure = std::clamp(r.pressure + (ratio > 1.08 ? 0.125f : ratio < 0.86 ? -0.125f : 0.f),0.f,1.f);
     }
-    std::fill_n(r.elapsed,5,0.0);
+    std::fill_n(r.elapsed,7,0.0);
     r.measurements = 0;
     r.budgetSum = 0;
 }
 
-bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
+bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, LogFunction log)
 {
     auto& r = raster;
     if (r.failed) return false;
@@ -181,6 +181,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
     {
         if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader) ||
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
+        if (mode >= 21u && (!Pipeline(r.bounce,log,"TraceRasterBounce",DxrTraceRasterBounceShader) ||
+                            !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
         if (mode >= 21u && !r.filterFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial))
         {
             try
@@ -211,7 +213,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
                 const UINT reference = v[1]+v[2]+v[3]+v[4];
                 const auto* frame = scene.Frame();
                 // Independent cameras never read the game's depth. Counter 5
-                // counts their resolved solid pixels, including alpha retraces.
+                // counts their resolved solid pixels from the TLAS.
                 // Mode 23 still requires its original depth agreement test.
                 const bool independent = Protocol::IndependentCamera(mode,sample.options);
                 const bool covered = independent ? v[5] != 0 :
@@ -226,6 +228,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
                     log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u, match %.1f%%, reduce %u",
                         v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[12],v[13],
                         reference ? 100.0*v[1]/reference : 0.0,UINT(r.canReduce));
+                    if (v[9] >= 21u)
+                        log("DX12 secondary pixels mode %u: held %u, traced %u",v[9],v[14],v[15]);
                     if (v[9] == 16u)
                         for (UINT i=14; i<=15; ++i)
                             if (const UINT code = v[i])
@@ -241,11 +245,11 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
         Check(r.upload->Map(0,&none,&data),"raster packet map");
         auto* bytes = static_cast<uint8_t*>(data)+PacketStride*slot;
         std::memset(bytes,0,64);
-        r.count = scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15);
+        r.count = cameraRays ? 0u : scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15);
         std::memcpy(bytes+32,&r.count,4);
         std::memcpy(bytes+36,&mode,4);
         r.upload->Unmap(0,nullptr);
-        return r.count != 0;
+        return cameraRays ? scene.PlacedInstances() != 0 : r.count != 0;
     }
     catch (const std::exception& ex)
     {
@@ -263,6 +267,8 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,false);
     cmd->CopyBufferRegion(args,0,r.upload.Get(),offset,64);
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,true);
+    // A ray-resolved camera only needs the cleared counters and mode tag.
+    if (!r.count) return;
     cmd->SetComputeRootSignature(r.root.Get());
     cmd->SetComputeRootConstantBufferView(0,camera);
     cmd->SetComputeRootShaderResourceView(1,scene.InstanceMetaBuffer()->GetGPUVirtualAddress());

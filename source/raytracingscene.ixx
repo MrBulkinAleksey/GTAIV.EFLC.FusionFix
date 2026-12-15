@@ -6026,10 +6026,12 @@ namespace
         if (matched) ++matchedFrames;
         else ++unmatchedFrames;
         auto snapshot = matched ? renderedScene.snapshot : published.load();
-        // Regenerate the resident mesh stream when entering or leaving the
-        // experimental renderer. The ordinary BLAS path drops static vertices.
-        const bool raster = currentFrame.Fx.Debug >= Protocol::RasterView;
-        shared.RecordFrames = raster ? recordFrames.load() : 0u;
+        // Only indirect draws and recordings need another copy of static
+        // vertices. Ray cameras can keep the live game's resident BLAS.
+        const auto view = currentFrame.Fx.Debug;
+        shared.RecordFrames = view >= Protocol::RasterView ? recordFrames.load() : 0u;
+        const bool raster = view >= Protocol::RasterView &&
+            (shared.RecordFrames || !Protocol::IndependentCamera(view,currentRasterOptions));
         // A recording needs a fresh resource stream, including unchanged textures.
         constexpr uint32_t captureEpoch = 0x40000000u;
         const uint32_t epoch = (snapshot ? snapshot->sceneEpoch : 0) |

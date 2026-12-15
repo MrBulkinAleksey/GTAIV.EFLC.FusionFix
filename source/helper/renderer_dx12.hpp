@@ -100,7 +100,8 @@ namespace RenderScene::DX12
                         d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT && d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                         d.DepthOrArraySize==1 && d.SampleDesc.Count==1 && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 };
-                if (!frame || !(frame->SceneEpoch & RasterEpoch) || !CameraView(frame->Fx.Debug) ||
+                if (!frame || !CameraView(frame->Fx.Debug) ||
+                    (!(frame->SceneEpoch & RasterEpoch) && !IndependentCameraRequested()) ||
                     !valid(output) || (targets.hdr && targets.hdr!=output && !valid(targets.hdr)))
                 {
                     result.failed = true;

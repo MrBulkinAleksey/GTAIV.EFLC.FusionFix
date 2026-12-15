@@ -148,6 +148,7 @@ struct Vertex
     float4 position : SV_Position;
     float2 bary : TEXCOORD0;
     nointerpolation uint key : TEXCOORD1;
+    float viewDepth : TEXCOORD2;
 };
 
 Vertex RasterVS(uint id : SV_VertexID)
@@ -155,6 +156,9 @@ Vertex RasterVS(uint id : SV_VertexID)
     Vertex result;
     float3 local = asfloat(vertices.Load3(indices.Load(4u*id)*12u));
     result.position = Project(mul(Transform(instance),float4(local,1)));
+    // Interpolate clip W with perspective correction. Both Hi-Z and the
+    // material resolve need linear view depth, independent of reverse Z.
+    result.viewDepth = result.position.w;
     result.bary = float2(id%3u == 1u ? 1 : 0,id%3u == 2u ? 1 : 0);
     result.key = (instance+1u) | (properties << 16u);
     return result;
@@ -163,5 +167,5 @@ Vertex RasterVS(uint id : SV_VertexID)
 uint4 RasterPS(Vertex v, uint primitiveId : SV_PrimitiveID, bool front : SV_IsFrontFace) : SV_Target
 {
     uint2 bary = uint2(round(saturate(v.bary)*65535.0));
-    return uint4(v.key | (front ? 0x80000000u : 0u),primitiveId,bary.x | (bary.y<<16u),asuint(rcp(v.position.w)));
+    return uint4(v.key | (front ? 0x80000000u : 0u),primitiveId,bary.x | (bary.y<<16u),asuint(v.viewDepth));
 }

@@ -44,6 +44,8 @@
 #include "dxr_RasterPS.h"
 #include "dxr_ResolveVisibility.h"
 #include "dxr_ShadeRaster.h"
+#include "dxr_TraceRasterBounce.h"
+#include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 
 namespace DxrReflections
@@ -377,12 +379,13 @@ namespace DxrReflections
                 // Keep the normal path alive until the optional primary-ray PSO is ready.
                 bool sceneView = false;
                 const bool rasterView = frame->Fx.Debug >= Protocol::RasterView;
+                const bool cameraRays = independent && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u);
                 if (frame->Fx.Debug >= Protocol::SceneView && !sceneViewFailed)
                 {
                     try
                     {
                         if (rasterView ? frame->NearClip > 0 && frame->FarClip > frame->NearClip &&
-                            PrepareRaster(scene,frame->Fx.Debug,log) :
+                            PrepareRaster(scene,frame->Fx.Debug,cameraRays,log) :
                             Pipeline(psoScene, log, "TraceScene", DxrTraceSceneShader))
                         {
                             if (!nativeOutput && !litComposite)
@@ -646,6 +649,25 @@ namespace DxrReflections
                 }
                 cb.sunIntensity = frame->SunIntensity;
                 cb.ambientScale = frame->AmbientScale;
+                if (cameraRays)
+                {
+                    // The game's sky shader can supply normalized tint or no
+                    // colour at all. Bound daylight from below using the same
+                    // hemisphere and directional irradiance as opaque shading.
+                    const float daylight = 1.f-std::clamp(frame->NightEmission,0.f,1.f);
+                    const float elevation = std::clamp(cb.sunDirection[2],0.f,1.f);
+                    const float clear = 1.f-std::clamp(frame->CloudCover,0.f,1.f);
+                    constexpr float blueSky[] = {0.35f,0.64f,1.f};
+                    for (int i=0; i<3; ++i)
+                    {
+                        const float ambient = (std::max)(0.f,cb.ambientColor[i]*cb.ambientScale);
+                        const float sun = (std::max)(0.f,cb.sunColor[i]*cb.sunIntensity)*elevation;
+                        const float sky = daylight*(ambient+0.35f*sun);
+                        const float tint = 1.f-clear*(1.f-blueSky[i]);
+                        cb.skyZenithColor[i] = (std::max)(sky*tint,cb.skyZenithColor[i]);
+                        cb.skyHorizonColor[i] = (std::max)(sky*(0.8f+0.4f*tint),cb.skyHorizonColor[i]);
+                    }
+                }
                 cb.maxRayDistance = frame->MaxRayDistance;
                 cb.fullRoughness = frame->FullRoughness;
                 cb.screenGIRange = frame->ScreenGIRange;
@@ -1306,6 +1328,20 @@ namespace DxrReflections
                         cmd->SetPipelineState(raster.shade.Get());
                         cmd->Dispatch(gx,gy,1);
                         rasterStamp(4);
+                        if (frame->Fx.Debug >= 21u)
+                        {
+                            UavBarrier(cmd,nullptr);
+                            cmd->SetPipelineState(raster.bounce.Get());
+                            cmd->Dispatch(2*((width+15)/16),2*((height+15)/16),1);
+                        }
+                        rasterStamp(5);
+                        if (frame->Fx.Debug >= 21u)
+                        {
+                            UavBarrier(cmd,nullptr);
+                            cmd->SetPipelineState(raster.composite.Get());
+                            cmd->Dispatch(gx,gy,1);
+                        }
+                        rasterStamp(6);
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
                         if (cb.giMode & 8u)
                         {
@@ -1313,10 +1349,10 @@ namespace DxrReflections
                             cmd->SetPipelineState(raster.filter.Get());
                             cmd->Dispatch(gx,gy,1);
                         }
-                        rasterStamp(5);
+                        rasterStamp(7);
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested};
                         if (queryHeap)
-                            cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,6,
+                            cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,8,
                                 raster.readback.Get(),128u*slot+64u);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
                         cmd->CopyBufferRegion(raster.readback.Get(),128u*slot,raster.args.Get(),0,64);

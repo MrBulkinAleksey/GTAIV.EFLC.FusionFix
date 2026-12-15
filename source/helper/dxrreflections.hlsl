@@ -2443,7 +2443,7 @@ float3 CachedBounce(float3 pos, float3 n)
 
 float3 ProbeLight(float3 position, float3 normal);
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false)
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -2463,11 +2463,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 
     // A continuation ray supplies the hemisphere at non-terminal path vertices.
-    if (directOnly)
-    {
-        diffuse = 0.0;
-        paintLight = 0.0;
-    }
+    float environmentWeight = directOnly ? 0.0 : ambientWeight;
+    diffuse *= environmentWeight;
+    paintLight *= environmentWeight;
 
     // Feed a bounded diffuse fraction back into the next generation.
     // The local albedo transfers hue. Metallic and specular energy stay out.
@@ -2705,7 +2703,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
     const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
     const float3 ibl = environment * fresnel * (1.0 - 0.75 * rough);
-    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + (directOnly ? 0.0 : ibl) + paintLight, 0.0);
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl * environmentWeight + paintLight, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)
