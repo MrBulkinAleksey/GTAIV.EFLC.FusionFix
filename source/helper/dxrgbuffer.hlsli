@@ -118,9 +118,20 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     }
     RayDesc ray = CameraSegment(p);
     float4 guide = 0.0;
-    if (waterFlags && parity != 15u) guide = waterGuide[p];
+    if (waterFlags && parity != 15u && !(giMode & 64u)) guide = waterGuide[p];
     float waterT = guide.z/max(1e-6,dot(worldToClip[3].xyz,ray.Direction));
     bool covered = waterT > ray.TMin && waterT < ray.TMax && all(isfinite(guide));
+    // Independent cameras have no RAGE waterGuide: intersect the sea-level plane
+    // analytically so oceans/rivers render with full DX12 RT reflections and waves.
+    if (!covered && (giMode & 64u) && waterFlags && ray.Origin.z > 0.05 && ray.Direction.z < -1e-4)
+    {
+        float planeT = -ray.Origin.z / ray.Direction.z;
+        if (planeT > ray.TMin && planeT < ray.TMax)
+        {
+            waterT = planeT;
+            covered = true;
+        }
+    }
     if (covered) ray.TMax = waterT;
     HitInfo hit;
     // Independent cameras have no game depth to repair visibility. Query
