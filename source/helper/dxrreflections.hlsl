@@ -1247,6 +1247,17 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.worldNormal = normalize(info.worldNormal + 0.24 * relief);
         }
         float3 tex = SampleTexturePool(diffuseSlot, uv);
+#ifdef DXR_RASTER
+        // Soft distance pre-filtering on far primary surfaces reduces texture
+        // aliasing/moire without hardware mipmaps in the RGBA8 texture pool.
+        if (!coarse && info.t > 28.0)
+        {
+            float spread = min(0.012, (info.t - 28.0) * 0.00012);
+            tex = 0.5 * tex +
+                  0.25 * SampleTexturePool(diffuseSlot, uv + float2(spread, spread * 0.6)) +
+                  0.25 * SampleTexturePool(diffuseSlot, uv - float2(spread * 0.6, spread));
+        }
+#endif
         if (isVehicle && (stamp.w & 2048u) && albedoRgb != 0u)
         {
             // GTA IV car paint uses a bright neutral/white diffuse texture tinted by CCustomShaderEffectVehicle primary RGB;

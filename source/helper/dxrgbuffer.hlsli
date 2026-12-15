@@ -116,6 +116,11 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         rasterCounts[22u] = 0u;
         rasterCounts[23u] = 0u;
     }
+    if ((giMode & 524288u) && p.x == 0u && p.y == 0u)
+    {
+        rasterCounts[24u] = 0u;
+        rasterCounts[25u] = 0u;
+    }
     RayDesc ray = CameraSegment(p);
     float4 guide = 0.0;
     if (waterFlags && parity != 15u && !(giMode & 64u)) guide = waterGuide[p];
@@ -1513,17 +1518,38 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID)
         bloom += ScratchSignal(uint2(q)).rgb * weights[k];
     }
     float4 cur = litComposite[p];
-    litComposite[p] = float4(min(cur.rgb + bloom * 0.14, 65504.0), cur.a);
+    float adapt = 1.0;
+    uint samples = rasterCounts[25u];
+    if (samples > 16u)
+    {
+        float avgLog = float(rasterCounts[24u]) / (float(samples) * 256.0) - 8.0;
+        float avgLuma = exp2(avgLog);
+        adapt = lerp(1.0, clamp(0.28 / max(avgLuma, 0.03), 0.65, 1.85), 0.45);
+    }
+    litComposite[p] = float4(min((cur.rgb + bloom * 0.14) * adapt, 65504.0), cur.a);
 #else
     static const int2 taps[5] = { int2(0,0), int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };
     float3 acc = 0.0;
+    float centerLuma = 0.0;
     [unroll] for (uint k=0u; k<5u; ++k)
     {
         int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
         float3 c = min(litComposite[uint2(q)].rgb, 12.0);
         float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+        if (k == 0u) centerLuma = luma;
         float knee = max(0.0, luma - 1.25) / max(luma, 1e-4);
         acc += c * knee * (k == 0u ? 0.36 : 0.16);
+    }
+    if (((p.x | p.y) & 7u) == 0u)
+    {
+        uint qLog = uint(round(clamp(log2(max(centerLuma, 0.01)) + 8.0, 0.0, 16.0) * 256.0));
+        uint waveSum = WaveActiveSum(qLog);
+        uint waveCnt = WaveActiveCountBits(true);
+        if (WaveIsFirstLane())
+        {
+            InterlockedAdd(rasterCounts[24u], waveSum);
+            InterlockedAdd(rasterCounts[25u], waveCnt);
+        }
     }
     StoreScratchSignal(p, float4(acc, 0.0));
 #endif
