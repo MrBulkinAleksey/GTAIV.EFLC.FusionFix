@@ -476,7 +476,12 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     float3 diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
     float specWeight = RadiancePeak(fresnel);
     float chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
+#ifdef DXR_COMPACT_KIND
+    (void)Random(seed);
+    glossy = DXR_COMPACT_KIND != 0;
+#else
     glossy = Random(seed) < chance;
+#endif
     float2 xi = DiffuseSample(pixelIndex ^ (k*0x51d7348du));
     float3 origin = ray.Origin + ray.Direction*h.t;
     if (glossy)
@@ -571,7 +576,13 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
             [branch] if (found && !cached)
                 found = EvaluateSurface(ray,k>0u,endpoint,transform,h);
         }
+#if defined(DXR_COMPACT_KIND) && (DXR_COMPACT_KIND == 0)
+        // Dedicated diffuse queue: compile out glossy glass/emission/sign paths
+        // to minimize VGPR pressure on RDNA3/DX12 waves.
+        const bool fastDiffuse = true;
+#else
         bool fastDiffuse = !glossy && ((giMode & 8192u) != 0u);
+#endif
         [branch] if (found && !cached)
             light = RasterEndpointLight(h,ray.Origin + h.t*ray.Direction,-ray.Direction,glossy,k+1u < steps,fastDiffuse);
         if (!found && ray.Direction.z > 0.0)
