@@ -335,6 +335,8 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T cs_6_5 -E ClassifyWater -O3 -WX -Vn DxrClassifyWaterShader -Fh \"../build/dxr_ClassifyWater.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceWater -O3 -WX -Vn DxrTraceWaterShader -Fh \"../build/dxr_TraceWater.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceLighting -O3 -WX -Vn DxrTraceLightingShader -Fh \"../build/dxr_TraceLighting.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E TraceDiffuseHits -O3 -WX -Vn DxrTraceDiffuseHitsShader -Fh \"../build/dxr_TraceDiffuseHits.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -D DEFERRED_DIFFUSE=1 -E TraceLighting -O3 -WX -Vn DxrShadeLightingShader -Fh \"../build/dxr_ShadeLighting.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ResolveLighting -O3 -WX -Vn DxrResolveLightingShader -Fh \"../build/dxr_ResolveLighting.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E TraceScene -O3 -WX -Vn DxrTraceSceneShader -Fh \"../build/dxr_TraceScene.h\" \"../source/helper/dxrreflections.hlsl\"",
    }

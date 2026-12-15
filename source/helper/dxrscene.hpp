@@ -37,8 +37,9 @@ namespace DxrScene
         float previous[3][4];
         uint32_t motionFrame, valid, staticBuilding, extraFlags;
         uint32_t surface, layers, tint, damage;
+        float current[3][4]; // deferred hit material frame
     };
-    static_assert(sizeof(InstanceMeta) == 112 && offsetof(InstanceMeta, surface) == 96);
+    static_assert(sizeof(InstanceMeta) == 160 && offsetof(InstanceMeta, surface) == 96);
 
 #if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT) && D3D12_SDK_VERSION >= 619
     inline bool SupportsOpacityMaps(ID3D12Device* device)
@@ -1794,6 +1795,7 @@ namespace DxrScene
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
                 meta.materialSlots = instance.MaterialSlots;
+                std::memcpy(meta.current, instance.Transform, sizeof(meta.current));
                 meta.surface = instance.Surface;
                 if (!bottom.cutout && !bottom.emissive && (meta.surface & Protocol::SurfaceFlags::LodTransition))
                     meta.surface |= Protocol::SurfaceFlags::Opaque;
