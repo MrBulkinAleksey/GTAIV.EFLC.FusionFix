@@ -232,6 +232,7 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
 // Reflected fog lookups, accepted lookups, fresh reservoirs, successful merges.
+// Secondary shadow segments in the grid and verified opaque blockers.
 #define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
 #define LENS_START 53
@@ -1552,12 +1553,28 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
 }
 
 // Persistent world-space radiance cache (0.25 m road cells, 0.5 m elsewhere, quantized normal, symmetric 6:6:6 HDR)
-uint RadianceKey(int3 cell, uint slot, float3 normal, bool frontFace)
+static const uint3 RadiancePrimes = uint3(73856093u,19349663u,83492791u);
+
+uint RadianceSurface(uint slot, float3 normal, bool frontFace)
 {
     const int3 nb = clamp(int3(round(normal * 2.0)), -2, 2);
     const uint normalId = uint(nb.x + 2) + uint(nb.y + 2) * 5u + uint(nb.z + 2) * 25u;
-    return Hash(asuint(cell.x) * 73856093u ^ asuint(cell.y) * 19349663u ^ asuint(cell.z) * 83492791u ^
-        Hash(slot * 65537u + normalId * 17u + (frontFace ? 0x9e3779b9u : 0u)));
+    return Hash(slot * 65537u + normalId * 17u + (frontFace ? 0x9e3779b9u : 0u));
+}
+
+uint RadianceKey(int3 cell, uint slot, float3 normal, bool frontFace)
+{
+    uint3 xyz = asuint(cell) * RadiancePrimes;
+    return Hash(xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(slot, normal, frontFace));
+}
+
+// Both caches interpolate four corners. Sort axis steps with the fractions
+// so equal coordinates retain XYZ order for either address representation.
+void SortCacheAxes(inout float3 f, inout uint3 stride)
+{
+    if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
+    if (f.y < f.z) { f.yz = f.zy; stride.yz = stride.zy; }
+    if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
 }
 
 uint2 RadianceTexel(uint key)
@@ -2618,21 +2635,25 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         // Tetrahedral interpolation is continuous across cell faces with
         // four lookups. Sort the fractional coordinates, breaking ties XYZ.
         const int3 cell = int3(floor(gridPos));
-        const float3 f = frac(gridPos);
-        const int3 first = f.x >= max(f.y, f.z) ? int3(1,0,0) : f.y >= f.z ? int3(0,1,0) : int3(0,0,1);
-        const int3 last = f.z <= min(f.x, f.y) ? int3(0,0,1) : f.y <= f.x ? int3(0,1,0) : int3(1,0,0);
-        const float hi = max(f.x, max(f.y, f.z)), lo = min(f.x, min(f.y, f.z));
-        const float mid = clamp(f.x + f.y + f.z - hi - lo, lo, hi);
-        const float4 weights = float4(1.0 - hi, hi - mid, mid - lo, lo);
-        const int3 corners[4] = { cell, cell + first, cell + 1 - last, cell + 1 };
-        const uint slotKey = ScreenSlot(hitPos, surfaceSlot);
+        float3 f = frac(gridPos);
+        float sum = f.x + f.y + f.z;
+        // Stepping an axis toggles only its contribution to the hash.
+        // Derive all four keys from three multiplies and one surface tag.
+        uint3 xyz = asuint(cell) * RadiancePrimes;
+        uint3 stride = xyz ^ (xyz + RadiancePrimes);
+        SortCacheAxes(f,stride);
+        const float mid = clamp(sum - f.x - f.z, f.z, f.x);
+        const float4 weights = float4(1.0 - f.x, f.x - mid, mid - f.z, f.z);
+        uint base = xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(ScreenSlot(hitPos, surfaceSlot), hit.worldNormal, hit.frontFace);
+        uint4 keys = base ^ uint4(0u,stride.x,stride.x ^ stride.y,stride.x ^ stride.y ^ stride.z);
         float3 cachedSum = 0.0;
         float cachedWeight = 0.0;
         [unroll]
         for (int i = 0; i < 4; ++i)
         {
+            if (weights[i] == 0.0) continue;
             float3 cached;
-            if (ReadRadiance(RadianceKey(corners[i], slotKey, hit.worldNormal, hit.frontFace), cached, road ? 12u : 45u))
+            if (ReadRadiance(Hash(keys[i]), cached, road ? 12u : 45u))
             {
                 cachedSum += cached * weights[i];
                 cachedWeight += weights[i];
@@ -2849,20 +2870,19 @@ bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
     uint3 stride = uint3(a.x < 159u ? 1u : 0u, a.y < 89u ? 160u : 0u,
                          a.z + 1u < uint(fogPreviousSlices) ? 14400u : 0u);
     float3 f = frac(coord);
-    if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
-    if (f.y < f.z) { f.yz = f.zy; stride.yz = stride.zy; }
-    if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
+    SortCacheAxes(f,stride);
     uint base = FogAddress(a.xy,a.z);
     uint4 taps = base + uint4(0u,stride.x,stride.x+stride.y,stride.x+stride.y+stride.z);
     float4 weights = float4(1.0-f.x,f.x-f.y,f.y-f.z,f.z);
     [unroll]
     for (uint j = 0u; j < 4u; ++j)
     {
+        if (weights[j] == 0.0) continue;
         uint4 old = oldFogCells[taps[j]];
         // A previous police flash must never persist in a reflection.
-        if ((old.z & 0x8000u) && weights[j] > 0.0) return false;
+        if (old.z & 0x8000u) return false;
         float4 value = FogIncident(old);
-        value.rgb *= FogLocalPhase(view,old.w >> 16u);
+        if (any(value.rgb > 0.0)) value.rgb *= FogLocalPhase(view,old.w >> 16u);
         incident += value * weights[j];
     }
     return true;
