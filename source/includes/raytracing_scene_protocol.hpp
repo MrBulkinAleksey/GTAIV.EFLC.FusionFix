@@ -300,6 +300,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t Deferred = 4u;
         constexpr uint32_t Blockers = 8u;
         constexpr uint32_t SparseUploads = 16u;
+        constexpr uint32_t Sort = 32u;
     }
 
     struct Effects

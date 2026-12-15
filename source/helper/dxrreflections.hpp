@@ -20,6 +20,7 @@
 #include "dxr_Classify.h"
 #include "dxr_TileArgs.h"
 #include "dxr_Trace.h"
+#include "dxr_TraceSorted.h"
 #include "dxr_CompactTrace.h"
 #include <cstdio>
 #include "dxr_FillReflection.h"
@@ -208,6 +209,8 @@ namespace DxrReflections
             activeWidth = activeHeight = 0;
             previousGlass = lastPressure = false;
             psoTrace.Reset();
+            psoSorted.Reset();
+            sortedFailed = false;
             psoFill.Reset();
             psoTemporal.Reset();
             psoFilter.Reset();
@@ -1022,7 +1025,17 @@ namespace DxrReflections
                 };
                 // Without reflection dispatches retain ordering against the preceding frame.
                 if (!reflections) UavBarrier(cmd, nullptr);
-                dispatch(psoTrace.Get());
+                bool sorted = false;
+                if (reflections && !compactTrace && !sortedFailed && !(disabled & Protocol::PerfDisable::Sort))
+                {
+                    try { sorted = Pipeline(psoSorted, log, "TraceSorted", DxrTraceSortedShader); }
+                    catch (const std::exception& ex)
+                    {
+                        sortedFailed = true;
+                        log("DXR keeping original lane order: %s", ex.what());
+                    }
+                }
+                dispatch(sorted ? psoSorted.Get() : psoTrace.Get());
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 1);
 
@@ -1239,6 +1252,8 @@ namespace DxrReflections
         bool lastPressure = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve, psoScene;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting;
+        ComPtr<ID3D12PipelineState> psoSorted;
+        bool sortedFailed = false;
         bool deferredFailed = false;
         bool sceneViewFailed = false;
         uint32_t drawnView = 0;

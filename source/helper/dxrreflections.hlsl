@@ -1305,10 +1305,21 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     return true;
 }
 
-bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false)
+struct SurfaceHit
 {
-    info = (HitInfo)0;
-    info.t = -1.0;
+    uint instanceId, primitiveId;
+    float2 bary;
+    float3 local;
+    float t;
+    float3 shift;
+    bool front, moving;
+};
+
+bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
+    out SurfaceHit surfaceHit, out float3x4 transform)
+{
+    surfaceHit = (SurfaceHit)0;
+    transform = (float3x4)0;
     RayQuery<RAY_FLAG_NONE> query;
 #ifdef DXR_COMPACT_TRACE
     bend = false;
@@ -1352,8 +1363,8 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     if (panes && nearestPane + 0.015 < query.CommittedRayT() && dot(shift,shift) > 1e-6)
     {
-        info.paneOffset = shift;
-        info.dynamic = movingPane;
+        surfaceHit.shift = shift;
+        surfaceHit.moving = movingPane;
         ray.Origin += shift;
         ray.TMin = nearestPane + 0.001;
         query.TraceRayInline(scene, rayFlags, WorldMask, ray);
@@ -1364,13 +1375,44 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     }
 
-    info.t = query.CommittedRayT();
-    info.frontFace = query.CommittedTriangleFrontFace();
-    const uint instanceId = query.CommittedInstanceID();
-    const uint primitiveId = query.CommittedPrimitiveIndex();
-    float3 objectPosition = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*info.t,1.0));
-    return ResolveMaterial(ray,coarse,info,instanceId,primitiveId,query.CommittedTriangleBarycentrics(),
-        query.CommittedObjectToWorld3x4(),objectPosition);
+    surfaceHit.t = query.CommittedRayT();
+    surfaceHit.front = query.CommittedTriangleFrontFace();
+    surfaceHit.instanceId = query.CommittedInstanceID();
+    surfaceHit.primitiveId = query.CommittedPrimitiveIndex();
+    surfaceHit.bary = query.CommittedTriangleBarycentrics();
+    surfaceHit.local = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
+    transform = query.CommittedObjectToWorld3x4();
+    return true;
+}
+
+float3x4 InstanceTransform(uint instanceId)
+{
+    uint base = instanceId * MetaStride + 112u;
+    return float3x4(asfloat(instanceMeta.Load4(base)),asfloat(instanceMeta.Load4(base+16u)),
+        asfloat(instanceMeta.Load4(base+32u)));
+}
+
+bool EvaluateSurface(RayDesc ray, bool coarse, SurfaceHit surfaceHit, float3x4 transform, out HitInfo info)
+{
+    info = (HitInfo)0;
+    info.t = surfaceHit.t;
+    info.frontFace = surfaceHit.front;
+    info.paneOffset = surfaceHit.shift;
+    info.dynamic = surfaceHit.moving;
+    ray.Origin += surfaceHit.shift;
+    return ResolveMaterial(ray,coarse,info,surfaceHit.instanceId,surfaceHit.primitiveId,surfaceHit.bary,
+        transform,surfaceHit.local);
+}
+
+bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false)
+{
+    SurfaceHit surfaceHit;
+    float3x4 transform;
+    if (IntersectMaterial(ray,rayFlags,coarse,bend,surfaceHit,transform))
+        return EvaluateSurface(ray,coarse,surfaceHit,transform,info);
+    info = (HitInfo)0;
+    info.t = -1.0;
+    return false;
 }
 
 // Thin panes have their own TLAS mask. Multiplicative absorption is independent
@@ -2772,9 +2814,21 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
                     0.002, false, confidence);
 }
 
-[numthreads(8, 8, 1)]
-void Trace(uint3 id : SV_DispatchThreadID)
+struct ReflectionJob
 {
+    uint2 pixel;
+    RayDesc ray;
+    SurfaceHit surfaceHit;
+    float3 shading, mapped;
+    float viewDepth, rough, remote;
+    bool paint, mirror, hybrid, foreground, solid, coarse;
+};
+
+// Keep the traced endpoint and receiver together across the lane reorder.
+// Adaptive sampling runs in original screen order.
+void GatherReflection(uint3 id, out ReflectionJob job)
+{
+    job = (ReflectionJob)0;
     if (!RemapTile(id)) return;
     if (any(id.xy >= renderSize)) return;
     reflectionMotion[id.xy] = 0.0;
@@ -2937,11 +2991,6 @@ void Trace(uint3 id : SV_DispatchThreadID)
         const float3 dir = normalize(reflDir + radius * (cos(angle) * tangent + sin(angle) * cross(reflDir, tangent)));
         if (dot(dir, shading) > 0.0) reflDir = dir;
     }
-    float hitDist = -1.0;
-    bool movingHit = false;
-    uint dynamicEmission = 0u;
-    float3 radiance = 0.0;
-
     if (dot(reflDir, shading) > 0.0)
     {
         RayDesc ray;
@@ -2969,13 +3018,58 @@ void Trace(uint3 id : SV_DispatchThreadID)
             else CountEvent(28);
         }
         else CountEvent(31);
-        HitInfo hit = (HitInfo)0;
-        bool solid = false;
+        job.pixel = id.xy;
+        job.ray = ray;
+        job.shading = shading;
+        job.viewDepth = viewDepth;
+        job.rough = rough;
+        job.paint = paint;
+        job.mirror = mirror;
+        job.hybrid = hybrid;
+        job.foreground = foreground;
+        job.remote = remote;
+        job.mapped = mapped;
+        job.coarse = savings > 0.25;
         if (!hybrid || foreground)
         {
             CountEvent(2);
-            solid = TraceMaterial(primary, RAY_FLAG_NONE, savings > 0.25, hit, rough < 0.3);
+            float3x4 unused;
+            SurfaceHit endpoint;
+            job.solid = IntersectMaterial(primary,RAY_FLAG_NONE,job.coarse,rough < 0.3,endpoint,unused);
+            job.surfaceHit = endpoint;
         }
+    }
+    else
+    {
+        outputReflection[id.xy] = float4(0,0,0,viewDepth);
+        reflectionGuide[id.xy] = float4(PackOctNormal(shading),-1.0,PackGuideRoughness(rough,false,false));
+    }
+}
+
+void FinishReflection(ReflectionJob job)
+{
+    uint2 id = job.pixel;
+    float3 shading = job.shading;
+    float viewDepth = job.viewDepth;
+    float rough = job.rough;
+    float hitDist = -1.0;
+    bool movingHit = false;
+    uint dynamicEmission = 0u;
+    float3 radiance = 0.0;
+
+    {
+        int2 pixel = int2(id);
+        float3 eye = EyePosition();
+        RayDesc ray = job.ray;
+        float3 reflDir = ray.Direction;
+        float remote = job.remote;
+        float3 mapped = job.mapped;
+        bool hybrid = job.hybrid, foreground = job.foreground;
+        bool paint = job.paint, mirror = job.mirror;
+        bool solid = job.solid;
+        HitInfo hit = (HitInfo)0;
+        if (solid)
+            EvaluateSurface(ray,job.coarse,job.surfaceHit,InstanceTransform(job.surfaceHit.instanceId),hit);
         float confidence = 0.0;
         if (solid)
         {
@@ -3100,6 +3194,44 @@ void Trace(uint3 id : SV_DispatchThreadID)
 
     outputReflection[id.xy] = float4(radiance, viewDepth);
     reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, PackGuideRoughness(rough, movingHit, dynamicEmission != 0u));
+}
+
+[numthreads(8,8,1)]
+void Trace(uint3 id : SV_DispatchThreadID)
+{
+    ReflectionJob job;
+    GatherReflection(id,job);
+    if (job.viewDepth > 0.0) FinishReflection(job);
+}
+
+// A tile-local GPU work list. No full-screen payload, readback or overflow.
+// The four queues group textured static meshes, vehicles, other dynamic
+// materials and misses. All lanes reach both barriers, including partial tiles.
+groupshared ReflectionJob reflectionJobs[64];
+groupshared uint materialCount[4];
+
+[numthreads(8,8,1)]
+void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    if (lane < 4u) materialCount[lane] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    ReflectionJob job;
+    GatherReflection(id,job);
+    bool active = job.viewDepth > 0.0;
+    uint bin = 3u, rank = 0u;
+    if (job.solid)
+    {
+        uint family = instanceMeta.Load(job.surfaceHit.instanceId*MetaStride+4u) >> 24u;
+        bin = (family & 4u) ? 1u : (family & (8u|32u)) ? 2u : 0u;
+    }
+    if (active) InterlockedAdd(materialCount[bin],1u,rank);
+    GroupMemoryBarrierWithGroupSync();
+    uint4 counts = uint4(materialCount[0],materialCount[1],materialCount[2],materialCount[3]);
+    uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
+    if (active) reflectionJobs[first+rank] = job;
+    AllMemoryBarrierWithGroupSync();
+    if (lane < counts.x+counts.y+counts.z+counts.w)
+        FinishReflection(reflectionJobs[lane]);
 }
 
 float3 SharpRadiance(uint2 coord)
@@ -4704,10 +4836,7 @@ bool ShadeDiffuseHit(uint2 cell, RayDesc ray, bool coarse, inout HitInfo hit)
     float2 bary = asfloat(uint2(giReservoirs[at+uint2(1,0)],giReservoirs[at+uint2(2,0)]));
     uint primitiveId = giReservoirs[at+uint2(0,1)];
     float3 local = asfloat(uint3(giReservoirs[at+uint2(1,1)],giReservoirs[at+uint2(2,1)],giReservoirs[at+uint2(3,1)]));
-    uint base = instanceId * MetaStride + 112u;
-    float3x4 transform = float3x4(asfloat(instanceMeta.Load4(base)),asfloat(instanceMeta.Load4(base+16u)),
-        asfloat(instanceMeta.Load4(base+32u)));
-    return ResolveMaterial(ray,coarse,hit,instanceId,primitiveId,bary,transform,local);
+    return ResolveMaterial(ray,coarse,hit,instanceId,primitiveId,bary,InstanceTransform(instanceId),local);
 }
 
 [numthreads(8, 8, 1)]
