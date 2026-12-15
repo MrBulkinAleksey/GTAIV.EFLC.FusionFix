@@ -302,6 +302,9 @@ public:
     IDirect3DSurface9* SSRSurf = nullptr;
     rage::grcRenderTargetPC* SSRHistoryTex = nullptr;
     IDirect3DSurface9* SSRHistorySurf = nullptr;
+    IDirect3DTexture9* vehicleGlassTex = nullptr;
+    IDirect3DSurface9* vehicleGlassSurf = nullptr;
+    uint32_t vehicleGlassFrame = 0;
     rage::grcRenderTargetPC* RTEnvironmentTex = nullptr;
     IDirect3DSurface9* RTEnvironmentSurf = nullptr;
     uint32_t environmentFrame = 0;
@@ -360,6 +363,7 @@ public:
     }
     struct
     {
+        D3DXHANDLE vehicleGlassTex, useVehicleGlass;
         D3DXHANDLE DepthTex2D, HistoryTex2D, SpecularTex2D, SurfaceTex2D;
         D3DXHANDLE NormalTex2D, SSRResultTex2D, DebugTex2D, fDebugMode, techSSRDebug, techSSRDebugCopy;
         D3DXHANDLE fUseGBufferNormals;
@@ -1249,7 +1253,7 @@ public:
     bool bSSRTraceHalfValid = false; // SSRTraceTex[1] holds this frame's raw half-res SSR trace for DXR ray skipping
 
     // Car glass reflections (shaders/patches/vehicle_glass_reflections.patch). Glass is drawn
-    // after lighting and is not in the depth buffer, so the SSR buffer cannot reach it; the
+    // after lighting. Its replay gives paint rays a separate colour and depth history. The
     // patched gta_vehicle_vehglass shaders march their own reflected ray through the lit
     // opaque scene. They read, from samplers no game shader uses:
     //   s9  a 5x1 float texture: texel 0 projection _11, _22, _31, _32; texel 1 _34,
@@ -1805,6 +1809,8 @@ public:
                 ReadSamplerStates(hm, IDR_SSR_FX, SSRSamplerStates);
                 auto& h = SSREffectHandles;
                 h.DepthTex2D = SSREffect->GetParameterByName(nullptr, "DepthTex2D");
+                h.vehicleGlassTex = SSREffect->GetParameterByName(nullptr, "VehicleGlassTex2D");
+                h.useVehicleGlass = SSREffect->GetParameterByName(nullptr, "fUseVehicleGlass");
                 h.HistoryTex2D = SSREffect->GetParameterByName(nullptr, "HistoryTex2D");
                 h.PrevDepthTex2D = SSREffect->GetParameterByName(nullptr, "PrevDepthTex2D");
                 h.fUsePrevDepth = SSREffect->GetParameterByName(nullptr, "fUsePrevDepth");

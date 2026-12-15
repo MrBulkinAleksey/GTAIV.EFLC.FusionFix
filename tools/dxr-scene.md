@@ -143,3 +143,13 @@ At night, hold the camera still near two headlights and a traffic signal. Check 
 4. Compare smoke and sparks in reflections with their native draws. Captured lit sprite batches use geometric billboard extents and procedural falloff. Dynamic buffers require a warm-up draw and a bounded streaming write. Other effects can still use light proxies. Set RayTracingParticleStreams to 0 under REFLECTIONS and restart to isolate buffer capture issues.
 5. Check water impulses, wakes and the reflection of a moving vehicle. Inspect windows while strafing. The two targets track reflected hit depth separately from receiver depth.
 6. Check the helper's opacity map log and the scene inspector. With recent headers and DXR 1.2 the helper can use uniform triangle indices. Mixed coverage uses shader evaluation. Compare foliage silhouettes, frame time and mesh rejection counts with a DXR 1.1 device.
+
+## Vehicle glass reflected in paint
+
+Face a parked car from just above the bonnet in first person. Keep a bright building or sky above its windscreen and compare the bonnet as the viewing angle changes. Repeat with moving traffic.
+
+- With SSR and SSRCarWindows enabled, SSR debug view 3 marks hits on replayed glass in yellow. The placement report includes the number of successful glass replays. The ASI and the three forward vehglass shaders must come from the same package.
+- With SSR off and RT Reflections on, the nearest vehicle pane can reflect one additional ray. Check the visible cabin through tinted glass, including when the background is sky.
+- With both enabled, the captured pane takes priority over a more distant opaque hit. Check the edges in motion and after cutting the camera. The SSR lookup estimates pane motion from the paint, which can differ between moving vehicles.
+
+Both paths limit pane intersections to five metres from the reflecting paint on nearby vehicles. The SSR capture uses one full-size RGBA16F target allocated on demand.

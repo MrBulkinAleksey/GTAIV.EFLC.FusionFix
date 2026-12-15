@@ -1335,8 +1335,16 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
 
 // Thin panes have their own TLAS mask. Multiplicative absorption is independent
 // of candidate order. A pane behind the first opaque surface cannot colour it.
-float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
+struct VehiclePane
 {
+    float t;
+    float3 normal;
+    float weight;
+};
+
+float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane)
+{
+    pane = (VehiclePane)0;
     ray.TMax = min(ray.TMax, limit);
     if (ray.TMax <= ray.TMin) return 1.0;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
@@ -1366,10 +1374,25 @@ float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
         float cosInside = sqrt(1.0 - (1.0-cosine*cosine) / 2.25);
         float fresnel = 0.04 + 0.96 * pow(1.0-cosine,5.0);
         float3 tint = pow(0.35 + 0.65*saturate(texel.rgb), 1.0/cosInside);
+        // The transmission already pays for both interfaces. Return the
+        // reflected share of the nearest vehicle pane to the paint ray.
+        if (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u) &&
+            (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
+        {
+            pane.t = q.CandidateTriangleRayT();
+            pane.normal = normal;
+            pane.weight = coverage * (2.0 * fresnel / (1.0 + fresnel));
+        }
         through *= lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
         if (++layers >= 6u || RadiancePeak(through) < 0.01) break;
     }
     return through;
+}
+
+float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
+{
+    VehiclePane unused;
+    return TracePanes(ray, limit, mask, false, unused);
 }
 
 float3 InspectHit(HitInfo hit, float3 shaded)
@@ -2547,6 +2570,23 @@ float GuideRoughness(float w)
     return frac(abs(w));
 }
 
+// One specular bounce at a nearby windscreen or side window. Stop at
+// opaque geometry or sky, without recursively reflecting more panes.
+float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
+{
+    RayDesc bounce;
+    bounce.Origin = incident.Origin + pane.t * incident.Direction + 0.012 * pane.normal;
+    bounce.Direction = reflect(incident.Direction, pane.normal);
+    bounce.TMin = 0.02;
+    bounce.TMax = min(incident.TMax, 40.0);
+    HitInfo hit;
+    if (!TraceMaterial(bounce, RAY_FLAG_NONE, true, hit))
+        return SkyRadiance(bounce.Direction);
+    float confidence;
+    return ShadeHit(hit, bounce.Origin + hit.t * bounce.Direction, eye, -bounce.Direction,
+                    0.002, false, confidence);
+}
+
 [numthreads(8, 8, 1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
@@ -2823,8 +2863,25 @@ void Trace(uint3 id : SV_DispatchThreadID)
             }
             else radiance = combined;
         }
-        if (hitDist > 0.0 && (!debugView || debugView == 6u))
-            radiance = radiance * PaneTransmission(ray, hitDist) + foregroundFlash;
+        const bool paint = dist < 35.0 && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
+        if ((hitDist > 0.0 || paint) && (!debugView || debugView == 6u))
+        {
+            VehiclePane pane;
+            float3 through = TracePanes(ray, hitDist > 0.0 ? hitDist : min(ray.TMax, 5.0), 8u, paint, pane);
+            if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
+            {
+                if (hitDist < 0.0) radiance = SkyRadiance(ray.Direction);
+                const float weight = pane.weight * (1.0 - smoothstep(3.0, 5.0, pane.t));
+                const float3 reflected = VehiclePaneRadiance(ray, pane, eye);
+                radiance = radiance * through + reflected * weight;
+                if (!dynamicEmission && weight > 0.1)
+                    reflectionMotion[id.xy] = 0.0;
+                movingHit = true;
+                if (hitDist < 0.0 || weight > 0.5) hitDist = pane.t;
+            }
+            else radiance *= through;
+            radiance += foregroundFlash;
+        }
         // Pass lens radiance or a source tag through the motion UAV. History
         // stays in scene units so the same colour/depth tests run in view 6.
         if (debugView == 7u)

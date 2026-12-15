@@ -5421,6 +5421,12 @@ namespace
         if (!real || FAILED(real->GetPixelShader(&ps)) || !ps)
             return;
         const auto number = DrawCapture::ShaderNumber(ps, true);
+        if (history && !signal && RenderSkip::pVehicleGlassHistory && DrawCapture::VehicleGlassShader(ps))
+        {
+            ps->Release();
+            RenderSkip::glassHistory = RenderSkip::pVehicleGlassHistory(real);
+            return;
+        }
         ps->Release();
         if (signal)
         {
@@ -6420,7 +6426,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays);
+        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -6556,11 +6562,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         std::format("siren quads {} transition meshes {} cinematic lights {} ",sirenCount,fades,cinematic) +
         std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.

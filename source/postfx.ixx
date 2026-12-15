@@ -152,6 +152,9 @@ private:
             PostFxResources.SSRTex->Destroy();
             PostFxResources.SSRTex = nullptr;
         }
+        SAFE_RELEASE(PostFxResources.vehicleGlassSurf);
+        SAFE_RELEASE(PostFxResources.vehicleGlassTex);
+        PostFxResources.vehicleGlassFrame = 0;
         SAFE_RELEASE(PostFxResources.SSRHistorySurf);
         if (PostFxResources.SSRHistoryTex)
         {
@@ -737,6 +740,29 @@ private:
                 ProfilerMark(device, kSections[i], begin);
         };
         RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;
+        RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
+        {
+            auto& R = PostFxResources;
+            if (!R.bGlassBound || !R.SSRHistorySurf || !R.SSREffectHandles.vehicleGlassTex) return nullptr;
+            const auto frame = FrameHistory::Frame();
+            if (R.vehicleGlassFrame == frame) return R.vehicleGlassSurf;
+            // Allocate only when a marked forward glass draw actually appears.
+            if (!R.vehicleGlassSurf)
+            {
+                D3DSURFACE_DESC desc{};
+                if (FAILED(R.SSRHistorySurf->GetDesc(&desc)) ||
+                    FAILED(real->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                        D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.vehicleGlassTex, nullptr))) return nullptr;
+                if (FAILED(R.vehicleGlassTex->GetSurfaceLevel(0, &R.vehicleGlassSurf)))
+                {
+                    SAFE_RELEASE(R.vehicleGlassTex);
+                    return nullptr;
+                }
+            }
+            if (FAILED(real->ColorFill(R.vehicleGlassSurf, nullptr, 0))) return nullptr;
+            R.vehicleGlassFrame = frame;
+            return R.vehicleGlassSurf;
+        };
         RenderSkip::pReflectionHistory = [](bool lens) -> IDirect3DSurface9*
         {
             auto& R = PostFxResources;
@@ -1375,6 +1401,7 @@ private:
                         pDevice->SetRenderTarget(0, PostFxResources.SSRSurf);
                         pDevice->StretchRect(PostFxResources.HDRFullScreenSurface, nullptr, PostFxResources.SSRHistorySurf, nullptr, D3DTEXF_NONE);
                         pDevice->SetRenderTarget(0, PostFxResources.HDRFullScreenSurface);
+                        RenderSkip::glassReplays = 0;
                         RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
                         PostFxResources.bSSRHistoryThisFrame = true;
                         SSRTrace::Line("fog pass: history copied");

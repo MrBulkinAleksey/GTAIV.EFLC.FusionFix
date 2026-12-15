@@ -29,7 +29,7 @@ index 5de051e3..f99613dd 100644
 +    def c197, 8, 6.28318548, -3.14159274, 0.00400000019 // FusionFix rain on cars: a trail's meander: turns per metre, 2 pi, -pi, its reach (m)
 +    def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // FusionFix vehicle_glass_reflections_wet.patch: refraction on the screen, a drop's cover, the glint's power
 +    def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // FusionFix vehicle_glass_reflections_wet.patch: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-+    def c199, 0.850000024, 0.625, -0.25, 0 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
++    def c199, 0.850000024, 0.625, -0.25, 16384 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
      defi i1, 6, 0, 0, 0
      dcl vPos.xy
      dcl_texcoord v0.xy
@@ -345,7 +345,7 @@ index 5de051e3..f99613dd 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -911,12 +1216,73 @@
+@@ -911,12 +1216,90 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
@@ -416,7 +416,25 @@ index 5de051e3..f99613dd 100644
 +    rcp r29.w, r29.z
 +    mul r0.yzw, r31.xxyz, r29.w
 +    mov r0.x, r29.z
-     mul oC0.w, r0.x, c39.x
+-    mul oC0.w, r0.x, c39.x
++    // Replay into the vehicle glass history. RGB includes the opaque scene
++    // seen through the pane, alpha stores linear view depth instead of opacity.
++    mul r29.w, r0.x, c39.x
++    mov r26.x, c204.z
++    if_eq r26.x, c199.w
++      add r26, r29.w, -c198.y
++      texkill r26
++      rcp r12.w, v8.w
++      mul r13.x, v6.w, r12.w
++      mul r13.y, v7.w, r12.w
++      mad r13.xy, r13, c158, c158.z
++      mov r13.zw, c185.w
++      texldl r14, r13, s13
++      lrp r15.xyz, r29.w, r0.yzww, r14
++      mov r0.yzw, r15.xxyz
++      mov r29.w, v8.w
++    endif
++    mov oC0.w, r29.w
      add r0.x, c16.w, -v1.w
      add r1.x, -c16.z, c16.w
 diff --git a/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS3.asm b/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS3.asm
@@ -450,7 +468,7 @@ index 317652ff..076e2e0c 100644
 +    def c197, 8, 6.28318548, -3.14159274, 0.00400000019 // FusionFix rain on cars: a trail's meander: turns per metre, 2 pi, -pi, its reach (m)
 +    def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // FusionFix vehicle_glass_reflections_wet.patch: refraction on the screen, a drop's cover, the glint's power
 +    def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // FusionFix vehicle_glass_reflections_wet.patch: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-+    def c199, 0.850000024, 0.625, -0.25, 0 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
++    def c199, 0.850000024, 0.625, -0.25, 16384 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
      defi i1, 6, 0, 0, 0
      dcl vPos.xy
      dcl_texcoord v0.xy
@@ -766,7 +784,7 @@ index 317652ff..076e2e0c 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r2.yzw, r6.xxyz, r3.x
      mul r2.yzw, r1.w, r2
-@@ -759,12 +1064,73 @@
+@@ -759,12 +1064,90 @@
      mul r0, r0.wxyz, r3.wxyz
      mul r2.xyz, r2, r1.y
      mul r1.xyz, r1.y, r1.xzww
@@ -837,7 +855,25 @@ index 317652ff..076e2e0c 100644
 +    rcp r29.w, r29.z
 +    mul r0.yzw, r31.xxyz, r29.w
 +    mov r0.x, r29.z
-     mul oC0.w, r0.x, c39.x
+-    mul oC0.w, r0.x, c39.x
++    // Replay into the vehicle glass history. RGB includes the opaque scene
++    // seen through the pane, alpha stores linear view depth instead of opacity.
++    mul r29.w, r0.x, c39.x
++    mov r26.x, c204.z
++    if_eq r26.x, c199.w
++      add r26, r29.w, -c198.y
++      texkill r26
++      rcp r12.w, v8.w
++      mul r13.x, v6.w, r12.w
++      mul r13.y, v7.w, r12.w
++      mad r13.xy, r13, c158, c158.z
++      mov r13.zw, c185.w
++      texldl r14, r13, s13
++      lrp r15.xyz, r29.w, r0.yzww, r14
++      mov r0.yzw, r15.xxyz
++      mov r29.w, v8.w
++    endif
++    mov oC0.w, r29.w
      add r0.x, c16.w, -v1.w
      add r1.x, -c16.z, c16.w
 diff --git a/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS4.asm b/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS4.asm
@@ -871,7 +907,7 @@ index 5aac5d8b..6bd28924 100644
 +    def c197, 8, 6.28318548, -3.14159274, 0.00400000019 // FusionFix rain on cars: a trail's meander: turns per metre, 2 pi, -pi, its reach (m)
 +    def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // FusionFix vehicle_glass_reflections_wet.patch: refraction on the screen, a drop's cover, the glint's power
 +    def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // FusionFix vehicle_glass_reflections_wet.patch: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-+    def c199, 0.850000024, 0.625, -0.25, 0 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
++    def c199, 0.850000024, 0.625, -0.25, 16384 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
      defi i1, 6, 0, 0, 0
      dcl vPos.xy
      dcl_texcoord v0.xy
@@ -1187,7 +1223,7 @@ index 5aac5d8b..6bd28924 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -836,12 +1141,73 @@
+@@ -836,12 +1141,90 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
@@ -1258,7 +1294,25 @@ index 5aac5d8b..6bd28924 100644
 +    rcp r29.w, r29.z
 +    mul r0.yzw, r31.xxyz, r29.w
 +    mov r0.x, r29.z
-     mul oC0.w, r0.x, c39.x
+-    mul oC0.w, r0.x, c39.x
++    // Replay into the vehicle glass history. RGB includes the opaque scene
++    // seen through the pane, alpha stores linear view depth instead of opacity.
++    mul r29.w, r0.x, c39.x
++    mov r26.x, c204.z
++    if_eq r26.x, c199.w
++      add r26, r29.w, -c198.y
++      texkill r26
++      rcp r12.w, v8.w
++      mul r13.x, v6.w, r12.w
++      mul r13.y, v7.w, r12.w
++      mad r13.xy, r13, c158, c158.z
++      mov r13.zw, c185.w
++      texldl r14, r13, s13
++      lrp r15.xyz, r29.w, r0.yzww, r14
++      mov r0.yzw, r15.xxyz
++      mov r29.w, v8.w
++    endif
++    mov oC0.w, r29.w
      add r0.x, c16.w, -v1.w
      add r1.x, -c16.z, c16.w
 diff --git a/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassVS1.asm b/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassVS1.asm

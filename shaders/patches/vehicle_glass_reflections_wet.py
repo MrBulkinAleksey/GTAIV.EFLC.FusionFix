@@ -27,7 +27,7 @@ TAG = 'FusionFix vehicle_glass_reflections_wet.patch'
 PS_DEFS = DEFS + f'''\
     def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // {TAG}: refraction on the screen, a drop's cover, the glint's power
     def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // {TAG}: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-    def c199, 0.850000024, 0.625, -0.25, 0 // {TAG}: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
+    def c199, 0.850000024, 0.625, -0.25, 16384 // {TAG}: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
 '''
 
 PS_DCLS = f'''\
@@ -195,6 +195,24 @@ def patch_ps(n):
     text = insert(text, 'lrp r1.w, r20.y, c110.y, r20.x', SHADOW, path)
     text = insert(text, 'mov_sat r0.x, r0.x', INSIDE, path, before=True)
     text = insert(text, 'mul oC0.w, r0.x, c39.x', COMPOSE, path, before=True)
+    text = text.replace('    mul oC0.w, r0.x, c39.x', """    // Replay into the vehicle glass history. RGB includes the opaque scene
+    // seen through the pane, alpha stores linear view depth instead of opacity.
+    mul r29.w, r0.x, c39.x
+    mov r26.x, c204.z
+    if_eq r26.x, c199.w
+      add r26, r29.w, -c198.y
+      texkill r26
+      rcp r12.w, v8.w
+      mul r13.x, v6.w, r12.w
+      mul r13.y, v7.w, r12.w
+      mad r13.xy, r13, c158, c158.z
+      mov r13.zw, c185.w
+      texldl r14, r13, s13
+      lrp r15.xyz, r29.w, r0.yzww, r14
+      mov r0.yzw, r15.xxyz
+      mov r29.w, v8.w
+    endif
+    mov oC0.w, r29.w""")
     path.write_text(text)
 
 

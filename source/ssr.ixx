@@ -406,6 +406,19 @@ export void RenderScreenSpaceReflections()
             setPassSize(half ? float(DWORD(width) / 2) : width, half ? float(DWORD(height) / 2) : height);
             effect->SetTexture(h.MarchDepthTex2D, R.SSRMarchDepthTex->mD3DTexture);
 
+            // Before denoising, its target is free for short paint-to-window rays.
+            // A missing replay, camera cut or resize must not reuse stale hits.
+            bool glass = false;
+            if (passes > 5 && RenderSkip::glassReplays && vehicleUnits && R.bGlassReflections && R.vehicleGlassTex &&
+                denoisedSurf && denoisedTex && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
+                FrameHistory::CanReproject(R.vehicleGlassFrame))
+            {
+                effect->SetTexture(h.vehicleGlassTex, R.vehicleGlassTex);
+                glass = draw(5, denoisedSurf);
+            }
+            effect->SetTexture(h.vehicleGlassTex, glass ? denoisedTex : nullptr);
+            effect->SetFloat(h.useVehicleGlass, glass ? 1.f : 0.f);
+
             // The march also writes how far its rays went, for the accumulation and the fill's distance gate.
             IDirect3DSurface9* oldTarget1 = nullptr;
             if (temporal || hitDistances)
@@ -414,6 +427,7 @@ export void RenderScreenSpaceReflections()
                 pDevice->SetRenderTarget(1, R.SSRHitDistSurf[half]);
             }
             const bool traceOk = draw(0, R.SSRTraceSurf[half]);
+            effect->SetTexture(h.vehicleGlassTex, nullptr);
             ProfilerMark(pDevice, kProfSSRTrace, false);
             if (temporal || hitDistances)
             {

@@ -23,6 +23,20 @@ sampler2D WetMaskTex
     MipFilter = NONE;
 };
 
+// Replay stores linear depth in alpha. The short glass pass replaces
+// depth with hit distance for the main trace, using the denoise scratch RT.
+texture VehicleGlassTex2D;
+uniform float fUseVehicleGlass;
+sampler2D VehicleGlassTex
+{
+    Texture = <VehicleGlassTex2D>;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    MinFilter = POINT;
+    MagFilter = POINT;
+    MipFilter = NONE;
+};
+
 sampler2D DepthTex
 {
     Texture = <DepthTex2D>;
@@ -994,6 +1008,47 @@ float4 MarchDepth_PS(float2 uv : TEXCOORD0) : COLOR0
     return pow(fFarDivNear, min(min(a, b), min(c, d))) * fNearPlane;
 }
 
+// Forward windows have no opaque depth. Follow the reflected ray from
+// vehicle paint through last frame's glass, up to the nearest opaque blocker.
+// The receiver's motion approximates its own windscreen's displacement.
+float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
+{
+    float material = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
+    if (fmod(material, 8.0) != 2.0 || SSRSurfaceWeight(uv) <= 0.0) return 0.0;
+    float3 n;
+    float3 C = SSRSurface(uv, vPos, n);
+    if (C.z > 35.0) return 0.0;
+    float3 dir = reflect(normalize(C), n);
+    float3 start = C + n * 0.025;
+    bool cameraOnly;
+    float2 motion = TemporalHistoryUV(uv, C, cameraOnly) - HistoryUV(C);
+    float4 origin = start.x * vec4ViewToPrevClip[0] + start.y * vec4ViewToPrevClip[1]
+                  + start.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
+    float4 stepClip = dir.x * vec4ViewToPrevClip[0] + dir.y * vec4ViewToPrevClip[1]
+                    + dir.z * vec4ViewToPrevClip[2];
+    float last = 0.0;
+    [loop] [fastopt]
+    for (int i = 1; i <= 24; ++i)
+    {
+        float u = float(i) / 24.0;
+        float t = 0.04 + 4.96 * u * u;
+        float3 p = start + t * dir;
+        float4 old = origin + t * stepClip;
+        if (min(p.z, old.w) <= fNearPlane) break;
+        float2 at = ViewToUV(p);
+        float2 prev = old.xy / old.w * float2(0.5, -0.5) + 0.5 + motion;
+        if (any(min(at, prev) <= 0.0) || any(max(at, prev) >= 1.0)) break;
+        float4 pane = tex2Dlod(VehicleGlassTex, float4(prev, 0, 0));
+        float thickness = 0.025 + 0.002 * old.w + 0.55 * (t - last) * abs(stepClip.w);
+        float opaque = LinearDepth(at);
+        if (pane.a > 0.0 && abs(pane.a - old.w) <= thickness && p.z <= opaque + thickness)
+            return float4(clamp(pane.rgb, 0.0, HISTORY_CLAMP), t);
+        if (p.z > opaque + 0.06) break;
+        last = t;
+    }
+    return 0.0;
+}
+
 // What SSRTrace_PS writes into both its targets where SSRSurfaceWeight is 0: the passes after it
 // tell those pixels by one read of its target instead of the depth, specular and, in the rain,
 // normal reads of SSRSurfaceWeight each. Both targets are half float, so it stays negative.
@@ -1021,6 +1076,18 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     float jitter = fStepJitter > 0.0 ? PixelJitter(vPos + vec2NoiseOffset) : 1.0;
     float4 hit = TraceHit(C, n, jitter, fDistanceFade, PreferRayFallback(uv));
     o.distance = hit.z > 0.0 ? hit.w : 0.0;
+    [branch]
+    if (fUseVehicleGlass > 0.0)
+    {
+        float4 pane = tex2Dlod(VehicleGlassTex, float4(uv, 0, 0));
+        if (pane.a > 0.0 && (hit.z <= 0.0 || pane.a < hit.w * fMaxDistance))
+        {
+            // Yellow distinguishes forward glass from both opaque depth classes.
+            o.colour = float4(fDebugMode > 2.5 && fDebugMode < 3.5 ? float3(1,1,0) : pane.rgb, 1.0);
+            o.distance = pane.a / fMaxDistance;
+            return o;
+        }
+    }
     // Debug view 3 (for now): what the ray hit in place of the hit, which SSR_PS passes on, see
     // SSRDebug_PS.
     if (fDebugMode > 2.5 && fDebugMode < 3.5)
@@ -1471,7 +1538,7 @@ float4 SSRDebug_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // 3 (for now): what each ray hit, which SSR_PS writes in place of the colour, read before
     // smoothing and accumulation. Red: something nearer the camera than the surface reflecting
     // it, green: something farther; blue added where the ray heads towards the camera; brighter
-    // the more the hit counts. Black a miss, dark grey a surface SSR does not trace.
+    // the more the hit counts. Yellow is vehicle glass. Black a miss, dark grey an untraced surface.
     if (fDebugMode < 3.5)
     {
         if (sky)
@@ -2402,6 +2469,11 @@ technique SSR
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 MarchDepth_PS();
+    }
+    pass VehicleGlass
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 VehicleGlass_PS();
     }
 }
 
