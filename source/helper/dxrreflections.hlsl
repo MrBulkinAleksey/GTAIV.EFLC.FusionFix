@@ -6396,21 +6396,22 @@ float3 ResolveWater(uint2 pixel, float4 guide)
     return sum / max(0.12,weights);
 }
 
+uint FlashWordMask(float3 relativePos)
+{
+    if (!flashWords || !(flags & FlagLocalShadows)) return 0u;
+    const LightIterator grid = BeginLights(EyePosition() + relativePos);
+    if (!grid.inGrid || (disabledOptimizations & 4096u)) return flashWords;
+    // This byte is built alongside the exact light masks.
+    uint cell = grid.cellBase >> 1u;
+    return (windowMasks[cell >> 2u][cell & 3u] >> 16u) & 255u;
+}
+
 // The native HDR buffer already contains the flashes. Estimate their share per
 // channel and remove only the blocked fraction, outside the temporal filter.
-float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, float3 headroom)
+float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, float3 headroom, uint words)
 {
     const float3 position = EyePosition() + relativePos;
     const LightIterator grid = BeginLights(position);
-    uint words = flashWords;
-    if (grid.inGrid && !(disabledOptimizations & 4096u))
-    {
-        // This byte is built alongside the exact light masks. No emergency
-        // word in range means no per-pixel search or shadow work.
-        uint cell = grid.cellBase >> 1u;
-        words = (windowMasks[cell >> 2u][cell & 3u] >> 16u) & 255u;
-        if (!words) return 0.0;
-    }
     const float distanceToEye = length(relativePos);
     const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
     if (fade <= 0.0) return 0.0;
@@ -6528,6 +6529,9 @@ struct ResolveTap
 };
 
 groupshared ResolveTap resolveTile[36];
+groupshared uint resolveActivity;
+static const uint ResolveNonzero = 1u;
+static const uint ResolveBright = 2u;
 
 ResolveTap LoadResolveTap(int2 cell)
 {
@@ -6555,11 +6559,24 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // must finish their loads before taking any per-pixel exit.
     if (tiled)
     {
+        if (lane == 0u) resolveActivity = 0u;
+        uint activity = 0u;
         if (lane < 36u)
         {
             int2 origin = int2(id.xy >> 3u) * 4 - 1;
-            resolveTile[lane] = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
+            ResolveTap tap = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
+            resolveTile[lane] = tap;
+            if (tap.valid && any(tap.delta != 0.0))
+            {
+                activity = ResolveNonzero;
+                // The outlier limit below is at least 0.03. Include the
+                // entire border and leave a margin for float rounding.
+                if (RadiancePeak(tap.delta.rgb) >= 0.029) activity |= ResolveBright;
+            }
         }
+        uint combined = WaveActiveBitOr(activity);
+        GroupMemoryBarrierWithGroupSync();
+        if (WaveIsFirstLane() && combined) InterlockedOr(resolveActivity,combined);
         GroupMemoryBarrierWithGroupSync();
     }
     if (any(id.xy >= renderSize)) return;
@@ -6591,6 +6608,18 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         return;
     }
     const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
+    const uint2 home = id.xy / 2u;
+    const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
+    const uint activity = tiled ? resolveActivity : (ResolveNonzero | ResolveBright);
+    const uint flashes = FlashWordMask(relativePos);
+    // Flashes use full-resolution receivers even on empty half-res tiles.
+    if (!(activity & ResolveNonzero) && !flashes)
+    {
+        if (historyOwner) previousLighting[home] = 0.0;
+        litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
+        return;
+    }
+    const bool checkOutliers = gi && (activity & ResolveBright);
     const int2 localCell = int2((id.xy & 7u) >> 1u);
     const int firstTap = localCell.y * 6 + localCell.x;
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
@@ -6618,7 +6647,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (i == 4) centre = sampleDelta;
         sum += sampleDelta * w;
         total += w;
-        if (gi && w > 0.01)
+        if (checkOutliers && w > 0.01)
         {
             const float3 positive = max(sampleDelta.rgb, 0.0);
             const float peak = RadiancePeak(positive);
@@ -6642,10 +6671,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // At disocclusions there is no history. Two bright samples in the
     // same footprint can inflate each other's variance. Exclude both only
     // when the remaining taps still describe the receiving surface.
-    const uint2 home = id.xy / 2u;
-    const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
     float others = positiveWeight - brightWeight;
-    if (gi && others > max(0.6, brightWeight))
+    if (checkOutliers && others > max(0.6, brightWeight))
     {
         const float peak = RadiancePeak(brightest);
         energy -= brightWeight * peak;
@@ -6691,8 +6718,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
         shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);
     float3 flashShadow = 0.0;
-    if (flashWords != 0u && (flags & FlagLocalShadows))
-        flashShadow = FlashShadow(relativePos, n, tint, source.rgb, max(0.0, shadowable));
+    if (flashes)
+        flashShadow = FlashShadow(relativePos, n, tint, source.rgb, max(0.0, shadowable), flashes);
     // Signed storefront corrections share the bilateral lighting resolve. Never
     // remove ambient light or energy already taken by flash and generic shadows.
     const float3 remaining = max(0.0, shadowable - flashShadow) * (1.0 - correction.w);

@@ -203,7 +203,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 8192 | Fog lamp masks by cell and height | Fog, trace for reflected air and total in a street with many lamps |
 | 16384 | Verified sun and lamp blockers along a fog column | Volume shadow segments and avoided traversals with ray counters on |
 | 32768 | Hardware trilinear filtering of the fog volume | Resolve and total at native resolution |
-| 65536 | Shared half-resolution lighting samples | Resolve, total and p95 with surface lighting active |
+| 65536 | Shared half-resolution lighting samples and tile activity checks | Resolve, total and p95 with surface lighting active. Check dark interiors, water edges and flashes. |
 | 131072 | Selective reflection borders and shared decoded normals | Filter on glossy cars and wet asphalt |
 | 262144 | Shared temporal samples and skipping unused neighbourhood statistics | Temporal on moving vehicles and after camera cuts |
 | 524288 | Indexed matching of reordered instances and previous transforms | Scene CPU, game DXR.Publish scope and RayTracing transfer counts |
