@@ -1580,10 +1580,9 @@ float3 GlassExitOffset(float3 dir, float3 normal)
 
 float3 SunThroughGlass(RayDesc ray)
 {
-    if ((qualityFlags & 65536u) || budgetPressure >= 0.35)
-        return PaneTransmission(ray,ray.TMax);
+    bool focus = !(qualityFlags & 65536u) && budgetPressure < 0.35;
     VehiclePane center;
-    float3 transmission = TracePanes(ray,ray.TMax,8u,true,center);
+    float3 transmission = TracePanes(ray,ray.TMax,8u,focus,center);
     if (center.t <= 0.04 || center.t > 3.0 || center.weight < 0.003) return transmission;
     float3 d = ray.Direction;
     float3 u = normalize(cross(abs(d.z)<0.95 ? float3(0,0,1) : float3(0,1,0),d));
@@ -2840,6 +2839,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         }
     }
 
+    uint writeMode = 0u, writeKey = 0u;
     // A separate 2 MiB region stores irradiance on matte static triangles.
     // Quantized view and normal bins limit changes in the weak specular term.
     // Both words carry the tag so competing writers cannot refresh a stale key.
@@ -2867,20 +2867,13 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             float3 rgb = float3(packed & 63u,(packed>>6u)&63u,(packed>>12u)&63u)/63.0;
             return UnpackCacheHdr(rgb)*4.0*scale;
         }
-        float3 rebuilt = RebuiltLight(hit,hitPos,viewDir,false,false,reflection);
-        if (all(isfinite(rebuilt)))
-        {
-            uint3 rgb = uint3(round(saturate(PackCacheHdr(rebuilt / scale * 0.25))*63.0));
-            uint unused;
-            InterlockedExchange(radianceCache[at],(tag<<18u)|(rgb.b<<12u)|(rgb.g<<6u)|rgb.r,unused);
-            InterlockedExchange(radianceCache[at+uint2(1,0)],(now<<14u)|tag,unused);
-        }
-        return rebuilt;
+        writeMode = 2u;
+        writeKey = key;
     }
 #endif
     // Short-lived off-screen lighting includes visibility of the sun and brightest
     // local light. Keep it separate from the long-lived screen-derived irradiance.
-    if (!hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
+    if (!writeMode && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
         hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3)
     {
         const LightIterator grid = BeginLights(hitPos);
@@ -2892,12 +2885,28 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             float3 cached;
             if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
                 return cached * max(hit.albedo, 0.12);
-            const float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection);
-            StoreRadiance(key, rebuilt / max(hit.albedo, 0.12));
-            return rebuilt;
+            writeMode = 1u;
+            writeKey = key;
         }
     }
-    return lerp(RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection), cachedLight, cacheBlend);
+    // Share the expensive off-screen traversal across all miss paths.
+    float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection);
+    if (!writeMode) return lerp(rebuilt,cachedLight,cacheBlend);
+    float3 irradiance = rebuilt / max(hit.albedo,0.12);
+    if (writeMode == 1u) StoreRadiance(writeKey,irradiance);
+#ifndef DXR_COMPACT_TRACE
+    else if (all(isfinite(irradiance)))
+    {
+        uint2 at = uint2((writeKey & 1023u)*2u,1024u+((writeKey >> 10u) & 255u));
+        uint tag = writeKey >> 18u;
+        uint now = frame % 262143u + 1u;
+        uint3 rgb = uint3(round(saturate(PackCacheHdr(irradiance*0.25))*63.0));
+        uint unused;
+        InterlockedExchange(radianceCache[at],(tag<<18u)|(rgb.b<<12u)|(rgb.g<<6u)|rgb.r,unused);
+        InterlockedExchange(radianceCache[at+uint2(1,0)],(now<<14u)|tag,unused);
+    }
+#endif
+    return rebuilt;
 }
 
 // The shared scene colour can already contain the forward lens draw.
@@ -3520,7 +3529,7 @@ void ResetTiles(uint index : SV_GroupIndex)
             workList[LENS_START + index + j * 64u] = 0u;
 }
 
-// The second half of the list is indexed by screen tile, independent of compaction.
+// Age and SSR coverage follow the compact list, indexed by screen tile.
 uint AgeAddress(uint2 tile)
 {
     const uint2 grid = (renderSize + 7u) / 8u;
@@ -3579,12 +3588,13 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
     GroupMemoryBarrierWithGroupSync();
     const uint2 p = id.xy;
     const bool inside = all(p < renderSize);
+    uint tileFlags = 0u, coverageBit = 0u;
     if (inside)
     {
         // The previous guide is still intact until Trace. A moving reflected object
         // invalidates the entire tile even when its receiver stayed still.
         if ((flags & FlagHistoryValid) && ((flags & FlagAdaptive) || budgetPressure > 0.0) && reflectionGuide[p].w < 0.0)
-            InterlockedOr(occupied, 2u);
+            tileFlags |= 2u;
         const float z = depthTex[p];
         const float4 s = gbufferSpecular[p];
         // Wet receivers can flip their normal. Keep both orientations conservatively.
@@ -3605,13 +3615,24 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
                     // missing guides and short contacts.
                     if (old.z < 1.5 || frac(abs(old.w)) < 0.26 || s.g > 0.75) mask |= 4u;
                 }
-                InterlockedOr(occupied,mask);
+                tileFlags |= mask;
             }
             else
             {
-                if (sharedMask) InterlockedOr(ssrBits[lane >> 5u],1u << (lane & 31u));
+                coverageBit = 1u << (lane & 31u);
                 CountEvent(1);
             }
+        }
+    }
+    uint waveFlags = WaveActiveBitOr(tileFlags);
+    if (WaveIsFirstLane() && waveFlags) InterlockedOr(occupied,waveFlags);
+    if (sharedMask)
+    {
+        uint2 bits = WaveActiveBitOr(lane < 32u ? uint2(coverageBit,0) : uint2(0,coverageBit));
+        if (WaveIsFirstLane())
+        {
+            if (bits.x) InterlockedOr(ssrBits[0],bits.x);
+            if (bits.y) InterlockedOr(ssrBits[1],bits.y);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -6097,8 +6118,8 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     float3 light;
     float confidence;
     if (!ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence) || confidence < 0.8) return;
-    // The local path replaces part of the probe estimate. Clamp the
-    // contribution before adding it to the reservoir's proposal energy.
+    // Add only local detail above the probe estimate. Clamp it before
+    // adding it to the reservoir's proposal energy.
     float3 local = LimitRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
     float3 estimate = CachedBounce(path.position,path.normal)*saturate(hit.albedo);
     float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
@@ -6144,7 +6165,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
             uint count = min(tag >> 24u, j == 0 ? 4u : 1u);
             uint age = (tag >> 20u) & 15u;
             if (!count || age >= 4u) continue;
-            GiPath candidate;
+            GiPath candidate = (GiPath)0;
             candidate.position = asfloat(uint3(oldGiReservoirs[a], oldGiReservoirs[a + int2(1,0)],
                 oldGiReservoirs[a + int2(2,0)]));
             uint data = oldGiReservoirs[a + int2(2,1)];
