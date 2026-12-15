@@ -744,6 +744,7 @@ private:
         };
         DrawCapture::AddObserver(&CaptureDirectionalLight);
         RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;
+        RenderSkip::pSkipIndependentPasses = []() -> bool { return PostFxResources.SkipReflectionCaptures(); };
         RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
         {
             auto& R = PostFxResources;

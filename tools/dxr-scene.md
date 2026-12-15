@@ -103,7 +103,7 @@ Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**
 | 4 | Spatial filter | Compare noisy glossy and diffuse light and fog across object silhouettes. Stable opaque surfaces retain temporal accumulation |
 | 8 | Adaptive secondary rays | Trace every eligible pixel in 21–23. In 22 allow up to three continuations regardless of movement, distance or budget. Low throughput can still end a path early |
 | 16 | Missing geometry repair | Compare unfilled gaps against mode 16 |
-| 32 | SSR, SSGI, contact and cloud skips | In 23 and independent 21/22 keep these game passes running, including independent camera reflection captures |
+| 32 | SSR, SSGI, contact, cloud and RAGE shadow/reflection skips | In 23 and independent 21/22 keep these game passes running, including sun cascades, lamp shadow maps, water/env reflection maps and independent camera reflection captures |
 | 64 | AO skip | In 23 and independent 21/22 keep game AO running |
 | 256 | Stationary history | Restore the strict jitter test even below 0.1 pixel of physical motion |
 | 512 | Tile queues | Keep each secondary path on its original lane within the 16×8 group |

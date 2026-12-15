@@ -103,6 +103,9 @@ export namespace RenderSkip
     // draws were left out (Water Far Layer's composite); set once at init
     void (*pBeforeWaterUnlock)(bool leftOut) = nullptr;
     void (*pBeforeEnvironmentUnlock)(IDirect3DTexture9*, const float (*)[4]) = nullptr;
+    // Render thread: returns true when an independent DX12 camera owns the frame
+    // and RAGE's shadow cascades, lamp shadow maps and reflection maps are unused.
+    bool (*pSkipIndependentPasses)() = nullptr;
 }
 
 namespace RenderSkip
@@ -111,8 +114,8 @@ namespace RenderSkip
     constexpr float TurnCos = 0.99966f;     // 1.5 degrees
     constexpr float MoveSquared = 1.0f;     // metres
 
-    enum Kind : uint8_t { None, CascadeTarget, CascadeAtlas, WaterReflection, ReflectionMap, Kinds };
-    constexpr const char* KindNames[Kinds] = { "other", "cascades", "cascade atlas", "water reflection", "reflection map" };
+    enum Kind : uint8_t { None, CascadeTarget, CascadeAtlas, WaterReflection, ReflectionMap, LampShadow, Kinds };
+    constexpr const char* KindNames[Kinds] = { "other", "cascades", "cascade atlas", "water reflection", "reflection map", "lamp shadows" };
 
     // A pass drawn every other frame: the scene frame it was decided for, and where the camera was when it was drawn
     struct HalfRate
@@ -314,6 +317,8 @@ namespace RenderSkip
                 kind = WaterReflection;
             else if (!strcmp(name, "REFLECTION_MAP_COLOUR"))
                 kind = ReflectionMap;
+            else if (!strncmp(name, "SHADOW_MAP_COLOUR", 17))
+                kind = LampShadow;
         }
         return kind;
     }
@@ -396,7 +401,8 @@ namespace RenderSkip
 
     bool IntoAtlasReady()
     {
-        return bCascadesIntoAtlas && atlasTarget && atlasTarget->mD3DTexture && (bCascadesAtNight || !IsNight());
+        return bCascadesIntoAtlas && atlasTarget && atlasTarget->mD3DTexture && (bCascadesAtNight || !IsNight()) &&
+            !(pSkipIndependentPasses && pSkipIndependentPasses());
     }
 
     // The quarter of the atlas a cascade drawn into it takes: clears and scissor go by it explicitly, as a clear by the
@@ -564,6 +570,11 @@ namespace RenderSkip
     {
         bAtlasLeftOut = false;
         lastCascade = -1;
+        if (pSkipIndependentPasses && pSkipIndependentPasses())
+        {
+            bNightCascade = true;
+            return Drop::Draws;
+        }
         bCascadeAtNight = IsNight();
         bNightCascade = !bCascadesAtNight && bCascadeAtNight;
         if (bNightCascade)
@@ -763,10 +774,15 @@ namespace RenderSkip
             return leftOut ? Drop::Everything : Drop::Nothing;
         }
         case WaterReflection:
-            if (bWaterReflectionWhenSeen && WaterUnseen())
+            if ((pSkipIndependentPasses && pSkipIndependentPasses()) || (bWaterReflectionWhenSeen && WaterUnseen()))
                 return Drop::Everything;
             [[fallthrough]];
-        case ReflectionMap: return bReflectionsHalfRate && SkipThisFrame(kind) ? Drop::Everything : Drop::Nothing;
+        case ReflectionMap:
+            if (pSkipIndependentPasses && pSkipIndependentPasses())
+                return Drop::Everything;
+            return bReflectionsHalfRate && SkipThisFrame(kind) ? Drop::Everything : Drop::Nothing;
+        case LampShadow:
+            return (pSkipIndependentPasses && pSkipIndependentPasses()) ? Drop::Draws : Drop::Nothing;
         default: return Drop::Nothing;
         }
     }
