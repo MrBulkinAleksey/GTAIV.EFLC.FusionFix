@@ -171,7 +171,7 @@ During warmup the game collects the helper response before it queues the depende
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch or 524287 for all nineteen. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch or 4194303 for all twenty-two. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
@@ -194,6 +194,11 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 65536 | Shared half-resolution lighting samples | Resolve, total and p95 with surface lighting active |
 | 131072 | Selective reflection borders and shared decoded normals | Filter on glossy cars and wet asphalt |
 | 262144 | Shared temporal samples and skipping unused neighbourhood statistics | Temporal on moving vehicles and after camera cuts |
+| 524288 | Indexed matching of reordered instances and previous transforms | Scene CPU, game DXR.Publish scope and RayTracing transfer counts |
+| 1048576 | Reuse of static visibility columns | Static visibility rebuilds and hits with bit 1 clear |
+| 2097152 | Packed attribute uploads and combined vertex read states | Pose staging ranges, transitions avoided, GPU uploads and BLAS time |
+
+Compare 0 and 3670016 after startup on a busy street. Pass repeated vehicle models and animated pedestrians, turn the camera to reorder objects and cross several intersections. Check glass and moving headlight reflections. Static visibility is rebuilt on full scene packets or a change of grid origin. Moving bounds are applied every frame. With RayTracingSceneLog enabled, compare successful remaps against attempts in the game log. Pose staging counts represent unused upload ranges removed. GPU copies of the normals still occur. Each mesh adopts the selected read state on its next pose update.
 
 Compare 0 and 458752 at the same render resolution. Check bright window edges, water boundaries, checkerboard motion on the hood and the right and bottom edges at resolutions that are not multiples of eight. Look for seams every eight pixels. Include a mostly empty sky view to measure tile loading overhead. Both paths use one composite write per pixel and skip diffuse outlier statistics when neither GI nor emissive lighting needs them. These switches compare the sampling paths within the same shaders, so shared memory reservations remain in both modes.
 

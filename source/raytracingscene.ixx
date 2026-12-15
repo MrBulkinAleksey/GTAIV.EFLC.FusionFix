@@ -512,7 +512,7 @@ namespace
         std::vector<SignBinding> signs;
         std::array<uintptr_t, Protocol::MaxEmissiveDraws> signTextures{};
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
-        uint64_t fastPackets = 0, fullPackets = 0;
+        uint64_t fastPackets = 0, fullPackets = 0, remapAttempts = 0, remapSuccesses = 0;
         std::unordered_set<uint64_t> resident;
         std::array<TextureTier, Protocol::TextureTierCount> textures;
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
@@ -5779,6 +5779,7 @@ namespace
             [](const Instance& a, const Instance& b) { return a.owner == b.owner && a.part == b.part && a.mesh == b.mesh; });
         if (!sameOrder)
         {
+            ++link.remapAttempts;
             if (indexed)
             {
                 link.motionIndex.Reset(old.instances.size());
@@ -5829,7 +5830,11 @@ namespace
             bytes += sizeof(Protocol::Geometry) + a.palette->size() * sizeof(SkinMatrix);
             if (bytes > Protocol::GeometryCapacity) return false;
         }
-        if (!sameOrder) link.dynamicSlots.swap(remapped);
+        if (!sameOrder)
+        {
+            link.dynamicSlots.swap(remapped);
+            ++link.remapSuccesses;
+        }
         auto* dst = shared.GeometryData;
         for (size_t i = 0; i < next.instances.size(); ++i)
         {
@@ -5970,8 +5975,9 @@ namespace
         if (sweepCaches)
         {
             if (debugSceneLog)
-                FusionLog::Write("RayTracing", "Transfers", "motion-only %llu, full %llu\n", link.fastPackets, link.fullPackets);
-            link.fastPackets = link.fullPackets = 0;
+                FusionLog::Write("RayTracing", "Transfers", "motion-only %llu, full %llu, remapped %llu/%llu\n",
+                    link.fastPackets, link.fullPackets, link.remapSuccesses, link.remapAttempts);
+            link.fastPackets = link.fullPackets = link.remapAttempts = link.remapSuccesses = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
         }
         if (!link.moreToSend && std::ranges::any_of(link.textures, TextureChanged))
@@ -6283,7 +6289,7 @@ namespace
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
-                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2097151u;
+                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 4194303u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);

@@ -410,6 +410,7 @@ namespace DxrScene
             uint32_t indices = 0;
             std::vector<EmitterTriangle> emitters;
             ComPtr<ID3D12Resource> vertexBuffer;
+            D3D12_RESOURCE_STATES vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             ComPtr<ID3D12Resource> indexBuffer;
             uint64_t updateScratchBytes = 0;
         };
@@ -957,7 +958,7 @@ namespace DxrScene
             }
         }
 
-        void Skin(ID3D12Resource* input, ID3D12Resource* output, D3D12_GPU_VIRTUAL_ADDRESS palette,
+        D3D12_RESOURCE_STATES Skin(ID3D12Resource* input, ID3D12Resource* output, D3D12_GPU_VIRTUAL_ADDRESS palette,
             uint32_t vertices, uint32_t indices, uint32_t bones, D3D12_RESOURCE_STATES before)
         {
             EnsureGeometryPipelines();
@@ -974,7 +975,13 @@ namespace DxrScene
             Barrier(output);
             list->SetPipelineState(skinFaces.Get());
             list->Dispatch((indices / 3 + 63) / 64, 1, 1);
-            Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            // The acceleration structure reads positions and the attribute
+            // copy reads face normals from the same buffer. Both are reads.
+            auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (!(shared->Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::PoseCopies))
+                state |= D3D12_RESOURCE_STATE_COPY_SOURCE;
+            Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, state);
+            return state;
         }
 
         static float halfValue(uint32_t bits)
@@ -1214,13 +1221,14 @@ namespace DxrScene
             else std::memcpy(dst, data, vertexBytes + indexBytes);
             upload->Unmap(0, nullptr);
             ComPtr<ID3D12Resource> persistentVb, persistentIb;
+            auto vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             if (dynamic)
             {
                 persistentVb = Buffer(posedBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 persistentIb = Buffer(bindBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), 0, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,
+                vertexState = Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,
                     mesh.Vertices, mesh.Indices, (mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
                 inputs->IndexBuffer = persistentIb->GetGPUVirtualAddress();
@@ -1284,6 +1292,7 @@ namespace DxrScene
             entry.vertices = mesh.Vertices;
             entry.indices = mesh.Indices;
             entry.vertexBuffer = std::move(persistentVb);
+            entry.vertexState = vertexState;
             entry.indexBuffer = std::move(persistentIb);
             entry.updateScratchBytes = (std::max)(sizes.UpdateScratchDataSizeInBytes, UINT64(256));
             bottoms.emplace(mesh.Id, std::move(entry));
@@ -1298,8 +1307,8 @@ namespace DxrScene
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
             std::memcpy(dynMapped + dynUploadCursor, palette, bones * 48);
-            Skin(bottom.indexBuffer.Get(), bottom.vertexBuffer.Get(), dynamicUpload->GetGPUVirtualAddress() + dynUploadCursor,
-                bottom.vertices, bottom.indices, deform ? 0u : bones, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            bottom.vertexState = Skin(bottom.indexBuffer.Get(), bottom.vertexBuffer.Get(), dynamicUpload->GetGPUVirtualAddress() + dynUploadCursor,
+                bottom.vertices, bottom.indices, deform ? 0u : bones, bottom.vertexState);
             dynUploadCursor += bones * 48;
 
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
@@ -1349,6 +1358,7 @@ namespace DxrScene
 
         std::map<uint32_t, uint32_t> holes;
         uint64_t attributeUploads = 0, peakBytes = 0, sampleStart = 0;
+        uint64_t skippedStaging = 0, skippedTransitions = 0;
         uint32_t evictions = 0, repacks = 0;
         uint64_t buildTicks = 0, maxBuildTicks = 0;
         uint32_t buildCount = 0;
@@ -1423,46 +1433,66 @@ namespace DxrScene
                 }
             }
 
+            // GPU-skinned normals never pass through mapped memory. Reserve
+            // upload space only for static normals and newly supplied UV data.
+            const bool packed = !(shared->Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::PoseCopies);
             uint64_t bytes = 0;
-            for (auto* mesh : added) bytes += mesh->Words() * 4ull;
-            if (!repack)
-                for (auto* mesh : updated) bytes += mesh->normals.size() * 4ull;
-            attributeUploads += bytes;
-            // Large streaming bursts use transient upload space. Keep a small reusable buffer for poses.
-            if (!normalPatchUpload || bytes > normalPatchCapacity)
+            for (const auto* mesh : added)
             {
-                normalPatchCapacity = (bytes + 65535) & ~uint64_t(65535);
-                normalPatchUpload = Buffer(normalPatchCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                if (!packed || !mesh->dynamic) bytes += mesh->normals.size() * 4ull;
+                bytes += mesh->uvs.size() * 4ull;
             }
+            // Only dynamic meshes can receive a pose update.
+            if (!packed && !repack)
+                for (const auto* mesh : updated) bytes += mesh->normals.size() * 4ull;
+            attributeUploads += bytes;
             void* mapped = nullptr;
-            const D3D12_RANGE noRead{ 0, 0 };
-            Check(normalPatchUpload->Map(0, &noRead, &mapped), "could not map scene attributes");
+            if (bytes)
+            {
+                if (!normalPatchUpload || bytes > normalPatchCapacity)
+                {
+                    normalPatchCapacity = (bytes + 65535) & ~uint64_t(65535);
+                    normalPatchUpload = Buffer(normalPatchCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                }
+                const D3D12_RANGE noRead{ 0, 0 };
+                Check(normalPatchUpload->Map(0, &noRead, &mapped), "could not map scene attributes");
+            }
             Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             uint64_t cursor = 0;
             auto write = [&](const Bottom& mesh, bool full)
             {
-                auto dst = static_cast<uint8_t*>(mapped) + cursor;
                 const auto normalBytes = mesh.normals.size() * 4;
                 const auto uvBytes = full ? mesh.uvs.size() * 4 : 0;
                 const UINT64 offset = mesh.triangleOffset * 4ull;
                 if (mesh.dynamic)
                 {
                     auto* vb = mesh.vertexBuffer.Get();
-                    Transition(vb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    const bool readable = (mesh.vertexState & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
+                    if (!readable) Transition(vb, mesh.vertexState, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     list->CopyBufferRegion(normalBuffer.Get(), offset, vb, UINT64(mesh.vertices) * 12, normalBytes);
-                    Transition(vb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    if (!readable) Transition(vb, D3D12_RESOURCE_STATE_COPY_SOURCE, mesh.vertexState);
+                    else skippedTransitions += 2;
+                    if (!packed) cursor += normalBytes;
+                    else
+                    {
+                        attributeUploads += normalBytes;
+                        skippedStaging += normalBytes;
+                    }
                 }
-                else std::memcpy(dst, mesh.normals.data(), normalBytes);
-                if (uvBytes) std::memcpy(dst + normalBytes, mesh.uvs.data(), uvBytes);
-                const auto skip = mesh.dynamic ? normalBytes : 0;
-                if (normalBytes + uvBytes > skip)
-                    list->CopyBufferRegion(normalBuffer.Get(), offset + skip, normalPatchUpload.Get(), cursor + skip, normalBytes + uvBytes - skip);
-                cursor += normalBytes + uvBytes;
+                const auto cpuNormals = mesh.dynamic ? 0 : normalBytes;
+                const auto upload = cpuNormals + uvBytes;
+                if (!upload) return;
+                auto* dst = static_cast<uint8_t*>(mapped) + cursor;
+                if (cpuNormals) std::memcpy(dst, mesh.normals.data(), cpuNormals);
+                if (uvBytes) std::memcpy(dst + cpuNormals, mesh.uvs.data(), uvBytes);
+                list->CopyBufferRegion(normalBuffer.Get(), offset + (mesh.dynamic ? normalBytes : 0),
+                    normalPatchUpload.Get(), cursor, upload);
+                cursor += upload;
             };
             for (auto* mesh : added) write(*mesh, true);
             if (!repack)
                 for (auto* mesh : updated) write(*mesh, false);
-            normalPatchUpload->Unmap(0, nullptr);
+            if (mapped) normalPatchUpload->Unmap(0, nullptr);
             if (normalPatchCapacity > (8u << 20))
             {
                 staging.push_back(std::move(normalPatchUpload));
@@ -1517,6 +1547,10 @@ namespace DxrScene
             if (updatedPoses || reusedPoses)
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
             updatedPoses = reusedPoses = 0;
+            if (skippedStaging || skippedTransitions)
+                log("DXR pose copies: %.2f MiB staging ranges omitted, %llu transitions avoided",
+                    skippedStaging/mib, skippedTransitions);
+            skippedStaging = skippedTransitions = 0;
             if (gpuSamples)
                 log("DXR scene GPU over %u packets: uploads and BLAS %.3f ms, TLAS %.3f ms", gpuSamples,
                     1000.0 * blasTicks / gpuHz / gpuSamples, 1000.0 * tlasTicks / gpuHz / gpuSamples);
