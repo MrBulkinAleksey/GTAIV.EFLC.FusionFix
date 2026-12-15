@@ -48,6 +48,7 @@ import nightshadows;
 import renderskip;
 import coronas;
 import vtablepatch;
+import gpugrass;
 
 namespace
 {
@@ -4428,8 +4429,9 @@ namespace
         staticCandidates.clear();
         static std::array<Model, ModelCount> models{};
         std::bitset<ModelCount> seenModels;
+        const bool independentView = radius > 250.0f;
         const float nonBuildingRadius = (std::min)(radius, 100.0f);
-        const float decalRadius = (std::min)(radius, 50.0f);
+        const float decalRadius = (std::min)(radius, independentView ? 120.0f : 50.0f);
         // Collection is centred on the player and cached while the camera can move around them.
         const float storefrontRadius = (std::min)(radius, Protocol::StorefrontRange + 20.0f);
         const float radiusSquared = radius * radius;
@@ -4655,7 +4657,10 @@ namespace
         {
             const auto modelIndex = candidate.model;
             const bool allowSkinned = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
-            auto selection = allowSkinned ? DrawableMeshes::World : DrawableMeshes::WorldAndStorefronts;
+            const bool closeObject = (candidate.flags & Protocol::InstanceFlags::Object) != 0 &&
+                candidate.distanceSquared <= 25.0f * 25.0f;
+            auto selection = allowSkinned ? DrawableMeshes::World :
+                closeObject ? DrawableMeshes::PedProp : DrawableMeshes::WorldAndStorefronts;
             if (!includeBuildings && (candidate.flags & Protocol::InstanceFlags::Building) != 0)
             {
                 // Road and terrain sections share the building pool. Only inspect the solid meshes of broad, shallow
@@ -5147,6 +5152,59 @@ namespace
             {
                 AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info,
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
+            }
+        }
+        if (independentView && snapshot->instances.size() < Protocol::MaxInstances)
+        {
+            static std::shared_ptr<const Mesh> grassMesh;
+            static uint64_t grassRefresh = 0;
+            static float grassOrigin[3]{};
+            const float gdx = centre[0] - grassOrigin[0], gdy = centre[1] - grassOrigin[1], gdz = centre[2] - grassOrigin[2];
+            if (!grassMesh || now - grassRefresh >= 1500 || gdx * gdx + gdy * gdy + gdz * gdz > 36.0f)
+            {
+                grassRefresh = now;
+                std::copy_n(centre, 3, grassOrigin);
+                std::array<GpuGrass::GrassTuft, 384> tufts{};
+                const uint32_t count = GpuGrass::SampleGrassTufts(centre, 24.0f, tufts.data(), static_cast<uint32_t>(tufts.size()));
+                if (count > 0)
+                {
+                    auto mesh = std::make_shared<Mesh>();
+                    mesh->id = ++nextMeshId;
+                    mesh->albedoRgb8 = 0x0046642Cu;
+                    mesh->materialFlags = Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Foliage;
+                    mesh->positions.reserve(size_t(count) * 6);
+                    mesh->indices.reserve(size_t(count) * 6);
+                    for (uint32_t ti = 0; ti < count; ++ti)
+                    {
+                        const auto& t = tufts[ti];
+                        const float ang = t.seed * 6.2831853f;
+                        const float c = std::cos(ang) * t.width * 0.5f;
+                        const float s = std::sin(ang) * t.width * 0.5f;
+                        const uint32_t base = static_cast<uint32_t>(mesh->positions.size());
+                        // Two crossed vertical grass blades per tuft.
+                        mesh->positions.push_back({ t.pos[0] - c, t.pos[1] - s, t.pos[2] });
+                        mesh->positions.push_back({ t.pos[0] + c, t.pos[1] + s, t.pos[2] });
+                        mesh->positions.push_back({ t.pos[0], t.pos[1], t.pos[2] + t.height });
+                        mesh->positions.push_back({ t.pos[0] + s, t.pos[1] - c, t.pos[2] });
+                        mesh->positions.push_back({ t.pos[0] - s, t.pos[1] + c, t.pos[2] });
+                        mesh->positions.push_back({ t.pos[0], t.pos[1], t.pos[2] + t.height });
+                        mesh->indices.push_back(base + 0); mesh->indices.push_back(base + 1); mesh->indices.push_back(base + 2);
+                        mesh->indices.push_back(base + 3); mesh->indices.push_back(base + 4); mesh->indices.push_back(base + 5);
+                    }
+                    grassMesh = std::move(mesh);
+                }
+                else
+                    grassMesh.reset();
+            }
+            if (grassMesh && !grassMesh->indices.empty())
+            {
+                auto& inst = snapshot->instances.emplace_back();
+                inst.mesh = grassMesh;
+                inst.flags = Protocol::InstanceFlags::Object;
+                inst.objectToWorld[0][0] = 1.0f;
+                inst.objectToWorld[1][1] = 1.0f;
+                inst.objectToWorld[2][2] = 1.0f;
+                stats.triangles += grassMesh->indices.size() / 3;
             }
         }
         // Keep only moving parts in the dynamic prefix. Consecutive materials

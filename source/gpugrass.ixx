@@ -178,6 +178,7 @@ namespace GpuGrass
     constexpr float kCullCell = 16.0f;
     struct Cell { float centre[3]; float radius; uint32_t first, count; };
     std::vector<Cell> cells;
+    std::mutex piecesMutex;
     uint32_t piecesVersion = ~0u;
     uint32_t piecesCoversVersion = ~0u;
     std::array<float, 256> tagShare{};
@@ -702,8 +703,11 @@ namespace GpuGrass
         std::unique_lock lock(mutex);
         if (busy && done)
         {
-            pieces.swap(build.pieces);
-            cells.swap(build.cells);
+            {
+                std::lock_guard piecesLock(piecesMutex);
+                pieces.swap(build.pieces);
+                cells.swap(build.cells);
+            }
             edgeField.swap(build.edgeField);
             edgeOrigin[0] = build.edgeOrigin[0];
             edgeOrigin[1] = build.edgeOrigin[1];
@@ -1637,6 +1641,62 @@ export namespace GpuGrass
     const char* Status()
     {
         return status;
+    }
+
+    struct GrassTuft
+    {
+        float pos[3];
+        float height;
+        float width;
+        float seed;
+    };
+
+    uint32_t SampleGrassTufts(const float* camera, float maxDist, GrassTuft* out, uint32_t maxCount)
+    {
+        if (!camera || !out || !maxCount) return 0;
+        std::unique_lock lock(piecesMutex, std::try_to_lock);
+        if (!lock.owns_lock() || pieces.empty() || cells.empty()) return 0;
+        const float maxDistSq = maxDist * maxDist;
+        uint32_t count = 0;
+        auto hash01 = [](uint32_t x) -> float {
+            x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+            return float(x & 0x00ffffffu) * (1.0f / 16777216.0f);
+        };
+        for (const auto& cell : cells)
+        {
+            const float cdx = cell.centre[0] - camera[0];
+            const float cdy = cell.centre[1] - camera[1];
+            const float cdz = cell.centre[2] - camera[2];
+            const float reach = maxDist + cell.radius;
+            if (cdx * cdx + cdy * cdy + cdz * cdz > reach * reach) continue;
+            const uint32_t end = (std::min)(cell.first + cell.count, uint32_t(pieces.size()));
+            for (uint32_t i = cell.first; i < end && count < maxCount; ++i)
+            {
+                const auto& p = pieces[i];
+                const float dx = p.centre[0] - camera[0];
+                const float dy = p.centre[1] - camera[1];
+                const float dz = p.centre[2] - camera[2];
+                if (dx * dx + dy * dy + dz * dz > maxDistSq) continue;
+                const uint32_t blades = (std::clamp)(int(p.share * 3.0f + 0.5f), 1, 3);
+                uint32_t h = uint32_t(p.seed * 65535.0f) ^ (i * 2654435761u);
+                for (uint32_t b = 0; b < blades && count < maxCount; ++b)
+                {
+                    float u = hash01(h + b * 3u + 1u);
+                    float v = hash01(h + b * 3u + 2u);
+                    if (u + v > 1.0f) { u = 1.0f - u; v = 1.0f - v; }
+                    auto& t = out[count++];
+                    t.pos[0] = p.corner[0] + u * p.edge1[0] + v * p.edge2[0];
+                    t.pos[1] = p.corner[1] + u * p.edge1[1] + v * p.edge2[1];
+                    t.pos[2] = p.corner[2] + u * p.edge1[2] + v * p.edge2[2];
+                    const float hScale = 0.7f + 0.6f * hash01(h + b * 3u + 3u);
+                    t.height = (0.18f + 0.24f * p.look.kinds[3]) * hScale;
+                    t.width = 0.14f + 0.08f * hash01(h + b * 3u + 4u);
+                    t.seed = hash01(h + b * 3u + 5u);
+                }
+            }
+            if (count >= maxCount) break;
+        }
+        return count;
     }
 }
 
