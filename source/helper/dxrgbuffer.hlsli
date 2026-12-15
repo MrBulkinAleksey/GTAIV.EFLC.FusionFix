@@ -15,6 +15,9 @@ RWTexture2D<float4> rasterHistoryA : register(u38);
 RWTexture2D<float4> rasterHistoryB : register(u39);
 RWTexture2D<float> rasterDepth : register(u40);
 RWTexture2D<float2> rasterMotion : register(u41);
+RWTexture2D<float4> rasterDiffuseAlbedo : register(u44);
+RWTexture2D<float4> rasterSpecularAlbedo : register(u45);
+RWTexture2D<float4> rasterNormalRoughness : register(u46);
 
 uint RasterHalf(float2 v)
 {
@@ -251,6 +254,22 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         rasterMotion[p] = all(isfinite(gameMotion)) ? clamp(gameMotion,-1.0,1.0) : 0.0;
     }
     rasterSurfaces[p.y*renderSize.x+p.x] = s;
+    if (giMode & 262144u)
+    {
+        if (solid || water)
+        {
+            float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
+            rasterDiffuseAlbedo[p] = float4(saturate(hit.albedo)*(1.0-hit.metallic),1.0);
+            rasterSpecularAlbedo[p] = float4(f0,1.0);
+            rasterNormalRoughness[p] = float4(hit.worldNormal,hit.roughness);
+        }
+        else
+        {
+            rasterDiffuseAlbedo[p] = 0.0;
+            rasterSpecularAlbedo[p] = 0.0;
+            rasterNormalRoughness[p] = 0.0;
+        }
+    }
 }
 
 HitInfo RasterMaterial(RasterSurface s)

@@ -7,6 +7,8 @@ struct RasterState
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter, filterWide;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
+    ComPtr<ID3D12Resource> diffuseAlbedo, specularAlbedo, normalRoughness;
+    bool exportGuides = false;
     ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs;
     ComPtr<ID3D12PipelineState> intersectBounce, resolveBounce, shadeBounce;
     ComPtr<ID3D12PipelineState> singleBounce, classifyBounce, diffuseBounce, glossyBounce;
@@ -283,6 +285,12 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         {
             CreateRasterTargets();
             log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*72/1048576.0);
+        }
+        if (r.exportGuides && !r.diffuseAlbedo)
+        {
+            r.diffuseAlbedo = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+            r.specularAlbedo = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+            r.normalRoughness = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
         }
         if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache) &&
             !r.worldCache && !r.worldFailed)

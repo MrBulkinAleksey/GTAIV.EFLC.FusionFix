@@ -250,6 +250,10 @@ namespace DxrReflections
         bool CanReduceRaster() const { return raster.canReduce; }
         ID3D12Resource* RasterDepth() const { return raster.deviceDepth.Get(); }
         ID3D12Resource* RasterMotion() const { return raster.motion.Get(); }
+        void SetExportGuides(bool enable) { raster.exportGuides = enable; }
+        ID3D12Resource* RasterDiffuseAlbedo() const { return raster.diffuseAlbedo.Get(); }
+        ID3D12Resource* RasterSpecularAlbedo() const { return raster.specularAlbedo.Get(); }
+        ID3D12Resource* RasterNormalRoughness() const { return raster.normalRoughness.Get(); }
         bool Failed() const { return failed; }
         bool PipelinesPending() const { return pipelinesPending && !failed; }
 
@@ -1130,6 +1134,8 @@ namespace DxrReflections
                         if ((cb.giMode & 8u) && raster.filterWide) cb.giMode |= 131072u;
                     }
                     if (rasterPrimary && raster.count > 0) cb.giMode |= 65536u;
+                    if (raster.exportGuides && raster.diffuseAlbedo && raster.specularAlbedo && raster.normalRoughness)
+                        cb.giMode |= 262144u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
                     if (cameraRays && singleStep && !(cb.giMode & 256u))
@@ -1694,7 +1700,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 22;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 44;
+        static constexpr UINT UavCount = 47;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -2538,6 +2544,9 @@ namespace DxrReflections
             makeTexUav(UavBase + 41, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
             makeTexUav(UavBase + 38, raster.history[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 39, raster.history[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 44, raster.diffuseAlbedo.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 45, raster.specularAlbedo.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 46, raster.normalRoughness.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

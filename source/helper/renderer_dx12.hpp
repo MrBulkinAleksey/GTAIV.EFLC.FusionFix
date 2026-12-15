@@ -49,6 +49,7 @@ namespace RenderScene::DX12
 
     public:
         void SetAdapter(UINT vendor, UINT id, bool radv) { pass.SetAdapter(vendor,id,radv); }
+        void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
         bool Ready() const { return Frame() && scene->HasTop(); }
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }
         const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }
@@ -137,6 +138,9 @@ namespace RenderScene::DX12
             {
                 result.depth = pass.RasterDepth();
                 result.motion = pass.RasterMotion();
+                result.diffuseAlbedo = pass.RasterDiffuseAlbedo();
+                result.specularAlbedo = pass.RasterSpecularAlbedo();
+                result.normalRoughness = pass.RasterNormalRoughness();
             }
             return result;
         }
