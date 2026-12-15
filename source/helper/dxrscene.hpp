@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <climits>
 #include <map>
@@ -756,7 +757,79 @@ namespace DxrScene
         bool pressure = false;
         using TransformKey = std::pair<uint64_t, uint32_t>;
         std::vector<Protocol::Instance> lastTransforms;
-        InstanceIndex transformIndex, meshIndex;
+        InstanceIndex transformIndex, meshIndex, orderIndex;
+        // Publication order follows distance and budget. Keep a separate
+        // physical order for TLAS descriptors and the metadata they index.
+        struct SlotKey
+        {
+            uint64_t id;
+            uint32_t owner, location;
+            bool operator==(const SlotKey&) const = default;
+            size_t Hash() const { return InstanceIndex::Hash(id,owner,location); }
+        };
+        std::vector<SlotKey> slotKeys;
+        std::vector<uint32_t> slotOrder, pendingSlots;
+        std::vector<uint8_t> assigned;
+        std::vector<Protocol::Instance> staticPacket;
+        uint64_t matchedSlots = 0, examinedSlots = 0;
+        uint32_t staticReuses = 0, staticStorefronts = 0, staticEmissives = 0;
+
+        void OrderRange(uint32_t begin, uint32_t end, uint32_t oldBegin, uint32_t oldEnd, bool fixed)
+        {
+            if (begin == end) return;
+            auto key = [&](uint32_t i)
+            {
+                const auto& item = shared->Instances[i];
+                uint32_t location = 0;
+                if (fixed)
+                    for (auto& row : item.Transform)
+                        location = location * 16777619u ^ std::bit_cast<uint32_t>(row[3]);
+                return SlotKey{item.Id,item.Owner,location};
+            };
+            // Only unmatched entries need hashing. A full packet can change
+            // an arbitrary material without moving the underlying object.
+            pendingSlots.clear();
+            std::fill(assigned.begin()+begin, assigned.begin()+end, uint8_t{0});
+            for (auto slot = begin; slot < end; ++slot)
+            {
+                const auto input = slotOrder[slot];
+                if (slot >= oldBegin && slot < oldEnd && input >= begin && input < end &&
+                    slotKeys[slot] == key(input))
+                    assigned[input] = 1;
+                else
+                    pendingSlots.push_back(slot);
+            }
+            examinedSlots += end-begin;
+            matchedSlots += end-begin-pendingSlots.size();
+            if (pendingSlots.empty()) return;
+            orderIndex.Reset(pendingSlots.size());
+            for (size_t j = pendingSlots.size(); j-- > 0;)
+            {
+                const auto slot = pendingSlots[j];
+                if (slot >= oldBegin && slot < oldEnd) orderIndex.Insert(slotKeys[slot].Hash(),j);
+                slotOrder[slot] = UINT32_MAX;
+            }
+            for (auto i = begin; i < end; ++i)
+            {
+                if (assigned[i]) continue;
+                const auto identity = key(i);
+                auto j = orderIndex.Find(identity.Hash(),true,[&](size_t k)
+                    { return slotKeys[pendingSlots[k]] == identity; });
+                if (j == InstanceIndex::Missing) continue;
+                slotOrder[pendingSlots[j]] = i;
+                assigned[i] = 1;
+                ++matchedSlots;
+            }
+            auto free = begin;
+            for (auto slot : pendingSlots)
+            {
+                if (slotOrder[slot] != UINT32_MAX) continue;
+                while (free < end && assigned[free]) ++free;
+                if (free == end) throw std::runtime_error("invalid DXR instance permutation");
+                slotOrder[slot] = free;
+                slotKeys[slot] = key(free++);
+            }
+        }
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
         uint32_t lastMotionFrame = 0;
@@ -1620,6 +1693,9 @@ namespace DxrScene
             log("DXR subset reuse: %u prefix packets, %u TLAS builds avoided, main instances %u/%u",
                 reusedIndices, reusedStructures, worldCount ? worldCount : placedInstances, placedInstances);
             reusedIndices = reusedStructures = 0;
+            log("DXR scene slots: %llu/%llu retained, %u full packets reused static tail",
+                matchedSlots, examinedSlots, staticReuses);
+            matchedSlots = examinedSlots = staticReuses = 0;
             if (visibilityBuilds || visibilityHits)
                 log("DXR static visibility: %u rebuilds, %u reused grids", visibilityBuilds, visibilityHits);
             visibilityBuilds = visibilityHits = 0;
@@ -1656,6 +1732,10 @@ namespace DxrScene
             blockRevision.fill(0);
             subsetRevision = uploadedSubsetRevision = 0;
             previousDescs.clear();
+            slotOrder.clear();
+            slotKeys.clear();
+            staticPacket.clear();
+            previousDynamicCount = 0;
             staticGridValid = false;
             signs.clear();
             emitterInputs.clear();
@@ -1735,7 +1815,8 @@ namespace DxrScene
 
         uint32_t Build(bool warmingUp)
         {
-            if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
+            if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances ||
+                shared->DynamicCount > shared->InstanceCount)
                 throw std::runtime_error("invalid scene payload size");
             // Avoid compiling the optional gather pipeline on the recording
             // thread while the driver is still creating the initial DXR PSOs.
@@ -1966,12 +2047,47 @@ namespace DxrScene
                 previousDescs.size() == placedInstances && !residentMeta.empty();
             const bool motion = shared->MotionOnly && !(hardwareOpacity && shared->TextureBytes) && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
                 comparable && previousDynamicCount == shared->DynamicCount;
-            previousDynamicCount = shared->DynamicCount;
+            const auto dynamic = shared->DynamicCount;
+            const auto total = shared->InstanceCount;
+            const auto* fixed = shared->Instances + dynamic;
+            const bool ordered = !(shared->Frame.Fx.Paint.DisabledQuality & 262144u);
+            bool reuseStatic = motion;
+            if (!motion)
+            {
+                const auto oldSize = uint32_t(slotOrder.size());
+                reuseStatic = ordered && comparable && oldSize == total && previousDynamicCount == dynamic &&
+                    !newBottoms && !shared->TextureBytes && !evicted && total > dynamic &&
+                    !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
+                    staticPacket.size() == total-dynamic &&
+                    std::memcmp(staticPacket.data(),fixed,staticPacket.size()*sizeof(*fixed)) == 0 &&
+                    std::all_of(shared->Instances,shared->Instances+dynamic,
+                        [&](const auto& inst) { return bottoms.contains(inst.Id); });
+                if (ordered)
+                {
+                    slotOrder.resize(total);
+                    slotKeys.resize(total);
+                    assigned.resize(total);
+                    OrderRange(0,dynamic,0,(std::min)(previousDynamicCount,oldSize),false);
+                    if (reuseStatic) ++staticReuses;
+                    else
+                    {
+                        OrderRange(dynamic,total,previousDynamicCount,oldSize,true);
+                        staticPacket.assign(fixed,fixed+(total-dynamic));
+                    }
+                }
+                else
+                {
+                    slotOrder.clear();
+                    slotKeys.clear();
+                    staticPacket.clear();
+                }
+            }
+            previousDynamicCount = dynamic;
             ++revision;
             queryBoxes[1].clear();
             size_t staticBoxes = 0, signCount = 0;
             bool emittersChanged = (disabled & Protocol::PerfDisable::EmitterGeometry) != 0;
-            if (!motion)
+            if (!reuseStatic)
             {
                 if (disabled & Protocol::PerfDisable::StableVisibility) staticGridValid = false;
                 glassBounds.clear();
@@ -2014,9 +2130,12 @@ namespace DxrScene
             uint32_t placed = 0;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
-            const auto writeCount = motion ? shared->DynamicCount : shared->InstanceCount;
-            for (uint32_t i = 0; i < writeCount; ++i)
+            if (!reuseStatic) staticStorefronts = staticEmissives = 0;
+            else movingGlass = false;
+            const auto writeCount = reuseStatic ? dynamic : total;
+            for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
             {
+                const uint32_t i = slotOrder.empty() ? slotNumber : slotOrder[slotNumber];
                 const auto& instance = shared->Instances[i];
                 const auto found = bottoms.find(instance.Id);
                 if (found == bottoms.end())
@@ -2028,6 +2147,11 @@ namespace DxrScene
                 const bool emissive = (instance.Flags & Protocol::InstanceFlags::Emissive) != 0;
                 const bool emissiveOnly = (instance.Flags & Protocol::InstanceFlags::EmissiveOnly) != 0;
                 emissives += emissive;
+                if (i >= dynamic)
+                {
+                    staticStorefronts += storefront;
+                    staticEmissives += emissive;
+                }
                 desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
                     (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
                 storefronts += storefront;
@@ -2249,19 +2373,19 @@ namespace DxrScene
                 }
                 ++placed;
             }
-            if (!motion)
+            if (!reuseStatic)
             {
                 signs.resize(signCount);
                 RefreshEmitters(emittersChanged);
             }
-            if (!motion && staticBoxes < queryBoxes[0].size())
+            if (!reuseStatic && staticBoxes < queryBoxes[0].size())
             {
                 queryBoxes[0].resize(staticBoxes);
                 staticGridValid = false;
             }
             lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
             lastMotionFrame = shared->Frame.FrameIndex;
-            const uint32_t count = motion ? placedInstances : placed;
+            const uint32_t count = reuseStatic ? placedInstances : placed;
             // Some requested BLAS may not be resident on a full packet.
             if (comparable)
                 for (uint32_t i = count; i < placedInstances; ++i)
@@ -2285,7 +2409,7 @@ namespace DxrScene
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
                 auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
-                UploadDescriptors(descs, count, shared->DynamicCount, motion,
+                UploadDescriptors(descs, count, shared->DynamicCount, reuseStatic,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
                 // GPU lists store block offsets. A matching packet can use them
                 // with fresh transforms. CPU lists contain full descriptors.
@@ -2316,11 +2440,11 @@ namespace DxrScene
                 metaBytes += dirtyBytes;
                 metaCopies += rangeCount;
             }
-            if (motion)
+            if (reuseStatic)
             {
                 placed = placedInstances;
-                storefronts = placedStorefronts;
-                emissives = placedEmissive;
+                storefronts += staticStorefronts;
+                emissives += staticEmissives;
             }
             if (dirtyBytes)
             {
