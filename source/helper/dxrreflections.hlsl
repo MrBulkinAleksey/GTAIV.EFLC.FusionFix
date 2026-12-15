@@ -3482,7 +3482,18 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
             bool skip = false;
             if (sharedMask) skip = SharedSsrSkip(p);
             else skip = IsSsrSkipped(p);
-            if (!skip) InterlockedOr(occupied, 1u);
+            if (!skip)
+            {
+                uint mask = 1u;
+                if ((flags & FlagAdaptive) && (flags & FlagHistoryValid) && !(qualityFlags & 512u))
+                {
+                    float4 old = reflectionGuide[p];
+                    // Protect entire tiles around sharp surfaces, sky edges,
+                    // missing guides and short contacts.
+                    if (old.z < 1.5 || frac(abs(old.w)) < 0.26 || s.g > 0.75) mask |= 4u;
+                }
+                InterlockedOr(occupied,mask);
+            }
             else
             {
                 if (sharedMask) InterlockedOr(ssrBits[lane >> 5u],1u << (lane & 31u));
@@ -3495,8 +3506,11 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
     {
         const uint address = AgeAddress(group.xy);
         const uint old = (flags & FlagHistoryValid) ? workList[address] : 0u;
-        const uint age = (old >> 8u) == ((frame - 1u) & 0x00ffffffu) ? old & 255u : 0u;
-        workList[address] = (frame << 8u) | (occupied == 1u ? min(255u, age + 1u) : 0u);
+        const uint age = (old >> 8u) == ((frame - 1u) & 0x00ffffffu) ? old & 127u : 0u;
+        uint nextAge = (occupied & 3u) == 1u ? min(127u,age+1u) : 0u;
+        uint coarse = occupied == 1u && nextAge >= 6u && (flags & FlagAdaptive) &&
+            !(qualityFlags & 512u) ? 128u : 0u;
+        workList[address] = (frame << 8u) | nextAge | coarse;
     }
     if (occupied & 1u)
     {
@@ -3566,7 +3580,7 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     if (!vehicle && rough < 0.22) return false;
     if (vehicle) CountEvent(33);
     if ((flags & FlagTiles) && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
-        (workList[AgeAddress(pixel >> 3u)] & 255u) < 3u) return false;
+        (workList[AgeAddress(pixel >> 3u)] & 127u) < 3u) return false;
     const float3 travel = EyePosition() - environmentOrigin.xyz;
     if (dot(travel, travel) > 1.0) return false;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
@@ -3779,7 +3793,12 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Keep geometry for moving emitters, but skip colour history when
         // motion, gloss or a newly active tile already requires a fresh ray.
         bool needsVariance = rough >= 0.10 && speed <= 8.0;
-        if (flags & FlagTiles) needsVariance = needsVariance && (workList[AgeAddress(id.xy >> 3u)] & 255u) >= 3u;
+        uint tileRate = 0u;
+        if (flags & FlagTiles)
+        {
+            tileRate = workList[AgeAddress(id.xy >> 3u)] & 255u;
+            needsVariance = needsVariance && (tileRate & 127u) >= 3u;
+        }
         if ((flags & FlagHistoryValid) && prev.w > 0.01 && all(tap >= 0) && all(tap < int2(renderSize)))
         {
             const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
@@ -3830,6 +3849,15 @@ void GatherReflection(uint3 id, out ReflectionJob job)
                     ((important ? highRank : lowRank) + frame) % max(groupSize,1u);
                 if (eligible) skip = rank < budget ? 0 : (skip == 0 ? 2 : skip);
             }
+        }
+        // Leave the 4x4 lattice and a rotating refresh intact. Reject
+        // changes per pixel even on tiles classified as calm last frame.
+        if ((tileRate & 128u) && stable && !contact && variance < 0.075 && speed < 1.25 &&
+            viewDepth > 18.0 && rough > 0.34 && contribution < 0.28 && budgetPressure > 0.0 &&
+            any(id.xy & 3u) && skip != 4 && (uint(materialId[pixel]*255.0+0.5) & 7u) != 2u)
+        {
+            if (!skip) CountEvent(56);
+            skip = 4;
         }
         // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
         if (skip == 4 && ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u)) skip = 0;
