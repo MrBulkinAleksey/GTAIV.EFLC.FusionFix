@@ -955,7 +955,14 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     if (s.opacity < 0.0)
     {
         alpha *= saturate((limit-t)/max(0.01,s.radius));
-        blended += float4(s.color,1.0)*alpha;
+        float3 litColor = s.color;
+        if (parity >= 21u)
+        {
+            float phase = 0.65 + 0.35 * saturate(dot(ray.Direction, sunDirection));
+            float3 env = ambientColor * ambientScale + sunColor * sunIntensity * (0.45 * phase);
+            litColor *= clamp(env, 0.15, 3.0);
+        }
+        blended += float4(litColor,1.0)*alpha;
         transmission *= 1.0-alpha;
     }
     else glow += min(s.color, 6.0) * alpha;
