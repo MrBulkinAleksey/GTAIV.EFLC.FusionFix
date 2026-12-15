@@ -265,6 +265,18 @@ HitInfo RasterMaterial(RasterSurface s)
     return h;
 }
 
+// Universal PBR surface predicates for the independent DX12 camera pipeline.
+bool SurfaceIsStaticMatte(HitInfo h)
+{
+    return !h.dynamic && !h.ticker && !h.emissionChanged && !h.foliage &&
+        h.metallic <= 0.1 && h.roughness >= 0.5;
+}
+
+bool SurfaceSupportsHistoryReuse(HitInfo h)
+{
+    return !h.dynamic && !h.foliage && !h.ticker && h.roughness > 0.25;
+}
+
 // The primary hit comes from the G-buffer. Sample one continuation per
 // vertex, alternating glossy and cosine lobes with probability compensation.
 bool RasterRepresentative(uint2 p)
@@ -323,9 +335,8 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
 {
     float3 light;
     if (ShadeTicker(h,at,view,light)) return light;
-    bool canReuse = (giMode & 1024u) && !more && !glossy && !h.dynamic &&
-        !h.ticker && !h.emissionChanged && !h.foliage &&
-        h.metallic <= 0.1 && h.roughness >= 0.5 && dot(h.worldNormal,view) >= 0.25;
+    bool canReuse = (giMode & 1024u) && !more && !glossy &&
+        SurfaceIsStaticMatte(h) && dot(h.worldNormal,view) >= 0.25;
     uint key = 0u, tag = 0u, current = 0u;
     float3 sky = 0.0, diffuseWeight = 0.0;
     [branch] if (canReuse)
@@ -657,7 +668,7 @@ uint PrepareBounce(uint2 p)
         return 0u;
     }
     HitInfo hit = RasterMaterial(s);
-    bool roughStatic = !hit.dynamic && !hit.foliage && !hit.ticker && hit.roughness > 0.25;
+    bool roughStatic = SurfaceSupportsHistoryReuse(hit);
 
     // Rotate the expensive sample over a static 2x2 cell. Reproject only
     // opaque rough surfaces. Disocclusions and moving edges trace immediately.
@@ -720,7 +731,7 @@ void FinishRasterBounce(uint2 p, uint steps, bool split)
     if (reuse)
     {
         ClearBounceCell(p);
-        reuse = !hit.dynamic && !hit.foliage && !hit.ticker && hit.roughness > 0.25;
+        reuse = SurfaceSupportsHistoryReuse(hit);
         if (reuse)
         {
             float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);

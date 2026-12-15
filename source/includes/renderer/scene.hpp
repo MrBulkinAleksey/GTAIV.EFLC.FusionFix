@@ -133,6 +133,25 @@ namespace RenderScene
         constexpr uint32_t WindowPane = 1u << 9; // already sampled by the dedicated glass area lights
     }
 
+    // Game-agnostic material and geometry trait aliases over InstanceFlags so
+    // non-GTA producers and core DX12 passes can speak in universal PBR terms.
+    namespace MaterialTraits
+    {
+        constexpr uint32_t StaticArchitecture = InstanceFlags::Building;
+        constexpr uint32_t StaticProp = InstanceFlags::Object;
+        constexpr uint32_t DynamicRigid = InstanceFlags::Vehicle;
+        constexpr uint32_t DynamicSkinned = InstanceFlags::Ped;
+        constexpr uint32_t ThinTransmissive = InstanceFlags::Storefront;
+        constexpr uint32_t Emissive = InstanceFlags::Emissive;
+        constexpr uint32_t EmissiveOnly = InstanceFlags::EmissiveOnly;
+        constexpr uint32_t TimeModulatedEmissive = InstanceFlags::EmissiveNight;
+        constexpr uint32_t AnimatedEmissive = InstanceFlags::Ticker;
+        constexpr uint32_t ThinSubsurface = InstanceFlags::Foliage;
+        constexpr uint32_t Clearcoat = InstanceFlags::CarPaint;
+        constexpr uint32_t ArticulatedPart = InstanceFlags::VehiclePart;
+        constexpr uint32_t ControlledEmitter = InstanceFlags::VehicleLamp;
+    }
+
     // Updated with FrameSerial, independently of mesh and transform uploads.
     constexpr uint32_t MaxEmissiveDraws = 512;
     struct EmissiveDraw
