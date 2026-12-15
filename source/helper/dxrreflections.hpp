@@ -246,7 +246,8 @@ namespace DxrReflections
             previousGlass = lastPressure = false;
             psoTrace.Reset();
             psoSorted.Reset();
-            sortedFailed = false;
+            sortedFailed = gridFailed = false;
+            lastPaths = ~0u;
             psoFill.Reset();
             psoTemporal.Reset();
             psoFilter.Reset();
@@ -939,7 +940,7 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, sizeof(visibility));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
-                if (!sceneView && cb.lightCount >= 8 && (reflections || (cb.flags & F::DiffuseGI)) &&
+                if (!gridFailed && !sceneView && cb.lightCount >= 8 && (reflections || (cb.flags & F::DiffuseGI)) &&
                     !(disabled & Protocol::PerfDisable::LightGrid))
                 {
                     try
@@ -950,7 +951,11 @@ namespace DxrReflections
                             changes.gridInstanceCount = scene.PlacedInstances();
                         }
                     }
-                    catch (const std::exception&) { changes.gridInstanceCount = 0; }
+                    catch (const std::exception& ex)
+                    {
+                        gridFailed = true;
+                        log("DXR keeping original light lists: %s", ex.what());
+                    }
                 }
                 if (surfaceLighting && blockers && (cb.flags & F::LocalShadows) && !(disabled & Protocol::PerfDisable::Blockers))
                 {
@@ -1249,6 +1254,14 @@ namespace DxrReflections
                     counterReady[slot] = profile;
                     waterProbeReady[slot] = detectWater;
                 }
+                const UINT paths = (sorted ? 1u : 0u) | (changes.gridInstanceCount ? 2u : 0u) |
+                    (asyncFog && asyncFog->pending ? 4u : 0u);
+                if (paths != lastPaths)
+                {
+                    lastPaths = paths;
+                    log("DXR active paths: sorted hits %u, shared light grid %u, async fog %u",
+                        paths & 1u, (paths >> 1u) & 1u, paths >> 2u);
+                }
                 previousGlass = traceGlass;
                 wroteMotion = reflections;
                 parity ^= 1u;
@@ -1342,7 +1355,8 @@ namespace DxrReflections
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve, psoScene;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting;
         ComPtr<ID3D12PipelineState> psoSorted;
-        bool sortedFailed = false;
+        bool sortedFailed = false, gridFailed = false;
+        UINT lastPaths = ~0u;
         bool deferredFailed = false;
         bool sceneViewFailed = false;
         uint32_t drawnView = 0;
@@ -1659,7 +1673,7 @@ namespace DxrReflections
                     events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles,
                     events[32]/profiles, (events[20] + events[22] - events[32])/profiles);
             if (events[40])
-                log("DXR dominant local shadows per frame: %.0f queries, %.0f verified opaque blockers",
+                log("DXR cached local shadows per frame: %.0f queries, %.0f verified opaque blockers",
                     double(events[40])/profiles, double(events[41])/profiles);
             if (events[36] || events[38])
                 log("DXR empty segments per frame: glass %.0f/%.0f, emitters %.0f/%.0f",

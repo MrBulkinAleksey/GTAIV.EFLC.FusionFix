@@ -2892,7 +2892,7 @@ struct ReflectionJob
     SurfaceHit surfaceHit;
     float3 shading, mapped;
     float viewDepth, rough, remote;
-    bool paint, mirror, hybrid, foreground, solid, coarse;
+    uint options;
 };
 
 // Keep the traced endpoint and receiver together across the lane reorder.
@@ -3094,19 +3094,17 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         job.shading = shading;
         job.viewDepth = viewDepth;
         job.rough = rough;
-        job.paint = paint;
-        job.mirror = mirror;
-        job.hybrid = hybrid;
-        job.foreground = foreground;
+        bool coarse = savings > 0.25;
+        job.options = (paint ? 1u : 0u) | (mirror ? 2u : 0u) | (hybrid ? 4u : 0u) |
+            (foreground ? 8u : 0u) | (coarse ? 16u : 0u);
         job.remote = remote;
         job.mapped = mapped;
-        job.coarse = savings > 0.25;
         if (!hybrid || foreground)
         {
             CountEvent(2);
             float3x4 unused;
             SurfaceHit endpoint;
-            job.solid = IntersectMaterial(primary,RAY_FLAG_NONE,job.coarse,rough < 0.3,endpoint,unused);
+            if (IntersectMaterial(primary,RAY_FLAG_NONE,coarse,rough < 0.3,endpoint,unused)) job.options |= 32u;
             job.surfaceHit = endpoint;
         }
     }
@@ -3135,12 +3133,12 @@ void FinishReflection(ReflectionJob job)
         float3 reflDir = ray.Direction;
         float remote = job.remote;
         float3 mapped = job.mapped;
-        bool hybrid = job.hybrid, foreground = job.foreground;
-        bool paint = job.paint, mirror = job.mirror;
-        bool solid = job.solid;
+        bool hybrid = (job.options & 4u) != 0u, foreground = (job.options & 8u) != 0u;
+        bool paint = (job.options & 1u) != 0u, mirror = (job.options & 2u) != 0u;
+        bool solid = (job.options & 32u) != 0u;
         HitInfo hit = (HitInfo)0;
         if (solid)
-            EvaluateSurface(ray,job.coarse,job.surfaceHit,InstanceTransform(job.surfaceHit.instanceId),hit);
+            solid = EvaluateSurface(ray,(job.options & 16u) != 0u,job.surfaceHit,InstanceTransform(job.surfaceHit.instanceId),hit);
         float confidence = 0.0;
         if (solid)
         {
@@ -3277,9 +3275,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
 
 // A tile-local GPU work list. No full-screen payload, readback or overflow.
 // The four queues group textured static meshes, vehicles, other dynamic
-// materials and misses. All lanes reach both barriers, including partial tiles.
+// materials and misses. All lanes reach every barrier, including partial tiles.
 groupshared ReflectionJob reflectionJobs[64];
-groupshared uint materialCount[4];
+groupshared uint materialCount[4], materialOrder[64];
 
 [numthreads(8,8,1)]
 void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
@@ -3290,19 +3288,24 @@ void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     GatherReflection(id,job);
     bool active = job.viewDepth > 0.0;
     uint bin = 3u, rank = 0u;
-    if (job.solid)
+    if (job.options & 32u)
     {
         uint family = instanceMeta.Load(job.surfaceHit.instanceId*MetaStride+4u) >> 24u;
         bin = (family & 4u) ? 1u : (family & (8u|32u)) ? 2u : 0u;
     }
-    if (active) InterlockedAdd(materialCount[bin],1u,rank);
+    // Park the payload before the prefix sum. Only the lane index moves.
+    if (active)
+    {
+        reflectionJobs[lane] = job;
+        InterlockedAdd(materialCount[bin],1u,rank);
+    }
     GroupMemoryBarrierWithGroupSync();
     uint4 counts = uint4(materialCount[0],materialCount[1],materialCount[2],materialCount[3]);
     uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
-    if (active) reflectionJobs[first+rank] = job;
+    if (active) materialOrder[first+rank] = lane;
     AllMemoryBarrierWithGroupSync();
     if (lane < counts.x+counts.y+counts.z+counts.w)
-        FinishReflection(reflectionJobs[lane]);
+        FinishReflection(reflectionJobs[materialOrder[lane]]);
 }
 
 float3 SharpRadiance(uint2 coord)

@@ -165,15 +165,25 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 for the comparison with all five paths disabled. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 to disable only the second batch or 2047 to disable all eleven. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
 | 1 | Empty glass and emitter segment rejection | Empty segments and trace time |
 | 2 | Compact glass and emitter TLAS | Subset counts, TLAS build and trace time |
 | 4 | Separate diffuse hit pass | Surface time including traversal, with diffuse GI and reservoirs active |
-| 8 | Dominant local light blocker reuse | Verified blockers, local shadow queries and surface time |
+| 8 | All primary local light blocker reuse | Verified blockers, local shadow queries and surface time |
 | 16 | Overlapping scene scans, sparse metadata spans and full-packet TLAS reuse | Scene CPU, allocator wait, upload KiB and TLAS counts |
+| 32 | Deferred material queues within 8×8 reflection tiles | Sorted hits, trace time and p95 on wet roads and traffic |
+| 64 | Separate shadow TLAS | Shadow instance count, TLAS build and surface time |
+| 128 | GPU descriptor gathering, including the shadow TLAS | GPU gather, scene CPU, upload KiB and build time |
+| 256 | Second strongest local lamp blocker reuse | Verified blockers with bit 8 clear, especially at night |
+| 512 | Shared 3D lamp masks and secondary shadow hints | Shared light grid, trace including grid build, surface and total |
+| 1024 | Concurrent fog integration | Async fog, total and resolve including the queue wait |
+
+Check the active paths and specialised TLAS lines after warmup. Sorting requires the full reflection shader. The CPU selects instances and the GPU gathers descriptors for at least 256 pane/emitter entries or a separate shadow TLAS. Subsets require 512 scene instances. Shadow acceleration requires at least one eighth of instances to be excluded by the world mask. Compare 64 against 192 to isolate descriptor gathering. The light grid requires at least eight lights and reflections or diffuse GI. It retains the original tree walk for dense cells. Each cached triangle is tested against the current segment before skipping a hardware query.
+
+Fog can overlap on the compute queue when ray counters are off. In this mode the direct queue fog interval excludes integration. Any remaining wait appears in resolve. Use total frame time to evaluate overlap, including with frame generation active. Scene View bypasses the normal passes.
 
 Check the logged mask first. Allow at least one full 300-frame window after warmup. Compare average GPU time, p95, budget pressure and game frame time. The traversal timer is included in surface time. Scene build costs are logged separately. Repeat with `RayTracingRayCounters = 1` to investigate query counts. Keep counters off for timing runs. Restore the mask to 0 afterwards.
 
