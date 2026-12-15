@@ -121,6 +121,8 @@ Experiment bit 16 trims extra secondary ray queries on diffuse bounces in indepe
 
 Experiment bit 32 enables albedo-demodulated 8-tap spatial filtering in `FilterRaster` for rough non-metallic surfaces (`roughness >= 0.35`, `metallic < 0.5`) in views 21/22, relaxing face/albedo rejection while keeping depth, normal and roughness edge-stopping weights. Glossy and metallic surfaces keep the sharp 4-tap filter. Compare `0` vs `32` (or `58` for `2 + 8 + 16 + 32` together) on textured walls, roads and shadowed interiors.
 
+Experiment bit 64 compacts active single-segment secondary pixels into separate dense diffuse and glossy queues and dispatches them via `ExecuteIndirect` (`ClassifyRasterBounce` + `DiffuseRasterBounce` + `GlossyRasterBounce`). Eligibility matches bit 8; forced queues and bit 4 take precedence. Check `compact 60/60` in the bounce log and compare `0` vs `64` and `114` (`2 + 16 + 32 + 64`).
+
 Use disable mask 1792 to turn off static history, tile queues and the diffuse endpoint cache together. The independent camera adds internal bit 128 to the logged mask, giving 1920 for this comparison. After warm-up compare `DX12 bounce mode` and `DX12 GPU mode` over the same 60 frames. Held and traced count pixels per frame. Rays count continuation queries, excluding shadow and pane tests. The cache percentage uses final diffuse hits as its denominator.
 
 The cache reuses the current frame's direct light on static matte surfaces after checking triangle identity, depth and facing. It shares existing buffers. Highlight intensity and shadow boundaries can differ slightly from full shading. Compare with bit 1024 alone at a sunlit wall and along a shadow edge.

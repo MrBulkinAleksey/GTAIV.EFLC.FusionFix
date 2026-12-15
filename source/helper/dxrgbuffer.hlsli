@@ -100,6 +100,17 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if (giMode & 1024u)
         for (uint j = p.y*renderSize.x+p.x; j<WorldSlots; j+=renderSize.x*renderSize.y)
             worldBounce[(frame&1u)*WorldSlots+j] = 0u;
+    if ((giMode & 32768u) && p.x == 0u && p.y == 0u)
+    {
+        rasterCounts[16u] = 0u;
+        rasterCounts[17u] = 1u;
+        rasterCounts[18u] = 1u;
+        rasterCounts[19u] = 0u;
+        rasterCounts[20u] = 1u;
+        rasterCounts[21u] = 1u;
+        rasterCounts[22u] = 0u;
+        rasterCounts[23u] = 0u;
+    }
     RayDesc ray = CameraSegment(p);
     float4 guide = 0.0;
     if (waterFlags && parity != 15u) guide = waterGuide[p];
@@ -876,6 +887,68 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     FinishRasterBounce(p,steps,false);
 #endif
 }
+
+// Compact active single-segment secondary pixels into separate dense diffuse
+// and glossy queues so indirect trace waves have zero idle lanes and no
+// diffuse/glossy divergence.
+[numthreads(8,8,1)]
+void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    uint steps = PrepareBounce(p);
+    if (!steps)
+    {
+        if ((giMode & 3u) && RasterRepresentative(p)) ClearBounceCell(p);
+        return;
+    }
+    uint index = p.y*renderSize.x+p.x;
+    HitInfo h = RasterMaterial(rasterSurfaces[index]);
+    RayDesc ray = CameraSegment(p);
+    float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
+    float3 fresnel = lerp(f0,1.0,pow(1.0-saturate(-dot(ray.Direction,h.worldNormal)),5.0));
+    float3 diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
+    float specWeight = RadiancePeak(fresnel);
+    float chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
+    uint seed = Hash(index ^ (frame*0x85ebca6bu));
+    bool glossy = Random(seed) < chance;
+    uint packed = (p.y << 16u) | p.x;
+    uint waveDiffuse = WaveActiveCountBits(!glossy);
+    uint waveGlossy = WaveActiveCountBits(glossy);
+    uint baseDiffuse = 0u, baseGlossy = 0u;
+    if (waveDiffuse && WaveIsFirstLane())
+    {
+        InterlockedAdd(rasterCounts[22u],waveDiffuse,baseDiffuse);
+        InterlockedMax(rasterCounts[16u],(baseDiffuse+waveDiffuse+63u)>>6u);
+    }
+    if (waveGlossy && WaveIsFirstLane())
+    {
+        InterlockedAdd(rasterCounts[23u],waveGlossy,baseGlossy);
+        InterlockedMax(rasterCounts[19u],(baseGlossy+waveGlossy+63u)>>6u);
+    }
+    if (!glossy)
+    {
+        uint slot = WaveReadLaneFirst(baseDiffuse) + WavePrefixCountBits(!glossy);
+        rasterEndpoints[slot].a.x = packed;
+    }
+    else
+    {
+        uint slot = WaveReadLaneFirst(baseGlossy) + WavePrefixCountBits(glossy);
+        rasterEndpoints[slot].a.y = packed;
+    }
+}
+
+#ifdef DXR_COMPACT_KIND
+[numthreads(64,1,1)]
+void TraceCompactedBounce(uint3 tid : SV_DispatchThreadID)
+{
+    uint count = rasterCounts[DXR_COMPACT_KIND ? 23u : 22u];
+    if (tid.x >= count) return;
+    uint packed = DXR_COMPACT_KIND ? rasterEndpoints[tid.x].a.y : rasterEndpoints[tid.x].a.x;
+    uint2 p = uint2(packed & 65535u,packed >> 16u);
+    FinishRasterBounce(p,1u,false);
+}
+#endif
 
 [numthreads(8,8,1)]
 void CompositeRaster(uint3 tid : SV_DispatchThreadID)

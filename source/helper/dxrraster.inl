@@ -7,11 +7,12 @@ struct RasterState
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
-    ComPtr<ID3D12Resource> worldCache, endpoints;
+    ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs;
     ComPtr<ID3D12PipelineState> intersectBounce, resolveBounce, shadeBounce;
-    ComPtr<ID3D12PipelineState> singleBounce;
+    ComPtr<ID3D12PipelineState> singleBounce, classifyBounce, diffuseBounce, glossyBounce;
     bool singleFailed = false;
     bool splitReady = false, splitFailed = false;
+    bool compactReady = false, compactFailed = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
@@ -29,7 +30,7 @@ struct RasterState
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
-        uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, splitFrames, singleFrames;
+        uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, splitFrames, singleFrames, compactFrames;
         double intersectMs, materialMs, shadeMs;
     } secondary{};
     double elapsed[7]{}, budgetSum = 0;
@@ -212,6 +213,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         }
         r.secondary.queued += (sample.giMode & 256u) != 0;
         r.secondary.singleFrames += (sample.giMode & 4096u) != 0;
+        r.secondary.compactFrames += (sample.giMode & 32768u) != 0;
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
         r.secondary.rays += counters[8];
@@ -227,11 +229,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
-        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), split %u/60, single %u/60",
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), split %u/60, single %u/60, compact %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
             t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued),
-            double(t.worldHits)/r.measurements,UINT(t.worldFrames),UINT(t.splitFrames),UINT(t.singleFrames));
+            double(t.worldHits)/r.measurements,UINT(t.worldFrames),UINT(t.splitFrames),UINT(t.singleFrames),UINT(t.compactFrames));
         if (t.splitFrames)
         {
             const double n = double(t.splitFrames);
@@ -300,6 +302,32 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
                 log("DX12 single bounce unavailable, keeping unified pass: %s",ex.what());
             }
         }
+        if (cameraRays && indirect && (scene.RasterDisabled() & Protocol::RasterExperiment::CompactedBounce) &&
+            !(scene.RasterDisabled() & Protocol::RasterExperiment::SplitBounce) && !r.compactReady && !r.compactFailed)
+        {
+            try
+            {
+                if (Pipeline(r.classifyBounce,log,"ClassifyRasterBounce",DxrClassifyRasterBounceShader) &&
+                    Pipeline(r.diffuseBounce,log,"DiffuseRasterBounce",DxrDiffuseRasterBounceShader) &&
+                    Pipeline(r.glossyBounce,log,"GlossyRasterBounce",DxrGlossyRasterBounceShader))
+                {
+                    if (!r.endpoints)
+                    {
+                        const uint64_t bytes = uint64_t(texWidth)*texHeight*32;
+                        if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
+                        r.endpoints = MakeBuffer(UINT(bytes));
+                    }
+                    if (!r.dispatchArgs) r.dispatchArgs = MakeBuffer(64);
+                    r.compactReady = true;
+                    log("DX12 compacted diffuse/glossy bounce ready");
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                r.compactFailed = true;
+                log("DX12 compacted bounce unavailable, keeping unified pass: %s",ex.what());
+            }
+        }
         if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::SplitBounce) &&
             !r.splitReady && !r.splitFailed)
         {
@@ -310,8 +338,11 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
                     Pipeline(r.shadeBounce,log,"ShadeRasterBounce",DxrShadeRasterBounceShader))
                 {
                     const uint64_t bytes = uint64_t(texWidth)*texHeight*32;
-                    if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
-                    r.endpoints = MakeBuffer(UINT(bytes));
+                    if (!r.endpoints)
+                    {
+                        if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
+                        r.endpoints = MakeBuffer(UINT(bytes));
+                    }
                     r.splitReady = true;
                     log("DX12 split bounce ready, %.1f MiB scratch",double(bytes)/1048576.0);
                 }

@@ -46,6 +46,9 @@
 #include "dxr_ShadeRaster.h"
 #include "dxr_TraceRasterBounce.h"
 #include "dxr_SingleRasterBounce.h"
+#include "dxr_ClassifyRasterBounce.h"
+#include "dxr_DiffuseRasterBounce.h"
+#include "dxr_GlossyRasterBounce.h"
 #include "dxr_IntersectRasterBounce.h"
 #include "dxr_ResolveRasterBounce.h"
 #include "dxr_ShadeRasterBounce.h"
@@ -1126,6 +1129,8 @@ namespace DxrReflections
                         {
                             if (raster.splitReady) cb.giMode |= 2048u;
                         }
+                        else if ((options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect)
+                            cb.giMode |= 32768u;
                         else if ((options & Protocol::RasterExperiment::SingleBounce) && raster.singleBounce)
                             cb.giMode |= 4096u;
                     }
@@ -1370,6 +1375,23 @@ namespace DxrReflections
                                 UavBarrier(cmd,raster.endpoints.Get());
                                 cmd->SetPipelineState(raster.shadeBounce.Get());
                                 cmd->Dispatch(gx,gy,1);
+                            }
+                            else if (cb.giMode & 32768u)
+                            {
+                                cmd->SetPipelineState(raster.classifyBounce.Get());
+                                cmd->Dispatch(gx,gy,1);
+                                UavBarrier(cmd,raster.endpoints.Get());
+                                BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
+                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false);
+                                cmd->CopyBufferRegion(raster.dispatchArgs.Get(),0,raster.args.Get(),64,24);
+                                BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
+                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_COPY_DEST,true);
+                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
+                                cmd->SetPipelineState(raster.diffuseBounce.Get());
+                                cmd->ExecuteIndirect(indirect.Get(),1,raster.dispatchArgs.Get(),0,nullptr,0);
+                                cmd->SetPipelineState(raster.glossyBounce.Get());
+                                cmd->ExecuteIndirect(indirect.Get(),1,raster.dispatchArgs.Get(),12,nullptr,0);
+                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
                             }
                             else
                             {

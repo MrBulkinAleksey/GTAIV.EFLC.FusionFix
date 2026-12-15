@@ -232,7 +232,7 @@ def compare(directory):
     if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792):
         raise RuntimeError("Expected view 0 and a valid user raster disable mask")
     experiments = int(setting("RayTracingRasterExperiments") or "0")
-    if experiments & ~15:
+    if experiments & ~127:
         raise RuntimeError("Unknown raster experiment")
     options = mask | (experiments << 11)
     debug("scene")
