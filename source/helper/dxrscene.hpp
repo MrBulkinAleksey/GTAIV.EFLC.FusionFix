@@ -2060,11 +2060,13 @@ namespace DxrScene
             if (!motion)
             {
                 const auto oldSize = uint32_t(slotOrder.size());
-                reuseStatic = ordered && comparable && oldSize == total && previousDynamicCount == dynamic &&
-                    !newBottoms && !shared->TextureBytes && !evicted && total > dynamic &&
+                // Texture uploads may invalidate metadata without changing
+                // any input slots. Keep the permutation in that case too.
+                const bool sameTail = ordered && oldSize == total && previousDynamicCount == dynamic &&
+                    total > dynamic && staticPacket.size() == total-dynamic &&
+                    std::memcmp(staticPacket.data(),fixed,staticPacket.size()*sizeof(*fixed)) == 0;
+                reuseStatic = sameTail && comparable && !newBottoms && !shared->TextureBytes && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
-                    staticPacket.size() == total-dynamic &&
-                    std::memcmp(staticPacket.data(),fixed,staticPacket.size()*sizeof(*fixed)) == 0 &&
                     std::all_of(shared->Instances,shared->Instances+dynamic,
                         [&](const auto& inst) { return bottoms.contains(inst.Id); });
                 if (ordered)
@@ -2074,7 +2076,7 @@ namespace DxrScene
                     assigned.resize(total);
                     OrderRange(0,dynamic,0,(std::min)(previousDynamicCount,oldSize),false);
                     if (reuseStatic) ++staticReuses;
-                    else
+                    if (!sameTail)
                     {
                         OrderRange(dynamic,total,previousDynamicCount,oldSize,true);
                         staticPacket.assign(fixed,fixed+(total-dynamic));
