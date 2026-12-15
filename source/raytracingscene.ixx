@@ -516,6 +516,14 @@ namespace
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
         uint64_t fastPackets = 0, fullPackets = 0, remapAttempts = 0, remapSuccesses = 0;
         uint64_t fullGeneration = 1;
+        struct TextureLookup
+        {
+            TextureKey key;
+            uint32_t dimensions, level, slot;
+        };
+        static constexpr size_t LookupCount = 4096;
+        std::array<TextureLookup, LookupCount> textureLookups{};
+        uint64_t lookupHits = 0, lookupRequests = 0;
         std::array<TextureTier, Protocol::TextureTierCount> textures;
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
         size_t textureBytes = 0;
@@ -638,14 +646,22 @@ namespace
             format == FmtA8R8G8B8 || format == FmtX8R8G8B8;
     }
 
+    struct TextureHeader
+    {
+        uint32_t d3d;
+        uint16_t width, height;
+        uint32_t format;
+
+        bool Valid() const
+        {
+            return width >= 4 && height >= 4 && width <= 4096 && height <= 4096 && IsSupportedTexFormat(format);
+        }
+    };
+    static_assert(sizeof(TextureHeader) == 12);
+
     bool LooksLikeGrcTexturePC(uintptr_t texPtr)
     {
-        if (texPtr < 0x10000)
-            return false;
-        const auto width = Read<uint16_t>(texPtr + 0x1c);
-        const auto height = Read<uint16_t>(texPtr + 0x1e);
-        const auto format = Read<uint32_t>(texPtr + 0x20);
-        return width >= 4 && height >= 4 && width <= 4096 && height <= 4096 && IsSupportedTexFormat(format);
+        return texPtr >= 0x10000 && Read<TextureHeader>(texPtr + 0x18).Valid();
     }
 
     // grmShaderFx texture parameters usually point to grcTextureReference (whose +0x18 is grcTexturePC* m_pTexture),
@@ -895,6 +911,9 @@ namespace
 
     struct TextureDecodeBudget
     {
+        // Slots touched in this packet cannot be recycled until the next one.
+        std::bitset<Connection::LookupCount> valid{};
+        bool reuse = false;
         uint32_t regular = 32; // 512 KiB for the scene
         uint32_t close = 64;   // up to one additional 512-square texture
     };
@@ -999,30 +1018,55 @@ namespace
 
     uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool lens = false, bool close = false)
     {
-        if (!LooksLikeGrcTexturePC(texture))
-            return 0;
-        const TextureKey key{ texture, Read<uintptr_t>(texture + 0x18), Read<uintptr_t>(texture + 0x48), lens };
-        if (!key.d3d && !key.pixels)
-            return 0;
-        const auto width = Read<uint16_t>(texture + 0x1c);
-        const auto height = Read<uint16_t>(texture + 0x1e);
-        if (!width || !height)
-            return 0;
+        if (texture < 0x10000) return 0;
+        // Read the contiguous grcTexturePC fields once per request. A streamed
+        // replacement can change either pointer even at the same game address.
+        const auto header = Read<TextureHeader>(texture + 0x18);
+        if (!header.Valid()) return 0;
+        const uint32_t width = header.width, height = header.height;
+        const TextureKey key{ texture, header.d3d, Read<uintptr_t>(texture + 0x48), lens };
+        if (!key.d3d && !key.pixels) return 0;
+
         using Tier = Protocol::TextureTier;
         const auto target = close ? Tier::Close : preferredDetail ? Tier::Detailed : Tier::Standard;
-        for (uint32_t i = Protocol::TextureTierCount; i-- > 0;)
+        uint32_t highest = Protocol::TextureTierCount - 1;
+        while (highest && (std::max)(width, height) <= Protocol::TextureSide(Tier(highest - 1))) --highest;
+        const uint32_t required = (std::min)(highest, uint32_t(target));
+        const uint32_t dimensions = width | (height << 16);
+        size_t bucket = 0;
+        if (budget.reuse)
         {
-            if (i && (std::max)(width, height) <= Protocol::TextureSide(Tier(i - 1))) continue;
-            if (i > uint32_t(target))
+            ++link.lookupRequests;
+            const auto hash = TextureKeyHash{}(key);
+            bucket = (hash ^ (hash >> 16)) & (Connection::LookupCount - 1);
+            const auto& cached = link.textureLookups[bucket];
+            if (budget.valid[bucket] && cached.key == key && cached.dimensions == dimensions && cached.level >= required)
             {
-                // Reuse a sharper copy already requested by another instance this frame.
+                ++link.lookupHits;
+                return cached.slot;
+            }
+            // A promotion may pin a different slot even if decoding fails.
+            budget.valid.reset(bucket);
+        }
+        for (uint32_t i = highest + 1; i-- > 0;)
+        {
+            uint32_t slot = 0;
+            if (i > required)
+            {
                 const auto& slots = link.textures[i].slots;
                 if (const auto found = slots.find(key); found != slots.end() && found->second.lastUsedSerial == serial)
-                    return found->second.index;
-                continue;
+                    slot = found->second.index;
             }
-            if (const auto slot = PublishTextureTier(key, width, height, Tier(i), serial, now, budget, bytes))
-                return slot;
+            else
+                slot = PublishTextureTier(key, width, height, Tier(i), serial, now, budget, bytes);
+            if (!slot) continue;
+            // Do not cache a fallback after a failed higher-detail request.
+            if (budget.reuse && i >= required)
+            {
+                link.textureLookups[bucket] = {key, dimensions, i, slot};
+                budget.valid.set(bucket);
+            }
+            return slot;
         }
         return 0;
     }
@@ -5995,6 +6039,10 @@ namespace
             if (debugSceneLog)
                 FusionLog::Write("RayTracing", "Transfers", "motion-only %llu, full %llu, remapped %llu/%llu\n",
                     link.fastPackets, link.fullPackets, link.remapSuccesses, link.remapAttempts);
+            if (debugSceneLog && link.lookupRequests)
+                FusionLog::Write("RayTracing", "Transfers", "texture slots reused in packet %llu/%llu\n",
+                    link.lookupHits, link.lookupRequests);
+            link.lookupHits = link.lookupRequests = 0;
             link.fastPackets = link.fullPackets = link.remapAttempts = link.remapSuccesses = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
         }
@@ -6038,6 +6086,7 @@ namespace
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
         TextureDecodeBudget decodeBudget;
+        decodeBudget.reuse = !(shared.Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::TextureLookups);
         // Motion packets retain the last full membership. Within this build
         // the next generation marks only meshes that passed every budget.
         const auto nextGeneration = link.fullGeneration + 1;
@@ -6312,7 +6361,7 @@ namespace
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
-                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 1073741823u;
+                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);

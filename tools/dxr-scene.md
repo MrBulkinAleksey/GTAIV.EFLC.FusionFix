@@ -175,7 +175,7 @@ During warmup the game collects the helper response before it queues the depende
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch or 1073741823 for all thirty. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch, 1073741824 for texture slot reuse or 2147483647 for all thirty-one selectable paths. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
@@ -209,6 +209,9 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 134217728 | Reuse matching lighting history taps and skip zero weights | Surface time with motion and at rest |
 | 268435456 | Static visibility reuse across full packets | Static visibility rebuilds and hits with bits 1 and 1048576 clear |
 | 536870912 | Reuse of transformed emitter triangles | DXR emitter geometry rebuilds and full packets reused |
+| 1073741824 | In-packet texture slot reuse | Game DXR.Publish time and texture slot hits in RayTracing.Transfers |
+
+Compare 0 and 1073741824 on a route with repeated vehicles, storefronts and buildings. Use RayTracingSceneLog to check the full packet count and the fraction of texture requests satisfied by the packet cache when enabled. Approach and leave a detailed surface to check promotions, including vehicle lenses and paint. Both runs share the BLAS membership tracking and combined texture header reads.
 
 Compare 0 and 805306368 on a busy street with animated signs. Keep the camera still while traffic changes, then move across several blocks. Check glass and sign visibility, scene CPU time and both reuse counters. Dynamic bounds update every packet. Sign brightness and animation still update independently of geometry. The paint lighting correction stays enabled in both runs.
 
