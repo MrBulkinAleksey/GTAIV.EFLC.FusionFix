@@ -210,8 +210,13 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
                 const auto& sample = r.samples[slot];
                 const UINT reference = v[1]+v[2]+v[3]+v[4];
                 const auto* frame = scene.Frame();
-                r.canReduce = mode == Protocol::ReducedRasterView && v[9] == mode && reference &&
-                    v[1] >= 0.95 * reference && frame->FrameIndex-sample.frame <= FrameSlots &&
+                // Independent cameras never read the game's depth. Counter 5
+                // counts their resolved solid pixels, including alpha retraces.
+                // Mode 23 still requires its original depth agreement test.
+                const bool independent = Protocol::IndependentCamera(mode,sample.options);
+                const bool covered = independent ? v[5] != 0 :
+                    mode == Protocol::ReducedRasterView && reference && v[1] >= 0.95 * reference;
+                r.canReduce = covered && v[9] == mode && frame->FrameIndex-sample.frame <= FrameSlots &&
                     frame->SceneEpoch == sample.epoch && (frame->Flags & Protocol::ReflectionFlags::HistoryValid) &&
                     sample.width == activeWidth && sample.height == activeHeight && sample.options == scene.RasterDisabled();
                 if (r.reports++ % 120 == 0 || r.reportMode != v[9] || r.reportReduced != r.canReduce)

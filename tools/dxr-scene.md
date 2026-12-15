@@ -55,7 +55,7 @@ Entering or leaving this group restarts scene streaming. Wait for mesh residency
 
 In mode 16, grey means agreement within 5 cm or 0.5% of camera distance, whichever is larger. Red means missing geometry, orange farther, turquoise nearer, magenta helper-only geometry, blue water and black empty background. Search UpscalerHelper.log for `DX12 coverage mode` to compare pixel counts and submitted versus candidate draws. Check a stationary view, turn past a car and then cross a streaming boundary. Compare 21 and 23 with the same camera and resolution after warm-up.
 
-Mode 16 also logs the nearest missing and farther samples as normalized screen coordinates, measured from the top left. Distance saturates at 163.82 m. Modes 21–23 use game colour, depth and motion where the original opaque geometry is missing or closer. The comparison counters are collected before the repair. Native temporal processing still uses game guides. FSR and DLSS use the new depth and motion.
+Mode 16 also logs the nearest missing and farther samples as normalized screen coordinates, measured from the top left. Distance saturates at 163.82 m. With screen inputs enabled, modes 21–23 use game colour, depth and motion where the original opaque geometry is missing or closer. The comparison counters are collected before the repair. Native temporal processing still uses game guides. FSR and DLSS use the new depth and motion.
 
 Mode 23 can skip game-side SSR, SSGI, contact shadows, the SSR cloud map and ambient occlusion. The helper confirms a submitted frame only after a recent completed sample at the same resolution and scene epoch matches at least 95% of the game depth samples. Water and sky are excluded. This initial threshold needs in-game calibration. Readback lags by a frame slot. Camera cuts and gaps restore the passes. Base RAGE rendering still supplies comparison depth, the water guide and fallback. The renderer covers the resident DXR scene and does not reproduce every game effect.
 
@@ -72,6 +72,10 @@ View 21 uses hybrid lighting. View 22 uses the experimental path tracer. Look fo
 
 The adapter sends mesh data, transforms, textures, materials, lights, camera and environment parameters. In these two modes it skips the extra shared normal, specular, SSR, diffuse, water, material ID, environment and glass scene colour transfers. The renderer produces HDR colour, depth and motion from its own visibility pass. There is no depth-based repair from the game's image or screen water mask. Gaps and objects behind missing geometry can become visible. Inspect car silhouettes, fences and water at a fixed camera position before comparing GPU times.
 
+Once the helper submits an independent frame and a recent completed GPU sample contains solid pixels, the next matching frame can skip game SSR, SSGI, contact shadows, reflection clouds and AO. It can also skip the environment capture, pre-fog history copy, reflection replays and water mask passes. Solid pixels confirm activity only. They give no estimate of scene completeness. The game still draws water and sky.
+
+Camera cuts, missed acknowledgements and view or settings changes interrupt these skips. SSR waits for a successful history copy before resuming. An unexpected fallback can show a frame without the skipped effects. Set `RayTracingRasterDisable = 96` to keep all these passes running for comparison.
+
 RAGE still renders the original scene. The bridge keeps its base inputs for fallback, upscaling and presentation. The switch does not remove shared texture allocations. While the camera pipelines are pending the helper clears applicable reflection outputs and uses the game's original image. Switching the active camera resets temporal history.
 
 ### Raster comparisons
@@ -85,8 +89,8 @@ Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**
 | 4 | Spatial filter | Compare noisy glossy and diffuse light and fog across object silhouettes. Stable opaque surfaces retain temporal accumulation |
 | 8 | Adaptive path length | In 22 allow up to three continuations regardless of movement, distance or budget. Low throughput can still end a path early |
 | 16 | Missing geometry repair | Compare unfilled gaps against mode 16 |
-| 32 | SSR, SSGI, contact and cloud skips | In 23 keep these game passes running |
-| 64 | AO skip | In 23 keep game AO running |
+| 32 | SSR, SSGI, contact and cloud skips | In 23 and independent 21/22 keep these game passes running, including independent camera reflection captures |
+| 64 | AO skip | In 23 and independent 21/22 keep game AO running |
 
 For clustered lighting and asynchronous fog use the separate `RayTracingPerfDisable` values 512 and 1024. Search UpscalerHelper.log for `DX12 GPU mode`. Each line averages 60 samples on the direct queue. The fog interval includes only the remaining wait when the compute queue overlaps visibility and material work. Total time covers the helper raster passes, excluding scene uploads, the original game passes, upscaling and presentation. Use frame time as well when comparing 21 and 23. `reduce 1` in coverage logs indicates eligibility. The skip masks still apply.
 

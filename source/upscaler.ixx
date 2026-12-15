@@ -57,7 +57,7 @@ export namespace Upscaler
     void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
-    inline bool (*ReducedRasterReady)(uint32_t frame, uint32_t mask) = nullptr;
+    inline bool (*ReducedRasterReady)(uint32_t frame, uint32_t view, uint32_t mask) = nullptr;
     inline std::atomic<uint32_t> RayReflectionView{0};
     inline constexpr uint32_t EnvironmentSide = UpscalerProtocol::EnvironmentSide;
     struct RayTracingTargets

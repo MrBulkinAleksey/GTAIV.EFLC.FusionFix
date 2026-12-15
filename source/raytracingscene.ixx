@@ -6562,13 +6562,16 @@ namespace
                         activeRadius.store(sceneRadius);
                     return Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
                 };
-                Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t mask) -> bool
+                Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t view, uint32_t mask) -> bool
                 {
+                    const auto options = disabledRaster.load();
+                    if ((options & mask) || (view != Protocol::ReducedRasterView && !Protocol::IndependentCamera(view,options)))
+                        return false;
                     const auto* packet = link.shared;
-                    return packet && !(disabledRaster.load() & mask) && helperReady.load() && reflectionsEnabled.load() &&
+                    return packet && helperReady.load() && reflectionsEnabled.load() &&
                         packet->Result == Protocol::Status::Ready && packet->FrameSerial &&
-                        packet->RasterSerial == packet->FrameSerial && packet->Frame.Fx.Debug == Protocol::ReducedRasterView &&
-                        packet->Frame.FrameIndex + 1u == frame;
+                        packet->RasterSerial == packet->FrameSerial && packet->Frame.Fx.Debug == view &&
+                        packet->RasterDisabled == options && packet->Frame.FrameIndex + 1u == frame;
                 };
                 Upscaler::IsRayTracingReady = []() -> bool
                 {

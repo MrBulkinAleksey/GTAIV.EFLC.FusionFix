@@ -345,6 +345,7 @@ private:
         PostFxResources.bSSRTraceHalfValid = false;
         PostFxResources.bSSRValidThisFrame = false;
         PostFxResources.nSSRHistoryFrame = 0;
+        PostFxResources.bSSRHistorySuspended = false;
         PostFxResources.bSSRReprojValid = false;
     }
 
@@ -1421,19 +1422,31 @@ private:
                     pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV[0]);
                     SetTextureBoth(pDevice, 0, prevTex[0]);
 
-                    if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.RTWaterFlags() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
+                    if (PostFxResources.SkipReflectionCaptures())
+                    {
+                        // No pre-fog colour consumer. Do not replay forward draws
+                        // into the last camera's history or report them as captured.
+                        PostFxResources.bSSRHistorySuspended = true;
+                        PostFxResources.bSSRHistoryThisFrame = false;
+                        PostFxResources.nSSRHistoryFrame = 0;
+                        RenderSkip::glassReplays = RenderSkip::tickerReplays = 0;
+                        RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
+                    }
+                    else if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.RTWaterFlags() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
                     {
                         D3DVIEWPORT9 vpBeforeCapture;
                         pDevice->GetViewport(&vpBeforeCapture);
 
                         pDevice->SetRenderTarget(0, PostFxResources.SSRSurf);
-                        pDevice->StretchRect(PostFxResources.HDRFullScreenSurface, nullptr, PostFxResources.SSRHistorySurf, nullptr, D3DTEXF_NONE);
+                        const bool captured = SUCCEEDED(pDevice->StretchRect(PostFxResources.HDRFullScreenSurface,
+                            nullptr, PostFxResources.SSRHistorySurf, nullptr, D3DTEXF_NONE));
                         pDevice->SetRenderTarget(0, PostFxResources.HDRFullScreenSurface);
                         RenderSkip::glassReplays = 0;
                         RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
-                        PostFxResources.bSSRHistoryThisFrame = true;
-                        SSRTrace::Line("fog pass: history copied");
-                        PostFxResources.nSSRHistoryFrame = FrameHistory::Frame();
+                        PostFxResources.bSSRHistorySuspended = !captured;
+                        PostFxResources.bSSRHistoryThisFrame = captured;
+                        SSRTrace::Line("fog pass: history %s", captured ? "copied" : "copy failed");
+                        PostFxResources.nSSRHistoryFrame = captured ? FrameHistory::Frame() : 0;
 
                         pDevice->SetViewport(&vpBeforeCapture);
                     }
@@ -2006,7 +2019,8 @@ private:
         // water: the game draws it whenever it is near, behind the houses too, and the copies and the pass over the
         // whole screen took 1-1.5 ms on an iGPU in a street with no water in sight.
         const bool rtWater = TemporalAA::UsesRayTracingBridge() && R.RTWaterFlags();
-        const bool mainScene = !bDeviceLost && ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
+        const bool mainScene = !bDeviceLost && !R.SkipReflectionCaptures() &&
+                               ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
                                !R.bWaterDoneThisFrame &&
                                (rtWater ? RenderSkip::ShouldCaptureWater() : RenderSkip::WaterPixelsSeen() != 0) &&
                                RenderTargetIsScreenSized();

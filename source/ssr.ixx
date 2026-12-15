@@ -59,6 +59,11 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
     const auto& h = R.SSREffectHandles;
     if (!R.bRTEnvironment || !R.RTReflectionsEnabled() || R.bInteriorScene || !color ||
         !R.RTEnvironmentSurf || !effect || !h.techEnvironment || !h.EnvironmentDepthTex2D || !h.EnvironmentColorTex2D) return;
+    if (R.SkipReflectionCaptures())
+    {
+        R.environmentFrame = 0;
+        return;
+    }
     if (R.environmentFrame && R.environmentFrame == FrameHistory::Frame()) return;
     R.environmentFrame = 0;
     auto* device = rage::grcDevice::GetD3DDevice();
@@ -191,7 +196,17 @@ export void RenderScreenSpaceReflections()
     const bool ssrOn = R.SSREnabled();
     const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RTReflectionTex &&
                       R.RTReflectionTex->mD3DTexture && FrameHistory::CanReproject(R.nRTReflectionFrame);
-    if (R.ReducedRasterActive() || (!ssrOn && !rtOn))
+    if (R.ReducedRasterActive() || R.bSSRHistorySuspended)
+    {
+        // The lighting pass can bind the existing 1x1 transparent fallback
+        // instead of clearing a full-size reflection target every frame.
+        R.SSRResult = R.TransparentTex();
+        if (!R.SSRResult) clearSSR();
+        R.nSSRAccumFrame = 0;
+        R.bSSRReprojValid = false;
+        return;
+    }
+    if (!ssrOn && !rtOn)
     {
         SSRTrace::Line("ssr: left, off in the menu");
         clearSSR();

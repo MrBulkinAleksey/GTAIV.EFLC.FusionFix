@@ -140,7 +140,7 @@ export void RenderContactShadows()
 
     if (R.ReducedRasterActive())
     {
-        R.LocalContactShadowConsts[6] = 0.0f;
+        R.LocalContactShadowConsts[7] = 0.0f; // c203.w enables the local-light shader path
         return;
     }
 

@@ -135,7 +135,10 @@ namespace RenderScene::DX12
 
         void ConfirmSubmission(const Result& result)
         {
-            if (result.view==ReducedRasterView && pass.CanReduceRaster()) scene->ConfirmReducedRaster();
+            if (!result.color || result.failed || !pass.CanReduceRaster()) return;
+            if (result.view==ReducedRasterView ||
+                (independent && !result.pending && IndependentCameraRequested() && result.view==Frame()->Fx.Debug))
+                scene->ConfirmReducedRaster();
         }
         void MarkFailed() { if (scene) scene->MarkFailed(); }
         static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)

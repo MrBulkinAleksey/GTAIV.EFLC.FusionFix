@@ -323,6 +323,7 @@ public:
     // Set once the fog pass has copied this frame's scene into SSRHistoryTex; SSR runs before
     // that and sees last frame's, water may run after it.
     bool bSSRHistoryThisFrame = false;
+    bool bSSRHistorySuspended = false; // wait for a fresh fog capture before sampling history again
     // FrameHistory::Frame() of the scene in SSRHistoryTex, 0 if none; indirect light reprojects it.
     uint32_t nSSRHistoryFrame = 0;
 
@@ -334,11 +335,20 @@ public:
     uint32_t waterGuideFrame = 0;
     float waterGuideCamera[16]{};
     uint32_t waterGuideCaptures = 0, waterGuideFailures = 0;
-    static bool ReducedRasterActive(uint32_t mask = RayTracingSceneProtocol::RasterDisable::SkipScreen)
+    static bool ReducedRasterActive(uint32_t mask = RayTracingSceneProtocol::RasterDisable::SkipScreen,
+                                    bool independentOnly = false)
     {
-        return Upscaler::RayReflectionView.load() == RayTracingSceneProtocol::ReducedRasterView &&
-            Upscaler::ReducedRasterReady && !FrameHistory::IsCameraCut() &&
-            Upscaler::ReducedRasterReady(FrameHistory::Frame(), mask);
+        const auto view = Upscaler::RayReflectionView.load();
+        if (view != 21 && view != 22 && (independentOnly || view != RayTracingSceneProtocol::ReducedRasterView))
+            return false;
+        return Upscaler::ReducedRasterReady && !FrameHistory::IsCameraCut() &&
+            Upscaler::ReducedRasterReady(FrameHistory::Frame(), view, mask);
+    }
+
+    // Mode 23 can still repair missing surfaces from game colour and water.
+    static bool SkipReflectionCaptures()
+    {
+        return ReducedRasterActive(RayTracingSceneProtocol::RasterDisable::SkipScreen, true);
     }
 
     static bool SkipRasterAO()
