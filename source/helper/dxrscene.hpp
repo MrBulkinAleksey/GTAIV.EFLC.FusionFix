@@ -473,6 +473,8 @@ namespace DxrScene
         bool gatherFailed = false, shadowFailed = false, gpuLists = false;
         uint32_t shadowCount = 0, subsetMode = 0, worldCount = 0;
         static constexpr UINT FullWorld = 0x80000000u;
+        static constexpr UINT StableTop = 0x40000000u;
+        uint32_t fullRefits = 0, sizeRebuilds = 0, churnRebuilds = 0;
         uint64_t subsetRevision = 0, uploadedSubsetRevision = 0;
         unsigned reusedIndices = 0, reusedStructures = 0;
 
@@ -540,7 +542,7 @@ namespace DxrScene
             // have dedicated acceleration structures. Preserve InstanceID.
             if (!gatherGlassAndEmitters || (subsetMode & FullWorld) ||
                 subsetCounts[0] > SubsetCapacity || subsetCounts[1] > SubsetCapacity ||
-                count-worldCount < 128u)
+                count-worldCount < 128u || ((subsetMode & StableTop) && (count-worldCount)*16u < count))
                 worldCount = 0;
             for (auto& n : subsetCounts) if (n > SubsetCapacity) n = 0;
             if (shadowCount*8u > count*7u) shadowCount = 0;
@@ -1696,6 +1698,9 @@ namespace DxrScene
             log("DXR scene slots: %llu/%llu retained, %u full packets reused static tail",
                 matchedSlots, examinedSlots, staticReuses);
             matchedSlots = examinedSlots = staticReuses = 0;
+            log("DXR TLAS decisions: %u full packet updates, %u size rebuilds, %u high churn rebuilds",
+                fullRefits,sizeRebuilds,churnRebuilds);
+            fullRefits = sizeRebuilds = churnRebuilds = 0;
             if (visibilityBuilds || visibilityHits)
                 log("DXR static visibility: %u rebuilds, %u reused grids", visibilityBuilds, visibilityHits);
             visibilityBuilds = visibilityHits = 0;
@@ -2099,7 +2104,8 @@ namespace DxrScene
             for (const auto* bottom : updatedBottoms) changedMasks |= bottom->instanceMasks;
             bool membershipChanged = !comparable;
             if (!comparable) subsetBlocks.fill(SubsetBlock{});
-            float travel = 0;
+            float travel = 0, motionSum = 0;
+            uint32_t replacements = 0;
             // Stable slots give direct access to the previous transform on motion packets.
             // Only reconstruct an identity lookup when membership changes.
             const bool indexed = !(disabled & Protocol::PerfDisable::InstanceIndex);
@@ -2210,8 +2216,13 @@ namespace DxrScene
                         subsetBlocks[placed/64].Adjust(desc.InstanceMask,1);
                     }
                     changedMasks |= oldMask | desc.InstanceMask;
+                    float distance = 0;
                     for (int axis = 0; axis < 3; ++axis)
-                        travel = std::max(travel, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
+                        distance = std::max(distance, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
+                    travel = std::max(travel,distance);
+                    motionSum += std::min(distance,16.f);
+                    replacements += distance > 8.f ||
+                        previousDescs[placed].AccelerationStructure != desc.AccelerationStructure;
                 }
                 if (!comparable) subsetBlocks[placed/64].Adjust(desc.InstanceMask,1);
                 if (different || (disabled & Protocol::PerfDisable::DescriptorBlocks))
@@ -2395,7 +2406,8 @@ namespace DxrScene
             // descriptor list and unchanged BLAS leave every TLAS valid.
             const auto nextMode = (disabled & (Protocol::PerfDisable::Subsets |
                 Protocol::PerfDisable::GpuGather | Protocol::PerfDisable::ShadowTop | Protocol::PerfDisable::ReuseSubsets)) |
-                ((shared->Frame.Fx.Paint.DisabledQuality & 1024u) ? FullWorld : 0u);
+                ((shared->Frame.Fx.Paint.DisabledQuality & 1024u) ? FullWorld : 0u) |
+                ((shared->Frame.Fx.Paint.DisabledQuality & 524288u) ? 0u : StableTop);
             const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
                 newBottoms || !updatedBottoms.empty() || nextMode != subsetMode;
             membershipChanged |= count != placedInstances || nextMode != subsetMode ||
@@ -2462,28 +2474,44 @@ namespace DxrScene
             if (placed && !dirty) ++skipped;
             if (placed && dirty)
             {
-                // A teleport or a large cumulative change merits rebuilding the hierarchy.
-                drift += travel + float(changed + updatedBottoms.size()) / float(placed);
+                // A replacement across town should not force a global rebuild
+                // for every streaming packet. Accumulate displacement over the
+                // changed population and guard against mass replacements.
+                const bool stableTop = (subsetMode & StableTop) && !warmingUp;
+                const UINT previousSize = priorWorldCount ? priorWorldCount : placedInstances;
+                const UINT nextSize = worldCount ? worldCount : placed;
+                const bool sameLayout = comparable && previousSize == nextSize && placed == placedInstances &&
+                    priorWorldCount == worldCount && (!worldCount || !membershipChanged);
+                const bool churn = replacements * 16u > placed || changed * 2u > placed;
+                drift += (stableTop ? motionSum / float(std::max(1u,changed)) : travel) +
+                    float(changed + updatedBottoms.size()) / float(placed);
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-                if (motion && !membershipChanged && priorWorldCount == worldCount && drift < 32.0f && refits < 240)
+                // The original build always allows updates. All records have
+                // non-null BLAS addresses and DXR requires the same NumDescs.
+                const bool canUpdate = stableTop ? sameLayout && !churn :
+                    motion && !membershipChanged && priorWorldCount == worldCount;
+                if (canUpdate && drift < 32.0f && refits < 240)
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                     build.SourceAccelerationStructureData = top->GetGPUVirtualAddress();
                     ++refits;
                     ++updated;
+                    if (!motion) ++fullRefits;
                 }
                 else
                 {
                     ++rebuilt;
+                    if (previousSize != nextSize) ++sizeRebuilds;
+                    else if (churn) ++churnRebuilds;
                     drift = 0;
                     refits = 0;
                 }
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                 if (worldCount) CompactInstances(placed);
-                build.Inputs.NumDescs = worldCount ? worldCount : placed;
+                build.Inputs.NumDescs = nextSize;
                 build.Inputs.InstanceDescs = worldCount ?
                     compactInstances->GetGPUVirtualAddress() + InstanceBytes : instances->GetGPUVirtualAddress();
                 build.DestAccelerationStructureData = top->GetGPUVirtualAddress();
