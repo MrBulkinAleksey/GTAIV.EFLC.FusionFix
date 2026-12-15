@@ -384,6 +384,19 @@ namespace DxrScene
             bool dynamic = false;
             bool deform = false;
             std::vector<uint8_t> pose; // exact GPU skin input for the resident BLAS
+            std::array<uint64_t,3> weightedBones{};
+            size_t bindPaletteBytes = 0;
+            bool SameWeightedPose(const uint8_t* palette, size_t bytes) const
+            {
+                if (deform || pose.size() != bytes || bindPaletteBytes != bytes) return false;
+                for (size_t word = 0; word < weightedBones.size(); ++word)
+                    for (auto mask = weightedBones[word]; mask; mask &= mask-1)
+                    {
+                        const size_t offset = (64*word + std::countr_zero(mask))*48;
+                        if (offset >= bytes || std::memcmp(pose.data()+offset, palette+offset, 48)) return false;
+                    }
+                return true;
+            }
 
             bool LocalBounds(float (&out)[2][3]) const
             {
@@ -680,7 +693,7 @@ namespace DxrScene
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
         uint64_t gpuHz = 0, blasTicks = 0, tlasTicks = 0, waitTicks = 0;
-        unsigned reusedPoses = 0, updatedPoses = 0;
+        unsigned reusedPoses = 0, updatedPoses = 0, unweightedChanges = 0;
         unsigned gpuSamples = 0, skipped = 0, rebuilt = 0, updated = 0;
         float drift = 0;
 
@@ -1424,6 +1437,20 @@ namespace DxrScene
             entry.dynamic = dynamic;
             entry.deform = (mesh.Flags & Protocol::GeometryFlags::Deform) != 0;
             if (palette) entry.pose.assign(palette, palette + mesh.Reserved * 48);
+            if (palette && !entry.deform)
+            {
+                // Same four byte weights and indices as dxrskin.hlsl. A
+                // clothing mesh often uses only a few bones of a shared rig.
+                entry.bindPaletteBytes = mesh.Reserved * 48;
+                auto weights = palette - uint64_t(mesh.Vertices)*8;
+                for (uint32_t v = 0; v < mesh.Vertices; ++v, weights += 8)
+                    for (unsigned j = 0; j < 4; ++j)
+                    {
+                        const unsigned bone = weights[4+j];
+                        if (weights[j] && bone < mesh.Reserved)
+                            entry.weightedBones[bone/64] |= uint64_t{1} << (bone%64);
+                    }
+            }
             entry.cutout = cutout;
             entry.opacitySlot=opacitySlot;
             if (opacitySlot) entry.opacityVersion=coverage[opacitySlot-1].version;
@@ -1708,9 +1735,10 @@ namespace DxrScene
                 log("DXR emitter geometry: %u rebuilds, %u full packets reused", emitterRebuilds, emitterHits);
             emitterRebuilds = emitterHits = 0;
             metaBytes = metaCopies = instanceBytes = 0;
-            if (updatedPoses || reusedPoses)
-                log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
-            updatedPoses = reusedPoses = 0;
+            if (updatedPoses || reusedPoses || unweightedChanges)
+                log("DXR dynamic BLAS: %u refits, %u unchanged poses reused, %u unused bone changes skipped",
+                    updatedPoses, reusedPoses, unweightedChanges);
+            updatedPoses = reusedPoses = unweightedChanges = 0;
             if (skippedStaging || skippedTransitions)
                 log("DXR pose copies: %.2f MiB staging ranges omitted, %llu transitions avoided",
                     skippedStaging/mib, skippedTransitions);
@@ -2005,6 +2033,9 @@ namespace DxrScene
                             if (bottom.deform == deform && bottom.pose.size() == size &&
                                 std::memcmp(bottom.pose.data(), palette, size) == 0)
                                 ++reusedPoses;
+                            else if (!deform && !(shared->Frame.Fx.Paint.DisabledQuality & 134217728u) &&
+                                bottom.SameWeightedPose(palette,size))
+                                ++unweightedChanges;
                             else
                             {
                                 UpdateBottom(bottom, palette, mesh.Reserved, deform, dynMapped, dynUploadCursor, dynScratchCursor);

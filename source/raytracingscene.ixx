@@ -425,6 +425,8 @@ namespace
         uint64_t lastUsed;
     };
     std::unordered_map<DynamicMeshKey, DynamicMeshEntry, DynamicMeshKeyHash> pedDynamicIds;
+    struct PosePriority { std::array<float,3> position; float motion; };
+    std::unordered_map<uintptr_t,PosePriority> lastPosePriority, nextPosePriority;
 
     struct TextureKey
     {
@@ -4163,6 +4165,8 @@ namespace
         cache.clear();
         wheelCache.clear();
         pedDynamicIds.clear();
+        lastPosePriority.clear();
+        nextPosePriority.clear();
         staticCache = {};
         cachedBytes = 0;
         {
@@ -4410,12 +4414,39 @@ namespace
                 return bounds.DistanceSquared(region.center) <= region.radiusSquared;
             });
         };
+        const bool rankPoses = camera.adaptive && !(disabledQuality.load(std::memory_order_relaxed) & 134217728u);
+        nextPosePriority.clear();
         const float reflectedPedDistance = (std::min)(nonBuildingRadius, Protocol::StorefrontRange);
         for (auto& candidate : candidates)
         {
             candidate.priorityDistanceSquared = candidate.distanceSquared;
             if (candidate.distanceSquared > 20.f * 20.f && affectsLighting(candidate.bounds))
                 candidate.priorityDistanceSquared = (std::max)(400.f, candidate.distanceSquared * 0.6f);
+            // Preserve close, player and mirror priorities. When pose slots
+            // run out, favour moving and visible actors over distant idle ones.
+            if (rankPoses && (candidate.flags & (Protocol::InstanceFlags::Ped | Protocol::InstanceFlags::Vehicle)))
+            {
+                PosePriority state{};
+                for (int k = 0; k < 3; ++k) state.position[k] = candidate.placement.rows[k][3];
+                if (auto old = lastPosePriority.find(candidate.entity); old != lastPosePriority.end())
+                {
+                    float d2 = 0;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float delta = state.position[k] - old->second.position[k];
+                        d2 += delta*delta;
+                    }
+                    state.motion = (std::max)(0.8f * old->second.motion, (std::min)(1.f, d2 * 100.f));
+                }
+                nextPosePriority.emplace(candidate.entity,state);
+                if (candidate.distanceSquared > 400.f)
+                {
+                    const bool visible = candidate.bounds.Intersects(camera.frustum);
+                    const bool mirrored = visibleInGlass(candidate.bounds);
+                    const float weight = (mirrored ? 0.50f : visible ? 0.72f : 1.f) * (1.f - 0.20f*state.motion);
+                    candidate.priorityDistanceSquared = (std::max)(400.f, candidate.priorityDistanceSquared * weight);
+                }
+            }
             if ((candidate.flags & Protocol::InstanceFlags::Ped) == 0)
                 continue;
             if (candidate.entity == playerPed)
@@ -4423,6 +4454,7 @@ namespace
             else if (candidate.distanceSquared <= reflectedPedDistance * reflectedPedDistance && visibleInGlass(candidate.bounds))
                 candidate.priorityDistanceSquared = -1.0f;
         }
+        lastPosePriority.swap(nextPosePriority);
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
         {
             if (a.priorityDistanceSquared != b.priorityDistanceSquared)
