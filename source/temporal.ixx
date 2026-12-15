@@ -2503,6 +2503,19 @@ public:
                     rtInput.SunIntensity = day > 0.02f ? (0.3f + 2.4f * day) * clear : 0.12f;
                 }
             }
+            rtInput.InteriorFactor = TimeCycle::m_InteriorBlendStrength
+                ? std::clamp(*TimeCycle::m_InteriorBlendStrength, 0.0f, 1.0f) : 0.0f;
+            if (CCutsceneManager::IsRunning())
+            {
+                rtInput.DofFocus = 4.5f;
+                rtInput.DofStrength = 0.55f;
+            }
+            rtInput.PostFxGrade[0] = 0.0f;  // desaturation
+            rtInput.PostFxGrade[1] = 1.0f;  // contrast
+            rtInput.PostFxGrade[2] = 0.14f; // bloom scale
+            rtInput.PostFxScreen[0] = 1.0f;
+            rtInput.PostFxScreen[1] = 1.0f;
+            rtInput.PostFxScreen[2] = 1.0f;
             if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Fog) && rtTargets.BuildFogCloud)
                 rtTargets.BuildFogCloud(rtInput);
             rtInput.ScreenGIIntensity = rtTargets.ScreenGIIntensity;

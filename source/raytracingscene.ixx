@@ -3788,6 +3788,8 @@ namespace
     }
 
     std::atomic<uint32_t> cinematicKey{0};
+    std::atomic<float> screenFadeAlpha{0.0f};
+    std::atomic<float> damageVignette{0.0f};
     std::mutex coronaLock;
     Protocol::Sprite coronas[96]{};
     uint32_t coronaCount = 0;
@@ -4271,6 +4273,8 @@ namespace
                     ++emergency;
                 }
         FillSprites(out, submitted);
+        out.PostFxGrade[3] = screenFadeAlpha.load(std::memory_order_relaxed);
+        out.PostFxScreen[3] = damageVignette.load(std::memory_order_relaxed);
         if (const auto key = cinematicKey.load())
         {
             namespace F = Protocol::LightFlags;
@@ -4377,6 +4381,26 @@ namespace
             cinematicKey.store((sequence << 8) | (uint32_t(Natives::GetCutsceneSectionPlaying()) & 255u));
         }
         else cinematicKey.store(0);
+        {
+            const float fade = Natives::IsScreenFadedOut() ? 1.0f
+                : std::clamp(float(Natives::GetScreenFadeAlpha()) / 255.0f, 0.0f, 1.0f);
+            screenFadeAlpha.store(fade, std::memory_order_relaxed);
+            float vig = 0.0f;
+            if (CPlayer::getLocalPlayerPed)
+            {
+                if (const auto ped = CPlayer::getLocalPlayerPed(); ped > 0x10000)
+                {
+                    if (auto* pool = CPed::GetPedPool())
+                    {
+                        uint32_t hp = 200;
+                        Natives::GetCharHealth(pool->GetIndex(reinterpret_cast<void*>(ped)), &hp);
+                        if (hp > 100 && hp < 140)
+                            vig = std::clamp(float(140 - hp) / 40.0f, 0.0f, 1.0f) * 0.45f;
+                    }
+                }
+            }
+            damageVignette.store(vig, std::memory_order_relaxed);
+        }
         const float radius = activeRadius.load();
         const bool includeBuildings = traceBuildings.load(std::memory_order_relaxed);
         const float dxC = centre[0] - staticCache.centre[0];

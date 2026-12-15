@@ -120,10 +120,13 @@ namespace DxrReflections
         float environment[8];
         float fogLightDensity, fogUniformTransmission;
         uint32_t probeHistory, qualityFlags;
-        uint32_t billboardCount, billboardPad[3];
+        uint32_t billboardCount;
+        float interiorFactor, dofFocus, dofStrength;
+        float postFxGrade[4];
+        float postFxScreen[4];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32 + 16 + 16);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32 + 16 + 16 + 32);
     static_assert(sizeof(Constants) <= 65536);
 
     // Balanced tree over at most 256 lights. Keep the original indices
@@ -858,6 +861,18 @@ namespace DxrReflections
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
                 cb.billboardCount = scene.BillboardBuffer() ? scene.BillboardCount() : 0u;
+                cb.interiorFactor = std::clamp(frame->InteriorFactor, 0.0f, 1.0f);
+                cb.dofFocus = std::max(frame->DofFocus, 0.0f);
+                cb.dofStrength = std::clamp(frame->DofStrength, 0.0f, 1.0f);
+                cb.postFxGrade[0] = std::clamp(frame->PostFxGrade[0], -1.0f, 1.0f);
+                cb.postFxGrade[1] = frame->PostFxGrade[1] > 0.001f ? std::clamp(frame->PostFxGrade[1], 0.5f, 2.0f) : 1.0f;
+                cb.postFxGrade[2] = frame->PostFxGrade[2] > 0.001f ? std::clamp(frame->PostFxGrade[2], 0.0f, 1.5f) : 0.14f;
+                cb.postFxGrade[3] = std::clamp(frame->PostFxGrade[3], 0.0f, 1.0f);
+                const bool hasTint = frame->PostFxScreen[0] > 0.001f || frame->PostFxScreen[1] > 0.001f || frame->PostFxScreen[2] > 0.001f;
+                cb.postFxScreen[0] = hasTint ? std::clamp(frame->PostFxScreen[0], 0.2f, 2.0f) : 1.0f;
+                cb.postFxScreen[1] = hasTint ? std::clamp(frame->PostFxScreen[1], 0.2f, 2.0f) : 1.0f;
+                cb.postFxScreen[2] = hasTint ? std::clamp(frame->PostFxScreen[2], 0.2f, 2.0f) : 1.0f;
+                cb.postFxScreen[3] = std::clamp(frame->PostFxScreen[3], 0.0f, 1.0f);
                 if (deferred && !(cb.qualityFlags & 33554432u))
                 {
                     if (!receivers && !receiverFailed)

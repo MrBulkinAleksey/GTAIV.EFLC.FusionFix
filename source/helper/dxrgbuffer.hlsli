@@ -248,7 +248,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if ((giMode & 64u) && solid && !water && wetness > 0.1 && hit.worldNormal.z > 0.65 && !hit.dynamic && hit.roughness < 0.38)
     {
         float3 wp = ray.Origin + hit.t * ray.Direction + hit.worldNormal * 0.12;
-        if (TraceShadowAny(wp, float3(0, 0, 1), 45.0))
+        if (interiorFactor > 0.5 || TraceShadowAny(wp, float3(0, 0, 1), 45.0))
         {
             hit.roughness = max(hit.roughness, 0.58);
             hit.specular = min(hit.specular, 0.045);
@@ -455,7 +455,8 @@ float3 PrimarySkyRadiance(float3 dir)
 // Depth-tested procedural rain sheets for independent DX12 cameras when raining.
 float3 RainStreaks(RayDesc ray, float reach)
 {
-    float rainStrength = smoothstep(0.35,0.85,wetness);
+    if (interiorFactor > 0.5) return 0.0;
+    float rainStrength = smoothstep(0.35,0.85,wetness) * (1.0 - interiorFactor);
     if (rainStrength <= 0.0 || abs(ray.Direction.z) > 0.92) return 0.0;
     float horiz = max(length(ray.Direction.xy),1e-3);
     float angle = atan2(ray.Direction.y,ray.Direction.x);
@@ -1396,6 +1397,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
             // Only apply ground-level fog extinction near the horizon on sky pixels
             // so the upper sky dome and clouds remain crisp.
             float fogWeight = (solid || water) ? 1.0 : saturate(1.0-saturate(ray.Direction.z)*4.0);
+            fogWeight *= (1.0 - interiorFactor * 0.85);
             float trans = lerp(1.0,air.a,fogWeight);
             colour *= trans;
             bounce = bounce*trans+air.rgb*fogWeight;
@@ -1662,8 +1664,37 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         float mbBlend = saturate((speed - 1.5) / 6.0) * 0.6;
         base = lerp(base, mbSum / mbW, mbBlend);
     }
-    // Subtle far-distance Depth of Field (foreground-protected via tile depth).
-    float coc = centerDist > 90.0 ? saturate((centerDist - 90.0) / 180.0) * 0.35 : 0.0;
+    // Heat haze distortion near bright emissive/fire hotspots inside the 12x12 tile.
+    float bloomLuma = dot(bloom, float3(0.2126, 0.7152, 0.0722));
+    if (bloomLuma > 0.9 && centerDist > 0.5 && centerDist < 45.0)
+    {
+        float wave = sin(float(p.y) * 0.18 - waterTime * 12.0 + float(p.x) * 0.07);
+        int2 hq = clamp(c + int2(int(round(wave * 1.5)), -1), int2(0, 0), int2(11, 11));
+        base = lerp(base, postFxTileRgb[hq.y][hq.x], saturate((bloomLuma - 0.9) * 0.35));
+    }
+    // Screen-space rain droplets on camera lens when outdoors in rain.
+    if (wetness > 0.35 && interiorFactor < 0.5 && EyePosition().z > 0.0)
+    {
+        float2 uv = (float2(p) + 0.5) / float2(renderSize);
+        float2 cell = uv * float2(18.0, 10.0);
+        float2 cid = floor(cell);
+        float h = SkyHash(cid + float2(7.3, 19.1));
+        float dropY = frac(cell.y + waterTime * (0.28 + 0.25 * h) + h * 11.0);
+        float2 d = float2(frac(cell.x) - (0.3 + 0.4 * SkyHash(cid + 31.7)), dropY - 0.5) * float2(1.0, 1.8);
+        float r2 = dot(d, d);
+        if (h > 0.72 && r2 < 0.045)
+        {
+            float2 refractOff = d * (18.0 * (1.0 - r2 / 0.045));
+            int2 rq = clamp(c + int2(round(refractOff)), int2(0, 0), int2(11, 11));
+            float dropAlpha = smoothstep(0.045, 0.012, r2) * smoothstep(0.35, 0.85, wetness) * (1.0 - interiorFactor);
+            base = lerp(base, postFxTileRgb[rq.y][rq.x] * 1.06, dropAlpha * 0.75);
+        }
+    }
+    // Cinematic + far-distance Depth of Field (foreground-protected via tile depth).
+    float farCoc = centerDist > 90.0 ? saturate((centerDist - 90.0) / 180.0) * 0.35 : 0.0;
+    float cineCoc = (dofFocus > 0.1 && dofStrength > 0.01 && centerDist > 0.1)
+        ? saturate(abs(centerDist - dofFocus) / max(dofFocus * 0.85, 2.0)) * dofStrength : 0.0;
+    float coc = max(farCoc, cineCoc);
     if (coc > 0.02)
     {
         static const int2 dofOff[4] = { int2(1,1), int2(-1,1), int2(1,-1), int2(-1,-1) };
@@ -1672,7 +1703,8 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         [unroll] for (uint d = 0u; d < 4u; ++d)
         {
             int2 q = c + dofOff[d];
-            if (postFxTileDist[q.y][q.x] > 75.0)
+            float qDist = postFxTileDist[q.y][q.x];
+            if (cineCoc > farCoc || qDist > 75.0)
             {
                 dofSum += postFxTileRgb[q.y][q.x];
                 dofW += 1.0;
@@ -1688,7 +1720,21 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         float avgLuma = exp2(avgLog);
         adapt = lerp(1.0, clamp(0.28 / max(avgLuma, 0.03), 0.65, 1.85), 0.45);
     }
-    litComposite[p] = float4(min((base + bloom * 0.14) * adapt, 65504.0), 1.0);
+    float3 finalRgb = (base + bloom * postFxGrade.z) * adapt;
+    // Host-driven color grading: tint, desaturation, contrast, vignette & screen fade.
+    finalRgb *= postFxScreen.xyz;
+    float luma = dot(finalRgb, float3(0.2126, 0.7152, 0.0722));
+    finalRgb = lerp(finalRgb, luma.xxx, postFxGrade.x);
+    finalRgb = max(0.0, (finalRgb - 0.18) * postFxGrade.y + 0.18);
+    if (postFxScreen.w > 0.001)
+    {
+        float2 ndc = (float2(p) + 0.5) / float2(renderSize) * 2.0 - 1.0;
+        float edge = smoothstep(0.45, 1.35, length(ndc));
+        float3 vigColor = float3(0.45, 0.02, 0.02);
+        finalRgb = lerp(finalRgb, vigColor * max(luma, 0.15), edge * postFxScreen.w);
+    }
+    finalRgb *= (1.0 - saturate(postFxGrade.w));
+    litComposite[p] = float4(min(finalRgb, 65504.0), 1.0);
 #else
     if (any(p >= renderSize)) return;
     static const int2 taps[5] = { int2(0,0), int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };

@@ -476,6 +476,11 @@ namespace RenderScene
         FogCloudTile FogCloud;
         uint32_t LegacyFog;
         float FogLightDensity; // formerly reserved, zero preserves the original light response
+        float InteriorFactor;  // 0 = outdoor, 1 = enclosed interior (MLO)
+        float DofFocus;        // 0 = auto far DoF, >0 = cinematic focus distance in meters
+        float DofStrength;     // 0..1 cinematic DoF strength
+        float PostFxGrade[4];  // desaturation, contrast (0->1.0), bloomScale (0->0.14), fadeAlpha
+        float PostFxScreen[4]; // colorTint RGB (0->1.0), vignetteStrength
     };
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
