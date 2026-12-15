@@ -2,6 +2,28 @@
 
 The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. The initial format is little-endian FFSC version 1 with scene protocol 39. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
 
+## Start without game assets
+
+Run `python3 tools/scene_viewer.py`, select the matching helper and press **Demo**. The viewer generates a temporary archive, reads its report and opens the last frame. To keep the archive, use fresh filenames in PowerShell.
+
+```powershell
+$helper = ".\GTAIV.EFLC.FusionFix.exe"
+Start-Process -FilePath $helper -ArgumentList "--scene-demo materials study.ffscene" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-info study.ffscene study.txt" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay study.ffscene study.bmp 21 25 4" -Wait
+```
+
+Generation and inspection are CPU-only. Expect 25 frames at 1280×720, four instances, one moving instance and one local light per frame. Only frame 1 uploads geometry and a 64×64 checker texture. The camera moves 0.6 m to the right while the centre sphere moves 1 m towards the camera along −Y. Use **20 Motion** with **History** set to 1 or more on frame 13 to include the preceding transforms.
+
+| Mesh ID | Surface | Roughness | Metallic |
+| --- | --- | --- | --- |
+| 1 | Left silver sphere | 0.12 | 1 |
+| 2 | Moving red sphere | 0.28 | 0 |
+| 3 | Right blue sphere | 0.76 | 0 |
+| 4 | Tiled floor | 0.32 | 0 |
+
+Compare modes 21 and 22 with **Pin A**. To isolate the cool light on the right, set **Local ×** to 0 and render again. To compare the two outer spheres with the same roughness, load a material list containing `surface 1 0.76 1 0.04`. The demo covers opaque PBR materials and rigid motion. Use a street recording for vehicle glass, paint and other game-specific features.
+
 ## Record a street
 
 Install the full ASI and helper package. Enable DXR reflections and enter gameplay. Start with a stationary view, wait for the street to stream in, then pan past two vehicles. For a first recording use these settings under `[DEBUG]` and reload with **Ctrl+Shift+F10**.
@@ -89,8 +111,10 @@ The public C++20 headers live in `source/includes/renderer/`. They have no Windo
 - `scene.hpp` defines the versioned packet, mesh flags, texture tiers, instance data, camera, environment, lights and optional effects.
 - `writer.hpp` provides a full-frame writer, mesh and pose serialization and texture validation. GTA IV retains its own admission policy and uses the shared mesh serializer.
 - `materials.hpp` applies overrides to private packets before the GPU scene consumes them.
-- `view.hpp` adjusts the camera and lighting and tracks the preceding edited projection for motion reprojection.
-- `archive.hpp` describes frame records and implements decoding and validation. Only producer-owned data is recorded.
+- `view.hpp` provides `ViewSequence::Perspective` for a new camera facing +Y with Z up. Set the history flag before calling it on consecutive frames. It also adjusts the camera and lighting and tracks the preceding edited projection for motion reprojection.
+- `archive.hpp` provides `Archive::Output` and `Archive::Reader`. Open a seekable binary file, call `Begin`, pass each mutable `Encode` result to `Append`, then call `Finish` and close the file. Check each return value. Only producer-owned data is recorded.
+
+See `source/helper/materialstudy.hpp` for a complete producer using only the public C++20 headers. It accepts a file and a value-initialized packet and has no GPU or game dependencies.
 
 Allocate one value-initialized `RenderScene::Packet` on the heap per stream. Use `RenderScene::Writer::Begin(epoch, frameIndex)` and populate the returned frame. Supply the camera in a Z-up world with metre units, row-major matrices, column-vector multiplication, translation-free projection and inverse, near and far clip planes, jitter in pixels, sky colours and light parameters. Set a new epoch on a world reset and resend all resources. The budget is fixed for the session.
 

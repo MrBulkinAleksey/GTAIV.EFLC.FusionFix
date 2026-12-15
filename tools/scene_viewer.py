@@ -104,6 +104,7 @@ class Viewer:
                 for name, action in [("Save view", self.save_view), ("Load view", self.load_view),
                                      ("Pin A", self.pin), ("Clear A", self.unpin)]:
                     ttk.Button(line, text=name, command=action).pack(side="left", padx=2)
+                ttk.Button(line, text="Demo", command=self.demo).pack(side="left", padx=2)
                 ttk.Label(line, text="Drag to compare. Right-click for 1:1 / fit.").pack(side="left", padx=10)
         self.frame = tk.Scale(root, from_=1, to=1, orient="horizontal", label="Frame", resolution=1)
         self.frame.pack(fill="x", padx=8)
@@ -242,6 +243,11 @@ class Viewer:
         if 0 < x < self.photo.width():
             self.display.create_line(left+x, top, left+x, top+h, fill="white", tags="divider")
 
+    def demo(self):
+        if not self.job:
+            self.stop_session()
+            self.launch("--scene-demo", ".ffscene")
+
     def open(self, path=None):
         if self.job:
             return
@@ -328,9 +334,14 @@ class Viewer:
     def launch(self, command, suffix, *args):
         self.sequence += 1
         self.output = self.folder / f"{self.sequence}{suffix}"
-        self.status.set(f"{self.scene.name} · " + (self.pending_label if args else "Reading archive…"))
+        if command == "--scene-demo":
+            source = "materials"
+            self.status.set("Generating material study…")
+        else:
+            source = helper_path(self.scene)
+            self.status.set(f"{self.scene.name} · " + (self.pending_label if args else "Reading archive…"))
         try:
-            cmd = [*self.launcher, str(self.helper), command, helper_path(self.scene), helper_path(self.output), *args]
+            cmd = [*self.launcher, str(self.helper), command, source, helper_path(self.output), *args]
             retain = command == "--scene-preview"
             self.job = subprocess.Popen(cmd, cwd=self.helper.parent, stdin=subprocess.PIPE if retain else None)
             if retain:
@@ -353,6 +364,9 @@ class Viewer:
                 log = Path(str(self.session_base if retained else self.output) + ".log")
                 detail = log.read_text(errors="replace")[-1400:] if log.exists() else ""
                 raise ValueError(f"Helper exit code {result}\n{detail}")
+            if self.output.suffix == ".ffscene":
+                self.open(self.output)
+                return
             if self.output.suffix == ".txt":
                 with self.output.open(encoding="ascii") as report:
                     count = int(report.readline().split()[-1])

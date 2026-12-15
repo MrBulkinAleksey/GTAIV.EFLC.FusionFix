@@ -51,6 +51,7 @@
 #include "scenerecorder.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/view.hpp"
+#include "materialstudy.hpp"
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
 
@@ -2912,6 +2913,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     if (!argv) return 1;
     if (argc >= 2 && (std::wstring_view(argv[1]) == L"--scene-replay" ||
                       std::wstring_view(argv[1]) == L"--scene-preview" ||
+                      std::wstring_view(argv[1]) == L"--scene-demo" ||
                       std::wstring_view(argv[1]) == L"--scene-info"))
     {
         const int result = SceneReplay::Command(argc,argv);

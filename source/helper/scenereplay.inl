@@ -277,6 +277,16 @@ namespace SceneReplay
     {
         Require(argc>=4 && argc<=9,"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
+        if (std::wstring_view(argv[1])==L"--scene-demo")
+        {
+            Require(argc==4 && std::wstring_view(argv[2])==L"materials","expected materials and output");
+            auto file = Open(output,L"wbx");
+            auto scene = std::make_unique<RS::Packet>();
+            MaterialStudy::Write(file.get(),*scene);
+            Require(std::fclose(file.release())==0,"cannot close scene archive");
+            Log("Material study written: %u frames",MaterialStudy::Frames);
+            return 0;
+        }
         auto input = Open(argv[2],L"rb");
         RS::Archive::Reader reader(input.get());
         auto packet = std::make_unique<RS::Packet>();
