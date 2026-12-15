@@ -847,11 +847,26 @@ namespace DxrReflections
                     const float v = (light.Position[axis] + delta - cb.gridOrigin[axis]) / 24.0f;
                     return int(std::clamp(std::floor(v), -1.0f, 16.0f));
                 };
+                FogGuides fog{};
+                fog.instances = scene.PlacedInstances();
+                fog.enabled = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
                     const auto& l = frame->Lights[i];
                     const float r = l.InverseRadius > 0.0f ? 1.0f / l.InverseRadius : 1e20f;
+                    if (fog.enabled && !(l.Flags & Protocol::LightFlags::Fill))
+                    {
+                        fog.anyLamp = 1;
+                        const auto bit = 1u << (i % 32);
+                        fog.height[8][i / 32] |= bit;
+                        // Widen each 12 m slab at its boundaries. Preserve the
+                        // shader's exact sphere and spot tests for candidates.
+                        const float z = l.Position[2] - cb.eyePosition[2];
+                        for (unsigned h = 0; h < 8; ++h)
+                            if (std::abs(z - (12.f * h - 42.f)) <= r + 6.05f)
+                                fog.height[h][i / 32] |= bit;
+                    }
                     if (l.Flags & Protocol::LightFlags::Emergency)
                     {
                         cb.flashWords |= 1u << (i / 32);
@@ -938,6 +953,15 @@ namespace DxrReflections
                 }
                 else scene.FillVisibility(visibility, cb.eyePosition);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, sizeof(visibility));
+                if (fog.anyLamp)
+                    for (unsigned i = 0; i < 256; ++i)
+                    {
+                        unsigned words = 0;
+                        for (unsigned w = 0; w < 8; ++w)
+                            if (cb.masks[i][w] & fog.height[8][w]) words |= 1u << w;
+                        fog.words[i / 4] |= words << (8 * (i % 4));
+                    }
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + FogOffset, &fog, sizeof(fog));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
                 if (!gridFailed && !sceneView && cb.lightCount >= 8 && (reflections || (cb.flags & F::DiffuseGI)) &&
@@ -1321,7 +1345,15 @@ namespace DxrReflections
         static_assert(Protocol::MaxEmissiveDraws == 512);
         static constexpr UINT64 VisibilityOffset = (HistoryOffset + sizeof(EmissionHistory) + 15) & ~UINT64(15);
         static_assert(VisibilityOffset - EffectsOffset == 62752);
-        static constexpr UINT64 ConstantStride = (VisibilityOffset + sizeof(DxrScene::Scene::VisibilityGrid) + 255) & ~UINT64(255);
+        // Shared by both queues. The ninth height mask covers samples outside the slab.
+        struct FogGuides
+        {
+            uint32_t height[9][8], words[64];
+            uint32_t instances, enabled, anyLamp, padding;
+        };
+        static_assert(sizeof(FogGuides) == 560);
+        static constexpr UINT64 FogOffset = VisibilityOffset + sizeof(DxrScene::Scene::VisibilityGrid);
+        static constexpr UINT64 ConstantStride = (FogOffset + sizeof(FogGuides) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
         static_assert(ConstantStride % 256 == 0);

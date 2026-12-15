@@ -79,6 +79,9 @@ cbuffer SceneEffects : register(b2)
     float3 visibilityOrigin;
     uint uncertainBounds;
     uint4 visibilityColumns[128];
+    uint4 fogHeightMasks[18];
+    uint4 fogWordMasks[16];
+    uint fogInstances, fogMaskEnabled, fogHasLamp, fogPadding;
 };
 
 cbuffer Constants : register(b0)
@@ -1782,7 +1785,7 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
 // Stackless depth-first walk. Skip a subtree only when even the nearest
 // point, brightest lamp and longest reach cannot meet the requested power.
 // Normal lighting asks for every nonzero light. Fog can tighten the cutoff.
-bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0)
+bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, uint fogSlice = 9u)
 {
     index = 0u;
     if (iter.tree)
@@ -1820,7 +1823,16 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0)
     [loop]
     while (iter.remaining == 0u)
     {
-        if (iter.cluster)
+        if (fogSlice < 9u)
+        {
+            if (!iter.pendingWords) return false;
+            uint w = firstbitlow(iter.pendingWords);
+            iter.pendingWords &= iter.pendingWords-1u;
+            iter.word = w;
+            iter.remaining = lightMasks[iter.cellBase + (w >> 2u)][w & 3u] &
+                fogHeightMasks[2u*fogSlice + (w >> 2u)][w & 3u];
+        }
+        else if (iter.cluster)
         {
             if (!iter.pendingWords) return false;
             iter.word = firstbitlow(iter.pendingWords);
@@ -2506,12 +2518,25 @@ static const uint FlagFog = 1u << 29;
 
 float3 FogLamp(float3 p)
 {
+    if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
     LightIterator it = BeginLights(p);
+    // The async volume starts before BuildLightGrid. Only read immutable
+    // constants here. Dense tree nodes retain their original visit order.
+    uint fogSlice = 9u;
+    if (fogMaskEnabled && it.inGrid && !it.tree)
+    {
+        uint cell = it.cellBase >> 1u;
+        uint packed = fogWordMasks[cell >> 4u][(cell >> 2u) & 3u];
+        it.pendingWords = (packed >> (8u * (cell & 3u))) & 255u;
+        if (!it.pendingWords) return 0.0;
+        int slab = int(floor((p.z - eyePosition.z + 48.0) / 12.0));
+        fogSlice = slab >= 0 && slab < 8 ? uint(slab) : 8u;
+    }
     float strongest = 0.0;
     float3 direct = 0.0, target = p;
     uint i;
     [loop]
-    while (NextLight(it,i,strongest))
+    while (NextLight(it,i,strongest,fogSlice))
     {
         const LocalLight light = lights[i];
         if (light.flags & LightFlagFill) continue;
