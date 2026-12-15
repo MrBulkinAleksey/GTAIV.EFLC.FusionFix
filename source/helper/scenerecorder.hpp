@@ -56,9 +56,9 @@ namespace RenderScene
 
             void Write()
             {
-                Archive::Header header;
                 auto* file = _wfopen(path.c_str(),L"wbx");
-                bool ok = file && std::fwrite(&header,sizeof(header),1,file)==1;
+                Archive::Output stream(file);
+                bool ok = stream.Begin();
                 while (ok)
                 {
                     std::vector<uint8_t> data;
@@ -70,16 +70,11 @@ namespace RenderScene
                         queue.pop_front();
                         queued -= data.size();
                     }
-                    const auto checksum = Archive::Checksum(data.data(),data.size());
-                    std::memcpy(data.data()+offsetof(Archive::Record,checksum),&checksum,sizeof(checksum));
-                    ok = std::fwrite(data.data(),1,data.size(),file)==data.size();
-                    if (ok) ++header.count;
+                    ok = stream.Append(data);
                 }
-                // A zero frame count marks unfinished recordings, even after a crash.
-                if (ok) ok = header.count && std::fseek(file,0,SEEK_SET)==0 &&
-                    std::fwrite(&header,sizeof(header),1,file)==1;
+                if (ok) ok = stream.Finish();
                 if (file && std::fclose(file)!=0) ok = false;
-                log("Scene recording %s: %u frames, %ls",ok ? "complete" : "failed",header.count,path.c_str());
+                log("Scene recording %s: %u frames, %ls",ok ? "complete" : "failed",stream.Count(),path.c_str());
                 done.store(true);
             }
 

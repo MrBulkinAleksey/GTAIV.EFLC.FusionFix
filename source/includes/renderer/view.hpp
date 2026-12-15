@@ -107,6 +107,42 @@ namespace RenderScene
         }
 
     public:
+        // Author a camera from scratch in a Z-up world. The base camera looks
+        // along +Y. Set HistoryValid before calling this for consecutive frames.
+        bool Perspective(FrameData& f, float verticalDegrees, float aspect, float nearZ, float farZ,
+                         float x, float y, float z, float yaw, float pitch)
+        {
+            ViewAdjustments orientation{};
+            orientation.yaw = yaw;
+            orientation.pitch = pitch;
+            if (!(verticalDegrees > 0 && verticalDegrees < 180 && aspect > 0 && nearZ > 0 && farZ > nearZ) ||
+                !std::isfinite(aspect) || !std::isfinite(farZ) || !orientation.Valid() ||
+                !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+            const float sy = float(1.0/std::tan(verticalDegrees*Degrees*0.5));
+            const float sx = sy/aspect;
+            const float a = farZ/(farZ-nearZ), b = -nearZ*a;
+            if (!(sx > 0 && b < 0) || !std::isfinite(sx) || !std::isfinite(sy) ||
+                !std::isfinite(b) || !std::isfinite(1.f/b) || !std::isfinite(1.f/sx)) return false;
+            f.NearClip = nearZ;
+            f.FarClip = farZ;
+            f.EyePosition[0] = x;
+            f.EyePosition[1] = y;
+            f.EyePosition[2] = z;
+            auto& vp = f.WorldToClip;
+            auto& inv = f.ClipToRelativeWorld;
+            for (auto& row : vp) for (auto& v : row) v = 0;
+            for (auto& row : inv) for (auto& v : row) v = 0;
+            vp[0][0] = sx; vp[0][3] = -sx*x;
+            vp[1][2] = sy; vp[1][3] = -sy*z;
+            vp[2][1] = a;  vp[2][3] = b-a*y;
+            vp[3][1] = 1;  vp[3][3] = -y;
+            inv[0][0] = 1.f/sx;
+            inv[1][3] = 1;
+            inv[2][1] = 1.f/sy;
+            inv[3][2] = 1.f/b; inv[3][3] = -a/b;
+            return Move(f,orientation);
+        }
+
         // Call once per decoded frame, before building the acceleration structures.
         bool Apply(FrameData& f, const ViewAdjustments& view)
         {

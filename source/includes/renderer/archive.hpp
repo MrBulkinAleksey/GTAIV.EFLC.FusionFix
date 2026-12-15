@@ -93,6 +93,44 @@ namespace RenderScene::Archive
         return data;
     }
 
+    // The caller owns the seekable binary file. A zero frame count marks an
+    // unfinished stream until Finish succeeds. Live captures hash on the IO thread.
+    class Output
+    {
+        std::FILE* file;
+        Header header{};
+        uint64_t bytes = sizeof(Header);
+    public:
+        explicit Output(std::FILE* dest) : file(dest) {}
+        Output(const Output&) = delete;
+        Output& operator=(const Output&) = delete;
+        uint32_t Count() const { return header.count; }
+        bool Begin() { return file && std::fwrite(&header,sizeof(header),1,file)==1; }
+
+        bool Append(std::vector<uint8_t>& data)
+        {
+            if (data.size() < sizeof(Record) || data.size() > MaxBytes-bytes || Count() >= MaxFrames)
+                return false;
+            Record r;
+            std::memcpy(&r,data.data(),sizeof(r));
+            if (r.index != Count() || (!Count() && (!r.changed || r.motionOnly))) return false;
+            r.checksum = 0;
+            std::memcpy(data.data(),&r,sizeof(r));
+            r.checksum = Checksum(data.data(),data.size());
+            std::memcpy(data.data(),&r,sizeof(r));
+            if (std::fwrite(data.data(),1,data.size(),file)!=data.size()) return false;
+            bytes += data.size();
+            ++header.count;
+            return true;
+        }
+
+        bool Finish()
+        {
+            return Count() && std::fseek(file,0,SEEK_SET)==0 &&
+                std::fwrite(&header,sizeof(header),1,file)==1;
+        }
+    };
+
     inline void Validate(const Packet& p)
     {
         Require(p.InstanceCount <= MaxInstances && p.DynamicCount <= p.InstanceCount &&
