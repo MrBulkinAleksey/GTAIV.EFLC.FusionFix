@@ -225,6 +225,7 @@ namespace
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
     std::atomic<bool> profileRays{ false };
+    std::atomic<uint32_t> recordFrames{0};
     std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 }, disabledRaster{ 0 };
     std::atomic<bool> legacyFog{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
@@ -6027,8 +6028,12 @@ namespace
         auto snapshot = matched ? renderedScene.snapshot : published.load();
         // Regenerate the resident mesh stream when entering or leaving the
         // experimental renderer. The ordinary BLAS path drops static vertices.
+        const bool raster = currentFrame.Fx.Debug >= Protocol::RasterView;
+        shared.RecordFrames = raster ? recordFrames.load() : 0u;
+        // A recording needs a fresh resource stream, including unchanged textures.
+        constexpr uint32_t captureEpoch = 0x40000000u;
         const uint32_t epoch = (snapshot ? snapshot->sceneEpoch : 0) |
-            (currentFrame.Fx.Debug >= Protocol::RasterView ? Protocol::RasterEpoch : 0u);
+            (raster ? Protocol::RasterEpoch : 0u) | (shared.RecordFrames ? captureEpoch : 0u);
         const bool sceneChanged = epoch != link.sceneEpoch;
         if (sceneChanged)
         {
@@ -6392,6 +6397,7 @@ namespace
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
+                    recordFrames = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingRecordFrames", 0), 0, 600));
                     disabledRaster = uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & 127u;
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;

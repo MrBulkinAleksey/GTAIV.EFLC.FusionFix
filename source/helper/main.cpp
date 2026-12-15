@@ -45,6 +45,7 @@
 #include "PrepareInputs.h"
 #include "SpatialFallback.h"
 #include "gtaivscene.hpp"
+#include "scenerecorder.hpp"
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
 
@@ -1963,6 +1964,8 @@ namespace
         Device device;
         UpscaleInputs inputs;
         GtaIV::SceneSource gameScene;
+        RenderScene::Recorder recorder;
+        uint32_t capturedEpoch = 0;
         std::unique_ptr<DxrScene::Scene> rayTracingScene;
         DxrReflections::Pass<Device::Frames> rayTracingReflections;
         uint32_t previousSceneView = 0;
@@ -2057,6 +2060,7 @@ namespace
                 if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
                 {
                     rayTracingScene.reset();
+                    recorder.Stop();
                     gameScene.Reset();
                     rayTracingFailed = false;
                 }
@@ -2300,6 +2304,7 @@ namespace
             RequireGpu(device.Flush(), "retire ray tracing");
             rayTracingReflections.Release();
             rayTracingScene.reset();
+            recorder.Stop();
             gameScene.Reset();
         }
 
@@ -2316,8 +2321,15 @@ namespace
                 if (!rayTracingScene)
                     rayTracingScene = std::make_unique<DxrScene::Scene>();
                 if (auto* packet = gameScene.Acquire(shared.GameProcessId))
+                {
+                    const bool updated = packet->Serial != packet->SeenSerial;
                     rayTracingScene->Update(*packet,device.device.Get(),device.queue.Get(),Log,
                         dxrStartup == DxrStartup::Compiling);
+                    recorder.Observe(*packet,dynamicResolution ? shared.RenderWidth : width,
+                        dynamicResolution ? shared.RenderHeight : height,updated,
+                        capturedEpoch != packet->Frame.SceneEpoch,shared.LogPath,Log);
+                    capturedEpoch = packet->Frame.SceneEpoch;
+                }
                 if (rayTracingScene->Unavailable())
                     ReleaseFailedRayTracing();
             }
@@ -2876,6 +2888,7 @@ namespace
             fsr.Shutdown();
             inputs = {};
             device.ReleaseTextures();
+            recorder.Close();
             Log("Helper stopped");
             std::lock_guard lock(logMutex);
             if (gLog) fclose(gLog);
