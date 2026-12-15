@@ -14,7 +14,9 @@ from pathlib import Path
 from frame_capture_watch import call
 
 VIEWS = ("off", "albedo", "normals", "surface", "textures", "families", "sources", "lenses", "scene",
-         "depth", "scene-albedo", "scene-normals", "scene-surface", "meshes", "scene-textures")
+         "depth", "scene-albedo", "scene-normals", "scene-surface", "meshes", "scene-textures",
+         "raster-static", "raster-depth", "raster-albedo", "raster-normals", "raster-surface",
+         "raster-motion", "raster", "path", "raster-reduced")
 SHAPES = ("off", "rect", "disk", "tube")
 
 

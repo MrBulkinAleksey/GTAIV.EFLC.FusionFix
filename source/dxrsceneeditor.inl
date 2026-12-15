@@ -111,7 +111,9 @@ void SceneEditor()
         {
             auto& view = Upscaler::RayReflectionView;
             const auto current = view.load();
-            if (sceneKey) view.store(current >= Protocol::SceneView ? 0u : Protocol::SceneView);
+            if (sceneKey && (GetAsyncKeyState(VK_MENU)&0x8000))
+                view.store(current >= Protocol::RasterView ? 0u : 21u);
+            else if (sceneKey) view.store(current >= Protocol::SceneView ? 0u : Protocol::SceneView);
             else if (current < Protocol::SceneView) view.store(Protocol::SceneView + 1u);
             else view.store(current == Protocol::RasterView - 1u ? Protocol::SceneView :
                 current == Protocol::LastSceneView ? Protocol::RasterView : current + 1u);

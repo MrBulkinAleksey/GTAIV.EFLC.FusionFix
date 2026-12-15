@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 36). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 37). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 ## Sunlit vehicle paint
 
@@ -32,6 +32,30 @@ Press **Ctrl+Shift+F1** to start with depth comparison or advance through the ta
 | 14 | `scene-textures` | Magenta for no diffuse slot, red for an empty slot, amber for 1–64 pixels on the longest side, green for 65–128, cyan for 129–256 and violet for 257–512 |
 
 Depth comparison allows 5 cm or 0.5% of the camera distance, whichever is larger. Blue marks visible water in all diagnostics except normals. Compare depth with the mesh and texture views before concluding that a model is missing. LOD transitions, alpha cutouts, material differences and the DXR collection radius can also produce mismatches.
+
+## Experimental DX12 raster and G-buffer
+
+Enable DXR reflections first. **Ctrl+Shift+Alt+F2** enters mode 21 or exits the raster views. **Ctrl+Shift+F1** cycles within 15–23 while a raster view is selected. **Ctrl+Shift+F2** returns to normal from any raster view. The editor accepts `python3 tools/dxr_editor.py view raster` and the other names below. Alternatively set `RayTracingDebugView` in the INI and reload with **Ctrl+Shift+F10**.
+
+| Mode | Command | Display |
+| --- | --- | --- |
+| 15 | `raster-static` | Direct lighting on static opaque meshes. Rejected cutouts leave holes in this diagnostic |
+| 16 | `raster-depth` | Comparison with game depth, including moving meshes and cutout continuation |
+| 17 | `raster-albedo` | Material colour |
+| 18 | `raster-normals` | World-space shading normal |
+| 19 | `raster-surface` | Roughness, metalness and four times specular F0 in RGB |
+| 20 | `raster-motion` | Previous minus current UV in RG, mid-grey for zero. Blue marks dynamic surfaces |
+| 21 | `raster` | Hybrid lighting with one sampled diffuse or glossy continuation |
+| 22 | `path` | Experimental path tracing with up to three secondary segments, limited range and radiance clamping |
+| 23 | `raster-reduced` | Mode 21 with fewer game-side screen passes |
+
+Entering or leaving this group restarts scene streaming. Wait for mesh residency to settle. The helper culls indexed draw packets on the GPU and uses ExecuteIndirect to draw a visibility buffer. Posed meshes reuse skinning output. A compute pass resolves material textures and normals, water coverage and, in lit hybrid views, pane transmission and the nearest vehicle pane reflection. Near-field parallax uses profile contrast as a height approximation. Only stable opaque surfaces accumulate indirect light. Dynamic geometry and water may be noisy.
+
+In mode 16, grey means agreement within 5 cm or 0.5% of camera distance, whichever is larger. Red means missing geometry, orange farther, turquoise nearer, magenta helper-only geometry, blue water and black empty background. Search UpscalerHelper.log for `DX12 coverage mode` to compare pixel counts and submitted versus candidate draws. Check a stationary view, turn past a car and then cross a streaming boundary. Compare 21 and 23 with the same camera and resolution after warm-up.
+
+Mode 23 skips game-side SSR, SSGI, contact shadows and the SSR cloud map after a successful reduced submission on the preceding frame. Camera cuts and gaps restore those passes. Base RAGE rendering still supplies comparison depth, the water guide and fallback. Missing meshes within a submitted frame can show sky. Native temporal processing still uses game guides. FSR and DLSS use the new depth and motion. The renderer covers the resident DXR scene and does not reproduce every game effect.
+
+The extra targets cost roughly 108 bytes per allocated pixel (214 MiB at 1920×1080), plus packets and retained mesh data. Targets can remain allocated until resize or device release. Static geometry now counts toward the residency budget in these modes. Neither speed nor visual equivalence has been verified.
 
 ## Wet reflections and animated signs
 
