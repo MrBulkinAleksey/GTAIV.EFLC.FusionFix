@@ -35,7 +35,7 @@ namespace DxrScene
         uint32_t meshSlot;       // mesh hash, packed PBR override or emissive multiplier bits
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
         float previous[3][4];
-        uint32_t motionFrame, valid, staticBuilding, extraFlags;
+        uint32_t motionFrame, valid, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
         uint32_t surface, layers, tint, damage;
         float current[3][4]; // deferred hit material frame
     };
@@ -331,7 +331,7 @@ namespace DxrScene
             std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
             bool colors = false, tangents = false;
             uint32_t Words() const { return static_cast<uint32_t>(normals.size() + uvs.size()); }
-            uint32_t triangleOffset = 0;
+            uint32_t triangleOffset = 0, blockerOffset = 0;
             bool dynamic = false;
             bool deform = false;
             std::vector<uint8_t> pose; // exact GPU skin input for the resident BLAS
@@ -988,6 +988,10 @@ namespace DxrScene
             // mesh remains visible to all rays, including the cosine estimator.
             std::vector<EmitterTriangle> guides;
             float guideAreas[8]{};
+            // Four direct-mapped opaque face candidates per rigid mesh.
+            // Keep the original three positions, without normal or UV quantisation.
+            float blockers[4][9]{}, areas[4]{};
+            bool hasBlockers = false;
             const bool tangents = hasUvs && !dynamic && (mesh.Flags & Protocol::GeometryFlags::Tangents);
             const uint32_t tangentBase = triCount * (hasColors ? 6u : 3u);
             std::vector<uint32_t> uvs(tangentBase + (tangents ? triCount * 2u : 0u), 0u);
@@ -1004,6 +1008,20 @@ namespace DxrScene
                     const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
                     const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
                     normals[t] = PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                    if (!dynamic && !cutout && !emissive && !storefront)
+                    {
+                        const float x = uy*vz-uz*vy, y = uz*vx-ux*vz, z = ux*vy-uy*vx;
+                        const float area2 = x*x+y*y+z*z;
+                        const unsigned bin = t & 3u;
+                        if (area2 > 0.04f && area2 > areas[bin] && std::isfinite(area2))
+                        {
+                            areas[bin] = area2;
+                            std::memcpy(blockers[bin], p0, 12);
+                            std::memcpy(blockers[bin]+3, p1, 12);
+                            std::memcpy(blockers[bin]+6, p2, 12);
+                            hasBlockers = true;
+                        }
+                    }
                     if (emissive && !dynamic && !storefront && hasUvs)
                     {
                         const EmitterTriangle tri{ {p0[0],p0[1],p0[2]}, {ux,uy,uz}, {vx,vy,vz} };
@@ -1103,6 +1121,12 @@ namespace DxrScene
             entry.bytes = bytes;
             entry.normals = std::move(normals);
             entry.emitters = std::move(guides);
+            if (hasBlockers)
+            {
+                entry.blockerOffset = static_cast<uint32_t>(uvs.size());
+                uvs.resize(uvs.size() + sizeof(blockers)/sizeof(uint32_t));
+                std::memcpy(uvs.data()+entry.blockerOffset, blockers, sizeof(blockers));
+            }
             entry.uvs = std::move(uvs);
             entry.colors = hasColors;
             entry.tangents = tangents;
@@ -1805,8 +1829,11 @@ namespace DxrScene
                 // the chassis key available to recessed lens hits without a new buffer.
                 meta.damage = (instance.Flags & Protocol::InstanceFlags::Vehicle) ? instance.Owner : instance.Damage;
                 meta.extraFlags = instance.Flags & ~0xffu;
-                meta.staticBuilding = i >= shared->DynamicCount && !bottom.dynamic &&
+                meta.blockerInfo = i >= shared->DynamicCount && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::Building) && !bottom.cutout;
+                if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&
+                    !(instance.Surface & Protocol::SurfaceFlags::LodTransition))
+                    meta.blockerInfo |= (meta.uvOffset + bottom.blockerOffset) << 1;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
                 meta.meshSlot = (emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr)) ?

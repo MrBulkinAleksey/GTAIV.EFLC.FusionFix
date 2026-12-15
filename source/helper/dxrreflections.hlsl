@@ -75,7 +75,7 @@ cbuffer SceneEffects : register(b2)
     uint4 lensHistory[16]; // previous 1-based vehicle row in high half, changed channels in low half
     uint4 lampHistory[16]; // previous one-based aperture index, zero on a change
     uint4 signChanges[4];
-    uint nightChanged; uint3 emissionPadding;
+    uint nightChanged, blockerCount, reuseBlockers, reservedVisibility;
     float3 visibilityOrigin;
     uint uncertainBounds;
     uint4 visibilityColumns[128];
@@ -220,9 +220,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Fresh GI paths, compatible candidates and verified reuse.
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
-#define WATER_TILE_COUNT 40
+#define WATER_TILE_COUNT 42
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 41
+#define LENS_START 43
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -1202,7 +1202,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         info.albedo = float3(0.45, 0.45, 0.46);
     }
-    info.staticBuilding = stamp.z != 0u;
+    info.staticBuilding = (stamp.z & 1u) != 0u;
     info.ticker = (stamp.w & 256u) != 0u; // InstanceFlags::Ticker
     // Restrict material overrides to known shader families. Keep the texture
     // response within each family, including the coarse fallback without maps.
@@ -1457,8 +1457,9 @@ float3 InspectHit(HitInfo hit, float3 shaded)
     return shaded;
 }
 
-bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, out bool building)
+bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, out uint key)
 {
+    key = 0u;
     building = false;
     if (maxDist <= 0.05) return false;
     CountEvent(5);
@@ -1478,8 +1479,17 @@ bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, out bool buildi
             masked.CommitNonOpaqueTriangleHit();
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    building = instanceMeta.Load(masked.CommittedInstanceID() * MetaStride + 88u) != 0u;
+    uint instanceId = masked.CommittedInstanceID();
+    uint info = instanceMeta.Load(instanceId * MetaStride + 88u);
+    building = (info & 1u) != 0u;
+    if (info >> 1u) key = 1u + 4u*instanceId + (masked.CommittedPrimitiveIndex() & 3u);
     return true;
+}
+
+bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, out bool building)
+{
+    uint key;
+    return QueryBlocker(origin,dir,maxDist,building,key);
 }
 
 bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
@@ -3913,6 +3923,54 @@ float BlockedPower(float3 origin, float3 target, float power)
     return TraceShadowAny(origin, delta / distance, distance - 0.35) ? power : 0.0;
 }
 
+RWTexture2D<uint> localBlocker : register(u30);
+
+// The key is only a hint. Test a real, currently opaque triangle against
+// this frame's finite segment. Even a reused instance index is safe because
+// both geometry and transform come from the current TLAS metadata.
+bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
+{
+    if (!key || (key-1u)/4u >= blockerCount) return false;
+    uint address = ((key-1u)/4u) * MetaStride;
+    uint offset = instanceMeta.Load(address+88u) >> 1u;
+    if (!offset) return false;
+    uint p = (offset + ((key-1u)&3u)*9u) * 4u;
+    float3 a = asfloat(surfaceUvs.Load3(p));
+    float3 b = asfloat(surfaceUvs.Load3(p+12u));
+    float3 c = asfloat(surfaceUvs.Load3(p+24u));
+    float3x4 m = float3x4(asfloat(instanceMeta.Load4(address+112u)),
+        asfloat(instanceMeta.Load4(address+128u)),asfloat(instanceMeta.Load4(address+144u)));
+    float3 e1 = mul(m,float4(b-a,0)), e2 = mul(m,float4(c-a,0));
+    float3 q = cross(dir,e2);
+    float det = dot(e1,q);
+    if (abs(det) < max(1e-5,0.015*length(e1)*length(e2))) return false;
+    float3 s = origin - mul(m,float4(a,1));
+    float3 h = cross(s,e1);
+    float3 uvT = float3(dot(s,q),dot(h,dir),dot(h,e2))/det;
+    // Leave grazing rays, shared edges and endpoints to hardware.
+    return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && uvT.z > 0.055 && uvT.z < limit-0.015;
+}
+
+float DominantShadow(uint2 cell, float3 origin, float3 target, float power)
+{
+    if (!blockerCount) return BlockedPower(origin,target,power);
+    float3 delta = target-origin;
+    float dist = length(delta);
+    if (dist <= 0.4) return 0.0;
+    CountEvent(40);
+    float3 dir = delta/dist;
+    uint key = reuseBlockers ? localBlocker[cell] : 0u;
+    if (OccludesSegment(key,origin,dir,dist-0.35))
+    {
+        CountEvent(41);
+        return power;
+    }
+    bool building;
+    bool blocked = QueryBlocker(origin,dir,dist-0.35,building,key);
+    localBlocker[cell] = key;
+    return blocked ? power : 0.0;
+}
+
 float3 DiffuseDirection(float3 n, float2 sampleUV)
 {
     const float3 t = normalize(cross(abs(n.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), n));
@@ -4383,7 +4441,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     }
     float blocked = 0.0;
     if (powerPair.x >= 0.002)
-        blocked += BlockedPower(origin, lights[best.x].position, powerPair.x);
+        blocked += DominantShadow(cell, origin, lights[best.x].position, powerPair.x);
     if (powerPair.y >= 0.002)
         blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
     const float scale = 0.45 / incident;
@@ -4657,6 +4715,7 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
     lightingDelta[id.xy] = 0.0;
+    if (blockerCount && !reuseBlockers) localBlocker[id.xy] = 0u;
     if (passOptions.y) fastLighting[id.xy] = float4(0,0,0,-1);
 #ifndef DEFERRED_DIFFUSE
     if (giMode) giReservoirs[id.xy * uint2(4,2) + uint2(3,0)] = 0u;

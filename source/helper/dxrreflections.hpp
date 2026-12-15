@@ -416,6 +416,15 @@ namespace DxrReflections
                 }
                 lighting = lighting && (traceWater || (frame->Flags & F::Lighting));
                 const bool surfaceLighting = lighting && wantsSurface;
+                if (surfaceLighting && (frame->Flags & F::LocalShadows) && !blockers && !blockersFailed)
+                {
+                    try { blockers = CreateUavTexture((texWidth+1)/2, (texHeight+1)/2, DXGI_FORMAT_R32_UINT); }
+                    catch (const std::exception& ex)
+                    {
+                        blockersFailed = true;
+                        log("DXR opaque blocker cache unavailable: %s", ex.what());
+                    }
+                }
                 if (lighting && ((!nativeOutput && !litComposite) || (surfaceLighting && !lightingDelta)))
                 {
                     try
@@ -873,6 +882,11 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, sizeof(visibility));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
+                if (surfaceLighting && blockers && (cb.flags & F::LocalShadows))
+                {
+                    changes.blockerCount = scene.PlacedInstances();
+                    changes.reuseBlockers = blockersValid && (cb.flags & F::HistoryValid);
+                }
                 if (reflections && scene.HasEmissive())
                     MapLenses(scene.MovingInstances(), frame->Fx, (cb.flags & F::HistoryValid) != 0, changes.lenses);
                 else
@@ -1046,6 +1060,7 @@ namespace DxrReflections
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 8);
                     if (surfaceLighting)
                     {
+                        blockersValid = changes.blockerCount != 0;
                         cmd->SetPipelineState(deferred ? psoShadeLighting.Get() : psoLighting.Get());
                         cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                         UavBarrier(cmd, nullptr);
@@ -1146,7 +1161,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 19;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 30;
+        static constexpr UINT UavCount = 31;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -1170,7 +1185,7 @@ namespace DxrReflections
             LensMap lenses;
             uint32_t lamps[64];
             uint32_t signs[16];
-            uint32_t night;
+            uint32_t night, blockerCount, reuseBlockers, reserved;
         };
         static_assert(Protocol::MaxEmissiveDraws == 512);
         static constexpr UINT64 VisibilityOffset = (HistoryOffset + sizeof(EmissionHistory) + 15) & ~UINT64(15);
@@ -1193,7 +1208,7 @@ namespace DxrReflections
         LightHistory lightHistory;
         NeeCache nee;
         Ripples ripples;
-        static constexpr UINT EventCount = 41; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 43; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1322,7 +1337,8 @@ namespace DxrReflections
 
         UINT descriptorSize = 0;
         uint32_t texWidth = 0, texHeight = 0, activeWidth = 0, activeHeight = 0;
-        ComPtr<ID3D12Resource> fastLighting, oldFastLighting;
+        ComPtr<ID3D12Resource> fastLighting, oldFastLighting, blockers;
+        bool blockersValid = false, blockersFailed = false;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
         bool giFailed = false, lastGi = false;
@@ -1521,6 +1537,9 @@ namespace DxrReflections
                 log("DXR sign sampling per frame: %llu triangle rays (%llu lit), %llu bounds rays (%llu lit), %llu visibility queries, %llu avoided",
                     events[20]/profiles, events[21]/profiles, events[22]/profiles, events[23]/profiles,
                     events[32]/profiles, (events[20] + events[22] - events[32])/profiles);
+            if (events[40])
+                log("DXR dominant local shadows per frame: %.0f queries, %.0f verified opaque blockers",
+                    double(events[40])/profiles, double(events[41])/profiles);
             if (events[36] || events[38])
                 log("DXR empty segments per frame: glass %.0f/%.0f, emitters %.0f/%.0f",
                     double(events[37])/profiles, double(events[36])/profiles, double(events[39])/profiles, double(events[38])/profiles);
@@ -1723,6 +1742,8 @@ namespace DxrReflections
             previousLighting.Reset();
             lightingSurface.Reset();
             previousSurface.Reset();
+            blockers.Reset();
+            blockersValid = blockersFailed = false;
             fastLighting.Reset();
             oldFastLighting.Reset();
             probes.Reset();
@@ -1876,6 +1897,7 @@ namespace DxrReflections
             makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 30, blockers.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 28, fastLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 29, oldFastLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 27, mirrorLayer.Get(), DXGI_FORMAT_R32_UINT);
