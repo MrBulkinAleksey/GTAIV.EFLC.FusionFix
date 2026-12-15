@@ -167,6 +167,14 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 3. **Night lighting and fog.** Compare a quiet street with a dense intersection. Check fog in wet pavement, glass and water while rotating the camera. Record CPU frame time and GPU reflection and lighting times. At 64 or more lights the helper builds a tree each frame. Shaders use it outside the grid and in cells with more than 48 candidates. Reflected fog integrates one or two samples along the reflected segment. Check for changes at the grid boundary.
 4. **Water.** Start, turn and stop a speedboat, then move the camera along the wake. Check foam decay, spray occlusion against the hull, camera cuts and frame time near several boats. Compare a quay and a shallow beach with refraction and caustics on and off. Shore contact uses visible neighbours. Shallow breakers also use a bottom hit when available. Surf changes shading inside the water mask. Spray uses up to four clusters of six procedural drops per pixel.
 
+## Volumetric light
+
+Enable `RayTracedVolumeFog = 1` under `[REFLECTIONS]`. Textured signs follow `RayTracedEmissive` and the GI master switch. The moving sun shadow field follows the game's cloud shadow settings. It samples the same deck as deferred lighting on an 8 × 8 grid covering the projected 96 m fog volume.
+
+Compare `RayTracingLegacyFog = 0` and `1` under `[DEBUG]` with **Ctrl+Shift+F10**. This switches between the new volume and the original strongest-lamp integrator independently of the performance mask. The new path uses about 14.1 MiB for two GPU histories. It rechecks visibility after resampling. Reflections interpolate the previous volume at four points and recompute scattering for their own direction. Outside the previous view, after a cut or near a flashing light, they use the original pressure-dependent direct estimate.
+
+Check overlapping headlights and a flashing emergency vehicle passing a coloured sign. Look for lingering red or blue fog in windows and on wet roads. Cross a shadow boundary in daylight and turn towards the sun. Compare total GPU time at similar budget pressure and use bit 1024 to time fog on the direct queue. With ray counters enabled, `DXR volume cache per frame` reports accepted reflected samples out of all attempted lookups, fresh lamp reservoirs and merged candidates. A cache hit can improve lighting even when the previous budget would have skipped a shadow ray.
+
 ## Checking DXR world startup
 
 The first successful upscale can occur before any DXR pipeline has finished compiling. In the helper log, compare each `DXR driver begin` with its corresponding `DXR driver end`. The rendering thread reports ready pipelines separately. When the adapter name contains RADV, the primary reflection shader uses DirectTrace with the full material model, ordinary lamp lists and no material sorting. Bit 32 therefore has no effect on that path.

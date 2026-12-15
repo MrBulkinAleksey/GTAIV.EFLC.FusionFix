@@ -231,9 +231,10 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Fresh GI paths, compatible candidates and verified reuse.
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
-#define WATER_TILE_COUNT 46
+// Reflected fog lookups, accepted lookups, fresh reservoirs, successful merges.
+#define WATER_TILE_COUNT 50
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 47
+#define LENS_START 51
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -2730,17 +2731,18 @@ uint FogAddress(uint2 xy, uint layer)
     return xy.x + 160u * (xy.y + 90u * layer);
 }
 
-bool PreviousFogCell(float3 p, out uint address)
+bool PreviousFogCoord(float3 p, out float3 coord)
 {
-    address = 0u;
+    coord = 0.0;
     if (fogPreviousSlices <= 0.0) return false;
     float4 clip = mul(relativeWorldToPreviousClip, float4(p - EyePosition(), 1.0));
     if (clip.w <= 0.01) return false;
     float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
     float d = length(p - fogPreviousEye);
     if (any(uv < 0.0) || any(uv >= 1.0) || d >= 96.0) return false;
-    uint layer = min(uint(fogPreviousSlices)-1u, uint(sqrt(d / 96.0) * fogPreviousSlices));
-    address = FogAddress(min(uint2(uv * float2(160,90)), uint2(159,89)), layer);
+    // Midpoint of boundaries k^2 and (k+1)^2 is (k+0.5)^2 + 0.25.
+    float z = sqrt(max(0.0,d * fogPreviousSlices * fogPreviousSlices / 96.0 - 0.25));
+    coord = clamp(float3(uv * float2(160,90),z) - 0.5,0.0,float3(159,89,fogPreviousSlices-1.0));
     return true;
 }
 
@@ -2794,6 +2796,36 @@ float FogLocalPhase(float3 view, uint packed)
     return 0.55 + 0.45 * FogPhase(dot(view,UnpackOctNormal(oct)),0.32);
 }
 
+// Interpolate the tetrahedron enclosing the reflected point. Each vertex
+// supplies its own incoming direction. Four reads cover all three axes.
+bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
+{
+    incident = 0.0;
+    float3 coord;
+    if (!PreviousFogCoord(p,coord)) return false;
+    uint3 a = uint3(coord);
+    uint3 stride = uint3(a.x < 159u ? 1u : 0u, a.y < 89u ? 160u : 0u,
+                         a.z + 1u < uint(fogPreviousSlices) ? 14400u : 0u);
+    float3 f = frac(coord);
+    if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
+    if (f.y < f.z) { f.yz = f.zy; stride.yz = stride.zy; }
+    if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
+    uint base = FogAddress(a.xy,a.z);
+    uint4 taps = base + uint4(0u,stride.x,stride.x+stride.y,stride.x+stride.y+stride.z);
+    float4 weights = float4(1.0-f.x,f.x-f.y,f.y-f.z,f.z);
+    [unroll]
+    for (uint j = 0u; j < 4u; ++j)
+    {
+        uint4 old = oldFogCells[taps[j]];
+        // A previous police flash must never persist in a reflection.
+        if ((old.z & 0x8000u) && weights[j] > 0.0) return false;
+        float4 value = FogIncident(old);
+        value.rgb *= FogLocalPhase(view,old.w >> 16u);
+        incident += value * weights[j];
+    }
+    return true;
+}
+
 float3 FogLampPower(LocalLight lamp, float3 p, out float3 delta)
 {
     delta = lamp.position - p;
@@ -2839,6 +2871,7 @@ void MergeFogLight(inout FogReservoir r, uint2 old, float3 p, float fresh, inout
     float power = RadiancePeak(FogLampPower(lamp,p,delta));
     float weight = power * f16tof32(old.y);
     if (weight <= 0.0 || !isfinite(weight)) return;
+    CountEvent(49);
     OfferFogLight(r,id,min(weight,2.0*fresh)*float(count),seed);
     r.samples += count;
 }
@@ -2857,7 +2890,7 @@ float3 SampleFogLights(float3 p, uint previous, uint2 old, inout uint seed,
     inout uint hint, out uint2 meta)
 {
     meta = 0u;
-    if (!fogHasLamp) return 0.0;
+    if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
     uint slice;
     LightIterator it = BeginFogLights(p,slice);
     FogReservoir r = (FogReservoir)0;
@@ -2881,6 +2914,7 @@ float3 SampleFogLights(float3 p, uint previous, uint2 old, inout uint seed,
     float3 result = 0.0;
     if (r.sum > 0.0)
     {
+        CountEvent(48);
         r.samples = 1u;
         float fresh = r.sum;
         if (previous != 0xffffffffu)
@@ -2971,17 +3005,10 @@ float4 ReflectedAir(RayDesc ray, float reach)
         float3 p = ray.Origin + (float(j) + 0.5) * ds * ray.Direction;
         float opacity = 1.0 - exp(-ds * AirDensity(p));
         float3 light = ambientColor * ambientScale;
-        uint address;
-        bool cached = PreviousFogCell(p, address);
-        float4 incident = 0.0;
-        if (cached)
-        {
-            uint4 old = oldFogCells[address];
-            incident = FogIncident(old);
-            incident.rgb *= FogLocalPhase(ray.Direction,old.w >> 16u);
-            // Do not replay a police flash from the previous frame.
-            if (old.z & 0x8000u) cached = false;
-        }
+        CountEvent(46);
+        float4 incident;
+        bool cached = ReflectedFogSample(p,ray.Direction,incident);
+        if (cached) CountEvent(47);
         if (sunIntensity > 0.0)
         {
             float phase = FogSunPhase(dot(ray.Direction,sunDirection));
@@ -4953,10 +4980,15 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         float3 lamp;
         if (fogCache)
         {
-            uint previous;
+            uint previous = 0xffffffffu;
             uint4 history = 0u;
-            if (PreviousFogCell(p,previous)) history = oldFogCells[previous];
-            else previous = 0xffffffffu;
+            float3 coord;
+            if (PreviousFogCoord(p,coord))
+            {
+                uint3 cell = uint3(coord + 0.5);
+                previous = FogAddress(cell.xy,cell.z);
+                history = oldFogCells[previous];
+            }
             uint2 meta;
             lamp = SampleFogLights(p,previous,history.zw,seed,lampHint,meta);
             lamp += FogSign(p);
