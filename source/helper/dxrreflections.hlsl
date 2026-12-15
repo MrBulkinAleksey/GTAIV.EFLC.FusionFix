@@ -1892,7 +1892,7 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
 
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
-float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight)
+float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight)
 {
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
@@ -1928,7 +1928,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     // Balance heuristic for one cosine ray and one uniform rectangle sample.
     // The rectangle's solid angle density is 1 / (area * cos(theta)^3).
     float cosD = dot(diffuseDir, axis);
-    if (cosD > 0.0 && all(abs(float2(dot(diffuseDir,u), dot(diffuseDir,v))) <= halfSize * cosD))
+    if (needWeight && cosD > 0.0 && all(abs(float2(dot(diffuseDir,u), dot(diffuseDir,v))) <= halfSize * cosD))
     {
         float ratio = saturate(dot(diffuseDir,n)) * area * cosD*cosD*cosD / 3.14159265;
         diffuseWeight = ratio / (1.0 + ratio);
@@ -1977,7 +1977,7 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
     return pdf;
 }
 
-float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight)
+float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight = true)
 {
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy - 64.0) / 8.0));
@@ -1997,7 +1997,7 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
-    if (total <= 1e-6) return SampleSignBounds(origin, n, diffuseDir, state, diffuseWeight);
+    if (total <= 1e-6) return SampleSignBounds(origin, n, diffuseDir, state, diffuseWeight, needWeight);
 
     weights /= total;
     float pick = Random(state);
@@ -2012,7 +2012,9 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     float edge = Random(state);
     float3 delta = target.p - origin + radial * lerp(target.u, target.v, edge);
     bool companion = any(diffuseDir != 0.0);
-    if (companion)
+    // The guided estimator still has a companion on misses. Only the
+    // reciprocal weight for the diffuse contribution can be skipped.
+    [branch] if (companion && needWeight)
     {
         float cosine = saturate(dot(n,diffuseDir)) / 3.14159265;
         diffuseWeight = cosine / max(1e-8, cosine + NeePdf(ids, weights, origin, diffuseDir));
@@ -5227,9 +5229,10 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
             float t, diffuseWeight;
-            float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight);
             uint animated;
             const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t, animated, true);
+            const bool needWeight = (disabledOptimizations & 33554432u) || t >= 0.0;
+            float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight, needWeight);
             if (t >= 0.0)
             {
                 indirect *= emission.a;

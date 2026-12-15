@@ -320,6 +320,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t MeshMembership = 4194304u;
         constexpr uint32_t DescriptorBlocks = 8388608u;
         constexpr uint32_t NeeUploads = 16777216u;
+        constexpr uint32_t SignWeights = 33554432u;
     }
 
     struct Effects
