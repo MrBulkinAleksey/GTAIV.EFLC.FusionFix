@@ -772,7 +772,7 @@ namespace DxrReflections
                 const auto sampling = cb.flags & (Protocol::ReflectionFlags::Adaptive | Protocol::ReflectionFlags::RoughRays |
                     Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget |
                     Protocol::ReflectionFlags::Reflections | Protocol::ReflectionFlags::Lighting |
-                    Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI | F::Reservoirs);
+                    Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI | F::Reservoirs | F::Probes | F::Fog);
                 if (!hasHistory || lastFrame + 1u != frame->FrameIndex || sampling != lastSampling)
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 // Only the same shared glass output from the immediately preceding scene frame.
@@ -901,6 +901,7 @@ namespace DxrReflections
                     std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
                     fog.previousSlices = lastFogSlices;
                 }
+                const bool hashLighting = reuse || reflections || cb.giMode || (cb.flags & F::Probes);
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
@@ -941,7 +942,7 @@ namespace DxrReflections
                     const int y0 = (std::max)(0, cell(l, 1, -r)), y1 = (std::min)(15, cell(l, 1, r));
                     uint32_t lightKey = quantize(l.InverseRadius) ^ l.Flags ^
                         (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
-                    if (reuse || reflections || traceWater || cb.giMode)
+                    if (hashLighting || traceWater)
                         for (int j = 0; j < 3; ++j)
                             lightKey = lightKey * 16777619u + quantize(l.Position[j]) + quantize(l.Color[j]) * 257u +
                                 quantize(l.Direction[j]) * 65537u;
@@ -953,7 +954,7 @@ namespace DxrReflections
                             cb.windowMasks[index] |= fogSlabs;
                             if (l.Flags & Protocol::LightFlags::Emergency)
                                 cb.windowMasks[index] |= 1u << (16u + i / 32u);
-                            if (reuse || reflections || traceWater || cb.giMode) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
+                            if (hashLighting || traceWater) cb.cellKeys[index] = cb.cellKeys[index] * 16777619u + lightKey;
                         }
                 }
                 if (lampCount > 64)
@@ -972,7 +973,7 @@ namespace DxrReflections
                         for (int x = (std::max)(0, cell(l, 0, -margin)); x <= x1; ++x)
                             cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
-                if (reuse || reflections || cb.giMode) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
+                if (hashLighting) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 // Both reservoirs refer to the same previous frame's lamp ranking.
@@ -980,7 +981,7 @@ namespace DxrReflections
                 const bool trackLights = useReservoirs || fog.cache;
                 if (!trackLights || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
-                cb.probeHistory = probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
+                cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
                 {

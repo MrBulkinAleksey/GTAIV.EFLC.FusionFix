@@ -5151,21 +5151,36 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const uint2 address = ProbeAddress(tag);
     bool valid = false;
     // An 11-bit stamp is exact in FP16. A collision only delays refresh.
-    float epoch = float(cacheEpoch & 2047u);
-    bool changed = false;
+    float epoch = float(Hash(ScreenSlot(float3(tag)*ProbeStep,0u)) & 2047u);
+    float previousEpoch = epoch;
     if (probeHistory)
     {
         float4 oldTag = probeAtlas[address];
         valid = all(oldTag.xyz == float3(tag));
-        changed = oldTag.w != epoch;
+        previousEpoch = oldTag.w;
     }
-    nextProbeAtlas[address] = float4(float3(tag), epoch);
+    bool changed = previousEpoch != epoch;
     uint state = Hash(1u + address.x + address.y * 112u + frame * 0x9e3779b9u);
     // Give near-field probes more updates at the same expected budget.
     // The central 8x8x4 cells are exactly one eighth of the grid.
     bool nearEye = all(id.xy >= 4u) && all(id.xy < 12u) && id.z >= 2u && id.z < 6u;
     float skipRate = (flags & FlagAdaptive) ? (nearEye ? 0.40 : 0.80) : 0.75;
-    if (!valid || changed || Random(state) >= skipRate * budgetPressure)
+    bool update = !valid || Random(state) >= skipRate * budgetPressure;
+    // Transfer slots from unchanged probes to changed neighbours. Keep
+    // newly exposed cells and the exact per-wave ray budget even in traffic.
+    if ((flags & FlagAdaptive) && budgetPressure > 0.0)
+    {
+        // Periodically protect each unchanged cell from starvation.
+        bool donate = valid && update && !changed && ((lane + frame) & 3u) != 0u;
+        bool request = valid && !update && changed;
+        uint transfers = min(WaveActiveCountBits(donate),WaveActiveCountBits(request));
+        uint donorRank = WavePrefixCountBits(donate);
+        uint requestRank = WavePrefixCountBits(request);
+        if (donate && donorRank < transfers) update = false;
+        if (request && requestRank < transfers) update = true;
+    }
+    nextProbeAtlas[address] = float4(float3(tag),update ? epoch : previousEpoch);
+    if (update)
     {
         // Reserve one contiguous run per active wave, including partial waves.
         const uint lanes = WaveActiveCountBits(true);
@@ -5212,7 +5227,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (keep)
         {
             const float4 old = probeAtlas[at];
-            value = lerp(old, value, (item & 128u) ? 0.32 : (abs(old.w - d) > 4.0 ? 0.16 : 0.08));
+            value = lerp(old, value, (item & 128u) ? 0.22 : (abs(old.w - d) > 4.0 ? 0.16 : 0.08));
         }
         nextProbeAtlas[at] = value;
     }
@@ -5660,7 +5675,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             target += LightDisk(delta/d,diskSeed) * radius;
         }
         blocked = CachedShadow(firstHint, origin, target, powerPair.x);
-        if (!(qualityFlags & 2u) && !blocked && d > 0.6 && d < 20.0 &&
+        if (!(qualityFlags & 2u) && blocked == 0.0 && d > 0.6 && d < 20.0 &&
             budgetPressure < 0.65 && powerPair.x > incident * 0.12)
         {
             RayDesc pane;
