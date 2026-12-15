@@ -1120,6 +1120,7 @@ namespace DxrReflections
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);
+        static_assert(OptionsOffset - NeeOffset == 58112); // NeeGuides up to passOptions
         static constexpr UINT64 TreeOffset = OptionsOffset + 16;
         static constexpr UINT64 EffectsOffset = (TreeOffset + sizeof(LightTree) + 255) & ~UINT64(255);
         // Each light-grid cell indexes up to 96 live LED runs in b2.

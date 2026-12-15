@@ -1539,6 +1539,7 @@ cbuffer NeeGuides : register(b1)
     float4 rippleSources[32];
     float4 ripplePower[8];
     uint4 rippleCells[256];
+    uint4 sprayMotion[8];
     uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, reserved
     float4 lightNodes[256]; // min position / max power, max position / min inverse radius
     uint4 lightOrder[64];
