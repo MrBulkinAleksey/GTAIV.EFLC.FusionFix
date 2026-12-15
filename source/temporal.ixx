@@ -2403,13 +2403,13 @@ public:
             rtInput.Wetness = rtTargets.Wetness;
             rtInput.GlassRoughness = rtTargets.GlassRoughness;
             rtInput.FullRoughness = rtTargets.FullRoughness;
-            rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, 200.0f);
             rtInput.NearClip = CurrentCamera.Near;
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
             rtInput.Fx.Debug = Upscaler::RayReflectionView.load();
             static uint32_t previousSceneView = 0;
             const uint32_t sceneView = rtInput.Fx.Debug >= RayTracingSceneProtocol::SceneView ? rtInput.Fx.Debug : 0u;
+            rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, sceneView ? 500.0f : 200.0f);
             if (sceneView != previousSceneView) frame.Reset = true;
             previousSceneView = sceneView;
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
@@ -2429,6 +2429,80 @@ public:
             }
             rtInput.WaterTimeMs = CTimer::m_snTimeInMilliseconds ? *CTimer::m_snTimeInMilliseconds : 0u;
             rtInput.CloudCover = rtTargets.CloudCover;
+            // CPU fallback from CClock / CWeather when RAGE 3D passes are skipped or haven't populated sky/sun constants.
+            {
+                const float sunLen2 = rtInput.SunDirection[0] * rtInput.SunDirection[0] +
+                    rtInput.SunDirection[1] * rtInput.SunDirection[1] +
+                    rtInput.SunDirection[2] * rtInput.SunDirection[2];
+                const float skySum = rtInput.SkyZenithColor[0] + rtInput.SkyZenithColor[1] + rtInput.SkyZenithColor[2] +
+                    rtInput.SkyHorizonColor[0] + rtInput.SkyHorizonColor[1] + rtInput.SkyHorizonColor[2];
+                const float hour = (CClock::ms_nGameClockHours && CClock::ms_nGameClockMinutes)
+                    ? float(CClock::GetHours()) + float(CClock::GetMinutes()) / 60.0f
+                    : 12.0f;
+                const float rainNow = CWeather::Rain ? std::clamp(*CWeather::Rain, 0.0f, 1.0f) : 0.0f;
+                auto weatherProps = [](CWeather::eWeatherType w, float& cloud, float& fog) {
+                    switch (w)
+                    {
+                        case CWeather::EXTRASUNNY:  cloud = 0.08f; fog = 0.0004f; break;
+                        case CWeather::SUNNY:       cloud = 0.22f; fog = 0.0007f; break;
+                        case CWeather::SUNNY_WINDY: cloud = 0.30f; fog = 0.0008f; break;
+                        case CWeather::CLOUDY:      cloud = 0.72f; fog = 0.0014f; break;
+                        case CWeather::RAIN:        cloud = 0.90f; fog = 0.0026f; break;
+                        case CWeather::DRIZZLE:     cloud = 0.80f; fog = 0.0022f; break;
+                        case CWeather::FOGGY:       cloud = 0.65f; fog = 0.0065f; break;
+                        case CWeather::LIGHTNING:   cloud = 0.96f; fog = 0.0032f; break;
+                        default:                    cloud = 0.25f; fog = 0.0008f; break;
+                    }
+                };
+                float wCloud = 0.25f, wFog = 0.0008f;
+                if (CWeather::OldWeatherType && CWeather::NewWeatherType && CWeather::InterpolationValue)
+                {
+                    float c0 = 0.25f, f0 = 0.0008f, c1 = 0.25f, f1 = 0.0008f;
+                    weatherProps(*CWeather::OldWeatherType, c0, f0);
+                    weatherProps(*CWeather::NewWeatherType, c1, f1);
+                    const float t = std::clamp(*CWeather::InterpolationValue, 0.0f, 1.0f);
+                    wCloud = c0 + (c1 - c0) * t;
+                    wFog = f0 + (f1 - f0) * t;
+                }
+                if (rtInput.Wetness <= 0.001f && rainNow > 0.01f)
+                    rtInput.Wetness = rainNow;
+                if (rtInput.CloudCover <= 0.001f)
+                    rtInput.CloudCover = wCloud;
+                if (rtInput.FogDensity <= 0.0f && wFog > 0.0f)
+                    rtInput.FogDensity = wFog;
+                if (sunLen2 < 0.01f)
+                {
+                    const float angle = (hour - 6.0f) * (3.14159265f / 12.0f);
+                    const float elev = std::sin(angle);
+                    const float horiz = std::cos(angle);
+                    const float dirZ = elev >= -0.05f ? (std::max)(elev, 0.04f) : (std::max)(-elev * 0.55f, 0.15f);
+                    const float dirX = horiz * 0.82f;
+                    const float dirY = -0.57f * std::abs(horiz) - 0.15f;
+                    const float invLen = 1.0f / std::sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
+                    rtInput.SunDirection[0] = dirX * invLen;
+                    rtInput.SunDirection[1] = dirY * invLen;
+                    rtInput.SunDirection[2] = dirZ * invLen;
+                }
+                if (skySum < 0.001f)
+                {
+                    const float day = std::clamp(std::sin((hour - 6.0f) * (3.14159265f / 12.0f)), 0.0f, 1.0f);
+                    const float dusk = std::exp(-std::pow((day - 0.12f) / 0.18f, 2.0f));
+                    const float clear = 1.0f - 0.65f * rtInput.CloudCover;
+                    rtInput.SkyZenithColor[0] = 0.015f + (0.14f + 0.12f * dusk) * day * clear + 0.08f * day * rtInput.CloudCover;
+                    rtInput.SkyZenithColor[1] = 0.022f + (0.30f + 0.04f * dusk) * day * clear + 0.09f * day * rtInput.CloudCover;
+                    rtInput.SkyZenithColor[2] = 0.055f + 0.62f * day * clear + 0.11f * day * rtInput.CloudCover;
+                    rtInput.SkyHorizonColor[0] = 0.03f + (0.42f + 0.35f * dusk) * day;
+                    rtInput.SkyHorizonColor[1] = 0.04f + (0.50f + 0.12f * dusk) * day;
+                    rtInput.SkyHorizonColor[2] = 0.08f + (0.62f - 0.15f * dusk) * day;
+                    rtInput.AmbientColor[0] = 0.03f + 0.22f * day;
+                    rtInput.AmbientColor[1] = 0.04f + 0.25f * day;
+                    rtInput.AmbientColor[2] = 0.07f + 0.30f * day;
+                    rtInput.SunColor[0] = day > 0.02f ? (1.0f + 0.2f * dusk) : 0.35f;
+                    rtInput.SunColor[1] = day > 0.02f ? (0.92f - 0.25f * dusk) : 0.45f;
+                    rtInput.SunColor[2] = day > 0.02f ? (0.80f - 0.45f * dusk) : 0.72f;
+                    rtInput.SunIntensity = day > 0.02f ? (0.3f + 2.4f * day) * clear : 0.12f;
+                }
+            }
             if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Fog) && rtTargets.BuildFogCloud)
                 rtTargets.BuildFogCloud(rtInput);
             rtInput.ScreenGIIntensity = rtTargets.ScreenGIIntensity;
