@@ -942,10 +942,11 @@ namespace DxrReflections
                 if (reuse || reflections || cb.giMode) scene.HashCasters(cb.gridOrigin, cb.cellKeys);
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
-                // Advance only alongside the reservoir ping-pong, never for a fog/water-only frame.
+                // Both reservoirs refer to the same previous frame's lamp ranking.
                 const bool useReservoirs = lighting && surfaceLighting && previousLighting && (cb.flags & F::Reservoirs);
-                if (!useReservoirs || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
-                if (useReservoirs) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
+                const bool trackLights = useReservoirs || fog.cache;
+                if (!trackLights || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
+                if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
                 {

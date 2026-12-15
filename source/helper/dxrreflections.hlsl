@@ -2652,24 +2652,30 @@ bool FogShadow(float3 p, float3 dir, float limit, inout uint hint)
     return QueryBlocker(p,dir,limit,building,hint);
 }
 
-float3 FogLamp(float3 p, inout uint hint, bool volume)
+LightIterator BeginFogLights(float3 p, out uint fogSlice)
 {
-    if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
     LightIterator it = BeginLights(p);
     // The async volume starts before BuildLightGrid. Only read immutable
     // constants here. Dense tree nodes retain their original visit order.
-    uint fogSlice = 9u;
+    fogSlice = 9u;
 #ifndef DXR_DIRECT_TRACE
     if (fogMaskEnabled && it.inGrid && !it.tree)
     {
         uint cell = it.cellBase >> 1u;
         uint packed = fogWordMasks[cell >> 4u][(cell >> 2u) & 3u];
         it.pendingWords = (packed >> (8u * (cell & 3u))) & 255u;
-        if (!it.pendingWords) return 0.0;
         int slab = int(floor((p.z - eyePosition.z + 48.0) / 12.0));
         fogSlice = slab >= 0 && slab < 8 ? uint(slab) : 8u;
     }
 #endif
+    return it;
+}
+
+float3 FogLamp(float3 p, inout uint hint, bool volume)
+{
+    if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
+    uint fogSlice;
+    LightIterator it = BeginFogLights(p,fogSlice);
     float strongest = 0.0;
     float3 direct = 0.0, target = p;
     uint i;
@@ -2747,6 +2753,146 @@ uint2 PackFogIncident(float3 local, float sun)
     return f32tof16(v.xz) | (f32tof16(v.yw) << 16u);
 }
 
+// Relative Henyey-Greenstein phase. dir points away from the receiver,
+// towards incoming radiance. Keep the existing sun exposure at the peak.
+float FogPhase(float cosine, float g)
+{
+    float d = max(0.01, 1.0 + g*g - 2.0*g*cosine);
+    return (1.0 - g*g) * rsqrt(d) / d;
+}
+
+float FogSunPhase(float cosine)
+{
+    if (!fogCache) return 0.18 + 0.7 * pow(saturate(cosine),8.0);
+    return 0.11 + 0.095 * FogPhase(cosine,0.56);
+}
+
+float FogLocalPhase(float3 view, uint packed)
+{
+    if (!packed) return 1.0;
+    float2 oct = float2(packed & 255u, packed >> 8u) * (2.0 / 255.0) - 1.0;
+    return 0.55 + 0.45 * FogPhase(dot(view,UnpackOctNormal(oct)),0.32);
+}
+
+float3 FogLampPower(LocalLight lamp, float3 p, out float3 delta)
+{
+    delta = lamp.position - p;
+    // A native vehicle projection can stand for both headlamps. Resolve
+    // the nearer aperture before the cone test and visibility query.
+    if (lamp.halfSpacing > 0.0 && (lamp.flags & LightFlagSpot))
+    {
+        float2 right = float2(-lamp.direction.y,lamp.direction.x);
+        right *= lamp.halfSpacing * rsqrt(max(dot(right,right),1e-6));
+        delta.xy += dot(delta.xy,right) > 0.0 ? -right : right;
+    }
+    float d2 = dot(delta,delta);
+    float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
+    if (d2 < 0.01 || range <= 0.0) return 0.0;
+    float3 l = delta * rsqrt(d2);
+    return lamp.color * DirectAttenuation(lamp,l,l,RangeAttenuation(lamp,range));
+}
+
+struct FogReservoir
+{
+    uint id;
+    float sum;
+    uint samples;
+};
+
+void OfferFogLight(inout FogReservoir r, uint candidate, float weight, inout uint seed)
+{
+    r.sum += weight;
+    if (Random(seed) * r.sum < weight) r.id = candidate;
+}
+
+uint CurrentLightIndex(uint oldIndex);
+
+void MergeFogLight(inout FogReservoir r, uint2 old, float3 p, float fresh, inout uint seed)
+{
+    uint count = min((old.x >> 8u) & 127u, 4u);
+    if (!count) return;
+    uint id = CurrentLightIndex(old.x & 255u);
+    if (id >= lightCount) return;
+    LocalLight lamp = lights[id];
+    if (uint(lamp.pad.y) != (old.x >> 16u) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) return;
+    float3 delta;
+    float power = RadiancePeak(FogLampPower(lamp,p,delta));
+    float weight = power * f16tof32(old.y);
+    if (weight <= 0.0 || !isfinite(weight)) return;
+    OfferFogLight(r,id,min(weight,2.0*fresh)*float(count),seed);
+    r.samples += count;
+}
+
+bool FogLampVisible(float3 p, float3 delta, inout uint hint)
+{
+    float d = length(delta);
+    if (d <= 0.4) return true;
+    return !FogShadow(p,delta/d,d-0.35,hint);
+}
+
+// One fresh importance sample of the complete light list plus temporal
+// and spatial reservoirs. Visibility is always evaluated at the new point.
+// Metadata stores index, sample count, flash bit, identity, W and direction.
+float3 SampleFogLights(float3 p, uint previous, uint2 old, inout uint seed,
+    inout uint hint, out uint2 meta)
+{
+    meta = 0u;
+    if (!fogHasLamp) return 0.0;
+    uint slice;
+    LightIterator it = BeginFogLights(p,slice);
+    FogReservoir r = (FogReservoir)0;
+    float3 flash = 0.0, flashDelta = 0.0;
+    uint i;
+    [loop]
+    while (NextLight(it,i,0.0,slice))
+    {
+        LocalLight lamp = lights[i];
+        if (lamp.flags & LightFlagFill) continue;
+        float3 delta;
+        float3 c = FogLampPower(lamp,p,delta);
+        float power = RadiancePeak(c);
+        if (power <= 0.002) continue;
+        if (lamp.flags & LightFlagEmergency)
+        {
+            if (power > RadiancePeak(flash)) { flash = c; flashDelta = delta; }
+        }
+        else OfferFogLight(r,i,power,seed);
+    }
+    float3 result = 0.0;
+    if (r.sum > 0.0)
+    {
+        r.samples = 1u;
+        float fresh = r.sum;
+        if (previous != 0xffffffffu)
+        {
+            MergeFogLight(r,old,p,fresh,seed);
+            int2 cell = int2(previous % 160u, (previous / 160u) % 90u);
+            int2 stepXY = (seed & 1u) ? int2(1,0) : int2(0,1);
+            int2 tap = cell + ((seed & 2u) ? stepXY : -stepXY);
+            if (all(tap >= 0) && all(tap < int2(160,90)))
+            {
+                uint neighbour = FogAddress(uint2(tap),previous / 14400u);
+                MergeFogLight(r,oldFogCells[neighbour].zw,p,fresh,seed);
+            }
+        }
+        LocalLight lamp = lights[r.id];
+        float3 delta;
+        float3 c = FogLampPower(lamp,p,delta);
+        float w = min(65504.0,r.sum / (float(r.samples) * max(1e-6,RadiancePeak(c))));
+        uint2 oct = uint2(round(saturate(PackOctNormal(delta)*0.5+0.5)*255.0));
+        meta.x = r.id | (r.samples << 8u) | (uint(lamp.pad.y) << 16u);
+        meta.y = f32tof16(w) | (oct.x << 16u) | (oct.y << 24u);
+        if (FogLampVisible(p,delta,hint)) result = LimitRadiance(c*w,8.0);
+    }
+    if (any(flash > 0.0))
+    {
+        meta.x |= 0x8000u;
+        uint flashHint = 0u;
+        if (FogLampVisible(p,flashDelta,flashHint)) result += flash;
+    }
+    return result;
+}
+
 // Only integrate from the reflector to the reflected object. The camera
 // segment is already in ResolveLighting. Alpha attenuates sharp sources too.
 float4 ReflectedAir(RayDesc ray, float reach)
@@ -2765,10 +2911,17 @@ float4 ReflectedAir(RayDesc ray, float reach)
         uint address;
         bool cached = PreviousFogCell(p, address);
         float4 incident = 0.0;
-        if (cached) incident = FogIncident(oldFogCells[address]);
+        if (cached)
+        {
+            uint4 old = oldFogCells[address];
+            incident = FogIncident(old);
+            incident.rgb *= FogLocalPhase(ray.Direction,old.w >> 16u);
+            // Do not replay a police flash from the previous frame.
+            if (old.z & 0x8000u) cached = false;
+        }
         if (sunIntensity > 0.0)
         {
-            float phase = 0.18 + 0.7 * pow(saturate(dot(ray.Direction,sunDirection)),8.0);
+            float phase = FogSunPhase(dot(ray.Direction,sunDirection));
             float visibility = cached ? incident.a : 0.5;
             if (!cached && budgetPressure < 0.6 && opacity > 0.015)
                 visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
@@ -4721,7 +4874,8 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     fogOutput[uint3(id.xy,0u)] = integral;
     uint sunHint = 0u, lampHint = 0u;
     const float sunLimit = min(maxRayDistance,120.0);
-    const float3 sunlight = sunColor * sunIntensity * (0.18 + 0.7 * pow(saturate(dot(dir,sunDirection)), 8.0));
+    const float3 sunlight = sunColor * sunIntensity * FogSunPhase(dot(dir,sunDirection));
+    uint seed = Hash(1u + id.x + id.y * 160u + frame * 0x9e3779b9u);
     float start = 0.0;
     const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
     [loop]
@@ -4733,19 +4887,25 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         float visibility = 0.0;
         if (sunIntensity > 0.0)
             visibility = FogShadow(p,sunDirection,sunLimit,sunHint) ? 0.0 : 1.0;
-        float3 lamp = FogLamp(p,lampHint,true);
+        float3 lamp;
         if (fogCache)
         {
             uint previous;
-            if (PreviousFogCell(p,previous))
+            uint4 history = 0u;
+            if (PreviousFogCell(p,previous)) history = oldFogCells[previous];
+            else previous = 0xffffffffu;
+            uint2 meta;
+            lamp = SampleFogLights(p,previous,history.zw,seed,lampHint,meta);
+            if (previous != 0xffffffffu && !((history.z | meta.x) & 0x8000u) && any(lamp > 0.0))
             {
-                float4 old = FogIncident(oldFogCells[previous]);
-                // A moving shadow or a light switching off takes effect immediately.
-                float change = RadiancePeak(abs(lamp - old.rgb)) / max(0.02, RadiancePeak(lamp));
-                lamp = lerp(lamp, old.rgb, 0.75 * (1.0 - smoothstep(0.15,0.65,change)));
+                float3 old = FogIncident(history).rgb;
+                float change = abs(RadiancePeak(lamp)-RadiancePeak(old)) / max(0.02,RadiancePeak(lamp));
+                lamp = lerp(lamp,old,0.75 * (1.0 - smoothstep(0.15,0.65,change)));
             }
-            fogCells[FogAddress(id.xy,k-1u)] = uint4(PackFogIncident(lamp,visibility),0u,0u);
+            fogCells[FogAddress(id.xy,k-1u)] = uint4(PackFogIncident(lamp,visibility),meta);
+            lamp *= FogLocalPhase(dir,meta.y >> 16u);
         }
+        else lamp = FogLamp(p,lampHint,true);
         float3 scatter = ambientColor * ambientScale + sunlight * visibility + lamp;
         const float opacity = 1.0 - exp(-density * (endDistance - start));
         integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
