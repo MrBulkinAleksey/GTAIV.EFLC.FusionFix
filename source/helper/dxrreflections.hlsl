@@ -2847,7 +2847,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     if (!(qualityFlags & 128u) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
         !hit.ticker && !hit.customPbr && !storefront && hit.t > 2.0 &&
         hit.roughness >= 0.48 && hit.metallic < 0.05 && hit.specular <= 0.08 &&
-        !areaCount && !debugView && cacheBlend < 0.05)
+        !areaCount && !debugView && screenCacheWeight >= 1.0 && cacheBlend < 0.05)
     {
         CountEvent(53);
         uint material = Hash(hit.triangleKey ^ Hash(hit.slot) ^ Hash(hit.diffuseSlot) ^ (frame / 262143u));
@@ -2860,7 +2860,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         uint now = frame % 262143u + 1u;
         uint then = stamp >> 14u;
         float3 scale = max(hit.albedo,0.12);
-        if (then && now >= then && now-then <= (road ? 3u : 10u) &&
+        if ((flags & FlagHistoryValid) && then && now >= then && now-then <= (road ? 3u : 10u) &&
             (stamp & 16383u) == tag && (packed >> 18u) == tag)
         {
             CountEvent(54);
@@ -3989,15 +3989,16 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         }
         // Leave the 4x4 lattice and a rotating refresh intact. Reject
         // changes per pixel even on tiles classified as calm last frame.
+        bool refresh = ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u);
         if ((tileRate & 128u) && stable && !contact && variance < 0.075 && speed < 1.25 &&
             viewDepth > 18.0 && rough > 0.34 && contribution < 0.28 && budgetPressure > 0.0 &&
-            any(id.xy & 3u) && skip != 4 && (uint(materialId[pixel]*255.0+0.5) & 7u) != 2u)
+            !refresh && any(id.xy & 3u) && skip != 4 && (uint(materialId[pixel]*255.0+0.5) & 7u) != 2u)
         {
             if (!skip) CountEvent(56);
             skip = 4;
         }
         // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
-        if (skip == 4 && ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u)) skip = 0;
+        if (skip == 4 && refresh) skip = 0;
     }
     else if (skip != 0 && (flags & FlagHistoryValid))
     {
@@ -6123,7 +6124,9 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     float3 local = LimitRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
     float3 estimate = CachedBounce(path.position,path.normal)*saturate(hit.albedo);
     float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
-    path.radiance = LimitRadiance(max(0.0,path.radiance + gain*(local-min(local,estimate))),MaxGiBounce);
+    float3 detail = max(0.0,local-estimate);
+    if (RadiancePeak(detail)*gain < 0.0005) return;
+    path.radiance = LimitRadiance(max(0.0,path.radiance + gain*detail),MaxGiBounce);
     path.tail = index | (uint(round(d*32.0)) << 8u);
 }
 
