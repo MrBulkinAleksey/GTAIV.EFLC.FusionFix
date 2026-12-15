@@ -310,18 +310,45 @@ namespace DxrReflections
             std::fill_n(timingWritten, FrameSlots, false);
         }
 
+        // Independent producers need only a resident scene and a writable
+        // RGBA16F target. Poll Pending after submitting the list, as in live use.
+        enum class CameraResult { Empty, Pending, Drawn, Failed };
+        CameraResult RenderCamera(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, UINT frameSlot,
+            const DxrScene::Scene& scene, ID3D12Resource* target, LogFunction log)
+        {
+            if (!scene.HasTop()) return CameraResult::Empty;
+            if (!target || !cmd || !queue || frameSlot >= FrameSlots ||
+                !(scene.Frame()->SceneEpoch & Protocol::RasterEpoch) ||
+                scene.Frame()->Fx.Debug < Protocol::RasterView || scene.Frame()->Fx.Debug == 16u ||
+                scene.Frame()->Fx.Debug > Protocol::LastSceneView) return CameraResult::Failed;
+            const auto d = target->GetDesc();
+            if (d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1 || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                return CameraResult::Failed;
+            ID3D12Resource* lit = nullptr;
+            Execute(cmd,nullptr,queue,frameSlot,scene,
+                nullptr,nullptr,nullptr,nullptr,nullptr,target,
+                nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+                UINT(d.Width),d.Height,target,lit,log,true);
+            if (failed || sceneViewFailed || raster.failed) return CameraResult::Failed;
+            // Allow optional volume and light-grid pipelines to converge even
+            // when the first export is also the only rendered frame.
+            if (pipelinesPending) return CameraResult::Pending;
+            return lit == target ? CameraResult::Drawn : CameraResult::Empty;
+        }
+
         // True when this list wrote the optional storefront texture.
         bool Execute(ID3D12GraphicsCommandList*& cmd, AsyncFog<FrameSlots>* asyncFog, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
             ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
-            uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
+            uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log, bool independent = false)
         {
             pipelinesPending = false;
             wroteMotion = clearedReflection = false;
             drawnView = 0;
-            if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
+            if (failed || !scene.HasTop() || (!independent && (!color || !depth || !normal || !specular)) || !output || !width || !height)
                 return false;
             const auto* frame = scene.Frame();
             if (!frame || (frame->Flags & Protocol::ReflectionFlags::Enabled) == 0)
@@ -343,7 +370,7 @@ namespace DxrReflections
                 }
                 if (!initialized)
                     Init(scene.Device5(), queue, log);
-                if (!coreReady && !PrepareCore(log))
+                if (!independent && !coreReady && !PrepareCore(log))
                 {
                     // A zero alpha tells the game to use its original reflection.
                     // Never export stale UAV contents or motion while compiling.
@@ -394,6 +421,7 @@ namespace DxrReflections
                         log("DXR scene view unavailable: %s", ex.what());
                     }
                 }
+                if (independent && (!rasterView || !sceneView)) return false;
                 // Lighting-only sessions need none of the six full-size reflection UAVs.
                 // Keep allocated targets alive across toggles for in-flight descriptor slices.
                 const bool reflections = !sceneView && (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
@@ -1064,7 +1092,8 @@ namespace DxrReflections
                         cb.giMode |= consecutive ? 2u : 1u;
                     if (frame->Fx.Debug >= 21u && raster.filter && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= 8u;
                     if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= 16u;
-                    if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
+                    if (independent) cb.giMode |= 64u;
+                    else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
@@ -1198,7 +1227,7 @@ namespace DxrReflections
                 WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput, rasterGi && (cb.giMode & 3u));
 
                 if (glass && !traceGlass) ClearOutput(cmd, glass, 7);
-                if (sceneView && (frame->Flags & F::Reflections))
+                if (!independent && sceneView && (frame->Flags & F::Reflections))
                 {
                     ClearOutput(cmd, output, 0);
                     clearedReflection = true;
@@ -2371,7 +2400,7 @@ namespace DxrReflections
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(res, nullptr, &desc, CpuHandle(slot));
             };
-            makeTexUav(UavBase + 0, output, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 0, output == nativeOutput ? nullptr : output, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 1, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 2, historyA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

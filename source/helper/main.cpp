@@ -23,6 +23,9 @@
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <unordered_set>
 #include <string>
 #include <vector>
 #include <condition_variable>
@@ -46,6 +49,7 @@
 #include "SpatialFallback.h"
 #include "gtaivscene.hpp"
 #include "scenerecorder.hpp"
+#include "renderer/materials.hpp"
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
 
@@ -1958,6 +1962,8 @@ namespace
 
     // -----------------------------------------------------------------------------------------------
 
+    #include "scenereplay.inl"
+
     class Helper
     {
         Connection connection;
@@ -2902,8 +2908,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv || argc < 3 || std::wstring_view(argv[1]) != Protocol::ArgumentName)
+    if (!argv) return 1;
+    if (argc >= 2 && (std::wstring_view(argv[1]) == L"--scene-replay" ||
+                      std::wstring_view(argv[1]) == L"--scene-info"))
+    {
+        const int result = SceneReplay::Command(argc,argv);
+        LocalFree(argv);
+        return result;
+    }
+    if (argc < 3 || std::wstring_view(argv[1]) != Protocol::ArgumentName)
+    {
+        LocalFree(argv);
         return 0;
+    }
 
     std::wstring name = argv[2];
     LocalFree(argv);

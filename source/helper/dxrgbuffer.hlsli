@@ -85,8 +85,9 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     uint key;
     bool solid = RasterHit(rasterVisibility[p],ray,hit,key);
     bool water = covered && !solid;
-    bool valid;
-    float reference = length(RelativeWorldAt(int2(p),valid));
+    bool valid = false;
+    float reference = 0.0;
+    if (!(giMode & 64u)) reference = length(RelativeWorldAt(int2(p),valid));
     float tolerance = max(0.05,0.005*reference);
     uint status = water ? 6u : !valid ? (solid ? 5u : 0u) : !solid ? 2u :
         hit.t > reference+tolerance ? 3u : hit.t < reference-tolerance ? 4u : 1u;
