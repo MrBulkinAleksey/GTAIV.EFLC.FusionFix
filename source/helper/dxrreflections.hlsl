@@ -1816,8 +1816,23 @@ bool ReachesCluster(uint i, float3 center)
 {
     float3 d = max(0.0,abs(lights[i].position-center)-float3(6.02,6.02,4.02));
     float inv = lights[i].inverseRadius;
-    float limit = (lights[i].flags & LightFlagSpot) ? 0.423 : 1.0001;
-    return dot(d,d)*inv*inv <= limit;
+    const uint kind = lights[i].flags;
+    const bool refine = !(qualityFlags & 67108864u);
+    const bool pointFill = refine && (kind & (LightFlagFill | LightFlagVehicle | LightFlagSpot |
+        LightFlagWindow | LightFlagOutdoorFill)) == LightFlagFill;
+    float limit = ((kind & LightFlagSpot) || pointFill) ? 0.423 : 1.0001;
+    const float nearestSq = dot(d,d);
+    if (nearestSq*inv*inv > limit) return false;
+    // The largest axial projection and shortest distance bound the
+    // cosine everywhere inside the expanded box. Fill lobes have no cone.
+    if (refine && (kind & (LightFlagSpot | LightFlagFill | LightFlagWindow | LightFlagOutdoorFill)) == LightFlagSpot &&
+        lights[i].outerCos >= 0.0)
+    {
+        float3 axis = lights[i].direction;
+        float axial = dot(center-lights[i].position,axis) + dot(abs(axis),float3(6.02,6.02,4.02)) + 0.002;
+        if (axial < 0.0 || axial*axial < nearestSq * lights[i].outerCos * lights[i].outerCos) return false;
+    }
+    return true;
 }
 
 uint ClusterLightMask(uint3 cell, uint word)
