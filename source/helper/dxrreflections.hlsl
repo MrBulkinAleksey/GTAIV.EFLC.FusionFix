@@ -6156,6 +6156,18 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         const int2 offset = (frame & 2u) ? side : -side;
         uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
+        // Spend reconnection tests on noisy receivers. Uninitialised history,
+        // disocclusions and large movements keep the pressure-based policy.
+        if (!(qualityFlags & 2097152u) && passOptions.y && (flags & FlagAdaptive) &&
+            all(center == int2(cell)) && length(projected - (float2(pixel)+0.5)) < 1.5)
+        {
+            float4 moments = oldFastLighting[cell];
+            float noise = 0.006 + 0.04 * RadiancePeak(abs(moments.rgb));
+            if (moments.w >= 0.0 && moments.w < noise*noise && receiverReactive[pixel] < 0.02)
+                candidates = 1u;
+            else if (moments.w > 4.0*noise*noise && budgetPressure < 0.75)
+                candidates = max(candidates, extended && budgetPressure < 0.5 ? 3u : 2u);
+        }
         [loop] for (uint j = 0; j < candidates; ++j)
         {
             int2 tap = center + (j == 0 ? int2(0,0) : j == 1 ? offset : int2(-offset.y,offset.x));
@@ -6263,7 +6275,8 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     if ((flags & required) != required || !passOptions.y || (qualityFlags & 1048576u) ||
         debugView || areaCount || dist < 12.0 || dist > 35.0) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
-    if (phase != 0u && !(phase == 2u && budgetPressure >= 0.5)) return false;
+    const bool adaptive = !(qualityFlags & 2097152u) && (flags & FlagAdaptive);
+    if (phase != 0u && !(phase == 2u && (adaptive || budgetPressure >= 0.5))) return false;
     int2 tile = int2(floor((EyePosition().xy + relative.xy - gridOrigin.xy) / 24.0));
     if (any(tile < 0) || any(tile >= 16)) return false;
     uint i = tile.y * 16 + tile.x;
@@ -6279,6 +6292,14 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     if (abs(guide.z - prev.w) > prev.w * 0.002 || dot(UnpackOctNormal(guide.xy), n) < 0.99 ||
         abs(abs(guide.w) - luma) > 0.04 * max(luma, 0.1)) return false;
     float4 recent = oldFastLighting[cell], slow = previousLighting[cell];
+    if (adaptive)
+    {
+        float noise = 0.006 + 0.04 * RadiancePeak(abs(recent.rgb));
+        // Reserve the extra phase for converged patches away from penumbrae.
+        if (phase == 2u && budgetPressure < 0.5 &&
+            (recent.a > noise*noise || (slow.a > 0.05 && slow.a < 0.55))) return false;
+        if (recent.a > 4.0*noise*noise) return false;
+    }
     return all(isfinite(slow)) && recent.a >= 0.0 && recent.a < 0.0004 &&
         RadiancePeak(abs(recent.rgb - slow.rgb)) < 0.02;
 }
