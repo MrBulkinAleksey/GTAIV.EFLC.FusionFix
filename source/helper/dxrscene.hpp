@@ -471,6 +471,8 @@ namespace DxrScene
         } spare[2];
         UINT packetIndex = 0, nextPacket = 0;
         uint64_t packetDone = 0, revision = 0, currentRevision = 0;
+        uint64_t metaBytes = 0, metaCopies = 0, instanceBytes = 0;
+        uint32_t previousDynamicCount = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
@@ -1376,6 +1378,10 @@ namespace DxrScene
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
                     1000.0 * waitTicks / hz.QuadPart / buildCount, rebuilt, updated, skipped);
             log("DXR specialised TLAS instances: panes %u, emitters %u (0 uses scene)", subsetCounts[0], subsetCounts[1]);
+            if (buildCount)
+                log("DXR scene upload per build: metadata %.1f KiB in %.1f spans, instances %.1f KiB",
+                    double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount);
+            metaBytes = metaCopies = instanceBytes = 0;
             if (updatedPoses || reusedPoses)
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
             updatedPoses = reusedPoses = 0;
@@ -1428,8 +1434,7 @@ namespace DxrScene
         {
             if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances)
                 throw std::runtime_error("invalid scene payload size");
-            BeginPacket();
-
+            // Read only CPU mirrors until the upload packet is actually needed.
             // Pre-scan GeometryData to size persistent dynamic buffers and check whether new meshes arrived.
             bool hasNewMeshes = false;
             uint64_t totalDynUploadBytes = 0;
@@ -1476,11 +1481,18 @@ namespace DxrScene
             pressure = rejectedMeshes || residentBytes * 100 >= uint64_t(blasBudgetMiB) * (1ull << 20) * limit ||
                 residentStorefrontBytes * 100 >= uint64_t(Protocol::StorefrontBlasBudgetBytes) * limit;
             // A full packet can drop a skinned BLAS. Never reuse that pose on its return.
-            if (hasNewMeshes || !shared->MotionOnly || buildTick % 120 == 0)
+            const bool scanInstances = hasNewMeshes || !shared->MotionOnly || buildTick % 120 == 0;
+            if (scanInstances)
             {
                 used.reserve(bottoms.size() + 256);
                 for (uint32_t i = 0; i < shared->InstanceCount; ++i)
                     used.insert(shared->Instances[i].Id);
+            }
+            // Overlap packet validation and membership lookup with the previous
+            // GPU submission. Wait before touching staging or command allocators.
+            BeginPacket();
+            if (scanInstances)
+            {
                 const size_t beforeEvict = bottoms.size();
                 for (auto it = bottoms.begin(); it != bottoms.end();)
                 {
@@ -1628,10 +1640,12 @@ namespace DxrScene
             void* mapped = nullptr;
             void* metaMapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
-            Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
-            // A packet may predate the last change of membership. Restore its static tail once.
+            // Only reuse a static tail when the dynamic prefix has the same length.
+            const bool comparable = placedInstances == shared->InstanceCount &&
+                previousDescs.size() == placedInstances && !residentMeta.empty();
             const bool motion = shared->MotionOnly && !(hardwareOpacity && shared->TextureBytes) && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
-                shared->InstanceCount == placedInstances && previousDescs.size() == placedInstances;
+                comparable && previousDynamicCount == shared->DynamicCount;
+            previousDynamicCount = shared->DynamicCount;
             queryBoxes[1].clear();
             if (!motion)
             {
@@ -1644,13 +1658,6 @@ namespace DxrScene
                 ++revision;
                 previousDescs.resize(shared->InstanceCount);
             }
-            else if (currentRevision != revision && placedInstances > shared->DynamicCount)
-            {
-                const auto n = shared->DynamicCount;
-                std::memcpy(static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped) + n, previousDescs.data() + n,
-                    (placedInstances - n) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
-            }
-            currentRevision = revision;
             uint32_t changed = 0;
             float travel = 0;
             // Stable slots give direct access to the previous transform on motion packets.
@@ -1662,10 +1669,10 @@ namespace DxrScene
                         previousSlots.emplace(TransformKey{lastTransforms[j].Id, lastTransforms[j].Owner}, j);
             const size_t known = residentMeta.size();
             if (known < shared->InstanceCount) residentMeta.resize(shared->InstanceCount);
-            uint32_t firstDirty = shared->InstanceCount, endDirty = 0;
-            Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
-            auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
-            auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
+            // Merge small holes. Bound the number of copies even on fragmented packets.
+            struct Span { uint32_t start, end; };
+            Span ranges[24]{};
+            unsigned rangeCount = 0;
             uint32_t placed = 0;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
@@ -1728,14 +1735,13 @@ namespace DxrScene
 #endif
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
-                if (motion && std::memcmp(&previousDescs[placed], &desc, sizeof(desc)))
+                if (comparable && std::memcmp(&previousDescs[placed], &desc, sizeof(desc)))
                 {
                     ++changed;
                     for (int axis = 0; axis < 3; ++axis)
                         travel = std::max(travel, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
                 }
                 previousDescs[placed] = desc;
-                descs[placed] = desc;
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
                 InstanceMeta meta{};
@@ -1854,21 +1860,46 @@ namespace DxrScene
                 if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)
                 {
                     residentMeta[placed] = meta;
-                    firstDirty = (std::min)(firstDirty, placed);
-                    endDirty = placed + 1;
+                    if (!rangeCount || (rangeCount < 24 && placed > ranges[rangeCount-1].end + 32))
+                        ranges[rangeCount++] = {placed,placed+1};
+                    else
+                        ranges[rangeCount-1].end = placed+1;
                 }
                 ++placed;
             }
             lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
             lastMotionFrame = shared->Frame.FrameIndex;
-            const bool dirty = !motion || changed || !updatedBottoms.empty();
-            if (dirty) GatherSubsets(descs, motion ? placedInstances : placed);
-            instances->Unmap(0, nullptr);
-            // Coalesce changes into one copy, including unchanged gaps from the CPU mirror.
-            const uint64_t offsetBytes = uint64_t(firstDirty) * sizeof(InstanceMeta);
-            const uint64_t dirtyBytes = endDirty > firstDirty ? uint64_t(endDirty - firstDirty) * sizeof(InstanceMeta) : 0;
-            if (dirtyBytes) std::memcpy(metaDst + firstDirty, residentMeta.data() + firstDirty, dirtyBytes);
-            metaUpload->Unmap(0, nullptr);
+            const uint32_t count = motion ? placedInstances : placed;
+            // A full packet can change textures or metadata alone. An identical
+            // descriptor list and unchanged BLAS leave every TLAS valid.
+            const bool dirty = !comparable || count != placedInstances || changed || newBottoms || !updatedBottoms.empty();
+            if (dirty && count)
+            {
+                Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
+                auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
+                const uint32_t writes = motion && currentRevision == revision ? shared->DynamicCount : count;
+                std::memcpy(descs,previousDescs.data(),writes*sizeof(*descs));
+                currentRevision = revision;
+                GatherSubsets(descs,count);
+                instanceBytes += uint64_t(writes+subsetCounts[0]+subsetCounts[1])*sizeof(*descs);
+                instances->Unmap(0, nullptr);
+            }
+            uint64_t dirtyBytes = 0;
+            if (rangeCount)
+            {
+                Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
+                auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
+                for (unsigned j = 0; j < rangeCount; ++j)
+                {
+                    const auto [start,end] = ranges[j];
+                    const size_t size = (end-start)*sizeof(InstanceMeta);
+                    std::memcpy(metaDst+start, residentMeta.data()+start, size);
+                    dirtyBytes += size;
+                }
+                metaUpload->Unmap(0, nullptr);
+                metaBytes += dirtyBytes;
+                metaCopies += rangeCount;
+            }
             if (motion)
             {
                 placed = placedInstances;
@@ -1878,7 +1909,13 @@ namespace DxrScene
             if (dirtyBytes)
             {
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyBufferRegion(metaBuffer.Get(), offsetBytes, metaUpload.Get(), offsetBytes, dirtyBytes);
+                for (unsigned j = 0; j < rangeCount; ++j)
+                {
+                    const auto [start,end] = ranges[j];
+                    const uint64_t offsetBytes = uint64_t(start)*sizeof(InstanceMeta);
+                    list->CopyBufferRegion(metaBuffer.Get(), offsetBytes, metaUpload.Get(), offsetBytes,
+                        uint64_t(end-start)*sizeof(InstanceMeta));
+                }
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
