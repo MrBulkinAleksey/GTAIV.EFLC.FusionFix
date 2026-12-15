@@ -394,7 +394,7 @@ float3 PrimarySkyRadiance(float3 dir)
         float cover = clamp(max(gridOrigin.z,wetness*0.85),0.28,0.95);
         float2 uv = dir.xy/(up+0.16)*1.45 + float2(0.008,0.004)*waterTime;
         float d0 = SkyFbm(uv);
-        float cloud = smoothstep(1.0-cover*0.82,1.0-cover*0.2,d0);
+        float cloud = smoothstep(0.68-cover*0.34,0.84-cover*0.22,d0);
         if (cloud > 0.005)
         {
             float2 sunStep = sunDirection.xy/max(length(sunDirection.xy),1e-3)*0.14;
@@ -409,6 +409,42 @@ float3 PrimarySkyRadiance(float3 dir)
         }
     }
     return max(sky,0.0);
+}
+
+// Depth-tested procedural rain sheets for independent DX12 cameras when raining.
+float3 RainStreaks(RayDesc ray, float reach)
+{
+    float rainStrength = smoothstep(0.35,0.85,wetness);
+    if (rainStrength <= 0.0 || abs(ray.Direction.z) > 0.92) return 0.0;
+    float horiz = max(length(ray.Direction.xy),1e-3);
+    float angle = atan2(ray.Direction.y,ray.Direction.x);
+    float3 sum = 0.0;
+    static const float layerDist[3] = { 4.5, 10.5, 20.0 };
+    static const float layerCols[3] = { 110.0, 210.0, 340.0 };
+    static const float layerSpeed[3] = { 16.0, 13.0, 10.5 };
+    [unroll] for (uint k=0u; k<3u; ++k)
+    {
+        float dist = layerDist[k];
+        if (reach <= dist) continue;
+        float3 hitPos = ray.Origin + ray.Direction*(dist/horiz);
+        float col = angle * (layerCols[k]/6.2831853) + float(k)*17.3;
+        float cid = floor(col);
+        float cf = frac(col);
+        float h = SkyHash(float2(cid,float(k)*31.7));
+        float row = hitPos.z*0.55 + waterTime*layerSpeed[k]*(0.85+0.3*h) + h*53.0;
+        float rid = floor(row);
+        float rf = frac(row);
+        float dropHash = SkyHash(float2(cid,rid+float(k)*97.0));
+        if (dropHash > 0.84)
+        {
+            float width = smoothstep(0.42,0.08,abs(cf-0.5));
+            float streak = smoothstep(0.0,0.2,rf)*smoothstep(1.0,0.45,rf);
+            float fade = saturate((reach-dist)*0.25)*(1.0-0.25*float(k));
+            sum += (width*streak*fade);
+        }
+    }
+    float3 rainTint = ambientColor*ambientScale + sunColor*sunIntensity*0.35 + float3(0.08,0.1,0.13);
+    return sum*rainTint*(0.28*rainStrength);
 }
 
 // The primary hit comes from the G-buffer. Sample one continuation per
@@ -1274,6 +1310,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
         float3 filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal);
         float3 filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal) : 0.0;
         if (!(giMode & 8u) || !stable) colour += filtered + filteredSpec;
+        if ((giMode & 64u) && wetness > 0.35 && !water)
+            colour += RainStreaks(ray,reach);
     }
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
 }
