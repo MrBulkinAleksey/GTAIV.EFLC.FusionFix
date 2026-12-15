@@ -177,6 +177,24 @@ Compare `RayTracingLegacyFog = 0` and `1` under `[DEBUG]` with **Ctrl+Shift+F10*
 
 Check overlapping headlights and a flashing emergency vehicle passing a coloured sign. Look for lingering red or blue fog in windows and on wet roads. Cross a shadow boundary in daylight and turn towards the sun. Compare total GPU time at similar budget pressure and use bit 1024 to time fog on the direct queue. With ray counters enabled, `DXR volume cache per frame` reports accepted reflected samples out of all attempted lookups, fresh lamp reservoirs and merged candidates. A cache hit can improve lighting even when the previous budget would have skipped a shadow ray.
 
+## Comparing light, glass and water
+
+Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual changes. A change discards history. Let the camera settle before comparing. The value 127 disables all seven additions while keeping the new scheduling and buffer layouts.
+
+| Value | Disabled feature | Comparison |
+| --- | --- | --- |
+| 1 | Indirect light returned to probes, reflections and fog | With GI and `RayTracedProbes = 1`, put a coloured surface beside a pale wall and move it out of view. Check bounce colour, leakage through the wall and persistence after a camera cut. |
+| 2 | Sun transmission into reflected vehicle interiors and tint from the dominant local light | Look from a bonnet through a second car towards the sun. At night, move a tinted window between a lamp and a wall. |
+| 4 | Close reflection priority, reduced paint bias and tighter hit distance filtering | Inspect wipers, mirrors, trim and paint for detachment or self-intersections while turning slowly. |
+| 8 | Finite radius of the strongest local lamp | Compare shadows at the foot of a post and farther away. Check for shimmer with history active. |
+| 16 | Additional fog scattering | With nonlegacy volume fog, compare sun shafts and overlapping headlamps. Check that flashing lights leave no trail. |
+| 32 | Variable water film on reflected surfaces | Stop the rain and compare drying across pavement and moving paint. |
+| 64 | Spreading tracks and additional blast foam | Turn a fast boat, then inspect the old trajectory and a nearby explosion. Compare from the same distance. |
+
+Probe updates write a second 112 × 128 FP16 atlas. Readers use the previous completed atlas. Repeated diffuse bounces converge over frames. A change in nearby lamps or moving casters raises update priority within the wave budget. The main and reflected fog paths approximate multiple scattering using the previous light field and a wider solar phase function.
+
+For timing, turn off `RayTracingRayCounters` and the lens inspection view. Check `DXR active paths` in the helper log. Compare total time with `RayTracingPerfDisable` at 0 and 1024. The latter runs fog and probes on the direct queue, which makes the individual timestamps meaningful. Compare 32 with 0 for material and directional sorting, 128 for GPU compaction and 8 for blocker reuse. Keep the same resolution and adaptive pressure.
+
 ## Checking DXR world startup
 
 The first successful upscale can occur before any DXR pipeline has finished compiling. In the helper log, compare each `DXR driver begin` with its corresponding `DXR driver end`. The rendering thread reports ready pipelines separately. When the adapter name contains RADV, the primary reflection shader uses DirectTrace with the full material model, ordinary lamp lists and no material sorting. Bit 32 therefore has no effect on that path.
@@ -199,8 +217,8 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 128 | GPU descriptor gathering, including the shadow TLAS | GPU gather, scene CPU, upload KiB and build time |
 | 256 | Second strongest local lamp blocker reuse | Verified blockers with bit 8 clear, especially at night |
 | 512 | Shared 3D lamp masks and secondary shadow hints | Shared light grid, trace including grid build, surface and total |
-| 1024 | Concurrent fog integration | Async fog, total and resolve including the queue wait |
-| 2048 | Reuse of subset index packets and unchanged specialised TLAS | Subset reuse counts, instance upload KiB, scene CPU and TLAS time |
+| 1024 | Concurrent fog and probe updates | Async fog, async probes, total and resolve including the queue wait |
+| 2048 | Reuse of subset block offsets and unchanged specialised TLAS | Subset reuse counts, instance upload KiB, scene CPU and TLAS time |
 | 4096 | Sparse lamp masks, dense per-lamp masks in tree order, clustered primary selection and emergency light word rejection | Trace including grid build, surface and total with bit 512 clear in a night scene with at least 64 lamps and more than 48 in one 24 m cell |
 | 8192 | Fog lamp masks by cell and height, including empty slab rejection | Fog, trace for reflected air and total in a street with many lamps |
 | 16384 | Verified lamp blockers and parallel sun segments along a fog column | Volume shadow segments and avoided traversals with ray counters on |
@@ -237,9 +255,9 @@ Compare 0 and 458752 at the same render resolution. Check bright window edges, w
 
 Compare 0 and 57344 with volumetric fog active. Use 1024 and 58368 to time integration on the direct queue. Check daylight shadows under an overpass and headlight beams at night. Move up a ramp through the lamp height range and check sky edges while the adaptive budget changes. Both filter paths read the same 160 × 90 × 33 FP16 volume. The hardware sampler can round interpolation weights differently from the manual eight reads. Compare 0 and 32768 to isolate that difference. The fourth batch shares the new 3D resource layout even with all three switches off.
 
-To isolate the third batch, compare 0 against 6144. Rotate the camera from a stationary car, then drive through traffic. Check that moving panes, headlights and their shadows track each car. A packet can reuse indices while transforms change. The GPU still gathers current transforms before rebuilding affected structures. For the lighting comparison, use a night scene with many lamps and look for changes in the brightest two lights and window shadows. The sparse grid skips empty blocks of 32 lights in submission order.
+To isolate the third batch, compare 0 against 6144. Rotate the camera from a stationary car, then drive through traffic. Check that moving panes, headlights and their shadows track each car. A packet can reuse block offsets while transforms change. The GPU still gathers current transforms before rebuilding affected structures. For the lighting comparison, use a night scene with many lamps and look for changes in the brightest two lights and window shadows. The sparse grid skips empty blocks of 32 lights in submission order.
 
-Check the active paths and specialised TLAS lines after warmup. Sorting requires the full reflection shader. The CPU selects instances and the GPU gathers descriptors for at least 256 pane/emitter entries or a separate shadow TLAS. Subsets require 512 scene instances. Shadow acceleration requires at least one eighth of instances to be excluded by the world mask. Compare 64 against 192 to isolate descriptor gathering. The light grid requires at least eight lights and reflections or diffuse GI. Dense clusters expand overlapping tree leaves into per-lamp masks on the GPU. They keep depth-first order and fall back to the original tree walk outside the grid. Each cached triangle is tested against the current segment before skipping a hardware query. The shared grid keeps one sun and one lamp triangle per cell across frames while the grid stays aligned. Compare `DXR secondary shadow grid per frame` with bit 8 clear and set, bit 512 clear and primary shadows off to isolate temporal reuse. The counters include within-frame hits.
+Check the active paths and specialised TLAS lines after warmup. Sorting requires the full reflection shader. The CPU maintains three counts per block of 64 descriptors for DXR build sizes. The GPU classifies and compacts instances in source order for at least 256 pane/emitter entries or a separate shadow TLAS. Subsets require 512 scene instances. Shadow acceleration requires at least one eighth of instances to be excluded by the world mask. Compare 64 against 192 to isolate descriptor gathering. The light grid requires at least eight lights and reflections or diffuse GI. Dense clusters expand overlapping tree leaves into per-lamp masks on the GPU. They keep depth-first order and fall back to the original tree walk outside the grid. Each cached triangle is tested against the current segment before skipping a hardware query. The shared grid keeps one sun and one lamp triangle per cell across frames while the grid stays aligned. Compare `DXR secondary shadow grid per frame` with bit 8 clear and set, bit 512 clear and primary shadows off to isolate temporal reuse. The counters include within-frame hits.
 
 Fog can overlap on the compute queue when ray counters are off. In this mode the direct queue fog interval excludes integration. Any remaining wait appears in resolve. Use total frame time to evaluate overlap, including with frame generation active. Scene View bypasses the normal passes.
 
