@@ -12,6 +12,16 @@ struct RasterState
     bool failed = false, pending[FrameSlots]{};
     UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
     UINT reports = 0, lastDisabled = 0;
+    struct Sample
+    {
+        UINT width, height, options, perf;
+        float budget;
+    } samples[FrameSlots]{};
+    double elapsed[5]{};
+    UINT measurements = 0;
+    float pressure = 0;
+    Sample window{};
+    UINT windowMode = 0;
 } raster;
 
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
@@ -103,7 +113,7 @@ void CreateRaster()
     device->CreateDepthStencilView(r.depth.Get(),nullptr,r.dsv->GetCPUDescriptorHandleForHeapStart());
     r.args = MakeBuffer(64 + 80*Protocol::MaxInstances);
     r.levels = MakeBuffer(68u*((texWidth+31)/32)*((texHeight+31)/32));
-    r.readback = MakeBuffer(64*FrameSlots,true);
+    r.readback = MakeBuffer(128*FrameSlots,true);
     d = r.readback->GetDesc();
     d.Width = PacketStride*FrameSlots;
     memory.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -114,6 +124,44 @@ void CreateRaster()
     r.deviceDepth = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R32_FLOAT);
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+}
+
+// Six direct-queue timestamps fit after each 64-byte telemetry header.
+// Read only the fenced slot. The fog interval includes any remaining queue wait.
+void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scene, LogFunction log)
+{
+    auto& r = raster;
+    const auto& sample = r.samples[slot];
+    const auto* frame = scene.Frame();
+    if (!queryHeap || !timestampFreq || !sample.width || mode != counters[9] ||
+        sample.width != activeWidth || sample.height != activeHeight ||
+        sample.options != scene.RasterDisabled() || sample.perf != frame->Fx.DisabledOptimizations) return;
+    if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
+        r.window.options != sample.options || r.window.perf != sample.perf || r.window.budget != sample.budget)
+    {
+        r.windowMode = mode;
+        r.window = sample;
+        r.measurements = 0;
+        r.pressure = 0;
+        std::fill_n(r.elapsed,5,0.0);
+    }
+    uint64_t ticks[6];
+    std::memcpy(ticks,counters+16,sizeof(ticks));
+    for (UINT i=0; i<5; ++i) if (ticks[i+1]<ticks[i]) return;
+    for (UINT i=0; i<5; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
+    if (++r.measurements < 60) return;
+    double total = 0;
+    for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
+    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, lighting %.3f, filter %.3f, total %.3f ms, pressure %.2f",
+        mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2],
+        r.elapsed[3],r.elapsed[4],total,r.pressure);
+    if (sample.budget > 0 && mode == 22u && !(sample.options & Protocol::RasterDisable::Adaptive))
+    {
+        const double ratio = total/sample.budget;
+        r.pressure = std::clamp(r.pressure + (ratio > 1.08 ? 0.125f : ratio < 0.86 ? -0.125f : 0.f),0.f,1.f);
+    }
+    std::fill_n(r.elapsed,5,0.0);
+    r.measurements = 0;
 }
 
 bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
@@ -134,10 +182,11 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
         void* data = nullptr;
         if (r.pending[slot])
         {
-            D3D12_RANGE read{slot*64u,slot*64u+64u}, none{};
+            D3D12_RANGE read{slot*128u,slot*128u+128u}, none{};
             if (SUCCEEDED(r.readback->Map(0,&read,&data)))
             {
-                const auto* v = static_cast<const UINT*>(data)+slot*16;
+                const auto* v = static_cast<const UINT*>(data)+slot*32;
+                ReadRasterTime(v,mode,scene,log);
                 if (r.reports++ % 120 == 0)
                     log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u",
                         v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[12],v[13]);

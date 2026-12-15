@@ -782,7 +782,11 @@ namespace DxrReflections
                     lastEnvironment = cb.environment[3] > 0.f;
                 }
                 const float sharedPressure = frame->EffectPressure;
-                cb.budgetPressure = (std::max)(pressure, sharedPressure);
+                const bool pathBudget = rasterView && sceneView && frame->Fx.Debug == 22u && requested > 0 &&
+                    !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) &&
+                    raster.windowMode == frame->Fx.Debug && raster.window.options == scene.RasterDisabled() &&
+                    raster.window.width == width && raster.window.height == height && raster.window.budget == requested;
+                cb.budgetPressure = (std::max)(sceneView && rasterView ? (pathBudget ? raster.pressure : 0.f) : pressure, sharedPressure);
                 if (tiled && cb.budgetPressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 lastPressure = cb.budgetPressure > 0;
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
@@ -1245,7 +1249,16 @@ namespace DxrReflections
                     cmd = asyncFog->tail.Get();
                     bind(cmd);
                 };
-                if (sceneView && rasterView) DrawVisibility(cmd,scene,address);
+                auto rasterStamp = [&](UINT index)
+                {
+                    if (queryHeap) cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame+index);
+                };
+                if (sceneView && rasterView)
+                {
+                    rasterStamp(0);
+                    DrawVisibility(cmd,scene,address);
+                    rasterStamp(1);
+                }
                 bind(cmd);
 
                 const UINT gx = (width + 7) / 8;
@@ -1261,6 +1274,7 @@ namespace DxrReflections
                         cmd->SetPipelineState(raster.unpack.Get());
                         cmd->Dispatch(gx,gy,1);
                         UavBarrier(cmd,raster.gbuffer.Get());
+                        rasterStamp(2);
                         if (cb.flags & F::Fog)
                         {
                             // The volume reads immutable scene inputs. The direct queue
@@ -1269,8 +1283,10 @@ namespace DxrReflections
                             else integrate(cmd);
                             TransitionLighting(cmd,froxels.Get(),true);
                         }
+                        rasterStamp(3);
                         cmd->SetPipelineState(raster.shade.Get());
                         cmd->Dispatch(gx,gy,1);
+                        rasterStamp(4);
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
                         if (cb.giMode & 8u)
                         {
@@ -1278,8 +1294,13 @@ namespace DxrReflections
                             cmd->SetPipelineState(raster.filter.Get());
                             cmd->Dispatch(gx,gy,1);
                         }
+                        rasterStamp(5);
+                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,requested};
+                        if (queryHeap)
+                            cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,6,
+                                raster.readback.Get(),128u*slot+64u);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
-                        cmd->CopyBufferRegion(raster.readback.Get(),64u*slot,raster.args.Get(),0,64);
+                        cmd->CopyBufferRegion(raster.readback.Get(),128u*slot,raster.args.Get(),0,64);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
                         if (cb.giMode & 3u)
                         {
