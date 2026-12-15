@@ -324,6 +324,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t LightingStores = 67108864u;
         constexpr uint32_t LightingTaps = 134217728u;
         constexpr uint32_t StableVisibility = 268435456u;
+        constexpr uint32_t EmitterGeometry = 536870912u;
     }
 
     struct PaintLighting

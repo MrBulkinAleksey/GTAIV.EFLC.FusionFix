@@ -175,7 +175,7 @@ During warmup the game collects the helper response before it queues the depende
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch or 268435455 for all twenty-eight. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch or 1073741823 for all thirty. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
@@ -207,12 +207,16 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 33554432 | Skip diffuse proposal weights on emitter misses | Surface time near illuminated signs and on open streets |
 | 67108864 | Skip initial clears of valid lighting cells | Surface time with nearby geometry filling the screen |
 | 134217728 | Reuse matching lighting history taps and skip zero weights | Surface time with motion and at rest |
+| 268435456 | Static visibility reuse across full packets | Static visibility rebuilds and hits with bits 1 and 1048576 clear |
+| 536870912 | Reuse of transformed emitter triangles | DXR emitter geometry rebuilds and full packets reused |
+
+Compare 0 and 805306368 on a busy street with animated signs. Keep the camera still while traffic changes, then move across several blocks. Check glass and sign visibility, scene CPU time and both reuse counters. Dynamic bounds update every packet. Sign brightness and animation still update independently of geometry. The paint lighting correction stays enabled in both runs.
 
 Compare 0 and 234881024 with lighting history, diffuse GI and emissive lighting enabled. Use the same camera and compare surface time, diffuse traversal and total DXR p95 over several 300-frame samples at similar budget pressure. Check moving headlights, signs, water edges, distant silhouettes and the first frames after a camera cut. Both modes trace the diffuse emitter query before the guided query and combine fast history writes into one final store.
 
 Compare 0 and 29360128 over the same drive, including a stop by illuminated signs and a transition to a street without signs. Check moving vehicles, pedestrians and light from signs after a camera cut and world reload. Descriptor uploads merge adjacent blocks of 64 records. Each frame buffer can skip a 52 KiB copy when its emitter data is current. The comparison retains version bookkeeping.
 
-Compare 0 and 3670016 after startup on a busy street. Pass repeated vehicle models and animated pedestrians, turn the camera to reorder objects and cross several intersections. Check glass and moving headlight reflections. Static visibility is rebuilt on full scene packets or a change of grid origin. Moving bounds are applied every frame. With RayTracingSceneLog enabled, compare successful remaps against attempts in the game log. Pose staging counts represent unused upload ranges removed. GPU copies of the normals still occur. Each mesh adopts the selected read state on its next pose update.
+Compare 0 and 3670016 after startup on a busy street. Pass repeated vehicle models and animated pedestrians, turn the camera to reorder objects and cross several intersections. Check glass and moving headlight reflections. Static visibility is rebuilt when the static bounds or grid origin change. With bit 268435456 set, every full packet rebuilds it. Moving bounds are applied every frame. With RayTracingSceneLog enabled, compare successful remaps against attempts in the game log. Pose staging counts represent unused upload ranges removed. GPU copies of the normals still occur. Each mesh adopts the selected read state on its next pose update.
 
 Compare 0 and 458752 at the same render resolution. Check bright window edges, water boundaries, checkerboard motion on the hood and the right and bottom edges at resolutions that are not multiples of eight. Look for seams every eight pixels. Include a mostly empty sky view to measure tile loading overhead. Both paths use one composite write per pixel and skip diffuse outlier statistics when neither GI nor emissive lighting needs them. These switches compare the sampling paths within the same shaders, so shared memory reservations remain in both modes.
 

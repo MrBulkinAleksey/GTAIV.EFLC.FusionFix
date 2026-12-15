@@ -358,6 +358,15 @@ namespace DxrScene
         std::vector<SignBounds> signs;
         std::vector<EmitterTriangle> emitters;
         uint64_t emitterRevision = 0;
+        struct EmitterInput
+        {
+            uint64_t id;
+            float transform[3][4];
+            bool triangles;
+            bool operator==(const EmitterInput&) const = default;
+        };
+        std::vector<EmitterInput> emitterInputs;
+        unsigned emitterRebuilds = 0, emitterHits = 0;
         bool movingGlass = false;
         struct Bottom
         {
@@ -1580,6 +1589,9 @@ namespace DxrScene
             if (visibilityBuilds || visibilityHits)
                 log("DXR static visibility: %u rebuilds, %u reused grids", visibilityBuilds, visibilityHits);
             visibilityBuilds = visibilityHits = 0;
+            if (emitterRebuilds || emitterHits)
+                log("DXR emitter geometry: %u rebuilds, %u full packets reused", emitterRebuilds, emitterHits);
+            emitterRebuilds = emitterHits = 0;
             metaBytes = metaCopies = instanceBytes = 0;
             if (updatedPoses || reusedPoses)
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
@@ -1611,6 +1623,10 @@ namespace DxrScene
             subsetRevision = uploadedSubsetRevision = 0;
             previousDescs.clear();
             staticGridValid = false;
+            signs.clear();
+            emitterInputs.clear();
+            emitters.clear();
+            ++emitterRevision;
             drift = 0;
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
                 bottoms.size(), residentBytes / 1048576.0, residentTextures);
@@ -1634,6 +1650,51 @@ namespace DxrScene
             pressure = false;
             lastTransforms.clear();
             residentMeta.clear();
+        }
+
+        // A static mesh ID identifies immutable local triangles for the
+        // lifetime of the scene. Strength and animation are sampled separately.
+        void RefreshEmitters(bool changed)
+        {
+            if (emitterInputs.size() != signs.size())
+            {
+                emitterInputs.resize(signs.size());
+                changed = true;
+            }
+            if (!changed)
+            {
+                ++emitterHits;
+                return;
+            }
+            ++emitterRevision;
+            ++emitterRebuilds;
+            emitters.clear();
+            for (size_t i = 0; i < signs.size(); ++i)
+            {
+                auto& box = signs[i];
+                const auto& input = emitterInputs[i];
+                box.firstTriangle = emitters.size();
+                box.triangleCount = 0;
+                if (!input.triangles) continue;
+                for (const auto& local : bottoms.at(input.id).emitters)
+                {
+                    EmitterTriangle world{};
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        const auto& m = input.transform[a];
+                        world.p[a] = m[3];
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            world.p[a] += m[k] * local.p[k];
+                            world.u[a] += m[k] * local.u[k];
+                            world.v[a] += m[k] * local.v[k];
+                        }
+                    }
+                    const float area = world.Area();
+                    if (std::isfinite(area) && area > 0.001f) emitters.push_back(world);
+                }
+                box.triangleCount = emitters.size() - box.firstTriangle;
+            }
         }
 
         unsigned lastSubsetPaths = ~0u;
@@ -1874,14 +1935,12 @@ namespace DxrScene
             previousDynamicCount = shared->DynamicCount;
             ++revision;
             queryBoxes[1].clear();
-            size_t staticBoxes = 0;
+            size_t staticBoxes = 0, signCount = 0;
+            bool emittersChanged = (disabled & Protocol::PerfDisable::EmitterGeometry) != 0;
             if (!motion)
             {
                 if (disabled & Protocol::PerfDisable::StableVisibility) staticGridValid = false;
                 glassBounds.clear();
-                signs.clear();
-                emitters.clear();
-                ++emitterRevision;
                 movingGlass = false;
                 fullRevision = revision;
                 previousDescs.resize(shared->InstanceCount);
@@ -2065,29 +2124,29 @@ namespace DxrScene
                     box.radius = std::sqrt(r2);
                     if (box.radius >= 0.15f && box.radius <= 12.0f && std::isfinite(box.strength) && (box.strength > 0 || box.draw))
                     {
-                        box.firstTriangle = emitters.size();
-                        if (!(instance.Flags & (Protocol::InstanceFlags::WindowPane | Protocol::InstanceFlags::Ticker)))
+                        EmitterInput input{};
+                        input.id = instance.Id;
+                        std::memcpy(input.transform, desc.Transform, sizeof(input.transform));
+                        input.triangles = !(instance.Flags & (Protocol::InstanceFlags::WindowPane | Protocol::InstanceFlags::Ticker));
+                        if (signCount == emitterInputs.size())
                         {
-                            for (const auto& local : bottom.emitters)
-                            {
-                                EmitterTriangle world{};
-                                for (int a = 0; a < 3; ++a)
-                                {
-                                    const auto& m = desc.Transform[a];
-                                    world.p[a] = m[3];
-                                    for (int k = 0; k < 3; ++k)
-                                    {
-                                        world.p[a] += m[k] * local.p[k];
-                                        world.u[a] += m[k] * local.u[k];
-                                        world.v[a] += m[k] * local.v[k];
-                                    }
-                                }
-                                const float area = world.Area();
-                                if (std::isfinite(area) && area > 0.001f) emitters.push_back(world);
-                            }
+                            emitterInputs.push_back(input);
+                            signs.push_back(box);
+                            emittersChanged = true;
                         }
-                        box.triangleCount = emitters.size() - box.firstTriangle;
-                        signs.push_back(box);
+                        else
+                        {
+                            if (!(emitterInputs[signCount] == input))
+                            {
+                                emitterInputs[signCount] = input;
+                                emittersChanged = true;
+                            }
+                            // Keep the current ranges until all transforms are checked.
+                            box.firstTriangle = signs[signCount].firstTriangle;
+                            box.triangleCount = signs[signCount].triangleCount;
+                            signs[signCount] = box;
+                        }
+                        ++signCount;
                     }
                 }
                 meta.triangleOffset = bottom.triangleOffset;
@@ -2148,6 +2207,11 @@ namespace DxrScene
                         ranges[rangeCount-1].end = placed+1;
                 }
                 ++placed;
+            }
+            if (!motion)
+            {
+                signs.resize(signCount);
+                RefreshEmitters(emittersChanged);
             }
             if (!motion && staticBoxes < queryBoxes[0].size())
             {
