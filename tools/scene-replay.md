@@ -1,0 +1,78 @@
+# RenderScene with GTA IV
+
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. The initial format is little-endian FFSC version 1 with scene protocol 39. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+
+## Record a street
+
+Install the full ASI and helper package. Enable DXR reflections and enter gameplay. Start with a stationary view, wait for the street to stream in, then pan past two vehicles. For a first recording use these settings under `[DEBUG]` and reload with **Ctrl+Shift+F10**.
+
+```ini
+RayTracingDebugView = 21
+RayTracingRecordFrames = 240
+```
+
+With a connected debug server the equivalent commands are
+
+```sh
+python3 tools/dxr_editor.py view raster
+python3 tools/dxr_editor.py record 240
+```
+
+The recording request works only in raster views 15–23. A new request restarts scene streaming so the first packet supplies a fresh resource baseline. Early frames may contain very little geometry. The limit is 600 scene frames or 2 GiB. If the scene resets or the 64 MiB disk queue fills, recording stops at the last complete prefix. The writer copies active data on the render thread, then computes checksums and writes in the background. Avoid performance comparisons while recording.
+
+Look beside the helper log for `Scene-*.ffscene`. The log line `Scene recording complete` gives the actual frame count and path. A zero count means the file is unfinished. To stop early or rearm, set `RayTracingRecordFrames = 0` and reload, or run `python3 tools/dxr_editor.py record 0`. Allow a game frame to apply the change before starting another capture. Restore view 0 to exit. If a positive INI value remains enabled, entering the raster views again can start another recording.
+
+## View without GTA IV
+
+Use Python 3 with Tk. Select the matching 64-bit helper executable and the recording. The example uses paths relative to the project root.
+
+```sh
+python3 tools/scene_viewer.py street.ffscene --helper /path/to/GTAIV.EFLC.FusionFix.exe
+```
+
+Windows runs the helper directly. On Linux use the same Wine prefix and VKD3D-Proton runtime as the game, with the normal Wine Z drive mapping. The viewer inherits `WINEPREFIX` and accepts `--wine /path/to/wine`. Rendering requires DXR 1.1. The report command does not create a graphics device.
+
+The viewer selects the last frame initially. Use **Frame**, **History** and **Render** to reproduce a particular camera. History is the number of preceding frames to shade for temporal reuse. Zero still restores all preceding geometry and texture uploads. Each render starts a separate helper process and reads the stream from its beginning. This is a frame browser, so long sequences and initial pipeline creation can take time. **Save BMP** exports the full resolution. **Report** saves the asset list. **Materials** opens an override list and **Reset** removes it.
+
+For direct use from PowerShell, choose new output names. The helper leaves existing files untouched and writes a sibling log with an extra `.log` extension. Wait for the process to finish before reading the output.
+
+```powershell
+$helper = ".\GTAIV.EFLC.FusionFix.exe"
+Start-Process -FilePath $helper -ArgumentList "--scene-info street.ffscene report.txt" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene hybrid.bmp 21 0 8" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene path.bmp 22 120 4 materials.txt" -Wait
+```
+
+The replay arguments are input, output BMP, optional view (default 21), one-based frame (0 selects the last), history length (default 0) and optional material list. Exit status 0 indicates success. Supported views are 15 static, 17 albedo, 18 normals, 19 surface, 20 motion, 21 hybrid and 22 path tracing.
+
+The archive contains game-provided scene data, including lights, poses, camera transforms, effects and uploaded textures. It excludes shared screen textures, water coverage, original colour and depth, UI, upscaling and presentation. Sky can show through missing geometry. Comparison view 16 and reduced-pass view 23 require the game. The BMP uses fixed tone mapping for lit views and a display gamma curve. Renderer timings here include a different workload from live gameplay. Verify performance and final appearance in the game.
+
+## Material experiments
+
+Save a UTF-8 text file without a BOM. Replace the illustrative hexadecimal IDs with entries from the report.
+
+```text
+# Mesh ID, roughness, metallic, specular F0
+surface 0123456789abcdef 0.22 0.95 0.04
+# Texture content key, original width, original height, relative raw file
+texture 67aabbcc00112233 256 256 paint.rgba
+```
+
+Use a filename without spaces for pixel data. The file must contain exactly width × height × 4 bytes in RGBA order with the original colour-space convention. The replacement preserves slot dimensions and participates in opacity-map generation. Colour and texture keys use the original bytes. Slots can be reused during streaming. A mesh override applies to all its non-emissive instances. Each scalar is in [0,1]. An override replaces any previous procedural material profile. The original archive is never modified.
+
+## Adapter boundary
+
+The public C++20 headers live in `source/includes/renderer/`. They have no Windows API or game process dependency.
+
+- `scene.hpp` defines the versioned packet, mesh flags, texture tiers, instance data, camera, environment, lights and optional effects.
+- `writer.hpp` provides a full-frame writer, mesh and pose serialization and texture validation. GTA IV retains its own admission policy and uses the shared mesh serializer.
+- `materials.hpp` applies overrides to private packets before the GPU scene consumes them.
+- `archive.hpp` describes frame records and implements decoding and validation. Only producer-owned data is recorded.
+
+Allocate one value-initialized `RenderScene::Packet` on the heap per stream. Use `RenderScene::Writer::Begin(epoch, frameIndex)` and populate the returned frame. Supply the camera in a Z-up world with metre units, row-major matrices, column-vector multiplication, translation-free projection and inverse, near and far clip planes, jitter in pixels, sky colours and light parameters. Set a new epoch on a world reset and resend all resources. The budget is fixed for the session.
+
+Submit model-space float3 positions, uint32 triangle indices and optional packed half2 UVs through `Mesh`. Use stable IDs and send a full dynamic mesh before any palette-only update. Use `Texture` for one-based RGBA8 texture slots. Add moving instances before static instances with `Place`. Each instance needs its mesh ID and object-to-world 3×4 transform. Add local lights with `Illuminate`. Check every return value. Defer excess uploads and read mesh admission feedback in the packet after submission. `Publish(view, history)` advances the serial numbers. It does not provide synchronization across threads or processes.
+
+The DX12 consumer calls `DxrScene::Scene::Update`, then `DxrReflections::Pass::RenderCamera` with a writable RGBA16F UAV on the same direct queue. Keep the packet alive through rendering and feedback. Submit the recorded list even for a pending pipeline, then retry after the frame slot is safe. The standalone player in `source/helper/scenereplay.inl` shows this sequence. The live GTA IV transport lives in `source/helper/gtaivscene.hpp` and `source/includes/raytracing_scene_protocol.hpp`.
+
+GTA IV still supplies extraction, entity classification, streaming priorities and game-specific effects. The current shader ABI includes optional vehicle paint, signals, animated signs and damage fields. Leave these extensions zero for a basic scene. Other games and alternative graphics backends have not been verified.

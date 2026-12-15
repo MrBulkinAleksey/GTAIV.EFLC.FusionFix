@@ -119,6 +119,11 @@ namespace RenderScene
         void Observe(const Packet& p, uint32_t w, uint32_t h, bool updated, bool first,
             const wchar_t* logPath, Logger log)
         {
+            if (session && session->done.load())
+            {
+                session.reset();
+                active = false;
+            }
             if (!p.RecordFrames)
             {
                 Stop();

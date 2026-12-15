@@ -1,4 +1,4 @@
-"""Browse local RenderScene recordings with the Windows DX12 helper."""
+"""Browse local RenderScene recordings on Windows or Linux with Wine and DXR."""
 import argparse
 import os
 from pathlib import Path
@@ -11,6 +11,13 @@ from tkinter import filedialog, messagebox, ttk
 
 MODES = ("21 Hybrid", "22 Path tracing", "15 Static", "17 Albedo",
          "18 Normals", "19 Surface", "20 Motion")
+
+
+def helper_path(path):
+    if os.name == "nt":
+        return str(path)
+    # Wine prefixes normally expose the host filesystem through Z:.
+    return "Z:" + str(path.resolve()).replace("/", chr(92))
 
 
 def preview(path, box):
@@ -37,7 +44,8 @@ def preview(path, box):
 
 
 class Viewer:
-    def __init__(self, root, helper, folder):
+    def __init__(self, root, helper, folder, wine):
+        self.launcher = [] if os.name == "nt" else [wine]
         self.root, self.helper, self.folder = root, helper, folder
         self.job = self.scene = self.image = self.report = self.overrides = None
         self.sequence = 0
@@ -100,7 +108,7 @@ class Viewer:
             return
         args = [self.mode.get().split()[0], str(self.frame.get()), history]
         if self.overrides:
-            args.append(str(self.overrides))
+            args.append(helper_path(self.overrides))
         self.launch("--scene-replay", ".bmp", *args)
 
     def launch(self, command, suffix, *args):
@@ -108,8 +116,8 @@ class Viewer:
         self.output = self.folder / f"{self.sequence}{suffix}"
         self.status.set(f"{self.scene.name} · {command} {' '.join(args)}")
         try:
-            self.job = subprocess.Popen([str(self.helper), command, str(self.scene), str(self.output), *args],
-                                        cwd=self.helper.parent)
+            cmd = [*self.launcher, str(self.helper), command, helper_path(self.scene), helper_path(self.output), *args]
+            self.job = subprocess.Popen(cmd, cwd=self.helper.parent)
         except OSError as error:
             messagebox.showerror("Helper", str(error))
             return
@@ -170,9 +178,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", nargs="?", type=Path)
     parser.add_argument("--helper", type=Path)
+    parser.add_argument("--wine", default="wine", help="Wine executable on Linux, using the current WINEPREFIX")
     args = parser.parse_args()
+    if os.name != "nt" and not shutil.which(args.wine):
+        parser.error("Select a Wine launcher with --wine")
     if os.name != "nt":
-        parser.error("Use Windows Python with Tk and a DXR 1.1 driver.")
+        args.wine = str(Path(shutil.which(args.wine)).absolute())
     root = tk.Tk()
     helper = args.helper or filedialog.askopenfilename(
         title="Select GTAIV.EFLC.FusionFix.exe", filetypes=[("DX12 helper", "*.exe")])
@@ -180,7 +191,7 @@ def main():
         root.destroy()
         return
     with tempfile.TemporaryDirectory(prefix="RenderScene-") as folder:
-        viewer = Viewer(root, Path(helper).resolve(), Path(folder))
+        viewer = Viewer(root, Path(helper).resolve(), Path(folder), args.wine)
         if args.scene:
             root.after(100, lambda: viewer.open(args.scene))
         root.mainloop()

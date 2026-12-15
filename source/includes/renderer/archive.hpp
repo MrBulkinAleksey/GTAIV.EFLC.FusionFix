@@ -95,6 +95,8 @@ namespace RenderScene::Archive
 
     inline void Validate(const Packet& p)
     {
+        Require(p.InstanceCount <= MaxInstances && p.DynamicCount <= p.InstanceCount &&
+            p.GeometryBytes <= GeometryCapacity && p.TextureBytes <= TextureCapacity,"invalid scene counts");
         const auto& f = p.Frame;
         Require(f.LightCount <= MaxLights && f.Tickers.Count <= MaxTickerRuns && f.Tickers.Columns <= MaxTickerColumns &&
             f.Fx.Areas <= 8 && f.Fx.Distant <= 128 && f.Fx.Particles <= 64 &&
