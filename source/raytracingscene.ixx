@@ -6739,9 +6739,10 @@ namespace
                         priorityCamera = camera;
                     }
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
+                    const bool independentCam = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
                     if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
-                        activeRadius.store(sceneRadius);
-                    return Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
+                        activeRadius.store(independentCam ? (std::max)(sceneRadius, 500.0f) : sceneRadius);
+                    return independentCam;
                 };
                 Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t view, uint32_t mask) -> bool
                 {
