@@ -12,7 +12,7 @@ cbuffer Camera : register(b0)
     float wetness, nearClip, farClip;
     uint flags;
 };
-cbuffer Draw : register(b1) { uint instance, properties; };
+cbuffer Draw : register(b1) { uint instance, properties, phase; };
 ByteAddressBuffer metadata : register(t0);
 ByteAddressBuffer vertices : register(t1);
 ByteAddressBuffer indices : register(t2);
@@ -25,6 +25,63 @@ struct Packet
 };
 StructuredBuffer<Packet> packets : register(t3);
 RWByteAddressBuffer commands : register(u0);
+RWByteAddressBuffer levels : register(u1);
+Texture2D<uint4> coverage : register(t4);
+
+// Positive linear depth. Each 32x32 block owns sixteen 8x8 maxima and a
+// parent maximum. Empty samples make the corresponding cell non-occluding.
+uint BlockBase(uint2 block)
+{
+    return 68u*(block.y*((size.x+31u)/32u)+block.x);
+}
+
+groupshared uint farthest[16];
+
+[numthreads(16,16,1)]
+void BuildRasterHiZ(uint3 block : SV_GroupID, uint3 lane : SV_GroupThreadID, uint i : SV_GroupIndex)
+{
+    if (i < 16u) farthest[i] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint2 base = block.xy*32u+lane.xy*2u;
+    float z = 0.0;
+    [unroll] for (uint y=0u; y<2u; ++y)
+    [unroll] for (uint x=0u; x<2u; ++x)
+    {
+        uint2 pixel = min(base+uint2(x,y),size-1u);
+        float d = asfloat(coverage[pixel].w);
+        z = max(z,d > 0.0 ? d : 3.4e38);
+    }
+    uint at = BlockBase(block.xy);
+    InterlockedMax(farthest[(lane.y>>2u)*4u+(lane.x>>2u)],asuint(z));
+    GroupMemoryBarrierWithGroupSync();
+    if (i < 16u) levels.Store(at+4u*i,farthest[i]);
+    if (!i)
+    {
+        uint parent = farthest[0];
+        [unroll] for (uint k=1; k<16u; ++k) parent = max(parent,farthest[k]);
+        levels.Store(at+64u,parent);
+    }
+}
+
+bool Hidden(float2 low, float2 high, float depth)
+{
+    uint2 a = uint2(clamp(floor(low)-1.0,0.0,float2(size-1u)));
+    uint2 b = uint2(clamp(ceil(high)+1.0,0.0,float2(size-1u)));
+    bool coarse = any(b-a > 32u);
+    uint shift = coarse ? 5u : 3u;
+    a >>= shift;
+    b >>= shift;
+    if (any(b-a > 5u)) return false;
+    float limit = depth-max(0.08,depth*0.002);
+    [loop] for (uint y=a.y; y<=b.y; ++y)
+    [loop] for (uint x=a.x; x<=b.x; ++x)
+    {
+        uint2 cell = uint2(x,y);
+        uint addr = coarse ? BlockBase(cell)+64u : BlockBase(cell>>2u)+4u*((y&3u)*4u+(x&3u));
+        if (asfloat(levels.Load(addr)) >= limit) return false;
+    }
+    return true;
+}
 
 float3x4 Transform(uint id)
 {
@@ -46,23 +103,41 @@ void CullScene(uint tid : SV_DispatchThreadID)
 {
     if (tid >= instance) return;
     Packet p = packets[tid];
+    bool occluder = false;
     if (!(p.properties & 1u))
     {
         float3x4 transform = Transform(p.id);
         uint outside = 63u;
+        float2 low = 1e20, high = -1e20;
+        float depth = 1e20;
         [unroll] for (uint j=0; j<8; ++j)
         {
             float3 xyz = lerp(p.low,p.high,float3(j & 1u,(j>>1u)&1u,j>>2u));
             float4 c = Project(mul(transform,float4(xyz,1)));
+            float2 pixel = (c.xy/max(c.w,nearClip)*float2(0.5,-0.5)+0.5)*float2(size);
+            low = min(low,pixel);
+            high = max(high,pixel);
+            depth = min(depth,c.w);
             outside &= (c.x < -c.w ? 1u : 0u) | (c.x > c.w ? 2u : 0u) |
                        (c.y < -c.w ? 4u : 0u) | (c.y > c.w ? 8u : 0u) |
                        (c.z < 0 ? 16u : 0u) | (c.z > c.w ? 32u : 0u);
         }
         if (outside) return;
+        // Only large, static, fully opaque bounds can seed the hierarchy.
+        occluder = phase != 0u && !(p.properties & 7u) && all(high-low >= 96.0);
+        [branch] if (phase == 2u && !occluder && depth > nearClip)
+        {
+            if (Hidden(low,high,depth))
+            {
+                commands.InterlockedAdd(44u,1u);
+                return;
+            }
+        }
     }
+    if ((phase == 1u) != occluder) return;
     uint slot;
-    commands.InterlockedAdd(0,1u,slot);
-    uint address = 64u + 40u*slot;
+    commands.InterlockedAdd(phase == 2u ? 40u : 0u,1u,slot);
+    uint address = 64u + 40u*(slot+(phase == 2u ? instance : 0u));
     commands.Store2(address,uint2(p.id,p.properties));
     commands.Store4(address+8u,uint4(p.vb,p.ib));
     commands.Store4(address+24u,uint4(p.count,1u,0u,0u));

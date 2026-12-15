@@ -39,6 +39,7 @@
 #include "dxr_ResolveLighting.h"
 #include "dxr_TraceScene.h"
 #include "dxr_CullScene.h"
+#include "dxr_BuildRasterHiZ.h"
 #include "dxr_RasterVS.h"
 #include "dxr_RasterPS.h"
 #include "dxr_ResolveVisibility.h"

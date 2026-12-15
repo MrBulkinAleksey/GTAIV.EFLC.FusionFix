@@ -5,7 +5,8 @@ struct RasterState
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade;
-    ComPtr<ID3D12Resource> deviceDepth, motion;
+    ComPtr<ID3D12Resource> deviceDepth, motion, levels;
+    ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, pending[FrameSlots]{};
@@ -19,7 +20,7 @@ static constexpr UINT PacketStride = PacketHeader + Protocol::MaxInstances*sizeo
 void CreateRaster()
 {
     auto& r = raster;
-    D3D12_ROOT_PARAMETER params[7]{};
+    D3D12_ROOT_PARAMETER params[9]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     for (UINT i : {1u,2u,3u,5u})
     {
@@ -27,10 +28,15 @@ void CreateRaster()
         params[i].Descriptor.ShaderRegister = i == 5 ? 3 : i-1;
     }
     params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[4].Constants = {1,0,2};
+    params[4].Constants = {1,0,3};
     params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     D3D12_ROOT_SIGNATURE_DESC rs{};
-    rs.NumParameters = 7;
+    params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[7].Descriptor.ShaderRegister = 1;
+    D3D12_DESCRIPTOR_RANGE input{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,4,0,0};
+    params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[8].DescriptorTable = {1,&input};
+    rs.NumParameters = 9;
     rs.pParameters = params;
     ComPtr<ID3DBlob> blob;
     Check(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr),"raster root layout");
@@ -49,6 +55,8 @@ void CreateRaster()
     cs.pRootSignature = r.root.Get();
     cs.CS = {DxrCullSceneShader,sizeof(DxrCullSceneShader)};
     Check(device->CreateComputePipelineState(&cs,IID_PPV_ARGS(&r.cull)),"raster culling");
+    cs.CS = {DxrBuildRasterHiZShader,sizeof(DxrBuildRasterHiZShader)};
+    Check(device->CreateComputePipelineState(&cs,IID_PPV_ARGS(&r.hierarchy)),"raster Hi-Z");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
     p.pRootSignature = r.root.Get();
     p.VS = {DxrRasterVSShader,sizeof(DxrRasterVSShader)};
@@ -93,7 +101,8 @@ void CreateRaster()
         nullptr,IID_PPV_ARGS(&r.depth)),"visibility depth");
     device->CreateRenderTargetView(r.visibility.Get(),nullptr,r.rtv->GetCPUDescriptorHandleForHeapStart());
     device->CreateDepthStencilView(r.depth.Get(),nullptr,r.dsv->GetCPUDescriptorHandleForHeapStart());
-    r.args = MakeBuffer(64 + 40*Protocol::MaxInstances);
+    r.args = MakeBuffer(64 + 80*Protocol::MaxInstances);
+    r.levels = MakeBuffer(68u*((texWidth+31)/32)*((texHeight+31)/32));
     r.readback = MakeBuffer(64*FrameSlots,true);
     d = r.readback->GetDesc();
     d.Width = PacketStride*FrameSlots;
@@ -128,8 +137,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
             {
                 const auto* v = static_cast<const UINT*>(data)+slot*16;
                 if (r.reports++ % 120 == 0)
-                    log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u",
-                        v[9],v[0],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
+                    log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u",
+                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11]);
                 r.readback->Unmap(0,&none);
             }
             r.pending[slot] = false;
@@ -166,21 +175,10 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->SetComputeRoot32BitConstant(4,r.count,0);
     cmd->SetComputeRootShaderResourceView(5,r.upload->GetGPUVirtualAddress()+offset+PacketHeader);
     cmd->SetComputeRootUnorderedAccessView(6,args->GetGPUVirtualAddress());
-    cmd->SetPipelineState(r.cull.Get());
-    cmd->Dispatch((r.count+63)/64,1,1);
-    BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = r.visibility.Get();
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    cmd->ResourceBarrier(1,&b);
+    cmd->SetComputeRootUnorderedAccessView(7,r.levels->GetGPUVirtualAddress());
+    cmd->SetComputeRootDescriptorTable(8,GpuHandle(21));
     const auto color = r.rtv->GetCPUDescriptorHandleForHeapStart();
     const auto depth = r.dsv->GetCPUDescriptorHandleForHeapStart();
-    const float clear[4]{};
-    cmd->ClearRenderTargetView(color,clear,0,nullptr);
-    cmd->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);
-    cmd->OMSetRenderTargets(1,&color,FALSE,&depth);
     const D3D12_VIEWPORT viewport{0,0,float(activeWidth),float(activeHeight),0,1};
     const D3D12_RECT rect{0,0,LONG(activeWidth),LONG(activeHeight)};
     cmd->RSSetViewports(1,&viewport);
@@ -189,10 +187,40 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->SetGraphicsRootSignature(r.root.Get());
     cmd->SetGraphicsRootConstantBufferView(0,camera);
     cmd->SetGraphicsRootShaderResourceView(1,scene.InstanceMetaBuffer()->GetGPUVirtualAddress());
-    cmd->SetPipelineState(r.graphics.Get());
-    cmd->ExecuteIndirect(r.draws.Get(),r.count,args,64,args,0);
-    cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
-    std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
-    cmd->ResourceBarrier(1,&b);
-    BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
+    auto draw = [&](UINT phase)
+    {
+        cmd->SetComputeRoot32BitConstant(4,phase,2);
+        cmd->SetPipelineState(r.cull.Get());
+        cmd->Dispatch((r.count+63)/64,1,1);
+        BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = r.visibility.Get();
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cmd->ResourceBarrier(1,&b);
+        if (phase != 2)
+        {
+            const float clear[4]{};
+            cmd->ClearRenderTargetView(color,clear,0,nullptr);
+            cmd->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);
+        }
+        cmd->OMSetRenderTargets(1,&color,FALSE,&depth);
+        cmd->SetPipelineState(r.graphics.Get());
+        cmd->ExecuteIndirect(r.draws.Get(),r.count,args,phase == 2 ? 64+40*r.count : 64,args,phase == 2 ? 40 : 0);
+        cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+        std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
+        cmd->ResourceBarrier(1,&b);
+        BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
+    };
+    const bool hiz = r.count >= 256 && !(scene.RasterDisabled() & Protocol::RasterDisable::HiZ);
+    draw(hiz ? 1 : 0);
+    if (hiz)
+    {
+        UavBarrier(cmd,r.levels.Get());
+        cmd->SetPipelineState(r.hierarchy.Get());
+        cmd->Dispatch((activeWidth+31)/32,(activeHeight+31)/32,1);
+        UavBarrier(cmd,r.levels.Get());
+        draw(2);
+    }
 }
