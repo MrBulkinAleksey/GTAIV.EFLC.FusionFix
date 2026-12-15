@@ -658,6 +658,21 @@ namespace DxrReflections
                         return;
                     }
                     if (!froxels) froxels = CreateUavTexture(160, 90, DXGI_FORMAT_R16G16B16A16_FLOAT, 33);
+                    if (!fogCells && !fogCacheFailed && !(disabled & Protocol::PerfDisable::FogLights))
+                    {
+                        try
+                        {
+                            constexpr UINT bytes = 160 * 90 * 32 * 16;
+                            auto first = MakeBuffer(bytes);
+                            oldFogCells = MakeBuffer(bytes);
+                            fogCells = std::move(first);
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            fogCacheFailed = true;
+                            log("DXR keeping direct fog integration: %s", ex.what());
+                        }
+                    }
                 });
                 if (!previousLighting) cb.flags &= ~F::Reservoirs;
                 prepare(F::Reservoirs, [&]
@@ -857,6 +872,12 @@ namespace DxrReflections
                 FogGuides fog{};
                 fog.instances = scene.PlacedInstances();
                 fog.enabled = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
+                fog.cache = lighting && fog.enabled && fogCells;
+                if (fog.cache && (cb.flags & F::HistoryValid) && lastFogSlices > 0.f)
+                {
+                    std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
+                    fog.previousSlices = lastFogSlices;
+                }
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
@@ -1182,6 +1203,7 @@ namespace DxrReflections
                             target->SetPipelineState(psoFog.Get());
                             target->Dispatch(20, 12, 1);
                             UavBarrier(target, froxels.Get());
+                            if (fog.cache) UavBarrier(target, fogCells.Get());
                         };
                         // Counter collection writes the direct queue's work list.
                         if (asyncFog && !profile && !(disabled & Protocol::PerfDisable::AsyncFog) &&
@@ -1299,6 +1321,8 @@ namespace DxrReflections
                     log("DXR active paths: sorted hits %u, shared light grid %u, async fog %u",
                         paths & 1u, (paths >> 1u) & 1u, paths >> 2u);
                 }
+                if (fog.cache) fogCells.Swap(oldFogCells);
+                lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
                 previousGlass = traceGlass;
                 wroteMotion = reflections;
                 parity ^= 1u;
@@ -1329,7 +1353,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 21;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 32;
+        static constexpr UINT UavCount = 34;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -1362,9 +1386,10 @@ namespace DxrReflections
         struct FogGuides
         {
             uint32_t height[9][8], words[64];
-            uint32_t instances, enabled, anyLamp, padding;
+            uint32_t instances, enabled, anyLamp, cache;
+            float previousEye[3], previousSlices;
         };
-        static_assert(sizeof(FogGuides) == 560);
+        static_assert(sizeof(FogGuides) == 576);
         static constexpr UINT64 FogOffset = VisibilityOffset + sizeof(DxrScene::Scene::VisibilityGrid);
         static constexpr UINT64 ConstantStride = (FogOffset + sizeof(FogGuides) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
@@ -1524,6 +1549,9 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
         bool giFailed = false, lastGi = false;
         ComPtr<ID3D12Resource> probes, froxels, reservoirs, previousReservoirs;
+        ComPtr<ID3D12Resource> fogCells, oldFogCells;
+        bool fogCacheFailed = false;
+        float lastFogSlices = 0.f;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog, psoBuildGrid;
         ComPtr<ID3D12Resource> lightGrid;
         ComPtr<ID3D12PipelineState> psoWater, classifyWater;
@@ -1953,6 +1981,10 @@ namespace DxrReflections
             oldFastLighting.Reset();
             probes.Reset();
             froxels.Reset();
+            fogCells.Reset();
+            oldFogCells.Reset();
+            lastFogSlices = 0.f;
+            fogCacheFailed = false;
             waterDelta.Reset();
             previousWater.Reset();
             waterNormals.Reset();
@@ -2114,16 +2146,18 @@ namespace DxrReflections
             makeTexUav(UavBase + 8, reflectionMotion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 9, lightingDelta.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 10, nativeOutput ? nativeOutput : litComposite.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            auto bufferView = [&](UINT index, ID3D12Resource* resource)
+            auto bufferView = [&](UINT index, ID3D12Resource* resource, UINT stride = 4)
             {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
                 view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                view.Buffer.StructureByteStride = sizeof(uint32_t);
-                view.Buffer.NumElements = resource ? UINT(resource->GetDesc().Width / 4) : 1;
+                view.Buffer.StructureByteStride = stride;
+                view.Buffer.NumElements = resource ? UINT(resource->GetDesc().Width / stride) : 1;
                 device->CreateUnorderedAccessView(resource, nullptr, &view, CpuHandle(UavBase + index));
             };
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
+            bufferView(32, fogCells.Get(), 16);
+            bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());
             makeTexUav(UavBase + 13, previousLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 14, lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

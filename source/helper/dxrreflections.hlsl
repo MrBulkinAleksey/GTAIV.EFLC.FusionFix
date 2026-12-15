@@ -85,7 +85,8 @@ cbuffer SceneEffects : register(b2)
     uint4 visibilityColumns[128];
     uint4 fogHeightMasks[18];
     uint4 fogWordMasks[16];
-    uint sceneInstanceCount, fogMaskEnabled, fogHasLamp, fogPadding;
+    uint sceneInstanceCount, fogMaskEnabled, fogHasLamp, fogCache;
+    float3 fogPreviousEye; float fogPreviousSlices;
 };
 
 cbuffer Constants : register(b0)
@@ -2711,6 +2712,41 @@ float AirDensity(float3 p)
     return eyePosition.w * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
 }
 
+// Unintegrated incident light. Both queues read the last completed volume,
+// only IntegrateFog writes the new one. Never reuse camera-path opacity.
+RWStructuredBuffer<uint4> fogCells : register(u32);
+RWStructuredBuffer<uint4> oldFogCells : register(u33);
+
+uint FogAddress(uint2 xy, uint layer)
+{
+    return xy.x + 160u * (xy.y + 90u * layer);
+}
+
+bool PreviousFogCell(float3 p, out uint address)
+{
+    address = 0u;
+    if (fogPreviousSlices <= 0.0) return false;
+    float4 clip = mul(relativeWorldToPreviousClip, float4(p - EyePosition(), 1.0));
+    if (clip.w <= 0.01) return false;
+    float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
+    float d = length(p - fogPreviousEye);
+    if (any(uv < 0.0) || any(uv >= 1.0) || d >= 96.0) return false;
+    uint layer = min(uint(fogPreviousSlices)-1u, uint(sqrt(d / 96.0) * fogPreviousSlices));
+    address = FogAddress(min(uint2(uv * float2(160,90)), uint2(159,89)), layer);
+    return true;
+}
+
+float4 FogIncident(uint4 cell)
+{
+    return float4(f16tof32(cell.x), f16tof32(cell.x >> 16u), f16tof32(cell.y), f16tof32(cell.y >> 16u));
+}
+
+uint2 PackFogIncident(float3 local, float sun)
+{
+    float4 v = clamp(float4(local, sun), 0.0, 64.0);
+    return f32tof16(v.xz) | (f32tof16(v.yw) << 16u);
+}
+
 // Only integrate from the reflector to the reflected object. The camera
 // segment is already in ResolveLighting. Alpha attenuates sharp sources too.
 float4 ReflectedAir(RayDesc ray, float reach)
@@ -2726,15 +2762,20 @@ float4 ReflectedAir(RayDesc ray, float reach)
         float3 p = ray.Origin + (float(j) + 0.5) * ds * ray.Direction;
         float opacity = 1.0 - exp(-ds * AirDensity(p));
         float3 light = ambientColor * ambientScale;
+        uint address;
+        bool cached = PreviousFogCell(p, address);
+        float4 incident = 0.0;
+        if (cached) incident = FogIncident(oldFogCells[address]);
         if (sunIntensity > 0.0)
         {
             float phase = 0.18 + 0.7 * pow(saturate(dot(ray.Direction,sunDirection)),8.0);
-            float visibility = 0.5;
-            if (budgetPressure < 0.6 && opacity > 0.015)
+            float visibility = cached ? incident.a : 0.5;
+            if (!cached && budgetPressure < 0.6 && opacity > 0.015)
                 visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
             light += sunColor * (sunIntensity * phase * visibility);
         }
-        if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)
+        if (cached) light += incident.rgb;
+        else if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)
         {
             uint unused = 0u;
             light += FogLamp(p,unused,false);
@@ -4689,12 +4730,23 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         const float endDistance = 96.0 * float(k*k) / float(slices*slices);
         const float3 p = EyePosition() + dir * (0.5 * (start + endDistance));
         const float density = AirDensity(p);
-        float3 scatter = ambientColor * ambientScale;
+        float visibility = 0.0;
         if (sunIntensity > 0.0)
+            visibility = FogShadow(p,sunDirection,sunLimit,sunHint) ? 0.0 : 1.0;
+        float3 lamp = FogLamp(p,lampHint,true);
+        if (fogCache)
         {
-            if (!FogShadow(p,sunDirection,sunLimit,sunHint)) scatter += sunlight;
+            uint previous;
+            if (PreviousFogCell(p,previous))
+            {
+                float4 old = FogIncident(oldFogCells[previous]);
+                // A moving shadow or a light switching off takes effect immediately.
+                float change = RadiancePeak(abs(lamp - old.rgb)) / max(0.02, RadiancePeak(lamp));
+                lamp = lerp(lamp, old.rgb, 0.75 * (1.0 - smoothstep(0.15,0.65,change)));
+            }
+            fogCells[FogAddress(id.xy,k-1u)] = uint4(PackFogIncident(lamp,visibility),0u,0u);
         }
-        scatter += FogLamp(p,lampHint,true);
+        float3 scatter = ambientColor * ambientScale + sunlight * visibility + lamp;
         const float opacity = 1.0 - exp(-density * (endDistance - start));
         integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
         integral.a *= 1.0 - opacity;
