@@ -12,7 +12,7 @@ DebugServerPort = 5051
 DebugServerAllowWrite = 0
 ```
 
-Close the old SSH forward for 5051. Use a host entry without an additional RemoteForward for that port. From a terminal in the graphical session run
+If 5051 is already forwarded, keep the old tunnel open and append `--reuse-forward` to the connect command. Otherwise use a host entry without an additional RemoteForward for that port. From a terminal in the graphical session run
 
 ```sh
 scp dev:/home/alexey/fusionfix-reflection-neutral-brightness/tools/gta_test.py ~/gta_test.py

@@ -75,7 +75,11 @@ class Session:
 def connect(args):
     session = Session(args)
     cmd = ["ssh", "-T", "-S", "none", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=20",
-           "-o", "ServerAliveCountMax=3", "-R", "127.0.0.1:5051:127.0.0.1:5051"]
+           "-o", "ServerAliveCountMax=3"]
+    if args.reuse_forward:
+        cmd.extend(["-o", "ClearAllForwardings=yes"])
+    else:
+        cmd.extend(["-R", "127.0.0.1:5051:127.0.0.1:5051"])
     if args.port is not None:
         cmd.extend(["-p", str(args.port)])
     cmd.extend(["--", args.host, REMOTE])
@@ -179,6 +183,7 @@ def main():
     client = commands.add_parser("connect", help="Run in the Steam desktop session")
     client.add_argument("host", help="SSH user@host or SSH config alias")
     client.add_argument("-p", "--port", type=int)
+    client.add_argument("--reuse-forward", action="store_true", help="Keep a separate SSH tunnel for 5051")
     client.add_argument("--flatpak", action="store_true")
     client.add_argument("--allow-stop", action="store_true", help="Allow SIGTERM, unsaved progress may be lost")
     commands.add_parser("bridge", help="Internal SSH endpoint")
