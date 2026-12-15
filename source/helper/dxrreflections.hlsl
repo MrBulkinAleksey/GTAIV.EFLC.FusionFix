@@ -1358,7 +1358,10 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
 #endif
     const bool panes = bend && !coarse && !debugView && budgetPressure < 0.5;
     float nearestPane = min(24.0,ray.TMax);
-    float3 shift = 0.0;
+    float secondPane = nearestPane;
+    float3 shift = 0.0, secondShift = 0.0;
+    bool layered = !(qualityFlags & 32768u) && budgetPressure < 0.35;
+    bool secondMoving = false;
     bool movingPane = false;
     query.TraceRayInline(scene, rayFlags, WorldMask | (panes ? 8u : 0u), ray);
     while (query.Proceed())
@@ -1367,7 +1370,8 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
         const uint address = query.CandidateInstanceID()*MetaStride;
         if (panes && (instanceMeta.Load(address + 92u) & 131072u))
         {
-            if (query.CandidateTriangleRayT() >= nearestPane) continue;
+            float paneT = query.CandidateTriangleRayT();
+            if (paneT >= (layered ? secondPane : nearestPane)) continue;
             uint slot = instanceMeta.Load(address+8u);
             float coverage = 1.0;
             if (slot)
@@ -1377,22 +1381,46 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
                 coverage = SampleTextureAlpha(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
             }
             if (coverage < 0.02) continue;
-            nearestPane = query.CandidateTriangleRayT();
             const uint tri = instanceMeta.Load(address) + query.CandidatePrimitiveIndex();
             const float3 normal = TriangleNormal(tri,query.CandidateObjectToWorld3x4(),ray.Direction);
             // Parallel-sided pane. The exiting ray is parallel to the incident
             // ray and displaced by its refracted path through the glass.
             const float3 inside = refract(ray.Direction,normal,1.0/1.5);
-            movingPane = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
-            const float thickness = movingPane ? 0.005 : 0.012;
-            shift = (inside - ray.Direction * dot(inside,ray.Direction)) *
+            bool vehicle = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
+            const float thickness = vehicle ? 0.005 : 0.012;
+            float3 offset = (inside - ray.Direction * dot(inside,ray.Direction)) *
                 (thickness * smoothstep(0.02,0.28,coverage) / max(0.65,-dot(normal,inside)));
+            // Candidates arrive in traversal order. Retain the nearest two
+            // distinct sheets without counting a laminated back face twice.
+            if (paneT < nearestPane)
+            {
+                if (layered && nearestPane-paneT > 0.02)
+                {
+                    secondPane = nearestPane;
+                    secondShift = shift;
+                    secondMoving = movingPane;
+                }
+                nearestPane = paneT;
+                shift = offset;
+                movingPane = vehicle;
+            }
+            else if (paneT-nearestPane > 0.02)
+            {
+                secondPane = paneT;
+                secondShift = offset;
+                secondMoving = vehicle;
+            }
             continue;
         }
         if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
             query.CommitNonOpaqueTriangleHit();
     }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    if (panes && layered && secondPane + 0.015 < query.CommittedRayT())
+    {
+        shift += secondShift;
+        movingPane = movingPane || secondMoving;
+    }
     if (panes && nearestPane + 0.015 < query.CommittedRayT() && dot(shift,shift) > 1e-6)
     {
         surfaceHit.shift = shift;
@@ -3035,6 +3063,21 @@ bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
     return true;
 }
 
+float3 FogAperturePower(LocalLight lamp, float3 delta)
+{
+    float d2 = dot(delta,delta);
+    float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
+    if (d2 < 0.01 || range <= 0.0) return 0.0;
+    float3 l = delta * rsqrt(d2);
+    return lamp.color * DirectAttenuation(lamp,l,l,RangeAttenuation(lamp,range));
+}
+
+bool SplitHeadlights(LocalLight lamp)
+{
+    return !(qualityFlags & 16384u) && budgetPressure < 0.6 && lamp.halfSpacing > 0.0 &&
+        (lamp.flags & LightFlagSpot) && !(lamp.flags & LightFlagEmergency);
+}
+
 float3 FogLampPower(LocalLight lamp, float3 p, out float3 delta)
 {
     delta = lamp.position - p;
@@ -3045,12 +3088,10 @@ float3 FogLampPower(LocalLight lamp, float3 p, out float3 delta)
         float2 right = float2(-lamp.direction.y,lamp.direction.x);
         right *= lamp.halfSpacing * rsqrt(max(dot(right,right),1e-6));
         delta.xy += dot(delta.xy,right) > 0.0 ? -right : right;
+        if (SplitHeadlights(lamp))
+            return 0.5*(FogAperturePower(lamp,delta) + FogAperturePower(lamp,2.0*(lamp.position-p)-delta));
     }
-    float d2 = dot(delta,delta);
-    float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
-    if (d2 < 0.01 || range <= 0.0) return 0.0;
-    float3 l = delta * rsqrt(d2);
-    return lamp.color * DirectAttenuation(lamp,l,l,RangeAttenuation(lamp,range));
+    return FogAperturePower(lamp,delta);
 }
 
 struct FogReservoir
@@ -3170,7 +3211,19 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
         uint2 oct = uint2(round(saturate(PackOctNormal(delta)*0.5+0.5)*255.0));
         meta.x = r.id | (r.samples << 8u) | (uint(lamp.pad.y) << 16u);
         meta.y = f32tof16(w) | (oct.x << 16u) | (oct.y << 24u);
-        if (FogLampVisible(p,delta,hint)) result = LimitRadiance(c*w,8.0);
+        if (SplitHeadlights(lamp))
+        {
+            // Visibility belongs to each aperture. The reservoir still
+            // proposes the pair once, with its combined unoccluded power.
+            float3 other = 2.0*(lamp.position-p)-delta;
+            float3 a = FogAperturePower(lamp,delta);
+            float3 b = FogAperturePower(lamp,other);
+            if (any(a > 0.0) && !FogLampVisible(p,delta,hint)) a = 0.0;
+            uint secondHint = hint;
+            if (any(b > 0.0) && !FogLampVisible(p,other,secondHint)) b = 0.0;
+            result = LimitRadiance((a+b)*(0.5*w),8.0);
+        }
+        else if (FogLampVisible(p,delta,hint)) result = LimitRadiance(c*w,8.0);
     }
     if (any(flash > 0.0))
     {
@@ -3690,10 +3743,13 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
     bounce.TMin = 0.02;
     bounce.TMax = min(incident.TMax, 40.0);
     HitInfo hit;
-    if (!TraceMaterial(bounce, RAY_FLAG_NONE, true, hit))
-        return SkyRadiance(bounce.Direction);
+    bool solid = TraceMaterial(bounce, RAY_FLAG_NONE, true, hit);
+    float3 transmission = 1.0;
+    if (!(qualityFlags & 32768u) && budgetPressure < 0.35)
+        transmission = PaneTransmission(bounce,solid ? hit.t : bounce.TMax);
+    if (!solid) return transmission*SkyRadiance(bounce.Direction);
     float confidence;
-    return ShadeHit(hit, bounce.Origin + hit.t * bounce.Direction, eye, -bounce.Direction,
+    return transmission * ShadeHit(hit, bounce.Origin + hit.t * bounce.Direction, eye, -bounce.Direction,
                     0.002, false, confidence, 1.0, true);
 }
 
