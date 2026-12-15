@@ -1525,12 +1525,35 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     return min(d * vis, 32.0) * fresnel * nl;
 }
 
+struct NeeTriangle
+{
+    float3 p; float gain;
+    float3 u; float area;
+    float3 v; float radius;
+};
+
+cbuffer NeeGuides : register(b1)
+{
+    NeeTriangle neeTriangles[768];
+    uint4 neeCells[1024];
+    float4 rippleSources[32];
+    float4 ripplePower[8];
+    uint4 rippleCells[256];
+    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, reserved
+    float4 lightNodes[256]; // min position / max power, max position / min inverse radius
+    uint4 lightOrder[64];
+    uint4 denseLightCells[2];
+};
+
 struct LightIterator
 {
     uint cellBase;
     uint remaining;
     uint word;
     bool inGrid;
+    bool tree;
+    uint node;
+    float3 position;
 };
 
 LightIterator BeginLights(float3 worldPos)
@@ -1539,12 +1562,52 @@ LightIterator BeginLights(float3 worldPos)
     LightIterator iter = (LightIterator)0;
     iter.inGrid = all(cell >= 0) && all(cell < 16);
     iter.cellBase = uint(clamp(cell.y, 0, 15) * 16 + clamp(cell.x, 0, 15)) * 2u;
+    uint key = iter.cellBase / 2u;
+    iter.tree = passOptions.z && (!iter.inGrid ||
+        (denseLightCells[key >> 7u][(key >> 5u) & 3u] & (1u << (key & 31u))) != 0u);
+    iter.node = 1;
+    iter.position = worldPos;
     return iter;
 }
 
-bool NextLight(inout LightIterator iter, out uint index)
+// Stackless depth-first walk. Skip a subtree only when even the nearest
+// point, brightest lamp and longest reach cannot meet the requested power.
+// Normal lighting asks for every nonzero light. Fog can tighten the cutoff.
+bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0)
 {
     index = 0u;
+    if (iter.tree)
+    {
+        [loop]
+        while (!iter.remaining)
+        {
+            uint node = iter.node;
+            if (!node) return false;
+            float4 low = lightNodes[2u * node];
+            float4 high = lightNodes[2u * node + 1u];
+            float3 delta = max(0.0, max(low.xyz - iter.position, iter.position - high.xyz));
+            float range = saturate(1.0 - dot(delta,delta) * high.w * high.w);
+            bool visit = low.w * range * range > threshold;
+            if (visit && node < 64u)
+            {
+                iter.node = 2u * node;
+                continue;
+            }
+            // Climb past completed right children to the next sibling.
+            uint ancestor = node >> firstbitlow(~node);
+            iter.node = ancestor == 0u ? 0u : ancestor + 1u;
+            if (visit)
+            {
+                uint leaf = node - 64u;
+                iter.word = leaf * lightCount / 64u;
+                iter.remaining = (leaf + 1u) * lightCount / 64u - iter.word;
+            }
+        }
+        uint offset = iter.word++;
+        --iter.remaining;
+        index = lightOrder[offset >> 2u][offset & 3u];
+        return true;
+    }
     [loop]
     while (iter.remaining == 0u)
     {
@@ -1654,23 +1717,6 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     float weight = any(diffuseDir != 0.0) ? ratio / (1.0 + ratio) : min(1.0, ratio);
     return emitted * weight;
 }
-
-struct NeeTriangle
-{
-    float3 p; float gain;
-    float3 u; float area;
-    float3 v; float radius;
-};
-
-cbuffer NeeGuides : register(b1)
-{
-    NeeTriangle neeTriangles[768];
-    uint4 neeCells[1024];
-    float4 rippleSources[32];
-    float4 ripplePower[8];
-    uint4 rippleCells[256];
-    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, reserved
-};
 
 // Convert the area density to solid angle for every proposal covering this
 // direction, including overlapping triangles. Visibility is evaluated separately.
@@ -2237,6 +2283,77 @@ float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWei
     return background + emission.rgb;
 }
 
+static const uint FlagFog = 1u << 29;
+
+float3 FogLamp(float3 p)
+{
+    LightIterator it = BeginLights(p);
+    float strongest = 0.0;
+    float3 direct = 0.0, target = p;
+    uint i;
+    [loop]
+    while (NextLight(it,i,strongest))
+    {
+        const LocalLight light = lights[i];
+        if (light.flags & LightFlagFill) continue;
+        const float3 delta = light.position - p;
+        const float d2 = dot(delta,delta);
+        const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
+        if (falloff <= 0.0 || d2 < 0.01) continue;
+        const float3 L = delta * rsqrt(d2);
+        const float3 c = light.color * DirectAttenuation(light,L,L,RangeAttenuation(light, falloff));
+        if (RadiancePeak(c) > strongest)
+        {
+            strongest = RadiancePeak(c);
+            target = light.position;
+            direct = c;
+        }
+    }
+    if (strongest > 0.002)
+    {
+        const float3 delta = target - p;
+        if (length(delta) <= 0.4) return direct;
+        if (!TraceShadowAny(p,normalize(delta),length(delta) - 0.35)) return direct;
+    }
+    return 0.0;
+}
+
+float AirDensity(float3 p)
+{
+    float variation = 1.0 + 0.18 * sin(dot(p.xy, float2(0.075,0.043))) * sin(p.z * 0.12 + p.x * 0.045);
+    return eyePosition.w * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
+}
+
+// Only integrate from the reflector to the reflected object. The camera
+// segment is already in ResolveLighting. Alpha attenuates sharp sources too.
+float4 ReflectedAir(RayDesc ray, float reach)
+{
+    float4 air = float4(0,0,0,1);
+    if (!(flags & FlagFog) || debugView || reach < 0.5 || eyePosition.w <= 0.0) return air;
+    float span = min(reach, 96.0);
+    uint steps = budgetPressure < 0.35 && span > 18.0 ? 2u : 1u;
+    float ds = span / float(steps);
+    [loop]
+    for (uint j = 0; j < steps; ++j)
+    {
+        float3 p = ray.Origin + (float(j) + 0.5) * ds * ray.Direction;
+        float opacity = 1.0 - exp(-ds * AirDensity(p));
+        float3 light = ambientColor * ambientScale;
+        if (sunIntensity > 0.0)
+        {
+            float phase = 0.18 + 0.7 * pow(saturate(dot(ray.Direction,sunDirection)),8.0);
+            float visibility = 0.5;
+            if (budgetPressure < 0.6 && opacity > 0.015)
+                visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
+            light += sunColor * (sunIntensity * phase * visibility);
+        }
+        if (budgetPressure < 0.6 && opacity > 0.015 && lightCount) light += FogLamp(p);
+        air.rgb += air.a * opacity * LimitRadiance(light, 4.0);
+        air.a *= 1.0 - opacity;
+    }
+    return air;
+}
+
 float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remoteDepth)
 {
     remoteDepth=0.0;
@@ -2323,6 +2440,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     if (!debugView)
         light = CompositeEmission(light, emission, dynamicEmission, confidence) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
     if (!solid && emissionDistance < 0.0) return 0.0;
+    float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);
+    light = light * air.a + air.rgb;
     if (solid && !hit.dynamic && !dynamicEmission && emissionDistance<0.0) remoteDepth=hit.t;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
 }
@@ -2906,6 +3025,9 @@ void Trace(uint3 id : SV_DispatchThreadID)
             else radiance *= through;
             radiance += foregroundFlash;
         }
+        float4 air = ReflectedAir(ray, hitDist);
+        radiance = radiance * air.a + air.rgb;
+        sharp *= air.a;
         // Keep the deterministic lobe separate from stochastic lighting.
         // Reconstruct checker holes per layer, then filter only the residual.
         if (passOptions.x && mirror && hitDist > 0.0 && !debugView && any(sharp > 0.0))
@@ -3765,7 +3887,7 @@ float2 DiffuseSample(uint key)
     return frac(shift + float(frame & 4095u) * float2(0.754877666, 0.569840296));
 }
 
-static const uint FlagFog = 1u << 29;
+
 static const uint FlagReservoirs = 1u << 30;
 RWTexture2D<float4> probeAtlas : register(u16);
 RWTexture2D<float4> fogAtlas : register(u17);
@@ -3898,38 +4020,11 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     {
         const float endDistance = 96.0 * float(k*k) / float(slices*slices);
         const float3 p = EyePosition() + dir * (0.5 * (start + endDistance));
-        const float variation = 1.0 + 0.18 * sin(dot(p.xy, float2(0.075,0.043))) * sin(p.z * 0.12 + p.x * 0.045);
-        const float density = eyePosition.w * variation * exp(-max(0.0, p.z - 5.0) * 0.023);
+        const float density = AirDensity(p);
         float3 scatter = ambientColor * ambientScale;
         if (sunIntensity > 0.0 && !TraceShadowAny(p, sunDirection, min(maxRayDistance, 120.0)))
             scatter += sunColor * sunIntensity * (0.18 + 0.7 * pow(saturate(dot(dir,sunDirection)), 8.0));
-        LightIterator it = BeginLights(p);
-        float strongest = 0.0;
-        float3 direct = 0.0, target = p;
-        uint i;
-        [loop]
-        while (NextLight(it,i))
-        {
-            const LocalLight light = lights[i];
-            if (light.flags & LightFlagFill) continue;
-            const float3 delta = light.position - p;
-            const float d2 = dot(delta,delta);
-            const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
-            if (falloff <= 0.0 || d2 < 0.01) continue;
-            const float3 L = delta * rsqrt(d2);
-            const float3 c = light.color * DirectAttenuation(light,L,L,RangeAttenuation(light, falloff));
-            if (RadiancePeak(c) > strongest)
-            {
-                strongest = RadiancePeak(c);
-                target = light.position;
-                direct = c;
-            }
-        }
-        if (strongest > 0.002)
-        {
-            const float3 delta = target - p;
-            if (!TraceShadowAny(p,normalize(delta),length(delta) - 0.35)) scatter += direct;
-        }
+        scatter += FogLamp(p);
         const float opacity = 1.0 - exp(-density * (endDistance - start));
         integral.rgb += integral.a * opacity * LimitRadiance(scatter, 4.0);
         integral.a *= 1.0 - opacity;
@@ -4923,7 +5018,8 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
                 const float3 glass = PaneTransmission(ray,t > 0.0 ? t : solid ? hit.t : ray.TMax);
                 const float3 reflected = LimitRadiance(CompositeEmission(radiance, emission, dynamicEmission, confidence) * glass, 6.0);
-                delta += (reflected - base) * (fresnel * fill * waterIntensity);
+                float4 air = ReflectedAir(ray, t > 0.0 ? t : hit.t);
+                delta += (reflected * air.a + air.rgb - base) * (fresnel * fill * waterIntensity);
             }
         }
     }
