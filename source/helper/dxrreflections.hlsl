@@ -66,6 +66,10 @@ cbuffer SceneEffects : register(b2)
     float4 particleShape[64];
     float4 blastEvents[8];
     uint4 damageTable[256];
+    float3 paintAmbient; float paintSpecularScale;
+    float3 paintHemisphere; float paintSunGGX;
+    float4 paintLobe; // gain, Fresnel rise, squared stretch, peak
+    float4 paintCurve; // diffuse scale, bias, valid, reserved
     float4 wakeGrid;
     uint4 wakeSlopes[1152];
     float4 swellGrid;
@@ -2077,7 +2081,35 @@ float3 EditedLight(float3 pos, float3 n, inout uint seed)
     return result;
 }
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false)
+// Match deferred_lighting and local_light_specular_ggx.patch. A hidden hit
+// has no G-buffer, so infer its gloss and specular mask from the DXR material.
+float PaintSunHighlight(float3 n, float3 view, float roughness, float specular)
+{
+    const float alpha = max(roughness * roughness, 0.004);
+    const float exponent = clamp(0.5 / (alpha * alpha) - 0.5, 1.0, 512.0);
+    const float mask = saturate((specular - 0.015) / 0.135);
+    const float scale = mask * paintSpecularScale;
+    if (paintSunGGX <= 0.0)
+        return scale * pow(saturate(dot(reflect(-view,n), sunDirection)), exponent);
+
+    const float3 h = normalize(view + sunDirection);
+    const float nl = saturate(dot(n,sunDirection));
+    const float nv = saturate(dot(n,view));
+    const float nh = saturate(dot(n,h));
+    const float3 axis = sunDirection + float3(0.001,0.0013,0.0007);
+    const float3 tangent = axis - n * dot(axis,n);
+    const float3 x = tangent * rsqrt(max(dot(tangent,tangent), 1e-12));
+    const float2 slope = float2(dot(h,x), dot(h,cross(n,x)));
+    const float2 a2 = min(1.0, float2(paintLobe.z,1.0) * (2.0 / (4.0 * exponent + 2.0)));
+    const float q = nh * nh + dot(slope * slope, rcp(a2));
+    const float a = sqrt(a2.x * a2.y);
+    const float distribution = rcp(max(1e-8, q * q * a));
+    const float visibility = rcp(lerp(2.0 * nl * nv, nl + nv, sqrt(a)) + 0.0001);
+    const float fresnel = lerp(0.125, 1.0, saturate(paintLobe.y * pow(1.0 - saturate(dot(sunDirection,h)), 5.0)));
+    return scale * paintSunGGX * min(paintLobe.w, distribution * visibility * nl * fresnel * paintLobe.x);
+}
+
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -2088,6 +2120,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
     float3 highlight = 0.0;
+    const bool nativePaint = (reflection || primary) && (hit.family & 2048u) && !hit.customPbr && paintCurve.z > 0.0;
+    float3 paintLight = 0.0;
+    if (nativePaint)
+    {
+        paintLight = albedo * max(0.0, paintAmbient + hemiDown * paintHemisphere);
+        diffuse = 0.0;
+    }
 
     // Sun / moon directional light matching deferred_lighting (albedo * c18.xyz * c18.w * nl, no / PI)
     if (sunIntensity > 0.0)
@@ -2096,8 +2135,16 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (nl > 0.0 && !SecondaryShadow(worldPos + normal * 0.06, sunDirection, min(maxRayDistance, 120.0),0u))
         {
             const float3 sunLight = sunColor * sunIntensity;
-            diffuse += albedo * sunLight * nl;
-            highlight += sunLight * GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness);
+            // The game adds the sun after the shadow test, outside the
+            // generic local-light rolloff and metallic diffuse attenuation.
+            if (nativePaint)
+                paintLight += sunLight * (albedo * saturate(nl * paintCurve.x + paintCurve.y) +
+                    PaintSunHighlight(normal, viewDir, hitRoughness, hit.specular));
+            else
+            {
+                diffuse += albedo * sunLight * nl;
+                highlight += sunLight * GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness);
+            }
         }
         else if (hit.foliage && nl < 0.0 &&
                  !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0),0u))
@@ -2285,7 +2332,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
     const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
     const float3 ibl = environment * fresnel * (1.0 - 0.75 * rough);
-    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl, 0.0);
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl + paintLight, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence)
@@ -2424,7 +2471,7 @@ bool ShadeTicker(HitInfo hit, float3 hitPos, float3 viewDir, out float3 colour)
     return true;
 }
 
-float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence, float screenCacheWeight = 1.0)
+float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence, float screenCacheWeight = 1.0, bool reflection = false)
 {
 #ifndef DXR_COMPACT_TRACE
     float3 tickerColour;
@@ -2448,7 +2495,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     if (onScreen)
     {
         if (confidence < 1.0)
-            return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), screenLight, confidence);
+            return lerp(RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection), screenLight, confidence);
         // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
         if (!storefront && !hit.dynamic)
         {
@@ -2507,12 +2554,12 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             float3 cached;
             if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
                 return cached * max(hit.albedo, 0.12);
-            const float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, storefront);
+            const float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection);
             StoreRadiance(key, rebuilt / max(hit.albedo, 0.12));
             return rebuilt;
         }
     }
-    return lerp(RebuiltLight(hit, hitPos, viewDir, storefront), cachedLight, cacheBlend);
+    return lerp(RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection), cachedLight, cacheBlend);
 }
 
 // The shared scene colour can already contain the forward lens draw.
@@ -3270,7 +3317,7 @@ void FinishReflection(ReflectionJob job)
             if ((hit.family & 8388608u) && hit.t < 6.0 &&
                 (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u)
                 screenCacheWeight = smoothstep(3.0, 6.0, hit.t);
-            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence, screenCacheWeight);
+            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence, screenCacheWeight, true);
             movingHit = hit.dynamic;
             radiance = InspectHit(hit, radiance);
         }

@@ -7,7 +7,7 @@
 namespace RayTracingSceneProtocol
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 34;
+    constexpr uint32_t Version = 35;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t LastSceneView = 14; // depth, albedo, normals, surface, meshes, textures
     constexpr size_t MaxInstances = 16384;
@@ -325,6 +325,15 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t LightingTaps = 134217728u;
     }
 
+    struct PaintLighting
+    {
+        float Ambient[3], SpecularScale;
+        float Hemisphere[3], SunGGX;
+        float Gain, Fresnel, StretchSquared, Peak;
+        float DiffuseScale, DiffuseBias, Valid, Padding;
+    };
+    static_assert(sizeof(PaintLighting) == 64);
+
     struct Effects
     {
         float Rain[4]; // road, paint, cloth, falling rain
@@ -339,8 +348,9 @@ namespace RayTracingSceneProtocol
         float ParticleShape[64][4]; // billboard half extents XY, native siren pull Z, reserved W
         float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
         uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
+        PaintLighting Paint;
     };
-    static_assert(sizeof(Effects) == 17072);
+    static_assert(sizeof(Effects) == 17136);
 
     struct FrameData
     {

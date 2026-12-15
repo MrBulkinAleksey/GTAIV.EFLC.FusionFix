@@ -1357,7 +1357,7 @@ namespace DxrReflections
         };
         static_assert(Protocol::MaxEmissiveDraws == 512);
         static constexpr UINT64 VisibilityOffset = (HistoryOffset + sizeof(EmissionHistory) + 15) & ~UINT64(15);
-        static_assert(VisibilityOffset - EffectsOffset == 62752);
+        static_assert(VisibilityOffset - EffectsOffset == 62816);
         // Shared by both queues. The ninth height mask covers samples outside the slab.
         struct FogGuides
         {

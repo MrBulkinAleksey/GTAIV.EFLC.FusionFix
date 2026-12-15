@@ -850,6 +850,30 @@ private:
                         out.AmbientColor[i] = (std::max)(0.02f, R.GameAmbient0[i] + R.GameAmbient1[i] * 0.15f);
                     }
                     out.SunIntensity = R.GameDirLightIntensity;
+                    // Reconstruct hidden bodywork with the same directional and
+                    // hemisphere constants as the visible deferred pass.
+                    if (R.nCloudLightFrame == R.nGameLightsFrame && R.GameDirSpecular >= 0.f &&
+                        FrameHistory::Frame() - R.nGameLightsFrame <= 2u)
+                    {
+                        auto& paint = out.Paint;
+                        for (int i = 0; i < 3; ++i)
+                        {
+                            paint.Ambient[i] = R.GameAmbient0[i];
+                            paint.Hemisphere[i] = R.GameAmbient1[i];
+                        }
+                        paint.SpecularScale = 4.f * R.GameDirSpecular;
+                        paint.SunGGX = R.GGXLightingEnabled() && R.fLightsGGX > 0.f ? R.fLightsGGXSun : 0.f;
+                        paint.Gain = 0.5f * R.fLightsGGX;
+                        paint.Fresnel = R.fLightsGGXFresnel;
+                        const float stretch = 1.f + R.fLightsGGXStretch;
+                        paint.StretchSquared = stretch * stretch;
+                        paint.Peak = R.fLightsGGXMax;
+                        static auto unclamp = FusionFixSettings.GetRef("PREF_UNCLAMPLIGHTING");
+                        const bool linear = unclamp && unclamp->get();
+                        paint.DiffuseScale = linear ? 1.f : 4.f / 3.f;
+                        paint.DiffuseBias = linear ? 0.f : -1.f / 3.f;
+                        paint.Valid = 1.f;
+                    }
                 }
                 else if (usedLen > 1e-4f)
                 {
@@ -3082,6 +3106,7 @@ public:
                 {
                     for (int i = 0; i < 3; ++i)
                         R.CloudLightDir[i] = -light[i] / len;
+                    R.GameDirSpecular = std::isfinite(light[3]) && light[3] >= 0.f && light[3] < 64.f ? light[3] : -1.f;
                     R.nCloudLightFrame = FrameHistory::Frame();
                 }
             }

@@ -1,6 +1,10 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 34). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 35). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+
+## Sunlit vehicle paint
+
+Stand between two cars with one body in direct sunlight. Watch its reflection in the other door while slowly turning until the lit body leaves the screen. Compare the same angle in shade and check both GGX settings. Visible hits still use the depth-tested scene colour. Hidden stock paint uses the deferred directional intensity, specular scale, ambient hemisphere and highlight settings with a DXR shadow ray. The specular mask and gloss are estimates from the traced material. Custom PBR materials keep their own response.
 
 ## Experimental full-frame scene view
 

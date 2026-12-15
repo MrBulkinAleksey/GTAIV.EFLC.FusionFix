@@ -906,6 +906,7 @@ public:
     // captured in BindLightingInputs so DXR reflections match the HDR brightness of SSR day and night.
     float GameDirLightColor[3] = {};
     float GameDirLightIntensity = 0.0f;
+    float GameDirSpecular = -1.0f;
     float GameAmbient0[3] = {};
     float GameAmbient1[3] = {};
     uint32_t nGameLightsFrame = 0;

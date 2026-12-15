@@ -2395,6 +2395,7 @@ public:
                 rtInput.AmbientColor[i] = rtTargets.AmbientColor[i];
             }
             rtInput.SunIntensity = rtTargets.SunIntensity;
+            rtInput.Fx.Paint = rtTargets.Paint;
             rtInput.AmbientScale = 1.0f;
             rtInput.ScreenGIRange = rtTargets.ScreenGIRange;
             rtInput.ScreenGIRayLength = rtTargets.ScreenGIRayLength;

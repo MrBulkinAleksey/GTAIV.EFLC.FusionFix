@@ -5676,6 +5676,7 @@ namespace
             std::memcpy(out.Fx.Blasts,blastEvents,sizeof(blastEvents));
         }
         out.Fx.Debug = currentFrame.Fx.Debug;
+        out.Fx.Paint = currentFrame.Fx.Paint;
         out.Fx.DisabledOptimizations = disabledOptimizations.load(std::memory_order_relaxed);
         {
             std::lock_guard lock(editorMutex);
