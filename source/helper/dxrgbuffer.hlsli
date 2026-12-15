@@ -1,6 +1,15 @@
 // Both primary-ray and raster visibility resolve to a common surface.
 // Raster cutouts can continue through the same TLAS as the camera rays.
 Texture2D<uint4> rasterVisibility : register(t21);
+struct SceneBillboard
+{
+    float3 position; float radius;
+    float3 color; float opacity;
+    float2 size; float2 uvMin;
+    float2 uvMax;
+    uint textureSlot; uint flags;
+};
+StructuredBuffer<SceneBillboard> sceneBillboards : register(t22);
 struct RasterSurface
 {
     uint4 geometry; // ray distance, oct normal, albedo RG, B and specular
@@ -458,6 +467,65 @@ float3 RainStreaks(RayDesc ray, float reach)
     }
     float3 rainTint = ambientColor*ambientScale + sunColor*sunIntensity*0.35 + float3(0.08,0.1,0.13);
     return sum*rainTint*(0.28*rainStrength);
+}
+
+// Universal soft-depth textured billboard renderer for particles/effects in DX12.
+void RenderBillboards(RayDesc ray, float reach, inout float3 colour)
+{
+    uint count = min(billboardCount, 512u);
+    if (!count) return;
+    float3 glow = 0.0;
+    float4 blended = 0.0;
+    float transmission = 1.0;
+    for (uint i=0u; i<count; ++i)
+    {
+        SceneBillboard b = sceneBillboards[i];
+        float3 offset = b.position - ray.Origin;
+        float t = dot(offset, ray.Direction);
+        if (t <= ray.TMin || t >= reach) continue;
+        float3 delta = offset - ray.Direction * t;
+        float r2 = max(0.001, b.radius * b.radius);
+        if (dot(delta, delta) >= r2) continue;
+        float3 front = EyePosition() - b.position;
+        float frontLen2 = dot(front, front);
+        if (frontLen2 < 1e-4) continue;
+        front *= rsqrt(frontLen2);
+        float denom = dot(front, ray.Direction);
+        if (abs(denom) < 1e-4) continue;
+        t = dot(front, offset) / denom;
+        if (t <= ray.TMin || t >= reach) continue;
+        float3 right = normalize(cross(abs(front.z) < 0.99 ? float3(0,0,1) : float3(0,1,0), front));
+        float3 up = cross(front, right);
+        float3 v = ray.Direction * t - offset;
+        float2 halfExt = max(b.size, b.radius.xx);
+        float2 coord = float2(dot(v, right), dot(v, up)) / halfExt;
+        if (any(abs(coord) > 1.0)) continue;
+        float4 texel = float4(1.0, 1.0, 1.0, saturate(1.0 - dot(coord, coord)));
+        if (b.textureSlot)
+        {
+            float2 uv = lerp(b.uvMin, b.uvMax, coord * 0.5 + 0.5);
+            texel = SampleTextureRGBA(b.textureSlot, uv);
+        }
+        float alpha = saturate(texel.a * abs(b.opacity));
+        if (alpha <= 0.002) continue;
+        if (b.flags & 1u) alpha *= saturate((reach - t) / max(0.05, b.radius * 0.6));
+        float3 rgb = b.color * texel.rgb;
+        if (b.opacity < 0.0)
+        {
+            if (b.flags & 2u)
+            {
+                float phase = 0.65 + 0.35 * saturate(dot(ray.Direction, sunDirection));
+                float3 env = ambientColor * ambientScale + sunColor * sunIntensity * (0.45 * phase);
+                rgb *= clamp(env, 0.15, 3.0);
+            }
+            blended += float4(rgb, 1.0) * alpha;
+            transmission *= (1.0 - alpha);
+        }
+        else glow += min(rgb, 8.0) * alpha;
+    }
+    if (blended.a > 0.0)
+        colour = colour * transmission + blended.rgb / max(blended.a, 1e-4) * (1.0 - transmission);
+    colour += glow;
 }
 
 // The primary hit comes from the G-buffer. Sample one continuation per
@@ -1323,6 +1391,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
         float3 filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal);
         float3 filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal) : 0.0;
         if (!(giMode & 8u) || !stable) colour += filtered + filteredSpec;
+        if ((giMode & 64u) && billboardCount)
+            RenderBillboards(ray,reach,colour);
         if ((giMode & 64u) && wetness > 0.35 && !water)
             colour += RainStreaks(ray,reach);
     }

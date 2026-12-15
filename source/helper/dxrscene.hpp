@@ -175,6 +175,8 @@ namespace DxrScene
         ID3D12Resource* SurfaceUvs() const { return normalBuffer.Get(); }
         uint32_t SurfaceUvWords() const { return normalWords; }
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
+        ID3D12Resource* BillboardBuffer() const { return billboardBuffer.Get(); }
+        uint32_t BillboardCount() const { return billboardCount; }
         uint32_t PlacedInstances() const { return placedInstances; }
         struct RasterPacket
         {
@@ -513,7 +515,7 @@ namespace DxrScene
         uint32_t texturePoolBytes = 0;
         bool atlasUploaded = false;
         std::vector<ComPtr<ID3D12Resource>> staging;
-        ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
+        ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload, billboardUpload;
         static constexpr UINT SubsetCapacity = 2048;
         static constexpr UINT64 InstanceBytes = (Protocol::MaxInstances + 2 * SubsetCapacity) *
             sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
@@ -677,7 +679,8 @@ namespace DxrScene
                 Barrier(nullptr);
             }
         }
-        ComPtr<ID3D12Resource> normalBuffer, metaBuffer, texturePool;
+        ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
+        uint32_t billboardCount = 0;
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
         uint64_t normalCapacityBytes = 0;
         uint64_t dynamicUploadCapacity = 0;
@@ -689,7 +692,7 @@ namespace DxrScene
         struct Packet
         {
             ComPtr<ID3D12CommandAllocator> allocator;
-            ComPtr<ID3D12Resource> instances, metaUpload, dynamicUpload, normalPatchUpload;
+            ComPtr<ID3D12Resource> instances, metaUpload, billboardUpload, dynamicUpload, normalPatchUpload;
             std::vector<ComPtr<ID3D12Resource>> staging;
             uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{}, subsetRevision{};
             UINT index{};
@@ -756,6 +759,7 @@ namespace DxrScene
                         Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&p.allocator)), "scene packet allocator");
                         p.instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
                         p.metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        p.billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
                     }
                     catch (const std::exception&)
                     {
@@ -773,6 +777,7 @@ namespace DxrScene
                 swap(allocator, p.allocator);
                 swap(instances, p.instances);
                 swap(metaUpload, p.metaUpload);
+                swap(billboardUpload, p.billboardUpload);
                 swap(dynamicUpload, p.dynamicUpload);
                 swap(normalPatchUpload, p.normalPatchUpload);
                 swap(dynamicUploadCapacity, p.dynamicCapacity);
@@ -979,6 +984,8 @@ namespace DxrScene
             instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+            billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
             texturePoolBytes = Protocol::TexturePoolOffset(blasBudgetMiB, Protocol::TextureTier::Count);
 #ifdef FF_DXR_OMM
@@ -2555,6 +2562,21 @@ namespace DxrScene
                 }
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
+            const uint32_t nextBillboards = std::min(shared->BillboardCount, Protocol::MaxBillboards);
+            bool billboardsDirty = false;
+            if (nextBillboards > 0 && billboardUpload && billboardBuffer)
+            {
+                void* bbMapped = nullptr;
+                Check(billboardUpload->Map(0, &noRead, &bbMapped), "could not map billboard upload");
+                const size_t bbBytes = size_t(nextBillboards) * sizeof(Protocol::Billboard);
+                std::memcpy(bbMapped, shared->Billboards, bbBytes);
+                billboardUpload->Unmap(0, nullptr);
+                Transition(billboardBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                list->CopyBufferRegion(billboardBuffer.Get(), 0, billboardUpload.Get(), 0, bbBytes);
+                Transition(billboardBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                billboardsDirty = true;
+            }
+            billboardCount = nextBillboards;
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
             if (placed && !dirty) ++skipped;
             if (placed && dirty)
@@ -2611,7 +2633,7 @@ namespace DxrScene
                 list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
             }
             Check(list->Close(), "could not close scene build");
-            if ((placed && dirty) || dirtyBytes || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            if ((placed && dirty) || dirtyBytes || billboardsDirty || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);

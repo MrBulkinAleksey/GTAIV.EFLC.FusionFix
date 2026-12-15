@@ -120,9 +120,10 @@ namespace DxrReflections
         float environment[8];
         float fogLightDensity, fogUniformTransmission;
         uint32_t probeHistory, qualityFlags;
+        uint32_t billboardCount, billboardPad[3];
     };
     static_assert(offsetof(Constants, lights) == 352);
-    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32 + 16);
+    static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32 + 16 + 16);
     static_assert(sizeof(Constants) <= 65536);
 
     // Balanced tree over at most 256 lights. Keep the original indices
@@ -856,6 +857,7 @@ namespace DxrReflections
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
+                cb.billboardCount = scene.BillboardBuffer() ? scene.BillboardCount() : 0u;
                 if (deferred && !(cb.qualityFlags & 33554432u))
                 {
                     if (!receivers && !receiverFailed)
@@ -1719,7 +1721,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 22;
+        static constexpr UINT SrvCount = 23;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 49;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -2496,6 +2498,15 @@ namespace DxrReflections
                 device->CreateShaderResourceView(res, &desc, CpuHandle(slot));
             };
             makeTexSrv(21, raster.visibility.Get(), DXGI_FORMAT_R32G32B32A32_UINT);
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC bd{};
+                bd.Format = DXGI_FORMAT_UNKNOWN;
+                bd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                bd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                bd.Buffer.NumElements = Protocol::MaxBillboards;
+                bd.Buffer.StructureByteStride = sizeof(Protocol::Billboard);
+                device->CreateShaderResourceView(scene.BillboardBuffer(), &bd, CpuHandle(22));
+            }
             makeTexSrv(1, depth, DXGI_FORMAT_R32_FLOAT);
             makeTexSrv(2, color, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(3, normal, DXGI_FORMAT_B8G8R8A8_UNORM);

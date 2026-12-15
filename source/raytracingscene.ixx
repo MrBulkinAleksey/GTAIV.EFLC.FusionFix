@@ -3951,10 +3951,26 @@ namespace
             };
             return weight(a.sprite)<weight(b.sprite);
         });
-        for (auto it = spriteDraws.rbegin(); it != spriteDraws.rend() && fx.Particles < 56; ++it)
+        uint32_t billboardCount = 0;
+        for (auto it = spriteDraws.rbegin(); it != spriteDraws.rend(); ++it)
         {
             const auto& s = it->sprite;
-            if (distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
+            if (distance2(s.Position,out.EyePosition) > 85.f*85.f) continue;
+            if (link.shared && billboardCount < Protocol::MaxBillboards)
+            {
+                auto& b = link.shared->Billboards[billboardCount++];
+                std::copy_n(s.Position,3,b.Position);
+                b.Radius = s.Radius;
+                std::copy_n(s.Color,3,b.Color);
+                b.Opacity = s.Opacity;
+                b.Size[0] = it->width > 0.001f ? it->width : s.Radius;
+                b.Size[1] = it->height > 0.001f ? it->height : s.Radius;
+                b.UvMin[0] = 0.0f; b.UvMin[1] = 0.0f;
+                b.UvMax[0] = 1.0f; b.UvMax[1] = 1.0f;
+                b.TextureSlot = 0u;
+                b.Flags = 3u;
+            }
+            if (fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
             for (uint32_t j = 0; j < fx.Particles; ++j)
                 duplicate |= distance2(s.Position,fx.Particle[j].Position) < 0.01f*s.Radius*s.Radius;
@@ -3965,6 +3981,7 @@ namespace
                 fx.Particle[fx.Particles++]=s;
             }
         }
+        if (link.shared) link.shared->BillboardCount = billboardCount;
         spriteDraws.clear();
         const auto captured = fx.Particles;
         capturedSpriteCount = captured;

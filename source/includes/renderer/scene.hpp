@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 40;
+    constexpr uint32_t Version = 41;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -318,6 +318,16 @@ namespace RenderScene
         float Position[3], Radius;
         float Color[3], Opacity; // negative for alpha-composited particles
     };
+    constexpr uint32_t MaxBillboards = 512;
+    struct Billboard
+    {
+        float Position[3], Radius;
+        float Color[3], Opacity; // negative = alpha-blended, positive = additive
+        float Size[2], UvMin[2];
+        float UvMax[2];
+        uint32_t TextureSlot, Flags; // bit 0: soft depth fade, bit 1: scene-lit alpha
+    };
+    static_assert(sizeof(Billboard) == 64);
     namespace RasterDisable
     {
         constexpr uint32_t HiZ = 1u, Reservoirs = 2u, Spatial = 4u, Adaptive = 8u;
@@ -504,6 +514,9 @@ namespace RenderScene
         uint32_t RasterDisabled;
         uint32_t RasterSerial; // last successfully submitted reduced raster frame
         uint32_t LocalShadowSerial; // last packet with a recorded local lighting pass
+        uint32_t BillboardCount;
+        uint32_t BillboardPad;
+        Billboard Billboards[MaxBillboards];
     };
     static_assert(std::is_standard_layout_v<Packet> && std::is_trivially_copyable_v<Packet>);
     static_assert(sizeof(Geometry) == 24);

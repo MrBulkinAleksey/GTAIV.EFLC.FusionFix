@@ -153,6 +153,7 @@ cbuffer Constants : register(b0)
     float fogLightDensity; // extra direct scattering per metre, independent of extinction
     float fogUniformTransmission;
     uint probeHistory, qualityFlags; // RayTracingQualityDisable mask
+    uint billboardCount, billboardPad0, billboardPad1, billboardPad2;
 };
 
 static const uint FlagTiles = 1u << 17;
