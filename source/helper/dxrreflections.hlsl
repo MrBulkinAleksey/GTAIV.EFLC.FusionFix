@@ -6362,9 +6362,21 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
 // Before reservoir generation its destination is free. Eight full-precision
 // words per cell keep the traversal state out of the lighting shader.
 // Previous reservoirs are separate and stay readable throughout both passes.
-bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out bool recycled)
+struct PreparedReceiver
 {
-    recycled = false;
+    float3 relative;
+    float3 normal;
+};
+RWStructuredBuffer<PreparedReceiver> preparedReceivers : register(u35);
+static const uint InvalidDiffuseTag = 1u << 18;
+uint ReceiverIndex(uint2 cell)
+{
+    return cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
+}
+
+bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
+{
+    inactiveTag = (qualityFlags & 33554432u) ? 0u : InvalidDiffuseTag;
     ray = (RayDesc)0;
     if (any(cell * 2u >= renderSize)) return false;
     uint2 pixel = LightingPixel(cell);
@@ -6375,8 +6387,18 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out bool recycled)
     if (!valid || dist >= 100.0 - 40.0 * budgetPressure) return false;
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(n,relative) > 0.0) n = -n;
-    recycled = CanReuseLighting(cell, pixel, relative, dist, n);
-    if (recycled) return false;
+    if (!(qualityFlags & 33554432u))
+    {
+        PreparedReceiver receiver;
+        receiver.relative = relative;
+        receiver.normal = n;
+        preparedReceivers[ReceiverIndex(cell)] = receiver;
+    }
+    if (CanReuseLighting(cell, pixel, relative, dist, n))
+    {
+        inactiveTag = ReusedDiffuseTag;
+        return false;
+    }
     float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
     ray = DiffuseRay(cell,origin,n);
     return true;
@@ -6398,12 +6420,12 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint2 first = group.xy * uint2(16,8);
     uint2 cell = first + uint2((lane & 7u) + ((lane >> 6u) * 8u), (lane >> 3u) & 7u);
     RayDesc ray;
-    bool recycled;
-    bool live = GatherDiffuseRay(cell, ray, recycled);
+    uint inactiveTag;
+    bool live = GatherDiffuseRay(cell, ray, inactiveTag);
     // Each inactive receiver owns its empty tag. Active tags are written
     // only by the tracing lane, so redistribution needs no device barrier.
     if (!live && all(cell * 2u < renderSize))
-        giReservoirs[cell * uint2(4,2) + uint2(3,0)] = recycled ? ReusedDiffuseTag : 0u;
+        giReservoirs[cell * uint2(4,2) + uint2(3,0)] = inactiveTag;
     if (!(disabledOptimizations & 32u))
     {
         const uint partition = (qualityFlags & 8388608u) ? lane >> 6u : 0u;
@@ -6544,20 +6566,38 @@ bool WriteLightingSample(uint3 id)
 #endif
     if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
     const uint2 pixel = LightingPixel(id.xy);
-    if (waterFlags && waterGuide[pixel].z > 0.0) return false;
-    bool valid;
-    const float3 relativePos = RelativeWorldAt(int2(pixel), valid);
-    if (!valid) return false;
+    float3 relativePos, n;
+#ifdef DEFERRED_DIFFUSE
+    const uint2 hitTag = id.xy * uint2(4,2) + uint2(3,0);
+    uint tag = giReservoirs[hitTag];
+    if (tag == InvalidDiffuseTag)
+    {
+        giReservoirs[hitTag] = 0u;
+        return false;
+    }
+    if (!(qualityFlags & 33554432u))
+    {
+        PreparedReceiver receiver = preparedReceivers[ReceiverIndex(id.xy)];
+        relativePos = receiver.relative;
+        n = receiver.normal;
+    }
+    else
+#endif
+    {
+        if (waterFlags && waterGuide[pixel].z > 0.0) return false;
+        bool valid;
+        relativePos = RelativeWorldAt(int2(pixel), valid);
+        if (!valid) return false;
+        n = DecodeGBufferNormal(gbufferNormal[pixel]);
+        if (dot(n, relativePos) > 0.0) n = -n;
+    }
     const float3 eye = EyePosition();
     const float distanceToEye = length(relativePos);
     const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
     if (fade <= 0.0) return false;
-    float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
-    if (dot(n, relativePos) > 0.0) n = -n;
     const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
 #ifdef DEFERRED_DIFFUSE
-    const uint2 hitTag = id.xy * uint2(4,2) + uint2(3,0);
-    const bool recycled = giReservoirs[hitTag] == ReusedDiffuseTag;
+    const bool recycled = tag == ReusedDiffuseTag;
 #else
     const bool recycled = CanReuseLighting(id.xy, pixel, relativePos, distanceToEye, n);
 #endif

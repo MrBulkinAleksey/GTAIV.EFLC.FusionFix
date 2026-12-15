@@ -756,6 +756,24 @@ namespace DxrReflections
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
+                if (deferred && !(cb.qualityFlags & 33554432u))
+                {
+                    if (!receivers && !receiverFailed)
+                    {
+                        try
+                        {
+                            const UINT bytes = ((texWidth+1)/2) * ((texHeight+1)/2) * 24u;
+                            receivers = MakeBuffer(bytes);
+                            log("DXR prepared receivers %.1f MiB", double(bytes)/1048576.0);
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            receiverFailed = true;
+                            log("DXR receiver fallback: %s", ex.what());
+                        }
+                    }
+                    if (!receivers) cb.qualityFlags |= 33554432u;
+                }
                 if (cb.qualityFlags != lastQualityFlags) cb.flags &= ~F::HistoryValid;
                 cb.cacheEpoch = cb.qualityFlags * 0x9e3779b9u ^ quantize(cb.sunIntensity) ^ (quantize(cb.ambientScale) << 16);
                 for (int i = 0; i < 3; ++i)
@@ -1295,6 +1313,7 @@ namespace DxrReflections
                         cmd->SetPipelineState(psoDiffuseHits.Get());
                         cmd->Dispatch((width + 31) / 32, (height + 15) / 16, 1);
                         UavBarrier(cmd, giReservoirs.Get());
+                        if (!(cb.qualityFlags & 33554432u)) UavBarrier(cmd, receivers.Get());
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 8);
@@ -1426,7 +1445,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 21;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 35;
+        static constexpr UINT UavCount = 36;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -1622,6 +1641,8 @@ namespace DxrReflections
         bool blockersValid = false, blockersFailed = false;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
+        ComPtr<ID3D12Resource> receivers;
+        bool receiverFailed = false;
         bool giFailed = false, lastGi = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
@@ -2090,6 +2111,8 @@ namespace DxrReflections
             previousReservoirs.Reset();
             giReservoirs.Reset();
             oldGiReservoirs.Reset();
+            receivers.Reset();
+            receiverFailed = false;
             giFailed = lastGi = false;
             unavailable = 0;
             glassHitDistance.Reset();
@@ -2251,6 +2274,7 @@ namespace DxrReflections
             };
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
+            bufferView(35, receivers.Get(), 24);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());
