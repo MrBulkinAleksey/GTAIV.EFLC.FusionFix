@@ -18,6 +18,8 @@ RWTexture2D<float2> rasterMotion : register(u41);
 RWTexture2D<float4> rasterDiffuseAlbedo : register(u44);
 RWTexture2D<float4> rasterSpecularAlbedo : register(u45);
 RWTexture2D<float4> rasterNormalRoughness : register(u46);
+RWTexture2D<float4> rasterSpecHistoryA : register(u47);
+RWTexture2D<float4> rasterSpecHistoryB : register(u48);
 
 uint RasterHalf(float2 v)
 {
@@ -531,7 +533,13 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
         if (min(vm,min(nv,nl)) <= 0.0) return false;
         float visibility = 0.5 / max(1e-6,nl*sqrt(a2+(1.0-a2)*nv*nv)+nv*sqrt(a2+(1.0-a2)*nl*nl));
         float3 spec = lerp(f0,1.0,pow(1.0-vm,5.0));
+#ifdef DXR_COMPACT_KIND
+        // Separate diffuse/specular channels hold the opposite lobe's history
+        // instead of dividing by lobe-selection probability (eliminates lobe variance).
+        throughput *= spec*(4.0*visibility*nl*vm/max(1e-6,dot(n,m)));
+#else
         throughput *= spec*(4.0*visibility*nl*vm/max(1e-6,chance*dot(n,m)));
+#endif
     }
     else
     {
@@ -539,7 +547,11 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
         // Hybrid keeps 65% analytic diffuse ambient; scale only the diffuse
         // bounce lobe to 35% while leaving glossy reflections at full strength.
         float diffuseScale = (parity == 21u && k == 0u) ? 0.35 : 1.0;
+#ifdef DXR_COMPACT_KIND
+        throughput *= diffuse*diffuseScale;
+#else
         throughput *= diffuse*(diffuseScale/(1.0-chance));
+#endif
     }
     if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) return false;
     ray.Origin = origin+n*0.025;
@@ -804,6 +816,54 @@ void StoreScratchSignal(uint2 p, float4 value)
     else rasterHistoryB[p] = value;
 }
 
+float4 CurrentSpecSignal(uint2 p)
+{
+    return (frame & 1u) ? rasterSpecHistoryB[p] : rasterSpecHistoryA[p];
+}
+
+void StoreSpecSignal(uint2 p, float4 value)
+{
+    if (frame & 1u) rasterSpecHistoryB[p] = value;
+    else rasterSpecHistoryA[p] = value;
+}
+
+float4 PreviousSpecSignal(uint2 p, RasterSurface s, bool samePixel = false)
+{
+    float2 prev = float2(p)+0.5-jitter+UnpackHalf2(s.panes.w)*float2(renderSize)+previousJitter;
+    if (samePixel) prev = float2(p)+0.5;
+    float expected = f16tof32(s.material.w & 65535u);
+    if ((giMode & 4u) && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
+    {
+        uint2 tap = uint2(prev);
+        float4 old = (frame & 1u) ? rasterSpecHistoryA[tap] : rasterSpecHistoryB[tap];
+        if (all(isfinite(old)) && old.w > 0.0 && abs(old.w-expected) < max(0.025,expected*0.003))
+            return float4(old.rgb,1.0);
+    }
+    return 0.0;
+}
+
+float3 RasterSpecHistory(uint2 p, RasterSurface s, float3 light, float z, bool stable, float4 signal)
+{
+    if (stable)
+    {
+        if (signal.w < 0.0) light = signal.rgb;
+        else
+        {
+            float4 old = PreviousSpecSignal(p,s);
+            if (old.w > 0.0)
+            {
+                float2 delta = UnpackHalf2(s.panes.w)*float2(renderSize)+previousJitter-jitter;
+                float confidence = 1.0-smoothstep(0.5,8.0,length(delta));
+                float keep = min(1.0,(0.15+RadiancePeak(light)*2.5)/max(RadiancePeak(old.rgb),1e-5));
+                light = lerp(light,old.rgb,keep*lerp(0.25,0.78,confidence));
+            }
+        }
+    }
+    float4 value = float4(light,stable ? z : 0.0);
+    StoreSpecSignal(p,value);
+    return light;
+}
+
 #ifndef DXR_SINGLE_BOUNCE
 // Each tile owns its queues. No global append buffer or CPU readback.
 groupshared uint bounceCounts;
@@ -818,6 +878,7 @@ uint PrepareBounce(uint2 p)
     if ((s.material.y & (1u<<31)) || litComposite[p].a == 0.0)
     {
         StoreSignal(p,0.0);
+        if (giMode & 32768u) StoreSpecSignal(p,0.0);
         return 0u;
     }
     HitInfo hit = RasterMaterial(s);
@@ -840,6 +901,11 @@ uint PrepareBounce(uint2 p)
         {
             RasterCount(14u);
             StoreSignal(p,float4(old.rgb,-1.0));
+            if (giMode & 32768u)
+            {
+                float4 oldSpec = PreviousSpecSignal(p,s,samePixel);
+                StoreSpecSignal(p,oldSpec.w > 0.0 ? float4(oldSpec.rgb,-1.0) : 0.0);
+            }
             return 0u;
         }
     }
@@ -892,7 +958,23 @@ void FinishRasterBounce(uint2 p, uint steps, bool split)
         }
     }
     float3 bounce = RasterTransport(ray,hit,index,p,reuse,steps,split);
-    StoreSignal(p,float4(all(isfinite(bounce)) ? bounce : 0.0,0.0));
+    float3 clean = all(isfinite(bounce)) ? bounce : 0.0;
+#if defined(DXR_COMPACT_KIND)
+    RasterSurface s = rasterSurfaces[index];
+    float2 motion = UnpackHalf2(s.panes.w)*float2(renderSize);
+    bool samePixel = (giMode & 128u) && dot(motion,motion) < 0.01;
+#if DXR_COMPACT_KIND == 0
+    StoreSignal(p,float4(clean,0.0));
+    float4 oldSpec = PreviousSpecSignal(p,s,samePixel);
+    StoreSpecSignal(p,oldSpec.w > 0.0 ? float4(oldSpec.rgb,-1.0) : 0.0);
+#else
+    StoreSpecSignal(p,float4(clean,0.0));
+    float4 oldDiff = PreviousSignal(p,s,samePixel);
+    StoreSignal(p,oldDiff.w > 0.0 ? float4(oldDiff.rgb,-1.0) : 0.0);
+#endif
+#else
+    StoreSignal(p,float4(clean,0.0));
+#endif
 }
 
 // Single-segment path. Zero distance is a sky miss. Inactive pixels own
@@ -1129,6 +1211,9 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
     float3 colour = litComposite[p].rgb;
     float4 signal = CurrentSignal(p);
     float3 bounce = signal.w < 0.0 ? 0.0 : signal.rgb;
+    bool splitSpec = (giMode & 32768u) != 0u;
+    float4 specSignal = splitSpec ? CurrentSpecSignal(p) : 0.0;
+    float3 specBounce = (!splitSpec || specSignal.w < 0.0) ? 0.0 : specSignal.rgb;
     {
         float t;
         uint tag;
@@ -1138,6 +1223,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
         float3 transmission = float3(tint&1023u,(tint>>10u)&1023u,(tint>>20u)&1023u)*(emission.a/1023.0);
         colour *= transmission;
         bounce *= transmission;
+        specBounce *= transmission;
         if (paneWeight > 0.002 && s.panes.y != 0u)
         {
             float3 n = UnpackOctUint(s.panes.z);
@@ -1165,16 +1251,49 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
             float trans = lerp(1.0,air.a,fogWeight);
             colour *= trans;
             bounce = bounce*trans+air.rgb*fogWeight;
+            specBounce *= trans;
         }
         // Keep primary shading and high-frequency pane reflections sharp.
         bool stable = solid && !water && !hit.dynamic && !hit.ticker && !tag && t < 0.0 &&
             !s.panes.y && tint == 0x3fffffffu;
         float z = reach*dot(worldToClip[3].xyz,ray.Direction);
         if (!all(isfinite(bounce))) bounce = 0.0;
+        if (!all(isfinite(specBounce))) specBounce = 0.0;
         float3 filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal);
-        if (!(giMode & 8u) || !stable) colour += filtered;
+        float3 filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal) : 0.0;
+        if (!(giMode & 8u) || !stable) colour += filtered + filteredSpec;
     }
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
+}
+
+float3 FilterSpecChannel(uint2 p, RasterSurface s, float3 n, float2 rm, float tolerance, float blur)
+{
+    if (!(giMode & 32768u)) return 0.0;
+    float4 center = CurrentSpecSignal(p);
+    if (!(center.w > 0.0)) return 0.0;
+    float3 sum = center.rgb;
+    float total = 1.0;
+    float3 nSum = 0.0;
+    float nWeight = 0.0;
+    [unroll] for (uint j=0u; j<4u; ++j)
+    {
+        int2 d = int2((j&1u) ? 1 : -1,0);
+        int2 q = int2(p) + ((j&2u) ? d.yx : d);
+        if (any(q < 0) || any(q >= int2(renderSize))) continue;
+        float4 tap = CurrentSpecSignal(uint2(q));
+        float dz = abs(tap.w-center.w);
+        if (tap.w <= 0.0 || dz >= tolerance) continue;
+        RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        if (other.material.y != s.material.y) continue;
+        float alignment = dot(n,UnpackOctUint(other.geometry.y));
+        float2 delta = abs(rm-UnpackHalf2(other.material.x));
+        float weight = smoothstep(0.95,0.995,alignment)*(1.0-dz/tolerance)*
+            saturate(1.0-6.0*max(delta.x,delta.y))*lerp(0.14,0.55,blur);
+        nWeight += weight;
+        nSum += weight*tap.rgb;
+    }
+    if (nWeight > 0.25) sum = min(sum,max((nSum/nWeight)*2.5,0.15));
+    return (sum+nSum)/(total+nWeight);
 }
 
 // Spatial taps read the completed temporal buffer (or the scratch pass in
@@ -1207,10 +1326,11 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float blur = smoothstep(0.07,0.55,rm.x);
     float tolerance = max(0.035,0.006*center.w);
 #ifdef DXR_FILTER_WIDE
+    float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,blur);
     if (!demod)
     {
         float3 direct = litComposite[p].rgb;
-        litComposite[p] = float4(min(direct+center.rgb,65504.0),1.0);
+        litComposite[p] = float4(min(direct+center.rgb+specAdd,65504.0),1.0);
         return;
     }
     static const int2 offsets[8] = {
@@ -1238,7 +1358,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         sum += weight*(tap.rgb/max(albedo,0.04));
     }
     float3 direct = litComposite[p].rgb;
-    litComposite[p] = float4(min(direct+(sum/total)*baseSafe,65504.0),1.0);
+    litComposite[p] = float4(min(direct+(sum/total)*baseSafe+specAdd,65504.0),1.0);
     return;
 #else
     if (demod)
@@ -1272,7 +1392,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         else
         {
             float3 direct = litComposite[p].rgb;
-            litComposite[p] = float4(min(direct+filtered,65504.0),1.0);
+            litComposite[p] = float4(min(direct+filtered+FilterSpecChannel(p,s,n,rm,tolerance,blur),65504.0),1.0);
         }
         return;
     }
@@ -1310,7 +1430,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     else
     {
         float3 direct = litComposite[p].rgb;
-        litComposite[p] = float4(min(direct+sum/total,65504.0),1.0);
+        litComposite[p] = float4(min(direct+sum/total+FilterSpecChannel(p,s,n,rm,tolerance,blur),65504.0),1.0);
     }
 #endif
 }

@@ -17,7 +17,7 @@ struct RasterState
     bool compactReady = false, compactFailed = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
-    ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
+    ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
     UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
@@ -151,6 +151,7 @@ void CreateRasterTargets()
     r.deviceDepth = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R32_FLOAT);
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+    for (auto& h : r.specHistory) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
 // Queries 8 and 9 subdivide interval 4..5 on split frames only.
