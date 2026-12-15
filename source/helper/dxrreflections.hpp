@@ -673,10 +673,10 @@ namespace DxrReflections
                     {
                         const float ambient = (std::max)(0.f,cb.ambientColor[i]*cb.ambientScale);
                         const float sun = (std::max)(0.f,cb.sunColor[i]*cb.sunIntensity)*elevation;
-                        const float sky = daylight*(ambient+0.35f*sun);
+                        const float sky = daylight*(1.35f*ambient+0.65f*sun+0.25f);
                         const float tint = 1.f-clear*(1.f-blueSky[i]);
                         cb.skyZenithColor[i] = (std::max)(sky*tint,cb.skyZenithColor[i]);
-                        cb.skyHorizonColor[i] = (std::max)(sky*(0.8f+0.4f*tint),cb.skyHorizonColor[i]);
+                        cb.skyHorizonColor[i] = (std::max)(sky*(0.85f+0.45f*tint),cb.skyHorizonColor[i]);
                     }
                 }
                 cb.maxRayDistance = frame->MaxRayDistance;

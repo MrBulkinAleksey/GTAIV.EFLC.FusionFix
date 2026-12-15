@@ -288,6 +288,83 @@ bool SurfaceSupportsHistoryReuse(HitInfo h)
     return !h.dynamic && !h.foliage && !h.ticker && h.roughness > 0.25;
 }
 
+float SkyHash(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx)*0.1031);
+    p3 += dot(p3,p3.yzx+33.33);
+    return frac((p3.x+p3.y)*p3.z);
+}
+
+float SkyNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f*f*(3.0-2.0*f);
+    return lerp(lerp(SkyHash(i),SkyHash(i+float2(1,0)),u.x),
+                lerp(SkyHash(i+float2(0,1)),SkyHash(i+float2(1,1)),u.x),u.y);
+}
+
+float SkyFbm(float2 p)
+{
+    float sum = 0.0, amp = 0.5;
+    const float2x2 rot = float2x2(0.8,0.6,-0.6,0.8);
+    [unroll] for (uint k=0u; k<4u; ++k)
+    {
+        sum += amp*SkyNoise(p);
+        p = mul(rot,p)*2.03+float2(13.7,7.3);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// Universal procedural Rayleigh/Mie sky and cloud dome for primary camera rays.
+float3 PrimarySkyRadiance(float3 dir)
+{
+    float up = saturate(dir.z);
+    float daylight = saturate(1.0-nightEmission);
+    float3 zenith = max(skyZenithColor,float3(0.015,0.025,0.05)*nightEmission);
+    float3 horizon = max(skyHorizonColor,float3(0.03,0.04,0.065)*nightEmission);
+    float3 sky = lerp(horizon,zenith,pow(up,0.52));
+
+    float sunCos = saturate(dot(dir,sunDirection));
+    if (sunIntensity > 0.0)
+    {
+        float mie = pow(sunCos,8.0)*0.45 + pow(sunCos,64.0)*0.65;
+        float disc = smoothstep(0.9988,0.9997,sunCos)*8.0;
+        sky += sunColor*sunIntensity*(mie+disc);
+    }
+
+    // Subtle stars at night above the horizon.
+    if (nightEmission > 0.35 && up > 0.08)
+    {
+        float2 starCell = floor(dir.xy/(dir.z+0.2)*260.0);
+        float s = SkyHash(starCell);
+        if (s > 0.996)
+            sky += float3(0.75,0.82,1.0)*(s-0.996)*250.0*nightEmission*smoothstep(0.08,0.35,up);
+    }
+
+    // Procedural single-layer cloud dome with sun self-shadowing and silver lining.
+    if (up > 0.02)
+    {
+        float cover = clamp(gridOrigin.z,0.28,0.92);
+        float2 uv = dir.xy/(up+0.16)*1.45 + float2(0.00018,0.00009)*float(frame);
+        float d0 = SkyFbm(uv);
+        float cloud = smoothstep(1.0-cover*0.82,1.0-cover*0.2,d0);
+        if (cloud > 0.005)
+        {
+            float2 sunStep = sunDirection.xy/max(length(sunDirection.xy),1e-3)*0.14;
+            float dSun = SkyFbm(uv+sunStep);
+            float lit = saturate(1.0-(dSun-d0)*2.4);
+            float silver = pow(sunCos,10.0)*0.75;
+            float3 cloudShade = lerp(horizon*(0.45+0.35*daylight),horizon*(0.9+0.3*daylight),lit);
+            float3 cloudSun = sunColor*sunIntensity*(0.55*lit+silver)*daylight;
+            float alpha = cloud*smoothstep(0.02,0.22,up)*0.88;
+            sky = lerp(sky,cloudShade+cloudSun,alpha);
+        }
+    }
+    return max(sky,0.0);
+}
+
 // The primary hit comes from the G-buffer. Sample one continuation per
 // vertex, alternating glossy and cosine lobes with probability compensation.
 bool RasterRepresentative(uint2 p)
@@ -636,7 +713,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         }
     }
     else if (!water)
-        colour = SkyRadiance(ray.Direction);
+        colour = PrimarySkyRadiance(ray.Direction);
     if (water)
     {
         float3 pos = ray.Origin+ray.Direction*hit.t;
@@ -1038,8 +1115,12 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
         if (flags & FlagFog)
         {
             float4 air = FogAt(p,reach);
-            colour *= air.a;
-            bounce = bounce*air.a+air.rgb;
+            // Only apply ground-level fog extinction near the horizon on sky pixels
+            // so the upper sky dome and clouds remain crisp.
+            float fogWeight = (solid || water) ? 1.0 : saturate(1.0-saturate(ray.Direction.z)*4.0);
+            float trans = lerp(1.0,air.a,fogWeight);
+            colour *= trans;
+            bounce = bounce*trans+air.rgb*fogWeight;
         }
         // Keep primary shading and high-frequency pane reflections sharp.
         bool stable = solid && !water && !hit.dynamic && !hit.ticker && !tag && t < 0.0 &&
