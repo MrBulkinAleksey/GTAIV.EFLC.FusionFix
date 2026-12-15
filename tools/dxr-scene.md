@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 37). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 38). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 ## Sunlit vehicle paint
 
@@ -53,9 +53,27 @@ Entering or leaving this group restarts scene streaming. Wait for mesh residency
 
 In mode 16, grey means agreement within 5 cm or 0.5% of camera distance, whichever is larger. Red means missing geometry, orange farther, turquoise nearer, magenta helper-only geometry, blue water and black empty background. Search UpscalerHelper.log for `DX12 coverage mode` to compare pixel counts and submitted versus candidate draws. Check a stationary view, turn past a car and then cross a streaming boundary. Compare 21 and 23 with the same camera and resolution after warm-up.
 
-Mode 23 skips game-side SSR, SSGI, contact shadows and the SSR cloud map after a successful reduced submission on the preceding frame. Camera cuts and gaps restore those passes. Base RAGE rendering still supplies comparison depth, the water guide and fallback. Missing meshes within a submitted frame can show sky. Native temporal processing still uses game guides. FSR and DLSS use the new depth and motion. The renderer covers the resident DXR scene and does not reproduce every game effect.
+Mode 16 also logs the nearest missing and farther samples as normalized screen coordinates, measured from the top left. Distance saturates at 163.82 m. Modes 21–23 use game colour, depth and motion where the original opaque geometry is missing or closer. The comparison counters are collected before the repair. Native temporal processing still uses game guides. FSR and DLSS use the new depth and motion.
 
-The extra targets cost roughly 108 bytes per allocated pixel (214 MiB at 1920×1080), plus packets and retained mesh data. Targets can remain allocated until resize or device release. Static geometry now counts toward the residency budget in these modes. Neither speed nor visual equivalence has been verified.
+Mode 23 can skip game-side SSR, SSGI, contact shadows, the SSR cloud map and ambient occlusion. The helper confirms a submitted frame only after a recent completed sample at the same resolution and scene epoch matches at least 95% of the game depth samples. Water and sky are excluded. This initial threshold needs in-game calibration. Readback lags by a frame slot. Camera cuts and gaps restore the passes. Base RAGE rendering still supplies comparison depth, the water guide and fallback. The renderer covers the resident DXR scene and does not reproduce every game effect.
+
+### Raster comparisons
+
+Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual features. Changing this mask resets the raster history. Keep the chosen view in the INI when reloading.
+
+| Value | Feature disabled | What to compare |
+| --- | --- | --- |
+| 1 | Current-frame Hi-Z | In 16 compare gaps and submitted draws in a dense street. Hi-Z needs 256 candidate draws. Large static opaque draws seed 8×8 and 32×32 tiles |
+| 2 | GI reservoir reuse | In 21 compare indirect light around moving occluders. One rotating pixel per 2×2 block can reuse diffuse paths from the preceding frame and adjacent cells after ray visibility checks |
+| 4 | Spatial filter | Compare noisy glossy and diffuse light and fog across object silhouettes. Stable opaque surfaces retain temporal accumulation |
+| 8 | Adaptive path length | In 22 allow up to three continuations regardless of movement, distance or budget. Low throughput can still end a path early |
+| 16 | Missing geometry repair | Compare unfilled gaps against mode 16 |
+| 32 | SSR, SSGI, contact and cloud skips | In 23 keep these game passes running |
+| 64 | AO skip | In 23 keep game AO running |
+
+For clustered lighting and asynchronous fog use the separate `RayTracingPerfDisable` values 512 and 1024. Search UpscalerHelper.log for `DX12 GPU mode`. Each line averages 60 samples on the direct queue. The fog interval includes only the remaining wait when the compute queue overlaps visibility and material work. Total time covers the helper raster passes, excluding scene uploads, the original game passes, upscaling and presentation. Use frame time as well when comparing 21 and 23. `reduce 1` in coverage logs indicates eligibility. The skip masks still apply.
+
+The packed G-buffer uses 48 bytes per pixel. The raster targets together use about 92 bytes per allocated pixel (182 MiB at 1920×1080). The optional GI guides and two reservoirs add up to about 40 MiB at that resolution when newly allocated. Allow additional memory for mesh data, packets, Hi-Z and lighting resources. Targets can remain allocated until resize or device release. Neither speed nor visual equivalence has been verified.
 
 ## Wet reflections and animated signs
 
