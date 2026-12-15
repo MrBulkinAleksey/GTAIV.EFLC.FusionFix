@@ -449,13 +449,13 @@ namespace DxrScene
             subsetCounts[0] = subsetCounts[1] = shadowCount = 0;
             gpuLists = false;
             if (count < 512) return;
-            const bool small = !subsetsDisabled && subsetScratch;
+            const bool gatherGlassAndEmitters = !subsetsDisabled && subsetScratch;
             const bool shadow = !(subsetMode & Protocol::PerfDisable::ShadowTop) && !shadowFailed;
-            if (!small && !shadow) return;
+            if (!gatherGlassAndEmitters && !shadow) return;
             for (UINT i = 0; i < count; ++i)
             {
                 const auto mask = previousDescs[i].InstanceMask;
-                if (small && (mask & 14u)) ++subsetCounts[(mask & 4u) ? 1 : 0];
+                if (gatherGlassAndEmitters && (mask & 14u)) ++subsetCounts[(mask & 4u) ? 1 : 0];
                 if (shadow && (mask & 1u)) ++shadowCount;
             }
             for (auto& n : subsetCounts) if (n > SubsetCapacity) n = 0;
