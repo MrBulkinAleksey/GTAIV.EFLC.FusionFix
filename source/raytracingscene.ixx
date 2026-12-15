@@ -891,8 +891,22 @@ namespace
 
     // A stream-in can reuse the resource and pixel addresses. Sample the CPU
     // backing only, never lock a GPU texture just to test for changes.
+    uint32_t SafeGetD3DFormat(IDirect3DTexture9* d3dTex)
+    {
+        if (!d3dTex) return 0;
+        __try
+        {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(d3dTex->GetLevelDesc(0, &desc)))
+                return static_cast<uint32_t>(desc.Format);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return 0;
+    }
+
     uint32_t Signature(const TextureKey& key)
     {
+        if (!key.texture) return static_cast<uint32_t>(key.d3d ^ (key.d3d >> 32));
         const auto size = Read<uint32_t>(key.texture + 0x1c);
         const auto format = Read<uint32_t>(key.texture + 0x20);
         uint32_t hash = size * 16777619u ^ format;
@@ -974,7 +988,10 @@ namespace
             link.failedTextures.erase(failed);
         }
 
-        const auto format = Read<uint32_t>(key.texture + 0x20);
+        uint32_t format = key.texture ? Read<uint32_t>(key.texture + 0x20) : 0u;
+        if (!format && key.d3d)
+            format = SafeGetD3DFormat(reinterpret_cast<IDirect3DTexture9*>(key.d3d));
+        if (!format) return 0;
         const uint32_t outW = (std::min)(width, maxSide);
         const uint32_t outH = (std::min)(height, maxSide);
         const size_t pixelBytes = size_t(outW) * outH * 4;
@@ -3844,7 +3861,16 @@ namespace
         Protocol::Sprite sprite;
         uint32_t frame;
         float width,height;
+        float uvMin[2], uvMax[2];
+        uintptr_t d3dTex;
+        uint32_t texW, texH;
     };
+    struct PendingBillboardTex
+    {
+        uintptr_t d3d = 0;
+        uint32_t width = 0, height = 0;
+    };
+    std::array<PendingBillboardTex, Protocol::MaxBillboards> pendingBillboardTex{};
     std::vector<CapturedSprite> spriteDraws;
     uint32_t capturedSpriteCount = 0;
 
@@ -3858,7 +3884,7 @@ namespace
         const void* indices, D3DFORMAT format, const void* data, UINT stride)
     {
         if (!reflectionsEnabled.load(std::memory_order_relaxed) || !data || stride < 28 || stride > 256 ||
-            triangles < 2 || triangles > 65536 || (triangles&1) || spriteDraws.size() >= 256 ||
+            triangles < 2 || triangles > 65536 || (triangles&1) || spriteDraws.size() >= Protocol::MaxBillboards ||
             (indices && format != D3DFMT_INDEX16 && format != D3DFMT_INDEX32)) return;
         auto* real = RageDirect3DDevice9::RealDevice(device);
         IDirect3DVertexShader9* vs = nullptr;
@@ -3878,7 +3904,7 @@ namespace
         const auto hr = decl->GetDeclaration(elements,&count);
         decl->Release();
         if (FAILED(hr) || count > MAXD3DDECLLENGTH+1) return;
-        UINT pos = UINT32_MAX, size = UINT32_MAX, color = UINT32_MAX;
+        UINT pos = UINT32_MAX, size = UINT32_MAX, color = UINT32_MAX, texcoord = UINT32_MAX;
         for (UINT i = 0; i < count; ++i)
         {
             const auto& e = elements[i];
@@ -3886,10 +3912,31 @@ namespace
             if (e.Usage == D3DDECLUSAGE_POSITION && (e.Type == D3DDECLTYPE_FLOAT3 || e.Type == D3DDECLTYPE_FLOAT4)) pos = e.Offset;
             if (e.Usage == D3DDECLUSAGE_NORMAL && (e.Type == D3DDECLTYPE_FLOAT3 || e.Type == D3DDECLTYPE_FLOAT4)) size = e.Offset;
             if (e.Usage == D3DDECLUSAGE_COLOR && e.Type == D3DDECLTYPE_D3DCOLOR) color = e.Offset;
+            if (e.Usage == D3DDECLUSAGE_TEXCOORD && (e.Type == D3DDECLTYPE_FLOAT2 || e.Type == D3DDECLTYPE_FLOAT4)) texcoord = e.Offset;
         }
         if (pos > stride-12 || size > stride-8 || color > stride-4) return;
+        uintptr_t boundD3D = 0;
+        uint32_t boundW = 0, boundH = 0;
+        IDirect3DBaseTexture9* baseTex = nullptr;
+        if (SUCCEEDED(real->GetTexture(0, &baseTex)) && baseTex)
+        {
+            if (baseTex->GetType() == D3DRTYPE_TEXTURE)
+            {
+                auto* tex2d = static_cast<IDirect3DTexture9*>(baseTex);
+                D3DSURFACE_DESC td{};
+                if (SUCCEEDED(tex2d->GetLevelDesc(0, &td)) &&
+                    (td.Pool == D3DPOOL_MANAGED || td.Pool == D3DPOOL_SYSTEMMEM) &&
+                    td.Width >= 8 && td.Height >= 8 && td.Width <= 4096 && td.Height <= 4096)
+                {
+                    boundD3D = reinterpret_cast<uintptr_t>(tex2d);
+                    boundW = td.Width;
+                    boundH = td.Height;
+                }
+            }
+            baseTex->Release();
+        }
         const auto frame = FrameHistory::Frame();
-        for (UINT i = 0; i < triangles*3 && i < 1536 && spriteDraws.size() < 256; i += 6)
+        for (UINT i = 0; i < triangles*3 && i < 3072 && spriteDraws.size() < Protocol::MaxBillboards; i += 6)
         {
             UINT index = !indices && vertices==triangles*2 ? (i/6)*4 : i;
             if (indices)
@@ -3905,6 +3952,37 @@ namespace
             uint32_t argb = 0;
             if (!Copy(p,uintptr_t(address)+pos,sizeof(p)) || !Copy(corner,uintptr_t(address)+size,sizeof(corner)) ||
                 !Copy(&argb,uintptr_t(address)+color,4) || !(argb >> 24)) continue;
+            float uvMin[2] = { 0.0f, 0.0f }, uvMax[2] = { 1.0f, 1.0f };
+            if (texcoord <= stride-8)
+            {
+                float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
+                const UINT vertsPerQuad = (!indices && vertices == triangles*2) ? 4u : 6u;
+                bool anyUv = false;
+                for (UINT v = 0; v < vertsPerQuad; ++v)
+                {
+                    UINT vi = (!indices && vertices == triangles*2) ? (i/6)*4 + v : i + v;
+                    if (indices)
+                    {
+                        const UINT bytes = format == D3DFMT_INDEX16 ? 2 : 4;
+                        vi = 0;
+                        if (!Copy(&vi, uintptr_t(indices) + (i + v)*bytes, bytes)) break;
+                    }
+                    if (vi < first || vi - first >= vertices) continue;
+                    float uv[2];
+                    if (Copy(uv, uintptr_t(data) + size_t(vi)*stride + texcoord, sizeof(uv)) &&
+                        std::isfinite(uv[0]) && std::isfinite(uv[1]) && std::abs(uv[0]) <= 8.f && std::abs(uv[1]) <= 8.f)
+                    {
+                        lo[0] = (std::min)(lo[0], uv[0]); lo[1] = (std::min)(lo[1], uv[1]);
+                        hi[0] = (std::max)(hi[0], uv[0]); hi[1] = (std::max)(hi[1], uv[1]);
+                        anyUv = true;
+                    }
+                }
+                if (anyUv && hi[0] > lo[0] + 1e-4f && hi[1] > lo[1] + 1e-4f)
+                {
+                    uvMin[0] = lo[0]; uvMin[1] = lo[1];
+                    uvMax[0] = hi[0]; uvMax[1] = hi[1];
+                }
+            }
             Protocol::Sprite s{};
             s.Radius = std::sqrt(corner[0]*corner[0] + corner[1]*corner[1]);
             if (!(s.Radius > 0.015f && s.Radius < 5.f)) continue;
@@ -3915,7 +3993,7 @@ namespace
             }
             if (!std::ranges::all_of(s.Position,[](float v){ return std::abs(v) < 20000.f; })) continue;
             s.Opacity = (dst == D3DBLEND_ONE ? 1.f : -1.f)*float(argb >> 24)/255.f;
-            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1])});
+            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1]),{uvMin[0],uvMin[1]},{uvMax[0],uvMax[1]},boundD3D,boundW,boundH});
         }
     }
 
@@ -3958,17 +4036,26 @@ namespace
             if (distance2(s.Position,out.EyePosition) > 85.f*85.f) continue;
             if (link.shared && billboardCount < Protocol::MaxBillboards)
             {
-                auto& b = link.shared->Billboards[billboardCount++];
+                const uint32_t idx = billboardCount++;
+                auto& b = link.shared->Billboards[idx];
                 std::copy_n(s.Position,3,b.Position);
                 b.Radius = s.Radius;
                 std::copy_n(s.Color,3,b.Color);
                 b.Opacity = s.Opacity;
                 b.Size[0] = it->width > 0.001f ? it->width : s.Radius;
                 b.Size[1] = it->height > 0.001f ? it->height : s.Radius;
-                b.UvMin[0] = 0.0f; b.UvMin[1] = 0.0f;
-                b.UvMax[0] = 1.0f; b.UvMax[1] = 1.0f;
-                b.TextureSlot = 0u;
+                b.UvMin[0] = it->uvMin[0]; b.UvMin[1] = it->uvMin[1];
+                b.UvMax[0] = it->uvMax[0]; b.UvMax[1] = it->uvMax[1];
+                uint32_t texSlot = 0u;
+                if (it->d3dTex)
+                {
+                    const auto& slots = link.textures[uint32_t(Protocol::TextureTier::Standard)].slots;
+                    if (const auto found = slots.find(TextureKey{ 0, it->d3dTex, 0, false }); found != slots.end())
+                        texSlot = found->second.index;
+                }
+                b.TextureSlot = texSlot;
                 b.Flags = 3u;
+                pendingBillboardTex[idx] = { it->d3dTex, it->texW, it->texH };
             }
             if (fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
@@ -6544,6 +6631,16 @@ namespace
         shared.DynamicCount = static_cast<uint32_t>(std::ranges::count_if(link.dynamicSlots,
             [](uint32_t slot) { return slot != UINT32_MAX; }));
         shared.SkippedByBudget = skippedByBudget;
+        const uint32_t bbCount = (std::min)(shared.BillboardCount, Protocol::MaxBillboards);
+        for (uint32_t bi = 0; bi < bbCount; ++bi)
+        {
+            if (shared.Billboards[bi].TextureSlot || !pendingBillboardTex[bi].d3d) continue;
+            const auto& pt = pendingBillboardTex[bi];
+            if (pt.width < 8 || pt.height < 8) continue;
+            const TextureKey bkey{ 0, pt.d3d, 0, false };
+            shared.Billboards[bi].TextureSlot = PublishTextureTier(
+                bkey, pt.width, pt.height, Protocol::TextureTier::Standard, serial, now, decodeBudget, texBytes);
+        }
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);
         uint32_t textureCount = 0;
