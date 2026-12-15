@@ -96,6 +96,30 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     uint status = water ? 6u : !valid ? (solid ? 5u : 0u) : !solid ? 2u :
         hit.t > reference+tolerance ? 3u : hit.t < reference-tolerance ? 4u : 1u;
     [unroll] for (uint j=1u; j<=6u; ++j) if (status == j) RasterCount(j);
+    // Compare the same camera ray with the TLAS in depth view. Sample at
+    // most 128x128 pixels, so two 16-bit counters fit in each unused GI word.
+    // Only classify discrepancies where the TLAS agrees with game depth.
+    [branch] if (parity == 16u && valid && !water && status != 1u)
+    {
+        uint2 stride = (renderSize+127u)/128u;
+        if (all(p % stride == stride/2u))
+        {
+            SurfaceHit probe;
+            float3x4 transform;
+            bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,false,probe,transform);
+            bool confirmed = found && abs(probe.t-reference) <= tolerance;
+            InterlockedAdd(rasterCounts[12],1u + (confirmed ? 65536u : 0u));
+            if (confirmed)
+            {
+                uint4 raw = rasterVisibility[p];
+                uint instanceKey = raw.x & 65535u;
+                bool sameFace = instanceKey == probe.instanceId+1u && raw.y == probe.primitiveId;
+                // Separate empty visibility from a depth or material rejection
+                // of the very triangle that the ray found.
+                InterlockedAdd(rasterCounts[13],!instanceKey ? 1u : (sameFace ? 65536u : 0u));
+            }
+        }
+    }
     // In depth view preserve the nearest gap and the nearest surface hidden
     // by missing foreground geometry. Priority is inverse distance in cm.
     if (parity == 16u && (status == 2u || status == 3u))

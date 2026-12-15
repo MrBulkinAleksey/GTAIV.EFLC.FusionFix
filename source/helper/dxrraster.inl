@@ -19,8 +19,8 @@ struct RasterState
         float budget;
     } samples[FrameSlots]{};
     double elapsed[7]{}, budgetSum = 0;
-    UINT measurements = 0;
-    float pressure = 0;
+    UINT measurements = 0, overBudget = 0;
+    float pressure = 0, windowPressure = 0;
     Sample window{};
     UINT windowMode = 0;
 } raster;
@@ -28,7 +28,7 @@ struct RasterState
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT PacketStride = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
 
-void CreateRaster(LogFunction log)
+void CreateRasterVisibility(LogFunction log)
 {
     auto& r = raster;
     D3D12_ROOT_PARAMETER params[9]{};
@@ -113,10 +113,18 @@ void CreateRaster(LogFunction log)
         nullptr,IID_PPV_ARGS(&r.depth)),"visibility depth");
     device->CreateRenderTargetView(r.visibility.Get(),nullptr,r.rtv->GetCPUDescriptorHandleForHeapStart());
     device->CreateDepthStencilView(r.depth.Get(),nullptr,r.dsv->GetCPUDescriptorHandleForHeapStart());
-    r.args = MakeBuffer(64 + 80*Protocol::MaxInstances);
     r.levels = MakeBuffer(68u*((texWidth+31)/32)*((texHeight+31)/32));
+}
+
+// Ray cameras use the counter header and G-buffer but never draw a
+// visibility target. Keep shared resources alive when changing views.
+void CreateRasterTargets()
+{
+    auto& r = raster;
+    r.args = MakeBuffer(64 + 80*Protocol::MaxInstances);
     r.readback = MakeBuffer(128*FrameSlots,true);
-    d = r.readback->GetDesc();
+    D3D12_HEAP_PROPERTIES memory{};
+    auto d = r.readback->GetDesc();
     d.Width = PacketStride*FrameSlots;
     memory.Type = D3D12_HEAP_TYPE_UPLOAD;
     Check(device->CreateCommittedResource(&memory,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -144,8 +152,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     {
         r.windowMode = mode;
         r.window = sample;
-        r.measurements = 0;
-        r.pressure = 0;
+        r.measurements = r.overBudget = 0;
+        r.pressure = r.windowPressure = 0;
         r.budgetSum = 0;
         std::fill_n(r.elapsed,7,0.0);
     }
@@ -155,18 +163,34 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     for (UINT i=0; i<7; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
-    if (sample.budget > 0)
-        r.budgetSum += double(ticks[7]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
+    const bool adaptive = sample.budget > 0 && mode == 22u &&
+        !(sample.options & Protocol::RasterDisable::Adaptive);
+    if (adaptive)
+    {
+        const double ratio = double(ticks[7]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
+        r.budgetSum += ratio;
+        // A 60-frame feedback interval lasts 12 s at 5 FPS. React to
+        // sustained severe overruns early, ignoring isolated driver stalls.
+        r.overBudget = ratio > 2.0 ? r.overBudget+1u : 0u;
+        if (r.overBudget >= 6u)
+        {
+            r.pressure = (std::min)(1.f,r.pressure+0.125f);
+            r.overBudget = 0;
+        }
+    }
     if (++r.measurements < 60) return;
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
     log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
         mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2],
         r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],total,r.pressure);
-    if (sample.budget > 0 && mode == 22u && !(sample.options & Protocol::RasterDisable::Adaptive))
+    if (adaptive)
     {
         const double ratio = r.budgetSum/r.measurements;
-        r.pressure = std::clamp(r.pressure + (ratio > 1.08 ? 0.125f : ratio < 0.86 ? -0.125f : 0.f),0.f,1.f);
+        if (ratio < 0.86) r.pressure = (std::max)(0.f,r.pressure-0.125f);
+        else if (ratio > 1.08 && r.pressure == r.windowPressure)
+            r.pressure = (std::min)(1.f,r.pressure+0.125f);
+        r.windowPressure = r.pressure;
     }
     std::fill_n(r.elapsed,7,0.0);
     r.measurements = 0;
@@ -197,8 +221,13 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
         }
         if (!r.upload)
         {
-            CreateRaster(log);
-            log("DX12 raster targets %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*92/1048576.0);
+            CreateRasterTargets();
+            log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*72/1048576.0);
+        }
+        if (!cameraRays && !r.visibility)
+        {
+            CreateRasterVisibility(log);
+            log("DX12 raster visibility and depth %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*20/1048576.0);
         }
         void* data = nullptr;
         r.canReduce = false;
@@ -226,16 +255,21 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
                     r.reportMode = v[9];
                     r.reportReduced = r.canReduce;
                     log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u, match %.1f%%, reduce %u",
-                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[12],v[13],
+                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[9] == 16u ? 0u : v[12],v[9] == 16u ? 0u : v[13],
                         reference ? 100.0*v[1]/reference : 0.0,UINT(r.canReduce));
                     if (v[9] >= 21u)
                         log("DX12 secondary pixels mode %u: held %u, traced %u",v[9],v[14],v[15]);
                     if (v[9] == 16u)
+                    {
+                        const UINT confirmed = v[12] >> 16, empty = v[13] & 65535u, same = v[13] >> 16;
+                        log("DX12 depth probes: disagreements %u, TLAS matches game %u (empty %u, same triangle %u, other triangle %u)",
+                            v[12] & 65535u,confirmed,empty,same,confirmed-empty-same);
                         for (UINT i=14; i<=15; ++i)
                             if (const UINT code = v[i])
                                 log("DX12 nearest %s at UV %.3f %.3f, distance %.2f m (capped at 163.82 m)",
                                     i == 14 ? "missing" : "farther",(double(code&511u)+0.5)/512.0,
                                     (double((code>>9)&511u)+0.5)/512.0,(16383u-(code>>18))*0.01);
+                    }
                 }
                 r.readback->Unmap(0,&none);
             }
