@@ -157,6 +157,41 @@ namespace DxrReflections
     };
     static_assert(sizeof(LightTree) == 5152 && Protocol::MaxLights == 256);
 
+    // The direct frame fence covers both allocators. Submit only after the
+    // SDK accepts the recording so discarded frames never publish fog work.
+    template <UINT FrameSlots>
+    struct AsyncFog
+    {
+        ComPtr<ID3D12CommandAllocator> computeAlloc[FrameSlots], tailAlloc[FrameSlots];
+        ComPtr<ID3D12GraphicsCommandList> integrate, tail;
+        ComPtr<ID3D12Fence> ready, done;
+        uint64_t serial = 0;
+        bool pending = false, failed = false;
+
+        bool Prepare(ID3D12Device* dev, UINT slot)
+        {
+            if (failed) return false;
+            failed = true;
+            auto open = [&](auto& allocator, auto& list, D3D12_COMMAND_LIST_TYPE type)
+            {
+                if (!allocator && FAILED(dev->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator)))) return false;
+                if (FAILED(allocator->Reset())) return false;
+                if (list) return SUCCEEDED(list->Reset(allocator.Get(), nullptr));
+                return SUCCEEDED(dev->CreateCommandList(0, type, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+            };
+            if (!ready && FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready)))) return false;
+            if (!done && FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)))) return false;
+            if (!open(computeAlloc[slot], integrate, D3D12_COMMAND_LIST_TYPE_COMPUTE)) return false;
+            if (!open(tailAlloc[slot], tail, D3D12_COMMAND_LIST_TYPE_DIRECT))
+            {
+                integrate->Close();
+                return false;
+            }
+            failed = false;
+            return true;
+        }
+    };
+
     template <UINT FrameSlots>
     class Pass
     {
@@ -253,7 +288,7 @@ namespace DxrReflections
         }
 
         // True when this list wrote the optional storefront texture.
-        bool Execute(ID3D12GraphicsCommandList* cmd, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
+        bool Execute(ID3D12GraphicsCommandList*& cmd, AsyncFog<FrameSlots>* asyncFog, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
             ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
@@ -977,13 +1012,18 @@ namespace DxrReflections
                     ClearOutput(cmd, output, 0);
                     clearedReflection = true;
                 }
-                cmd->SetComputeRootSignature(rootSig.Get());
                 const auto address = constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride;
-                cmd->SetComputeRootConstantBufferView(0, address);
-                cmd->SetComputeRootConstantBufferView(3, address + NeeOffset);
-                cmd->SetComputeRootConstantBufferView(4, address + EffectsOffset);
-                cmd->SetComputeRootDescriptorTable(1, GpuHandle(0));
-                cmd->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
+                auto bind = [&](ID3D12GraphicsCommandList* target)
+                {
+                    target->SetDescriptorHeaps(1, heaps);
+                    target->SetComputeRootSignature(rootSig.Get());
+                    target->SetComputeRootConstantBufferView(0, address);
+                    target->SetComputeRootConstantBufferView(3, address + NeeOffset);
+                    target->SetComputeRootConstantBufferView(4, address + EffectsOffset);
+                    target->SetComputeRootDescriptorTable(1, GpuHandle(0));
+                    target->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
+                };
+                bind(cmd);
 
                 const UINT gx = (width + 7) / 8;
                 const UINT gy = (height + 7) / 8;
@@ -1094,11 +1134,29 @@ namespace DxrReflections
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 6);
+                    bool overlapFog = false;
                     if (cb.flags & F::Fog)
                     {
-                        cmd->SetPipelineState(psoFog.Get());
-                        cmd->Dispatch(20, 12, 1);
-                        UavBarrier(cmd, froxels.Get());
+                        auto integrate = [&](ID3D12GraphicsCommandList* target)
+                        {
+                            target->SetPipelineState(psoFog.Get());
+                            target->Dispatch(20, 12, 1);
+                            UavBarrier(target, froxels.Get());
+                        };
+                        // Counter collection writes the direct queue's work list.
+                        if (asyncFog && !profile && !(disabled & Protocol::PerfDisable::AsyncFog) &&
+                            asyncFog->Prepare(device, slot))
+                        {
+                            bind(asyncFog->integrate.Get());
+                            integrate(asyncFog->integrate.Get());
+                            overlapFog = SUCCEEDED(asyncFog->integrate->Close());
+                            if (!overlapFog)
+                            {
+                                asyncFog->tail->Close();
+                                asyncFog->failed = true;
+                            }
+                        }
+                        if (!overlapFog) integrate(cmd);
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 7);
@@ -1132,6 +1190,14 @@ namespace DxrReflections
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 10);
+                    if (overlapFog)
+                    {
+                        Check(cmd->Close(), "DXR pre-resolve list");
+                        asyncFog->pending = true;
+                        cmd = asyncFog->tail.Get();
+                        bind(cmd);
+                        UavBarrier(cmd, froxels.Get());
+                    }
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
                     if (surfaceLighting && previousLighting)

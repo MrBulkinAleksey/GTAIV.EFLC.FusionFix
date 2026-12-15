@@ -227,6 +227,7 @@ namespace
                 return true;
             }
         };
+        DxrReflections::AsyncFog<Frames> fog;
         Ring direct;
         Ring compute;                       // its queue is empty when it could not be made
         Ring* current = &direct;            // the ring of the frame being recorded
@@ -299,7 +300,7 @@ namespace
             auto& r = *current;
             auto first = r.stampBase + r.frame * StampsPerFrame;
             if (queryHeap && r.stampCounts[r.frame])
-                r.list->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, r.stampCounts[r.frame], queryReadback.Get(),
+                (fog.pending ? fog.tail.Get() : r.list.Get())->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, r.stampCounts[r.frame], queryReadback.Get(),
                     sizeof(uint64_t) * first);
         }
 
@@ -420,6 +421,7 @@ namespace
         // Command list of one frame
         ID3D12GraphicsCommandList* BeginFrame(Work work)
         {
+            fog.pending = false;
             current = work == Work::Generate && asyncGeneration && compute.queue ? &compute : &direct;
             auto& r = *current;
             r.frame = (r.frame + 1) % Frames;
@@ -442,15 +444,38 @@ namespace
             return cpuSync ? localFence.Get() : outputFence.Get();
         }
 
+        void ExecuteFrameLists(Ring& r)
+        {
+            ID3D12CommandList* prefix[] = { r.list.Get() };
+            if (!fog.pending)
+            {
+                r.queue->ExecuteCommandLists(1, prefix);
+                return;
+            }
+
+            // The input wait and scene uploads precede ready. Only resolve
+            // and its consumers need to wait for the integrated volume.
+            const auto serial = ++fog.serial;
+            RequireGpu(SUCCEEDED(r.queue->Signal(fog.ready.Get(), serial)), "fog inputs");
+            RequireGpu(SUCCEEDED(compute.queue->Wait(fog.ready.Get(), serial)), "fog input wait");
+            ID3D12CommandList* volume[] = { fog.integrate.Get() };
+            compute.queue->ExecuteCommandLists(1, volume);
+            RequireGpu(SUCCEEDED(compute.queue->Signal(fog.done.Get(), serial)), "fog complete");
+            r.queue->ExecuteCommandLists(1, prefix);
+            RequireGpu(SUCCEEDED(r.queue->Wait(fog.done.Get(), serial)), "fog resolve wait");
+            ID3D12CommandList* tail[] = { fog.tail.Get() };
+            r.queue->ExecuteCommandLists(1, tail);
+            fog.pending = false;
+        }
+
         // Wine: runs the frame and waits for it, the game copies the output once Evaluate is answered
         bool SubmitFrameAndWait()
         {
             auto& r = *current;
             ResolveStamps();
-            if (FAILED(r.list->Close()))
+            if (FAILED((fog.pending ? fog.tail.Get() : r.list.Get())->Close()))
                 return false;
-            ID3D12CommandList* lists[] = { r.list.Get() };
-            r.queue->ExecuteCommandLists(1, lists);
+            ExecuteFrameLists(r);
             RequireGpu(SUCCEEDED(r.queue->Signal(localFence.Get(), ++localValue)), "queue submission");
             r.allocatorValues[r.frame] = localValue;
             r.allocatorFences[r.frame] = nullptr;
@@ -462,14 +487,10 @@ namespace
         {
             auto& r = *current;
             ResolveStamps();
-            RequireGpu(SUCCEEDED(r.list->Close()), "queue submission");
+            RequireGpu(SUCCEEDED((fog.pending ? fog.tail.Get() : r.list.Get())->Close()), "queue submission");
             RequireGpu(SUCCEEDED(r.queue->Wait(inputFence.Get(), waitValue)), "queue submission");
             if (!execute) r.stampCounts[r.frame] = 0;
-            if (execute)
-            {
-                ID3D12CommandList* lists[] = { r.list.Get() };
-                r.queue->ExecuteCommandLists(1, lists);
-            }
+            if (execute) ExecuteFrameLists(r);
             // The output fence only goes up: the value given to the other queue before this one is signalled first, or
             // this one's would let the game take that queue's frame before it is ready. The work itself still overlaps.
             // Only this process signals it, so the wait can't be passed by a value of the game's.
@@ -2357,7 +2378,7 @@ namespace
                 if (material) device.Transition(cmd, true, { T::RtMaterial });
                 auto water = rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
                 if (water) device.Transition(cmd, true, { T::RtWater });
-                wroteGlass = rayTracingReflections.Execute(cmd, device.queue.Get(), device.direct.frame, *rayTracingScene,
+                wroteGlass = rayTracingReflections.Execute(cmd, device.compute.queue ? &device.fog : nullptr, device.queue.Get(), device.direct.frame, *rayTracingScene,
                     device.Texture(T::Color), device.Texture(T::Depth), device.Texture(T::RtNormal), device.Texture(T::RtSpecular),
                     device.Texture(T::RtSsr), device.Texture(T::RtReflection), glass, glassColor, diffuse, material, water, environment, shared.Environment,
                     device.Texture(T::Motion), frame.reactive ? device.Texture(T::Reactive) : nullptr, frame.width, frame.height,
