@@ -165,7 +165,7 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 to disable only the second batch or 2047 to disable all eleven. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch or 8191 for all thirteen. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
@@ -180,6 +180,10 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 256 | Second strongest local lamp blocker reuse | Verified blockers with bit 8 clear, especially at night |
 | 512 | Shared 3D lamp masks and secondary shadow hints | Shared light grid, trace including grid build, surface and total |
 | 1024 | Concurrent fog integration | Async fog, total and resolve including the queue wait |
+| 2048 | Reuse of subset index packets and unchanged specialised TLAS | Subset reuse counts, instance upload KiB, scene CPU and TLAS time |
+| 4096 | Sparse cluster masks and clustered primary lamp selection | Trace including grid build, surface and total with bit 512 clear |
+
+To isolate the third batch, compare 0 against 6144. Rotate the camera from a stationary car, then drive through traffic. Check that moving panes, headlights and their shadows track each car. A packet can reuse indices while transforms change. The GPU still gathers current transforms before rebuilding affected structures. For the lighting comparison, use a night scene with many lamps and look for changes in the brightest two lights and window shadows. The sparse grid skips empty blocks of 32 lights in submission order.
 
 Check the active paths and specialised TLAS lines after warmup. Sorting requires the full reflection shader. The CPU selects instances and the GPU gathers descriptors for at least 256 pane/emitter entries or a separate shadow TLAS. Subsets require 512 scene instances. Shadow acceleration requires at least one eighth of instances to be excluded by the world mask. Compare 64 against 192 to isolate descriptor gathering. The light grid requires at least eight lights and reflections or diffuse GI. It retains the original tree walk for dense cells. Each cached triangle is tested against the current segment before skipping a hardware query.
 

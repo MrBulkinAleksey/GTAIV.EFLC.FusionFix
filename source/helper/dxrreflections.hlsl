@@ -1655,13 +1655,8 @@ float3 ClusterOrigin()
     return float3(gridOrigin.xy, eyePosition.z - 32.0);
 }
 
-[numthreads(8,8,1)]
-void BuildLightGrid(uint3 id : SV_DispatchThreadID)
+uint ClusterLightMask(uint3 cell, uint word)
 {
-    uint word = id.z & 7u;
-    uint3 cell = uint3(id.xy, id.z >> 3u);
-    uint base = ClusterBase(cell);
-    if (word < 2u) sharedLightGrid[base+8u+word] = 0u;
     uint mask = 0u;
     if (word*32u < lightCount)
     {
@@ -1680,7 +1675,39 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
             if (dot(d,d)*inv*inv <= 1.0001) mask |= 1u << bit;
         }
     }
-    sharedLightGrid[base+word] = mask;
+    return mask;
+}
+
+// Keep headers contiguous for neighbouring receivers. Each bit selects
+// one nonempty word of 32 lamps in the original submission order.
+static const uint ClusterHeaders = 32u*32u*8u*10u;
+
+[numthreads(8,8,1)]
+void BuildLightGrid(uint3 id : SV_DispatchThreadID)
+{
+    if (disabledOptimizations & 4096u)
+    {
+        uint word = id.z & 7u;
+        uint3 cell = uint3(id.xy, id.z >> 3u);
+        uint base = ClusterBase(cell);
+        if (word < 2u) sharedLightGrid[base+8u+word] = 0u;
+        sharedLightGrid[base+word] = ClusterLightMask(cell,word);
+        return;
+    }
+
+    uint base = ClusterBase(id);
+    sharedLightGrid[base+8u] = 0u;
+    sharedLightGrid[base+9u] = 0u;
+    uint words = 0u;
+    [loop]
+    for (uint w = 0u; w*32u < lightCount; ++w)
+    {
+        uint mask = ClusterLightMask(id,w);
+        if (!mask) continue;
+        words |= 1u << w;
+        sharedLightGrid[base+w] = mask;
+    }
+    sharedLightGrid[ClusterHeaders+base/10u] = words;
 }
 
 uint ClusterOffset(float3 pos)
@@ -1710,6 +1737,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind)
 struct LightIterator
 {
     uint cluster;
+    uint pendingWords;
     uint cellBase;
     uint remaining;
     uint word;
@@ -1730,6 +1758,24 @@ LightIterator BeginLights(float3 worldPos)
         (denseLightCells[key >> 7u][(key >> 5u) & 3u] & (1u << (key & 31u))) != 0u);
     iter.node = 1;
     iter.position = worldPos;
+    return iter;
+}
+
+LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
+{
+    LightIterator iter = BeginLights(pos);
+    if (primary && (disabledOptimizations & 4096u)) return iter;
+    if (iter.inGrid && !iter.tree)
+    {
+        iter.cluster = ClusterOffset(pos);
+        if (iter.cluster)
+        {
+            if (disabledOptimizations & 4096u)
+                iter.pendingWords = (1u << ((lightCount+31u)/32u))-1u;
+            else
+                iter.pendingWords = sharedLightGrid[ClusterHeaders+(iter.cluster-1u)/10u];
+        }
+    }
     return iter;
 }
 
@@ -1774,10 +1820,18 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0)
     [loop]
     while (iter.remaining == 0u)
     {
-        if (iter.word * 32u >= lightCount) return false;
         if (iter.cluster)
+        {
+            if (!iter.pendingWords) return false;
+            iter.word = firstbitlow(iter.pendingWords);
+            iter.pendingWords &= iter.pendingWords-1u;
             iter.remaining = sharedLightGrid[iter.cluster-1u+iter.word];
-        else iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
+        }
+        else
+        {
+            if (iter.word * 32u >= lightCount) return false;
+            iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
+        }
         ++iter.word;
     }
     index = (iter.word - 1u) * 32u + firstbitlow(iter.remaining);
@@ -2047,8 +2101,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     uint chosen = 0xffffffffu;
 #endif
 
-    LightIterator iter = BeginLights(worldPos);
-    if (iter.inGrid && !iter.tree) iter.cluster = ClusterOffset(worldPos);
+    LightIterator iter = BeginSurfaceLights(worldPos);
     uint i;
     [loop]
     while (NextLight(iter, i))
@@ -4571,7 +4624,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
 {
     shop = (StorefrontLighting)0;
     const float3 position = EyePosition() + relativePos;
-    LightIterator iter = BeginLights(position);
+    LightIterator iter = BeginSurfaceLights(position,true);
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
     float2 powerPair = 0.0;
     float total = 0.0, chosenPower = 0.0;

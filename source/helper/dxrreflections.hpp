@@ -947,7 +947,7 @@ namespace DxrReflections
                     {
                         if (Pipeline(psoBuildGrid, log, "BuildLightGrid", DxrBuildLightGridShader))
                         {
-                            if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 10 * sizeof(uint32_t));
+                            if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 11 * sizeof(uint32_t));
                             changes.gridInstanceCount = scene.PlacedInstances();
                         }
                     }
@@ -1056,7 +1056,7 @@ namespace DxrReflections
                 {
                     UavBarrier(cmd, lightGrid.Get());
                     cmd->SetPipelineState(psoBuildGrid.Get());
-                    cmd->Dispatch(4, 4, 64);
+                    cmd->Dispatch(4, 4, (disabled & Protocol::PerfDisable::SparseLights) ? 64 : 8);
                     UavBarrier(cmd, lightGrid.Get());
                 }
                 if (tiled || profile || tiledWater || detectWater)
