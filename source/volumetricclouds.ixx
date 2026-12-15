@@ -700,7 +700,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (rayClouds)
         {
             const UINT desired = R.fineReflections ? 768u : 512u;
-            if (R.RayCloudTex && R.rayCloudSize != desired)
+            if (R.RayCloudTex && R.rayCloudRequest != desired)
             {
                 SAFE_RELEASE(R.RayCloudSurf);
                 SAFE_RELEASE(R.RayCloudTex);
@@ -708,11 +708,20 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             if (!R.RayCloudTex)
             {
                 R.nRayCloudFrame = 0;
-                R.rayCloudSize = desired;
-                if (SUCCEEDED(RealDevice(pDevice)->CreateTexture(desired, desired, 1, D3DUSAGE_RENDERTARGET,
-                    D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.RayCloudTex, nullptr)) &&
-                    FAILED(R.RayCloudTex->GetSurfaceLevel(0, &R.RayCloudSurf)))
+                R.rayCloudRequest = desired;
+                // Keep the smaller map until a setting change or device reset
+                // if the larger render target cannot be allocated.
+                for (UINT candidate = desired; candidate >= 512u; candidate -= 256u)
+                {
+                    if (FAILED(RealDevice(pDevice)->CreateTexture(candidate, candidate, 1, D3DUSAGE_RENDERTARGET,
+                        D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.RayCloudTex, nullptr))) continue;
+                    if (SUCCEEDED(R.RayCloudTex->GetSurfaceLevel(0, &R.RayCloudSurf)))
+                    {
+                        R.rayCloudSize = candidate;
+                        break;
+                    }
                     SAFE_RELEASE(R.RayCloudTex);
+                }
             }
             const UINT size = R.rayCloudSize;
             if (R.RayCloudSurf && drawPass("RayClouds", R.RayCloudSurf, float(size), float(size), false, kProfCloudsDXR))
