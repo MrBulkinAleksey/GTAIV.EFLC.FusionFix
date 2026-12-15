@@ -1116,6 +1116,8 @@ namespace DxrReflections
                         (mixedLengths || (options & Protocol::RasterExperiment::ForceQueue))) cb.giMode |= 256u;
                     if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
                     if (worldCache) cb.giMode |= 1024u;
+                    if (cameraRays && (options & Protocol::RasterExperiment::FastDiffuse)) cb.giMode |= 8192u;
+                    if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::DemodFilter)) cb.giMode |= 16384u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
                     if (cameraRays && singleStep && !(cb.giMode & 256u))

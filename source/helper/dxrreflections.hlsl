@@ -2480,7 +2480,7 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
     return environment * fresnel * (1.0 - 0.75 * rough);
 }
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0)
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -2531,7 +2531,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #ifndef DXR_COMPACT_TRACE
             // Vehicle glass lives outside the opaque shadow TLAS. A seat can
             // receive sunlight through a second window facing the sun.
-            if (!(qualityFlags & 2u) && hit.vehicleOwner && !nativePaint &&
+            if (!diffuseBounce && !(qualityFlags & 2u) && hit.vehicleOwner && !nativePaint &&
                 (reflection || primary) && hit.t < 24.0)
             {
                 RayDesc glassRay;
@@ -2691,7 +2691,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             const float dist = length(toLight);
             if (SecondaryShadow(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35),1u,probePass))
                 continue;
-            if (hit.t < 35.0 && (primary || budgetPressure < 0.5) && dist > 0.4)
+            if (!diffuseBounce && hit.t < 35.0 && (primary || budgetPressure < 0.5) && dist > 0.4)
             {
                 RayDesc segment;
                 segment.Origin = worldPos + normal * 0.05;
@@ -2713,7 +2713,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
     }
 
-    if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
+    if (!diffuseBounce && (flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
         float unused;
         diffuse += albedo * SampleSign(worldPos + normal * 0.04, normal, 0.0, state, unused);

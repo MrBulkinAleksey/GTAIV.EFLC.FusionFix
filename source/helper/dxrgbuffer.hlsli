@@ -305,28 +305,30 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     return true;
 }
 
-// Only material-resolved terminal hits enter this cache. It works outside
-// the camera frustum. Never extend a reused sample into a second frame.
-float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, uint material)
+// Only material-resolved terminal hits enter this world-space irradiance cache.
+// Stores albedo-demodulated diffuse irradiance so neighbouring triangles and
+// textured surfaces reuse lighting across any scene.
+float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse)
 {
     float3 light;
     if (ShadeTicker(h,at,view,light)) return light;
-    bool canReuse = (giMode & 1024u) && !more && !glossy && h.staticBuilding && !h.dynamic &&
-        !h.ticker && !h.emissionChanged && !h.foliage && !h.customPbr && !h.vehicleOwner &&
-        h.metallic <= 0.05 && h.roughness >= 0.55 && h.specular <= 0.08 && dot(h.worldNormal,view) >= 0.3;
+    bool canReuse = (giMode & 1024u) && !more && !glossy && !h.dynamic &&
+        !h.ticker && !h.emissionChanged && !h.foliage &&
+        h.metallic <= 0.1 && h.roughness >= 0.5 && dot(h.worldNormal,view) >= 0.25;
     uint key = 0u, tag = 0u, current = 0u;
-    float3 sky = 0.0;
+    float3 sky = 0.0, diffuseWeight = 0.0;
     [branch] if (canReuse)
     {
-        // Hash the triangle, lighting revision, material and 12.5 cm world cell.
-        // Validate the full key and a finer normal bin after the table lookup.
-        key = RadianceKey(int3(floor(at*8.0)),ScreenSlot(at,material),h.worldNormal,h.frontFace);
-        uint3 tint = uint3(round(saturate(h.albedo)*31.0));
-        uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*255.0));
-        tag = oct.x | (oct.y<<8u) | (tint.x<<16u) | (tint.y<<21u) | (tint.z<<26u);
+        // Hash 40 cm world cell, lighting revision and coarse normal.
+        int3 cell = int3(floor(at*2.5));
+        key = RadianceKey(cell,ScreenSlot(at,0u),h.worldNormal,h.frontFace);
+        uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*15.0));
+        uint cellBits = (uint(cell.x & 127) << 9u) | (uint(cell.y & 127) << 16u) | (uint(cell.z & 127) << 23u);
+        tag = oct.x | (oct.y<<4u) | (h.frontFace ? 256u : 0u) | cellBits;
         uint slot = key & (WorldSlots-1u);
         current = (frame&1u)*WorldSlots + slot;
         float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
+        diffuseWeight = h.albedo*(1.0-f0)*(1.0-h.metallic);
         sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
         if (giMode & 4u)
         {
@@ -334,20 +336,21 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             if (old.x == key && old.w == (tag | 0x80000000u))
             {
                 RasterCount(0u);
-                return max(0.0,float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u))+sky);
+                float3 irr = float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u));
+                return max(0.0,irr*diffuseWeight+sky);
             }
         }
     }
-    light = RebuiltLight(h,at,view,false,false,glossy,false,more);
-    if (canReuse && all(isfinite(light)))
+    light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse);
+    if (canReuse && all(isfinite(light)) && min(diffuseWeight.r,min(diffuseWeight.g,diffuseWeight.b)) >= 0.04)
     {
         // Readers use the opposite bank. One lane owns the entire entry.
         uint prior;
         InterlockedCompareExchange(worldBounce[current].w,0u,tag | 0x80000000u,prior);
         if (!prior)
         {
-            float3 base = clamp(light-sky,-65504.0,65504.0);
-            worldBounce[current].xyz = uint3(key,RasterHalf(base.rg),f32tof16(base.b));
+            float3 irr = clamp(max(0.0,light-sky)/diffuseWeight,0.0,65504.0);
+            worldBounce[current].xyz = uint3(key,RasterHalf(irr.rg),f32tof16(irr.b));
         }
     }
     return light;
@@ -401,11 +404,6 @@ struct RasterEndpoint
 RWStructuredBuffer<RasterEndpoint> rasterEndpoints : register(u43);
 static const uint InactiveEndpoint = 0xffffffffu;
 
-uint EndpointMaterialKey(HitInfo h)
-{
-    return Hash(h.triangleKey ^ Hash(h.slot) ^ Hash(h.diffuseSlot));
-}
-
 float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 p, bool reuse, uint steps, bool split)
 {
     float3 sum = 0.0, throughput = 1.0;
@@ -425,7 +423,6 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy)) break;
         bool found, cached = false;
         float3 light = 0.0;
-        uint material = 0u;
         h = (HitInfo)0;
         if (split)
         {
@@ -440,7 +437,6 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
                 h.emissionChanged = (job.b.y & (1u<<28)) != 0u;
                 cached = (job.b.y & (1u<<31)) != 0u;
                 h.vehicleOwner = cached ? 0u : job.b.z;
-                material = job.b.w;
                 if (cached) light = float3(UnpackHalf2(job.b.z),f16tof32(job.b.w));
             }
         }
@@ -460,13 +456,11 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
                 }
             }
             [branch] if (found && !cached)
-            {
                 found = EvaluateSurface(ray,k>0u,endpoint,transform,h);
-                if (giMode & 1024u) material = EndpointMaterialKey(h);
-            }
         }
+        bool fastDiffuse = !glossy && ((giMode & 8192u) != 0u);
         [branch] if (found && !cached)
-            light = RasterEndpointLight(h,ray.Origin + h.t*ray.Direction,-ray.Direction,glossy,k+1u < steps,material);
+            light = RasterEndpointLight(h,ray.Origin + h.t*ray.Direction,-ray.Direction,glossy,k+1u < steps,fastDiffuse);
         if (!found && ray.Direction.z > 0.0)
             light = SkyRadiance(ray.Direction);
         float reach = found ? h.t : ray.TMax;
@@ -478,17 +472,26 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
             light = ResampleGi(p>>1u,p,camera.Direction*firstHit.t,ray.Origin,n,ray,h,light,seed,fraction);
             if (fraction > 0.0) RasterCount(12u);
         }
-        float distanceHit;
-        uint animated;
-        float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner);
-        float3 through = PaneTransmission(ray,reach,8u | StorefrontMask);
-        float3 emitted = 0.0;
-        if (distanceHit >= 0.0)
-            emitted = emission.rgb * PaneTransmission(ray,distanceHit,8u | StorefrontMask);
         float4 air = ReflectedAir(ray,reach);
-        sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
-        if (!found || h.ticker) break;
-        throughput *= through*emission.a*air.a;
+        if (fastDiffuse)
+        {
+            sum += throughput*(light*air.a+air.rgb);
+            if (!found || h.ticker) break;
+            throughput *= air.a;
+        }
+        else
+        {
+            float distanceHit;
+            uint animated;
+            float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner);
+            float3 through = PaneTransmission(ray,reach,8u | StorefrontMask);
+            float3 emitted = 0.0;
+            if (distanceHit >= 0.0)
+                emitted = emission.rgb * PaneTransmission(ray,distanceHit,8u | StorefrontMask);
+            sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
+            if (!found || h.ticker) break;
+            throughput *= through*emission.a*air.a;
+        }
     }
     return LimitRadiance(max(0.0,sum),4.0);
 }
@@ -811,7 +814,6 @@ void ResolveRasterBounce(uint3 tid : SV_DispatchThreadID)
     else
     {
         job.b.z = h.vehicleOwner;
-        if (giMode & 1024u) job.b.w = EndpointMaterialKey(h);
     }
     rasterEndpoints[index] = job;
 }
@@ -944,10 +946,42 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float3 n = UnpackOctUint(s.geometry.y);
     float2 rm = UnpackHalf2(s.material.x);
     float3 base = float3(UnpackHalf2(s.geometry.z),UnpackHalf2(s.geometry.w).x);
-    float3 sum = center.rgb;
+    bool demod = (giMode & 16384u) != 0u && rm.x >= 0.35 && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    float3 baseSafe = max(base,0.04);
+    float3 sum = demod ? center.rgb/baseSafe : center.rgb;
     float total = 1.0;
     float blur = smoothstep(0.07,0.55,rm.x);
     float tolerance = max(0.035,0.006*center.w);
+    if (demod)
+    {
+        static const int2 offsets[8] = {
+            int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
+            int2(2,2), int2(-2,2), int2(2,-2), int2(-2,-2)
+        };
+        [unroll] for (uint j=0u; j<8u; ++j)
+        {
+            int2 q = int2(p) + offsets[j];
+            if (any(q < 0) || any(q >= int2(renderSize))) continue;
+            float4 tap = CurrentSignal(uint2(q));
+            float dz = abs(tap.w-center.w);
+            if (tap.w <= 0.0 || dz >= tolerance) continue;
+            RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+            float2 otherRm = UnpackHalf2(other.material.x);
+            if (otherRm.x < 0.35 || otherRm.y >= 0.5) continue;
+            float alignment = dot(n,UnpackOctUint(other.geometry.y));
+            float2 delta = abs(rm-otherRm);
+            float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
+            if (RadiancePeak(albedo) < 0.04) continue;
+            float weight = smoothstep(0.9,0.995,alignment)*(1.0-dz/tolerance)*
+                saturate(1.0-4.0*max(delta.x,delta.y));
+            weight *= (j < 4u ? 0.85 : 0.45)*blur;
+            total += weight;
+            sum += weight*(tap.rgb/max(albedo,0.04));
+        }
+        float3 direct = litComposite[p].rgb;
+        litComposite[p] = float4(min(direct+(sum/total)*baseSafe,65504.0),1.0);
+        return;
+    }
     [unroll] for (uint j=0u; j<4u; ++j)
     {
         int2 d = int2((j&1u) ? 1 : -1,0);
