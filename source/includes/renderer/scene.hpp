@@ -95,14 +95,45 @@ namespace RenderScene
         return stride * g.Vertices + uint64_t(g.Indices) * 4 + bones;
     }
 
+    namespace TextureFlags
+    {
+        constexpr uint32_t Srgb = 1u << 0;
+        constexpr uint32_t FormatMask = 7u << 1; // 0: RGBA8 pool, 1: BC1, 2: BC2, 3: BC3
+        constexpr uint32_t Bc1 = 1u << 1;
+        constexpr uint32_t Bc2 = 2u << 1;
+        constexpr uint32_t Bc3 = 3u << 1;
+        constexpr uint32_t MipShift = 4u;
+        constexpr uint32_t MipMask = 15u << 4u;
+    }
+    constexpr uint32_t MaxBindlessTextures = 256;
+
     struct TextureRecord
     {
         uint32_t Slot;  // 1-based, assigned by the game and reused when no instance in this snapshot references its old contents
         uint32_t Width;
         uint32_t Height;
-        uint32_t Flags; // bit 0: sRGB
-        // Followed by Width * Height * 4 RGBA8 bytes
+        uint32_t Flags; // bit 0: sRGB, bits 1..3: BC format, bits 4..7: mip count
+        // Followed by TexturePayloadBytes(*this) bytes
     };
+
+    inline uint64_t TexturePayloadBytes(const TextureRecord& t)
+    {
+        const uint32_t fmt = t.Flags & TextureFlags::FormatMask;
+        if (!fmt) return uint64_t(t.Width) * t.Height * 4u;
+        const uint64_t blockBytes = fmt == TextureFlags::Bc1 ? 8u : 16u;
+        uint32_t mips = (t.Flags & TextureFlags::MipMask) >> TextureFlags::MipShift;
+        if (!mips) mips = 1u;
+        uint64_t total = 0;
+        uint32_t w = t.Width, h = t.Height;
+        for (uint32_t m = 0; m < mips; ++m)
+        {
+            total += uint64_t((w + 3u) / 4u) * uint64_t((h + 3u) / 4u) * blockBytes;
+            if (w == 1u && h == 1u) break;
+            w = w > 1u ? (w >> 1u) : 1u;
+            h = h > 1u ? (h >> 1u) : 1u;
+        }
+        return total;
+    }
 
     namespace InstanceFlags
     {

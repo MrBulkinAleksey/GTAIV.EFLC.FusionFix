@@ -170,9 +170,10 @@ namespace RenderScene::Archive
             Require(sizeof(t) <= p.TextureBytes-offset,"incomplete texture header");
             std::memcpy(&t,p.TextureData+offset,sizeof(t));
             offset += sizeof(t);
-            Require(ValidTexture(t,f.BlasBudgetMiB) && 4ull*t.Width*t.Height <= p.TextureBytes-offset,
+            const uint64_t payload = TexturePayloadBytes(t);
+            Require(ValidTexture(t,f.BlasBudgetMiB) && payload <= p.TextureBytes-offset,
                 "invalid texture record");
-            offset += 4u*t.Width*t.Height;
+            offset += size_t(payload);
         }
     }
 

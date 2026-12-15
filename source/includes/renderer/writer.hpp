@@ -99,6 +99,17 @@ namespace RenderScene
     inline bool ValidTexture(const TextureRecord& t, uint32_t budget)
     {
         const auto tier = TierForSlot(t.Slot);
+        const uint32_t fmt = t.Flags & TextureFlags::FormatMask;
+        if (fmt)
+        {
+            const uint32_t mips = (t.Flags & TextureFlags::MipMask) >> TextureFlags::MipShift;
+            return t.Slot && t.Slot <= MaxTextureSlots && tier == TextureTier::Close &&
+                t.Slot - TextureBase(tier) <= TextureSlots(budget, tier) &&
+                t.Width >= 4u && t.Height >= 4u && t.Width <= 2048u && t.Height <= 2048u &&
+                (t.Width & 3u) == 0u && (t.Height & 3u) == 0u &&
+                (fmt == TextureFlags::Bc1 || fmt == TextureFlags::Bc2 || fmt == TextureFlags::Bc3) &&
+                mips <= 12u;
+        }
         return t.Slot && t.Slot <= MaxTextureSlots && t.Width && t.Height &&
             t.Width <= TextureSide(tier) && t.Height <= TextureSide(tier) &&
             t.Slot-TextureBase(tier) <= TextureSlots(budget,tier);
@@ -106,7 +117,7 @@ namespace RenderScene
 
     inline bool AppendTexture(Packet& packet, const TextureRecord& t, Bytes rgba)
     {
-        if (!ValidTexture(t,packet.Frame.BlasBudgetMiB) || rgba.size() != uint64_t(t.Width)*t.Height*4 ||
+        if (!ValidTexture(t,packet.Frame.BlasBudgetMiB) || rgba.size() != TexturePayloadBytes(t) ||
             packet.TextureBytes > TextureCapacity || sizeof(t)+rgba.size() > TextureCapacity-packet.TextureBytes)
             return false;
         auto* dst = packet.TextureData+packet.TextureBytes;

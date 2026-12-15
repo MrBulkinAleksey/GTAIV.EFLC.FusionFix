@@ -1332,6 +1332,7 @@ namespace DxrReflections
                     target->SetComputeRootConstantBufferView(4, address + EffectsOffset);
                     target->SetComputeRootDescriptorTable(1, GpuHandle(0));
                     target->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
+                    target->SetComputeRootDescriptorTable(5, GpuHandle(BindlessBase));
                 };
                 auto dispatchGrid = [&]
                 {
@@ -1743,8 +1744,11 @@ namespace DxrReflections
         static constexpr UINT SrvCount = 24;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 49;
+        static constexpr UINT BindlessBase = UavBase + UavCount;
+        static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
-        static constexpr UINT DescriptorCount = SrvCount + UavCount;
+        static constexpr UINT DescriptorCount = SrvCount + UavCount + BindlessCount;
+        uint32_t uploadedBindlessVersion = UINT32_MAX;
         static constexpr UINT TimestampsPerFrame = 12;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
@@ -2269,7 +2273,13 @@ namespace DxrReflections
             uavRange.NumDescriptors = UavCount;
             uavRange.BaseShaderRegister = 0;
 
-            D3D12_ROOT_PARAMETER params[5]{};
+            D3D12_DESCRIPTOR_RANGE bindlessRange{};
+            bindlessRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            bindlessRange.NumDescriptors = BindlessCount;
+            bindlessRange.BaseShaderRegister = 0;
+            bindlessRange.RegisterSpace = 1;
+
+            D3D12_ROOT_PARAMETER params[6]{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             params[0].Descriptor.ShaderRegister = 0;
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -2285,16 +2295,27 @@ namespace DxrReflections
             params[3].Descriptor.ShaderRegister = 1;
             params[4] = params[0];
             params[4].Descriptor.ShaderRegister = 2;
-            rsDesc.NumParameters = 5;
+            params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[5].DescriptorTable = { 1, &bindlessRange };
+            params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            rsDesc.NumParameters = 6;
             rsDesc.pParameters = params;
-            D3D12_STATIC_SAMPLER_DESC volumeSampler{};
-            volumeSampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-            volumeSampler.AddressU = volumeSampler.AddressV = volumeSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            volumeSampler.MaxAnisotropy = 1;
-            volumeSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-            volumeSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            rsDesc.NumStaticSamplers = 1;
-            rsDesc.pStaticSamplers = &volumeSampler;
+            D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+            samplers[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+            samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samplers[0].MaxAnisotropy = 1;
+            samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            samplers[0].ShaderRegister = 0;
+            samplers[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            samplers[1].Filter = D3D12_FILTER_ANISOTROPIC;
+            samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+            samplers[1].MaxAnisotropy = 16;
+            samplers[1].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            samplers[1].MaxLOD = D3D12_FLOAT32_MAX;
+            samplers[1].ShaderRegister = 1;
+            samplers[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            rsDesc.NumStaticSamplers = 2;
+            rsDesc.pStaticSamplers = samplers;
             ComPtr<ID3DBlob> blob, err;
             Check(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "could not serialize DXR root signature");
             rootHash = PipelineCache::Hash(blob->GetBufferPointer(), blob->GetBufferSize());
@@ -2527,6 +2548,20 @@ namespace DxrReflections
                 device->CreateShaderResourceView(scene.BillboardBuffer(), &bd, CpuHandle(22));
             }
             makeTexSrv(23, hudOverlay, DXGI_FORMAT_R8G8B8A8_UNORM);
+            if (uploadedBindlessVersion != scene.BindlessVersion())
+            {
+                uploadedBindlessVersion = scene.BindlessVersion();
+                for (UINT bi = 0; bi < BindlessCount; ++bi)
+                {
+                    ID3D12Resource* bt = scene.BindlessTexture(bi);
+                    D3D12_SHADER_RESOURCE_VIEW_DESC bd{};
+                    bd.Format = bt ? scene.BindlessFormat(bi) : DXGI_FORMAT_R8G8B8A8_UNORM;
+                    bd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    bd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    bd.Texture2D.MipLevels = bt ? UINT(-1) : 1u;
+                    device->CreateShaderResourceView(bt, &bd, CpuHandle(BindlessBase + bi));
+                }
+            }
             makeTexSrv(1, depth, DXGI_FORMAT_R32_FLOAT);
             makeTexSrv(2, color, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(3, normal, DXGI_FORMAT_B8G8R8A8_UNORM);

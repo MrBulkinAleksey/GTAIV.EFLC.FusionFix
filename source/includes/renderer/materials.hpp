@@ -66,12 +66,16 @@ namespace RenderScene
                 if (sizeof(t) > p.TextureBytes-pos) return;
                 std::memcpy(&t,p.TextureData+pos,sizeof(t));
                 pos += sizeof(t);
-                if (!ValidTexture(t,p.Frame.BlasBudgetMiB) || 4ull*t.Width*t.Height > p.TextureBytes-pos) return;
+                const uint64_t payload = TexturePayloadBytes(t);
+                if (!ValidTexture(t,p.Frame.BlasBudgetMiB) || payload > p.TextureBytes-pos) return;
                 auto* dst = p.TextureData+pos;
-                const size_t size = size_t(t.Width)*t.Height*4;
-                auto match = textures.find(TextureKey(t,std::as_bytes(std::span(dst,size))));
-                if (match != textures.end() && match->second.width == t.Width && match->second.height == t.Height)
-                    std::memcpy(dst,match->second.pixels.data(),size);
+                const size_t size = size_t(payload);
+                if (!(t.Flags & TextureFlags::FormatMask))
+                {
+                    auto match = textures.find(TextureKey(t,std::as_bytes(std::span(dst,size))));
+                    if (match != textures.end() && match->second.width == t.Width && match->second.height == t.Height)
+                        std::memcpy(dst,match->second.pixels.data(),size);
+                }
                 pos += size;
             }
         }

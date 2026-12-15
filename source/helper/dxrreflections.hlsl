@@ -207,6 +207,8 @@ ByteAddressBuffer surfaceNormals : register(t5);
 ByteAddressBuffer instanceMeta : register(t6);
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
+SamplerState anisoSampler : register(s1);
+Texture2D<float4> bindlessTextures[256] : register(t0, space1);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
 Texture2D<float4> gbufferDiffuse : register(t11);
@@ -460,11 +462,19 @@ float2 UnpackHalf2(uint packed)
     return float2(f16tof32(packed & 0xffffu), f16tof32(packed >> 16));
 }
 
-float4 SampleTextureRGBA(uint slot, float2 uv)
+float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
 {
     const uint4 info = texturePool.Load4((slot - 1u) * 16u);
     if (info.y == 0u || info.z == 0u)
         return float4(0.24, 0.24, 0.25, 0.0);
+    if ((info.w & (1u << 16u)) != 0u)
+    {
+        uint idx = (info.w >> 20u) & 255u;
+        float4 s = bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(anisoSampler, uv, lod);
+        if ((info.w & 1u) != 0u)
+            s.rgb = DecodeSrgb(s.rgb);
+        return s;
+    }
     const int2 extent = int2(info.yz);
     const float2 texel = frac(uv) * float2(extent) - 0.5;
     const int2 corner = int2(floor(texel));
@@ -483,6 +493,11 @@ float4 SampleTextureRGBA(uint slot, float2 uv)
         c[k] = float4(rgb, float(packed >> 24) / 255.0);
     }
     return lerp(lerp(c[0], c[1], weight.x), lerp(c[2], c[3], weight.x), weight.y);
+}
+
+float4 SampleTextureRGBA(uint slot, float2 uv)
+{
+    return SampleTextureRGBALod(slot, uv, 0.0);
 }
 
 // Four independent wrapping A8R8G8B8 mip chains after the opacity table.
@@ -516,6 +531,11 @@ float SampleTextureAlpha(uint slot, float2 uv)
     const uint4 info = texturePool.Load4((slot - 1u) * 16u);
     if (info.y == 0u || info.z == 0u)
         return 1.0;
+    if ((info.w & (1u << 16u)) != 0u)
+    {
+        uint idx = (info.w >> 20u) & 255u;
+        return bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(anisoSampler, uv, 0.0).a;
+    }
     const uint2 extent = info.yz;
     const uint2 coord = min(uint2(frac(uv) * float2(extent)), extent - 1u);
     const uint packed = texturePool.Load(info.x + 4u * (coord.x + extent.x * coord.y));
@@ -1250,7 +1270,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 #endif
             info.worldNormal = normalize(info.worldNormal + 0.24 * relief);
         }
-        float3 tex = SampleTexturePool(diffuseSlot, uv);
+        float lod = info.t > 12.0 ? clamp(log2(info.t * 0.085), 0.0, 5.0) : 0.0;
+        float3 tex = SampleTextureRGBALod(diffuseSlot, uv, lod).rgb;
 #ifdef DXR_RASTER
         // Soft distance pre-filtering on far primary surfaces reduces texture
         // aliasing/moire without hardware mipmaps in the RGBA8 texture pool.
