@@ -623,6 +623,16 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             // continuation replaces a fraction of that estimate, not the sun.
             colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,
                                   parity == 22u,traceBounce ? 0.65 : 1.0);
+            // Adaptive PT at high pressure truncates paths to one segment.
+            // Supply a bounded multi-bounce diffuse floor from the world probe cache
+            // so deep shadows do not crush to black when higher bounces are skipped.
+            if (parity == 22u && (giMode & 16u) && budgetPressure >= 0.85)
+            {
+                float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
+                float3 hemi = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*hit.worldNormal.z));
+                float3 multi = probeHistory ? 0.25*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : 0.15*hemi;
+                colour += multi*(1.0-f0)*(1.0-hit.metallic);
+            }
         }
     }
     else if (!water)
@@ -1141,6 +1151,8 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         }
         return;
     }
+    float3 neighborSum = 0.0;
+    float neighborWeight = 0.0;
     [unroll] for (uint j=0u; j<4u; ++j)
     {
         int2 d = int2((j&1u) ? 1 : -1,0);
@@ -1155,12 +1167,20 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         float alignment = dot(n,UnpackOctUint(other.geometry.y));
         float2 delta = abs(rm-UnpackHalf2(other.material.x));
         float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
-        float weight = smoothstep(0.95,0.998,alignment)*(1.0-dz/tolerance)*
+        float alignWeight = (giMode & 16384u) ? smoothstep(0.94,0.99,alignment) : smoothstep(0.95,0.998,alignment);
+        float weight = alignWeight*(1.0-dz/tolerance)*
             saturate(1.0-6.0*max(delta.x,delta.y))*saturate(1.0-4.0*RadiancePeak(abs(base-albedo)));
-        weight *= lerp(0.04,0.65,blur);
-        total += weight;
-        sum += weight*tap.rgb;
+        weight *= (giMode & 16384u) ? lerp(0.18,0.7,blur) : lerp(0.04,0.65,blur);
+        neighborWeight += weight;
+        neighborSum += weight*tap.rgb;
     }
+    if ((giMode & 16384u) && neighborWeight > 0.25)
+    {
+        float3 avg = neighborSum/neighborWeight;
+        sum = min(sum,max(avg*2.5,0.15));
+    }
+    total += neighborWeight;
+    sum += neighborSum;
     if (twoPass) StoreScratchSignal(p,float4(min(sum/total,65504.0),center.w));
     else
     {
