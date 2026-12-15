@@ -1311,6 +1311,25 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
     }
 #endif
+    if (!(qualityFlags & 131072u) && damp > 0.001 && !info.customPbr && !profile)
+    {
+        // Absorbing materials darken before they develop a glossy film.
+        // On exposed paint or metal the water stays on the surface.
+        bool porous = cloth || (stamp.w & 524288u);
+        bool coated = (stamp.w & (2048u | 262144u | 2097152u)) != 0u;
+        if (porous)
+        {
+            info.albedo *= 1.0 - 0.12*damp;
+            wetLimit = max(wetLimit,0.29);
+            damp *= 0.76 + 0.24*damp;
+        }
+        else if (coated || (stamp.w & 8388608u))
+        {
+            float film = damp * saturate(0.45+surfaceWetness.w);
+            wetLimit = min(wetLimit,coated ? 0.095 : 0.13);
+            info.specular = lerp(info.specular,max(info.specular,coated ? 0.075 : 0.055),film);
+        }
+    }
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : wetLimit), damp);
     if (!coarse && info.t < 35.0 && budgetPressure < 0.75)
         info.albedo = ApplyDecal(ray, info.t, info.albedo);
@@ -1479,6 +1498,7 @@ bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bo
 // of candidate order. A pane behind the first opaque surface cannot colour it.
 struct VehiclePane
 {
+    uint instanceId;
     float t;
     float3 normal;
     float weight;
@@ -1523,6 +1543,7 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
         if (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u) &&
             (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
         {
+            pane.instanceId = q.CandidateInstanceID();
             pane.t = q.CandidateTriangleRayT();
             pane.normal = normal;
             pane.motion = 0;
@@ -1547,6 +1568,44 @@ float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
 {
     VehiclePane unused;
     return TracePanes(ray, limit, mask, false, unused);
+}
+
+// Estimate the change in beam area across a curved windshield. Flat
+// panes have constant lateral displacement and exactly unit gain.
+float3 GlassExitOffset(float3 dir, float3 normal)
+{
+    float3 inside = refract(dir,normal,1.0/1.5);
+    return (inside-dir*dot(inside,dir)) * (0.005/max(0.65,-dot(normal,inside)));
+}
+
+float3 SunThroughGlass(RayDesc ray)
+{
+    if ((qualityFlags & 65536u) || budgetPressure >= 0.35)
+        return PaneTransmission(ray,ray.TMax);
+    VehiclePane center;
+    float3 transmission = TracePanes(ray,ray.TMax,8u,true,center);
+    if (center.t <= 0.04 || center.t > 3.0 || center.weight < 0.003) return transmission;
+    float3 d = ray.Direction;
+    float3 u = normalize(cross(abs(d.z)<0.95 ? float3(0,0,1) : float3(0,1,0),d));
+    float3 v = cross(d,u);
+    float3 shift = GlassExitOffset(d,center.normal);
+    float3 basis[2] = {u,v};
+    float3 dx = u, dy = v;
+    [loop] for (uint j=0u; j<2u; ++j)
+    {
+        RayDesc side = ray;
+        side.Origin += 0.045*basis[j];
+        side.TMax = min(ray.TMax,center.t+0.12);
+        VehiclePane other;
+        TracePanes(side,side.TMax,8u,true,other);
+        if (!other.t || other.instanceId != center.instanceId || abs(other.t-center.t)>0.12 ||
+            dot(center.normal,other.normal)<0.85) return transmission;
+        float3 change = (GlassExitOffset(d,other.normal)-shift)/0.045;
+        if (j == 0u) dx += change;
+        else dy += change;
+    }
+    float area = dot(cross(dx,dy),d);
+    return transmission * lerp(1.0,rcp(clamp(area,0.87,1.15)),saturate(center.weight*12.0));
 }
 
 float3 InspectHit(HitInfo hit, float3 shaded)
@@ -6372,7 +6431,7 @@ bool WriteLightingSample(uint3 id)
             paneRay.Direction = direction;
             paneRay.TMin = 0.04;
             paneRay.TMax = min(maxRayDistance, 45.0);
-            windowAbsorption = (1.0 - PaneTransmission(paneRay,paneRay.TMax)) * sunColor *
+            windowAbsorption = (1.0 - SunThroughGlass(paneRay)) * sunColor *
                 (0.32 * sunIntensity * saturate(dot(n,direction)));
         }
     }
