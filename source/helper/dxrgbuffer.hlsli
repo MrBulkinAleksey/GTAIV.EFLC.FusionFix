@@ -273,7 +273,11 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
         if (all(isfinite(old)) && old.w > 0.0 && abs(old.w-expected) < max(0.025,expected*0.003))
         {
             float confidence = 1.0-smoothstep(0.5,12.0,length(prev-float2(p)-0.5));
-            light = lerp(light,old.rgb,lerp(0.35,parity == 22u ? 0.94 : 0.86,confidence));
+            float peak = RadiancePeak(light);
+            float oldPeak = RadiancePeak(old.rgb);
+            // Bound bright trails when lights disappear without a depth change.
+            float keep = min(1.0,(0.2+peak*3.0)/max(oldPeak,1e-5));
+            light = lerp(light,old.rgb,keep*lerp(0.35,parity == 22u ? 0.94 : 0.86,confidence));
         }
     }
     float4 value = float4(light,stable ? z : 0.0);
@@ -355,12 +359,6 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             }
         }
     }
-    if (indirect)
-    {
-        float z = reach*dot(worldToClip[3].xyz,ray.Direction);
-        if (!all(isfinite(bounce))) bounce = 0.0;
-        colour += RasterHistory(p,s,bounce,z,solid && !hit.dynamic && !hit.ticker && !water);
-    }
     if (water)
     {
         float3 pos = ray.Origin+ray.Direction*hit.t;
@@ -386,7 +384,9 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float4 emission = ReflectionEmission(ray,reach,t,tag,hit.vehicleOwner);
         float paneWeight = f16tof32(s.material.w>>16u);
         uint tint = s.panes.x;
-        colour *= float3(tint&1023u,(tint>>10u)&1023u,(tint>>20u)&1023u)*(emission.a/1023.0);
+        float3 transmission = float3(tint&1023u,(tint>>10u)&1023u,(tint>>20u)&1023u)*(emission.a/1023.0);
+        colour *= transmission;
+        bounce *= transmission;
         if (paneWeight > 0.002 && s.panes.y != 0u)
         {
             float3 n = UnpackOctUint(s.panes.z);
@@ -406,8 +406,61 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         if (flags & FlagFog)
         {
             float4 air = FogAt(p,reach);
-            colour = colour*air.a+air.rgb;
+            colour *= air.a;
+            bounce = bounce*air.a+air.rgb;
         }
+        // Keep primary shading and high-frequency pane reflections sharp.
+        bool stable = solid && !water && !hit.dynamic && !hit.ticker && !tag && t < 0.0 &&
+            !s.panes.y && tint == 0x3fffffffu;
+        float z = reach*dot(worldToClip[3].xyz,ray.Direction);
+        if (!all(isfinite(bounce))) bounce = 0.0;
+        float3 filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable);
+        if (!(giMode & 8u) || !stable) colour += filtered;
     }
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
+}
+
+float4 CurrentSignal(uint2 p)
+{
+    return (frame & 1u) ? rasterHistoryB[p] : rasterHistoryA[p];
+}
+
+// Spatial taps always read the completed temporal buffer. Only this lane
+// touches its direct-colour pixel, independent of workgroup order.
+[numthreads(8,8,1)]
+void FilterRaster(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    float4 center = CurrentSignal(p);
+    if (!(center.w > 0.0)) return;
+    RasterSurface s = rasterSurfaces[p.y*renderSize.x+p.x];
+    float3 n = UnpackOctUint(s.geometry.y);
+    float2 rm = UnpackHalf2(s.material.x);
+    float3 base = float3(UnpackHalf2(s.geometry.z),UnpackHalf2(s.geometry.w).x);
+    float3 sum = center.rgb;
+    float total = 1.0;
+    float blur = smoothstep(0.07,0.55,rm.x);
+    float tolerance = max(0.035,0.006*center.w);
+    [unroll] for (uint j=0u; j<4u; ++j)
+    {
+        int2 d = int2((j&1u) ? 1 : -1,0);
+        int2 q = int2(p) + ((j&2u) ? d.yx : d);
+        if (any(q < 0) || any(q >= int2(renderSize))) continue;
+        float4 tap = CurrentSignal(uint2(q));
+        float dz = abs(tap.w-center.w);
+        if (tap.w <= 0.0 || dz >= tolerance) continue;
+        RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        if (other.material.y != s.material.y || other.material.z != s.material.z) continue;
+        float alignment = dot(n,UnpackOctUint(other.geometry.y));
+        float2 delta = abs(rm-UnpackHalf2(other.material.x));
+        float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
+        float weight = smoothstep(0.95,0.998,alignment)*(1.0-dz/tolerance)*
+            saturate(1.0-6.0*max(delta.x,delta.y))*saturate(1.0-4.0*RadiancePeak(abs(base-albedo)));
+        weight *= lerp(0.04,0.65,blur);
+        total += weight;
+        sum += weight*tap.rgb;
+    }
+    float3 direct = litComposite[p].rgb;
+    litComposite[p] = float4(min(direct+sum/total,65504.0),1.0);
 }

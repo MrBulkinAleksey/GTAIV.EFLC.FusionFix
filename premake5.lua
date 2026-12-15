@@ -349,6 +349,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
       "\"%DXC%\" -nologo -T ps_6_0 -E RasterPS -O3 -WX -Vn DxrRasterPSShader -Fh \"../build/dxr_RasterPS.h\" \"../source/helper/dxrraster.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ResolveVisibility -D DXR_RASTER=1 -O3 -WX -Vn DxrResolveVisibilityShader -Fh \"../build/dxr_ResolveVisibility.h\" \"../source/helper/dxrreflections.hlsl\"",
       "\"%DXC%\" -nologo -T cs_6_5 -E ShadeRaster -D DXR_RASTER=1 -O3 -WX -Vn DxrShadeRasterShader -Fh \"../build/dxr_ShadeRaster.h\" \"../source/helper/dxrreflections.hlsl\"",
+      "\"%DXC%\" -nologo -T cs_6_5 -E FilterRaster -D DXR_RASTER=1 -O3 -WX -Vn DxrFilterRasterShader -Fh \"../build/dxr_FilterRaster.h\" \"../source/helper/dxrreflections.hlsl\"",
    }
 
    local gamedir = envdir("GTAIV_DIR")

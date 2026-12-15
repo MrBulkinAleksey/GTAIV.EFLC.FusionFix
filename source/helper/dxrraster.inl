@@ -4,7 +4,7 @@ struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade;
+    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, filter;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
@@ -124,6 +124,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
     {
         if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader) ||
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
+        if (mode >= 21u && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial) &&
+            !Pipeline(r.filter,log,"FilterRaster",DxrFilterRasterShader)) return false;
         if (!r.upload)
         {
             CreateRaster();

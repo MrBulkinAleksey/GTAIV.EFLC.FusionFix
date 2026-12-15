@@ -44,6 +44,7 @@
 #include "dxr_RasterPS.h"
 #include "dxr_ResolveVisibility.h"
 #include "dxr_ShadeRaster.h"
+#include "dxr_FilterRaster.h"
 
 namespace DxrReflections
 {
@@ -1055,6 +1056,7 @@ namespace DxrReflections
                     cb.giMode = consecutive ? 4u : 0u;
                     if (rasterGi && !giFailed && giReservoirs && raster.guide)
                         cb.giMode |= consecutive ? 2u : 1u;
+                    if (frame->Fx.Debug >= 21u && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= 8u;
                     if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= 16u;
                     if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1270,6 +1272,12 @@ namespace DxrReflections
                         cmd->SetPipelineState(raster.shade.Get());
                         cmd->Dispatch(gx,gy,1);
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
+                        if (cb.giMode & 8u)
+                        {
+                            UavBarrier(cmd,nullptr);
+                            cmd->SetPipelineState(raster.filter.Get());
+                            cmd->Dispatch(gx,gy,1);
+                        }
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
                         cmd->CopyBufferRegion(raster.readback.Get(),64u*slot,raster.args.Get(),0,64);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
