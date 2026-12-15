@@ -272,10 +272,11 @@ namespace DxrScene
 
         void FillVisibility(VisibilityGrid& grid, const float* eye) const
         {
-            grid = {};
+            float origin[3];
             for (int k = 0; k < 3; ++k)
-                grid.origin[k] = std::floor(eye[k] / 8.f) * 8.f - (k == 2 ? 64.f : 128.f);
-            for (const auto& boxes : queryBoxes)
+                origin[k] = std::floor(eye[k] / 8.f) * 8.f - (k == 2 ? 64.f : 128.f);
+            auto addBoxes = [&](const auto& boxes)
+            {
                 for (const auto& box : boxes)
                 {
                     if (!box.valid)
@@ -297,6 +298,27 @@ namespace DxrScene
                         for (int x = lo[0]; x <= hi[0]; ++x)
                             grid.columns[box.kind][16*y+x] |= bits;
                 }
+            };
+            const bool cache = !(shared->Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::StaticVisibility);
+            if (cache && staticGridValid && std::memcmp(origin, staticGrid.origin, sizeof(origin)) == 0)
+            {
+                grid = staticGrid;
+                ++visibilityHits;
+            }
+            else
+            {
+                grid = {};
+                std::memcpy(grid.origin, origin, sizeof(origin));
+                addBoxes(queryBoxes[0]);
+                if (cache)
+                {
+                    staticGrid = grid;
+                    staticGridValid = true;
+                }
+                ++visibilityBuilds;
+            }
+            // Never merge moving objects or their uncertainty flags into the saved grid.
+            addBoxes(queryBoxes[1]);
         }
 
         const std::vector<SignBounds>& Signs() const { return signs; }
@@ -322,6 +344,9 @@ namespace DxrScene
             bool valid;
         };
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
+        mutable VisibilityGrid staticGrid{};
+        mutable bool staticGridValid = false;
+        mutable unsigned visibilityHits = 0, visibilityBuilds = 0;
         struct GlassBounds
         {
             float corners[8][3]{};
@@ -1485,6 +1510,9 @@ namespace DxrScene
                     double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount);
             log("DXR subset reuse: %u index packets, %u TLAS builds avoided", reusedIndices, reusedStructures);
             reusedIndices = reusedStructures = 0;
+            if (visibilityBuilds || visibilityHits)
+                log("DXR static visibility: %u rebuilds, %u reused grids", visibilityBuilds, visibilityHits);
+            visibilityBuilds = visibilityHits = 0;
             metaBytes = metaCopies = instanceBytes = 0;
             if (updatedPoses || reusedPoses)
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
@@ -1510,6 +1538,7 @@ namespace DxrScene
             packetDone = revision = currentRevision = 0;
             subsetRevision = uploadedSubsetRevision = 0;
             previousDescs.clear();
+            staticGridValid = false;
             drift = 0;
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
                 bottoms.size(), residentBytes / 1048576.0, residentTextures);
@@ -1762,6 +1791,7 @@ namespace DxrScene
             queryBoxes[1].clear();
             if (!motion)
             {
+                staticGridValid = false;
                 queryBoxes[0].clear();
                 glassBounds.clear();
                 signs.clear();
