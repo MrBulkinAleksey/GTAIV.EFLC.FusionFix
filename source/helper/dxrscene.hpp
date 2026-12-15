@@ -166,6 +166,8 @@ namespace DxrScene
         }
         ID3D12Device5* Device5() const { return device.Get(); }
         ID3D12Resource* Top() const { return top.Get(); }
+        ID3D12Resource* PaneTop() const { return subsetCounts[0] ? subsets[0].Get() : Top(); }
+        ID3D12Resource* EmitterTop() const { return subsetCounts[1] ? subsets[1].Get() : Top(); }
         ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
         uint32_t SurfaceNormalWords() const { return normalWords; }
         ID3D12Resource* SurfaceUvs() const { return normalBuffer.Get(); }
@@ -405,6 +407,50 @@ namespace DxrScene
         bool atlasUploaded = false;
         std::vector<ComPtr<ID3D12Resource>> staging;
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
+        static constexpr UINT SubsetCapacity = 2048;
+        static constexpr UINT64 InstanceBytes = (Protocol::MaxInstances + 2 * SubsetCapacity) *
+            sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+        ComPtr<ID3D12Resource> subsets[2], subsetScratch;
+        UINT subsetCounts[2]{};
+
+        // Append compact lists in the same rotating upload packet as the full
+        // scene. Preserve InstanceID so both structures use identical metadata.
+        void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count)
+        {
+            subsetCounts[0] = subsetCounts[1] = 0;
+            if (!subsetScratch || count < 512) return;
+            for (UINT i = 0; i < count; ++i)
+            {
+                const auto& d = previousDescs[i];
+                if (!(d.InstanceMask & 14u)) continue;
+                const UINT group = (d.InstanceMask & 4u) ? 1u : 0u;
+                auto& n = subsetCounts[group];
+                if (n < SubsetCapacity)
+                    mapped[Protocol::MaxInstances + group * SubsetCapacity + n] = d;
+                ++n;
+            }
+            // Never use a truncated list. Bind the complete scene on overflow.
+            for (auto& n : subsetCounts) if (n > SubsetCapacity) n = 0;
+        }
+
+        void BuildSubsets()
+        {
+            for (UINT i = 0; i < 2; ++i)
+            {
+                if (!subsetCounts[i]) continue;
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+                build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                build.Inputs.NumDescs = subsetCounts[i];
+                build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress() +
+                    (Protocol::MaxInstances + i * SubsetCapacity) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                build.DestAccelerationStructureData = subsets[i]->GetGPUVirtualAddress();
+                build.ScratchAccelerationStructureData = subsetScratch->GetGPUVirtualAddress();
+                list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                Barrier(nullptr);
+            }
+        }
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, texturePool;
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
         uint64_t normalCapacityBytes = 0;
@@ -446,7 +492,7 @@ namespace DxrScene
                     {
                         p.index = nextPacket + 1;
                         Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&p.allocator)), "scene packet allocator");
-                        p.instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        p.instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
                         p.metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
                     }
                     catch (const std::exception&)
@@ -601,7 +647,24 @@ namespace DxrScene
                 throw std::runtime_error("could not size the top-level acceleration structure");
             top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
             topScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes), false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            instances = Buffer(Protocol::MaxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            inputs.NumDescs = SubsetCapacity;
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);
+            if (sizes.ResultDataMaxSizeInBytes && sizes.ScratchDataSizeInBytes)
+            {
+                try
+                {
+                    for (auto& r : subsets)
+                        r = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+                    subsetScratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+                catch (const std::exception&)
+                {
+                    for (auto& r : subsets) r.Reset();
+                    subsetScratch.Reset();
+                }
+            }
+            instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
@@ -1260,8 +1323,8 @@ namespace DxrScene
             {
                 return r ? (r->GetDesc().Width + 65535) & ~uint64_t(65535) : 0;
             };
-            const auto scratch = bytes(topScratch) + bytes(bottomScratch) + bytes(dynamicScratch);
-            const auto tables = bytes(top) + bytes(metaBuffer);
+            const auto scratch = bytes(topScratch) + bytes(subsetScratch) + bytes(bottomScratch) + bytes(dynamicScratch);
+            const auto tables = bytes(top) + bytes(metaBuffer) + bytes(subsets[0]) + bytes(subsets[1]);
             auto uploads = bytes(normalPatchUpload) + bytes(dynamicUpload) + bytes(instances) + bytes(metaUpload);
             uint64_t transient = 0;
             for (const auto& r : staging) transient += bytes(r);
@@ -1287,6 +1350,7 @@ namespace DxrScene
             if (buildCount && hz.QuadPart)
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
                     1000.0 * waitTicks / hz.QuadPart / buildCount, rebuilt, updated, skipped);
+            log("DXR specialised TLAS instances: panes %u, emitters %u (0 uses scene)", subsetCounts[0], subsetCounts[1]);
             if (updatedPoses || reusedPoses)
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused", updatedPoses, reusedPoses);
             updatedPoses = reusedPoses = 0;
@@ -1768,6 +1832,8 @@ namespace DxrScene
             }
             lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
             lastMotionFrame = shared->Frame.FrameIndex;
+            const bool dirty = !motion || changed || !updatedBottoms.empty();
+            if (dirty) GatherSubsets(descs, motion ? placedInstances : placed);
             instances->Unmap(0, nullptr);
             // Coalesce changes into one copy, including unchanged gaps from the CPU mirror.
             const uint64_t offsetBytes = uint64_t(firstDirty) * sizeof(InstanceMeta);
@@ -1787,7 +1853,6 @@ namespace DxrScene
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
-            const bool dirty = !motion || changed || !updatedBottoms.empty();
             if (placed && !dirty) ++skipped;
             if (placed && dirty)
             {
@@ -1817,6 +1882,7 @@ namespace DxrScene
                 build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(top.Get());
+                BuildSubsets();
             }
             if (buildQueries)
             {

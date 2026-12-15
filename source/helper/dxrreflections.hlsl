@@ -179,6 +179,8 @@ static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
 
 RaytracingAccelerationStructure scene : register(t0);
+RaytracingAccelerationStructure paneScene : register(t17);
+RaytracingAccelerationStructure emitterScene : register(t18);
 Texture2D<float> depthTex : register(t1);
 Texture2D<float4> sceneColor : register(t2);
 Texture2D<float4> gbufferNormal : register(t3);
@@ -660,7 +662,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
     if (EmptySegment(ray,1u)) return float4(0,0,0,1);
     RayQuery<RAY_FLAG_NONE> query;
     CountEvent(8);
-    query.TraceRayInline(scene, RAY_FLAG_NONE, EmissiveMask, ray);
+    query.TraceRayInline(emitterScene, RAY_FLAG_NONE, EmissiveMask, ray);
     // Ray-query candidates arrive in traversal order. Keep the four closest layers and composite them front to back
     // so an opaque sign in front of another sign does not double their brightness.
     float depths[4];
@@ -1381,7 +1383,7 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
     if (ray.TMax <= ray.TMin) return 1.0;
     if (mask == 8u && EmptySegment(ray,0u)) return 1.0;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
+    q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
     uint layers = 0;
     while (q.Proceed())
@@ -2421,7 +2423,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     CountEvent(3);
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE> receiver;
-    receiver.TraceRayInline(scene, RAY_FLAG_NONE, StorefrontMask, viewRay);
+    receiver.TraceRayInline(paneScene, RAY_FLAG_NONE, StorefrontMask, viewRay);
     receiver.Proceed();
     if (receiver.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 0.0;
 
