@@ -2234,6 +2234,18 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
         const float cosAngle = dot(-dir, light.direction);
         if (cosAngle <= light.outerCos) return 0.0;
         spot = saturate((cosAngle - light.outerCos) / max(light.innerCos - light.outerCos, 1e-4));
+        // Automotive asymmetric ECE/DOT headlamp beam gobo for vehicle spotlights.
+        if ((light.flags & LightFlagVehicle) && !(light.flags & LightFlagFill) && abs(light.direction.z) < 0.7)
+        {
+            float3 right = normalize(cross(light.direction, float3(0, 0, 1)));
+            float3 up = cross(right, light.direction);
+            float lx = dot(-dir, right);
+            float ly = dot(-dir, up);
+            float cutoff = smoothstep(0.14 + max(0.0, lx) * 0.18, -0.02, ly);
+            float lobes = 0.72 + 0.28 * (exp(-18.0 * ((lx - 0.12) * (lx - 0.12) + (ly + 0.05) * (ly + 0.05))) +
+                                         exp(-18.0 * ((lx + 0.12) * (lx + 0.12) + (ly + 0.05) * (ly + 0.05))));
+            spot *= lerp(1.0, cutoff * lobes, 0.75);
+        }
     }
 
     return attenDist * spot * nl;
@@ -2500,7 +2512,7 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
     const float skyWeight = saturate(lerp(reflected.z, normal.z, rough * rough));
     const float3 sky = lerp(skyHorizonColor, skyZenithColor, skyWeight);
     const float3 ambient = max(0.0, ambientColor * ambientScale);
-    const float3 environment = lerp(ambient, min(sky, 2.0 * ambient), skyWeight);
+    const float3 environment = lerp(ambient, min(sky, 2.0 * ambient), skyWeight * (1.0 - interiorFactor * 0.9));
     const float grazing = pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
     const float3 fresnel = f0 + (1.0 - f0) * grazing * (1.0 - rough);
     return environment * fresnel * (1.0 - 0.75 * rough);
