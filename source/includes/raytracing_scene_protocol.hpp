@@ -319,6 +319,7 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t PoseCopies = 2097152u;
         constexpr uint32_t MeshMembership = 4194304u;
         constexpr uint32_t DescriptorBlocks = 8388608u;
+        constexpr uint32_t NeeUploads = 16777216u;
     }
 
     struct Effects

@@ -21,7 +21,8 @@ namespace DxrReflections
         };
         uint64_t revision{};
         float anchor[3]{};
-        bool valid{};
+        bool valid{}, populated{};
+        uint64_t dataVersion = 1;
         std::vector<uint16_t> gains;
         std::vector<std::pair<float, size_t>> ranked;
 
@@ -33,9 +34,16 @@ namespace DxrReflections
         } data{};
         static_assert(sizeof(Triangle) == 48 && sizeof(Data) == 53248);
 
+        uint64_t DataVersion() const { return dataVersion; }
+
         void Clear()
         {
-            if (valid) std::memset(data.cells, 0, sizeof(data.cells));
+            if (populated)
+            {
+                std::memset(data.cells, 0, sizeof(data.cells));
+                populated = false;
+                ++dataVersion;
+            }
             valid = false;
         }
 
@@ -124,6 +132,9 @@ namespace DxrReflections
                 }
                 if (count == Capacity) break;
             }
+            // An empty rebuild after an empty grid leaves every byte intact.
+            populated = count != 0;
+            if (populated) ++dataVersion;
             valid = true;
         }
     };

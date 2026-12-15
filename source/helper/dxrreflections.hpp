@@ -926,7 +926,11 @@ namespace DxrReflections
                 if (!useReservoirs || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
                 if (useReservoirs) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
-                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
+                if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
+                {
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
+                    uploadedNeeVersion[slot] = nee.DataVersion();
+                }
 
                 const bool spray = simulateWaves && ripples.PrepareDetails(cb.eyePosition, cb.worldToClip);
                 if (simulateWaves)
@@ -1380,6 +1384,7 @@ namespace DxrReflections
         bool counterReady[FrameSlots]{};
         LightHistory lightHistory;
         NeeCache nee;
+        uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
         static constexpr UINT EventCount = 45; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
@@ -1888,6 +1893,7 @@ namespace DxrReflections
                 "could not create DXR constant buffer");
             const D3D12_RANGE noRead{ 0, 0 };
             Check(constantBuffer->Map(0, &noRead, &mappedConstants), "could not map DXR constant buffer");
+            std::fill_n(uploadedNeeVersion, FrameSlots, uint64_t(0));
 
             radianceCache = CreateUavTexture(RadianceWidth, RadianceHeight, DXGI_FORMAT_R32_UINT);
             D3D12_UNORDERED_ACCESS_VIEW_DESC cacheUav{};
