@@ -314,6 +314,8 @@ namespace RayTracingSceneProtocol
         constexpr uint32_t ResolveTile = 65536u;
         constexpr uint32_t FilterTile = 131072u;
         constexpr uint32_t TemporalTile = 262144u;
+        constexpr uint32_t InstanceIndex = 524288u;
+        constexpr uint32_t StaticVisibility = 1048576u;
     }
 
     struct Effects

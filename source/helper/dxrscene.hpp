@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 #include "raytracing_scene_protocol.hpp"
+#include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
 
 // The ray scene is built in the helper's direct queue, before Evaluate. Like the FEAR renderer, new meshes get a
@@ -650,6 +651,7 @@ namespace DxrScene
         bool pressure = false;
         using TransformKey = std::pair<uint64_t, uint32_t>;
         std::vector<Protocol::Instance> lastTransforms;
+        InstanceIndex transformIndex;
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
         uint32_t lastMotionFrame = 0;
@@ -1775,11 +1777,25 @@ namespace DxrScene
             float travel = 0;
             // Stable slots give direct access to the previous transform on motion packets.
             // Only reconstruct an identity lookup when membership changes.
+            const bool indexed = !(disabled & Protocol::PerfDisable::InstanceIndex);
+            const bool consecutive = lastMotionFrame + 1u == shared->Frame.FrameIndex;
             std::map<TransformKey, size_t> previousSlots;
-            if (!motion)
-                for (size_t j = 0; j < lastTransforms.size(); ++j)
-                    if (lastTransforms[j].Owner)
-                        previousSlots.emplace(TransformKey{lastTransforms[j].Id, lastTransforms[j].Owner}, j);
+            if (!motion && consecutive && shared->DynamicCount)
+            {
+                if (indexed)
+                {
+                    transformIndex.Reset(lastTransforms.size());
+                    for (size_t j = lastTransforms.size(); j-- > 0;)
+                    {
+                        const auto& old = lastTransforms[j];
+                        if (old.Owner) transformIndex.Insert(InstanceIndex::Hash(old.Id, old.Owner), j);
+                    }
+                }
+                else
+                    for (size_t j = 0; j < lastTransforms.size(); ++j)
+                        if (lastTransforms[j].Owner)
+                            previousSlots.emplace(TransformKey{lastTransforms[j].Id, lastTransforms[j].Owner}, j);
+            }
             const size_t known = residentMeta.size();
             if (known < shared->InstanceCount) residentMeta.resize(shared->InstanceCount);
             // Merge small holes. Bound the number of copies even on fragmented packets.
@@ -1961,13 +1977,25 @@ namespace DxrScene
                 meta.diffuseTexSlot = texSlot;
                 meta.meshSlot = (emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr)) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
-                if (instance.Owner && i < shared->DynamicCount)
+                if (instance.Owner && i < shared->DynamicCount && consecutive)
                 {
-                    const TransformKey key{ instance.Id, instance.Owner };
-                    const auto old = motion ? previousSlots.end() : previousSlots.find(key);
-                    const size_t j = motion ? i : (old == previousSlots.end() ? lastTransforms.size() : old->second);
-                    if (j < lastTransforms.size() && lastTransforms[j].Id == instance.Id && lastTransforms[j].Owner == instance.Owner &&
-                        lastMotionFrame + 1u == shared->Frame.FrameIndex)
+                    const auto matches = [&](size_t slotIndex)
+                    {
+                        const auto& old = lastTransforms[slotIndex];
+                        return old.Id == instance.Id && old.Owner == instance.Owner;
+                    };
+                    size_t j = i;
+                    if (!motion)
+                    {
+                        // Like map::emplace, retain the first transform for duplicate keys.
+                        if (indexed) j = transformIndex.Find(InstanceIndex::Hash(instance.Id, instance.Owner), false, matches);
+                        else
+                        {
+                            const auto old = previousSlots.find({ instance.Id, instance.Owner });
+                            j = old == previousSlots.end() ? lastTransforms.size() : old->second;
+                        }
+                    }
+                    if (j < lastTransforms.size() && matches(j))
                     {
                         std::memcpy(meta.previous, lastTransforms[j].Transform, sizeof(meta.previous));
                         meta.motionFrame = shared->Frame.FrameIndex;

@@ -16,6 +16,7 @@ module;
 #include <mutex>
 #include <numeric>
 #include <raytracing_scene_protocol.hpp>
+#include <dxr_instance_index.hpp>
 #include <surface_atlas.hpp>
 #include <surface_catalog.hpp>
 #include <string>
@@ -506,7 +507,8 @@ namespace
         uint32_t sceneEpoch = 0;
         uint32_t newMeshLimit = StartupMeshBatchStep;
         std::shared_ptr<const Snapshot> sent;
-        std::vector<uint32_t> dynamicSlots;
+        std::vector<uint32_t> dynamicSlots, remappedSlots;
+        DxrScene::InstanceIndex motionIndex;
         std::vector<SignBinding> signs;
         std::array<uintptr_t, Protocol::MaxEmissiveDraws> signTextures{};
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
@@ -5767,23 +5769,53 @@ namespace
             return indices;
         };
         std::vector<size_t> before, after;
-        std::vector<uint32_t> remapped;
+        auto& remapped = link.remappedSlots;
+        const bool indexed = !(shared.Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::InstanceIndex);
+        const auto hash = [](const Instance& item)
+        {
+            return DxrScene::InstanceIndex::Hash(item.mesh->id, item.owner, item.part, item.dynamicMeshId);
+        };
         const bool sameOrder = std::equal(old.instances.begin(), old.instances.end(), next.instances.begin(),
             [](const Instance& a, const Instance& b) { return a.owner == b.owner && a.part == b.part && a.mesh == b.mesh; });
         if (!sameOrder)
         {
-            before = order(old.instances);
-            after = order(next.instances);
+            if (indexed)
+            {
+                link.motionIndex.Reset(old.instances.size());
+                for (size_t j = old.instances.size(); j-- > 0;)
+                    link.motionIndex.Insert(hash(old.instances[j]), j);
+            }
+            else
+            {
+                before = order(old.instances);
+                after = order(next.instances);
+            }
             remapped.resize(link.dynamicSlots.size());
         }
         size_t bytes = 0;
         std::unordered_set<uint64_t> posed;
         for (size_t k = 0; k < next.instances.size(); ++k)
         {
-            const size_t i = sameOrder ? k : after[k];
-            const size_t j = sameOrder ? k : before[k];
-            if (!sameOrder) remapped[i] = link.dynamicSlots[j];
+            const size_t i = sameOrder || indexed ? k : after[k];
             const auto& a = next.instances[i];
+            size_t j = i;
+            if (!sameOrder)
+            {
+                if (indexed)
+                {
+                    // Match the stable sort key exactly. Consume one old slot
+                    // per occurrence, then validate all material fields below.
+                    j = link.motionIndex.Find(hash(a), true, [&](size_t candidate)
+                    {
+                        const auto& item = old.instances[candidate];
+                        return item.owner == a.owner && item.part == a.part &&
+                            item.mesh->id == a.mesh->id && item.dynamicMeshId == a.dynamicMeshId;
+                    });
+                    if (j == DxrScene::InstanceIndex::Missing) return false;
+                }
+                else j = before[k];
+                remapped[i] = link.dynamicSlots[j];
+            }
             const auto& b = old.instances[j];
             if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
                 a.signTrack != b.signTrack || a.deform != b.deform ||
@@ -6251,7 +6283,7 @@ namespace
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
-                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 524287u;
+                    disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2097151u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);
