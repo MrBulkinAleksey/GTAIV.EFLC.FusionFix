@@ -29,6 +29,7 @@ namespace RenderScene::DX12
     struct Result
     {
         ID3D12Resource *color{}, *depth{}, *motion{}, *reflectionMotion{};
+        ID3D12Resource *diffuseAlbedo{}, *specularAlbedo{}, *normalRoughness{}, *specularHitDistance{};
         uint32_t view{};
         bool glassWritten{}, reflectionWritten{}, pending{}, failed{};
     };
@@ -161,6 +162,10 @@ namespace RenderScene::DX12
             in.color = rendered.color;
             in.depth = rendered.depth;
             in.motion = rendered.motion;
+            in.diffuseAlbedo = rendered.diffuseAlbedo;
+            in.specularAlbedo = rendered.specularAlbedo;
+            in.normalRoughness = rendered.normalRoughness;
+            in.specularHitDistance = rendered.specularHitDistance;
             in.output = output;
             in.renderWidth = renderW;
             in.renderHeight = renderH;
