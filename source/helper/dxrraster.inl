@@ -418,7 +418,9 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         std::memcpy(bytes+32,&r.count,4);
         std::memcpy(bytes+36,&mode,4);
         r.upload->Unmap(0,nullptr);
-        return useRasterPackets ? r.count != 0 : scene.PlacedInstances() != 0;
+        // When RasterPrimary is toggled live, static meshes re-upload with RasterEpoch.
+        // Fall back to TLAS primary until raster packets are ready instead of dropping the camera.
+        return cameraRays ? scene.PlacedInstances() != 0 : r.count != 0;
     }
     catch (const std::exception& ex)
     {

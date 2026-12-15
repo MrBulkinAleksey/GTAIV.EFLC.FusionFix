@@ -1129,7 +1129,7 @@ namespace DxrReflections
                         cb.giMode |= 16384u;
                         if ((cb.giMode & 8u) && raster.filterWide) cb.giMode |= 131072u;
                     }
-                    if (rasterPrimary) cb.giMode |= 65536u;
+                    if (rasterPrimary && raster.count > 0) cb.giMode |= 65536u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
                     if (cameraRays && singleStep && !(cb.giMode & 256u))
