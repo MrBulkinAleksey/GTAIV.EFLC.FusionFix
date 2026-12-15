@@ -1,0 +1,596 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d12.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include <nvsdk_ngx.h>
+#include <nvsdk_ngx_helpers.h>
+
+#include <ffx_api.h>
+#include <ffx_api_loader.h>
+#include <ffx_upscale.h>
+#include <ffx_framegeneration.h>
+#include <dx12/ffx_api_dx12.h>
+#include <dx12/ffx_api_framegeneration_dx12.h>
+
+namespace RenderScene::DX12
+{
+    using UpscalerLog = void (*)(const char*, ...);
+
+    enum class UpscalerBackend : uint32_t
+    {
+        None = 0,
+        Auto = 1,
+        FSR  = 2,
+        DLSS = 3,
+    };
+
+    enum class FrameGenBackend : uint32_t
+    {
+        None = 0,
+        Auto = 1,
+        FSR  = 2,
+    };
+
+    enum class QualityPreset : uint32_t
+    {
+        Native           = 0,
+        Quality          = 1,
+        Balanced         = 2,
+        Performance      = 3,
+        UltraPerformance = 4,
+    };
+
+    struct RenderDimensions
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+
+    struct JitterSample
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+    };
+
+    inline float QualityScaleFactor(QualityPreset preset)
+    {
+        switch (preset)
+        {
+        case QualityPreset::Quality:          return 1.5f;
+        case QualityPreset::Balanced:         return 1.7f;
+        case QualityPreset::Performance:      return 2.0f;
+        case QualityPreset::UltraPerformance: return 3.0f;
+        default:                              return 1.0f;
+        }
+    }
+
+    inline RenderDimensions ComputeRenderSize(uint32_t displayWidth, uint32_t displayHeight, QualityPreset preset)
+    {
+        const float factor = QualityScaleFactor(preset);
+        auto roundEven = [](float v) -> uint32_t
+        {
+            const uint32_t r = static_cast<uint32_t>((std::max)(16.0f, std::round(v)));
+            return (r + 1u) & ~1u;
+        };
+        if (factor <= 1.0f) return { displayWidth, displayHeight };
+        return {
+            (std::min)(displayWidth, roundEven(float(displayWidth) / factor)),
+            (std::min)(displayHeight, roundEven(float(displayHeight) / factor))
+        };
+    }
+
+    inline uint32_t JitterPhaseCount(uint32_t renderWidth, uint32_t displayWidth)
+    {
+        if (!renderWidth || !displayWidth) return 8u;
+        const float ratio = float(displayWidth) / float(renderWidth);
+        return (std::max)(8u, static_cast<uint32_t>(std::ceil(8.0f * ratio * ratio)));
+    }
+
+    inline float HaltonSequence(uint32_t index, uint32_t base)
+    {
+        float f = 1.0f;
+        float r = 0.0f;
+        while (index > 0u)
+        {
+            f /= float(base);
+            r += f * float(index % base);
+            index /= base;
+        }
+        return r;
+    }
+
+    inline JitterSample HaltonJitter(uint32_t frameIndex, uint32_t renderWidth, uint32_t displayWidth)
+    {
+        const uint32_t phases = JitterPhaseCount(renderWidth, displayWidth);
+        const uint32_t sample = (frameIndex % phases) + 1u;
+        return { HaltonSequence(sample, 2u) - 0.5f, HaltonSequence(sample, 3u) - 0.5f };
+    }
+
+    struct UpscaleInputs
+    {
+        ID3D12Resource* color = nullptr;
+        ID3D12Resource* depth = nullptr;
+        ID3D12Resource* motion = nullptr;
+        ID3D12Resource* reactive = nullptr;
+        ID3D12Resource* composition = nullptr;
+        ID3D12Resource* output = nullptr;
+        uint32_t renderWidth = 0;
+        uint32_t renderHeight = 0;
+        uint32_t displayWidth = 0;
+        uint32_t displayHeight = 0;
+        float jitterX = 0.0f;
+        float jitterY = 0.0f;
+        float motionScaleX = 1.0f;
+        float motionScaleY = 1.0f;
+        float sharpness = 0.0f;
+        float frameTimeMs = 16.6667f;
+        float cameraNear = 0.1f;
+        float cameraFar = 1000.0f;
+        float cameraFovY = 0.785398f;
+        bool reset = false;
+    };
+
+    struct FrameGenInputs
+    {
+        ID3D12Resource* depth = nullptr;
+        ID3D12Resource* motion = nullptr;
+        ID3D12Resource* presentColor = nullptr;
+        ID3D12Resource* hudLess = nullptr;
+        ID3D12Resource* generatedOutput = nullptr;
+        uint64_t frameId = 0;
+        uint32_t renderWidth = 0;
+        uint32_t renderHeight = 0;
+        float jitterX = 0.0f;
+        float jitterY = 0.0f;
+        float motionScaleX = 1.0f;
+        float motionScaleY = 1.0f;
+        float frameTimeMs = 16.6667f;
+        float cameraNear = 0.1f;
+        float cameraFar = 1000.0f;
+        float cameraFovY = 0.785398f;
+        float cameraPosition[3]{};
+        float cameraUp[3]{ 0.0f, 0.0f, 1.0f };
+        float cameraRight[3]{ 1.0f, 0.0f, 0.0f };
+        float cameraForward[3]{ 0.0f, 1.0f, 0.0f };
+        float maxLuminance = 1000.0f;
+        bool reset = false;
+        bool hdr = true;
+    };
+
+    // Game-agnostic DX12 Super Resolution (FSR / DLSS) and Frame Generation
+    // (FSR FG) module designed for RenderScene::DX12::Renderer.
+    class Upscaler
+    {
+        ID3D12Device* device = nullptr;
+
+        // FSR / FidelityFX state
+        HMODULE ffxModule = nullptr;
+        ffxFunctions ffx{};
+        ffxContext fsrContext = nullptr;
+        ffxContext fgContext = nullptr;
+        bool fsrAvailable = false;
+        bool fgAvailable = false;
+        uint32_t fgDisplayWidth = 0;
+        uint32_t fgDisplayHeight = 0;
+
+        // DLSS / NGX state
+        NVSDK_NGX_Parameter* ngxCapabilities = nullptr;
+        NVSDK_NGX_Parameter* ngxParameters = nullptr;
+        NVSDK_NGX_Handle* dlssFeature = nullptr;
+        std::vector<std::wstring> ngxPaths;
+        std::vector<const wchar_t*> ngxPathPtrs;
+        bool ngxInitialized = false;
+        bool dlssAvailable = false;
+
+        UpscalerBackend activeBackend = UpscalerBackend::None;
+
+        static NVSDK_NGX_PerfQuality_Value DlssQuality(uint32_t width, uint32_t outputWidth)
+        {
+            if (width >= outputWidth) return NVSDK_NGX_PerfQuality_Value_DLAA;
+            const float scale = float(width) / float(outputWidth);
+            if (scale >= 0.62f) return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+            if (scale >= 0.54f) return NVSDK_NGX_PerfQuality_Value_Balanced;
+            if (scale >= 0.42f) return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+            return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+        }
+
+        uint64_t QueryFfxVersions(uint64_t createType) const
+        {
+            if (!ffx.Query) return 0;
+            ffxQueryDescGetVersions q{};
+            q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+            q.createDescType = createType;
+            q.device = device;
+            uint64_t count = 0;
+            q.outputCount = &count;
+            if (ffx.Query(nullptr, &q.header) != FFX_API_RETURN_OK) return 0;
+            return count;
+        }
+
+        void InitFsr(const std::vector<std::wstring>& searchPaths, UpscalerLog log)
+        {
+            for (const auto& dir : searchPaths)
+            {
+                for (const wchar_t* name : { L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_dx12.dll" })
+                {
+                    auto path = std::filesystem::path(dir) / name;
+                    if (!std::filesystem::exists(path)) continue;
+                    SetDllDirectoryW(dir.c_str());
+                    AddDllDirectory(dir.c_str());
+                    ffxModule = LoadLibraryExW(path.c_str(), nullptr,
+                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                    if (ffxModule) break;
+                }
+                if (ffxModule) break;
+            }
+            if (!ffxModule) return;
+            ffxLoadFunctions(&ffx, ffxModule);
+            if (!ffx.CreateContext || !ffx.DestroyContext || !ffx.Query || !ffx.Dispatch) return;
+            fsrAvailable = QueryFfxVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE) != 0;
+            fgAvailable = QueryFfxVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION) != 0;
+            if (log)
+                log("RenderScene::DX12::Upscaler FSR=%u, FSR-FG=%u", unsigned(fsrAvailable), unsigned(fgAvailable));
+        }
+
+        void InitDlss(const std::vector<std::wstring>& searchPaths, const std::wstring& dataPath, UpscalerLog log)
+        {
+            ngxPaths = searchPaths;
+            ngxPathPtrs.clear();
+            for (const auto& p : ngxPaths) ngxPathPtrs.push_back(p.c_str());
+
+            NVSDK_NGX_FeatureCommonInfo info{};
+            info.PathListInfo.Path = ngxPathPtrs.data();
+            info.PathListInfo.Length = static_cast<unsigned int>(ngxPathPtrs.size());
+
+            auto result = NVSDK_NGX_D3D12_Init_with_ProjectID(
+                "1b4f6c2e-9a3d-4e57-8c21-6f0d3b7a9e14",
+                NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
+                dataPath.c_str(), device, &info, NVSDK_NGX_Version_API);
+            if (NVSDK_NGX_FAILED(result)) return;
+            ngxInitialized = true;
+
+            if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_GetCapabilityParameters(&ngxCapabilities)) || !ngxCapabilities)
+                return;
+
+            int supported = 0;
+            if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetI(ngxCapabilities,
+                    NVSDK_NGX_Parameter_SuperSampling_Available, &supported)) || !supported)
+                return;
+
+            if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&ngxParameters)) || !ngxParameters)
+                return;
+
+            dlssAvailable = true;
+            if (log) log("RenderScene::DX12::Upscaler DLSS=1");
+        }
+
+    public:
+        bool HasFsr() const { return fsrAvailable; }
+        bool HasDlss() const { return dlssAvailable; }
+        bool HasFrameGeneration() const { return fgAvailable; }
+        bool FrameGenReady() const { return fgContext != nullptr; }
+        UpscalerBackend ActiveBackend() const { return activeBackend; }
+
+        bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths,
+                  const std::wstring& dataPath, UpscalerLog log = nullptr)
+        {
+            Shutdown();
+            if (!d3d) return false;
+            device = d3d;
+            InitFsr(searchPaths, log);
+            InitDlss(searchPaths, dataPath, log);
+            return fsrAvailable || dlssAvailable;
+        }
+
+        bool CreateUpscaler(ID3D12GraphicsCommandList* cmd, UpscalerBackend requested,
+                            uint32_t maxRenderW, uint32_t maxRenderH,
+                            uint32_t displayW, uint32_t displayH,
+                            bool dynamicRes = true, uint32_t dlssPreset = 0, UpscalerLog log = nullptr)
+        {
+            ReleaseUpscaler();
+            if (!device || !maxRenderW || !maxRenderH || !displayW || !displayH) return false;
+
+            UpscalerBackend target = requested;
+            if (target == UpscalerBackend::Auto)
+                target = dlssAvailable ? UpscalerBackend::DLSS : (fsrAvailable ? UpscalerBackend::FSR : UpscalerBackend::None);
+            if (target == UpscalerBackend::DLSS && !dlssAvailable && fsrAvailable)
+                target = UpscalerBackend::FSR;
+            if (target == UpscalerBackend::FSR && !fsrAvailable && dlssAvailable)
+                target = UpscalerBackend::DLSS;
+
+            if (target == UpscalerBackend::DLSS && dlssAvailable && cmd)
+            {
+                for (auto hint : { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
+                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality })
+                    NVSDK_NGX_Parameter_SetUI(ngxParameters, hint, dlssPreset);
+
+                NVSDK_NGX_DLSS_Create_Params create{};
+                create.Feature.InWidth = maxRenderW;
+                create.Feature.InHeight = maxRenderH;
+                create.Feature.InTargetWidth = displayW;
+                create.Feature.InTargetHeight = displayH;
+                create.Feature.InPerfQualityValue = DlssQuality(maxRenderW, displayW);
+                create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+                    NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+                create.InEnableOutputSubrects = false;
+
+                auto result = NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &dlssFeature, ngxParameters, &create);
+                if (!NVSDK_NGX_FAILED(result) && dlssFeature)
+                {
+                    activeBackend = UpscalerBackend::DLSS;
+                    return true;
+                }
+                dlssFeature = nullptr;
+                if (log) log("RenderScene::DX12::Upscaler DLSS create failed: 0x%08X", static_cast<uint32_t>(result));
+                if (requested == UpscalerBackend::Auto && fsrAvailable)
+                    target = UpscalerBackend::FSR;
+            }
+
+            if (target == UpscalerBackend::FSR && fsrAvailable)
+            {
+                ffxCreateBackendDX12Desc backend{};
+                backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+                backend.device = device;
+
+                ffxCreateContextDescUpscale create{};
+                create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+                create.header.pNext = &backend.header;
+                create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+                if (dynamicRes) create.flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+                create.maxRenderSize = { maxRenderW, maxRenderH };
+                create.maxUpscaleSize = { displayW, displayH };
+
+                auto result = ffx.CreateContext(&fsrContext, &create.header, nullptr);
+                if (result == FFX_API_RETURN_OK && fsrContext)
+                {
+                    activeBackend = UpscalerBackend::FSR;
+                    return true;
+                }
+                fsrContext = nullptr;
+                if (log) log("RenderScene::DX12::Upscaler FSR create failed: %u", result);
+            }
+
+            return false;
+        }
+
+        bool Upscale(ID3D12GraphicsCommandList* cmd, const UpscaleInputs& in, UpscalerLog log = nullptr)
+        {
+            if (!cmd || !in.color || !in.depth || !in.motion || !in.output) return false;
+
+            if (activeBackend == UpscalerBackend::DLSS && dlssFeature)
+            {
+                NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
+                eval.Feature.pInColor = in.color;
+                eval.Feature.pInOutput = in.output;
+                eval.pInDepth = in.depth;
+                eval.pInMotionVectors = in.motion;
+                eval.InJitterOffsetX = in.jitterX;
+                eval.InJitterOffsetY = in.jitterY;
+                eval.InRenderSubrectDimensions = { in.renderWidth, in.renderHeight };
+                eval.InReset = in.reset ? 1 : 0;
+                eval.InMVScaleX = in.motionScaleX;
+                eval.InMVScaleY = in.motionScaleY;
+                eval.InPreExposure = 1.0f;
+                eval.InExposureScale = 1.0f;
+                eval.InFrameTimeDeltaInMsec = in.frameTimeMs;
+
+                auto result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, dlssFeature, ngxParameters, &eval);
+                if (NVSDK_NGX_FAILED(result))
+                {
+                    if (log) log("RenderScene::DX12::Upscaler DLSS eval failed: 0x%08X", static_cast<uint32_t>(result));
+                    return false;
+                }
+                return true;
+            }
+
+            if (activeBackend == UpscalerBackend::FSR && fsrContext)
+            {
+                ffxDispatchDescUpscale dispatch{};
+                dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+                dispatch.commandList = cmd;
+                dispatch.color = ffxApiGetResourceDX12(in.color, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                dispatch.depth = ffxApiGetResourceDX12(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                dispatch.motionVectors = ffxApiGetResourceDX12(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                if (in.reactive)
+                    dispatch.reactive = ffxApiGetResourceDX12(in.reactive, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                if (in.composition)
+                    dispatch.transparencyAndComposition = ffxApiGetResourceDX12(in.composition, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                dispatch.output = ffxApiGetResourceDX12(in.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+                dispatch.jitterOffset = { in.jitterX, in.jitterY };
+                dispatch.motionVectorScale = { in.motionScaleX, in.motionScaleY };
+                dispatch.renderSize = { in.renderWidth, in.renderHeight };
+                dispatch.upscaleSize = { in.displayWidth, in.displayHeight };
+                dispatch.enableSharpening = in.sharpness > 0.0f;
+                dispatch.sharpness = in.sharpness;
+                dispatch.frameTimeDelta = in.frameTimeMs;
+                dispatch.preExposure = 1.0f;
+                dispatch.reset = in.reset;
+                dispatch.cameraNear = in.cameraNear;
+                dispatch.cameraFar = in.cameraFar;
+                dispatch.cameraFovAngleVertical = in.cameraFovY;
+                dispatch.viewSpaceToMetersFactor = 1.0f;
+
+                auto result = ffx.Dispatch(&fsrContext, &dispatch.header);
+                if (result != FFX_API_RETURN_OK)
+                {
+                    if (log) log("RenderScene::DX12::Upscaler FSR dispatch failed: %u", result);
+                    return false;
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        bool CreateFrameGen(uint32_t maxRenderW, uint32_t maxRenderH,
+                            uint32_t displayW, uint32_t displayH,
+                            bool hdr = true, bool eightBit = false, UpscalerLog log = nullptr)
+        {
+            ReleaseFrameGen();
+            if (!device || !fgAvailable) return false;
+
+            ffxCreateBackendDX12Desc backend{};
+            backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+            backend.device = device;
+
+            ffxCreateContextDescFrameGenerationVersion version{};
+            version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+            version.header.pNext = &backend.header;
+            version.version = FFX_FRAMEGENERATION_VERSION;
+
+            ffxCreateContextDescFrameGeneration create{};
+            create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+            create.header.pNext = &version.header;
+            create.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
+            create.displaySize = { displayW, displayH };
+            create.maxRenderSize = { maxRenderW, maxRenderH };
+            create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+
+            auto result = ffx.CreateContext(&fgContext, &create.header, nullptr);
+            if (result != FFX_API_RETURN_OK)
+            {
+                fgContext = nullptr;
+                if (log) log("RenderScene::DX12::Upscaler FSR-FG create failed: %u", result);
+                return false;
+            }
+            fgDisplayWidth = displayW;
+            fgDisplayHeight = displayH;
+            return true;
+        }
+
+        bool PrepareFrameGen(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
+        {
+            if (!cmd || !fgContext || !in.depth || !in.motion) return false;
+
+            ffxConfigureDescFrameGeneration cfg{};
+            cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+            cfg.frameGenerationEnabled = true;
+            cfg.allowAsyncWorkloads = false;
+            cfg.flags = static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
+            cfg.generationRect = { 0, 0, int32_t(fgDisplayWidth), int32_t(fgDisplayHeight) };
+            cfg.frameID = in.frameId;
+            if (in.hudLess)
+                cfg.HUDLessColor = ffxApiGetResourceDX12(in.hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            if (ffx.Configure && ffx.Configure(&fgContext, &cfg.header) != FFX_API_RETURN_OK)
+                return false;
+
+            ffxDispatchDescFrameGenerationPrepareV2 prepare{};
+            prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+            prepare.frameID = in.frameId;
+            prepare.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
+            prepare.commandList = cmd;
+            prepare.renderSize = { in.renderWidth, in.renderHeight };
+            prepare.jitterOffset = { in.jitterX, in.jitterY };
+            prepare.motionVectorScale = { in.motionScaleX, in.motionScaleY };
+            prepare.frameTimeDelta = in.frameTimeMs;
+            prepare.reset = in.reset;
+            prepare.cameraNear = in.cameraNear;
+            prepare.cameraFar = in.cameraFar;
+            prepare.cameraFovAngleVertical = in.cameraFovY;
+            prepare.viewSpaceToMetersFactor = 1.0f;
+            prepare.depth = ffxApiGetResourceDX12(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            prepare.motionVectors = ffxApiGetResourceDX12(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            for (int i = 0; i < 3; ++i)
+            {
+                prepare.cameraPosition[i] = in.cameraPosition[i];
+                prepare.cameraUp[i] = in.cameraUp[i];
+                prepare.cameraRight[i] = in.cameraRight[i];
+                prepare.cameraForward[i] = in.cameraForward[i];
+            }
+
+            auto result = ffx.Dispatch(&fgContext, &prepare.header);
+            if (result != FFX_API_RETURN_OK)
+            {
+                if (log) log("RenderScene::DX12::Upscaler FSR-FG prepare failed: %u", result);
+                return false;
+            }
+            return true;
+        }
+
+        bool GenerateFrame(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
+        {
+            if (!cmd || !fgContext || !in.presentColor || !in.generatedOutput) return false;
+
+            ffxDispatchDescFrameGeneration dispatch{};
+            dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+            dispatch.commandList = cmd;
+            dispatch.presentColor = ffxApiGetResourceDX12(in.presentColor, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            dispatch.outputs[0] = ffxApiGetResourceDX12(in.generatedOutput, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+            dispatch.numGeneratedFrames = 1;
+            dispatch.reset = in.reset;
+            dispatch.backbufferTransferFunction = in.hdr ?
+                FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+            dispatch.minMaxLuminance[0] = 0.0f;
+            dispatch.minMaxLuminance[1] = in.maxLuminance;
+            dispatch.generationRect = { 0, 0, int32_t(fgDisplayWidth), int32_t(fgDisplayHeight) };
+            dispatch.frameID = in.frameId;
+
+            auto result = ffx.Dispatch(&fgContext, &dispatch.header);
+            if (result != FFX_API_RETURN_OK)
+            {
+                if (log) log("RenderScene::DX12::Upscaler FSR-FG dispatch failed: %u", result);
+                return false;
+            }
+            return true;
+        }
+
+        void ReleaseUpscaler()
+        {
+            if (fsrContext) ffx.DestroyContext(&fsrContext, nullptr);
+            fsrContext = nullptr;
+            if (dlssFeature) NVSDK_NGX_D3D12_ReleaseFeature(dlssFeature);
+            dlssFeature = nullptr;
+            activeBackend = UpscalerBackend::None;
+        }
+
+        void ReleaseFrameGen()
+        {
+            if (fgContext) ffx.DestroyContext(&fgContext, nullptr);
+            fgContext = nullptr;
+            fgDisplayWidth = fgDisplayHeight = 0;
+        }
+
+        void ReleaseContexts()
+        {
+            ReleaseUpscaler();
+            ReleaseFrameGen();
+        }
+
+        void Shutdown()
+        {
+            ReleaseContexts();
+            if (ngxParameters) NVSDK_NGX_D3D12_DestroyParameters(ngxParameters);
+            if (ngxCapabilities) NVSDK_NGX_D3D12_DestroyParameters(ngxCapabilities);
+            ngxParameters = nullptr;
+            ngxCapabilities = nullptr;
+            if (ngxInitialized && device) NVSDK_NGX_D3D12_Shutdown1(device);
+            ngxInitialized = false;
+            dlssAvailable = false;
+            if (ffxModule) FreeLibrary(ffxModule);
+            ffxModule = nullptr;
+            ffx = {};
+            fsrAvailable = false;
+            fgAvailable = false;
+            device = nullptr;
+        }
+
+        ~Upscaler() { Shutdown(); }
+    };
+}

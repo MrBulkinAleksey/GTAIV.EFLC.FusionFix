@@ -3,6 +3,7 @@
 #include <memory>
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
+#include "renderer_upscaler.hpp"
 
 namespace RenderScene::DX12
 {
@@ -40,6 +41,7 @@ namespace RenderScene::DX12
         using Log = DxrReflections::LogFunction;
         std::unique_ptr<DxrScene::Scene> scene;
         DxrReflections::Pass<Slots> pass;
+        Upscaler upscaler;
         ID3D12Device* adapter = nullptr;
         ID3D12CommandQueue* direct = nullptr;
         bool independent = false;
@@ -55,11 +57,15 @@ namespace RenderScene::DX12
             return f && IndependentCamera(f->Fx.Debug,scene->RasterDisabled());
         }
         void InvalidateHistory() { pass.InvalidateHistory(); }
-        void ReleasePasses() { pass.Release(); }
+        void ReleasePasses() { upscaler.ReleaseContexts(); pass.Release(); }
+
+        Upscaler& GetUpscaler() { return upscaler; }
+        const Upscaler& GetUpscaler() const { return upscaler; }
 
         // Call after draining in-flight work, before unmapping the packet.
         void Release()
         {
+            upscaler.Shutdown();
             ReleasePasses();
             scene.reset();
             direct = nullptr;
@@ -142,6 +148,36 @@ namespace RenderScene::DX12
                 scene->ConfirmReducedRaster();
         }
         void MarkFailed() { if (scene) scene->MarkFailed(); }
+
+        // Upscale a rendered DX12 frame directly using this renderer's own color,
+        // depth and motion buffers (FSR or DLSS via RenderScene::DX12::Upscaler).
+        bool UpscaleResult(ID3D12GraphicsCommandList* cmd, const Result& rendered, ID3D12Resource* output,
+                           uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH,
+                           float frameTimeMs, float sharpness, float fovY, bool reset, Log log)
+        {
+            const auto* f = Frame();
+            if (!cmd || !f || !rendered.color || !rendered.depth || !rendered.motion || !output) return false;
+            UpscaleInputs in{};
+            in.color = rendered.color;
+            in.depth = rendered.depth;
+            in.motion = rendered.motion;
+            in.output = output;
+            in.renderWidth = renderW;
+            in.renderHeight = renderH;
+            in.displayWidth = displayW;
+            in.displayHeight = displayH;
+            in.jitterX = f->Jitter[0];
+            in.jitterY = f->Jitter[1];
+            in.motionScaleX = float(renderW);
+            in.motionScaleY = float(renderH);
+            in.sharpness = sharpness;
+            in.frameTimeMs = frameTimeMs;
+            in.cameraNear = f->NearClip;
+            in.cameraFar = f->FarClip;
+            in.cameraFovY = fovY;
+            in.reset = reset;
+            return upscaler.Upscale(cmd, in, log);
+        }
         static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)
         {
             DxrReflections::Pass<Slots>::TransitionLighting(cmd,resource,read);
