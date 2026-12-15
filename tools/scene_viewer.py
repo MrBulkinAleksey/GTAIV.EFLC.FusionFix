@@ -1,5 +1,6 @@
 """Browse local RenderScene recordings on Windows or Linux with Wine and DXR."""
 import argparse
+import math
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +12,16 @@ from tkinter import filedialog, messagebox, ttk
 
 MODES = ("21 Hybrid", "22 Path tracing", "15 Static", "17 Albedo",
          "18 Normals", "19 Surface", "20 Motion")
+
+
+# Label, minimum, maximum, increment, recorded-state default.
+CONTROLS = {
+    "camera": (("Right m", -100, 100, .25, 0), ("Forward m", -100, 100, .25, 0),
+               ("Up m", -100, 100, .25, 0), ("Yaw °", -180, 180, 5, 0), ("Pitch °", -90, 90, 5, 0)),
+    "lighting": (("Sun ×", 0, 16, .25, 1), ("Azimuth °", -180, 180, 15, 0),
+                 ("Ambient ×", 0, 16, .25, 1), ("Local ×", 0, 16, .25, 1), ("Fog ×", 0, 16, .25, 1)),
+    "exposure": (("EV", -8, 8, .25, 0),),
+}
 
 
 def helper_path(path):
@@ -49,9 +60,13 @@ class Viewer:
         self.root, self.helper, self.folder = root, helper, folder
         self.job = self.scene = self.image = self.report = self.overrides = None
         self.sequence = 0
+        self.pinned = self.resize_job = None
+        self.split = .5
+        self.fields = {}
+        self.current_label = self.pin_label = ""
         root.title("RenderScene · DX12")
-        root.geometry("1120x760")
-        root.minsize(840, 480)
+        root.geometry("1200x840")
+        root.minsize(1020, 560)
         root.protocol("WM_DELETE_WINDOW", self.close)
         bar = ttk.Frame(root, padding=8)
         bar.pack(fill="x")
@@ -67,12 +82,144 @@ class Viewer:
                               ("Render", self.render), ("Save BMP", self.save),
                               ("Report", self.save_report)]:
             ttk.Button(bar, text=title, command=action).pack(side="left", padx=2)
+        controls = ttk.Frame(root, padding=(8, 0))
+        controls.pack(fill="x")
+        for group, specs in CONTROLS.items():
+            line = ttk.Frame(controls)
+            line.pack(side="top", fill="x", pady=2)
+            for label, low, high, step, default in specs:
+                ttk.Label(line, text=label, width=11).pack(side="left")
+                field = ttk.Spinbox(line, from_=low, to=high, increment=step, width=7)
+                field.set(default)
+                field.pack(side="left", padx=(0, 12))
+                self.fields[label] = field
+            if group == "exposure":
+                for name, action in [("Save view", self.save_view), ("Load view", self.load_view),
+                                     ("Pin A", self.pin), ("Clear A", self.unpin)]:
+                    ttk.Button(line, text=name, command=action).pack(side="left", padx=2)
+                ttk.Label(line, text="Drag the preview to compare A and B.").pack(side="left", padx=10)
         self.frame = tk.Scale(root, from_=1, to=1, orient="horizontal", label="Frame", resolution=1)
         self.frame.pack(fill="x", padx=8)
         self.status = tk.StringVar(value="Open a trusted local .ffscene recording.")
         ttk.Label(root, textvariable=self.status, padding=8).pack(side="bottom", fill="x")
-        self.display = tk.Label(root, bg="#171b21", fg="#dbdde1", text="RenderScene")
+        self.display = tk.Canvas(root, bg="#171b21", highlightthickness=0)
         self.display.pack(expand=True, fill="both")
+        self.display.bind("<Button-1>", self.drag)
+        self.display.bind("<B1-Motion>", self.drag)
+        self.display.bind("<Configure>", self.resize)
+        root.bind("<Return>", lambda event: self.render())
+
+    def defaults(self):
+        for specs in CONTROLS.values():
+            for label, _, _, _, default in specs:
+                self.fields[label].set(default)
+
+    def settings(self):
+        lines = []
+        for group, specs in CONTROLS.items():
+            values = []
+            for label, low, high, _, _ in specs:
+                value = float(self.fields[label].get())
+                if not math.isfinite(value) or not low <= value <= high:
+                    raise ValueError(f"{label} must be between {low} and {high}")
+                values.append(f"{value:.8g}")
+            lines.append(" ".join([group, *values]))
+        return "\n".join(lines) + "\n"
+
+    def save_view(self):
+        path = filedialog.asksaveasfilename(defaultextension=".txt", initialfile="view.txt")
+        if path:
+            try:
+                Path(path).write_text(self.settings(), encoding="ascii")
+            except (OSError, ValueError) as error:
+                messagebox.showerror("View settings", str(error))
+
+    def load_view(self):
+        if self.job:
+            return
+        path = filedialog.askopenfilename(filetypes=[("View settings", "*.txt")])
+        if not path:
+            return
+        try:
+            values = {}
+            for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
+                words = line.partition("#")[0].split()
+                if not words:
+                    continue
+                specs = CONTROLS.get(words[0])
+                if not specs or len(words) != len(specs) + 1:
+                    raise ValueError(f"Unknown settings line: {line}")
+                for (label, low, high, _, _), raw in zip(specs, words[1:]):
+                    value = float(raw)
+                    if not low <= value <= high:
+                        raise ValueError(f"Out of range: {label}")
+                    values[label] = value
+        except (OSError, ValueError) as error:
+            messagebox.showerror("View settings", str(error))
+            return
+        self.defaults()
+        for label, value in values.items():
+            self.fields[label].set(value)
+        self.render()
+
+    def pin(self):
+        if self.job or not self.image:
+            return
+        self.unpin()
+        self.pinned = self.image
+        self.pin_label = self.current_label
+        self.refresh()
+
+    def unpin(self):
+        if self.pinned and self.pinned != self.image:
+            self.pinned.unlink(missing_ok=True)
+        self.pinned = None
+        self.refresh()
+
+    def resize(self, _event):
+        if self.resize_job:
+            self.root.after_cancel(self.resize_job)
+        self.resize_job = self.root.after(200, self.refresh)
+
+    def refresh(self):
+        self.resize_job = None
+        self.display.delete("all")
+        self.reference = self.overlay = None
+        if not self.image:
+            return
+        w, h = self.display.winfo_width(), self.display.winfo_height()
+        box = (max(1, w), max(1, h))
+        self.photo = preview(self.image, box)
+        self.origin = ((w-self.photo.width())//2, (h-self.photo.height())//2)
+        self.display.create_image(*self.origin, anchor="nw", image=self.photo)
+        if self.pinned:
+            self.reference = preview(self.pinned, box)
+            if (self.photo.width(), self.photo.height()) != (self.reference.width(), self.reference.height()):
+                self.status.set("Preview sizes differ. Clear A or choose the same resolution.")
+                return
+            self.overlay = tk.PhotoImage(width=self.photo.width(), height=self.photo.height())
+            self.display.create_image(*self.origin, anchor="nw", image=self.overlay)
+            self.wipe()
+            if not self.job:
+                self.status.set(f"A  {self.pin_label}   |   B  {self.current_label}")
+        elif not self.job:
+            self.status.set(self.current_label)
+
+    def drag(self, event):
+        if self.pinned and self.overlay:
+            self.split = min(1.0, max(0.0, (event.x-self.origin[0])/self.photo.width()))
+            self.wipe()
+
+    def wipe(self):
+        x = round(self.photo.width()*self.split)
+        h = self.photo.height()
+        self.overlay.blank()
+        if x:
+            self.root.tk.call(str(self.overlay), "copy", str(self.reference), "-from", 0, 0, x, h, "-to", 0, 0)
+        self.display.delete("divider")
+        left, top = self.origin
+        if 0 < x < self.photo.width():
+            self.display.create_line(left+x, top, left+x, top+h, fill="white", tags="divider")
 
     def open(self, path=None):
         if self.job:
@@ -81,8 +228,9 @@ class Viewer:
         if not path:
             return
         self.scene = Path(path).resolve()
-        self.image = self.report = self.overrides = None
-        self.display.configure(image="", text="Reading scene…")
+        self.image = self.report = self.overrides = self.pinned = None
+        self.defaults()
+        self.refresh()
         self.launch("--scene-info", ".txt")
 
     def materials(self):
@@ -97,6 +245,7 @@ class Viewer:
         if self.job:
             return
         self.overrides = None
+        self.defaults()
         self.render()
 
     def render(self):
@@ -107,14 +256,21 @@ class Viewer:
             messagebox.showerror("History", "Use a value between 0 and 600.")
             return
         args = [self.mode.get().split()[0], str(self.frame.get()), history]
-        if self.overrides:
-            args.append(helper_path(self.overrides))
+        try:
+            settings = self.settings()
+            config = self.folder / "view.txt"
+            config.write_text(settings, encoding="ascii")
+        except (ValueError, OSError) as error:
+            messagebox.showerror("View settings", str(error))
+            return
+        args.extend([helper_path(self.overrides) if self.overrides else "-", helper_path(config)])
+        self.pending_label = f"{self.mode.get()} · frame {args[1]} · history {history} · render {self.sequence+1}"
         self.launch("--scene-replay", ".bmp", *args)
 
     def launch(self, command, suffix, *args):
         self.sequence += 1
         self.output = self.folder / f"{self.sequence}{suffix}"
-        self.status.set(f"{self.scene.name} · {command} {' '.join(args)}")
+        self.status.set(f"{self.scene.name} · " + (self.pending_label if args else "Reading archive…"))
         try:
             cmd = [*self.launcher, str(self.helper), command, helper_path(self.scene), helper_path(self.output), *args]
             self.job = subprocess.Popen(cmd, cwd=self.helper.parent)
@@ -141,14 +297,11 @@ class Viewer:
                 self.frame.set(count)
                 self.render()
                 return
-            box = (max(1, self.display.winfo_width()), max(1, self.display.winfo_height()))
-            photo = preview(self.output, box)
-            self.display.configure(image=photo, text="")
-            self.photo = photo
-            if self.image:
+            if self.image and self.image != self.pinned:
                 self.image.unlink(missing_ok=True)
             self.image = self.output
-            self.status.set(self.status.get().replace("--scene-replay", "view / frame / history"))
+            self.current_label = self.pending_label
+            self.refresh()
         except (OSError, ValueError, IndexError, struct.error, tk.TclError) as error:
             self.status.set("Could not display the selection.")
             messagebox.showerror("RenderScene", str(error))
