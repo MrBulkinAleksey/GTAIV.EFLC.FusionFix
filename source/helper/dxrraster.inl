@@ -1,12 +1,15 @@
 // Private members of Pass. Draw packet uploads and telemetry follow the
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
+static constexpr UINT RasterReadbackStride = 64u + 10u * sizeof(uint64_t);
 struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
-    ComPtr<ID3D12Resource> worldCache;
+    ComPtr<ID3D12Resource> worldCache, endpoints;
+    ComPtr<ID3D12PipelineState> intersectBounce, resolveBounce, shadeBounce;
+    bool splitReady = false, splitFailed = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
@@ -24,7 +27,8 @@ struct RasterState
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
-        uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames;
+        uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, splitFrames;
+        double intersectMs, materialMs, shadeMs;
     } secondary{};
     double elapsed[7]{}, budgetSum = 0;
     UINT measurements = 0, overBudget = 0;
@@ -130,7 +134,7 @@ void CreateRasterTargets()
 {
     auto& r = raster;
     r.args = MakeBuffer(64 + 80*Protocol::MaxInstances);
-    r.readback = MakeBuffer(128*FrameSlots,true);
+    r.readback = MakeBuffer(RasterReadbackStride*FrameSlots,true);
     D3D12_HEAP_PROPERTIES memory{};
     auto d = r.readback->GetDesc();
     d.Width = PacketStride*FrameSlots;
@@ -144,7 +148,7 @@ void CreateRasterTargets()
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
-// Eight direct-queue timestamps fit after each 64-byte telemetry header.
+// Queries 8 and 9 subdivide interval 4..5 on split frames only.
 // Read only the fenced slot. The fog interval includes any remaining queue wait.
 void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scene, LogFunction log)
 {
@@ -166,9 +170,19 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.budgetSum = 0;
         std::fill_n(r.elapsed,7,0.0);
     }
-    uint64_t ticks[8];
-    std::memcpy(ticks,counters+16,sizeof(ticks));
+    const bool split = (sample.giMode & 2048u) != 0;
+    uint64_t ticks[10]{};
+    std::memcpy(ticks,counters+16,(split ? 10u : 8u)*sizeof(uint64_t));
     for (UINT i=0; i<7; ++i) if (ticks[i+1]<ticks[i]) return;
+    if (split)
+    {
+        if (ticks[8] < ticks[4] || ticks[9] < ticks[8] || ticks[5] < ticks[9]) return;
+        const double ms = 1000.0/double(timestampFreq);
+        r.secondary.intersectMs += double(ticks[8]-ticks[4])*ms;
+        r.secondary.materialMs += double(ticks[9]-ticks[8])*ms;
+        r.secondary.shadeMs += double(ticks[5]-ticks[9])*ms;
+        ++r.secondary.splitFrames;
+    }
     for (UINT i=0; i<7; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
@@ -210,11 +224,17 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
-        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled)",
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), split %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
             t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued),
-            double(t.worldHits)/r.measurements,UINT(t.worldFrames));
+            double(t.worldHits)/r.measurements,UINT(t.worldFrames),UINT(t.splitFrames));
+        if (t.splitFrames)
+        {
+            const double n = double(t.splitFrames);
+            log("DX12 split mode %u disable %u (%u samples): intersect %.3f, material %.3f, shade %.3f ms",
+                mode,sample.options,UINT(t.splitFrames),t.intersectMs/n,t.materialMs/n,t.shadeMs/n);
+        }
         r.secondary = {};
     }
     if (adaptive)
@@ -267,6 +287,28 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
                 log("DX12 world cache unavailable, using direct evaluation: %s",ex.what());
             }
         }
+        if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::SplitBounce) &&
+            !r.splitReady && !r.splitFailed)
+        {
+            try
+            {
+                if (Pipeline(r.intersectBounce,log,"IntersectRasterBounce",DxrIntersectRasterBounceShader) &&
+                    Pipeline(r.resolveBounce,log,"ResolveRasterBounce",DxrResolveRasterBounceShader) &&
+                    Pipeline(r.shadeBounce,log,"ShadeRasterBounce",DxrShadeRasterBounceShader))
+                {
+                    const uint64_t bytes = uint64_t(texWidth)*texHeight*32;
+                    if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
+                    r.endpoints = MakeBuffer(UINT(bytes));
+                    r.splitReady = true;
+                    log("DX12 split bounce ready, %.1f MiB scratch",double(bytes)/1048576.0);
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                r.splitFailed = true;
+                log("DX12 split bounce unavailable, keeping unified pass: %s",ex.what());
+            }
+        }
         if (!cameraRays && !r.visibility)
         {
             CreateRasterVisibility(log);
@@ -276,10 +318,10 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, Log
         r.canReduce = false;
         if (r.pending[slot])
         {
-            D3D12_RANGE read{slot*128u,slot*128u+128u}, none{};
+            D3D12_RANGE read{slot*RasterReadbackStride,(slot+1u)*RasterReadbackStride}, none{};
             if (SUCCEEDED(r.readback->Map(0,&read,&data)))
             {
-                const auto* v = static_cast<const UINT*>(data)+slot*32;
+                const auto* v = static_cast<const UINT*>(data)+slot*(RasterReadbackStride/sizeof(UINT));
                 ReadRasterTime(v,mode,scene,log);
                 const auto& sample = r.samples[slot];
                 const UINT reference = v[1]+v[2]+v[3]+v[4];

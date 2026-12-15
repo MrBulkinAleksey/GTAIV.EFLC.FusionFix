@@ -312,7 +312,8 @@ namespace RenderScene
         constexpr uint32_t Shift = 11u;
         constexpr uint32_t ForceQueue = 1u << Shift;
         constexpr uint32_t WorldCache = 2u << Shift;
-        constexpr uint32_t Mask = ForceQueue | WorldCache;
+        constexpr uint32_t SplitBounce = 4u << Shift;
+        constexpr uint32_t Mask = ForceQueue | WorldCache | SplitBounce;
     }
 
     constexpr bool IndependentCamera(uint32_t view, uint32_t options)

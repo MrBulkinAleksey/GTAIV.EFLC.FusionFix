@@ -232,7 +232,7 @@ def compare(directory):
     if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792):
         raise RuntimeError("Expected view 0 and a valid user raster disable mask")
     experiments = int(setting("RayTracingRasterExperiments") or "0")
-    if experiments & ~3:
+    if experiments & ~7:
         raise RuntimeError("Unknown raster experiment")
     options = mask | (experiments << 11)
     debug("scene")
@@ -258,14 +258,21 @@ def compare(directory):
             result = capture(folder, 60)
             lines = helper_tail()
             (folder / "helper.json").write_text(json.dumps(lines, indent=2))
-            latest = next((x for x in reversed(lines) if "DX12 GPU mode " in x or "DXR GPU (" in x), "")
-            if not matching_timing(mode, latest, options):
+            # A fallback or an adaptive transition can end a split run.
+            # Only attach telemetry following the latest GPU window.
+            window = next((i for i in reversed(range(len(lines)))
+                           if "DX12 GPU mode " in lines[i] or "DXR GPU (" in lines[i]), None)
+            latest = lines[window] if window is not None else ""
+            if latest in before or not matching_timing(mode, latest, options):
                 raise RuntimeError(f"Lost mode {mode} during capture")
             result["raster_disable"] = mask
             result["raster_experiments"] = experiments
             if mode:
                 tag = f"DX12 bounce mode {mode} disable {128 | options} "
-                result["bounce"] = next((x for x in reversed(lines) if tag in x and x not in before), None)
+                telemetry = lines[window + 1:]
+                result["bounce"] = next((x for x in telemetry if tag in x), None)
+                split_tag = f"DX12 split mode {mode} disable {128 | options} "
+                result["split"] = next((x for x in telemetry if split_tag in x), None)
             result["last_gpu_block"] = latest
             result["warmup"] = block
             results[mode] = result

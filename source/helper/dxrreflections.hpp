@@ -45,6 +45,9 @@
 #include "dxr_ResolveVisibility.h"
 #include "dxr_ShadeRaster.h"
 #include "dxr_TraceRasterBounce.h"
+#include "dxr_IntersectRasterBounce.h"
+#include "dxr_ResolveRasterBounce.h"
+#include "dxr_ShadeRasterBounce.h"
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 
@@ -1112,6 +1115,10 @@ namespace DxrReflections
                         (mixedLengths || (options & Protocol::RasterExperiment::ForceQueue))) cb.giMode |= 256u;
                     if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
                     if (worldCache) cb.giMode |= 1024u;
+                    const bool singleStep = frame->Fx.Debug == 21u ||
+                        (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
+                    if (cameraRays && singleStep && !(cb.giMode & 256u) && raster.splitReady &&
+                        (options & Protocol::RasterExperiment::SplitBounce)) cb.giMode |= 2048u;
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1341,8 +1348,24 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nullptr);
-                            cmd->SetPipelineState(raster.bounce.Get());
-                            cmd->Dispatch((width+15)/16,(height+7)/8,1);
+                            if (cb.giMode & 2048u)
+                            {
+                                cmd->SetPipelineState(raster.intersectBounce.Get());
+                                cmd->Dispatch(gx,gy,1);
+                                rasterStamp(8);
+                                UavBarrier(cmd,raster.endpoints.Get());
+                                cmd->SetPipelineState(raster.resolveBounce.Get());
+                                cmd->Dispatch(gx,gy,1);
+                                rasterStamp(9);
+                                UavBarrier(cmd,raster.endpoints.Get());
+                                cmd->SetPipelineState(raster.shadeBounce.Get());
+                                cmd->Dispatch(gx,gy,1);
+                            }
+                            else
+                            {
+                                cmd->SetPipelineState(raster.bounce.Get());
+                                cmd->Dispatch((width+15)/16,(height+7)/8,1);
+                            }
                         }
                         rasterStamp(5);
                         if (frame->Fx.Debug >= 21u)
@@ -1362,10 +1385,10 @@ namespace DxrReflections
                         rasterStamp(7);
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested,cameraRays,cb.giMode};
                         if (queryHeap)
-                            cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,8,
-                                raster.readback.Get(),128u*slot+64u);
+                            cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,
+                                (cb.giMode & 2048u) ? 10u : 8u,raster.readback.Get(),RasterReadbackStride*slot+64u);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
-                        cmd->CopyBufferRegion(raster.readback.Get(),128u*slot,raster.args.Get(),0,64);
+                        cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot,raster.args.Get(),0,64);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
                         if (cb.giMode & 3u)
                         {
@@ -1624,7 +1647,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 22;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 43;
+        static constexpr UINT UavCount = 44;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -2463,6 +2486,7 @@ namespace DxrReflections
             bufferView(36, raster.gbuffer.Get(), 48);
             bufferView(37, raster.args.Get());
             bufferView(42, raster.worldCache.Get(), 16);
+            bufferView(43, raster.endpoints.Get(), 32);
             makeTexUav(UavBase + 40, raster.deviceDepth.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 41, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
             makeTexUav(UavBase + 38, raster.history[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
