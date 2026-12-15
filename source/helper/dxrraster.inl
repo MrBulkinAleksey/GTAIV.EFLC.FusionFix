@@ -5,7 +5,7 @@ struct RasterState
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade;
-    ComPtr<ID3D12Resource> deviceDepth, motion, levels;
+    ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
@@ -137,8 +137,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, LogFunction log)
             {
                 const auto* v = static_cast<const UINT*>(data)+slot*16;
                 if (r.reports++ % 120 == 0)
-                    log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u",
-                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11]);
+                    log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u",
+                        v[9],v[0]+v[10],v[8],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[11],v[12],v[13]);
                 r.readback->Unmap(0,&none);
             }
             r.pending[slot] = false;

@@ -705,7 +705,9 @@ namespace DxrReflections
                 });
                 // Each half-resolution GI reservoir occupies eight R32 words. Fall back
                 // to the original cosine estimator independently of direct-light reuse.
-                if (surfaceLighting && previousLighting && (cb.flags & F::DiffuseGI) && !giFailed)
+                const bool rasterGi = sceneView && rasterView && frame->Fx.Debug >= 21u &&
+                    !(scene.RasterDisabled() & Protocol::RasterDisable::Reservoirs);
+                if ((rasterGi || (surfaceLighting && previousLighting && (cb.flags & F::DiffuseGI))) && !giFailed)
                 {
                     if (!giReservoirs)
                     {
@@ -725,7 +727,22 @@ namespace DxrReflections
                             log("DXR GI reservoir fallback: %s", ex.what());
                         }
                     }
-                    if (giReservoirs) cb.giMode = lastGi ? 2u : 1u;
+                    if (rasterGi && giReservoirs && !raster.guide)
+                    {
+                        try
+                        {
+                            auto makeGuide = [&] { return CreateUavTexture((texWidth+1)/2,(texHeight+1)/2,DXGI_FORMAT_R16G16B16A16_FLOAT); };
+                            auto current = makeGuide();
+                            raster.oldGuide = makeGuide();
+                            raster.guide.Swap(current);
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            giFailed = true;
+                            log("DX12 raster GI guide fallback: %s",ex.what());
+                        }
+                    }
+                    if (!rasterGi && giReservoirs) cb.giMode = lastGi ? 2u : 1u;
                 }
                 bool deferred = false;
                 if (cb.giMode && !deferredFailed && !(disabled & Protocol::PerfDisable::Deferred))
@@ -933,7 +950,7 @@ namespace DxrReflections
                     std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
                     fog.previousSlices = lastFogSlices;
                 }
-                const bool hashLighting = reuse || reflections || cb.giMode || (cb.flags & F::Probes);
+                const bool hashLighting = rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
@@ -1036,6 +1053,9 @@ namespace DxrReflections
                         raster.lastMode == frame->Fx.Debug && raster.lastDisabled == options &&
                         raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
                     cb.giMode = consecutive ? 4u : 0u;
+                    if (rasterGi && !giFailed && giReservoirs && raster.guide)
+                        cb.giMode |= consecutive ? 2u : 1u;
+                    if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= 16u;
                     if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
@@ -1165,7 +1185,7 @@ namespace DxrReflections
                     }
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TickerOffset, cells, sizeof(cells));
                 }
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput);
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput, rasterGi && (cb.giMode & 3u));
 
                 if (glass && !traceGlass) ClearOutput(cmd, glass, 7);
                 if (sceneView && (frame->Flags & F::Reflections))
@@ -1211,6 +1231,11 @@ namespace DxrReflections
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
                         cmd->CopyBufferRegion(raster.readback.Get(),64u*slot,raster.args.Get(),0,64);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
+                        if (cb.giMode & 3u)
+                        {
+                            raster.guide.Swap(raster.oldGuide);
+                            giReservoirs.Swap(oldGiReservoirs);
+                        }
                         raster.pending[slot] = true;
                         raster.lastFrame = cb.frame;
                         raster.lastMode = frame->Fx.Debug;
@@ -2245,7 +2270,7 @@ namespace DxrReflections
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
             ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water, ID3D12Resource* environment, ID3D12Resource* motion, ID3D12Resource* reactive,
-            ID3D12Resource* nativeOutput)
+            ID3D12Resource* nativeOutput, bool rasterGuides)
         {
             // t0: TLAS
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv{};
@@ -2342,8 +2367,8 @@ namespace DxrReflections
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());
             makeTexUav(UavBase + 13, previousLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 14, lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 15, previousSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 14, rasterGuides ? raster.guide.Get() : lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 15, rasterGuides ? raster.oldGuide.Get() : previousSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 16, probes.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 34, nextProbes.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             D3D12_UNORDERED_ACCESS_VIEW_DESC fogWrite{};

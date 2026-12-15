@@ -6317,7 +6317,10 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
 {
     CountEvent(24);
     reuseFraction = 0.0;
-    if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24 || receiverReactive[pixel] > 0.2) return fresh;
+    if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
+#ifndef DXR_RASTER
+    if (receiverReactive[pixel] > 0.2) return fresh;
+#endif
     GiPath chosen;
     chosen.position = origin + ray.Direction * hit.t;
     chosen.normal = hit.worldNormal;
@@ -6325,15 +6328,26 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     chosen.geometry = GiGeometry(n, ray.Direction, chosen.normal, hit.t * hit.t);
     chosen.age = 0;
     if (chosen.geometry < 1e-5 || !all(isfinite(fresh))) return fresh;
+#ifdef DXR_RASTER
+    // The path integrator already owns the remaining bounces.
+    const bool extended = false;
+#else
     bool extended = !(qualityFlags & 4096u);
+#endif
     chosen.tail = 0u;
     if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u));
     float sum = RadiancePeak(chosen.radiance);
     uint samples = 1;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
+#ifdef DXR_RASTER
+    if ((giMode & 3u) == 2u && prev.w > 0.01)
+    {
+        const float2 projected = (prev.xy/prev.w*float2(0.5,-0.5)+0.5)*float2(renderSize)+previousJitter;
+#else
     if (giMode == 2u && (flags & FlagHistoryValid) && prev.w > 0.01)
     {
         const float2 projected = PreviousReceiver(pixel, prev);
+#endif
         const int2 center = PreviousCell(projected);
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         const int2 offset = (frame & 2u) ? side : -side;

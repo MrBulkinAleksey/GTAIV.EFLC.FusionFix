@@ -179,13 +179,19 @@ HitInfo RasterMaterial(RasterSurface s)
 
 // The primary hit comes from rasterization. Sample one continuation per
 // vertex, alternating glossy and cosine lobes with probability compensation.
-float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex)
+bool RasterRepresentative(uint2 p)
+{
+    uint2 offset = uint2(frame & 1u,(frame>>1u)&1u);
+    return all(p == min((p & ~1u)+offset,renderSize-1u));
+}
+
+float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 p, bool reuse, uint steps)
 {
     float3 sum = 0.0, throughput = 1.0;
     HitInfo h = firstHit;
     RayDesc ray = camera;
     uint seed = Hash(pixelIndex ^ (frame*0x85ebca6bu));
-    uint steps = parity == 22u ? 3u : 1u;
+
     [loop] for (uint k=0; k<steps; ++k)
     {
         float3 n = h.worldNormal;
@@ -233,6 +239,14 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex)
         }
         else if (ray.Direction.z > 0.0)
             light = SkyRadiance(ray.Direction);
+        // Only one thread per 2x2 cell owns a reservoir. Reconnect static
+        // diffuse paths before adding the current segment's glass and air.
+        if (reuse && !glossy && k == 0u && found && !h.ticker && !h.emissionChanged)
+        {
+            float fraction;
+            light = ResampleGi(p>>1u,p,camera.Direction*firstHit.t,ray.Origin,n,ray,h,light,seed,fraction);
+            if (fraction > 0.0) RasterCount(12u);
+        }
         float distanceHit;
         uint animated;
         float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner);
@@ -275,6 +289,13 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     if (any(p >= renderSize)) return;
     uint index = p.y*renderSize.x+p.x;
     RasterSurface s = rasterSurfaces[index];
+    bool reuse = (giMode & 3u) && RasterRepresentative(p);
+    if (reuse)
+    {
+        uint2 cell = p>>1u;
+        giReservoirs[cell*uint2(4,2)+uint2(3,0)] = 0u;
+        lightingSurface[cell] = 0.0;
+    }
     if (s.material.y & (1u<<31))
     {
         if (frame & 1u) rasterHistoryB[p] = 0.0;
@@ -317,7 +338,21 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         if (!ShadeTicker(hit,pos,-ray.Direction,colour))
         {
             colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,indirect);
-            if (indirect) bounce = RasterTransport(ray,hit,index);
+            if (indirect)
+            {
+                float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
+                reuse = reuse && !hit.dynamic && !hit.foliage && hit.roughness > 0.25;
+                if (reuse) lightingSurface[p>>1u] = float4(PackOctNormal(hit.worldNormal),z,0.0);
+                uint steps = parity == 22u ? 3u : 1u;
+                if (steps > 1u && (giMode & 16u))
+                {
+                    float speed = length(UnpackHalf2(s.panes.w)*float2(renderSize));
+                    if (speed > 12.0 || z > 80.0 || budgetPressure > 0.8) steps = 1u;
+                    else if (speed > 3.0 || z > 32.0 || budgetPressure > 0.45) steps = 2u;
+                    if (steps < 3u) RasterCount(13u);
+                }
+                bounce = RasterTransport(ray,hit,index,p,reuse,steps);
+            }
         }
     }
     if (indirect)
