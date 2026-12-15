@@ -6237,6 +6237,40 @@ void ClearLightingSample(uint2 cell)
     if (flags & FlagLightingHistory) lightingSurface[cell] = 0.0;
 }
 
+// Incoming radiance reflected by a nearby glossy surface onto the
+// diffuse receiver. Keep this view-dependent term out of GI reservoirs.
+float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float3 baseLight)
+{
+    if ((qualityFlags & 8192u) || hit.t > 5.0 || hit.roughness > 0.39 ||
+        hit.foliage || hit.ticker || budgetPressure >= 0.6) return 0.0;
+    float cosine = saturate(-dot(incoming,hit.worldNormal));
+    float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
+    float3 response = f0 + (1.0-f0)*pow(1.0-cosine,5.0);
+    if (RadiancePeak(response) < 0.055 || cosine < 0.04) return 0.0;
+    RayDesc link;
+    link.Origin = at + hit.worldNormal*0.035;
+    link.Direction = reflect(incoming,hit.worldNormal);
+    link.TMin = 0.035;
+    link.TMax = min(maxRayDistance,24.0);
+    CountEvent(59);
+    float distanceHit;
+    float3 source = 0.0;
+    if (TraceDistance(link,distanceHit))
+    {
+        float confidence;
+        if (!ScreenLightAt(link.Origin + link.Direction*distanceHit,EyePosition(),
+                hit.roughness*hit.roughness*0.12,false,false,source,confidence)) return 0.0;
+        source *= confidence;
+        link.TMax = distanceHit;
+    }
+    else if (link.Direction.z > 0.15 && link.TMax >= 20.0)
+        source = SkyRadiance(link.Direction)*smoothstep(0.15,0.65,link.Direction.z);
+    else return 0.0;
+    source *= PaneTransmission(link,link.TMax);
+    float3 extra = max(0.0,source - max(baseLight,ambientColor*ambientScale));
+    return LimitRadiance(extra*response,0.45) * (1.0-smoothstep(0.18,0.39,hit.roughness));
+}
+
 bool WriteLightingSample(uint3 id)
 {
     if (blockerCount && !reuseBlockers)
@@ -6292,6 +6326,7 @@ bool WriteLightingSample(uint3 id)
 
     float3 indirect = 0.0;
     float giReuse = 0.0;
+    float3 glossy = 0.0;
     if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
     {
         uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
@@ -6327,7 +6362,15 @@ bool WriteLightingSample(uint3 id)
                 const float coverage = 1.0 - smoothstep(0.75 * screenGIRange, screenGIRange, dot(worldToClip[3].xyz, relativePos));
                 bounce *= 1.0 - coverage * saturate(gridOrigin.w) * confidence * (1.0 - range * range);
             }
-            indirect = LimitRadiance(bounce, GiIncidentLimit) * (GiBounceGain / (1.0 + 0.08 * hit.t * hit.t));
+            float attenuation = GiBounceGain / (1.0 + 0.08 * hit.t * hit.t);
+            // Short diffuse connections preserve local colour at seams.
+            if (!(qualityFlags & 8192u) && hit.t < 1.2 && !hit.foliage)
+            {
+                float contact = (1.0-smoothstep(0.12,1.2,hit.t))*saturate(-dot(hit.worldNormal,ray.Direction));
+                attenuation *= 1.0 + 0.22*contact;
+            }
+            indirect = LimitRadiance(bounce, GiIncidentLimit) * attenuation;
+            glossy = GlossyTransfer(hit,at,ray.Direction,bounce)*attenuation;
 
         }
         float3 directEmission = 0.0;
@@ -6341,6 +6384,7 @@ bool WriteLightingSample(uint3 id)
             if (t >= 0.0)
             {
                 indirect *= emission.a;
+                glossy *= emission.a;
                 guided += emission.rgb * diffuseWeight;
             }
             // The same pane may already have contributed through either ray.
@@ -6352,7 +6396,7 @@ bool WriteLightingSample(uint3 id)
         // storefront corrections stay current even when the bounce is reused.
         if (giMode && solid)
             indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse);
-        indirect += directEmission;
+        indirect += directEmission + glossy;
         if (areaCount && (flags & FlagEmissive))
             indirect += EditedLight(origin,n,state);
     }
