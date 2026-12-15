@@ -5943,7 +5943,7 @@ namespace
             link.dynamicSlots.swap(remapped);
             ++link.remapSuccesses;
         }
-        auto* dst = shared.GeometryData;
+        size_t written = 0;
         for (size_t i = 0; i < next.instances.size(); ++i)
         {
             if (link.dynamicSlots[i] == UINT32_MAX) continue;
@@ -5957,12 +5957,11 @@ namespace
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
                 uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
                 (inst.deform ? Protocol::GeometryFlags::Deform : 0u), uint32_t(inst.palette->size()) };
-            std::memcpy(dst, &record, sizeof(record));
-            dst += sizeof(record);
-            std::memcpy(dst, inst.palette->data(), Protocol::GeometryPayload(record));
-            dst += Protocol::GeometryPayload(record);
+            RenderScene::MeshView source;
+            source.palette = RenderScene::Raw(*inst.palette);
+            if (!RenderScene::AppendGeometry(shared,written,record,source)) return false;
         }
-        shared.GeometryBytes = static_cast<uint32_t>(bytes);
+        shared.GeometryBytes = static_cast<uint32_t>(written);
         shared.TextureBytes = 0;
         shared.MotionOnly = 1;
         ++shared.Serial;

@@ -84,4 +84,87 @@ namespace RenderScene
         packet.TextureBytes += uint32_t(sizeof(t)+rgba.size());
         return true;
     }
+
+    // A standalone camera never samples a game's screen-space buffers.
+    inline bool SelectCamera(FrameData& f, uint32_t view, bool history)
+    {
+        if (view != RasterView && (view < 17 || view > 22)) return false;
+        f.SceneEpoch |= RasterEpoch;
+        f.Fx.Debug = view;
+        f.Water = 0;
+        f.Flags &= ReflectionFlags::Emissive | ReflectionFlags::Fog | ReflectionFlags::ResetCache;
+        f.Flags |= ReflectionFlags::Enabled;
+        if (history) f.Flags |= ReflectionFlags::HistoryValid;
+        return true;
+    }
+
+    // One writer per frame, on the same heap-allocated Packet for the
+    // duration of a session. The consumer owns the acknowledgement fields.
+    class Writer
+    {
+        Packet& packet;
+        uint32_t meshes = 0;
+    public:
+        explicit Writer(Packet& p) : packet(p) {}
+        Writer(const Writer&) = delete;
+        Writer& operator=(const Writer&) = delete;
+
+        FrameData& Begin(uint32_t epoch, uint32_t index)
+        {
+            packet.Signature = Magic;
+            packet.InstanceCount = packet.DynamicCount = packet.MotionOnly = 0;
+            packet.GeometryBytes = packet.TextureBytes = packet.SkippedByBudget = 0;
+            packet.RecordFrames = packet.RasterDisabled = meshes = 0;
+            std::memset(packet.Emission,0,sizeof(packet.Emission));
+            auto& f = packet.Frame;
+            f = {};
+            f.SceneEpoch = epoch;
+            f.FrameIndex = index;
+            f.BlasBudgetMiB = DefaultBlasBudgetMiB;
+            f.MaxRayDistance = 100.f;
+            f.AmbientScale = 1.f;
+            f.SunDirection[2] = 1.f;
+            return f;
+        }
+
+        bool Mesh(const Geometry& mesh, MeshView src)
+        {
+            const bool upload = !(mesh.Flags & GeometryFlags::VertexUpdate);
+            size_t cursor = packet.GeometryBytes;
+            if ((upload && meshes >= MaxNewMeshes) || !AppendGeometry(packet,cursor,mesh,src)) return false;
+            packet.GeometryBytes = uint32_t(cursor);
+            if (upload) ++meshes;
+            return true;
+        }
+
+        bool Texture(const TextureRecord& t, Bytes rgba) { return AppendTexture(packet,t,rgba); }
+
+        bool Place(const Instance& item, bool moving)
+        {
+            if (packet.InstanceCount >= MaxInstances || (moving && packet.InstanceCount != packet.DynamicCount))
+                return false;
+            packet.Instances[packet.InstanceCount++] = item;
+            if (moving) ++packet.DynamicCount;
+            return true;
+        }
+
+        bool Illuminate(const Light& light)
+        {
+            auto& f = packet.Frame;
+            if (f.LightCount >= MaxLights || !(light.InverseRadius > 0.f)) return false;
+            f.Lights[f.LightCount++] = light;
+            return true;
+        }
+
+        bool Publish(uint32_t view, bool history)
+        {
+            auto& f = packet.Frame;
+            if (!(f.NearClip > 0.f && f.FarClip > f.NearClip) ||
+                f.BlasBudgetMiB < MinBlasBudgetMiB || f.BlasBudgetMiB > DefaultBlasBudgetMiB ||
+                !SelectCamera(f,view,history)) return false;
+            ++packet.FrameSerial;
+            ++packet.Serial;
+            return true;
+        }
+    };
 }

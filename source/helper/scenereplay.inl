@@ -263,13 +263,8 @@ namespace SceneReplay
             const auto r = reader.Next(*packet);
             auto& f = packet->Frame;
             if (r.changed) materials.Apply(*packet);
-            f.SceneEpoch |= RS::RasterEpoch;
-            f.Fx.Debug = mode;
-            f.Water = 0;
-            f.Flags &= RS::ReflectionFlags::Emissive | RS::ReflectionFlags::Fog |
-                RS::ReflectionFlags::HistoryValid | RS::ReflectionFlags::ResetCache;
-            f.Flags |= RS::ReflectionFlags::Enabled;
-            if (!drawn) f.Flags &= ~RS::ReflectionFlags::HistoryValid;
+            Require(RS::SelectCamera(f,mode,drawn && (f.Flags & RS::ReflectionFlags::HistoryValid)),
+                "unsupported offline camera");
             player->scene.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log,false);
             Require(!player->scene.Unavailable(),"failed to restore scene");
             // Always consume preceding uploads, even for single-frame exports.

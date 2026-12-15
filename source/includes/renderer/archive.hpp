@@ -31,6 +31,11 @@ namespace RenderScene::Archive
         if (!ok) throw std::runtime_error(message);
     }
 
+    inline size_t InstanceBytes(const Record& h)
+    {
+        return (h.motionOnly ? h.moving : h.instances)*sizeof(Instance);
+    }
+
     inline size_t Size(const Record& h)
     {
         Require(h.width && h.height && h.width <= 8192 && h.height <= 8192 &&
@@ -40,7 +45,7 @@ namespace RenderScene::Archive
             (h.changed || !(h.instances || h.moving || h.geometry || h.textures || h.motionOnly)),
             "invalid scene record lengths");
         return sizeof(Record)+sizeof(FrameData)+sizeof(EmissiveDraw)*MaxEmissiveDraws+
-            h.instances*sizeof(Instance)+h.geometry+h.textures;
+            InstanceBytes(h)+h.geometry+h.textures;
     }
 
     // Accidental corruption check. Archives are local, trusted debugging inputs.
@@ -82,7 +87,7 @@ namespace RenderScene::Archive
         put(&r,sizeof(r));
         put(&p.Frame,sizeof(p.Frame));
         put(p.Emission,sizeof(p.Emission));
-        put(p.Instances,r.instances*sizeof(Instance));
+        put(p.Instances,InstanceBytes(r));
         put(p.GeometryData,r.geometry);
         put(p.TextureData,r.textures);
         return data;
@@ -182,11 +187,13 @@ namespace RenderScene::Archive
             p.TextureBytes = r.textures;
             if (r.changed)
             {
+                Require(!r.motionOnly || (p.InstanceCount == r.instances && p.DynamicCount == r.moving),
+                    "motion packet changed scene membership");
                 p.InstanceCount = r.instances;
                 p.DynamicCount = r.moving;
                 p.MotionOnly = r.motionOnly;
                 p.SkippedByBudget = r.skipped;
-                take(p.Instances,r.instances*sizeof(Instance));
+                take(p.Instances,InstanceBytes(r));
                 take(p.GeometryData,r.geometry);
                 take(p.TextureData,r.textures);
                 ++p.Serial;
