@@ -476,9 +476,9 @@ namespace DxrReflections
                 }
                 lighting = lighting && (traceWater || (frame->Flags & F::Lighting));
                 const bool surfaceLighting = lighting && wantsSurface;
-                if (surfaceLighting && (frame->Flags & F::LocalShadows) && !blockers && !blockersFailed)
+                if (surfaceLighting && (frame->Flags & (F::LocalShadows | F::SunShadows)) && !blockers && !blockersFailed)
                 {
-                    try { blockers = CreateUavTexture((texWidth+1)/2, (texHeight+1)/2, DXGI_FORMAT_R32_UINT); }
+                    try { blockers = CreateUavTexture(((texWidth+1)/2)*2, (texHeight+1)/2, DXGI_FORMAT_R32_UINT); }
                     catch (const std::exception& ex)
                     {
                         blockersFailed = true;
@@ -992,7 +992,7 @@ namespace DxrReflections
                         log("DXR keeping original light lists: %s", ex.what());
                     }
                 }
-                if (surfaceLighting && blockers && (cb.flags & F::LocalShadows) && !(disabled & Protocol::PerfDisable::Blockers))
+                if (surfaceLighting && blockers && (cb.flags & (F::LocalShadows | F::SunShadows)) && !(disabled & Protocol::PerfDisable::Blockers))
                 {
                     changes.blockerCount = scene.PlacedInstances();
                     changes.reuseBlockers = blockersValid && (cb.flags & F::HistoryValid);
@@ -1386,7 +1386,7 @@ namespace DxrReflections
         NeeCache nee;
         uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
-        static constexpr UINT EventCount = 45; // workList header, matches ResetTiles
+        static constexpr UINT EventCount = 47; // workList header, matches ResetTiles
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
         static constexpr UINT LensWords = 19;
         static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
@@ -1730,6 +1730,9 @@ namespace DxrReflections
             if (events[40])
                 log("DXR cached local shadows per frame: %.0f queries, %.0f verified opaque blockers",
                     double(events[40])/profiles, double(events[41])/profiles);
+            if (events[44])
+                log("DXR sun segments per frame: %.0f tested, %.0f verified opaque blockers, %.0f traversals",
+                    double(events[44])/profiles, double(events[45])/profiles, double(events[44]-events[45])/profiles);
             if (events[42])
                 log("DXR volume shadows per frame: %.0f segments, %.0f traversals avoided",
                     double(events[42])/profiles, double(events[43])/profiles);

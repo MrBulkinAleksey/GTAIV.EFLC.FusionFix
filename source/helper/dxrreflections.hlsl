@@ -228,9 +228,9 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Fresh GI paths, compatible candidates and verified reuse.
 // Environment candidates, sky skips, facade skips, shortened rays, fallbacks.
 // The final counter counts occupied water tiles even without profiling.
-#define WATER_TILE_COUNT 44
+#define WATER_TILE_COUNT 46
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
-#define LENS_START 45
+#define LENS_START 47
 #define LENS_WORDS 19
 #define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
 RWStructuredBuffer<uint> workList : register(u11);
@@ -4450,7 +4450,8 @@ float BlockedPower(float3 origin, float3 target, float power)
     return TraceShadowAny(origin, delta / distance, distance - 0.35) ? power : 0.0;
 }
 
-RWTexture2D<uint> localBlocker : register(u30);
+// Even texels hold two lamp hints, odd texels one full-width sun hint.
+RWTexture2D<uint> shadowBlockers : register(u30);
 
 // The key is only a hint. Test a real, currently opaque triangle against
 // this frame's finite segment. Even a reused instance index is safe because
@@ -4492,6 +4493,28 @@ bool LocalShadowSegment(inout uint key, float3 origin, float3 dir, float limit)
     // Share one inline ray query across both modes.
     bool building;
     return QueryBlocker(origin,dir,limit,building,key);
+}
+
+bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bool building)
+{
+    const uint2 slot = uint2(cell.x * 2u + 1u, cell.y);
+    // Previous visibility alone never proves a hit here. The jittered sun
+    // segment must cross a current opaque face, even after camera motion.
+    CountEvent(44);
+    if (blockerCount && reuseBlockers)
+    {
+        const uint hint = shadowBlockers[slot];
+        if (OccludesSegment(hint, origin, dir, limit))
+        {
+            CountEvent(45);
+            building = (instanceMeta.Load(((hint - 1u) / 4u) * MetaStride + 88u) & 1u) != 0u;
+            return true;
+        }
+    }
+    uint key;
+    bool blocked = QueryBlocker(origin, dir, limit, building, key);
+    if (blockerCount) shadowBlockers[slot] = key;
+    return blocked;
 }
 
 float CachedShadow(inout uint key, float3 origin, float3 target, float power)
@@ -4996,7 +5019,8 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     }
     float blocked = 0.0;
     uint hints = 0u;
-    if (blockerCount && reuseBlockers) hints = localBlocker[cell];
+    const uint2 slot = uint2(cell.x * 2u, cell.y);
+    if (blockerCount && reuseBlockers) hints = shadowBlockers[slot];
     uint firstHint = hints & 65535u, secondHint = hints >> 16u;
     if (powerPair.x >= 0.002)
         blocked += CachedShadow(firstHint, origin, lights[best.x].position, powerPair.x);
@@ -5007,7 +5031,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
         else
             blocked += CachedShadow(secondHint, origin, lights[best.y].position, powerPair.y);
     }
-    if (blockerCount) localBlocker[cell] = firstHint | (secondHint << 16u);
+    if (blockerCount) shadowBlockers[slot] = firstHint | (secondHint << 16u);
     const float scale = 0.45 / incident;
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     float sum = total;
@@ -5280,7 +5304,11 @@ void ClearLightingSample(uint2 cell)
 
 bool WriteLightingSample(uint3 id)
 {
-    if (blockerCount && !reuseBlockers) localBlocker[id.xy] = 0u;
+    if (blockerCount && !reuseBlockers)
+    {
+        shadowBlockers[uint2(id.x * 2u, id.y)] = 0u;
+        shadowBlockers[uint2(id.x * 2u + 1u, id.y)] = 0u;
+    }
 #ifndef DEFERRED_DIFFUSE
     if (giMode) giReservoirs[id.xy * uint2(4,2) + uint2(3,0)] = 0u;
 #endif
@@ -5309,7 +5337,7 @@ bool WriteLightingSample(uint3 id)
             direction = normalize(direction + LightDisk(direction, shadowState) * (0.00465 + 0.005 * gridOrigin.z));
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
         if (!blocked && dot(n, direction) > 0.0)
-            blocked = TraceShadowCaster(origin, direction, min(120.0, maxRayDistance), building);
+            blocked = SunShadowSegment(id.xy, origin, direction, min(120.0, maxRayDistance), building);
         if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
         else if (budgetPressure < 0.75)

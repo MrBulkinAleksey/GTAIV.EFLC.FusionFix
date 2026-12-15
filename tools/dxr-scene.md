@@ -182,7 +182,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 1 | Empty glass and emitter segment rejection | Empty segments and trace time |
 | 2 | Compact glass and emitter TLAS | Subset counts, TLAS build and trace time |
 | 4 | Separate diffuse hit pass | Surface time including traversal, with diffuse GI and reservoirs active |
-| 8 | Primary local light and storefront blocker reuse | Verified blockers, local shadow queries and surface time |
+| 8 | Sun, primary local light and storefront blocker reuse | Compare DXR sun segments, verified opaque blockers, traversals and surface time in daylight with local lights off to isolate sun reuse |
 | 16 | Overlapping scene scans, sparse metadata spans and full-packet TLAS reuse | Scene CPU, allocator wait, upload KiB and TLAS counts |
 | 32 | Deferred material queues within 8×8 reflection tiles | Sorted hits, trace time and p95 on wet roads and traffic |
 | 64 | Separate shadow TLAS | Shadow instance count, TLAS build and surface time |
