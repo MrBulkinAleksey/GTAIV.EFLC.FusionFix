@@ -151,6 +151,7 @@ cbuffer Constants : register(b0)
     float4 environmentOrigin; // w = age + 1, zero for full DXR
     float4 environmentBasis;
     float fogLightDensity; // extra direct scattering per metre, independent of extinction
+    float fogUniformTransmission;
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -2856,7 +2857,7 @@ float FogCloudTexel(uint2 xy)
 
 float FogSunTransmission(float3 p)
 {
-    if (fogCloudInvStep.x <= 0.0) return 1.0;
+    if (fogCloudInvStep.x <= 0.0) return fogCloudInvStep.x < 0.0 ? fogUniformTransmission : 1.0;
     float3 d = p - EyePosition();
     float2 xy = clamp(3.5 + (d.xy - d.z * fogCloudSlope) * fogCloudInvStep,0.0,7.0);
     uint2 a = uint2(xy), b = min(a + 1u,7u);
@@ -3096,6 +3097,7 @@ float4 ReflectedAir(RayDesc ray, float reach)
     float span = min(reach, 96.0);
     uint steps = budgetPressure < 0.35 && span > 18.0 ? 2u : 1u;
     float ds = span / float(steps);
+    float3 sunlight = sunIntensity > 0.0 ? sunColor * (sunIntensity * FogSunPhase(dot(ray.Direction,sunDirection))) : 0.0;
     [loop]
     for (uint j = 0; j < steps; ++j)
     {
@@ -3109,11 +3111,10 @@ float4 ReflectedAir(RayDesc ray, float reach)
         if (cached) CountEvent(47);
         if (sunIntensity > 0.0)
         {
-            float phase = FogSunPhase(dot(ray.Direction,sunDirection));
             float visibility = cached ? incident.a : 0.5;
             if (!cached && budgetPressure < 0.6 && opacity > 0.015)
                 visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
-            sun = sunColor * (sunIntensity * phase * visibility * FogSunTransmission(p));
+            if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p));
         }
         if (cached) lamp = incident.rgb;
         else if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)

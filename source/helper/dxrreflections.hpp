@@ -99,7 +99,7 @@ namespace DxrReflections
         uint32_t windowMasks[256]; // 16 window bits, 8 emergency word bits, 8 fog height bits
         uint32_t previousToCurrent[Protocol::MaxLights / 2];
         float environment[8];
-        float fogLightDensity, padding[3];
+        float fogLightDensity, fogUniformTransmission, padding[2];
     };
     static_assert(offsetof(Constants, lights) == 352);
     static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32 + 16);
@@ -879,7 +879,19 @@ namespace DxrReflections
                 fog.instances = scene.PlacedInstances();
                 fog.enabled = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
                 fog.cache = lighting && (cb.flags & F::Fog) && !frame->LegacyFog && fogCells;
-                if (fog.cache) fog.cloud = frame->FogCloud;
+                if (fog.cache)
+                {
+                    fog.cloud = frame->FogCloud;
+                    // A clear or uniformly overcast deck needs no per-sample
+                    // projection or bilinear lookup on either queue.
+                    const auto& shade = fog.cloud.Shade;
+                    if (fog.cloud.InvStep[0] > 0.f && std::all_of(shade + 1, shade + 64,
+                        [&](uint8_t v) { return v == shade[0]; }))
+                    {
+                        cb.fogUniformTransmission = 1.f - float(shade[0]) / 255.f;
+                        fog.cloud.InvStep[0] = -1.f;
+                    }
+                }
                 if (fog.cache && (cb.flags & F::HistoryValid) && lastFogSlices > 0.f)
                 {
                     std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
