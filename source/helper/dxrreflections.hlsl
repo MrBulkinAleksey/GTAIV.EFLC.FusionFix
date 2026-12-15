@@ -5579,46 +5579,104 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     return chosen.radiance * normalization;
 }
 
-RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
+RayDesc DiffuseSegment(float3 origin, float3 direction)
 {
     RayDesc ray;
     ray.Origin = origin;
-    uint key = cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
-    ray.Direction = DiffuseDirection(n, DiffuseSample(key));
+    ray.Direction = direction;
     ray.TMin = 0.035;
     ray.TMax = (flags & (FlagDiffuseGI | FlagEmissive)) ? 16.0 : 1.8;
     return ray;
 }
 
+RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
+{
+    uint key = cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
+    return DiffuseSegment(origin, DiffuseDirection(n, DiffuseSample(key)));
+}
+
 // Before reservoir generation its destination is free. Eight full-precision
 // words per cell keep the traversal state out of the lighting shader.
 // Previous reservoirs are separate and stay readable throughout both passes.
-[numthreads(8, 8, 1)]
-void TraceDiffuseHits(uint3 id : SV_DispatchThreadID)
+bool GatherDiffuseRay(uint2 cell, out RayDesc ray)
 {
-    if (any(id.xy * 2u >= renderSize)) return;
-    uint2 at = id.xy * uint2(4,2);
-    giReservoirs[at+uint2(3,0)] = 0u;
-    uint2 pixel = LightingPixel(id.xy);
-    if (waterFlags && waterGuide[pixel].z > 0.0) return;
+    ray = (RayDesc)0;
+    if (any(cell * 2u >= renderSize)) return false;
+    uint2 pixel = LightingPixel(cell);
+    if (waterFlags && waterGuide[pixel].z > 0.0) return false;
     bool valid;
     float3 relative = RelativeWorldAt(int2(pixel),valid);
     float dist = length(relative);
-    if (!valid || dist >= 100.0 - 40.0 * budgetPressure) return;
+    if (!valid || dist >= 100.0 - 40.0 * budgetPressure) return false;
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(n,relative) > 0.0) n = -n;
     float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
-    RayDesc ray = DiffuseRay(id.xy,origin,n);
+    ray = DiffuseRay(cell,origin,n);
+    return true;
+}
+
+// Pack live rays at the front of the tile in direction octants. Keep
+// full precision and the original cell so ShadeDiffuseHit reconstructs
+// exactly the same sample, including on partial tiles.
+groupshared uint diffuseBins[8];
+groupshared float3 diffuseOrigins[64];
+groupshared float3 diffuseDirections[64];
+groupshared uint diffuseOwners[64];
+
+[numthreads(8, 8, 1)]
+void TraceDiffuseHits(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    uint2 cell = id.xy;
+    RayDesc ray;
+    bool live = GatherDiffuseRay(cell, ray);
+    // Each inactive receiver owns its empty tag. Active tags are written
+    // only by the tracing lane, so redistribution needs no device barrier.
+    if (!live && all(cell * 2u < renderSize))
+        giReservoirs[cell * uint2(4,2) + uint2(3,0)] = 0u;
+    if (!(disabledOptimizations & 32u))
+    {
+        if (lane < 8u) diffuseBins[lane] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        uint bin = (ray.Direction.x < 0.0 ? 1u : 0u) | (ray.Direction.y < 0.0 ? 2u : 0u) |
+            (ray.Direction.z < 0.0 ? 4u : 0u);
+        uint rank = 0u;
+        if (live) InterlockedAdd(diffuseBins[bin], 1u, rank);
+        GroupMemoryBarrierWithGroupSync();
+        uint count = 0u;
+        [unroll] for (uint i = 0u; i < 8u; ++i)
+        {
+            uint size = diffuseBins[i];
+            if (i < bin) rank += size;
+            count += size;
+        }
+        if (live)
+        {
+            diffuseOrigins[rank] = ray.Origin;
+            diffuseDirections[rank] = ray.Direction;
+            diffuseOwners[rank] = lane;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane >= count) return;
+        uint owner = diffuseOwners[lane];
+        cell = (id.xy & ~7u) + uint2(owner & 7u, owner >> 3u);
+        ray = DiffuseSegment(diffuseOrigins[lane], diffuseDirections[lane]);
+    }
+    else if (!live) return;
+    uint2 at = cell * uint2(4,2);
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene,RAY_FLAG_NONE,WorldMask,ray);
     while (q.Proceed())
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection()))
             q.CommitNonOpaqueTriangleHit();
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+        giReservoirs[at+uint2(3,0)] = 0u;
+        return;
+    }
     float t = q.CommittedRayT();
     float2 bary = q.CommittedTriangleBarycentrics();
-    float3 local = mul(q.CommittedWorldToObject3x4(),float4(origin+ray.Direction*t,1));
+    float3 local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
     giReservoirs[at] = asuint(t);
     giReservoirs[at+uint2(1,0)] = asuint(bary.x);
     giReservoirs[at+uint2(2,0)] = asuint(bary.y);

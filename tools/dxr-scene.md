@@ -192,7 +192,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 4 | Separate diffuse hit pass | Surface time including traversal, with diffuse GI and reservoirs active |
 | 8 | Sun, primary local light and storefront blocker reuse | Compare DXR sun segments, verified opaque blockers, traversals and surface time in daylight with local lights off to isolate sun reuse |
 | 16 | Overlapping scene scans, sparse metadata spans and full-packet TLAS reuse | Scene CPU, allocator wait, upload KiB and TLAS counts |
-| 32 | Deferred material queues within 8×8 reflection tiles | Sorted hits, trace time and p95 on wet roads and traffic |
+| 32 | Reflection material queues and diffuse ray octant sorting within 8×8 tiles | Compare surface time with diffuse GI and reservoirs active, bit 4 clear and reflections off to isolate diffuse sorting. Compare trace time on wet roads for reflections. |
 | 64 | Separate shadow TLAS | Shadow instance count, TLAS build and surface time |
 | 128 | GPU descriptor gathering, including the shadow TLAS | GPU gather, scene CPU, upload KiB and build time |
 | 256 | Second strongest local lamp blocker reuse | Verified blockers with bit 8 clear, especially at night |
