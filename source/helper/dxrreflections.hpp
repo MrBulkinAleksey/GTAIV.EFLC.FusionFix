@@ -2128,7 +2128,7 @@ namespace DxrReflections
                 try
                 {
                     const UINT waterTiles = ((w + 15) / 16) * ((h + 15) / 16);
-                    workList = MakeBuffer(4 * (HeaderWords + 2 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
+                    workList = MakeBuffer(4 * (HeaderWords + 4 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
                     dispatchArgs = MakeBuffer(2 * sizeof(D3D12_DISPATCH_ARGUMENTS));
                 }
                 catch (const std::exception&)

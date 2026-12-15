@@ -3415,12 +3415,54 @@ uint AgeAddress(uint2 tile)
 }
 
 groupshared uint occupied;
+groupshared float ssrTile[36];
+groupshared uint ssrBits[2];
+
+uint SsrAddress(uint2 tile)
+{
+    uint2 grid = (renderSize + 7u) / 8u;
+    return WORK_LIST_HEADER + 2u * (grid.x * grid.y + tile.y * grid.x + tile.x);
+}
+
+bool SharedSsrSkip(uint2 p)
+{
+    // One 4x4 half-resolution tile with a one-texel guard band.
+    uint2 q = (p & 7u) >> 1u;
+    int k = 7 + int(q.x + 6u*q.y);
+    float center = ssrTile[k];
+    if (center < 0.85) return false;
+    float rim = min(min(ssrTile[k-1],ssrTile[k+1]),min(ssrTile[k-6],ssrTile[k+6]));
+    if (rim >= 0.85) return true;
+    // Keep the conservative footprint for car paint and silhouette edges.
+    // The four samples contributing to this pixel must all be above the
+    // zero-DXR threshold in SSR.fx, including the diagonal.
+    if (center < 0.97 || rim < 0.65 || !(flags & FlagHistoryValid)) return false;
+    int dx = (p.x & 1u) ? 1 : -1;
+    int dy = (p.y & 1u) ? 6 : -6;
+    if (min(ssrTile[k+dx+dy],min(ssrTile[k+dx],ssrTile[k+dy])) < 0.92) return false;
+    if ((uint(materialId[p]*255.0+0.5) & 7u) == 2u || reflectionGuide[p].w < 0.0) return false;
+    CountEvent(55);
+    return true;
+}
 
 [numthreads(8, 8, 1)]
 void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     // Keep the frame stamp tile even with zero receivers.
     if (lane == 0) occupied = all(group.xy == 0u) ? 1u : 0u;
+    bool sharedMask = (flags & FlagHasSsrMask) && !(qualityFlags & 256u);
+    if (sharedMask)
+    {
+        if (lane < 2u) ssrBits[lane] = 0u;
+        if (lane < 36u)
+        {
+            uint w,h;
+            ssrTrace.GetDimensions(w,h);
+            int2 hi = int2(min(uint2(w,h),max(renderSize/2u,1u)))-1;
+            int2 tap = int2(group.xy*4u + uint2(lane%6u,lane/6u))-1;
+            ssrTile[lane] = all(hi >= 0) ? ssrTrace[clamp(tap,0,hi)].a : 0.0;
+        }
+    }
     GroupMemoryBarrierWithGroupSync();
     const uint2 p = id.xy;
     const bool inside = all(p < renderSize);
@@ -3437,8 +3479,15 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
             (s.g > glossCutoff || (wetness > 0.0 && s.g > 0.20)))
         {
             CountEvent(9);
-            if (!IsSsrSkipped(p)) InterlockedOr(occupied, 1u);
-            else CountEvent(1);
+            bool skip = false;
+            if (sharedMask) skip = SharedSsrSkip(p);
+            else skip = IsSsrSkipped(p);
+            if (!skip) InterlockedOr(occupied, 1u);
+            else
+            {
+                if (sharedMask) InterlockedOr(ssrBits[lane >> 5u],1u << (lane & 31u));
+                CountEvent(1);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -3451,6 +3500,7 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
     }
     if (occupied & 1u)
     {
+        if (sharedMask && lane < 2u) workList[SsrAddress(group.xy)+lane] = ssrBits[lane];
         if (lane == 0)
         {
             uint offset;
@@ -3651,7 +3701,13 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     if (any(id.xy >= renderSize)) return;
     reflectionMotion[id.xy] = 0.0;
     if (passOptions.x) mirrorLayer[id.xy] = 0;
-    const bool ssr = IsSsrSkipped(id.xy);
+    bool ssr = false;
+    if ((flags & FlagTiles) && (flags & FlagHasSsrMask) && !(qualityFlags & 256u))
+    {
+        uint lane = (id.y & 7u)*8u + (id.x & 7u);
+        ssr = (workList[SsrAddress(id.xy >> 3u)+(lane >> 5u)] & (1u << (lane & 31u))) != 0u;
+    }
+    else ssr = IsSsrSkipped(id.xy);
     if ((flags & FlagProfile) && !(flags & FlagTiles))
     {
         const float z = depthTex[id.xy];
@@ -6485,7 +6541,7 @@ float ShoreFoam(float3 relativePos, float2 slope, float dist, out float2 breaker
 uint WaterTileBase()
 {
     const uint2 grid = (renderSize + 7u) / 8u;
-    return WORK_LIST_HEADER + 2u * grid.x * grid.y;
+    return WORK_LIST_HEADER + 4u * grid.x * grid.y;
 }
 
 bool WaterSample(float4 g)
