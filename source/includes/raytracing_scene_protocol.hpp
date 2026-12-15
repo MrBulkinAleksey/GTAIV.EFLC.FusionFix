@@ -333,7 +333,8 @@ namespace RayTracingSceneProtocol
         float Ambient[3], SpecularScale;
         float Hemisphere[3], SunGGX;
         float Gain, Fresnel, StretchSquared, Peak;
-        float DiffuseScale, DiffuseBias, Valid, Padding;
+        float DiffuseScale, DiffuseBias, Valid;
+        uint32_t DisabledQuality; // previously padding, zero enables all extensions
     };
     static_assert(sizeof(PaintLighting) == 64);
 

@@ -224,7 +224,7 @@ namespace
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
     std::atomic<bool> profileRays{ false };
-    std::atomic<uint32_t> disabledOptimizations{ 0 };
+    std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 };
     std::atomic<bool> legacyFog{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
@@ -5723,6 +5723,7 @@ namespace
         }
         out.Fx.Debug = currentFrame.Fx.Debug;
         out.Fx.Paint = currentFrame.Fx.Paint;
+        out.Fx.Paint.DisabledQuality = disabledQuality.load(std::memory_order_relaxed);
         out.Fx.DisabledOptimizations = disabledOptimizations.load(std::memory_order_relaxed);
         out.LegacyFog = legacyFog.load(std::memory_order_relaxed);
         {
@@ -6363,6 +6364,7 @@ namespace
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
                     debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
+                    disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     legacyFog = reader.ReadInteger("DEBUG", "RayTracingLegacyFog", 0) != 0;

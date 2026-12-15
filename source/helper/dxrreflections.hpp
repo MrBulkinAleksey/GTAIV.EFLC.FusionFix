@@ -99,7 +99,8 @@ namespace DxrReflections
         uint32_t windowMasks[256]; // 16 window bits, 8 emergency word bits, 8 fog height bits
         uint32_t previousToCurrent[Protocol::MaxLights / 2];
         float environment[8];
-        float fogLightDensity, fogUniformTransmission, padding[2];
+        float fogLightDensity, fogUniformTransmission;
+        uint32_t probeHistory, qualityFlags;
     };
     static_assert(offsetof(Constants, lights) == 352);
     static_assert(sizeof(Constants) == 352 + Protocol::MaxLights * 64 + 16 + 8192 + 9216 + 16 + 1024 + 16 + 256 + 2048 + 16 + 2048 + 512 * 32 + 32 + sizeof(Protocol::TickerData) + sizeof(Constants::windows) + sizeof(Constants::windowMasks) + sizeof(Constants::previousToCurrent) + 32 + 16);
@@ -653,6 +654,7 @@ namespace DxrReflections
                         return;
                     }
                     if (!probes) probes = CreateUavTexture(16 * 7, 16 * 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    if (!nextProbes) nextProbes = CreateUavTexture(16 * 7, 16 * 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
                 });
                 prepare(F::Fog, [&]
                 {
@@ -753,7 +755,9 @@ namespace DxrReflections
                 lastPressure = cb.budgetPressure > 0;
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
-                cb.cacheEpoch = quantize(cb.sunIntensity) ^ (quantize(cb.ambientScale) << 16);
+                cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
+                if (cb.qualityFlags != lastQualityFlags) cb.flags &= ~F::HistoryValid;
+                cb.cacheEpoch = cb.qualityFlags * 0x9e3779b9u ^ quantize(cb.sunIntensity) ^ (quantize(cb.ambientScale) << 16);
                 for (int i = 0; i < 3; ++i)
                     cb.cacheEpoch = cb.cacheEpoch * 16777619u + quantize(cb.sunDirection[i]) +
                         257u * quantize(cb.sunColor[i]) + 65537u * quantize(cb.ambientColor[i]);
@@ -976,6 +980,7 @@ namespace DxrReflections
                 const bool trackLights = useReservoirs || fog.cache;
                 if (!trackLights || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
+                cb.probeHistory = probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
                 {
@@ -1231,7 +1236,7 @@ namespace DxrReflections
                     {
                         cmd->SetPipelineState(psoProbes.Get());
                         cmd->Dispatch(2, 2, 8);
-                        UavBarrier(cmd, probes.Get());
+                        UavBarrier(cmd, nextProbes.Get());
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 6);
@@ -1362,6 +1367,8 @@ namespace DxrReflections
                     log("DXR active paths: sorted hits %u, shared light grid %u, async fog %u",
                         paths & 1u, (paths >> 1u) & 1u, paths >> 2u);
                 }
+                probeReady = lighting && (cb.flags & F::Probes);
+                if (probeReady) probes.Swap(nextProbes);
                 if (fog.cache) fogCells.Swap(oldFogCells);
                 lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
                 previousGlass = traceGlass;
@@ -1374,6 +1381,7 @@ namespace DxrReflections
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
                 lastLightingEpoch = cb.cacheEpoch;
+                lastQualityFlags = cb.qualityFlags;
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 if (lighting && surfaceLighting && (cb.flags & F::LocalShadows))
@@ -1394,7 +1402,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1024;
         static constexpr UINT SrvCount = 21;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 34;
+        static constexpr UINT UavCount = 35;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount;
         static constexpr UINT TimestampsPerFrame = 12;
@@ -1590,7 +1598,8 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
         bool giFailed = false, lastGi = false;
-        ComPtr<ID3D12Resource> probes, froxels, reservoirs, previousReservoirs;
+        ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
+        bool probeReady = false;
         ComPtr<ID3D12Resource> fogCells, oldFogCells;
         bool fogCacheFailed = false;
         float lastFogSlices = 0.f;
@@ -1613,7 +1622,7 @@ namespace DxrReflections
         bool initialized = false;
         bool failed = false;
         bool hasHistory = false;
-        uint32_t lastFrame = 0, lastSampling = 0, lastLightingEpoch = 0;
+        uint32_t lastFrame = 0, lastSampling = 0, lastLightingEpoch = 0, lastQualityFlags = 0;
         bool lastEnvironment = false, reportedEnvironment = false;
         bool cacheCleared = false;
         bool glassFailed = false, lightingFailed = false;
@@ -2030,6 +2039,8 @@ namespace DxrReflections
             fastLighting.Reset();
             oldFastLighting.Reset();
             probes.Reset();
+            nextProbes.Reset();
+            probeReady = false;
             froxels.Reset();
             fogCells.Reset();
             oldFogCells.Reset();
@@ -2213,6 +2224,7 @@ namespace DxrReflections
             makeTexUav(UavBase + 14, lightingSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 15, previousSurface.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 16, probes.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 34, nextProbes.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             D3D12_UNORDERED_ACCESS_VIEW_DESC fogWrite{};
             fogWrite.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             fogWrite.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;

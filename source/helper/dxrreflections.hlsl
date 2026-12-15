@@ -152,6 +152,7 @@ cbuffer Constants : register(b0)
     float4 environmentBasis;
     float fogLightDensity; // extra direct scattering per metre, independent of extinction
     float fogUniformTransmission;
+    uint probeHistory, qualityFlags; // RayTracingQualityDisable mask
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -2211,6 +2212,41 @@ float PaintSunHighlight(float3 n, float3 view, float roughness, float specular)
     return scale * paintSunGGX * min(paintLobe.w, distribution * visibility * nl * fresnel * paintLobe.x);
 }
 
+RWTexture2D<float4> probeAtlas : register(u16);
+RWTexture2D<float4> nextProbeAtlas : register(u34);
+
+// A world-locked toroidal grid. Each probe owns six diffuse lobes and a cell tag.
+// One cosine-weighted observation per lobe per update, depth in the alpha channel.
+static const float ProbeStep = 4.0;
+int3 ProbeBase() { return int3(floor(EyePosition() / ProbeStep)) - int3(8,8,4); }
+uint2 ProbeAddress(int3 cell)
+{
+    const uint3 p = uint3(cell) & uint3(15,15,7);
+    return uint2(p.x * 7u, p.y + p.z * 16u);
+}
+
+// Read the last completed world grid. Never sample the atlas being updated.
+// The tag rejects wrapped cells and the stored distance rejects walls.
+float3 CachedBounce(float3 pos, float3 n)
+{
+    if (!probeHistory || (qualityFlags & 1u)) return 0.0;
+    int3 cell = int3(round((pos + n * 0.35) / ProbeStep));
+    uint2 base = ProbeAddress(cell);
+    if (any(probeAtlas[base].xyz != float3(cell))) return 0.0;
+    float3 delta = float3(cell) * ProbeStep - pos;
+    float d = max(length(delta),0.01);
+    float3 a = abs(delta);
+    uint face = a.x > max(a.y,a.z) ? (delta.x > 0 ? 2u : 1u) :
+        (a.y > a.z ? (delta.y > 0 ? 4u : 3u) : (delta.z > 0 ? 6u : 5u));
+    float reach = probeAtlas[base + uint2(face,0)].w;
+    float visibility = saturate(reach - d + 0.5) * saturate(0.65 + dot(n,delta) / d);
+    if (visibility <= 0.0) return 0.0;
+    float3 w = n*n;
+    return visibility * (w.x * probeAtlas[base + uint2(n.x < 0 ? 2 : 1,0)].rgb +
+        w.y * probeAtlas[base + uint2(n.y < 0 ? 4 : 3,0)].rgb +
+        w.z * probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)].rgb);
+}
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false)
 {
     const float3 normal = hit.worldNormal;
@@ -2229,6 +2265,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         paintLight = albedo * max(0.0, paintAmbient + hemiDown * paintHemisphere);
         diffuse = 0.0;
     }
+
+    // Feed a bounded diffuse fraction back into the next generation.
+    // The local albedo transfers hue. Metallic and specular energy stay out.
+    if (probeHistory && hit.t < 36.0)
+        diffuse += 0.22 * saturate(albedo) * CachedBounce(worldPos,normal);
 
     // Sun / moon directional light matching deferred_lighting (albedo * c18.xyz * c18.w * nl, no / PI)
     if (sunIntensity > 0.0)
@@ -5006,22 +5047,11 @@ float2 DiffuseSample(uint key)
 
 
 static const uint FlagReservoirs = 1u << 30;
-RWTexture2D<float4> probeAtlas : register(u16);
 RWTexture3D<float4> fogOutput : register(u17);
 Texture3D<float4> fogVolume : register(t20);
 SamplerState fogSampler : register(s0);
 RWTexture2D<uint> reservoirs : register(u18);
 RWTexture2D<uint> oldReservoirs : register(u19);
-
-// A world-locked toroidal grid. Each probe owns six diffuse lobes and a cell tag.
-// One cosine-weighted observation per lobe per update, depth in the alpha channel.
-static const float ProbeStep = 4.0;
-int3 ProbeBase() { return int3(floor(EyePosition() / ProbeStep)) - int3(8,8,4); }
-uint2 ProbeAddress(int3 cell)
-{
-    const uint3 p = uint3(cell) & uint3(15,15,7);
-    return uint2(p.x * 7u, p.y + p.z * 16u);
-}
 
 // Compact the existing update set before tracing. With 75% history reuse,
 // six serial traces per surviving lane would leave most lanes idle.
@@ -5036,10 +5066,15 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const int3 tag = ProbeBase() + int3(id);
     const uint2 address = ProbeAddress(tag);
     bool valid = false;
-    if (flags & FlagHistoryValid)
+    if (probeHistory)
         valid = all(probeAtlas[address].xyz == float3(tag));
+    nextProbeAtlas[address] = float4(float3(tag), 1.0);
     uint state = Hash(1u + address.x + address.y * 112u + frame * 0x9e3779b9u);
-    if (!valid || Random(state) >= 0.75 * budgetPressure)
+    // Give near-field probes more updates at the same expected budget.
+    // The central 8x8x4 cells are exactly one eighth of the grid.
+    bool nearEye = all(id.xy >= 4u) && all(id.xy < 12u) && id.z >= 2u && id.z < 6u;
+    float skipRate = (flags & FlagAdaptive) ? (nearEye ? 0.40 : 0.80) : 0.75;
+    if (!valid || Random(state) >= skipRate * budgetPressure)
     {
         // Reserve one contiguous run per active wave, including partial waves.
         const uint lanes = WaveActiveCountBits(true);
@@ -5047,7 +5082,11 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (WaveIsFirstLane()) InterlockedAdd(probeCount, lanes, start);
         const uint slot = WaveReadLaneFirst(start) + WavePrefixCountBits(true);
         probeJobs[slot] = lane | (valid ? 64u : 0u);
-        probeAtlas[address] = float4(float3(tag), 1.0);
+    }
+    else
+    {
+        [unroll] for (uint j = 1u; j <= 6u; ++j)
+            nextProbeAtlas[address + uint2(j,0)] = probeAtlas[address + uint2(j,0)];
     }
     GroupMemoryBarrierWithGroupSync();
     // Trace neighbouring cells in the same hemisphere together. The
@@ -5084,12 +5123,13 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             const float4 old = probeAtlas[at];
             value = lerp(old, value, abs(old.w - d) > 4.0 ? 0.16 : 0.08);
         }
-        probeAtlas[at] = value;
+        nextProbeAtlas[at] = value;
     }
 }
 
 float3 ProbeLight(float3 position, float3 normal)
 {
+    if (!probeHistory) return 0.0;
     const float3 coord = (position + normal * 0.15) / ProbeStep;
     const int3 low = int3(floor(coord));
     const float3 fraction = frac(coord);
@@ -5115,6 +5155,7 @@ float3 ProbeLight(float3 position, float3 normal)
         // Reject only exact zero weights before fetching the directional lobes.
         const float facing = tri.x * tri.y * tri.z * saturate(0.35 + dot(dir,normal));
         [branch] if (facing == 0.0) continue;
+        if (any(probeAtlas[base].xyz != float3(cell))) continue;
         const float reach = probeAtlas[base + uint2(face,0)].w;
         const float w = facing * saturate(reach - dist + 0.5);
         [branch] if (w == 0.0) continue;
@@ -5161,6 +5202,8 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             bool hasHistory;
             lamp = SampleFogLights(p,seed,lampHint,meta,history,hasHistory);
             lamp += FogSign(p);
+            if (probeHistory && endDistance < 32.0)
+                lamp += 0.08 * (1.0 - smoothstep(20.0,32.0,endDistance)) * CachedBounce(p,-dir);
             // A sign can light a cell without an ordinary lamp reservoir.
             // Empty cells and flash-only cells never consume history.
             if (meta.x == 0u && any(lamp > 0.0))
