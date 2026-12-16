@@ -325,7 +325,7 @@ namespace DxrNrd
             relax.historyFixFrameNum = 3;
             relax.diffusePrepassBlurRadius = 28.0f;
             relax.specularPrepassBlurRadius = 24.0f;
-            relax.atrousIterationNum = 5;
+            relax.atrousIterationNum = 3;
             relax.diffusePhiLuminance = 2.0f;
             relax.specularPhiLuminance = 0.75f;
             relax.depthThreshold = 0.005f;

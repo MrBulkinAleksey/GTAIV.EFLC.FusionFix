@@ -824,7 +824,7 @@ void RenderClouds(uint3 tid : SV_DispatchThreadID)
     uint2 centerP = min(baseP + uint2(1u, 1u), renderSize - 1u);
     RayDesc ray = CameraSegment(centerP);
     float jitterPx = frac(SkyHash(float2(hp)) + float(frame & 63u) * 0.61803398875);
-    float3 fresh = EvaluateSkyAndClouds(ray.Direction, jitterPx, 48u);
+    float3 fresh = EvaluateSkyAndClouds(ray.Direction, jitterPx, 24u);
     float3 outCol = fresh;
     if (giMode & 4u)
     {
@@ -1283,24 +1283,27 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
             light = ResampleGi(p>>1u,p,camera.Direction*firstHit.t,ray.Origin,n,ray,h,light,seed,fraction);
             if (fraction > 0.0) RasterCount(12u);
         }
-        float4 air = ReflectedAir(ray,reach);
         if (fastDiffuse)
         {
-            sum += throughput*(light*air.a+air.rgb);
+            // Analytic 1-step exponential fog for diffuse bounce (avoids full fogCells march + shadows).
+            float ext = exp(-min(reach, 96.0) * (0.0025 + wetness * 0.004));
+            float3 airRgb = ambientColor * ambientScale * ((1.0 - ext) * 0.45);
+            sum += throughput*(light*ext+airRgb);
             if (!found || h.ticker) break;
             // Early worldBounce exit on 2+ bounce distant diffuse hits (already has temporal multi-bounce).
             if (k >= 1u && h.t > 12.0) break;
-            throughput *= air.a;
+            throughput *= ext;
         }
         else
         {
+            float4 air = ReflectedAir(ray,reach);
             float distanceHit;
             uint animated;
             float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner);
-            float3 through = PaneTransmission(ray,reach,8u | StorefrontMask);
+            float3 through = (h.roughness > 0.35 && reach > 20.0) ? 1.0 : PaneTransmission(ray,reach,8u | StorefrontMask);
             float3 emitted = 0.0;
             if (distanceHit >= 0.0)
-                emitted = emission.rgb * PaneTransmission(ray,distanceHit,8u | StorefrontMask);
+                emitted = emission.rgb * ((h.roughness > 0.35 && distanceHit > 20.0) ? 1.0 : PaneTransmission(ray,distanceHit,8u | StorefrontMask));
             sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
             if (!found || h.ticker) break;
             throughput *= through*emission.a*air.a;
@@ -2743,7 +2746,9 @@ void ResolveNrd(uint3 tid : SV_DispatchThreadID)
     if (any(p >= renderSize)) return;
     RasterSurface s = rasterSurfaces[p.y * renderSize.x + p.x];
     float4 diffSig = CurrentSignal(p);
-    if ((s.material.y & (1u << 31)) || !(diffSig.w > 0.0)) return;
+    bool isSky = (s.material.y & (1u << 31)) || !(diffSig.w > 0.0);
+    if (WaveActiveAllTrue(isSky)) return;
+    if (isSky) return;
     float2 rm = UnpackHalf2(s.material.x);
     float3 base = float3(UnpackHalf2(s.geometry.z), UnpackHalf2(s.geometry.w).x);
     bool splitSpec = (giMode & 32768u) != 0u;

@@ -256,6 +256,7 @@ namespace DxrReflections
             raster.lastMode = 0;
             hasHistory = false;
             gridReady = false;
+            lastLightGridHash = 0;
             previousGlass = false;
         }
 
@@ -314,6 +315,7 @@ namespace DxrReflections
             psoBuildGrid.Reset();
             lightGrid.Reset();
             gridReady = false;
+            lastLightGridHash = 0;
             psoWater.Reset();
             classifyWater.Reset();
             waterTilesFailed = waterDetected = false;
@@ -1258,6 +1260,8 @@ namespace DxrReflections
                 const bool sunGrid = surfaceLighting && blockers && (cb.flags & F::SunShadows) && cb.sunIntensity > 0 &&
                     !(cb.qualityFlags & 4194304u) && !(disabled & Protocol::PerfDisable::Blockers);
                 const bool rasterLights = sceneView && rasterView && frame->Fx.Debug >= 21u;
+                bool skipLightGridDispatch = false;
+                uint64_t curLightGridHash = 0;
                 if (!gridFailed && (!sceneView || rasterLights) &&
                     (sunGrid || (cb.lightCount >= 8 && (rasterLights || reflections || (cb.flags & F::DiffuseGI)))) &&
                     !(disabled & Protocol::PerfDisable::LightGrid))
@@ -1273,7 +1277,27 @@ namespace DxrReflections
                                 !(disabled & Protocol::PerfDisable::Blockers) &&
                                 gridAnchor[0] == cb.gridOrigin[0] && gridAnchor[1] == cb.gridOrigin[1] &&
                                 std::abs(gridAnchor[2] - cb.eyePosition[2]) < 4.f;
-                            if (scene.PlacedInstances()) changes.gridState = retain ? 2u : 1u;
+                            if (scene.PlacedInstances())
+                            {
+                                changes.gridState = retain ? 2u : 1u;
+                                curLightGridHash = 14695981039346656037ull ^ cb.lightCount;
+                                for (uint32_t li = 0; li < cb.lightCount; ++li)
+                                {
+                                    const auto& l = cb.lights[li];
+                                    const uint32_t words[6] = {
+                                        std::bit_cast<uint32_t>(l.Position[0]),
+                                        std::bit_cast<uint32_t>(l.Position[1]),
+                                        std::bit_cast<uint32_t>(l.Position[2]),
+                                        std::bit_cast<uint32_t>(l.InverseRadius),
+                                        l.Flags,
+                                        std::bit_cast<uint32_t>(l.OuterCos)
+                                    };
+                                    for (uint32_t w : words)
+                                        curLightGridHash = (curLightGridHash ^ w) * 1099511628211ull;
+                                }
+                                if (retain && lastLightGridHash != 0 && curLightGridHash == lastLightGridHash)
+                                    skipLightGridDispatch = true;
+                            }
                         }
                     }
                     catch (const std::exception& ex)
@@ -1356,7 +1380,7 @@ namespace DxrReflections
                 };
                 auto dispatchGrid = [&]
                 {
-                    if (!changes.gridState) return;
+                    if (!changes.gridState || skipLightGridDispatch) return;
                     UavBarrier(cmd, lightGrid.Get());
                     cmd->SetPipelineState(psoBuildGrid.Get());
                     cmd->Dispatch(4, 4, (disabled & Protocol::PerfDisable::SparseLights) ? 64 : 8);
@@ -1419,10 +1443,11 @@ namespace DxrReflections
                         // Only runs asynchronously once cloudVolumeBuilt is true and skyCloudLutTex
                         // is already in UNORDERED_ACCESS from the end of the previous frame.
                         const bool asyncCloudLut = (cb.giMode & 2097152u) && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
-                        const bool wantAsyncRaster = (cb.flags & F::Fog) || asyncCloudLut || changes.gridState;
+                        const bool needGrid = changes.gridState && !skipLightGridDispatch;
+                        const bool wantAsyncRaster = (cb.flags & F::Fog) || asyncCloudLut || needGrid;
                         const bool overlapped = wantAsyncRaster && startAsync([&](ID3D12GraphicsCommandList* target)
                         {
-                            if (changes.gridState)
+                            if (needGrid)
                             {
                                 UavBarrier(target, lightGrid.Get());
                                 target->SetPipelineState(psoBuildGrid.Get());
@@ -1577,6 +1602,14 @@ namespace DxrReflections
                             cmd->Dispatch(gx,gy,1);
                         }
                         rasterStamp(7);
+                        gridReady = changes.gridState != 0;
+                        if (gridReady)
+                        {
+                            lastLightGridHash = curLightGridHash;
+                            gridAnchor[0] = cb.gridOrigin[0];
+                            gridAnchor[1] = cb.gridOrigin[1];
+                            gridAnchor[2] = cb.eyePosition[2];
+                        }
                         const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode};
                         if (queryHeap)
@@ -1618,6 +1651,7 @@ namespace DxrReflections
                 gridReady = changes.gridState != 0;
                 if (gridReady)
                 {
+                    lastLightGridHash = curLightGridHash;
                     gridAnchor[0] = cb.gridOrigin[0];
                     gridAnchor[1] = cb.gridOrigin[1];
                     gridAnchor[2] = cb.eyePosition[2];
@@ -2058,6 +2092,7 @@ namespace DxrReflections
         ComPtr<ID3D12PipelineState> psoProbes, psoFog, psoBuildGrid;
         ComPtr<ID3D12Resource> lightGrid;
         bool gridReady = false;
+        uint64_t lastLightGridHash = 0;
         float gridAnchor[3]{};
         ComPtr<ID3D12PipelineState> psoWater, classifyWater;
         bool waterProbeReady[FrameSlots]{};

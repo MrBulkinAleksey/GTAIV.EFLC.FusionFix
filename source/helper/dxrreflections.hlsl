@@ -2963,11 +2963,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float areaRadius = (light.flags & LightFlagWindow) ? 0.55 :
             (light.outerCos > 0.0 ? 0.14 : 0.22);
         float3 rad = light.color * bestAtten[rank];
-        const bool shadowTest = primary ? (hit.t < (rank < 2u ? 55.0 : 38.0)) : (rank == 0u && hit.t < 50.0);
+        const bool nrdActive = (giMode & 8388608u) != 0u;
+        const bool shadowTest = primary ? (hit.t < (rank < 2u ? 55.0 : (nrdActive ? 16.0 : 38.0))) : (rank == 0u && hit.t < 50.0);
         if (shadowTest)
         {
             float3 samplePos = light.position;
-            if (primary && dist > areaRadius * 2.0 && ((giMode & 8388608u) || directOnly))
+            if (primary && dist > areaRadius * 2.0 && (nrdActive || directOnly))
             {
                 float3 lAxis = toLight / max(dist, 1e-4);
                 float3 tU = normalize(abs(lAxis.z) < 0.9 ? cross(lAxis, float3(0,0,1)) : cross(lAxis, float3(1,0,0)));
@@ -2981,7 +2982,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             const float sampleDist = length(toSample);
             if (SecondaryShadow(worldPos + normal * 0.05, toSample / max(sampleDist, 1e-4), max(0.0, sampleDist - 0.35),1u,probePass))
                 continue;
-            if (!diffuseBounce && hit.t < 35.0 && (primary ? rank < 2u : budgetPressure < 0.5) && sampleDist > 0.4)
+            if (!diffuseBounce && hit.t < 20.0 && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5) && sampleDist > 0.4)
             {
                 RayDesc segment;
                 segment.Origin = worldPos + normal * 0.05;
