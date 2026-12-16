@@ -2943,28 +2943,44 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (best[rank] == 0xffffffffu || bestScore[rank] <= 0.002) continue;
         const LocalLight light = lights[best[rank]];
         const float3 toLight = light.position - worldPos;
+        const float dist = length(toLight);
+        const float areaRadius = (light.flags & LightFlagWindow) ? 0.55 :
+            (light.outerCos > 0.0 ? 0.14 : 0.22);
         float3 rad = light.color * bestAtten[rank];
         const bool shadowTest = primary ? (hit.t < (rank < 2u ? 55.0 : 38.0)) : (rank == 0u && hit.t < 50.0);
         if (shadowTest)
         {
-            const float dist = length(toLight);
-            if (SecondaryShadow(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35),1u,probePass))
+            float3 samplePos = light.position;
+            if (primary && dist > areaRadius * 2.0 && ((giMode & 8388608u) || directOnly))
+            {
+                float3 lAxis = toLight / max(dist, 1e-4);
+                float3 tU = normalize(abs(lAxis.z) < 0.9 ? cross(lAxis, float3(0,0,1)) : cross(lAxis, float3(1,0,0)));
+                float3 tV = cross(lAxis, tU);
+                float u1 = Random(state);
+                float u2 = Random(state) * 6.2831853;
+                float r = sqrt(u1) * areaRadius;
+                samplePos += (tU * cos(u2) + tV * sin(u2) * ((light.flags & LightFlagWindow) ? 0.55 : 1.0)) * r;
+            }
+            const float3 toSample = samplePos - worldPos;
+            const float sampleDist = length(toSample);
+            if (SecondaryShadow(worldPos + normal * 0.05, toSample / max(sampleDist, 1e-4), max(0.0, sampleDist - 0.35),1u,probePass))
                 continue;
-            if (!diffuseBounce && hit.t < 35.0 && (primary ? rank < 2u : budgetPressure < 0.5) && dist > 0.4)
+            if (!diffuseBounce && hit.t < 35.0 && (primary ? rank < 2u : budgetPressure < 0.5) && sampleDist > 0.4)
             {
                 RayDesc segment;
                 segment.Origin = worldPos + normal * 0.05;
-                segment.Direction = toLight / dist;
+                segment.Direction = toSample / sampleDist;
                 segment.TMin = 0.025;
-                segment.TMax = dist - 0.35;
+                segment.TMax = sampleDist - 0.35;
                 rad *= PaneTransmission(segment,segment.TMax);
             }
         }
         diffuse += albedo * rad;
-        const float3 lDir = normalize(toLight);
+        const float3 lDir = toLight / max(dist, 1e-4);
+        const float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
         if (hit.family & 1u)
             diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
-        highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
+        highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, areaRough) +
             ClearcoatLobe(normal, viewDir, toLight, hit.family) +
             MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
     }

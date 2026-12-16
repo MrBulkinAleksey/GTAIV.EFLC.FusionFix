@@ -319,15 +319,15 @@ namespace DxrNrd
 
             nrd::RelaxSettings relax{};
             relax.diffuseMaxAccumulatedFrameNum = 28;
-            relax.specularMaxAccumulatedFrameNum = 24;
+            relax.specularMaxAccumulatedFrameNum = 16;
             relax.diffuseMaxFastAccumulatedFrameNum = 6;
-            relax.specularMaxFastAccumulatedFrameNum = 6;
+            relax.specularMaxFastAccumulatedFrameNum = 4;
             relax.historyFixFrameNum = 3;
             relax.diffusePrepassBlurRadius = 28.0f;
-            relax.specularPrepassBlurRadius = 40.0f;
+            relax.specularPrepassBlurRadius = 24.0f;
             relax.atrousIterationNum = 5;
             relax.diffusePhiLuminance = 2.0f;
-            relax.specularPhiLuminance = 1.0f;
+            relax.specularPhiLuminance = 0.75f;
             relax.depthThreshold = 0.005f;
             relax.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
             relax.enableAntiFirefly = true;
@@ -337,8 +337,8 @@ namespace DxrNrd
             sigma.lightDirection[0] = sunDir[0];
             sigma.lightDirection[1] = sunDir[1];
             sigma.lightDirection[2] = sunDir[2];
-            sigma.planeDistanceSensitivity = 0.005f;
-            sigma.stabilizationStrength = 0.9f;
+            sigma.planeDistanceSensitivity = 0.008f;
+            sigma.stabilizationStrength = 0.85f;
             pSetDenoiserSettings(*instance, kSigmaId, &sigma);
 
             const nrd::Identifier ids[] = { kRelaxId, kSigmaId };

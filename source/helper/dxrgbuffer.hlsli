@@ -1058,17 +1058,34 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             if (old.x == key && old.w == (tag | 0x80000000u))
             {
                 RasterCount(0u);
+                // Persist temporal EMA entry into current bank so valid cells survive across frames.
+                uint prior;
+                InterlockedCompareExchange(worldBounce[current].w,0u,tag | 0x80000000u,prior);
+                if (!prior) worldBounce[current].xyz = old.xyz;
                 float3 irr = float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u));
                 return max(0.0,irr*diffuseWeight+sky);
             }
         }
     }
     light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse);
-    // Infinite multi-bounce GI at zero extra ray cost: feed cached world bounce
-    // back into terminal diffuse endpoints for rich color bleeding in alleys & interiors.
-    if (!more && !glossy && probeHistory && h.metallic < 0.5)
+    // Infinite multi-bounce GI at zero extra ray cost: feed both previous-frame
+    // worldBounce cell and probe bounce back into terminal diffuse endpoints.
+    float3 prevCellIrr = 0.0;
+    bool hasPrevCell = false;
+    if (canReuse && (giMode & 4u))
     {
-        float3 mb = CachedBounce(at, h.worldNormal);
+        uint4 old = worldBounce[current ^ WorldSlots];
+        if (old.x == key && old.w == (tag | 0x80000000u))
+        {
+            prevCellIrr = float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u));
+            hasPrevCell = all(isfinite(prevCellIrr));
+        }
+    }
+    if (!more && !glossy && h.metallic < 0.5)
+    {
+        float3 mb = probeHistory ? CachedBounce(at, h.worldNormal) : 0.0;
+        if (hasPrevCell)
+            mb = max(mb, prevCellIrr * 0.65);
         light += 0.38 * saturate(h.albedo) * (1.0 - h.metallic) * mb;
     }
     if (canReuse && all(isfinite(light)) && min(diffuseWeight.r,min(diffuseWeight.g,diffuseWeight.b)) >= 0.04)
@@ -1079,6 +1096,8 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (!prior)
         {
             float3 irr = clamp(max(0.0,light-sky)/diffuseWeight,0.0,65504.0);
+            if (hasPrevCell)
+                irr = lerp(prevCellIrr, irr, 0.25);
             worldBounce[current].xyz = uint3(key,RasterHalf(irr.rg),f32tof16(irr.b));
         }
     }
@@ -2490,8 +2509,8 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     nrdInMv[p] = mv;
     nrdInNormalRoughness[p] = float4(n, saturate(rm.x));
     nrdInViewZ[p] = clamp(diffSig.w, 0.001, 65504.0);
-    nrdInDiff[p] = float4(diffRad, 4.0);
-    nrdInSpec[p] = float4(specRad, lerp(12.0, 2.5, saturate(rm.x)));
+    nrdInDiff[p] = float4(diffRad, clamp(diffSig.w * 0.35 + 1.5, 0.5, 24.0));
+    nrdInSpec[p] = float4(specRad, lerp(clamp(diffSig.w * 0.65, 1.0, 32.0), 1.5, saturate(rm.x * 1.4)));
 }
 
 // Bridge pass 2: remodulate NRD RELAX denoised diffuse + add specular onto litComposite.
