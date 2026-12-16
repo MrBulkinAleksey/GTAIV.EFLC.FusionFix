@@ -3139,7 +3139,14 @@ namespace DxrScene
                 UploadDescriptors(descs, count, shared->DynamicCount, reuseStatic,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
                 if (nextPoolSize > count)
-                    std::memset(descs + count, 0, size_t(nextPoolSize - count) * sizeof(*descs));
+                {
+                    D3D12_RAYTRACING_INSTANCE_DESC dummy{};
+                    // DXR PERFORM_UPDATE forbids NULL <-> non-NULL BLAS transitions (AMD RDNA3 faults at VA 0x1000).
+                    // Point unused pool slots to a valid resident BLAS with zeroed transform and InstanceMask = 0.
+                    dummy.AccelerationStructure = previousDescs[0].AccelerationStructure;
+                    for (uint32_t pi = count; pi < nextPoolSize; ++pi)
+                        descs[pi] = dummy;
+                }
                 // GPU lists store block offsets. A matching packet can use them
                 // with fresh transforms. CPU lists contain full descriptors.
                 if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision)
