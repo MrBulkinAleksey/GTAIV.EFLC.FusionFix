@@ -1148,7 +1148,9 @@ namespace
             decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens);
         if (!decoded)
         {
-            const uint64_t retryAt = now + 2000;
+            // Streamed replacements get a new TextureKey and upload immediately;
+            // keep permanently unlockable textures backed off for 30s to avoid periodic full-packet stalls.
+            const uint64_t retryAt = now + 30000;
             link.failedTextures.emplace(key, retryAt);
             scheduleRetry(retryAt);
             return 0;
