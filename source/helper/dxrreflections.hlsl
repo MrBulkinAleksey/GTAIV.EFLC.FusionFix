@@ -153,10 +153,6 @@ cbuffer Constants : register(b0)
     float fogLightDensity; // extra direct scattering per metre, independent of extinction
     float fogUniformTransmission;
     uint probeHistory, qualityFlags; // RayTracingQualityDisable mask
-    uint billboardCount;
-    float interiorFactor, dofFocus, dofStrength;
-    float4 postFxGrade;  // x: desaturation, y: contrast, z: bloomScale, w: fadeAlpha
-    float4 postFxScreen; // xyz: colorTint, w: vignetteStrength
 };
 
 static const uint FlagTiles = 1u << 17;
@@ -1902,6 +1898,10 @@ cbuffer NeeGuides : register(b1)
     uint4 denseLightCells[2];
     uint4 foamRows[72];
     uint4 sprayTiles[64];
+    uint billboardCount;
+    float interiorFactor, dofFocus, dofStrength;
+    float4 postFxGrade;  // x: desaturation, y: contrast, z: bloomScale, w: fadeAlpha
+    float4 postFxScreen; // xyz: colorTint, w: vignetteStrength
 };
 
 // Eight lamp words and two opaque triangle hints per cluster. RebuiltLight
