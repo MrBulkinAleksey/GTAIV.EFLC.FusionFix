@@ -716,7 +716,7 @@ namespace DxrReflections
                         cb.flags |= frame->Flags & F::Fog;
                         // Independent DX12 camera always renders volumetric fog whenever
                         // the scene supplies non-zero fog density (no RAGE fog fallback).
-                        if (cameraRays && (frame->FogDensity > 0.f || frame->FogLightDensity > 0.f))
+                        if (rasterView && (frame->FogDensity > 0.f || frame->FogLightDensity > 0.f))
                             cb.flags |= F::Fog;
                     }
                 }

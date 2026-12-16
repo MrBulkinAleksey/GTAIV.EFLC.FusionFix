@@ -2470,6 +2470,8 @@ public:
                     rtInput.CloudCover = wCloud;
                 if (rtInput.FogDensity <= 0.0f && wFog > 0.0f)
                     rtInput.FogDensity = wFog;
+                if (rtInput.FogLightDensity <= 0.0f && wFog > 0.0f)
+                    rtInput.FogLightDensity = std::clamp(wFog * (1.4f + 1.6f * rainNow), 0.0006f, 0.012f);
                 if (sunLen2 < 0.01f)
                 {
                     const float angle = (hour - 6.0f) * (3.14159265f / 12.0f);
