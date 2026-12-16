@@ -1910,7 +1910,17 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     const float d = a2 / (3.14159265 * q * q);
     const float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
     const float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-    return min(d * vis, 32.0) * fresnel * nl;
+    // Kulla-Conty / Turquin analytical multi-scattering GGX energy compensation for rough metals & wet surfaces.
+    const float ess = saturate(1.0 - roughness * (0.28 + 0.45 * (1.0 - nv) * (1.0 - nv)));
+    const float3 multiScatter = 1.0 + f0 * (rcp(max(ess, 0.35)) - 1.0) * (0.65 * roughness);
+    return min(d * vis, 32.0) * fresnel * multiScatter * nl;
+}
+
+// Dual-layer automotive clearcoat lobe (sharp dielectric coat over metallic base paint).
+float3 ClearcoatLobe(float3 normal, float3 view, float3 toLight, uint family)
+{
+    if (!(family & 2048u)) return 0.0;
+    return GgxHighlight(normal, view, toLight, float3(0.04, 0.04, 0.04), 0.045) * 0.55;
 }
 
 // Subsurface scattering wrap + rim bleed for skin materials (hit.family & 1).
@@ -2715,6 +2725,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             if (nativePaint)
                 paintLight += sunLight * (albedo * saturate(nl * paintCurve.x + paintCurve.y) +
                     PaintSunHighlight(normal, viewDir, hitRoughness, hit.specular) +
+                    ClearcoatLobe(normal, viewDir, sunDirection, hit.family) +
                     MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
             else
             {
@@ -2722,6 +2733,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 if (hit.family & 1u)
                     diffuse += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
                 highlight += sunLight * (GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness) +
+                    ClearcoatLobe(normal, viewDir, sunDirection, hit.family) +
                     MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
             }
         }
@@ -2881,6 +2893,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (hit.family & 1u)
             diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
         highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
+            ClearcoatLobe(normal, viewDir, toLight, hit.family) +
             MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
     }
     if (chosen != 0xffffffffu && chosenScore > 0.002)

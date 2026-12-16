@@ -961,6 +961,13 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         }
     }
     light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse);
+    // Infinite multi-bounce GI at zero extra ray cost: feed cached world bounce
+    // back into terminal diffuse endpoints for rich color bleeding in alleys & interiors.
+    if (!more && !glossy && probeHistory && h.metallic < 0.5)
+    {
+        float3 mb = CachedBounce(at, h.worldNormal);
+        light += 0.38 * saturate(h.albedo) * (1.0 - h.metallic) * mb;
+    }
     if (canReuse && all(isfinite(light)) && min(diffuseWeight.r,min(diffuseWeight.g,diffuseWeight.b)) >= 0.04)
     {
         // Readers use the opposite bank. One lane owns the entire entry.
