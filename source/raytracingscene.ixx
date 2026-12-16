@@ -3627,8 +3627,20 @@ namespace
         if (light->mFlags & rage::LF_VEHICLE)
         {
             entry.Flags |= Protocol::LightFlags::Vehicle;
-            if (light->mType == rage::LT_SPOT && !(light->mFlags & rage::LF_FILLER) && SceneCEBase())
-                entry.Pad[0] = float(VehicleBeamHistoryKey(uint32_t(light->mCastShadows)));
+            if (light->mType == rage::LT_SPOT && !(light->mFlags & rage::LF_FILLER))
+            {
+                if (SceneCEBase())
+                    entry.Pad[0] = float(VehicleBeamHistoryKey(uint32_t(light->mCastShadows)));
+                // GTA IV places vehicle headlight origins inside the front bumper/grille
+                // with low non-physical intensity; export them just ahead of the bumper
+                // at physical brightness so the universal renderer stays game-agnostic.
+                entry.Position[0] += entry.Direction[0] * 0.95f;
+                entry.Position[1] += entry.Direction[1] * 0.95f;
+                entry.Position[2] += entry.Direction[2] * 0.95f + 0.10f;
+                entry.Color[0] *= 2.4f;
+                entry.Color[1] *= 2.4f;
+                entry.Color[2] *= 2.4f;
+            }
         }
         // Provisional until matched against the static glass in this snapshot.
         constexpr auto required = rage::LF_MAP | rage::LF_EXTERIOR | rage::LF_FILLER;
