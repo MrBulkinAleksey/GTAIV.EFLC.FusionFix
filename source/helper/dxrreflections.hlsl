@@ -3860,7 +3860,7 @@ float4 ReflectedAir(RayDesc ray, float reach)
             float visibility = cached ? incident.a : 0.5;
             if (!cached && budgetPressure < 0.6 && opacity > 0.015)
                 visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
-            if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p));
+            if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p) * CloudShadowAt(p));
         }
         if (cached) lamp = incident.rgb;
         else if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)
@@ -6140,7 +6140,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
         }
         else lamp = FogLamp(p,lampHint,true);
         float3 sun = 0.0;
-        if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p));
+        if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p) * CloudShadowAt(p));
         float3 scatter = ambientColor * ambientScale + lamp + sun;
         integral.rgb += integral.a * (weights.x * LimitRadiance(scatter, 4.0) + BeamScatter(lamp,sun,weights.y));
         integral.a *= 1.0 - weights.x;
