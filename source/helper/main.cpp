@@ -2166,6 +2166,11 @@ namespace
                         device.ReleaseTexture(T::RtGlassSceneColor);
                         Log("DXR pre-fog scene colour texture could not be created at %ux%u", maxWidth, maxHeight);
                     }
+                    if (!device.CreateTexture(T::RtHudOverlay, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false))
+                    {
+                        device.ReleaseTexture(T::RtHudOverlay);
+                        Log("DXR HUD overlay texture could not be created at %ux%u", maxWidth, maxHeight);
+                    }
                 }
             }
             if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0))
@@ -2426,11 +2431,14 @@ namespace
                     screen.motion = device.Texture(T::Motion);
                     screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 }
+                auto hudOverlay = shared.HasRtHudOverlay ? device.Texture(T::RtHudOverlay) : nullptr;
+                if (hudOverlay) device.Transition(cmd, true, { T::RtHudOverlay });
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
-                    native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass};
+                    native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,hudOverlay};
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     independent ? nullptr : &screen,device.compute.queue ? &device.fog : nullptr);
                 frame.litColor = rendered.color;
+                if (hudOverlay) device.Transition(cmd, false, { T::RtHudOverlay });
                 if (environment) device.Transition(cmd, false, { T::RtEnvironment });
                 if (water) device.Transition(cmd, false, { T::RtWater });
                 if (material) device.Transition(cmd, false, { T::RtMaterial });

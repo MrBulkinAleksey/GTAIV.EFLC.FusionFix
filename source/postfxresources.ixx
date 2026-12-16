@@ -332,6 +332,14 @@ public:
     // D3DPOOL_DEFAULT textures in the render target's own format, so released on device loss.
     IDirect3DTexture9* WaterMaskTex[2] = {};
     IDirect3DTexture9* WaterGuide = nullptr;
+    IDirect3DTexture9* HudBeforeTex = nullptr;
+    IDirect3DTexture9* HudAfterTex = nullptr;
+    IDirect3DTexture9* HudOverlayTex = nullptr;
+    IDirect3DPixelShader9* HudExtract_PS = nullptr;
+    uint32_t HudOverlayW = 0, HudOverlayH = 0;
+    bool bRayTracingHudOverlay = false;
+    bool bHudBeforeCaptured = false;
+    bool bHudOverlayValid = false;
     uint32_t waterGuideFrame = 0;
     float waterGuideCamera[16]{};
     uint32_t waterGuideCaptures = 0, waterGuideFailures = 0;
@@ -380,6 +388,12 @@ public:
         waterGuideFrame = 0;
         SAFE_RELEASE(WaterMaskTex[0]);
         SAFE_RELEASE(WaterMaskTex[1]);
+        SAFE_RELEASE(HudBeforeTex);
+        SAFE_RELEASE(HudAfterTex);
+        SAFE_RELEASE(HudOverlayTex);
+        HudOverlayW = HudOverlayH = 0;
+        bHudBeforeCaptured = false;
+        bHudOverlayValid = false;
         WaterMaskDesc = {};
         bWaterMaskCaptured = false;
     }

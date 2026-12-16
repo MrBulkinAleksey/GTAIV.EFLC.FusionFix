@@ -2563,7 +2563,7 @@ namespace DxrReflections
                 bd.Buffer.StructureByteStride = sizeof(Protocol::Billboard);
                 device->CreateShaderResourceView(scene.BillboardBuffer(), &bd, CpuHandle(22));
             }
-            makeTexSrv(23, hudOverlay, DXGI_FORMAT_R8G8B8A8_UNORM);
+            makeTexSrv(23, hudOverlay, DXGI_FORMAT_B8G8R8A8_UNORM);
             if (uploadedBindlessVersion != scene.BindlessVersion())
             {
                 uploadedBindlessVersion = scene.BindlessVersion();

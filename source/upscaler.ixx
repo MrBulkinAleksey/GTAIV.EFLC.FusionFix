@@ -77,6 +77,7 @@ export namespace Upscaler
         IDirect3DTexture9* GlassSceneColor = nullptr;
         IDirect3DTexture9* Ssr = nullptr;
         IDirect3DTexture9* Environment = nullptr;
+        IDirect3DTexture9* HudOverlay = nullptr;
         float EnvironmentView[8]{};
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
@@ -570,7 +571,8 @@ namespace
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, // RtGlassReflection, RtGlassSceneColor
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16_SFLOAT, // RtDiffuse, RtWater, RtMaterial
-            VK_FORMAT_R16G16B16A16_SFLOAT // RtEnvironment, RGB and radial distance
+            VK_FORMAT_R16G16B16A16_SFLOAT, // RtEnvironment, RGB and radial distance
+            VK_FORMAT_B8G8R8A8_UNORM // RtHudOverlay, 2D HUD RGBA overlay
         };
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
@@ -2076,6 +2078,7 @@ export namespace Upscaler
         float EnvironmentView[8]{};
         IDirect3DTexture9* RtMaterial = nullptr;
         IDirect3DTexture9* RtDiffuse = nullptr;
+        IDirect3DTexture9* RtHudOverlay = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
         bool RtChangesColor = false;
@@ -2360,6 +2363,9 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
+        if (rtActive && frame.RtHudOverlay &&
+            helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtHudOverlay)])
+            inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] = frame.RtHudOverlay;
         const auto inputStart = Timing::Start();
         const bool submittedInputs = bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height);
         Timing::Add(TimingPart::InputCopies, inputStart);
@@ -2380,6 +2386,7 @@ export namespace Upscaler
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
         if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
+        shared.HasRtHudOverlay = inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] != nullptr;
         // Reflections are consumed next frame. In-place native passes can leave
         // the HDR scene untouched when only the reflection textures change.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&

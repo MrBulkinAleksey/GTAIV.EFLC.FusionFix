@@ -2542,6 +2542,12 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasDiffuse;
                 frame.RtDiffuse = rtTargets.Diffuse;
             }
+            D3DSURFACE_DESC hudDesc{};
+            if (rtTargets.HudOverlay && SUCCEEDED(rtTargets.HudOverlay->GetLevelDesc(0, &hudDesc)) &&
+                hudDesc.Width == frame.Width && hudDesc.Height == frame.Height && hudDesc.Format == D3DFMT_A8R8G8B8)
+            {
+                frame.RtHudOverlay = rtTargets.HudOverlay;
+            }
             D3DSURFACE_DESC glassScene{};
             if (rtTargets.GlassSceneColor && SUCCEEDED(rtTargets.GlassSceneColor->GetLevelDesc(0, &glassScene)) &&
                 glassScene.Width == frame.Width && glassScene.Height == frame.Height &&

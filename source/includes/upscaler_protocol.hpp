@@ -40,7 +40,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 34;
+    constexpr uint32_t Version = 35;
     constexpr uint32_t EnvironmentSide = 256;
     constexpr uint32_t PathLength = 520;
 
@@ -103,7 +103,7 @@ namespace UpscalerProtocol
     enum class Texture : uint32_t
     {
         Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular,
-        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, RtWater, RtMaterial, RtEnvironment, Count
+        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, RtWater, RtMaterial, RtEnvironment, RtHudOverlay, Count
     };
 
     // The inputs the game copies every frame
@@ -121,7 +121,7 @@ namespace UpscalerProtocol
         return texture == Texture::RtNormal || texture == Texture::RtSpecular ||
             texture == Texture::RtReflection || texture == Texture::RtSsr ||
             texture == Texture::RtGlassReflection || texture == Texture::RtGlassSceneColor || texture == Texture::RtDiffuse || texture == Texture::RtWater ||
-            texture == Texture::RtMaterial || texture == Texture::RtEnvironment;
+            texture == Texture::RtMaterial || texture == Texture::RtEnvironment || texture == Texture::RtHudOverlay;
     }
 
     constexpr bool IsHalfRenderSize(Texture texture)
@@ -247,14 +247,16 @@ namespace UpscalerProtocol
         uint32_t HasRtMaterial;       // Evaluate: a matching material ID buffer was copied
         volatile EvaluateStage Progress;
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
+        uint32_t HasRtHudOverlay; // Evaluate: 2D HUD RGBA overlay was copied
+        uint32_t ReservedHud;
     };
 #pragma pack(pop)
 
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(offsetof(Shared, Progress) == 4212);
-    static_assert(sizeof(Shared) == 4248, "The layout must be identical in the x86 and x64 builds");
+    static_assert(offsetof(Shared, Progress) == 4228);
+    static_assert(sizeof(Shared) == 4272, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";
