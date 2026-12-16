@@ -1273,7 +1273,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.worldNormal = normalize(info.worldNormal + 0.24 * relief);
         }
         float lod = coarse ? clamp(log2(max(info.t, 1.0) * 0.25), 2.0, 6.0)
-            : (info.t > 12.0 ? clamp(log2(info.t * 0.085), 0.0, 5.0) : 0.0);
+            : (info.t > 45.0 ? clamp(log2(info.t * 0.022), 0.0, 1.5) : 0.0);
         float3 tex = SampleTextureRGBALod(diffuseSlot, uv, lod).rgb;
 #ifdef DXR_RASTER
         // Soft distance pre-filtering on far primary surfaces reduces texture
