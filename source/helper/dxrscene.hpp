@@ -534,6 +534,37 @@ namespace DxrScene
         uint32_t texturePoolBytes = 0;
         bool atlasUploaded = false;
         std::vector<ComPtr<ID3D12Resource>> staging;
+        struct RetiredResource
+        {
+            ComPtr<ID3D12Resource> resource;
+            uint64_t readyFence = 0;
+        };
+        std::vector<RetiredResource> retired;
+
+        void RetireResource(ComPtr<ID3D12Resource> res)
+        {
+            if (!res) return;
+            // Hold retired BLAS/textures for 4 scene fences so neither direct.queue
+            // nor async compute.queue (asyncFog) can ever fault on a freed VA.
+            retired.push_back({ std::move(res), fenceValue + 4ull });
+        }
+
+        void ReclaimRetired()
+        {
+            if (retired.empty() || !fence) return;
+            const uint64_t done = fence->GetCompletedValue();
+            if (done == UINT64_MAX) return;
+            size_t write = 0;
+            for (size_t i = 0; i < retired.size(); ++i)
+            {
+                if (done < retired[i].readyFence)
+                {
+                    if (write != i) retired[write] = std::move(retired[i]);
+                    ++write;
+                }
+            }
+            retired.resize(write);
+        }
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload, billboardUpload;
         static constexpr UINT SubsetCapacity = 2048;
         static constexpr UINT64 InstanceBytes = (Protocol::MaxInstances + 2 * SubsetCapacity) *
@@ -818,8 +849,10 @@ namespace DxrScene
             // Use committed resources per texture: avoids placed-heap aliasing hazards on AMD RDNA3
             // while RetireBindlessTexture cleanly frees replaced textures via the 2-frame staging ring.
             D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
-            return SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+            const bool ok = SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out)));
+            if (ok && out) out->SetName(L"DxrBindlessTex");
+            return ok;
         }
 
         // Persistent 64 MiB (2 x 32 MiB) texture upload ring + dedicated DMA Copy Queue.
@@ -888,7 +921,7 @@ namespace DxrScene
         void RetireBindlessTexture(uint32_t bindlessIdx)
         {
             if (!bindlessTextures[bindlessIdx]) return;
-            staging.push_back(std::move(bindlessTextures[bindlessIdx]));
+            RetireResource(std::move(bindlessTextures[bindlessIdx]));
             const uint32_t oldSlab = bindlessSlabInit ? bindlessSlabIndex[bindlessIdx] : UINT32_MAX;
             if (oldSlab < textureSlabs.size() && textureSlabs[oldSlab].liveCount > 0)
             {
@@ -920,6 +953,37 @@ namespace DxrScene
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12Resource> instances, metaUpload, billboardUpload, dynamicUpload, normalPatchUpload;
             std::vector<ComPtr<ID3D12Resource>> staging;
+        struct RetiredResource
+        {
+            ComPtr<ID3D12Resource> resource;
+            uint64_t readyFence = 0;
+        };
+        std::vector<RetiredResource> retired;
+
+        void RetireResource(ComPtr<ID3D12Resource> res)
+        {
+            if (!res) return;
+            // Hold retired BLAS/textures for 4 scene fences so neither direct.queue
+            // nor async compute.queue (asyncFog) can ever fault on a freed VA.
+            retired.push_back({ std::move(res), fenceValue + 4ull });
+        }
+
+        void ReclaimRetired()
+        {
+            if (retired.empty() || !fence) return;
+            const uint64_t done = fence->GetCompletedValue();
+            if (done == UINT64_MAX) return;
+            size_t write = 0;
+            for (size_t i = 0; i < retired.size(); ++i)
+            {
+                if (done < retired[i].readyFence)
+                {
+                    if (write != i) retired[write] = std::move(retired[i]);
+                    ++write;
+                }
+            }
+            retired.resize(write);
+        }
             uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{}, subsetRevision{};
             UINT index{};
         } spare[2];
@@ -1977,6 +2041,7 @@ namespace DxrScene
                     false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            if (result) result->SetName(dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic");
             build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
             build.ScratchAccelerationStructureData = bottomScratch->GetGPUVirtualAddress();
             const bool emitCompact = false;
@@ -2372,6 +2437,7 @@ namespace DxrScene
             bottoms.clear();
             opacitySlots.clear();
             staging.clear();
+            retired.clear();
             for (uint32_t bi = 0; bi < Protocol::MaxBindlessTextures; ++bi)
             {
                 bindlessTextures[bi].Reset();
@@ -2537,6 +2603,7 @@ namespace DxrScene
             // Overlap packet validation and membership lookup with the previous
             // GPU submission. Wait before touching staging or command allocators.
             if (sparse) BeginPacket();
+            ReclaimRetired();
             if (scanInstances)
             {
                 const size_t beforeEvict = bottoms.size();
@@ -2560,11 +2627,11 @@ namespace DxrScene
                         retiredStorefrontBytes += bottom.bytes;
                     // This build's fence follows earlier Evaluate calls on the direct queue. Count
                     // these allocations against admission for this batch while they are still alive.
-                    staging.push_back(std::move(bottom.result));
+                    RetireResource(std::move(bottom.result));
                     if (bottom.dynamic)
                     {
-                        staging.push_back(std::move(bottom.vertexBuffer));
-                        staging.push_back(std::move(bottom.indexBuffer));
+                        RetireResource(std::move(bottom.vertexBuffer));
+                        RetireResource(std::move(bottom.indexBuffer));
                     }
                     FreeWords(bottom.triangleOffset, bottom.Words());
                     ++evictions;
@@ -3065,11 +3132,11 @@ namespace DxrScene
                 ((shared->Frame.Fx.Paint.DisabledQuality & 1024u) ? FullWorld : 0u) |
                 ((shared->Frame.Fx.Paint.DisabledQuality & 524288u) ? 0u : StableTop);
             const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
-                newBottoms || compacted || !updatedBottoms.empty() || nextMode != subsetMode;
-            membershipChanged |= compacted || count != placedInstances || nextMode != subsetMode ||
+                newBottoms || compacted || evicted || !updatedBottoms.empty() || nextMode != subsetMode;
+            membershipChanged |= compacted || evicted || count != placedInstances || nextMode != subsetMode ||
                 (nextMode & Protocol::PerfDisable::ReuseSubsets) != 0;
             if (membershipChanged) ++subsetRevision;
-            if (membershipChanged || newBottoms || compacted) changedMasks = 15u;
+            if (membershipChanged || newBottoms || compacted || evicted) changedMasks = 15u;
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
@@ -3209,7 +3276,7 @@ namespace DxrScene
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
                 // The original build always allows updates. All records have
                 // non-null BLAS addresses and DXR requires the same NumDescs.
-                const bool canUpdate = !compacted && (stableTop ? sameLayout && !churn :
+                const bool canUpdate = !compacted && !evicted && (stableTop ? sameLayout && !churn :
                     motion && !membershipChanged && priorWorldCount == worldCount);
                 if (canUpdate && drift < 32.0f && refits < 240)
                 {
