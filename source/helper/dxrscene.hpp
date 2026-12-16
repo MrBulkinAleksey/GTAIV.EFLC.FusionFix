@@ -1215,6 +1215,7 @@ namespace DxrScene
             }
             Check(device->CreateCommandAllocator(listType, IID_PPV_ARGS(&allocator)), "could not create scene allocator");
             Check(device->CreateCommandList(0, listType, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "could not create scene list");
+            if (list) list->SetName(L"DxrSceneBuildList");
             Check(list->Close(), "could not close scene list");
             Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "could not create scene fence");
             event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1997,7 +1998,9 @@ namespace DxrScene
             if (dynamic)
             {
                 persistentVb = Buffer(posedBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (persistentVb) persistentVb->SetName(L"DxrDynVb");
                 persistentIb = Buffer(bindBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                if (persistentIb) persistentIb->SetName(L"DxrDynBindIb");
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), 0, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 vertexState = Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,

@@ -101,19 +101,21 @@ namespace
         {
             Log("DRED PageFault VA: 0x%016llX", static_cast<unsigned long long>(pf.PageFaultVA));
             int logged = 0;
-            for (auto* node = pf.pHeadExistingAllocationNode; node && logged < 4; node = node->pNext, ++logged)
-                Log("DRED existing alloc: type %d name '%s'", int(node->AllocationType),
+            for (auto* node = pf.pHeadExistingAllocationNode; node && logged < 6; node = node->pNext, ++logged)
+                Log("DRED existing alloc: type %d name '%ls' '%s'", int(node->AllocationType),
+                    node->ObjectNameW ? node->ObjectNameW : L"",
                     node->ObjectNameA ? node->ObjectNameA : "");
             logged = 0;
-            for (auto* node = pf.pHeadRecentFreedAllocationNode; node && logged < 4; node = node->pNext, ++logged)
-                Log("DRED freed alloc: type %d name '%s'", int(node->AllocationType),
+            for (auto* node = pf.pHeadRecentFreedAllocationNode; node && logged < 6; node = node->pNext, ++logged)
+                Log("DRED freed alloc: type %d name '%ls' '%s'", int(node->AllocationType),
+                    node->ObjectNameW ? node->ObjectNameW : L"",
                     node->ObjectNameA ? node->ObjectNameA : "");
         }
         D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
         if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc)))
         {
             int nodes = 0;
-            for (auto* node = bc.pHeadAutoBreadcrumbNode; node && nodes < 4; node = node->pNext)
+            for (auto* node = bc.pHeadAutoBreadcrumbNode; node && nodes < 12; node = node->pNext)
             {
                 if (!node->pLastBreadcrumbValue || !node->pCommandHistory || !node->BreadcrumbCount)
                     continue;
@@ -126,8 +128,8 @@ namespace
                 const UINT32 end = (std::min)(node->BreadcrumbCount, done + 6);
                 for (UINT32 i = start; i < end && pos + 16 < sizeof(ops); ++i)
                     pos += std::snprintf(ops + pos, sizeof(ops) - pos, i == done ? "[>%d] " : "%d ", int(node->pCommandHistory[i]));
-                Log("DRED breadcrumb list '%s' done %u/%u ops: %s",
-                    node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "",
+                Log("DRED breadcrumb list '%ls' done %u/%u ops: %s",
+                    node->pCommandListDebugNameW ? node->pCommandListDebugNameW : L"",
                     done, node->BreadcrumbCount, ops);
             }
         }
