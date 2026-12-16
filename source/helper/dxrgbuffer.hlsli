@@ -271,6 +271,15 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
         deviceDepth = saturate(farClip*(z-nearClip)/max(1e-6,z*(farClip-nearClip)));
         velocity = old.w > 0.01 ? oldUV-currentUV : 0.0;
+        // Rigid instance transforms cannot capture per-bone skeletal motion on skinned
+        // characters; when the host supplies matched receiver motion, use it for dynamic
+        // surfaces so upscalers (FSR2/DLSS/TAA) and GI reprojection do not ghost limbs.
+        if (!(giMode & 64u) && moving && status == 1u)
+        {
+            float2 gameMotion = receiverMotion[p];
+            if (all(isfinite(gameMotion)))
+                velocity = gameMotion;
+        }
     }
     velocity = all(isfinite(velocity)) ? clamp(velocity,-1.0,1.0) : 0.0;
     s.panes.w = RasterHalf(velocity);
@@ -1783,7 +1792,7 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
             if (s == 0) continue;
             int2 q = clamp(int2(round(float2(c) + stepDir * (float(s) * 0.5))), int2(0, 0), int2(11, 11));
             float qDist = postFxTileDist[q.y][q.x];
-            if (centerDist > 0.0 && qDist > 0.0 && qDist < centerDist * 0.7) continue;
+            if (centerDist > 0.0 && qDist > 0.0 && (qDist < centerDist * 0.7 || qDist > centerDist * 1.35)) continue;
             mbSum += postFxTileRgb[q.y][q.x];
             mbW += 1.0;
         }
