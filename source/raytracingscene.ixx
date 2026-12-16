@@ -1237,6 +1237,8 @@ namespace
         return !_stricmp(base, "dc_tickertape_off") || !_stricmp(base, "dc_tickertape_off.dds");
     }
 
+    bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha);
+
     void FindMaterialTextures(uintptr_t shader, Mesh& mesh)
     {
         const auto params = Read<uintptr_t>(shader + 0x14);
@@ -1679,8 +1681,6 @@ namespace
         }
         return MeshStatus::Layout;
     }
-
-    bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha);
 
     bool LayerPreset(uintptr_t shader)
     {
