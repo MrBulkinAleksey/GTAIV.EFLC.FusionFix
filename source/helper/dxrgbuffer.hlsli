@@ -2421,16 +2421,34 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     }
     GroupMemoryBarrierWithGroupSync();
     if (any(p >= renderSize)) return;
-    static const int2 taps[9] = {
-        int2(0,0), int2(2,0), int2(-2,0), int2(0,2), int2(0,-2),
-        int2(4,4), int2(-4,4), int2(4,-4), int2(-4,-4)
+    // Multi-scale Dual-Kawase tent bloom (spans 1..27 px radius) + wide local log-luminance for local tone mapping.
+    static const int2 taps[17] = {
+        int2(0,0),
+        int2(2,0), int2(-2,0), int2(0,2), int2(0,-2),
+        int2(5,5), int2(-5,5), int2(5,-5), int2(-5,-5),
+        int2(12,0), int2(-12,0), int2(0,12), int2(0,-12),
+        int2(22,22), int2(-22,22), int2(22,-22), int2(-22,-22)
     };
-    static const float weights[9] = { 0.24, 0.12, 0.12, 0.12, 0.12, 0.07, 0.07, 0.07, 0.07 };
+    static const float weights[17] = {
+        0.16,
+        0.085, 0.085, 0.085, 0.085,
+        0.065, 0.065, 0.065, 0.065,
+        0.04,  0.04,  0.04,  0.04,
+        0.02,  0.02,  0.02,  0.02
+    };
     float3 bloom = 0.0;
-    [unroll] for (uint k=0u; k<9u; ++k)
+    float localLogSum = 0.0;
+    float localLogW = 0.0;
+    [unroll] for (uint k=0u; k<17u; ++k)
     {
         int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
-        bloom += ScratchSignal(uint2(q)).rgb * weights[k];
+        float4 sTap = ScratchSignal(uint2(q));
+        bloom += sTap.rgb * weights[k];
+        if (k >= 5u)
+        {
+            localLogSum += sTap.w * weights[k];
+            localLogW += weights[k];
+        }
     }
     int2 c = int2(gtid.xy) + int2(2, 2);
     float3 base = postFxTileRgb[c.y][c.x];
@@ -2505,14 +2523,33 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         base = lerp(base, dofSum / dofW, coc);
     }
     float adapt = 1.0;
+    float globalAvgLog = -1.5;
     uint samples = rasterCounts[25u];
     if (samples > 16u)
     {
-        float avgLog = float(rasterCounts[24u]) / (float(samples) * 256.0) - 8.0;
-        float avgLuma = exp2(avgLog);
+        globalAvgLog = float(rasterCounts[24u]) / (float(samples) * 256.0) - 8.0;
+        float avgLuma = exp2(globalAvgLog);
         adapt = lerp(1.0, clamp(0.38 / max(avgLuma, 0.04), 0.82, 1.85), 0.35);
     }
+    // Local tone mapping: gently lift deep alleys and tame bright skies relative to global exposure.
+    if (localLogW > 1e-4)
+    {
+        float localLog = localLogSum / localLogW;
+        float localGain = clamp(exp2((globalAvgLog - localLog) * 0.18), 0.86, 1.22);
+        adapt *= localGain;
+    }
     float3 finalRgb = (base + bloom * postFxGrade.z) * adapt;
+    // Subtle scotopic Purkinje blue-shift in deep night shadows.
+    if (nightEmission > 0.2)
+    {
+        float rawLuma = dot(finalRgb, float3(0.2126, 0.7152, 0.0722));
+        float purk = (1.0 - smoothstep(0.015, 0.095, rawLuma)) * saturate((nightEmission - 0.2) * 1.25) * 0.22;
+        if (purk > 0.001)
+        {
+            float scotopic = dot(finalRgb, float3(0.08, 0.42, 0.50));
+            finalRgb = lerp(finalRgb, scotopic * float3(0.72, 0.88, 1.18), purk);
+        }
+    }
     // Host-driven color grading: tint, desaturation, linear mid-grey contrast, vignette & screen fade.
     finalRgb *= postFxScreen.xyz;
     float luma = dot(finalRgb, float3(0.2126, 0.7152, 0.0722));
@@ -2550,18 +2587,36 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     litComposite[p] = float4(min(finalRgb, 65504.0), 1.0);
 #else
     if (any(p >= renderSize)) return;
-    static const int2 taps[5] = { int2(0,0), int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };
+    // 13-tap Karis-weighted firefly-suppressing bloom prefilter + local log-luminance.
+    static const int2 taps[13] = {
+        int2(0,0),
+        int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
+        int2(2,2), int2(-2,2), int2(2,-2), int2(-2,-2),
+        int2(4,0), int2(-4,0), int2(0,4), int2(0,-4)
+    };
+    static const float tw[13] = {
+        0.20,
+        0.10, 0.10, 0.10, 0.10,
+        0.06, 0.06, 0.06, 0.06,
+        0.04, 0.04, 0.04, 0.04
+    };
     float3 acc = 0.0;
+    float wSum = 0.0;
     float centerLuma = 0.0;
-    [unroll] for (uint k=0u; k<5u; ++k)
+    float localLuma = 0.0;
+    [unroll] for (uint k=0u; k<13u; ++k)
     {
         int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
-        float3 c = min(litComposite[uint2(q)].rgb, 12.0);
+        float3 c = min(litComposite[uint2(q)].rgb, 16.0);
         float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
         if (k == 0u) centerLuma = luma;
-        float knee = max(0.0, luma - 1.25) / max(luma, 1e-4);
-        acc += c * knee * (k == 0u ? 0.36 : 0.16);
+        localLuma += luma * tw[k];
+        float knee = max(0.0, luma - 1.15) / max(luma, 1e-4);
+        float karis = tw[k] / (1.0 + luma * 0.65);
+        acc += c * (knee * karis);
+        wSum += karis;
     }
+    acc /= max(wSum, 1e-4);
     if (((p.x | p.y) & 7u) == 0u)
     {
         uint qLog = uint(round(clamp(log2(max(centerLuma, 0.01)) + 8.0, 0.0, 16.0) * 256.0));
@@ -2573,7 +2628,8 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
             InterlockedAdd(rasterCounts[25u], waveCnt);
         }
     }
-    StoreScratchSignal(p, float4(acc, 0.0));
+    float localLog = clamp(log2(max(localLuma, 0.01)), -8.0, 8.0);
+    StoreScratchSignal(p, float4(acc, localLog));
 #endif
 }
 
