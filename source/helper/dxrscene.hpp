@@ -953,37 +953,6 @@ namespace DxrScene
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12Resource> instances, metaUpload, billboardUpload, dynamicUpload, normalPatchUpload;
             std::vector<ComPtr<ID3D12Resource>> staging;
-        struct RetiredResource
-        {
-            ComPtr<ID3D12Resource> resource;
-            uint64_t readyFence = 0;
-        };
-        std::vector<RetiredResource> retired;
-
-        void RetireResource(ComPtr<ID3D12Resource> res)
-        {
-            if (!res) return;
-            // Hold retired BLAS/textures for 4 scene fences so neither direct.queue
-            // nor async compute.queue (asyncFog) can ever fault on a freed VA.
-            retired.push_back({ std::move(res), fenceValue + 4ull });
-        }
-
-        void ReclaimRetired()
-        {
-            if (retired.empty() || !fence) return;
-            const uint64_t done = fence->GetCompletedValue();
-            if (done == UINT64_MAX) return;
-            size_t write = 0;
-            for (size_t i = 0; i < retired.size(); ++i)
-            {
-                if (done < retired[i].readyFence)
-                {
-                    if (write != i) retired[write] = std::move(retired[i]);
-                    ++write;
-                }
-            }
-            retired.resize(write);
-        }
             uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{}, subsetRevision{};
             UINT index{};
         } spare[2];
