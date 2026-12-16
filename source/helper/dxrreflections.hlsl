@@ -1472,7 +1472,11 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
     }
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : wetLimit), damp);
+#ifdef DXR_RASTER
+    if (!coarse && info.t < 65.0)
+#else
     if (!coarse && info.t < 35.0 && budgetPressure < 0.75)
+#endif
         info.albedo = ApplyDecal(ray, info.t, info.albedo);
     info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
     if (isVehicle && !(surface.x & 32u) && !(stamp.w & 8192u) && (stamp.w >> 24u))
