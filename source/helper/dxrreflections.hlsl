@@ -2711,12 +2711,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 
 #ifndef DXR_COMPACT_TRACE
-    // Keep the two brightest local lights and sample the rest for opaque reflections.
-    uint best[2] = { 0xffffffffu, 0xffffffffu };
-    float bestScore[2] = { 0.0, 0.0 };
-    float bestAtten[2] = { 0.0, 0.0 };
-    // TraceScene has no reflection history. Keep its emitter samples stable
-    // even as subpixel jitter changes the low bits of the hit coordinates.
+    // Keep the four brightest local lights for shadow-tested direct lighting
+    // (covers paired headlights + nearby streetlights/neons without light leaks)
+    // and stream remaining lights into a visibility-tested RIS reservoir.
+    uint best[4] = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu };
+    float bestScore[4] = { 0.0, 0.0, 0.0, 0.0 };
+    float bestAtten[4] = { 0.0, 0.0, 0.0, 0.0 };
     uint state = primary ? 0x9e3779b9u :
         Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
     float reservoirTotal = 0.0;
@@ -2781,25 +2781,22 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         float score = RadiancePeak(light.color) * atten;
         uint idx = i;
         float aVal = atten;
-        if (score > bestScore[1])
+        if (score > bestScore[3])
         {
-            if (score > bestScore[0])
+            const uint oldIdx = best[3];
+            const float oldScore = bestScore[3];
+            const float oldAtten = bestAtten[3];
+            uint slot = 3u;
+            [unroll] for (uint k = 3u; k > 0u; --k)
             {
-                const uint oldIdx = best[1];
-                const float oldScore = bestScore[1];
-                const float oldAtten = bestAtten[1];
-                best[1] = best[0]; bestScore[1] = bestScore[0]; bestAtten[1] = bestAtten[0];
-                best[0] = idx; bestScore[0] = score; bestAtten[0] = aVal;
-                idx = oldIdx; score = oldScore; aVal = oldAtten;
+                if (score > bestScore[k - 1u])
+                {
+                    best[k] = best[k - 1u]; bestScore[k] = bestScore[k - 1u]; bestAtten[k] = bestAtten[k - 1u];
+                    slot = k - 1u;
+                }
             }
-            else
-            {
-                const uint oldIdx = best[1];
-                const float oldScore = bestScore[1];
-                const float oldAtten = bestAtten[1];
-                best[1] = idx; bestScore[1] = score; bestAtten[1] = aVal;
-                idx = oldIdx; score = oldScore; aVal = oldAtten;
-            }
+            best[slot] = idx; bestScore[slot] = score; bestAtten[slot] = aVal;
+            idx = oldIdx; score = oldScore; aVal = oldAtten;
         }
         if (idx != 0xffffffffu && score > 0.0)
         {
@@ -2829,18 +2826,19 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     // members the same visibility test in TraceScene, and keep the original
     // single-shadow budget on secondary reflection rays.
     [unroll]
-    for (uint rank = 0; rank < 2; ++rank)
+    for (uint rank = 0; rank < 4; ++rank)
     {
         if (best[rank] == 0xffffffffu || bestScore[rank] <= 0.002) continue;
         const LocalLight light = lights[best[rank]];
         const float3 toLight = light.position - worldPos;
         float3 rad = light.color * bestAtten[rank];
-        if ((primary || rank == 0u) && hit.t < 50.0)
+        const bool shadowTest = primary ? (hit.t < (rank < 2u ? 55.0 : 38.0)) : (rank == 0u && hit.t < 50.0);
+        if (shadowTest)
         {
             const float dist = length(toLight);
             if (SecondaryShadow(worldPos + normal * 0.05, toLight / dist, max(0.0, dist - 0.35),1u,probePass))
                 continue;
-            if (!diffuseBounce && hit.t < 35.0 && (primary || budgetPressure < 0.5) && dist > 0.4)
+            if (!diffuseBounce && hit.t < 35.0 && (primary ? rank < 2u : budgetPressure < 0.5) && dist > 0.4)
             {
                 RayDesc segment;
                 segment.Origin = worldPos + normal * 0.05;
@@ -2861,13 +2859,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     {
         const LocalLight light = lights[chosen];
         const float3 toLight = light.position - worldPos;
-        const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
-        diffuse += albedo * rad;
-        const float3 lDir = normalize(toLight);
-        if (hit.family & 1u)
-            diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
-        highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
-            MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
+        const float dist = length(toLight);
+        if (diffuseBounce || hit.t >= 35.0 || !SecondaryShadow(worldPos + normal * 0.05, toLight / max(dist, 1e-4), max(0.0, dist - 0.35), 1u, probePass))
+        {
+            const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
+            diffuse += albedo * rad;
+            const float3 lDir = toLight / max(dist, 1e-4);
+            if (hit.family & 1u)
+                diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
+            highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
+                MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
+        }
     }
 
     if (!diffuseBounce && (flags & FlagEmissive) && (flags & FlagHasEmissive))
