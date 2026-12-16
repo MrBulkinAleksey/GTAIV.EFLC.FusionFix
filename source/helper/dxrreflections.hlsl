@@ -411,7 +411,10 @@ float3 ReflectionNormal(int2 pixel, float3 centre)
 float3 SkyRadiance(float3 dir)
 {
     const float up = saturate(dir.z);
-    float3 sky = lerp(skyHorizonColor, skyZenithColor, pow(up, 0.55));
+    const float3 ambFloor = ambientColor * ambientScale;
+    const float3 horizon = max(skyHorizonColor, float3(0.05, 0.065, 0.10) * nightEmission + ambFloor * 0.35);
+    const float3 zenith = max(skyZenithColor, float3(0.025, 0.04, 0.075) * nightEmission + ambFloor * 0.20);
+    float3 sky = lerp(horizon, zenith, pow(up, 0.55));
     if (sunIntensity > 0.0)
     {
         const float sunCos = saturate(dot(dir, sunDirection));
