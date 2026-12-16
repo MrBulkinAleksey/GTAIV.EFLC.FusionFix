@@ -3543,6 +3543,46 @@ namespace
                             (*movingParts)[b] = true;
                     }
             }
+            // Collapse shattered vehicle window bones to zero-area triangles so broken glass disappears in DXR.
+            if (auto* vehPool = CVehicle::GetCheckedVehiclePool())
+            {
+                const Vehicle handle = vehPool->GetIndex(reinterpret_cast<void*>(entity));
+                if (handle)
+                {
+                    static std::unordered_map<uint64_t, std::array<int16_t, 8>> windowBoneCache;
+                    if (windowBoneCache.size() > 512) windowBoneCache.clear();
+                    const uint64_t skelKey = uint64_t(skelData) ^ (uint64_t(boneCount) << 48);
+                    auto [it, inserted] = windowBoneCache.try_emplace(skelKey);
+                    if (inserted)
+                    {
+                        it->second.fill(-1);
+                        static constexpr const char* kWinNames[8] = {
+                            "window_lf", "window_rf", "window_lr", "window_rr",
+                            "window_lm", "window_rm", "windscreen", "windscreen_r"
+                        };
+                        for (uint32_t b = 0; b < boneCount; ++b)
+                        {
+                            const auto namePtr = Read<uintptr_t>(boneData + size_t(b) * 0xE0);
+                            if (!namePtr) continue;
+                            char bname[24]{};
+                            if (!Copy(bname, namePtr, sizeof(bname) - 1)) continue;
+                            for (int w = 0; w < 8; ++w)
+                                if (std::strcmp(bname, kWinNames[w]) == 0)
+                                    it->second[w] = static_cast<int16_t>(b);
+                        }
+                    }
+                    const auto& winBones = it->second;
+                    for (uint32_t w = 0; w < 8; ++w)
+                    {
+                        const int16_t wb = winBones[w];
+                        if (wb >= 0 && uint32_t(wb) < boneCount && !Natives::IsVehWindowIntact(handle, w))
+                        {
+                            std::memset(&out[wb].m, 0, sizeof(out[wb].m));
+                            (*movingParts)[wb] = true;
+                        }
+                    }
+                }
+            }
         }
         return true;
     }
@@ -4084,10 +4124,10 @@ namespace
         DWORD dst = 0;
         float world[4][4];
         if (FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) ||
-            (dst != D3DBLEND_ONE && dst != D3DBLEND_INVSRCALPHA) ||
+            (dst != D3DBLEND_ONE && dst != D3DBLEND_INVSRCALPHA && dst != D3DBLEND_SRCCOLOR && dst != D3DBLEND_ZERO) ||
             FAILED(real->GetVertexShaderConstantF(0,world[0],4))) return;
-        // Also admit alpha-blended dynamic decal quads (skidmarks, bullet holes, blood, blast marks).
-        if (!isSprite && dst != D3DBLEND_INVSRCALPHA) return;
+        // Also admit alpha-blended / multiplicative dynamic decal quads (skidmarks, bullet holes, blood, blast marks).
+        if (!isSprite && dst == D3DBLEND_ONE) return;
         IDirect3DVertexDeclaration9* decl = nullptr;
         if (FAILED(real->GetVertexDeclaration(&decl)) || !decl) return;
         D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH+1]{};
@@ -4165,7 +4205,7 @@ namespace
                 for (int k = 0; k < 3; ++k) p[k] = 0.5f * (loP[k] + hiP[k]);
                 corner[0] = 0.5f * (hiP[0] - loP[0]);
                 corner[1] = 0.5f * (std::max)(hiP[1] - loP[1], hiP[2] - loP[2]);
-                if (corner[0] < 0.02f && corner[1] < 0.02f) continue;
+                if (corner[0] < 0.006f && corner[1] < 0.006f) continue;
             }
             else if (!Copy(p,uintptr_t(address)+pos,sizeof(p)) || !Copy(corner,uintptr_t(address)+size,sizeof(corner)) ||
                 !Copy(&argb,uintptr_t(address)+color,4) || !(argb >> 24)) continue;
@@ -4202,7 +4242,7 @@ namespace
             }
             Protocol::Sprite s{};
             s.Radius = std::sqrt(corner[0]*corner[0] + corner[1]*corner[1]);
-            if (!(s.Radius > 0.015f && s.Radius < 5.f)) continue;
+            if (!(s.Radius > 0.006f && s.Radius < 5.f)) continue;
             for (int k = 0; k < 3; ++k)
             {
                 s.Position[k] = world[3][k] + p[0]*world[0][k] + p[1]*world[1][k] + p[2]*world[2][k];
