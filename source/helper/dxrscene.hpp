@@ -1073,7 +1073,8 @@ namespace DxrScene
                     break;
                 const uint32_t bindlessIdx = tier == Protocol::TextureTier::Close ? tierIndex :
                     tier == Protocol::TextureTier::Detailed ? (256u + tierIndex) :
-                    tier == Protocol::TextureTier::Standard ? (1088u + tierIndex) : UINT32_MAX;
+                    tier == Protocol::TextureTier::Standard ? (1088u + tierIndex) :
+                    tier == Protocol::TextureTier::Fallback ? (2368u + tierIndex) : UINT32_MAX;
                 if (bcFormat && bindlessIdx < Protocol::MaxBindlessTextures)
                 {
                     const DXGI_FORMAT dxgiFmt = bcFormat == Protocol::TextureFlags::Bc1 ? DXGI_FORMAT_BC1_UNORM :
@@ -1220,7 +1221,7 @@ namespace DxrScene
                             ++coverage[index].version;
                             const uint64_t mapOffset = uint64_t(index) * 16;
                             std::memcpy(dst + shared->TextureBytes + mapOffset, opacity, sizeof(opacity));
-                            const uint32_t header[4] = { 0u, record.Width, record.Height, record.Flags | (1u << 16u) | (bindlessIdx << 20u) };
+                            const uint32_t header[4] = { 0u, record.Width, record.Height, record.Flags | (1u << 16u) | (bindlessIdx << 17u) };
                             std::memcpy(dst + offset, header, sizeof(header));
                             if (!transitioned)
                             {

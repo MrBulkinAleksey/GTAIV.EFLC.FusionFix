@@ -105,7 +105,7 @@ namespace RenderScene
         constexpr uint32_t MipShift = 4u;
         constexpr uint32_t MipMask = 15u << 4u;
     }
-    constexpr uint32_t MaxBindlessTextures = 2368; // 256 Close + 832 Detailed + 1280 Standard
+    constexpr uint32_t MaxBindlessTextures = 4736; // 256 Close + 832 Detailed + 1280 Standard + 2368 Fallback
 
     struct TextureRecord
     {

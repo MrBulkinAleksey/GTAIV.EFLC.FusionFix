@@ -1071,14 +1071,13 @@ namespace
             format = SafeGetD3DFormat(reinterpret_cast<IDirect3DTexture9*>(key.d3d));
         if (!format) return 0;
 
-        // Native compressed BC1/BC2/BC3 bindless fast-path for Close (2048px), Detailed (1024px) and Standard (512px) tiers.
+        // Native compressed BC1/BC2/BC3 bindless fast-path for all 4 tiers: Close (2048px), Detailed (1024px), Standard (512px), Fallback (256px).
         const uint32_t maxBcDim = level == Protocol::TextureTier::Close ? 2048u :
-            level == Protocol::TextureTier::Detailed ? 1024u : 512u;
-        const bool canBindlessBc = (level == Protocol::TextureTier::Close || level == Protocol::TextureTier::Detailed ||
-            level == Protocol::TextureTier::Standard) &&
-            !key.lens && key.d3d &&
+            level == Protocol::TextureTier::Detailed ? 1024u :
+            level == Protocol::TextureTier::Standard ? 512u : 256u;
+        const bool canBindlessBc = !key.lens && key.d3d &&
             (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5) &&
-            width >= 64u && height >= 64u && width <= maxBcDim && height <= maxBcDim &&
+            width >= 32u && height >= 32u && width <= maxBcDim && height <= maxBcDim &&
             (width & 3u) == 0u && (height & 3u) == 0u;
         if (canBindlessBc && sizeof(Protocol::TextureRecord) < Protocol::TextureCapacity - bytes)
         {
@@ -1919,7 +1918,10 @@ namespace
         if (EffectNamed(shader, "gta_vehicle_paint1", true) || EffectNamed(shader, "gta_vehicle_paint2", true) ||
             EffectNamed(shader, "gta_vehicle_paint3", true)) return I::CarPaint;
         if (EffectNamed(shader, "gta_glass", true) || EffectNamed(shader, "gta_vehicle_vehglass", true) ||
-            EffectNamed(shader, "gta_glass_spec", true) || EffectNamed(shader, "gta_glass_normal_spec_reflect", true))
+            EffectNamed(shader, "gta_glass_spec", true) || EffectNamed(shader, "gta_glass_normal_spec_reflect", true) ||
+            EffectNamed(shader, "gta_glass_reflect", true) || EffectNamed(shader, "gta_alpha", true) ||
+            EffectNamed(shader, "gta_normal_alpha", true) || EffectNamed(shader, "gta_spec_alpha", true) ||
+            EffectNamed(shader, "gta_normal_spec_alpha", true))
             return I::ThinGlass;
         if (EffectNamed(shader, "gta_hair_sorted_alpha", true) || EffectNamed(shader, "gta_hair_sorted_alpha_exp", true)) return I::Hair;
         if (EffectNamed(shader, "gta_cutout_fence", true)) return I::Fence;
