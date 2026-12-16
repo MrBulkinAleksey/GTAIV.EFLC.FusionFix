@@ -45,13 +45,9 @@
 #include "dxr_ResolveVisibility.h"
 #include "dxr_ShadeRaster.h"
 #include "dxr_TraceRasterBounce.h"
-#include "dxr_SingleRasterBounce.h"
 #include "dxr_ClassifyRasterBounce.h"
 #include "dxr_DiffuseRasterBounce.h"
 #include "dxr_GlossyRasterBounce.h"
-#include "dxr_IntersectRasterBounce.h"
-#include "dxr_ResolveRasterBounce.h"
-#include "dxr_ShadeRasterBounce.h"
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 #include "dxr_FilterRasterWide.h"
@@ -1183,17 +1179,9 @@ namespace DxrReflections
                         cb.giMode |= 2097152u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && (!mixedLengths || (options & Protocol::RasterExperiment::CompactedBounce)));
-                    if (singleStep && !(cb.giMode & 256u))
-                    {
-                        if (options & Protocol::RasterExperiment::SplitBounce)
-                        {
-                            if (raster.splitReady) cb.giMode |= 2048u;
-                        }
-                        else if ((options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect)
-                            cb.giMode |= 32768u;
-                        else if ((options & Protocol::RasterExperiment::SingleBounce) && raster.singleBounce)
-                            cb.giMode |= 4096u;
-                    }
+                    if (singleStep && !(cb.giMode & 256u) &&
+                        (options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect)
+                        cb.giMode |= 32768u;
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1449,20 +1437,7 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nullptr);
-                            if (cb.giMode & 2048u)
-                            {
-                                cmd->SetPipelineState(raster.intersectBounce.Get());
-                                cmd->Dispatch(gx,gy,1);
-                                rasterStamp(8);
-                                UavBarrier(cmd,raster.endpoints.Get());
-                                cmd->SetPipelineState(raster.resolveBounce.Get());
-                                cmd->Dispatch(gx,gy,1);
-                                rasterStamp(9);
-                                UavBarrier(cmd,raster.endpoints.Get());
-                                cmd->SetPipelineState(raster.shadeBounce.Get());
-                                cmd->Dispatch(gx,gy,1);
-                            }
-                            else if (cb.giMode & 32768u)
+                            if (cb.giMode & 32768u)
                             {
                                 cmd->SetPipelineState(raster.classifyBounce.Get());
                                 cmd->Dispatch(gx,gy,1);
@@ -1481,7 +1456,7 @@ namespace DxrReflections
                             }
                             else
                             {
-                                cmd->SetPipelineState((cb.giMode & 4096u) ? raster.singleBounce.Get() : raster.bounce.Get());
+                                cmd->SetPipelineState(raster.bounce.Get());
                                 cmd->Dispatch((width+15)/16,(height+7)/8,1);
                             }
                         }

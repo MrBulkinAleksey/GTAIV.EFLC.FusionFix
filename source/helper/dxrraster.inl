@@ -15,10 +15,7 @@ struct RasterState
     ComPtr<ID3D12Resource> diffuseAlbedo, specularAlbedo, normalRoughness;
     bool exportGuides = false;
     ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs;
-    ComPtr<ID3D12PipelineState> intersectBounce, resolveBounce, shadeBounce;
-    ComPtr<ID3D12PipelineState> singleBounce, classifyBounce, diffuseBounce, glossyBounce;
-    bool singleFailed = false;
-    bool splitReady = false, splitFailed = false;
+    ComPtr<ID3D12PipelineState> classifyBounce, diffuseBounce, glossyBounce;
     bool compactReady = false, compactFailed = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
@@ -346,18 +343,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 world cache unavailable, using direct evaluation: %s",ex.what());
             }
         }
-        if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::SingleBounce) &&
-            !(scene.RasterDisabled() & Protocol::RasterExperiment::SplitBounce) && !r.singleBounce && !r.singleFailed)
-        {
-            try { Pipeline(r.singleBounce,log,"SingleRasterBounce",DxrSingleRasterBounceShader); }
-            catch (const std::exception& ex)
-            {
-                r.singleFailed = true;
-                log("DX12 single bounce unavailable, keeping unified pass: %s",ex.what());
-            }
-        }
         if (indirect && (scene.RasterDisabled() & Protocol::RasterExperiment::CompactedBounce) &&
-            !(scene.RasterDisabled() & Protocol::RasterExperiment::SplitBounce) && !r.compactReady && !r.compactFailed)
+            !r.compactReady && !r.compactFailed)
         {
             try
             {
@@ -380,31 +367,6 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             {
                 r.compactFailed = true;
                 log("DX12 compacted bounce unavailable, keeping unified pass: %s",ex.what());
-            }
-        }
-        if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::SplitBounce) &&
-            !r.splitReady && !r.splitFailed)
-        {
-            try
-            {
-                if (Pipeline(r.intersectBounce,log,"IntersectRasterBounce",DxrIntersectRasterBounceShader) &&
-                    Pipeline(r.resolveBounce,log,"ResolveRasterBounce",DxrResolveRasterBounceShader) &&
-                    Pipeline(r.shadeBounce,log,"ShadeRasterBounce",DxrShadeRasterBounceShader))
-                {
-                    const uint64_t bytes = uint64_t(texWidth)*texHeight*32;
-                    if (!r.endpoints)
-                    {
-                        if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
-                        r.endpoints = MakeBuffer(UINT(bytes));
-                    }
-                    r.splitReady = true;
-                    log("DX12 split bounce ready, %.1f MiB scratch",double(bytes)/1048576.0);
-                }
-            }
-            catch (const std::exception& ex)
-            {
-                r.splitFailed = true;
-                log("DX12 split bounce unavailable, keeping unified pass: %s",ex.what());
             }
         }
         if ((!cameraRays || rasterPrimary) && !r.visibility)
