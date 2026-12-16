@@ -330,6 +330,8 @@ namespace DxrReflections
             queryReadback.Reset();
             constantBuffer.Reset();
             mappedConstants = nullptr;
+            neeTriangleBuffer.Reset();
+            mappedNeeTriangles = nullptr;
             ReleaseSizeDependent();
             radianceCache.Reset();
             device = nullptr;
@@ -1204,6 +1206,8 @@ namespace DxrReflections
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
                 {
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
+                    if (mappedNeeTriangles)
+                        std::memcpy(static_cast<uint8_t*>(mappedNeeTriangles) + slot * sizeof(nee.triangles), nee.triangles, sizeof(nee.triangles));
                     uploadedNeeVersion[slot] = nee.DataVersion();
                 }
 
@@ -1836,7 +1840,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 32;
+        static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 64;
         DxrNrd::Denoiser nrd;
@@ -1851,11 +1855,11 @@ namespace DxrReflections
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);
-        static_assert(OptionsOffset - NeeOffset == 58112); // NeeGuides up to passOptions
+        static_assert(OptionsOffset - NeeOffset == 21248); // NeeGuides up to passOptions
         static constexpr UINT64 TreeOffset = OptionsOffset + 16;
         static constexpr UINT64 DetailsOffset = TreeOffset + sizeof(LightTree);
         static constexpr UINT64 SceneExtrasOffset = DetailsOffset + sizeof(Ripples::Details);
-        static_assert(SceneExtrasOffset + sizeof(SceneExtras) - NeeOffset == 65504);
+        static_assert(SceneExtrasOffset + sizeof(SceneExtras) - NeeOffset == 28640);
         static constexpr UINT64 EffectsOffset = (SceneExtrasOffset + sizeof(SceneExtras) + 255) & ~UINT64(255);
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
@@ -1930,7 +1934,7 @@ namespace DxrReflections
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
-        ComPtr<ID3D12Resource> constantBuffer;
+        ComPtr<ID3D12Resource> constantBuffer, neeTriangleBuffer;
         // Match the actual reflection frames. Game updates can be skipped and
         // the compact dimmer table can be reordered on every scene upload.
         struct LensRow
@@ -2022,6 +2026,7 @@ namespace DxrReflections
         }
 
         void* mappedConstants = nullptr;
+        void* mappedNeeTriangles = nullptr;
         uint64_t timestampFreq = 0;
         UINT slot = 0;
         float targetAtSubmit[FrameSlots]{};
@@ -2469,6 +2474,10 @@ namespace DxrReflections
                 "could not create DXR constant buffer");
             const D3D12_RANGE noRead{ 0, 0 };
             Check(constantBuffer->Map(0, &noRead, &mappedConstants), "could not map DXR constant buffer");
+            cbDesc.Width = sizeof(nee.triangles) * FrameSlots;
+            Check(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&neeTriangleBuffer)),
+                "could not create DXR NEE triangle buffer");
+            Check(neeTriangleBuffer->Map(0, &noRead, &mappedNeeTriangles), "could not map DXR NEE triangle buffer");
             std::fill_n(uploadedNeeVersion, FrameSlots, uint64_t(0));
 
             radianceCache = CreateUavTexture(RadianceWidth, RadianceHeight, DXGI_FORMAT_R32_UINT);
@@ -2675,6 +2684,16 @@ namespace DxrReflections
             makeTexSrv(29, nrdReady ? nrd.outSpecRadHit.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(30, raster.farTarget.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(31, nrdReady ? nrd.outShadow.resource.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC nd{};
+                nd.Format = DXGI_FORMAT_UNKNOWN;
+                nd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                nd.Buffer.FirstElement = slot * NeeCache::Capacity;
+                nd.Buffer.NumElements = NeeCache::Capacity;
+                nd.Buffer.StructureByteStride = sizeof(NeeCache::Triangle);
+                device->CreateShaderResourceView(neeTriangleBuffer.Get(), &nd, CpuHandle(32));
+            }
             if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
             {
                 uploadedBindlessVersion[slot] = scene.BindlessVersion();

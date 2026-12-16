@@ -12,13 +12,17 @@ namespace DxrReflections
     // Geometry proposals only. Visibility, animated UVs and radiance are evaluated at the hit.
     class NeeCache
     {
-        static constexpr size_t Capacity = 768;
+    public:
+        static constexpr size_t Capacity = 4096;
         struct Triangle
         {
             float p[3], gain;
             float u[3], area;
             float v[3], radius;
         };
+        static_assert(sizeof(Triangle) == 48);
+
+    private:
         uint64_t revision{};
         float anchor[3]{};
         bool valid{}, populated{};
@@ -29,10 +33,10 @@ namespace DxrReflections
     public:
         struct Data
         {
-            Triangle triangles[Capacity];
             uint32_t cells[1024][4]; // 1-based indices
         } data{};
-        static_assert(sizeof(Triangle) == 48 && sizeof(Data) == 53248);
+        static_assert(sizeof(Data) == 16384);
+        Triangle triangles[Capacity]{};
 
         uint64_t DataVersion() const { return dataVersion; }
 
@@ -90,7 +94,7 @@ namespace DxrReflections
                 for (size_t j = 0; j < b.triangleCount && count < Capacity; ++j)
                 {
                     const auto& src = geometry[b.firstTriangle + j];
-                    auto& dst = data.triangles[count];
+                    auto& dst = triangles[count];
                     dst = { {}, gains[entry.second] / 64.0f, {}, src.Area(), {}, 0 };
                     float center[3], r2[3]{};
                     for (int a = 0; a < 3; ++a)
