@@ -1442,9 +1442,10 @@ namespace DxrReflections
                         }
                         if (cb.flags & F::Fog)
                         {
-                            // Run fog integration synchronously on the direct queue after cloud LUTs are built
-                            // and transitioned to SRV, avoiding both cross-queue lightGrid races and UAV/SRV state faults.
-                            integrate(cmd);
+                            // The volume reads immutable scene inputs. The direct queue
+                            // can rasterize, resolve materials and bin lights before joining.
+                            if (startAsync([](ID3D12GraphicsCommandList*) {})) joinAsync();
+                            else integrate(cmd);
                             TransitionLighting(cmd,froxels.Get(),true);
                         }
                         rasterStamp(3);
