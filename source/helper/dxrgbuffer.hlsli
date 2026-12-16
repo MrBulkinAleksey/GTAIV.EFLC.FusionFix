@@ -389,8 +389,8 @@ float3 PrimarySkyRadiance(float3 dir)
     float up = saturate(dir.z);
     float daylight = saturate(1.0-nightEmission);
     float storm = saturate(wetness*0.75 + max(0.0,gridOrigin.z-0.65)*1.4);
-    float3 zenith = max(skyZenithColor,float3(0.015,0.025,0.05)*nightEmission);
-    float3 horizon = max(skyHorizonColor,float3(0.03,0.04,0.065)*nightEmission);
+    float3 zenith = max(skyZenithColor, lerp(float3(0.015,0.025,0.05), float3(0.10,0.24,0.56), daylight));
+    float3 horizon = max(skyHorizonColor, lerp(float3(0.03,0.04,0.065), float3(0.32,0.44,0.62), daylight));
     float3 sky = lerp(horizon,zenith,pow(up,0.52));
     // Desaturate and darken the upper sky slightly during rain/storm weather.
     float luma = dot(sky,float3(0.2126,0.7152,0.0722));
@@ -461,14 +461,6 @@ float3 PrimarySkyRadiance(float3 dir)
                     sky += float3(1.8, 2.2, 3.2) * flash * smoothstep(0.0045, 0.0008, boltDist);
             }
         }
-    }
-    // If the host game supplied an HDR sky/environment map (t16), blend it
-    // seamlessly above the horizon while keeping the procedural dome as fallback.
-    if (environmentOrigin.w > 0.0 && dir.z >= 0.12)
-    {
-        float3 envSky = PaneSky(dir);
-        if (all(isfinite(envSky)) && RadiancePeak(envSky) > 0.0001)
-            sky = lerp(sky,envSky,smoothstep(0.12,0.28,dir.z));
     }
     return max(sky,0.0);
 }
@@ -866,9 +858,12 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
             if (old.w > 0.0)
             {
                 float2 delta = UnpackHalf2(s.panes.w)*float2(renderSize)+previousJitter-jitter;
-                float confidence = 1.0-smoothstep(0.5,12.0,length(delta));
-                float keep = min(1.0,(0.2+RadiancePeak(light)*3.0)/max(RadiancePeak(old.rgb),1e-5));
-                light = lerp(light,old.rgb,keep*lerp(0.35,parity == 22u ? 0.94 : 0.86,confidence));
+                float confidence = 1.0-smoothstep(0.5,10.0,length(delta));
+                float lNew = RadiancePeak(light);
+                float lOld = RadiancePeak(old.rgb);
+                float keep = min(1.0,(0.15+min(lNew,lOld)*2.5)/max(max(lNew,lOld),1e-4));
+                float maxWeight = (s.material.y & (1u<<24u)) ? 0.45 : (parity == 22u ? 0.90 : 0.84);
+                light = lerp(light,old.rgb,keep*lerp(0.25,maxWeight,confidence));
             }
         }
     }
@@ -1026,8 +1021,11 @@ float3 RasterSpecHistory(uint2 p, RasterSurface s, float3 light, float z, bool s
             {
                 float2 delta = UnpackHalf2(s.panes.w)*float2(renderSize)+previousJitter-jitter;
                 float confidence = 1.0-smoothstep(0.5,8.0,length(delta));
-                float keep = min(1.0,(0.15+RadiancePeak(light)*2.5)/max(RadiancePeak(old.rgb),1e-5));
-                light = lerp(light,old.rgb,keep*lerp(0.25,0.78,confidence));
+                float lNew = RadiancePeak(light);
+                float lOld = RadiancePeak(old.rgb);
+                float keep = min(1.0,(0.15+min(lNew,lOld)*2.5)/max(max(lNew,lOld),1e-4));
+                float maxWeight = (s.material.y & (1u<<24u)) ? 0.40 : 0.78;
+                light = lerp(light,old.rgb,keep*lerp(0.20,maxWeight,confidence));
             }
         }
     }

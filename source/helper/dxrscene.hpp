@@ -180,6 +180,7 @@ namespace DxrScene
         ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
         uint32_t BindlessVersion() const { return bindlessVersion; }
+        uint32_t BindlessSlotVersion(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessSlotVersions[i] : 0u; }
         uint32_t PlacedInstances() const { return placedInstances; }
         struct RasterPacket
         {
@@ -685,6 +686,7 @@ namespace DxrScene
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
         ComPtr<ID3D12Resource> bindlessTextures[Protocol::MaxBindlessTextures];
         DXGI_FORMAT bindlessFormats[Protocol::MaxBindlessTextures]{};
+        uint32_t bindlessSlotVersions[Protocol::MaxBindlessTextures]{};
         uint32_t bindlessVersion = 0;
         uint32_t billboardCount = 0;
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
@@ -1136,6 +1138,7 @@ namespace DxrScene
                                 staging.push_back(std::move(bindlessTextures[bindlessIdx]));
                             bindlessTextures[bindlessIdx] = std::move(tex);
                             bindlessFormats[bindlessIdx] = dxgiFmt;
+                            ++bindlessSlotVersions[bindlessIdx];
                             ++bindlessVersion;
 
                             if (!textureSizes[index]) ++residentTextures;

@@ -1019,8 +1019,8 @@ namespace
         // Slots touched in this packet cannot be recycled until the next one.
         std::bitset<Connection::LookupCount> valid{};
         bool reuse = false;
-        uint32_t regular = 32; // 512 KiB for the scene
-        uint32_t close = 64;   // up to one additional 512-square texture
+        uint32_t regular = 128; // faster streaming for Standard/Fallback compressed textures
+        uint32_t close = 128;   // up to two additional 512-square textures
     };
 
     uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, Protocol::TextureTier level,
