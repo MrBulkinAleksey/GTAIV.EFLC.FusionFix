@@ -5024,6 +5024,7 @@ namespace
                     const float radiusHD = std::sqrt(DetailedBuildingRadiusSquared) - 16.f*pressure;
                     const bool native = g.nativeAlpha > 0 && g.nativeAlpha < 239;
                     const int detail = native ? g.nativeAlpha :
+                        (g.nativeAlpha >= 239 && distance < 220.f) ? 255 :
                         int(255.f * std::clamp((radiusHD+18.f-distance)/36.f,0.f,1.f));
                     if (detail < 255)
                     {
