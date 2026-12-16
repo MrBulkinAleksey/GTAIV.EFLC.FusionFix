@@ -1461,7 +1461,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                     hit.worldNormal = normalize(lerp(hit.worldNormal, flatN, puddleMask * 0.92));
                 }
             }
-            if (!hit.dynamic && !hit.foliage && !hit.storefront && hit.t < 20.0 && hit.metallic < 0.25 && puddleMask < 0.5)
+            if (!hit.dynamic && !hit.foliage && hit.roughness > 0.2 && hit.t < 20.0 && hit.metallic < 0.25 && puddleMask < 0.5)
             {
                 float fade = (1.0 - smoothstep(10.0, 20.0, hit.t)) * (1.0 - puddleMask);
                 float3 p3 = pos * 14.0;
@@ -1471,15 +1471,19 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 hit.worldNormal = normalize(hit.worldNormal + microGrad - hit.worldNormal * dot(hit.worldNormal, microGrad));
                 hit.roughness = saturate(hit.roughness + (g1 * 0.5 + g2 * 0.5) * 0.075 * fade);
             }
-            if (hit.staticBuilding && !hit.dynamic && hit.emissive && nightEmission > 0.12 &&
-                abs(hit.worldNormal.z) < 0.35 && hit.t < 180.0 && RadiancePeak(hit.albedo) > 0.12)
+            if (hit.staticBuilding && !hit.dynamic && !hit.foliage && hit.roughness < 0.25 && nightEmission > 0.12 &&
+                abs(hit.worldNormal.z) < 0.35 && hit.t < 180.0 && RadiancePeak(hit.albedo) > 0.25)
             {
                 float3 roomScale = float3(3.6, 3.6, 3.2);
                 float3 rPos = pos / roomScale;
                 float3 rCell = floor(rPos);
                 float3 rFrac = frac(rPos);
                 float3 rDir = ray.Direction / roomScale;
-                float3 tMax = ((step(0.0, rDir) - rFrac) / (rDir + (abs(rDir) < 1e-4 ? 1e-4 : 0.0)));
+                float3 safeRDir = float3(
+                    abs(rDir.x) < 1e-4 ? 1e-4 : rDir.x,
+                    abs(rDir.y) < 1e-4 ? 1e-4 : rDir.y,
+                    abs(rDir.z) < 1e-4 ? 1e-4 : rDir.z);
+                float3 tMax = (step(0.0, rDir) - rFrac) / safeRDir;
                 float tRoom = min(tMax.x, min(tMax.y, tMax.z));
                 float3 hitR = saturate(rFrac + rDir * max(tRoom, 0.0));
                 float roomHash = frac(sin(dot(rCell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
