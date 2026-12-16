@@ -1311,6 +1311,16 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             if (surface.y & 65535u)
                 dirtMask = SampleTexturePool(surface.y & 65535u, (surface.x & 8u) ? uv : uv1).r;
         }
+        if (!isVehicle && (surface.x & 8u) && surface.y && material.y)
+        {
+            const uint3 cdata = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
+            const float4 vc = UnpackRgba8(cdata.x) * (1.0 - bary.x - bary.y) +
+                UnpackRgba8(cdata.y) * bary.x + UnpackRgba8(cdata.z) * bary.y;
+            if (surface.y >> 16u)
+                tex = lerp(tex, SampleTextureRGBALod(surface.y >> 16u, uv, lod).rgb, saturate(vc.r));
+            if (surface.y & 65535u)
+                tex = lerp(tex, SampleTextureRGBALod(surface.y & 65535u, uv, lod).rgb, saturate(vc.g));
+        }
         if (!isVehicle && surface.w && material.y && (surface.x & 128u))
         {
             uint row = (surface.w >> 16u) - 1u;
@@ -1399,7 +1409,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         const uint3 codes = uint3(meta.w, meta.w >> 8u, meta.w >> 16u) & 255u;
         const float3 values = (float3(codes) - 1.0) / 254.0;
-        if (codes.x) info.roughness = max(0.045, values.x * roughMetal.x);
+        if (codes.x) info.roughness = (codes.x == 1u && codes.y >= 250u) ? 0.01 : max(0.045, values.x * roughMetal.x);
         if (profile >= 1u && profile <= 4u) wetLimit = values.y;
         else if (codes.y) info.metallic = values.y * roughMetal.y;
         if (codes.z) info.specular = values.z;

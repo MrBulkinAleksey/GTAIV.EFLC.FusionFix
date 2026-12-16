@@ -1292,6 +1292,11 @@ namespace
                 mesh.grcTexture = resolved;
                 mesh.diffuseParameter = params + i * sizeof(uintptr_t);
             }
+            else if (!has("envmap") && !has("reflect") && EffectNamed(shader, "gta_terrain", false))
+            {
+                if (!mesh.liveryTexture) mesh.liveryTexture = resolved;
+                else if (!mesh.dirtTexture) mesh.dirtTexture = resolved;
+            }
         }
     }
 
@@ -1866,6 +1871,14 @@ namespace
         if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
             mesh.surface |= S::Skin | S::Opaque;
         if (EffectNamed(shader,"gta_wire",true)) mesh.surface |= S::Dry;
+        if (EffectNamed(shader,"gta_mirror",true))
+        {
+            mesh.materialFlags |= I::Metal;
+            mesh.surface |= S::Pbr | S::Dry | S::Opaque;
+            mesh.pbr = 1u | (255u << 8u) | (255u << 16u);
+        }
+        if (EffectNamed(shader,"gta_terrain",false))
+            mesh.surface |= S::Livery;
         if (mesh.surface & S::Interior || EffectNamed(shader,"gta_vehicle_badges",true) ||
             EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
             EffectNamed(shader,"gta_vehicle_lights",true) || EffectNamed(shader,"gta_vehicle_nosplash",true))
