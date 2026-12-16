@@ -1176,8 +1176,8 @@ namespace DxrReflections
                     if (hudOverlay)
                         cb.giMode |= 1048576u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
-                        (frame->Fx.Debug == 22u && (cb.giMode & 16u) && !mixedLengths);
-                    if (cameraRays && singleStep && !(cb.giMode & 256u))
+                        (frame->Fx.Debug == 22u && (cb.giMode & 16u) && (!mixedLengths || (options & Protocol::RasterExperiment::CompactedBounce)));
+                    if (singleStep && !(cb.giMode & 256u))
                     {
                         if (options & Protocol::RasterExperiment::SplitBounce)
                         {

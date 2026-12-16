@@ -1091,7 +1091,7 @@ namespace
             size_t copiedBytes = 0;
             if (TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, payload, avail, copiedMips, copiedBytes))
             {
-                const uint32_t cost = (std::max)(1u, static_cast<uint32_t>(copiedBytes / (64u * 64u * 4u)));
+                const uint32_t cost = (std::min)(4u, (std::max)(1u, static_cast<uint32_t>(copiedBytes >> 18)));
                 auto& bcBudget = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
                 if (cost <= bcBudget)
                 {

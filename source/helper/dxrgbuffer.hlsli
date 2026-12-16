@@ -1467,7 +1467,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
     if ((giMode & 1048576u) && !(giMode & 524288u))
     {
         float4 hud = hudOverlayTex[p];
-        colour = lerp(colour, hud.rgb, saturate(hud.a));
+        if (hud.a > 0.01 && any(hud.rgb > 0.002))
+            colour = lerp(colour, hud.rgb, saturate(hud.a));
     }
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
 }
@@ -1760,7 +1761,8 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     finalRgb *= postFxScreen.xyz;
     float luma = dot(finalRgb, float3(0.2126, 0.7152, 0.0722));
     finalRgb = lerp(finalRgb, luma.xxx, postFxGrade.x);
-    finalRgb = 0.18 * pow(max(finalRgb * (1.0 / 0.18), 0.0), clamp(postFxGrade.y, 0.75, 1.25));
+    finalRgb = 0.18 * pow(max(finalRgb * (1.0 / 0.18), 1e-6), clamp(postFxGrade.y, 0.75, 1.25));
+    if (!all(isfinite(finalRgb))) finalRgb = 0.0;
     if (postFxScreen.w > 0.001)
     {
         float2 ndc = (float2(p) + 0.5) / float2(renderSize) * 2.0 - 1.0;
@@ -1772,7 +1774,8 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     if (giMode & 1048576u)
     {
         float4 hud = hudOverlayTex[p];
-        finalRgb = lerp(finalRgb, hud.rgb, saturate(hud.a));
+        if (hud.a > 0.01 && any(hud.rgb > 0.002))
+            finalRgb = lerp(finalRgb, hud.rgb, saturate(hud.a));
     }
     litComposite[p] = float4(min(finalRgb, 65504.0), 1.0);
 #else

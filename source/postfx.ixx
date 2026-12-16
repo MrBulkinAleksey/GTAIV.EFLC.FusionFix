@@ -1296,14 +1296,14 @@ private:
         if (!R.HudExtract_PS)
         {
             static constexpr char kHudExtractAsm[] =
-                "ps_3_0\n"
-                "def c0, 1.0, 1.0, 1.0, 0.015\n"
+                "ps_2_0\n"
+                "def c0, 1.0, 1.0, 1.0, 0.02\n"
                 "def c1, 1.0, 0.0, 0.0, 0.0\n"
-                "dcl_texcoord v0.xy\n"
+                "dcl t0.xy\n"
                 "dcl_2d s0\n"
                 "dcl_2d s1\n"
-                "texld r0, v0, s0\n"
-                "texld r1, v0, s1\n"
+                "texld r0, t0, s0\n"
+                "texld r1, t0, s1\n"
                 "sub r2, r0, r1\n"
                 "abs r2, r2\n"
                 "dp3 r2.x, r2, c0\n"

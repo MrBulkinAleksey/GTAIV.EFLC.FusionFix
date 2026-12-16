@@ -329,7 +329,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 single bounce unavailable, keeping unified pass: %s",ex.what());
             }
         }
-        if (cameraRays && indirect && (scene.RasterDisabled() & Protocol::RasterExperiment::CompactedBounce) &&
+        if (indirect && (scene.RasterDisabled() & Protocol::RasterExperiment::CompactedBounce) &&
             !(scene.RasterDisabled() & Protocol::RasterExperiment::SplitBounce) && !r.compactReady && !r.compactFailed)
         {
             try
