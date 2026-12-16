@@ -1416,7 +1416,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     {
         float t;
         uint tag;
-        float4 emission = ReflectionEmission(ray,reach,t,tag,hit.vehicleOwner);
+        float4 emission = ReflectionEmission(ray,reach,t,tag,hit.vehicleOwner,false,true);
         float paneWeight = f16tof32(s.material.w>>16u);
         uint tint = s.panes.x;
         float3 transmission = float3(tint&1023u,(tint>>10u)&1023u,(tint>>20u)&1023u)*(emission.a/1023.0);

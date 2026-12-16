@@ -871,7 +871,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
 
 // A deferred light illuminates surfaces but has no triangles of its own. Test only
 // apertures along the reflected segment, stopping at the first opaque surface.
-float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false)
+float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false, bool skipLampSpheres = false)
 {
     dynamicEmission = 0u;
     if (lightCount == 0u)
@@ -905,7 +905,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
     float nearest = solidDistance;
     float3 glow = 0.0;
     [loop]
-    while (any(mask != 0u))
+    while (!skipLampSpheres && any(mask != 0u))
     {
         const uint word = mask.x != 0u ? 0u : 1u;
         const uint bit = firstbitlow(mask[word]) + word * 32u;
@@ -990,9 +990,9 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     depth = min(depth,t);
 }
 
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false)
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false, bool skipLampSpheres = false)
 {
-    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner,mainReflection);
+    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner,mainReflection,skipLampSpheres);
     if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return result;
     // FillSprites puts the native siren quads first. An opaque lamp or
     // sign behind a pulled-forward quad must not mask that quad.
