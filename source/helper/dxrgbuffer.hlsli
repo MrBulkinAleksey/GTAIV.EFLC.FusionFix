@@ -1555,16 +1555,18 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float3 n = UnpackOctUint(s.geometry.y);
     float2 rm = UnpackHalf2(s.material.x);
     float3 base = float3(UnpackHalf2(s.geometry.z),UnpackHalf2(s.geometry.w).x);
-    bool demod = (giMode & 16384u) != 0u && rm.x >= 0.15 && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    bool splitSpec = (giMode & 32768u) != 0u;
+    bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base,0.04);
     float3 centerDemod = demod ? center.rgb/baseSafe : center.rgb;
     float3 sum = centerDemod;
     float total = 1.0;
-    float blur = smoothstep(0.05,0.50,rm.x);
+    float specBlur = smoothstep(0.05,0.50,rm.x);
+    float blur = splitSpec ? max(0.65, specBlur) : specBlur;
     float tolerance = max(0.035,0.006*center.w);
     float centerLuma = dot(centerDemod, float3(0.2126, 0.7152, 0.0722));
 #ifdef DXR_FILTER_WIDE
-    float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,blur);
+    float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,specBlur);
     if (!demod)
     {
         float3 direct = litComposite[p].rgb;
@@ -1589,7 +1591,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         if (tap.w <= 0.0 || dz >= tolerance) continue;
         RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
         float2 otherRm = UnpackHalf2(other.material.x);
-        if (otherRm.x < 0.15 || otherRm.y >= 0.5) continue;
+        if ((!splitSpec && otherRm.x < 0.15) || otherRm.y >= 0.5) continue;
         float alignment = dot(n,UnpackOctUint(other.geometry.y));
         float2 delta = abs(rm-otherRm);
         float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
