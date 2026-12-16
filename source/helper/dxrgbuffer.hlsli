@@ -1515,7 +1515,9 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             {
                 const float baseFloor = ((giMode & 16u) && budgetPressure >= 0.85) ? 0.30 : 0.22;
                 bool underRoof = interiorFactor > 0.5;
-                if (!underRoof)
+                // Trace roofRay once per 2x2 quad (lane 0) and broadcast via quad intrinsic (-75% roof rays).
+                uint quadRoof = 0u;
+                if (!underRoof && ((p.x | p.y) & 1u) == 0u)
                 {
                     RayDesc roofRay;
                     roofRay.Origin = pos + hit.worldNormal * 0.55;
@@ -1525,8 +1527,10 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq;
                     rq.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, roofRay);
                     rq.Proceed();
-                    underRoof = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                    quadRoof = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1u : 0u;
                 }
+                if (!underRoof)
+                    underRoof = QuadReadLaneAt(quadRoof, 0u) != 0u;
                 const float floorScale = interiorFactor > 0.5 ? (baseFloor * 0.12) :
                     underRoof ? (baseFloor * 0.45) : baseFloor;
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
@@ -1875,8 +1879,9 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
                 chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
             uint seed = Hash(index ^ (frame*0x85ebca6bu));
             glossy = Random(seed) < chance;
-            // Under NRD RELAX, trace diffuse bounce at checkerboard half-rate (glossy stays full-res).
-            if (!glossy && (giMode & 8388608u) != 0u && ((p.x ^ p.y ^ frame) & 1u) != 0u)
+            // Under NRD RELAX, trace diffuse and rough glossy (roughness >= 0.35) at checkerboard half-rate;
+            // sharp reflections (roughness < 0.35) stay full-resolution.
+            if ((!glossy || h.roughness >= 0.35) && (giMode & 8388608u) != 0u && ((p.x ^ p.y ^ frame) & 1u) != 0u)
             {
                 active = false;
             }
@@ -2666,11 +2671,14 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base, 0.04);
     float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
-    // Bilateral 4-tap fill for checkerboard-skipped diffuse pixels under NRD RELAX.
-    if (((p.x ^ p.y ^ frame) & 1u) != 0u && RadiancePeak(diffSig.rgb) < 1e-6)
+    float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
+    // Bilateral 4-tap fill for checkerboard-skipped diffuse and rough-glossy pixels under NRD RELAX.
+    bool fillDiff = ((p.x ^ p.y ^ frame) & 1u) != 0u && RadiancePeak(diffSig.rgb) < 1e-6;
+    bool fillSpec = splitSpec && ((p.x ^ p.y ^ frame) & 1u) != 0u && rm.x >= 0.35 && RadiancePeak(specRad) < 1e-6;
+    if (fillDiff || fillSpec)
     {
-        float3 sumD = 0.0;
-        float sumW = 0.0;
+        float3 sumD = 0.0, sumS = 0.0;
+        float sumWD = 0.0, sumWS = 0.0;
         static const int2 offs[4] = { int2(-1,0), int2(1,0), int2(0,-1), int2(0,1) };
         [unroll] for (uint k = 0u; k < 4u; ++k)
         {
@@ -2686,15 +2694,27 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
             float w = pow(saturate(dot(n, nn)), 8.0) * exp(-zRatio * 12.0);
             if (w > 1e-4)
             {
-                float3 nBase = max(float3(UnpackHalf2(ns.geometry.z), UnpackHalf2(ns.geometry.w).x), 0.04);
-                float3 nRad = demod ? (nSig.rgb / nBase) : nSig.rgb;
-                sumD += nRad * w;
-                sumW += w;
+                if (fillDiff)
+                {
+                    float3 nBase = max(float3(UnpackHalf2(ns.geometry.z), UnpackHalf2(ns.geometry.w).x), 0.04);
+                    float3 nRad = demod ? (nSig.rgb / nBase) : nSig.rgb;
+                    sumD += nRad * w;
+                    sumWD += w;
+                }
+                if (fillSpec)
+                {
+                    float4 nsSig = CurrentSpecSignal(uq);
+                    if (nsSig.w > 0.0)
+                    {
+                        sumS += nsSig.rgb * w;
+                        sumWS += w;
+                    }
+                }
             }
         }
-        if (sumW > 1e-4) diffRad = sumD / sumW;
+        if (fillDiff && sumWD > 1e-4) diffRad = sumD / sumWD;
+        if (fillSpec && sumWS > 1e-4) specRad = sumS / sumWS;
     }
-    float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
     diffRad = all(isfinite(diffRad)) ? clamp(diffRad, 0.0, 65504.0) : 0.0;
     specRad = all(isfinite(specRad)) ? clamp(specRad, 0.0, 65504.0) : 0.0;
     float2 mv = UnpackHalf2(s.panes.w);
