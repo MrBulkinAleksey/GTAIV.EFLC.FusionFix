@@ -1032,7 +1032,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) return false;
     ray.Origin = origin+n*0.025;
     ray.TMin = 0.025;
-    ray.TMax = min(maxRayDistance,glossy ? 64.0 : 20.0);
+    ray.TMax = min(maxRayDistance,glossy ? 64.0 : lerp(18.0, 13.0, saturate(budgetPressure)));
     return true;
 }
 
@@ -1083,7 +1083,8 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         {
             SurfaceHit endpoint;
             float3x4 transform;
-            found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,false,endpoint,transform);
+            uint traceFlags = (!glossy && firstHit.t > 18.0) ? RAY_FLAG_CULL_NON_OPAQUE : RAY_FLAG_NONE;
+            found = IntersectMaterial(ray,traceFlags,k>0u,false,endpoint,transform);
             if ((giMode & 64u) && (parity == 21u || parity == 22u))
             {
                 RasterCount(8u);
@@ -1422,9 +1423,10 @@ uint PrepareBounce(uint2 p)
     // chain held samples across pixels as the 2x2 update phase rotates.
     float2 reprojection = motion+previousJitter-jitter;
     bool samePixel = (giMode & 128u) && dot(motion,motion) < 0.01;
+    bool allowMotionReuse = (giMode & 4194304u) != 0u && hit.roughness >= 0.45 && dot(motion, motion) < 25.0;
     if ((giMode & 20u) == 20u && roughStatic && !RasterRepresentative(p) &&
-        s.panes.x == 0x3fffffffu && !s.panes.y && dot(motion,motion) < 0.25 &&
-        (samePixel || all(abs(reprojection) < 0.5)))
+        s.panes.x == 0x3fffffffu && !s.panes.y &&
+        (allowMotionReuse || (dot(motion,motion) < 0.25 && (samePixel || all(abs(reprojection) < 0.5)))))
     {
         float4 old = PreviousSignal(p,s,samePixel);
         if (old.w > 0.0)
