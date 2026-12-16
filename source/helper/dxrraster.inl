@@ -5,7 +5,7 @@ struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter, filterWide;
+    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter, filterWide, filterFinal;
     ComPtr<ID3D12PipelineState> postFxExtract, postFxCombine;
     bool postFxFailed = false;
     ComPtr<ID3D12PipelineState> cloudVolume, skyCloudLut, renderClouds;
@@ -19,7 +19,7 @@ struct RasterState
     bool compactReady = false, compactFailed = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
-    ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2];
+    ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
     UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
@@ -154,6 +154,8 @@ void CreateRasterTargets()
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
     for (auto& h : r.specHistory) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+    r.filterScratch = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+    for (auto& m : r.moments) m = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
     const UINT halfW = (texWidth + 1u) / 2u, halfH = (texHeight + 1u) / 2u;
     for (auto& h : r.cloudsHistory) h = CreateUavTexture(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT);
     if (!r.cloudBaseVol)
@@ -287,6 +289,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 if (!Pipeline(r.filter,log,"FilterRaster",DxrFilterRasterShader)) return false;
                 if ((scene.RasterDisabled() & Protocol::RasterExperiment::DemodFilter) && !r.filterWide)
                     Pipeline(r.filterWide,log,"FilterRasterWide",DxrFilterRasterWideShader);
+                if ((scene.RasterDisabled() & Protocol::RasterExperiment::DemodFilter) && r.filterWide && !r.filterFinal)
+                    Pipeline(r.filterFinal,log,"FilterRasterFinal",DxrFilterRasterFinalShader);
             }
             catch (const std::exception& ex)
             {

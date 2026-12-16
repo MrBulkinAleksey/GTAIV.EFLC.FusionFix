@@ -35,6 +35,9 @@ RWTexture3D<float4> cloudDetailVolUav : register(u50);
 RWTexture2D<float4> skyCloudLutUav : register(u51);
 RWTexture2D<float4> cloudsHistoryA : register(u52);
 RWTexture2D<float4> cloudsHistoryB : register(u53);
+RWTexture2D<float4> filterScratch : register(u54);
+RWTexture2D<float4> momentsA : register(u55);
+RWTexture2D<float4> momentsB : register(u56);
 
 uint RasterHalf(float2 v)
 {
@@ -1155,12 +1158,24 @@ float4 PreviousSignal(uint2 p, RasterSurface s, bool samePixel = false)
     return 0.0;
 }
 
+float4 CurrentMoments(uint2 p)
+{
+    return (frame & 1u) ? momentsB[p] : momentsA[p];
+}
+
 float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stable, float4 signal)
 {
+    float luma = dot(light, float3(0.2126, 0.7152, 0.0722));
+    float m1 = luma, m2 = luma * luma, histLen = 1.0;
     if (stable)
     {
         // A held sample already includes pane transmission and atmospheric light.
-        if (signal.w < 0.0) light = signal.rgb;
+        if (signal.w < 0.0)
+        {
+            light = signal.rgb;
+            luma = dot(light, float3(0.2126, 0.7152, 0.0722));
+            m1 = luma; m2 = luma * luma; histLen = 8.0;
+        }
         else
         {
             float4 old = PreviousSignal(p,s);
@@ -1172,13 +1187,33 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
                 float lOld = RadiancePeak(old.rgb);
                 float keep = min(1.0,(0.15+min(lNew,lOld)*2.5)/max(max(lNew,lOld),1e-4));
                 float maxWeight = (s.material.y & (1u<<24u)) ? 0.45 : (parity == 22u ? 0.90 : 0.84);
-                light = lerp(light,old.rgb,keep*lerp(0.25,maxWeight,confidence));
+                float w = keep*lerp(0.25,maxWeight,confidence);
+                light = lerp(light,old.rgb,w);
+                if (giMode & 4194304u)
+                {
+                    float2 prev = float2(p)+0.5-jitter+UnpackHalf2(s.panes.w)*float2(renderSize)+previousJitter;
+                    uint2 tap = min(uint2(max(prev, 0.0)), renderSize - 1u);
+                    float4 oldM = (frame & 1u) ? momentsA[tap] : momentsB[tap];
+                    if (all(isfinite(oldM)) && oldM.w > 0.0)
+                    {
+                        float mw = min(w, 0.85);
+                        m1 = lerp(luma, oldM.x, mw);
+                        m2 = lerp(luma * luma, oldM.y, mw);
+                        histLen = min(oldM.z + 1.0, 32.0);
+                    }
+                }
             }
         }
     }
     float4 value = float4(light,stable ? z : 0.0);
     if (frame & 1u) rasterHistoryB[p] = value;
     else rasterHistoryA[p] = value;
+    if (giMode & 4194304u)
+    {
+        float4 mVal = float4(clamp(m1, 0.0, 65504.0), clamp(m2, 0.0, 65504.0), histLen, stable ? z : 0.0);
+        if (frame & 1u) momentsB[p] = mVal;
+        else momentsA[p] = mVal;
+    }
     return light;
 }
 
@@ -1752,16 +1787,24 @@ float3 FilterSpecChannel(uint2 p, RasterSurface s, float3 n, float2 rm, float to
     return (sum+nSum)/(total+nWeight);
 }
 
-// Spatial taps read the completed temporal buffer (or the scratch pass in
-// 2-pass a-trous mode). The live temporal history texture stays unblurred.
+// Spatial taps read the completed temporal buffer (or scratch passes in
+// 2/3-pass SVGF a-trous mode). The live temporal history texture stays unblurred.
 [numthreads(8,8,1)]
 void FilterRaster(uint3 tid : SV_DispatchThreadID)
 {
     uint2 p = tid.xy;
     if (any(p >= renderSize)) return;
-#ifdef DXR_FILTER_WIDE
-    float4 center = ScratchSignal(p);
+#if defined(DXR_FILTER_FINAL)
+    float4 center = filterScratch[p];
     if (!(center.w > 0.0)) return;
+#elif defined(DXR_FILTER_WIDE)
+    float4 center = ScratchSignal(p);
+    bool threePass = (giMode & 4194304u) != 0u;
+    if (!(center.w > 0.0))
+    {
+        if (threePass) filterScratch[p] = 0.0;
+        return;
+    }
 #else
     float4 center = CurrentSignal(p);
     bool twoPass = (giMode & 131072u) != 0u;
@@ -1785,18 +1828,44 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float blur = splitSpec ? max(0.85, specBlur) : specBlur;
     float tolerance = max(0.035,0.006*center.w);
     float centerLuma = dot(centerDemod, float3(0.2126, 0.7152, 0.0722));
-#ifdef DXR_FILTER_WIDE
-    float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,specBlur);
-    if (!demod)
+    // Temporal SVGF variance & history length: newly disoccluded pixels (histLen < 4)
+    // automatically receive wider spatial variance tolerance to crush disocclusion noise.
+    float tempSigma = 0.0;
+    float disoccBoost = 1.0;
+    if (giMode & 4194304u)
     {
-        float3 direct = litComposite[p].rgb;
-        litComposite[p] = float4(min(direct+center.rgb+specAdd,65504.0),1.0);
-        return;
+        float4 mom = CurrentMoments(p);
+        float baseL = max(dot(baseSafe, float3(0.2126, 0.7152, 0.0722)), 0.04);
+        float rawVar = max(0.0, mom.y - mom.x * mom.x);
+        tempSigma = sqrt(rawVar) / (demod ? baseL : 1.0);
+        disoccBoost = lerp(2.0, 1.0, saturate((mom.z - 1.0) / 5.0));
     }
+#if defined(DXR_FILTER_WIDE) || defined(DXR_FILTER_FINAL)
+#ifdef DXR_FILTER_FINAL
+    const bool finalPass = true;
+    static const int2 offsets[8] = {
+        int2(4,0), int2(-4,0), int2(0,4), int2(0,-4),
+        int2(8,8), int2(-8,8), int2(8,-8), int2(-8,-8)
+    };
+#else
+    const bool finalPass = !threePass;
     static const int2 offsets[8] = {
         int2(2,0), int2(-2,0), int2(0,2), int2(0,-2),
         int2(4,4), int2(-4,4), int2(4,-4), int2(-4,-4)
     };
+#endif
+    if (!demod)
+    {
+        if (finalPass)
+        {
+            float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,specBlur);
+            float3 direct = litComposite[p].rgb;
+            litComposite[p] = float4(min(direct+center.rgb+specAdd,65504.0),1.0);
+        }
+        else
+            filterScratch[p] = center;
+        return;
+    }
     float m1 = centerLuma, m2 = centerLuma * centerLuma, mCnt = 1.0;
     float3 tapVals[8];
     float tapGeomW[8];
@@ -1806,7 +1875,11 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         tapGeomW[j] = 0.0;
         int2 q = int2(p) + offsets[j];
         if (any(q < 0) || any(q >= int2(renderSize))) continue;
+#ifdef DXR_FILTER_FINAL
+        float4 tap = filterScratch[uint2(q)];
+#else
         float4 tap = ScratchSignal(uint2(q));
+#endif
         float dz = abs(tap.w-center.w);
         if (tap.w <= 0.0 || dz >= tolerance) continue;
         RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
@@ -1826,7 +1899,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         m1 += l; m2 += l * l; mCnt += 1.0;
     }
     float meanL = m1 / mCnt;
-    float sigmaL = sqrt(max(0.0, m2 / mCnt - meanL * meanL));
+    float sigmaL = max(sqrt(max(0.0, m2 / mCnt - meanL * meanL)), tempSigma) * disoccBoost;
     float invSigma = 1.0 / max(0.18, 3.0 * sigmaL);
     if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
         sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);
@@ -1838,8 +1911,17 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         total += w;
         sum += w * tapVals[j2];
     }
-    float3 direct = litComposite[p].rgb;
-    litComposite[p] = float4(min(direct+(sum/total)*baseSafe+specAdd,65504.0),1.0);
+    float3 filtered = (sum / total) * baseSafe;
+    if (finalPass)
+    {
+        float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,specBlur);
+        float3 direct = litComposite[p].rgb;
+        litComposite[p] = float4(min(direct+filtered+specAdd,65504.0),1.0);
+    }
+    else
+    {
+        filterScratch[p] = float4(min(filtered, 65504.0), center.w);
+    }
     return;
 #else
     if (demod)
@@ -1877,7 +1959,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             m1 += l; m2 += l * l; mCnt += 1.0;
         }
         float meanL = m1 / mCnt;
-        float sigmaL = sqrt(max(0.0, m2 / mCnt - meanL * meanL));
+        float sigmaL = max(sqrt(max(0.0, m2 / mCnt - meanL * meanL)), tempSigma) * disoccBoost;
         float invSigma = 1.0 / max(0.18, 3.0 * sigmaL);
         if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
             sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);

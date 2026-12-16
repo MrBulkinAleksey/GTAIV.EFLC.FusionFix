@@ -51,6 +51,7 @@
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 #include "dxr_FilterRasterWide.h"
+#include "dxr_FilterRasterFinal.h"
 #include "dxr_PostFxExtract.h"
 #include "dxr_PostFxCombine.h"
 #include "dxr_CloudVolume.h"
@@ -1164,7 +1165,12 @@ namespace DxrReflections
                     if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::DemodFilter))
                     {
                         cb.giMode |= 16384u;
-                        if ((cb.giMode & 8u) && raster.filterWide) cb.giMode |= 131072u;
+                        if ((cb.giMode & 8u) && raster.filterWide)
+                        {
+                            cb.giMode |= 131072u;
+                            if (raster.filterFinal && raster.filterScratch && raster.moments[0])
+                                cb.giMode |= 4194304u;
+                        }
                     }
                     if (rasterPrimary && raster.count > 0) cb.giMode |= 65536u;
                     if (raster.exportGuides && raster.diffuseAlbedo && raster.specularAlbedo && raster.normalRoughness)
@@ -1479,6 +1485,12 @@ namespace DxrReflections
                                 UavBarrier(cmd,nullptr);
                                 cmd->SetPipelineState(raster.filterWide.Get());
                                 cmd->Dispatch(gx,gy,1);
+                                if (cb.giMode & 4194304u)
+                                {
+                                    UavBarrier(cmd,nullptr);
+                                    cmd->SetPipelineState(raster.filterFinal.Get());
+                                    cmd->Dispatch(gx,gy,1);
+                                }
                             }
                         }
                         if (cb.giMode & 524288u)
@@ -1756,7 +1768,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 27;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 54;
+        static constexpr UINT UavCount = 57;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -2687,6 +2699,9 @@ namespace DxrReflections
             makeTexUav(UavBase + 51, raster.skyCloudLutTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 52, raster.cloudsHistory[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 53, raster.cloudsHistory[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 54, raster.filterScratch.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 55, raster.moments[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 56, raster.moments[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());
