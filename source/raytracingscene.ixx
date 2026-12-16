@@ -5025,7 +5025,20 @@ namespace
             ranked.clear();
             ranked.reserve(staticCandidates.size());
             for (const auto& c : staticCandidates)
-                ranked.push_back({c.priorityDistanceSquared, c.distanceSquared, &c});
+            {
+                float prio = c.priorityDistanceSquared;
+                // Keep distant LOD/SLOD city skyline buildings ahead of behind-camera props when near MaxInstances.
+                if (independentView && !c.parent && (c.flags & Protocol::InstanceFlags::Building) &&
+                    c.distanceSquared > 220.f * 220.f)
+                {
+                    const float sx = c.bounds.max[0] - c.bounds.min[0];
+                    const float sy = c.bounds.max[1] - c.bounds.min[1];
+                    const float sz = c.bounds.max[2] - c.bounds.min[2];
+                    if (sx * sx + sy * sy + sz * sz > 400.f)
+                        prio *= 0.08f;
+                }
+                ranked.push_back({prio, c.distanceSquared, &c});
+            }
             std::sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b)
             {
                 if (a.priority != b.priority) return a.priority < b.priority;
@@ -7258,8 +7271,8 @@ namespace
                     }
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
                     const bool independentCam = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
-                    if (sceneRadius >= 25.0f && sceneRadius <= 600.0f)
-                        activeRadius.store(independentCam ? (std::max)(sceneRadius, 500.0f) : sceneRadius);
+                    if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
+                        activeRadius.store(independentCam ? (std::max)(sceneRadius, 1600.0f) : sceneRadius);
                     return independentCam;
                 };
                 Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t view, uint32_t mask) -> bool

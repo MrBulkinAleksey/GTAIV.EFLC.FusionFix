@@ -2646,7 +2646,11 @@ float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool prim
     float3 b = cross(sunDir, t);
     // Angular radius: ~0.55 deg on clear sky up to ~2.1 deg under cloud cover.
     float radius = lerp(0.0095, 0.036, saturate(gridOrigin.z));
-    float angle = frac(sin(dot(floor(origin.xy * 12.0 + origin.z * 7.0), float2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    // Per-pixel Interleaved Gradient Noise (eliminates world-space grid squares in sun penumbras).
+    float4 cl = mul(worldToClip, float4(origin - EyePosition(), 0.0));
+    float2 sp = (cl.xy / max(abs(cl.w), 1e-4) * float2(0.5, -0.5) + 0.5) * float2(renderSize);
+    float ign = frac(52.9829189 * frac(dot(floor(sp), float2(0.06711056, 0.00583715))));
+    float angle = frac(ign + float(frame & 63u) * 0.61803398875) * 6.2831853;
     float s0, c0;
     sincos(angle, s0, c0);
     float3 d0 = normalize(sunDir + (t * c0 + b * s0) * (radius * 0.72));

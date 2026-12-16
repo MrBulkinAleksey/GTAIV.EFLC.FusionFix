@@ -2409,7 +2409,7 @@ public:
             rtInput.Fx.Debug = Upscaler::RayReflectionView.load();
             static uint32_t previousSceneView = 0;
             const uint32_t sceneView = rtInput.Fx.Debug >= RayTracingSceneProtocol::SceneView ? rtInput.Fx.Debug : 0u;
-            rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, sceneView ? 500.0f : 200.0f);
+            rtInput.MaxRayDistance = sceneView ? (std::max)(rtTargets.SceneRadius, 1600.0f) : (std::min)(rtTargets.SceneRadius, 200.0f);
             if (sceneView != previousSceneView) frame.Reset = true;
             previousSceneView = sceneView;
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
