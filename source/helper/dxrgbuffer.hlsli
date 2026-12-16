@@ -386,8 +386,69 @@ float SkyFbm(float2 p)
     return sum;
 }
 
-// Universal procedural Rayleigh/Mie sky, moon and cloud dome for primary camera rays.
-float3 PrimarySkyRadiance(float3 dir)
+float SkyNoise3D(float3 p)
+{
+    float3 i = floor(p);
+    float3 f = frac(p);
+    float3 u = f*f*(3.0-2.0*f);
+    float n000 = SkyHash(i.xy + i.z*float2(37.0, 17.0));
+    float n100 = SkyHash(i.xy + float2(1,0) + i.z*float2(37.0, 17.0));
+    float n010 = SkyHash(i.xy + float2(0,1) + i.z*float2(37.0, 17.0));
+    float n110 = SkyHash(i.xy + float2(1,1) + i.z*float2(37.0, 17.0));
+    float n001 = SkyHash(i.xy + (i.z+1.0)*float2(37.0, 17.0));
+    float n101 = SkyHash(i.xy + float2(1,0) + (i.z+1.0)*float2(37.0, 17.0));
+    float n011 = SkyHash(i.xy + float2(0,1) + (i.z+1.0)*float2(37.0, 17.0));
+    float n111 = SkyHash(i.xy + float2(1,1) + (i.z+1.0)*float2(37.0, 17.0));
+    float nx0 = lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y);
+    float nx1 = lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y);
+    return lerp(nx0, nx1, u.z);
+}
+
+float2 CloudShellCross(float a, float dz, float c)
+{
+    float disc = dz*dz - 4.0*a*c;
+    if (disc < 0.0) return float2(1e9, -1e9);
+    float q = -0.5*(dz + (dz >= 0.0 ? 1.0 : -1.0)*sqrt(disc));
+    float r1 = q / max(a, 1e-12);
+    float r2 = c / (abs(q) > 1e-9 ? q : 1e-9);
+    return float2(min(r1, r2), max(r1, r2));
+}
+
+float CloudDensity3D(float3 p, float baseH, float thick, float cover, float stratus, float windT, bool detail, out float soft)
+{
+    soft = 0.0;
+    float h = (p.z - baseH) / thick;
+    if (h <= 0.0 || h >= 1.0) return 0.0;
+    // Wind shear leans cumulus tops downwind.
+    float2 uv = p.xy * 0.00028 + float2(0.011, 0.006) * windT + float2(0.18, 0.09) * h;
+    float c = SkyFbm(uv);
+    c = lerp(c, max(c, 1.0 - cover * 0.5), stratus);
+    float thresh = 1.0 - cover;
+    float d = saturate((c - thresh) / max(cover, 0.05));
+    d *= d;
+    float curl = max(1.0 - 4.0 * h, 0.0);
+    float dome = (h * sqrt(h) * 1.12 + 0.35 * curl * curl) * (1.0 - stratus) * (1.0 - stratus);
+    d = saturate((d - dome) / max(1.0 - dome, 0.05)) * smoothstep(1.0, 0.84, h);
+    if (d <= 0.001) return 0.0;
+    if (detail)
+    {
+        float3 q = p * 0.0014 + float3(0.035, 0.018, 0.012) * windT;
+        q.z -= 0.35 * d;
+        float b1 = 1.0 - abs(SkyNoise3D(q) * 2.0 - 1.0);
+        float b2 = 1.0 - abs(SkyNoise3D(q * 2.4 + 13.1) * 2.0 - 1.0);
+        float billow = b1 * 0.68 + b2 * 0.32;
+        d -= 0.42 * billow * billow;
+        d -= 0.22 * b1 * saturate(1.0 - h * 7.0);
+        if (d <= 0.001) return 0.0;
+    }
+    soft = d;
+    float k = lerp(1.5, 3.2, h);
+    d = d * (1.0 + k) / (1.0 + k * d);
+    return d * lerp(0.55, 1.0, smoothstep(0.02, 0.20, h));
+}
+
+// Universal procedural Rayleigh/Mie sky, moon and 3D raymarched volumetric clouds for primary camera rays.
+float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
 {
     float up = saturate(dir.z);
     float daylight = saturate(1.0-nightEmission);
@@ -409,6 +470,8 @@ float3 PrimarySkyRadiance(float3 dir)
     }
 
     // Moon disc and stars at night above the horizon.
+    float3 lightDir = sunDirection;
+    float3 lightCol = sunColor * sunIntensity;
     if (nightEmission > 0.25 && up > 0.04)
     {
         float3 moonDir = normalize(float3(-sunDirection.x,-sunDirection.y,max(0.35,-sunDirection.z)));
@@ -416,6 +479,11 @@ float3 PrimarySkyRadiance(float3 dir)
         float moonDisc = smoothstep(0.9992,0.9997,moonCos)*2.4;
         float moonHalo = pow(moonCos,48.0)*0.18 + pow(moonCos,8.0)*0.04;
         sky += float3(0.72,0.82,1.0)*(moonDisc+moonHalo)*nightEmission*(1.0-storm*0.75);
+        if (nightEmission > 0.5)
+        {
+            lightDir = moonDir;
+            lightCol = float3(0.35, 0.42, 0.62) * nightEmission;
+        }
         if (up > 0.08 && storm < 0.7)
         {
             float2 starCell = floor(dir.xy/(dir.z+0.2)*260.0);
@@ -425,24 +493,78 @@ float3 PrimarySkyRadiance(float3 dir)
         }
     }
 
-    // Procedural single-layer cloud dome synchronized to game time (waterTime).
-    if (up > 0.02)
+    // 3D curved-shell volumetric cloud raymarcher (multi-scattering Beer-Lambert + powder + silver lining).
+    if (up > 0.015)
     {
-        float cover = clamp(max(gridOrigin.z,wetness*0.85),0.12,0.95);
-        float2 uv = dir.xy/(up+0.16)*1.45 + float2(0.008,0.004)*waterTime;
-        float d0 = SkyFbm(uv);
-        float cloud = smoothstep(0.68-cover*0.34,0.84-cover*0.22,d0);
-        if (cloud > 0.005)
+        float cover = clamp(max(gridOrigin.z, wetness * 0.88), 0.22, 0.95);
+        float stratus = smoothstep(0.55, 0.92, cover);
+        float baseH = 850.0;
+        float thick = lerp(1100.0, 750.0, stratus);
+        float a = (1.0 - dir.z * dir.z) / (2.0 * 6371000.0);
+        float eyeZ = EyePosition().z;
+        float2 topS = CloudShellCross(a, dir.z, eyeZ - (baseH + thick));
+        float2 baseS = CloudShellCross(a, dir.z, eyeZ - baseH);
+        float t0 = max(baseS.y > baseS.x ? baseS.y : 0.0, 0.0);
+        float t1 = min(topS.y, 26000.0);
+        if (eyeZ > baseH) { t0 = 0.0; t1 = min(topS.y, 26000.0); }
+        if (t1 > t0 + 50.0)
         {
-            float2 sunStep = sunDirection.xy/max(length(sunDirection.xy),1e-3)*0.14;
-            float dSun = SkyFbm(uv+sunStep);
-            float lit = saturate(1.0-(dSun-d0)*2.4);
-            float silver = pow(sunCos,10.0)*0.75*(1.0-storm*0.7);
-            float stormDim = lerp(1.0,0.42,storm);
-            float3 cloudShade = lerp(horizon*(0.42+0.33*daylight),horizon*(0.9+0.3*daylight),lit)*stormDim;
-            float3 cloudSun = sunColor*sunIntensity*(0.55*lit+silver)*daylight*stormDim;
-            float alpha = cloud*smoothstep(0.02,0.22,up)*lerp(0.86,0.96,storm);
-            sky = lerp(sky,cloudShade+cloudSun,alpha);
+            const uint steps = 16u;
+            float dt = (t1 - t0) / float(steps);
+            float jitterPx = SkyHash(float2(pixel) + float2(frame & 63u, (frame >> 6u) & 63u) * 5.588);
+            float t = t0 + dt * jitterPx;
+            float trans = 1.0;
+            float sumSun = 0.0, sumShade = 0.0, sumSilver = 0.0, sumDepth = 0.0;
+            float lightCos = saturate(dot(dir, lightDir));
+            float silverPhase = pow(lightCos, 8.0) * 0.75 + pow(lightCos, 32.0) * 1.4;
+            float powderView = 0.55 * (1.0 - lightCos * 0.5);
+            float sigma = lerp(0.0085, 0.013, storm);
+            [loop] for (uint si = 0u; si < steps && trans > 0.02; ++si)
+            {
+                float3 p = EyePosition() + dir * t;
+                p.z -= a * t * t;
+                float soft;
+                float d = CloudDensity3D(p, baseH, thick, cover, stratus, waterTime, true, soft);
+                if (d > 0.002)
+                {
+                    float lightDepth = 0.0;
+                    float lStep = 90.0;
+                    float3 q = p;
+                    [unroll] for (uint li = 0u; li < 4u; ++li)
+                    {
+                        q += lightDir * lStep;
+                        float uSoft;
+                        lightDepth += CloudDensity3D(q, baseH, thick, cover, stratus, waterTime, false, uSoft) * lStep;
+                        lStep *= 2.0;
+                    }
+                    float tau = lightDepth * sigma * 0.42;
+                    float multi = dot(exp(-tau * float4(1.0, 0.25, 0.0625, 0.0156)), float4(0.50, 0.25, 0.15, 0.10));
+                    float sunLit = lerp(0.18, 1.0, multi);
+                    sunLit *= 1.0 - powderView * exp(-110.0 * d * sigma);
+                    float h = saturate((p.z - baseH) / thick);
+                    float thin = saturate(1.0 - soft);
+                    float stepTrans = exp(-d * sigma * dt);
+                    float w = trans * (1.0 - stepTrans);
+                    sumSun += w * sunLit;
+                    sumShade += w * (1.0 - sunLit) * (0.60 + 0.65 * sqrt(h));
+                    sumSilver += w * sunLit * thin * thin;
+                    sumDepth += w * t;
+                    trans *= stepTrans;
+                }
+                t += dt;
+            }
+            float cloudAlpha = (1.0 - trans) * smoothstep(0.015, 0.12, up);
+            if (cloudAlpha > 0.002)
+            {
+                float meanDepth = sumDepth / max(1.0 - trans, 1e-4);
+                float stormDim = lerp(1.0, 0.45, storm);
+                float3 sunContrib = lightCol * (sumSun * 0.65 + sumSilver * silverPhase * 0.85) * stormDim;
+                float3 shadeContrib = lerp(horizon * 0.55, horizon * 1.15, daylight) * sumShade * stormDim;
+                float3 cloudRgb = (sunContrib + shadeContrib) / max(1.0 - trans, 1e-4);
+                float haze = exp(-meanDepth * 0.000075);
+                cloudRgb = lerp(horizon, cloudRgb, haze);
+                sky = lerp(sky, cloudRgb, cloudAlpha);
+            }
         }
         // Periodic storm lightning flashes and jagged sky bolt during heavy storms.
         if (wetness > 0.7 && gridOrigin.z > 0.85)
@@ -957,7 +1079,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         }
     }
     else if (!water)
-        colour = PrimarySkyRadiance(ray.Direction);
+        colour = PrimarySkyRadiance(ray.Direction, p);
     if (water)
     {
         float3 pos = ray.Origin+ray.Direction*hit.t;
@@ -1453,15 +1575,20 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             glassRay.Origin = ray.Origin + asfloat(s.panes.y)*ray.Direction + 0.012*n;
             glassRay.Direction = reflect(ray.Direction,n);
             glassRay.TMin = 0.02;
-            glassRay.TMax = min(40.0,maxRayDistance);
+            glassRay.TMax = min(80.0,maxRayDistance);
             HitInfo other;
             bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other);
+            float glassReach = found ? other.t : glassRay.TMax;
             float3 radiance;
             if (found)
                 radiance = RebuiltLight(other,glassRay.Origin+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
             else
                 radiance = SkyRadiance(glassRay.Direction);
-            colour += paneWeight*radiance*PaneTransmission(glassRay,found ? other.t : glassRay.TMax,8u | StorefrontMask);
+            float gt;
+            uint gtag;
+            float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,other.vehicleOwner);
+            radiance = radiance * gEmit.a + (gt >= 0.0 ? gEmit.rgb : 0.0);
+            colour += paneWeight*radiance*PaneTransmission(glassRay,glassReach,8u | StorefrontMask);
         }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
         if (flags & FlagFog)

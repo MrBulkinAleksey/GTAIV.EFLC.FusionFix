@@ -1492,7 +1492,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         if (dirtMask < 0.0) dirtMask = 1.0 - smoothstep(-0.45,0.85,localPos.z);
         float mud = (float(stamp.w >> 24u)/255.0) * dirtMask;
         info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
-        info.roughness = lerp(info.roughness, 0.73-0.28*damp, mud);
+        info.roughness = lerp(info.roughness, 0.34-0.14*damp, mud);
     }
     if ((stamp.y & 1u) && stamp.x == frame)
     {
