@@ -684,10 +684,82 @@ namespace DxrScene
             }
         }
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
+        struct TextureSlab
+        {
+            ComPtr<ID3D12Heap> heap;
+            uint64_t size = 0;
+            uint64_t cursor = 0;
+            uint32_t liveCount = 0;
+            uint64_t retiredAt = 0;
+        };
+        std::vector<TextureSlab> textureSlabs;
         ComPtr<ID3D12Resource> bindlessTextures[Protocol::MaxBindlessTextures];
         DXGI_FORMAT bindlessFormats[Protocol::MaxBindlessTextures]{};
         uint32_t bindlessSlotVersions[Protocol::MaxBindlessTextures]{};
+        uint32_t bindlessSlabIndex[Protocol::MaxBindlessTextures]{};
+        bool bindlessSlabInit = false;
         uint32_t bindlessVersion = 0;
+
+        bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out, uint32_t& outSlab)
+        {
+            if (!bindlessSlabInit)
+            {
+                std::fill(std::begin(bindlessSlabIndex), std::end(bindlessSlabIndex), UINT32_MAX);
+                bindlessSlabInit = true;
+            }
+            outSlab = UINT32_MAX;
+            const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+            if (info.SizeInBytes > 0 && info.SizeInBytes <= 16ull * 1024 * 1024)
+            {
+                const uint64_t align = (std::max)(uint64_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT), info.Alignment);
+                auto tryAlloc = [&](uint32_t si) -> bool
+                {
+                    auto& slab = textureSlabs[si];
+                    if (slab.liveCount == 0 && slab.cursor > 0 && buildTick >= slab.retiredAt + 4)
+                        slab.cursor = 0;
+                    const uint64_t aligned = (slab.cursor + align - 1) & ~(align - 1);
+                    if (aligned + info.SizeInBytes > slab.size) return false;
+                    if (FAILED(device->CreatePlacedResource(slab.heap.Get(), aligned, &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out))))
+                        return false;
+                    slab.cursor = aligned + info.SizeInBytes;
+                    ++slab.liveCount;
+                    outSlab = si;
+                    return true;
+                };
+                for (uint32_t si = 0; si < static_cast<uint32_t>(textureSlabs.size()); ++si)
+                    if (tryAlloc(si)) return true;
+                D3D12_HEAP_DESC hd{};
+                hd.SizeInBytes = 32ull * 1024 * 1024;
+                hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+                ComPtr<ID3D12Heap> heap;
+                if (SUCCEEDED(device->CreateHeap(&hd, IID_PPV_ARGS(&heap))))
+                {
+                    const uint32_t si = static_cast<uint32_t>(textureSlabs.size());
+                    textureSlabs.push_back({ std::move(heap), hd.SizeInBytes, 0, 0, 0 });
+                    if (tryAlloc(si)) return true;
+                }
+            }
+            D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+            return SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out)));
+        }
+
+        void RetireBindlessTexture(uint32_t bindlessIdx)
+        {
+            if (!bindlessTextures[bindlessIdx]) return;
+            staging.push_back(std::move(bindlessTextures[bindlessIdx]));
+            const uint32_t oldSlab = bindlessSlabInit ? bindlessSlabIndex[bindlessIdx] : UINT32_MAX;
+            if (oldSlab < textureSlabs.size() && textureSlabs[oldSlab].liveCount > 0)
+            {
+                --textureSlabs[oldSlab].liveCount;
+                if (textureSlabs[oldSlab].liveCount == 0)
+                    textureSlabs[oldSlab].retiredAt = buildTick;
+            }
+            if (bindlessSlabInit) bindlessSlabIndex[bindlessIdx] = UINT32_MAX;
+        }
         uint32_t billboardCount = 0;
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
         uint64_t normalCapacityBytes = 0;
@@ -1097,10 +1169,9 @@ namespace DxrScene
                     texDesc.SampleDesc.Count = 1;
                     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
-                    D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
                     ComPtr<ID3D12Resource> tex;
-                    if (SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
-                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex))))
+                    uint32_t newSlab = UINT32_MAX;
+                    if (CreateBindlessTexture(texDesc, tex, newSlab))
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[12]{};
                         UINT numRows[12]{};
@@ -1135,9 +1206,9 @@ namespace DxrScene
                             }
                             Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             staging.push_back(std::move(texUpload));
-                            if (bindlessTextures[bindlessIdx])
-                                staging.push_back(std::move(bindlessTextures[bindlessIdx]));
+                            RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
+                            bindlessSlabIndex[bindlessIdx] = newSlab;
                             bindlessFormats[bindlessIdx] = dxgiFmt;
                             ++bindlessSlotVersions[bindlessIdx];
                             ++bindlessVersion;
@@ -1252,10 +1323,9 @@ namespace DxrScene
                     texDesc.SampleDesc.Count = 1;
                     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
-                    D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
                     ComPtr<ID3D12Resource> tex;
-                    if (SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
-                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex))))
+                    uint32_t newSlab = UINT32_MAX;
+                    if (CreateBindlessTexture(texDesc, tex, newSlab))
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
                         UINT numRows = 0;
@@ -1279,9 +1349,9 @@ namespace DxrScene
                             list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
                             Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             staging.push_back(std::move(texUpload));
-                            if (bindlessTextures[bindlessIdx])
-                                staging.push_back(std::move(bindlessTextures[bindlessIdx]));
+                            RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
+                            bindlessSlabIndex[bindlessIdx] = newSlab;
                             bindlessFormats[bindlessIdx] = DXGI_FORMAT_R8G8B8A8_UNORM;
                             ++bindlessSlotVersions[bindlessIdx];
                             ++bindlessVersion;
