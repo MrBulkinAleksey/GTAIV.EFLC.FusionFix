@@ -1250,7 +1250,7 @@ namespace DxrScene
                     texDesc.MipLevels = 1;
                     texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
                     texDesc.SampleDesc.Count = 1;
-                    texDesc.Layout = D3D12_RESOURCE_LAYOUT_UNKNOWN;
+                    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
                     D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
                     ComPtr<ID3D12Resource> tex;
@@ -1274,7 +1274,7 @@ namespace DxrScene
 
                             D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
                             dstLoc.SubresourceIndex = 0;
-                            D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUpload.Get(), D3D12_RESOURCE_COPY_TYPE_PLACED_FOOTPRINT };
+                            D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
                             srcLoc.PlacedFootprint = footprint;
                             list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
                             Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

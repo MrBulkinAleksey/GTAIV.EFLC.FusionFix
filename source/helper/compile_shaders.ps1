@@ -1,0 +1,121 @@
+param(
+    [string]$SdkDir = ""
+)
+$ErrorActionPreference = "Stop"
+
+$dxc = "dxc.exe"
+if ($SdkDir) {
+    $candidates = Get-ChildItem -Path (Join-Path $SdkDir "bin") -Directory -Filter "10.*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+    foreach ($dir in $candidates) {
+        $probe = Join-Path $dir.FullName "x64\dxc.exe"
+        if (Test-Path $probe) { $dxc = $probe; break }
+    }
+}
+
+$helperDir = (Resolve-Path "..\source\helper").Path
+$buildDir = (Resolve-Path "..\build").Path
+$newestSrc = (Get-ChildItem -Path $helperDir -Include *.hlsl,*.hlsli,compile_shaders.ps1 -Recurse | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
+
+$shaders = @(
+    @("cs_6_5", "Skin",                "-O3",                          "DxrSkinShader",               "dxr_Skin.h",                "dxrskin.hlsl"),
+    @("cs_6_5", "Faces",               "-O3",                          "DxrFacesShader",              "dxr_Faces.h",               "dxrskin.hlsl"),
+    @("cs_6_5", "GatherInstances",     "-O3",                          "DxrGatherInstancesShader",    "dxr_GatherInstances.h",     "dxrskin.hlsl"),
+    @("cs_6_5", "ResetTiles",          "-O3",                          "DxrResetTilesShader",         "dxr_ResetTiles.h",          "dxrreflections.hlsl"),
+    @("cs_6_5", "Classify",            "-O3",                          "DxrClassifyShader",           "dxr_Classify.h",            "dxrreflections.hlsl"),
+    @("cs_6_5", "TileArgs",            "-O3",                          "DxrTileArgsShader",           "dxr_TileArgs.h",            "dxrreflections.hlsl"),
+    @("cs_6_5", "Trace",               "-O3",                          "DxrTraceShader",              "dxr_Trace.h",               "dxrreflections.hlsl"),
+    @("cs_6_5", "Trace",               "-O3 -D DXR_DIRECT_TRACE=1",    "DxrDirectTraceShader",        "dxr_DirectTrace.h",         "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceSorted",         "-O3",                          "DxrTraceSortedShader",        "dxr_TraceSorted.h",         "dxrreflections.hlsl"),
+    @("cs_6_5", "BuildLightGrid",      "-O3",                          "DxrBuildLightGridShader",     "dxr_BuildLightGrid.h",      "dxrreflections.hlsl"),
+    @("cs_6_5", "Trace",               "-O1 -D DXR_COMPACT_TRACE=1",   "DxrCompactTraceShader",       "dxr_CompactTrace.h",        "dxrreflections.hlsl"),
+    @("cs_6_5", "FillReflection",      "-O3",                          "DxrFillReflectionShader",     "dxr_FillReflection.h",      "dxrreflections.hlsl"),
+    @("cs_6_5", "Temporal",            "-O3",                          "DxrTemporalShader",           "dxr_Temporal.h",            "dxrreflections.hlsl"),
+    @("cs_6_5", "Filter",              "-O3",                          "DxrFilterShader",             "dxr_Filter.h",              "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceGlass",          "-O3",                          "DxrTraceGlassShader",         "dxr_TraceGlass.h",          "dxrreflections.hlsl"),
+    @("cs_6_0", "PrepareInputs",       "-O3",                          "PrepareInputsShader",         "PrepareInputs.h",           "upscaleinputs.hlsl"),
+    @("cs_6_0", "SpatialFallback",     "-O3",                          "SpatialFallbackShader",       "SpatialFallback.h",         "upscaleinputs.hlsl"),
+    @("cs_6_5", "UpdateProbes",        "-O3",                          "DxrUpdateProbesShader",       "dxr_UpdateProbes.h",        "dxrreflections.hlsl"),
+    @("cs_6_5", "IntegrateFog",        "-O3",                          "DxrIntegrateFogShader",       "dxr_IntegrateFog.h",        "dxrreflections.hlsl"),
+    @("cs_6_5", "ClassifyWater",       "-O3",                          "DxrClassifyWaterShader",      "dxr_ClassifyWater.h",       "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceWater",          "-O3",                          "DxrTraceWaterShader",         "dxr_TraceWater.h",          "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceLighting",       "-O3",                          "DxrTraceLightingShader",      "dxr_TraceLighting.h",       "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceDiffuseHits",    "-O3",                          "DxrTraceDiffuseHitsShader",   "dxr_TraceDiffuseHits.h",    "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceLighting",       "-O3 -D DEFERRED_DIFFUSE=1",    "DxrShadeLightingShader",      "dxr_ShadeLighting.h",       "dxrreflections.hlsl"),
+    @("cs_6_5", "ResolveLighting",     "-O3",                          "DxrResolveLightingShader",    "dxr_ResolveLighting.h",     "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceScene",          "-O3",                          "DxrTraceSceneShader",         "dxr_TraceScene.h",          "dxrreflections.hlsl"),
+    @("cs_6_0", "BuildRasterHiZ",      "-O3",                          "DxrBuildRasterHiZShader",     "dxr_BuildRasterHiZ.h",      "dxrraster.hlsl"),
+    @("cs_6_0", "CullScene",           "-O3",                          "DxrCullSceneShader",          "dxr_CullScene.h",           "dxrraster.hlsl"),
+    @("vs_6_0", "RasterVS",            "-O3",                          "DxrRasterVSShader",           "dxr_RasterVS.h",            "dxrraster.hlsl"),
+    @("ps_6_0", "RasterPS",            "-O3",                          "DxrRasterPSShader",           "dxr_RasterPS.h",            "dxrraster.hlsl"),
+    @("cs_6_5", "ResolveVisibility",   "-O3 -D DXR_RASTER=1",          "DxrResolveVisibilityShader",  "dxr_ResolveVisibility.h",   "dxrreflections.hlsl"),
+    @("cs_6_5", "ShadeRaster",         "-O3 -D DXR_RASTER=1",          "DxrShadeRasterShader",        "dxr_ShadeRaster.h",         "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceRasterBounce",   "-O3 -D DXR_RASTER=1",          "DxrTraceRasterBounceShader",  "dxr_TraceRasterBounce.h",   "dxrreflections.hlsl"),
+    @("cs_6_5", "ClassifyRasterBounce","-O3 -D DXR_RASTER=1 -D DXR_SINGLE_BOUNCE=1", "DxrClassifyRasterBounceShader", "dxr_ClassifyRasterBounce.h", "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceCompactedBounce","-O3 -D DXR_RASTER=1 -D DXR_SINGLE_BOUNCE=1 -D DXR_COMPACT_KIND=0", "DxrDiffuseRasterBounceShader", "dxr_DiffuseRasterBounce.h", "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceCompactedBounce","-O3 -D DXR_RASTER=1 -D DXR_SINGLE_BOUNCE=1 -D DXR_COMPACT_KIND=1", "DxrGlossyRasterBounceShader",  "dxr_GlossyRasterBounce.h",  "dxrreflections.hlsl"),
+    @("cs_6_5", "CompositeRaster",     "-O3 -D DXR_RASTER=1",          "DxrCompositeRasterShader",    "dxr_CompositeRaster.h",     "dxrreflections.hlsl"),
+    @("cs_6_5", "FilterRaster",        "-O3 -D DXR_RASTER=1",          "DxrFilterRasterShader",       "dxr_FilterRaster.h",        "dxrreflections.hlsl"),
+    @("cs_6_5", "FilterRaster",        "-O3 -D DXR_RASTER=1 -D DXR_FILTER_WIDE=1",  "DxrFilterRasterWideShader",  "dxr_FilterRasterWide.h",  "dxrreflections.hlsl"),
+    @("cs_6_5", "FilterRaster",        "-O3 -D DXR_RASTER=1 -D DXR_FILTER_FINAL=1", "DxrFilterRasterFinalShader", "dxr_FilterRasterFinal.h", "dxrreflections.hlsl"),
+    @("cs_6_5", "PostFxRaster",        "-O3 -D DXR_RASTER=1",          "DxrPostFxExtractShader",      "dxr_PostFxExtract.h",       "dxrreflections.hlsl"),
+    @("cs_6_5", "PostFxRaster",        "-O3 -D DXR_RASTER=1 -D DXR_POSTFX_COMBINE=1", "DxrPostFxCombineShader", "dxr_PostFxCombine.h", "dxrreflections.hlsl"),
+    @("cs_6_5", "BuildCloudVolume",    "-O3 -D DXR_RASTER=1",          "DxrCloudVolumeShader",        "dxr_CloudVolume.h",         "dxrreflections.hlsl"),
+    @("cs_6_5", "UpdateSkyCloudLut",   "-O3 -D DXR_RASTER=1",          "DxrSkyCloudLutShader",        "dxr_SkyCloudLut.h",         "dxrreflections.hlsl"),
+    @("cs_6_5", "RenderClouds",        "-O3 -D DXR_RASTER=1",          "DxrRenderCloudsShader",       "dxr_RenderClouds.h",        "dxrreflections.hlsl")
+)
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$pending = New-Object System.Collections.Generic.List[object]
+$skipped = 0
+
+foreach ($s in $shaders) {
+    $outPath = Join-Path $buildDir $s[4]
+    if ((Test-Path $outPath) -and ((Get-Item $outPath).LastWriteTimeUtc -ge $newestSrc)) {
+        $skipped++
+        continue
+    }
+    $pending.Add($s)
+}
+
+$maxJobs = [Math]::Max(2, [Environment]::ProcessorCount)
+$running = New-Object System.Collections.Generic.List[object]
+$failed = $false
+$idx = 0
+
+while ($idx -lt $pending.Count -or $running.Count -gt 0) {
+    while ($idx -lt $pending.Count -and $running.Count -lt $maxJobs -and -not $failed) {
+        $s = $pending[$idx++]
+        $outPath = Join-Path $buildDir $s[4]
+        $srcPath = Join-Path $helperDir $s[5]
+        $argStr = "-nologo -T $($s[0]) -E $($s[1]) $($s[2]) -WX -Vn $($s[3]) -Fh `"$outPath`" `"$srcPath`""
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $dxc
+        $psi.Arguments = $argStr
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $running.Add([PSCustomObject]@{ Proc = $proc; Name = $s[3]; StdOut = $proc.StandardOutput.ReadToEndAsync(); StdErr = $proc.StandardError.ReadToEndAsync() })
+    }
+    Start-Sleep -Milliseconds 30
+    for ($r = $running.Count - 1; $r -ge 0; $r--) {
+        $item = $running[$r]
+        if ($item.Proc.HasExited) {
+            $out = $item.StdOut.GetAwaiter().GetResult()
+            $err = $item.StdErr.GetAwaiter().GetResult()
+            if ($out) { Write-Host $out.TrimEnd() }
+            if ($err) { Write-Host $err.TrimEnd() }
+            if ($item.Proc.ExitCode -ne 0) {
+                Write-Error "DXC failed for $($item.Name) (exit $($item.Proc.ExitCode))"
+                $failed = $true
+            }
+            $item.Proc.Dispose()
+            $running.RemoveAt($r)
+        }
+    }
+}
+
+$sw.Stop()
+if ($failed) { exit 1 }
+Write-Host ("DXC shaders: {0} compiled, {1} up-to-date in {2:F1}s ({3} workers)" -f $pending.Count, $skipped, $sw.Elapsed.TotalSeconds, $maxJobs)
