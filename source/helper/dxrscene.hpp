@@ -1199,6 +1199,7 @@ namespace DxrScene
             desc.Flags = (!upload && allowUav) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
             ComPtr<ID3D12Resource> result;
             Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result)), "could not create scene buffer");
+            result->SetName(upload ? L"DxrSceneUpload" : L"DxrSceneBuf");
             return result;
         }
 
