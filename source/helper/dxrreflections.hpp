@@ -1412,14 +1412,15 @@ namespace DxrReflections
                         dispatchGrid();
                         cmd->SetPipelineState(raster.unpack.Get());
                         cmd->Dispatch(gx,gy,1);
-                        UavBarrier(cmd,raster.gbuffer.Get());
+                        UavBarrier(cmd,nullptr);
                         rasterStamp(2);
                         if (cb.flags & F::Fog)
                         {
-                            // The volume reads immutable scene inputs. The direct queue
-                            // can rasterize, resolve materials and bin lights before joining.
-                            if (startAsync([](ID3D12GraphicsCommandList*) {})) joinAsync();
-                            else integrate(cmd);
+                            // Run fog integration synchronously on the direct queue in rasterView:
+                            // startAsync ran IntegrateFog on compute.queue concurrently with prefix
+                            // (which builds lightGrid) and accessed froxels without COMMON decay,
+                            // causing 0x887A0005 DEVICE_REMOVED on AMD RDNA3 on the first fog frame.
+                            integrate(cmd);
                             TransitionLighting(cmd,froxels.Get(),true);
                         }
                         rasterStamp(3);
