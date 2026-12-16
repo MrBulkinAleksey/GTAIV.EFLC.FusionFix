@@ -7036,7 +7036,15 @@ namespace
                 dynamicNormals = normals == 1;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
-                    debugView = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0), 0, int(Protocol::LastSceneView)));
+                    const int explicitDebug = reader.ReadInteger("DEBUG", "RayTracingDebugView", -1);
+                    if (explicitDebug >= 0)
+                        debugView = uint32_t(std::clamp(explicitDebug, 0, int(Protocol::LastSceneView)));
+                    else
+                    {
+                        const auto mode = static_cast<Protocol::RenderMode>(std::clamp(reader.ReadInteger("RAYTRACING", "RenderMode", 0), 0, 2));
+                        const auto dbg = static_cast<Protocol::DebugView>(std::clamp(reader.ReadInteger("RAYTRACING", "DebugView", 0), 0, 6));
+                        debugView = Protocol::ResolveView(mode, dbg);
+                    }
                     recordFrames = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingRecordFrames", 0), 0, 600));
                     const bool independent = reader.ReadInteger("DEBUG", "RayTracingIndependentCamera", 0) != 0 ||
                         reader.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;

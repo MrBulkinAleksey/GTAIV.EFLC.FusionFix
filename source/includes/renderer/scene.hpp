@@ -12,6 +12,33 @@ namespace RenderScene
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
     constexpr uint32_t LastSceneView = ReducedRasterView;
+
+    enum class RenderMode : uint32_t
+    {
+        Hybrid = 0,           // RT reflections, shadows and GI over host rasterizer
+        StandaloneHybrid = 1, // Independent DX12 raster + RT reflections/GI
+        PathTracing = 2,      // Full DX12 Path Tracing
+    };
+
+    enum class DebugView : uint32_t
+    {
+        None = 0,
+        Albedo = 1,
+        Normal = 2,
+        RoughnessMetal = 3,
+        Textures = 4,
+        MaterialFamily = 5,
+        Coverage = 6,
+    };
+
+    constexpr uint32_t ResolveView(RenderMode mode, DebugView debug = DebugView::None)
+    {
+        if (debug == DebugView::Coverage) return 16u;
+        if (debug != DebugView::None) return uint32_t(debug);
+        if (mode == RenderMode::StandaloneHybrid) return 21u;
+        if (mode == RenderMode::PathTracing) return 22u;
+        return 0u;
+    }
     constexpr uint32_t RasterEpoch = 0x80000000u;
     constexpr size_t MaxInstances = 16384;
     constexpr size_t GeometryCapacity = 4u << 20;
