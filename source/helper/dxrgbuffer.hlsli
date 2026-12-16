@@ -2148,6 +2148,20 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     float luma = dot(finalRgb, float3(0.2126, 0.7152, 0.0722));
     finalRgb = lerp(finalRgb, luma.xxx, postFxGrade.x);
     finalRgb = 0.18 * pow(max(finalRgb * (1.0 / 0.18), 1e-6), clamp(postFxGrade.y, 0.75, 1.25));
+    // AgX-inspired chromatic highlight rolloff above 1.2 linear: prevents harsh RGB channel
+    // clipping on bright neon signs, headlights and sunsets while leaving midtones untouched.
+    float hiPeak = RadiancePeak(finalRgb);
+    if (hiPeak > 1.2)
+    {
+        static const float3x3 agxInset = float3x3(
+            0.84247906, 0.07843360, 0.07922375,
+            0.04232824, 0.87846864, 0.07916613,
+            0.04237565, 0.07843360, 0.87914297);
+        float roll = saturate((hiPeak - 1.2) / (hiPeak + 3.5));
+        float3 inset = mul(agxInset, finalRgb);
+        float compressed = 1.2 + (hiPeak - 1.2) / (1.0 + (hiPeak - 1.2) * 0.22);
+        finalRgb = lerp(finalRgb, inset * (compressed / max(RadiancePeak(inset), 1e-4)), roll);
+    }
     if (!all(isfinite(finalRgb))) finalRgb = 0.0;
     if (postFxScreen.w > 0.001)
     {
