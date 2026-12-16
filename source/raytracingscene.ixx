@@ -4751,6 +4751,12 @@ namespace
                 ? buildingRadiusSquared : nonBuildingRadiusSquared;
             if (distanceSquared <= limitSquared)
             {
+                // Skip faded-out MLO interior LOD shells (e.g., SS_hospLOD) and hidden entities whose
+                // native alpha at CEntity+0x63 is 0 so they never block open interior doorways.
+                if (SceneCEBase() && distanceSquared < 150.f * 150.f &&
+                    (flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) &&
+                    Read<uint8_t>(entity + 0x63) == 0)
+                    return;
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
                 const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
                 uint32_t surface = 0;
@@ -5424,24 +5430,36 @@ namespace
                     mesh->id = ++nextMeshId;
                     mesh->albedoRgb8 = 0x0046642Cu;
                     mesh->materialFlags = Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Foliage;
-                    mesh->positions.reserve(size_t(count) * 6);
-                    mesh->indices.reserve(size_t(count) * 6);
+                    mesh->positions.reserve(size_t(count) * 15);
+                    mesh->indices.reserve(size_t(count) * 15);
                     for (uint32_t ti = 0; ti < count; ++ti)
                     {
                         const auto& t = tufts[ti];
-                        const float ang = t.seed * 6.2831853f;
-                        const float c = std::cos(ang) * t.width * 0.5f;
-                        const float s = std::sin(ang) * t.width * 0.5f;
-                        const uint32_t base = static_cast<uint32_t>(mesh->positions.size());
-                        // Two crossed vertical grass blades per tuft.
-                        mesh->positions.push_back({ t.pos[0] - c, t.pos[1] - s, t.pos[2] });
-                        mesh->positions.push_back({ t.pos[0] + c, t.pos[1] + s, t.pos[2] });
-                        mesh->positions.push_back({ t.pos[0], t.pos[1], t.pos[2] + t.height });
-                        mesh->positions.push_back({ t.pos[0] + s, t.pos[1] - c, t.pos[2] });
-                        mesh->positions.push_back({ t.pos[0] - s, t.pos[1] + c, t.pos[2] });
-                        mesh->positions.push_back({ t.pos[0], t.pos[1], t.pos[2] + t.height });
-                        mesh->indices.push_back(base + 0); mesh->indices.push_back(base + 1); mesh->indices.push_back(base + 2);
-                        mesh->indices.push_back(base + 3); mesh->indices.push_back(base + 4); mesh->indices.push_back(base + 5);
+                        const float bladeHalfW = (std::max)(0.012f, t.width * 0.085f);
+                        const float spread = t.width * 0.32f;
+                        // Five slender, organically fanned and slightly tilted blades per tuft.
+                        for (int bi = 0; bi < 5; ++bi)
+                        {
+                            const float ang = t.seed * 6.2831853f + float(bi) * 1.2566371f + float(bi & 1) * 0.35f;
+                            const float ca = std::cos(ang);
+                            const float sa = std::sin(ang);
+                            const float radial = (bi == 0) ? 0.0f : spread * (0.45f + 0.55f * ((bi * 37 + int(t.seed * 100.f)) % 10) * 0.1f);
+                            const float bx = t.pos[0] + ca * radial;
+                            const float by = t.pos[1] + sa * radial;
+                            const float hScale = 0.65f + 0.50f * (((bi * 53 + int(t.seed * 97.f)) % 10) * 0.1f);
+                            const float bh = t.height * hScale;
+                            const float lean = bh * (0.18f + 0.16f * (bi & 1));
+                            // Blade plane perpendicular to radial lean direction.
+                            const float tx = -sa * bladeHalfW;
+                            const float ty =  ca * bladeHalfW;
+                            const uint32_t base = static_cast<uint32_t>(mesh->positions.size());
+                            mesh->positions.push_back({ bx - tx, by - ty, t.pos[2] });
+                            mesh->positions.push_back({ bx + tx, by + ty, t.pos[2] });
+                            mesh->positions.push_back({ bx + ca * lean, by + sa * lean, t.pos[2] + bh });
+                            mesh->indices.push_back(base + 0);
+                            mesh->indices.push_back(base + 1);
+                            mesh->indices.push_back(base + 2);
+                        }
                     }
                     grassMesh = std::move(mesh);
                 }
