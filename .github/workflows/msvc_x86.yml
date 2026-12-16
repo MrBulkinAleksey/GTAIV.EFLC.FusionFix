@@ -206,14 +206,6 @@ jobs:
       with:
         submodules: recursive
 
-    - name: Auto Increment Version
-      uses: MCKanpolat/auto-semver-action@1.0.12
-      id: versioning
-      with:
-        releaseType: ${{ env.VERINC }}
-        incrementPerCommit: false
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-
     - name: Download plugin binaries
       uses: actions/download-artifact@v4
       with:
@@ -233,13 +225,6 @@ jobs:
         tag: "Win32-latest"
         fileName: "dinput8-Win32.zip"
 
-    - name: Download Legacy Package
-      uses: robinraju/release-downloader@v1.13
-      with:
-        repository: "GTAmodding/XLivelessAddon"
-        tag: "latest"
-        fileName: "XLivelessAddon.zip"
-
     - name: Unpack dependencies
       shell: cmd
       run: |
@@ -252,68 +237,37 @@ jobs:
       run: |
         ./before_packaging.bat
 
-    - name: Pack binaries
-      run: |
-        ./release.bat
-      env:
-        CODE_SIGNING_PFX: ${{ github.ref_name == 'master' && (github.event_name == 'push' || github.event.inputs.release == 'true') && secrets.CODE_SIGNING_PFX || '' }}
-        CODE_SIGNING_PASSWORD: ${{ github.ref_name == 'master' && (github.event_name == 'push' || github.event.inputs.release == 'true') && secrets.CODE_SIGNING_PASSWORD || '' }}
-
-    - name: Pack Legacy
+    - name: Pack ZIP archive
       shell: cmd
       run: |
-        7z e XLivelessAddon.zip plugins/XLivelessAddon.asi -y
-        mkdir legacy
-        copy data\dinput8.dll legacy\xlive.dll
-        mkdir legacy\plugins
-        copy XLivelessAddon.asi legacy\plugins\
-        cd legacy
-        7z a -tzip ..\GTAIV.EFLC.FusionFixLegacyAddon.zip *
-        cd ..
-        rmdir /s /q legacy
-        del XLivelessAddon.asi
+        call tools\EmbedPDB\EmbedPDB.exe bin\GTAIV.EFLC.FusionFix.asi
+        call tools\EmbedPDB\EmbedPDB.exe bin\d3d9.dll
+        copy /Y bin\GTAIV.EFLC.FusionFix.asi data\plugins\GTAIV.EFLC.FusionFix.asi
+        copy /Y bin\GTAIV.EFLC.FusionFix.exe data\plugins\GTAIV.EFLC.FusionFix.exe
+        copy /Y bin\d3d9.dll data\d3d9.dll
+        call buildimg.bat
+        call buildwtd.bat
+        call buildshaders.bat
+        call buildgxt.bat
+        7z a "GTAIV.EFLC.FusionFix.zip" ".\data\*" -x!update\GTAIV.EFLC.FusionFix\GTAIV.EFLC.FusionFix -x!update\GTAIV.EFLC.FusionFix\GTAIV.FusionFix -x!update\GTAIV.EFLC.FusionFix\TLAD.FusionFix -x!update\GTAIV.EFLC.FusionFix\TBOGT.FusionFix -x!update\GTAIV.EFLC.FusionFix\FusionTrees -x!update\GTAIV.EFLC.FusionFix\FusionLights -x!update\GTAIV.EFLC.FusionFix\cdimagemake.ims -xr!*\.gitkeep
 
-    - name: Upload artifact
+    - name: Upload ZIP artifact
       uses: actions/upload-artifact@v7
       with:
+        name: GTAIV.EFLC.FusionFix
         archive: false
         path: GTAIV.EFLC.FusionFix.zip
 
-    - name: Upload artifact (asi)
-      uses: actions/upload-artifact@v7
-      with:
-        archive: false
-        path: data/plugins/GTAIV.EFLC.FusionFix.asi
-
-    - name: Upload Web Installer
-      uses: actions/upload-artifact@v7
-      with:
-        archive: false
-        path: GTAIV.EFLC.FusionFixWebInstaller.exe
-
-    - name: Upload Offline Installer
-      uses: actions/upload-artifact@v7
-      with:
-        archive: false
-        path: GTAIV.EFLC.FusionFixOfflineInstaller.exe
-
-    - name: Upload Legacy Addon
-      uses: actions/upload-artifact@v7
-      with:
-        archive: false
-        path: GTAIV.EFLC.FusionFixLegacyAddon.zip
-
-    - name: Upload Release
-      if: |
-        github.event.inputs.release == 'true' &&
-        github.ref_name == 'master' &&
-        (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-        github.repository == 'ThirteenAG/GTAIV.EFLC.FusionFix'
+    - name: Publish latest release
+      if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
       uses: ncipollo/release-action@main
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
-        allowUpdates: false
-        name: GTAIV.EFLC.FusionFix v${{ steps.versioning.outputs.version }}
-        body: "[README](https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix#readme)"
-        tag: v${{ steps.versioning.outputs.version }}
-        artifacts: GTAIV.EFLC.FusionFix.zip, GTAIV.EFLC.FusionFixWebInstaller.exe, GTAIV.EFLC.FusionFixOfflineInstaller.exe, GTAIV.EFLC.FusionFixLegacyAddon.zip
+        tag: latest
+        name: "Latest Build (${{ github.ref_name }} @ ${{ github.sha }})"
+        body: "Automated build from `${{ github.ref_name }}` (`${{ github.sha }}`)."
+        commit: ${{ github.sha }}
+        allowUpdates: true
+        replacesArtifacts: true
+        makeLatest: true
+        artifacts: GTAIV.EFLC.FusionFix.zip
