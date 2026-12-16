@@ -6,6 +6,8 @@ struct RasterState
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter, filterWide, filterFinal;
+    ComPtr<ID3D12PipelineState> prepareNrd, resolveNrd;
+    bool nrdPipeFailed = false;
     ComPtr<ID3D12PipelineState> postFxExtract, postFxCombine;
     bool postFxFailed = false;
     ComPtr<ID3D12PipelineState> cloudVolume, skyCloudLut, renderClouds;
@@ -297,6 +299,19 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             {
                 r.filterFailed = true;
                 log("DX12 spatial filter unavailable, using temporal only: %s",ex.what());
+            }
+            if (!r.nrdPipeFailed && nrd.Initialize(device.Get(), activeWidth, activeHeight, log))
+            {
+                try
+                {
+                    if (!r.prepareNrd) Pipeline(r.prepareNrd,log,"PrepareNrd",DxrPrepareNrdShader);
+                    if (r.prepareNrd && !r.resolveNrd) Pipeline(r.resolveNrd,log,"ResolveNrd",DxrResolveNrdShader);
+                }
+                catch (const std::exception& ex)
+                {
+                    r.nrdPipeFailed = true;
+                    log("NRD bridge shaders unavailable, falling back to SVGF: %s",ex.what());
+                }
             }
         }
         if (mode >= 21u && (scene.RasterDisabled() & Protocol::RasterExperiment::PostFx) &&

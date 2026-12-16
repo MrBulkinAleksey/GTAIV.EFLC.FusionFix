@@ -57,6 +57,9 @@
 #include "dxr_CloudVolume.h"
 #include "dxr_SkyCloudLut.h"
 #include "dxr_RenderClouds.h"
+#include "dxr_PrepareNrd.h"
+#include "dxr_ResolveNrd.h"
+#include "dxrnrd.hpp"
 
 namespace DxrReflections
 {
@@ -1188,6 +1191,9 @@ namespace DxrReflections
                     if (singleStep && !(cb.giMode & 256u) &&
                         (options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect)
                         cb.giMode |= 32768u;
+                    if (frame->Fx.Debug >= 21u && (cb.giMode & 8u) && (cb.giMode & 32768u) &&
+                        nrd.Ready() && raster.prepareNrd && raster.resolveNrd && !raster.nrdPipeFailed)
+                        cb.giMode |= 8388608u;
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1478,19 +1484,41 @@ namespace DxrReflections
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
                         if (cb.giMode & 8u)
                         {
-                            UavBarrier(cmd,nullptr);
-                            cmd->SetPipelineState(raster.filter.Get());
-                            cmd->Dispatch(gx,gy,1);
-                            if (cb.giMode & 131072u)
+                            if (cb.giMode & 8388608u)
                             {
                                 UavBarrier(cmd,nullptr);
-                                cmd->SetPipelineState(raster.filterWide.Get());
+                                nrd.TransitionExternal(cmd, nrd.inMv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                nrd.TransitionExternal(cmd, nrd.inNormalRoughness, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                nrd.TransitionExternal(cmd, nrd.inViewZ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                nrd.TransitionExternal(cmd, nrd.inDiffRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                nrd.TransitionExternal(cmd, nrd.inSpecRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                cmd->SetPipelineState(raster.prepareNrd.Get());
                                 cmd->Dispatch(gx,gy,1);
-                                if (cb.giMode & 4194304u)
+                                nrd.Denoise(cmd, cb.worldToClip, cb.clipToRelativeWorld, cb.eyePosition,
+                                    cb.jitter, cb.previousJitter, width, height, cb.frame,
+                                    !(cb.giMode & 4u), cb.maxRayDistance);
+                                ID3D12DescriptorHeap* mainHeaps[] = { srvUavHeap.Get() };
+                                cmd->SetDescriptorHeaps(1, mainHeaps);
+                                bind(cmd);
+                                cmd->SetPipelineState(raster.resolveNrd.Get());
+                                cmd->Dispatch(gx,gy,1);
+                            }
+                            else
+                            {
+                                UavBarrier(cmd,nullptr);
+                                cmd->SetPipelineState(raster.filter.Get());
+                                cmd->Dispatch(gx,gy,1);
+                                if (cb.giMode & 131072u)
                                 {
                                     UavBarrier(cmd,nullptr);
-                                    cmd->SetPipelineState(raster.filterFinal.Get());
+                                    cmd->SetPipelineState(raster.filterWide.Get());
                                     cmd->Dispatch(gx,gy,1);
+                                    if (cb.giMode & 4194304u)
+                                    {
+                                        UavBarrier(cmd,nullptr);
+                                        cmd->SetPipelineState(raster.filterFinal.Get());
+                                        cmd->Dispatch(gx,gy,1);
+                                    }
                                 }
                             }
                         }
@@ -1767,9 +1795,10 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 28;
+        static constexpr UINT SrvCount = 30;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 58;
+        static constexpr UINT UavCount = 63;
+        DxrNrd::Denoiser nrd;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -2596,6 +2625,8 @@ namespace DxrReflections
             }
             makeTexSrv(26, raster.skyCloudLutTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(27, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(28, nrd.outDiffRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(29, nrd.outSpecRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
             {
                 uploadedBindlessVersion[slot] = scene.BindlessVersion();
@@ -2705,6 +2736,11 @@ namespace DxrReflections
             makeTexUav(UavBase + 55, raster.moments[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 56, raster.moments[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 57, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 58, nrd.inMv.resource.Get(), DXGI_FORMAT_R16G16_FLOAT);
+            makeTexUav(UavBase + 59, nrd.inNormalRoughness.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 60, nrd.inViewZ.resource.Get(), DXGI_FORMAT_R32_FLOAT);
+            makeTexUav(UavBase + 61, nrd.inDiffRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 62, nrd.inSpecRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

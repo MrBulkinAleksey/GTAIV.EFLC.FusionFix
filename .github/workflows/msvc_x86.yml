@@ -202,9 +202,53 @@ jobs:
         path: bin
         retention-days: 1
 
+  # Parallel Job 3: NVIDIA NRD v4.9.4 (DXIL-only, RGBA16_SNORM normals + linear roughness), cached across runs.
+  build-nrd:
+    runs-on: windows-2025-vs2026
+
+    steps:
+    - name: Restore cached NRD.dll
+      id: nrd-cache
+      uses: actions/cache@v4
+      with:
+        path: nrd-bin
+        key: nrd-dll-v4.9.4-dxil-enc4-r1
+
+    - name: Build NRD.dll (DXIL, RELAX/REBLUR)
+      if: steps.nrd-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        git clone --depth 1 --branch v4.9.4 --recursive https://github.com/NVIDIA-RTX/NRD.git nrd-src
+        $dxc = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -Filter "10.*" | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "x64\dxc.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1)
+        if (-not $dxc) { $dxc = (Get-Command dxc.exe).Source }
+        Write-Host "Using DXC: $dxc"
+        cmake -S nrd-src -B nrd-build -A x64 `
+          -DNRD_EMBEDS_DXIL_SHADERS=ON `
+          -DNRD_EMBEDS_SPIRV_SHADERS=OFF `
+          -DNRD_EMBEDS_DXBC_SHADERS=OFF `
+          -DNRD_NORMAL_ENCODING=4 `
+          -DNRD_ROUGHNESS_ENCODING=1 `
+          -DDXC_PATH="$dxc" `
+          -DNRD_DXC_CUSTOM_PATH="$dxc"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cmake --build nrd-build --config Release --parallel
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        New-Item -ItemType Directory -Force -Path nrd-bin | Out-Null
+        $dll = Get-ChildItem -Path nrd-src/_Bin, nrd-build -Recurse -Filter "NRD.dll" | Select-Object -First 1
+        if (-not $dll) { throw "NRD.dll not found after build" }
+        Copy-Item $dll.FullName nrd-bin/NRD.dll -Force
+
+    - name: Upload NRD.dll
+      uses: actions/upload-artifact@v7
+      with:
+        name: nrd-bin
+        path: nrd-bin/NRD.dll
+        retention-days: 1
+
   # Stage 2: Package outputs once all parallel build jobs succeed.
   package:
-    needs: [shaders, build-plugin, build-helper]
+    needs: [shaders, build-plugin, build-helper, build-nrd]
     runs-on: windows-2025-vs2026
 
     steps:
@@ -230,6 +274,12 @@ jobs:
       with:
         name: helper-bin
         path: bin
+
+    - name: Download NRD.dll
+      uses: actions/download-artifact@v4
+      with:
+        name: nrd-bin
+        path: data/plugins
 
     - name: Download Ultimate ASI Loader x86
       uses: robinraju/release-downloader@v1.13

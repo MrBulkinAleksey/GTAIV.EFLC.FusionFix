@@ -39,6 +39,13 @@ RWTexture2D<float4> filterScratch : register(u54);
 RWTexture2D<float4> momentsA : register(u55);
 RWTexture2D<float4> momentsB : register(u56);
 RWTexture2D<float4> skyTransmittanceLutUav : register(u57);
+RWTexture2D<float2> nrdInMv : register(u58);
+RWTexture2D<float4> nrdInNormalRoughness : register(u59);
+RWTexture2D<float> nrdInViewZ : register(u60);
+RWTexture2D<float4> nrdInDiff : register(u61);
+RWTexture2D<float4> nrdInSpec : register(u62);
+Texture2D<float4> nrdOutDiff : register(t28);
+Texture2D<float4> nrdOutSpec : register(t29);
 
 uint RasterHalf(float2 v)
 {
@@ -1821,8 +1828,22 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         float z = reach*dot(worldToClip[3].xyz,ray.Direction);
         if (!all(isfinite(bounce))) bounce = 0.0;
         if (!all(isfinite(specBounce))) specBounce = 0.0;
-        float3 filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal);
-        float3 filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal) : 0.0;
+        float3 filtered;
+        float3 filteredSpec;
+        if (giMode & 8388608u)
+        {
+            // NRD RELAX handles its own temporal accumulation, antilag and disocclusion:
+            // feed it raw per-frame demodulatable bounce without double temporal blending.
+            filtered = (stable && signal.w < 0.0) ? signal.rgb : clamp(bounce, 0.0, 65504.0);
+            filteredSpec = splitSpec ? ((stable && specSignal.w < 0.0) ? specSignal.rgb : clamp(specBounce, 0.0, 65504.0)) : 0.0;
+            StoreSignal(p, float4(filtered, stable ? z : 0.0));
+            if (splitSpec) StoreSpecSignal(p, float4(filteredSpec, stable ? z : 0.0));
+        }
+        else
+        {
+            filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal);
+            filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal) : 0.0;
+        }
         if (!(giMode & 8u) || !stable) colour += filtered + filteredSpec;
         if ((giMode & 64u) && tileBCount)
             RenderBillboards(ray,reach,tileBCount,colour);
@@ -2331,4 +2352,66 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     }
     StoreScratchSignal(p, float4(acc, 0.0));
 #endif
+}
+
+// Bridge pass 1: pack G-buffer guides and demodulated diffuse/specular bounce into NRD RELAX inputs.
+[numthreads(8,8,1)]
+void PrepareNrd(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    RasterSurface s = rasterSurfaces[p.y * renderSize.x + p.x];
+    float4 diffSig = CurrentSignal(p);
+    bool splitSpec = (giMode & 32768u) != 0u;
+    float4 specSig = splitSpec ? CurrentSpecSignal(p) : 0.0;
+    if ((s.material.y & (1u << 31)) || !(diffSig.w > 0.0))
+    {
+        nrdInMv[p] = 0.0;
+        nrdInNormalRoughness[p] = float4(0.0, 0.0, 1.0, 1.0);
+        nrdInViewZ[p] = 65504.0;
+        nrdInDiff[p] = 0.0;
+        nrdInSpec[p] = 0.0;
+        return;
+    }
+    float3 n = UnpackOctUint(s.geometry.y);
+    float2 rm = UnpackHalf2(s.material.x);
+    float3 base = float3(UnpackHalf2(s.geometry.z), UnpackHalf2(s.geometry.w).x);
+    bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    float3 baseSafe = max(base, 0.04);
+    float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
+    float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
+    diffRad = all(isfinite(diffRad)) ? clamp(diffRad, 0.0, 65504.0) : 0.0;
+    specRad = all(isfinite(specRad)) ? clamp(specRad, 0.0, 65504.0) : 0.0;
+    float2 mv = UnpackHalf2(s.panes.w);
+    if (!all(isfinite(mv))) mv = 0.0;
+    nrdInMv[p] = mv;
+    nrdInNormalRoughness[p] = float4(n, saturate(rm.x));
+    nrdInViewZ[p] = clamp(diffSig.w, 0.001, 65504.0);
+    nrdInDiff[p] = float4(diffRad, 4.0);
+    nrdInSpec[p] = float4(specRad, lerp(12.0, 2.5, saturate(rm.x)));
+}
+
+// Bridge pass 2: remodulate NRD RELAX denoised diffuse + add specular onto litComposite.
+[numthreads(8,8,1)]
+void ResolveNrd(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    RasterSurface s = rasterSurfaces[p.y * renderSize.x + p.x];
+    float4 diffSig = CurrentSignal(p);
+    if ((s.material.y & (1u << 31)) || !(diffSig.w > 0.0)) return;
+    float2 rm = UnpackHalf2(s.material.x);
+    float3 base = float3(UnpackHalf2(s.geometry.z), UnpackHalf2(s.geometry.w).x);
+    bool splitSpec = (giMode & 32768u) != 0u;
+    bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    float3 baseSafe = max(base, 0.04);
+    float3 d = nrdOutDiff[p].rgb;
+    float3 sp = splitSpec ? nrdOutSpec[p].rgb : 0.0;
+    if (!all(isfinite(d))) d = 0.0;
+    if (!all(isfinite(sp))) sp = 0.0;
+    d = max(d, 0.0);
+    sp = max(sp, 0.0);
+    float3 indirect = (demod ? d * baseSafe : d) + sp;
+    float3 direct = litComposite[p].rgb;
+    litComposite[p] = float4(min(direct + indirect, 65504.0), 1.0);
 }
