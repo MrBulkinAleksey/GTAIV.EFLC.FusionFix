@@ -1387,20 +1387,6 @@ namespace DxrScene
             const D3D12_RANGE noRead{0,0};
             Check(upload->Map(0, &noRead, &mapped), "could not map surface atlas");
             std::memcpy(mapped, pixels.data(), SurfaceAtlas::Bytes);
-            if (useCopyQueue)
-            {
-                copyList->Close();
-                if (asyncCopyCount > 0)
-                {
-                    ID3D12CommandList* cLists[] = { copyList.Get() };
-                    copyQueue->ExecuteCommandLists(1, cLists);
-                    if (SUCCEEDED(copyQueue->Signal(copyFence.Get(), ++copyFenceValue)))
-                    {
-                        copyDone[ringSlot] = copyFenceValue;
-                        pendingCopyWait = copyFenceValue;
-                    }
-                }
-            }
             upload->Unmap(0, nullptr);
             Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             list->CopyBufferRegion(texturePool.Get(), AtlasOffset, upload.Get(), 0, SurfaceAtlas::Bytes);

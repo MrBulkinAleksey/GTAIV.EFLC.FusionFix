@@ -220,6 +220,7 @@ jobs:
       run: |
         $ErrorActionPreference = "Stop"
         git clone --depth 1 --branch v4.9.4 --recursive https://github.com/NVIDIA-RTX/NRD.git nrd-src
+        (Get-Content nrd-src/CMakeLists.txt) -replace '/WX', '/WX-' | Set-Content nrd-src/CMakeLists.txt
         $dxc = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -Filter "10.*" | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "x64\dxc.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1)
         if (-not $dxc) { $dxc = (Get-Command dxc.exe).Source }
         $dxcDir = (Split-Path $dxc -Parent) -replace '\\', '/'

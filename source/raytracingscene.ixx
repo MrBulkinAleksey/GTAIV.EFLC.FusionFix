@@ -5440,10 +5440,19 @@ namespace
                                 float nx = 0.0f, ny = 0.0f, nz = 1.0f;
                                 if (hasN)
                                 {
-                                    const auto& ln = mesh->normals[vi];
-                                    nx = ln[0] * m[0][0] + ln[1] * m[0][1] + ln[2] * m[0][2];
-                                    ny = ln[0] * m[1][0] + ln[1] * m[1][1] + ln[2] * m[1][2];
-                                    nz = ln[0] * m[2][0] + ln[1] * m[2][1] + ln[2] * m[2][2];
+                                    const uint32_t pn = mesh->normals[vi];
+                                    const float ox = float(int16_t(pn & 0xFFFFu)) * (1.0f / 32767.0f);
+                                    const float oy = float(int16_t(pn >> 16u)) * (1.0f / 32767.0f);
+                                    float oz = 1.0f - std::abs(ox) - std::abs(oy);
+                                    float lnx = ox, lny = oy;
+                                    if (oz < 0.0f)
+                                    {
+                                        lnx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+                                        lny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+                                    }
+                                    nx = lnx * m[0][0] + lny * m[0][1] + oz * m[0][2];
+                                    ny = lnx * m[1][0] + lny * m[1][1] + oz * m[1][2];
+                                    nz = lnx * m[2][0] + lny * m[2][1] + oz * m[2][2];
                                     const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
                                     if (len > 1e-4f) { nx /= len; ny /= len; nz /= len; }
                                 }
