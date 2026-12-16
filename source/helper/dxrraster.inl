@@ -26,7 +26,7 @@ struct RasterState
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
-    bool failed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
+    bool failed = false, visibilityFailed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
     UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
     UINT reports = 0, lastDisabled = 0, reportMode = 0;
     bool reportReduced = false;
@@ -52,10 +52,11 @@ struct RasterState
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT PacketStride = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
 
-void CreateRasterVisibility(LogFunction log)
+void CreateRasterRoot()
 {
     auto& r = raster;
-    D3D12_ROOT_PARAMETER params[9]{};
+    if (r.root) return;
+    D3D12_ROOT_PARAMETER params[10]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     for (UINT i : {1u,2u,3u,5u})
     {
@@ -63,7 +64,7 @@ void CreateRasterVisibility(LogFunction log)
         params[i].Descriptor.ShaderRegister = i == 5 ? 3 : i-1;
     }
     params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[4].Constants = {1,0,3};
+    params[4].Constants = {1,0,2};
     params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     D3D12_ROOT_SIGNATURE_DESC rs{};
     params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -71,11 +72,19 @@ void CreateRasterVisibility(LogFunction log)
     D3D12_DESCRIPTOR_RANGE input{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,4,0,0};
     params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[8].DescriptorTable = {1,&input};
-    rs.NumParameters = 9;
+    params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[9].Constants = {2,0,1};
+    rs.NumParameters = 10;
     rs.pParameters = params;
     ComPtr<ID3DBlob> blob;
     Check(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr),"raster root layout");
     Check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&r.root)),"raster root");
+}
+
+void CreateRasterVisibility(LogFunction log)
+{
+    auto& r = raster;
+    CreateRasterRoot();
     D3D12_INDIRECT_ARGUMENT_DESC fields[4]{};
     fields[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
     fields[0].Constant.RootParameterIndex = 4;
@@ -349,7 +358,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         {
             try
             {
-                if (!r.root) CreateRasterVisibility(log);
+                CreateRasterRoot();
                 D3D12_GRAPHICS_PIPELINE_STATE_DESC fp{};
                 fp.pRootSignature = r.root.Get();
                 fp.VS = { DxrFarHorizonVSShader, sizeof(DxrFarHorizonVSShader) };
@@ -447,10 +456,19 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 compacted bounce unavailable, keeping unified pass: %s",ex.what());
             }
         }
-        if ((!cameraRays || rasterPrimary) && !r.visibility)
+        if ((!cameraRays || rasterPrimary) && !r.visibility && !r.visibilityFailed)
         {
-            CreateRasterVisibility(log);
-            log("DX12 raster visibility and depth %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*20/1048576.0);
+            try
+            {
+                CreateRasterVisibility(log);
+                log("DX12 raster visibility and depth %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*20/1048576.0);
+            }
+            catch (const std::exception& ex)
+            {
+                r.visibilityFailed = true;
+                log("DX12 raster visibility unavailable, using ray primary: %s",ex.what());
+                if (!cameraRays) throw;
+            }
         }
         void* data = nullptr;
         r.canReduce = false;
@@ -505,7 +523,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         Check(r.upload->Map(0,&none,&data),"raster packet map");
         auto* bytes = static_cast<uint8_t*>(data)+PacketStride*slot;
         std::memset(bytes,0,64);
-        const bool useRasterPackets = !cameraRays || rasterPrimary;
+        const bool useRasterPackets = (!cameraRays || rasterPrimary) && !r.visibilityFailed && r.visibility && r.draws;
         r.count = useRasterPackets ? scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15) : 0u;
         std::memcpy(bytes+32,&r.count,4);
         std::memcpy(bytes+36,&mode,4);
@@ -531,7 +549,7 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->CopyBufferRegion(args,0,r.upload.Get(),offset,64);
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,true);
     // A ray-resolved camera only needs the cleared counters and mode tag.
-    if (!r.count) return;
+    if (!r.count || !r.visibility || !r.draws) return;
     cmd->SetComputeRootSignature(r.root.Get());
     cmd->SetComputeRootConstantBufferView(0,camera);
     cmd->SetComputeRootShaderResourceView(1,scene.InstanceMetaBuffer()->GetGPUVirtualAddress());
@@ -552,7 +570,7 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->SetGraphicsRootShaderResourceView(1,scene.InstanceMetaBuffer()->GetGPUVirtualAddress());
     auto draw = [&](UINT phase)
     {
-        cmd->SetComputeRoot32BitConstant(4,phase,2);
+        cmd->SetComputeRoot32BitConstant(9,phase,0);
         cmd->SetPipelineState(r.cull.Get());
         cmd->Dispatch((r.count+63)/64,1,1);
         BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);

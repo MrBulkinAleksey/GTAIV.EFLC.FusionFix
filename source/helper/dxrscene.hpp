@@ -527,6 +527,7 @@ namespace DxrScene
         uint32_t blasBudgetMiB = Protocol::DefaultBlasBudgetMiB;
         uint32_t sceneEpoch = 0;
         uint32_t placedInstances = 0;
+        uint32_t tlasPoolSize = 0;
         uint32_t placedStorefronts = 0;
         uint32_t placedEmissive = 0;
         uint32_t rejectedMeshes = 0;
@@ -2442,6 +2443,7 @@ namespace DxrScene
             ++bindlessVersion;
             residentBytes = residentStorefrontBytes = 0;
             placedInstances = placedStorefronts = placedEmissive = 0;
+            tlasPoolSize = 0;
             textureSizes.fill(0);
             residentTextures = 0;
             residentTextureBytes = 0;
@@ -3125,12 +3127,19 @@ namespace DxrScene
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
+            uint32_t nextPoolSize = tlasPoolSize;
+            if (count > nextPoolSize)
+                nextPoolSize = (std::min)(uint32_t(Protocol::MaxInstances), ((count + 1024u + 1023u) & ~1023u));
+            else if (refits >= 120 && count + 2048u < nextPoolSize)
+                nextPoolSize = (std::min)(uint32_t(Protocol::MaxInstances), ((count + 1024u + 1023u) & ~1023u));
             if (dirty && count)
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
                 auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
                 UploadDescriptors(descs, count, shared->DynamicCount, reuseStatic,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
+                if (nextPoolSize > count)
+                    std::memset(descs + count, 0, size_t(nextPoolSize - count) * sizeof(*descs));
                 // GPU lists store block offsets. A matching packet can use them
                 // with fresh transforms. CPU lists contain full descriptors.
                 if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision)
@@ -3248,9 +3257,9 @@ namespace DxrScene
                 // for every streaming packet. Accumulate displacement over the
                 // changed population and guard against mass replacements.
                 const bool stableTop = (subsetMode & StableTop) && !warmingUp;
-                const UINT previousSize = priorWorldCount ? priorWorldCount : placedInstances;
-                const UINT nextSize = worldCount ? worldCount : placed;
-                const bool sameLayout = comparable && previousSize == nextSize && placed == placedInstances &&
+                const UINT previousSize = priorWorldCount ? priorWorldCount : tlasPoolSize;
+                const UINT nextSize = worldCount ? worldCount : nextPoolSize;
+                const bool sameLayout = previousSize != 0 && previousSize == nextSize &&
                     priorWorldCount == worldCount && (!worldCount || !membershipChanged);
                 const bool churn = replacements * 16u > placed || changed * 2u > placed;
                 drift += (stableTop ? motionSum / float(std::max(1u,changed)) : travel) +
@@ -3259,11 +3268,11 @@ namespace DxrScene
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-                // The original build always allows updates. All records have
-                // non-null BLAS addresses and DXR requires the same NumDescs.
+                // Fixed-slot TLAS pool keeps NumDescs stable with null-BLAS padding so
+                // streaming count deltas stay on PERFORM_UPDATE instead of size rebuilds.
                 const bool canUpdate = !compacted && !evicted && (stableTop ? sameLayout && !churn :
-                    motion && !membershipChanged && priorWorldCount == worldCount);
-                if (canUpdate && drift < 32.0f && refits < 240)
+                    motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize);
+                if (canUpdate && drift < 32.0f && refits < 120)
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                     build.SourceAccelerationStructureData = top->GetGPUVirtualAddress();
@@ -3279,6 +3288,7 @@ namespace DxrScene
                     drift = 0;
                     refits = 0;
                 }
+                tlasPoolSize = worldCount ? 0u : nextPoolSize;
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                 if (worldCount) CompactInstances(placed);
                 build.Inputs.NumDescs = nextSize;

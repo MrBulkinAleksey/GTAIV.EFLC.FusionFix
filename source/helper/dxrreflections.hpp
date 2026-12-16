@@ -2080,7 +2080,11 @@ namespace DxrReflections
         static void Check(HRESULT hr, const char* msg)
         {
             if (FAILED(hr))
-                throw std::runtime_error(msg);
+            {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "%s (0x%08X)", msg, static_cast<unsigned>(hr));
+                throw std::runtime_error(buf);
+            }
         }
 
         D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(UINT index) const

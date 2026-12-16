@@ -6778,6 +6778,27 @@ namespace
             link.dynamicSlots.swap(remapped);
             ++link.remapSuccesses;
         }
+        static auto ShouldSkipDynamicRefit = [](const Protocol::FrameData& frame, const float (&m)[3][4], uint64_t meshId) -> bool
+        {
+            const float dx = m[0][3] - frame.EyePosition[0];
+            const float dy = m[1][3] - frame.EyePosition[1];
+            const float dz = m[2][3] - frame.EyePosition[2];
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq <= 32.0f * 32.0f) return false;
+            const float fx = frame.WorldToClip[3][0];
+            const float fy = frame.WorldToClip[3][1];
+            const float fz = frame.WorldToClip[3][2];
+            const float fLenSq = fx * fx + fy * fy + fz * fz;
+            if (fLenSq > 1e-6f)
+            {
+                const float dot = dx * fx + dy * fy + dz * fz;
+                if (dot < 0.0f && (dot * dot) > 0.12f * distSq * fLenSq)
+                    return true;
+            }
+            if (distSq > 55.0f * 55.0f)
+                return ((frame.FrameIndex + uint32_t(meshId)) & 3u) != 0u;
+            return ((frame.FrameIndex + uint32_t(meshId)) & 1u) != 0u;
+        };
         size_t written = 0;
         for (size_t i = 0; i < next.instances.size(); ++i)
         {
@@ -6789,6 +6810,7 @@ namespace
             out.Contact = inst.contact;
             out.WaterZ = inst.waterZ;
             if (!inst.dynamicMeshId) continue;
+            if (ShouldSkipDynamicRefit(shared.Frame, inst.objectToWorld, inst.dynamicMeshId)) continue;
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
                 uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
                 (inst.deform ? Protocol::GeometryFlags::Deform : 0u), uint32_t(inst.palette->size()) };
@@ -7119,19 +7141,47 @@ namespace
                 }
                 else if (isDynamic && firstInstance)
                 {
-                    const Protocol::Geometry record{
-                        meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
-                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
-                        (instance.deform ? Protocol::GeometryFlags::Deform : 0u), boneCount
-                    };
-                    RenderScene::MeshView source;
-                    source.palette = RenderScene::Raw(*instance.palette);
-                    if (!RenderScene::AppendGeometry(shared,bytes,record,source))
+                    const float dx = instance.objectToWorld[0][3] - shared.Frame.EyePosition[0];
+                    const float dy = instance.objectToWorld[1][3] - shared.Frame.EyePosition[1];
+                    const float dz = instance.objectToWorld[2][3] - shared.Frame.EyePosition[2];
+                    const float distSq = dx * dx + dy * dy + dz * dz;
+                    bool skipRefit = false;
+                    if (distSq > 32.0f * 32.0f)
                     {
-                        ++counts.poseDeferred;
-                        // Never pair an old pose with the new transform. Leave this mesh out until it fits.
-                        link.moreToSend = true;
-                        continue;
+                        const float fx = shared.Frame.WorldToClip[3][0];
+                        const float fy = shared.Frame.WorldToClip[3][1];
+                        const float fz = shared.Frame.WorldToClip[3][2];
+                        const float fLenSq = fx * fx + fy * fy + fz * fz;
+                        if (fLenSq > 1e-6f)
+                        {
+                            const float dot = dx * fx + dy * fy + dz * fz;
+                            if (dot < 0.0f && (dot * dot) > 0.12f * distSq * fLenSq)
+                                skipRefit = true;
+                        }
+                        if (!skipRefit)
+                        {
+                            if (distSq > 55.0f * 55.0f)
+                                skipRefit = ((shared.Frame.FrameIndex + uint32_t(meshId)) & 3u) != 0u;
+                            else
+                                skipRefit = ((shared.Frame.FrameIndex + uint32_t(meshId)) & 1u) != 0u;
+                        }
+                    }
+                    if (!skipRefit)
+                    {
+                        const Protocol::Geometry record{
+                            meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
+                            Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
+                            (instance.deform ? Protocol::GeometryFlags::Deform : 0u), boneCount
+                        };
+                        RenderScene::MeshView source;
+                        source.palette = RenderScene::Raw(*instance.palette);
+                        if (!RenderScene::AppendGeometry(shared,bytes,record,source))
+                        {
+                            ++counts.poseDeferred;
+                            // Never pair an old pose with the new transform. Leave this mesh out until it fits.
+                            link.moreToSend = true;
+                            continue;
+                        }
                     }
                 }
                 uint32_t diffuseSlot = 0;

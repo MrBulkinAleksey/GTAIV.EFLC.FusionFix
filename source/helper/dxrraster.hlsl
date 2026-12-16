@@ -14,7 +14,8 @@ cbuffer Camera : register(b0)
     uint lightCount;
     float storefrontRange, nightEmission, glassRoughness;
 };
-cbuffer Draw : register(b1) { uint instance, properties, phase; };
+cbuffer Draw : register(b1) { uint instance, properties; };
+cbuffer CullPhase : register(b2) { uint phase; };
 ByteAddressBuffer metadata : register(t0);
 ByteAddressBuffer vertices : register(t1);
 ByteAddressBuffer indices : register(t2);
