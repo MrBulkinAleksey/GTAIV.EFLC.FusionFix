@@ -995,12 +995,14 @@ namespace DxrScene
             billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
-            texturePoolBytes = Protocol::TexturePoolOffset(blasBudgetMiB, Protocol::TextureTier::Count);
+            // All 4736 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
+            // texturePool only stores headers, 8x8 opacity maps, and the procedural SurfaceAtlas (~1.5 MiB vs ~582 MiB).
+            texturePoolBytes = 0;
 #ifdef FF_DXR_OMM
             hardwareOpacity=SupportsOpacityMaps(device.Get());
 #endif
             atlasUploaded = false;
-            texturePool = Buffer(TextureTableBytes + texturePoolBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+            texturePool = Buffer(TextureTableBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             return true;
         }
 
@@ -1068,7 +1070,6 @@ namespace DxrScene
                 const uint32_t index = record.Slot - 1;
                 const auto tier = Protocol::TierForSlot(record.Slot);
                 const uint32_t tierIndex = index - Protocol::TextureBase(tier);
-                const uint32_t maxSide = Protocol::TextureSide(tier);
                 const uint32_t bcFormat = record.Flags & Protocol::TextureFlags::FormatMask;
                 const uint64_t payloadBytes = Protocol::TexturePayloadBytes(record);
                 if (payloadBytes > shared->TextureBytes - pixelsOffset)
@@ -1239,46 +1240,89 @@ namespace DxrScene
                     continue;
                 }
                 const uint32_t pixelBytes = static_cast<uint32_t>(payloadBytes);
-
-                const uint32_t byteOffset = static_cast<uint32_t>(TextureTableBytes) +
-                    Protocol::TexturePoolOffset(blasBudgetMiB, tier) + tierIndex * maxSide * maxSide * 4u;
-                if (!textureSizes[index])
-                    ++residentTextures;
-                residentTextureBytes -= textureSizes[index];
-                residentTextureBytes += pixelBytes;
-                textureSizes[index] = pixelBytes;
-
-                uint32_t opacity[4]{};
-                const auto* pixels = shared->TextureData + pixelsOffset;
-                for (unsigned y=0;y<8;++y)
-                    for (unsigned x=0;x<8;++x)
-                    {
-                        unsigned state=3;
-                        for (int j=int(y*record.Height/8)-1;state && j<=int(((y+1)*record.Height+7)/8);++j)
-                            for (int i=int(x*record.Width/8)-1;state && i<=int(((x+1)*record.Width+7)/8);++i)
-                            {
-                                const auto u=(i+int(record.Width))%int(record.Width);
-                                const auto v=(j+int(record.Height))%int(record.Height);
-                                const auto alpha=pixels[4*(v*record.Width+u)+3];
-                                state &= alpha==0 ? 1u : alpha==255 ? 2u : 0u;
-                            }
-                        opacity[y/2] |= state << (2*(x+8*(y&1)));
-                    }
-                std::memcpy(coverage[index].words,opacity,sizeof(opacity));
-                ++coverage[index].version;
-                const uint64_t mapOffset = uint64_t(index)*16;
-                std::memcpy(dst+shared->TextureBytes+mapOffset,opacity,sizeof(opacity));
-                const uint32_t header[4] = { byteOffset, record.Width, record.Height, record.Flags };
-                std::memcpy(dst + offset, header, sizeof(header));
-                if (!transitioned)
+                if (bindlessIdx < Protocol::MaxBindlessTextures)
                 {
-                    Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                    transitioned = true;
+                    D3D12_RESOURCE_DESC texDesc{};
+                    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    texDesc.Width = record.Width;
+                    texDesc.Height = record.Height;
+                    texDesc.DepthOrArraySize = 1;
+                    texDesc.MipLevels = 1;
+                    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    texDesc.SampleDesc.Count = 1;
+                    texDesc.Layout = D3D12_RESOURCE_LAYOUT_UNKNOWN;
+
+                    D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+                    ComPtr<ID3D12Resource> tex;
+                    if (SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex))))
+                    {
+                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+                        UINT numRows = 0;
+                        UINT64 rowSize = 0, totalBytes = 0;
+                        device->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
+                        auto texUpload = Buffer(totalBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        void* texMapped = nullptr;
+                        if (SUCCEEDED(texUpload->Map(0, &noRead, &texMapped)))
+                        {
+                            const auto* pixels = shared->TextureData + pixelsOffset;
+                            const uint32_t srcPitch = record.Width * 4u;
+                            auto* dstMip = static_cast<uint8_t*>(texMapped) + footprint.Offset;
+                            for (uint32_t r = 0; r < record.Height; ++r)
+                                std::memcpy(dstMip + size_t(r) * footprint.Footprint.RowPitch, pixels + size_t(r) * srcPitch, srcPitch);
+                            texUpload->Unmap(0, nullptr);
+
+                            D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+                            dstLoc.SubresourceIndex = 0;
+                            D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUpload.Get(), D3D12_RESOURCE_COPY_TYPE_PLACED_FOOTPRINT };
+                            srcLoc.PlacedFootprint = footprint;
+                            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                            Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            staging.push_back(std::move(texUpload));
+                            if (bindlessTextures[bindlessIdx])
+                                staging.push_back(std::move(bindlessTextures[bindlessIdx]));
+                            bindlessTextures[bindlessIdx] = std::move(tex);
+                            bindlessFormats[bindlessIdx] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                            ++bindlessSlotVersions[bindlessIdx];
+                            ++bindlessVersion;
+
+                            if (!textureSizes[index]) ++residentTextures;
+                            residentTextureBytes -= textureSizes[index];
+                            residentTextureBytes += pixelBytes;
+                            textureSizes[index] = pixelBytes;
+
+                            uint32_t opacity[4]{};
+                            for (unsigned y=0;y<8;++y)
+                                for (unsigned x=0;x<8;++x)
+                                {
+                                    unsigned state=3;
+                                    for (int j=int(y*record.Height/8)-1;state && j<=int(((y+1)*record.Height+7)/8);++j)
+                                        for (int i=int(x*record.Width/8)-1;state && i<=int(((x+1)*record.Width+7)/8);++i)
+                                        {
+                                            const auto u=(i+int(record.Width))%int(record.Width);
+                                            const auto v=(j+int(record.Height))%int(record.Height);
+                                            const auto alpha=pixels[4*(v*record.Width+u)+3];
+                                            state &= alpha==0 ? 1u : alpha==255 ? 2u : 0u;
+                                        }
+                                    opacity[y/2] |= state << (2*(x+8*(y&1)));
+                                }
+                            std::memcpy(coverage[index].words,opacity,sizeof(opacity));
+                            ++coverage[index].version;
+                            const uint64_t mapOffset = uint64_t(index)*16;
+                            std::memcpy(dst+shared->TextureBytes+mapOffset,opacity,sizeof(opacity));
+                            const uint32_t header[4] = { 0u, record.Width, record.Height, record.Flags | (1u << 16u) | (bindlessIdx << 17u) };
+                            std::memcpy(dst + offset, header, sizeof(header));
+                            if (!transitioned)
+                            {
+                                Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                                transitioned = true;
+                            }
+                            list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes+mapOffset,upload.Get(),
+                                shared->TextureBytes+mapOffset,sizeof(opacity));
+                            list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), offset, sizeof(header));
+                        }
+                    }
                 }
-                list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes+mapOffset,upload.Get(),
-                    shared->TextureBytes+mapOffset,sizeof(opacity));
-                list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), offset, sizeof(header));
-                list->CopyBufferRegion(texturePool.Get(), byteOffset, upload.Get(), pixelsOffset, pixelBytes);
                 offset = pixelsOffset + pixelBytes;
             }
             upload->Unmap(0, nullptr);
@@ -1922,7 +1966,8 @@ namespace DxrScene
                 uploads += bytes(p.instances) + bytes(p.metaUpload) + bytes(p.dynamicUpload) + bytes(p.normalPatchUpload);
                 for (const auto& r : p.staging) transient += bytes(r);
             }
-            const auto total = residentBytes + bytes(texturePool) + normalCapacityBytes + scratch + tables + uploads + transient;
+            const auto texMem = bytes(texturePool) + residentTextureBytes;
+            const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient;
             peakBytes = (std::max)(peakBytes, total);
             const auto now = GetTickCount64();
             if (!sampleStart) sampleStart = now;
@@ -1930,7 +1975,7 @@ namespace DxrScene
             constexpr double mib = 1048576.0;
             const double seconds = double(now - sampleStart) * 0.001;
             log("DXR scene buffers MiB (estimated, includes uploads): %.1f peak %.1f, BLAS %.1f textures %.1f attributes %.1f TLAS/meta %.1f scratch %.1f uploads %.1f transient %.1f, attribute copies %.1f MiB, repacks %u, evictions %.1f/s",
-                total/mib, peakBytes/mib, residentBytes/mib, bytes(texturePool)/mib, normalCapacityBytes/mib, tables/mib,
+                total/mib, peakBytes/mib, residentBytes/mib, texMem/mib, normalCapacityBytes/mib, tables/mib,
                 scratch/mib, uploads/mib, transient/mib, attributeUploads/mib, repacks, seconds > 0 ? evictions/seconds : 0.0);
             LARGE_INTEGER hz{};
             if (QueryPerformanceFrequency(&hz) && buildCount)
