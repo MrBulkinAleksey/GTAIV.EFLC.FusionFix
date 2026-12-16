@@ -271,20 +271,14 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
         deviceDepth = saturate(farClip*(z-nearClip)/max(1e-6,z*(farClip-nearClip)));
         velocity = old.w > 0.01 ? oldUV-currentUV : 0.0;
-        // Rigid instance transforms cannot capture per-bone skeletal motion on skinned
-        // characters; when the host supplies matched receiver motion, use it for dynamic
-        // surfaces so upscalers (FSR2/DLSS/TAA) and GI reprojection do not ghost limbs.
-        if (!(giMode & 64u) && moving && status == 1u)
-        {
-            float2 gameMotion = receiverMotion[p];
-            if (all(isfinite(gameMotion)))
-                velocity = gameMotion;
-        }
     }
     velocity = all(isfinite(velocity)) ? clamp(velocity,-1.0,1.0) : 0.0;
     s.panes.w = RasterHalf(velocity);
     s.panes.x = status;
-    bool repair = parity >= 21u && (giMode & 32u) && (status == 2u || status == 3u);
+    // Only repair genuinely missing sky/far-distance geometry (status == 2).
+    // Repairing status == 3 overlays the host's live dynamic pose on top of the
+    // 1-frame-lagged TLAS pose, causing double silhouettes and black dotted trails.
+    bool repair = parity >= 21u && (giMode & 32u) && status == 2u;
     if (parity >= 21u && !repair)
     {
         VehiclePane pane;
@@ -950,7 +944,8 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                     rq.Proceed();
                     underRoof = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                 }
-                const float floorScale = underRoof ? (baseFloor * 0.12) : baseFloor;
+                const float floorScale = interiorFactor > 0.5 ? (baseFloor * 0.12) :
+                    underRoof ? (baseFloor * 0.45) : baseFloor;
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
                 float3 hemi = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*hit.worldNormal.z));
                 float3 cached = probeHistory ? (floorScale + 0.08)*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : 0.0;
@@ -1586,7 +1581,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float3 sum = centerDemod;
     float total = 1.0;
     float specBlur = smoothstep(0.05,0.50,rm.x);
-    float blur = splitSpec ? max(0.65, specBlur) : specBlur;
+    float blur = splitSpec ? max(0.85, specBlur) : specBlur;
     float tolerance = max(0.035,0.006*center.w);
     float centerLuma = dot(centerDemod, float3(0.2126, 0.7152, 0.0722));
 #ifdef DXR_FILTER_WIDE
@@ -1622,7 +1617,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         if (RadiancePeak(albedo) < 0.04) continue;
         float weight = smoothstep(0.9,0.995,alignment)*(1.0-dz/tolerance)*
             saturate(1.0-4.0*max(delta.x,delta.y));
-        weight *= (j < 4u ? 0.65 : 0.3)*blur;
+        weight *= (j < 4u ? 0.85 : 0.55)*blur;
         float3 v = tap.rgb / max(albedo, 0.04);
         float l = dot(v, float3(0.2126, 0.7152, 0.0722));
         tapVals[j] = v;
@@ -1631,7 +1626,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     }
     float meanL = m1 / mCnt;
     float sigmaL = sqrt(max(0.0, m2 / mCnt - meanL * meanL));
-    float invSigma = 1.0 / max(0.08, 2.2 * sigmaL);
+    float invSigma = 1.0 / max(0.18, 3.0 * sigmaL);
     if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
         sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);
     [unroll] for (uint j2=0u; j2<8u; ++j2)
@@ -1682,7 +1677,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         }
         float meanL = m1 / mCnt;
         float sigmaL = sqrt(max(0.0, m2 / mCnt - meanL * meanL));
-        float invSigma = 1.0 / max(0.08, 2.2 * sigmaL);
+        float invSigma = 1.0 / max(0.18, 3.0 * sigmaL);
         if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
             sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);
         [unroll] for (uint j2=0u; j2<8u; ++j2)
