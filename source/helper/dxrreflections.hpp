@@ -1486,7 +1486,8 @@ namespace DxrReflections
                             cmd->Dispatch(gx,gy,1);
                         }
                         rasterStamp(7);
-                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,requested,cameraRays,cb.giMode};
+                        const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
+                        raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,
                                 (cb.giMode & 2048u) ? 10u : 8u,raster.readback.Get(),RasterReadbackStride*slot+64u);

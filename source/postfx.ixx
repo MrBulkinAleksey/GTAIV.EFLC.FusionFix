@@ -1546,12 +1546,15 @@ private:
             // the light scattered under the skin if that runs, from a copy that has the clouds; the fog, the copy below
             // and SSR's history all take it. The other way round the clouds drew into the skin passes' own target, and
             // without temporal anti-aliasing the whole picture shook.
-            RenderVolumetricClouds(pDevice, prevTex[1]);
             IDirect3DBaseTexture9* scene = prevTex[1];
-            ProfilerMark(pDevice, kProfSkin, true);
-            if (auto skin = RenderSkinScattering(pDevice, prevTex[1]))
-                scene = skin;
-            ProfilerMark(pDevice, kProfSkin, false);
+            if (!PostFxResources.SkipReflectionCaptures())
+            {
+                RenderVolumetricClouds(pDevice, prevTex[1]);
+                ProfilerMark(pDevice, kProfSkin, true);
+                if (auto skin = RenderSkinScattering(pDevice, prevTex[1]))
+                    scene = skin;
+                ProfilerMark(pDevice, kProfSkin, false);
+            }
 
             if (PostFxResources.FullScreenTex_temp1)
             {
