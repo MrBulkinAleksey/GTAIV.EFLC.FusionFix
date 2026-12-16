@@ -504,6 +504,7 @@ namespace
             size_t bytes;
             std::list<TextureKey>::iterator age;
             uint32_t signature;
+            bool fullRes = false;
         };
         struct TextureTier
         {
@@ -1019,8 +1020,8 @@ namespace
         // Slots touched in this packet cannot be recycled until the next one.
         std::bitset<Connection::LookupCount> valid{};
         bool reuse = false;
-        uint32_t regular = 128; // faster streaming for Standard/Fallback compressed textures
-        uint32_t close = 128;   // up to two additional 512-square textures
+        uint32_t regular = 20; // frame-paced streaming budget to prevent CreateCommittedResource hitches
+        uint32_t close = 12;
     };
 
     uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, Protocol::TextureTier level,
@@ -1079,6 +1080,12 @@ namespace
             (width & 3u) == 0u && (height & 3u) == 0u;
         if (canBindlessBc && sizeof(Protocol::TextureRecord) < Protocol::TextureCapacity - bytes)
         {
+            auto& bcBudget = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
+            if (!bcBudget)
+            {
+                link.moreToSend = true;
+                return 0;
+            }
             const uint32_t bcFlag = format == FmtDxt1 ? Protocol::TextureFlags::Bc1 :
                 format == FmtDxt3 ? Protocol::TextureFlags::Bc2 : Protocol::TextureFlags::Bc3;
             auto* dst = link.shared->TextureData + bytes;
@@ -1088,8 +1095,7 @@ namespace
             size_t copiedBytes = 0;
             if (TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, payload, avail, copiedMips, copiedBytes))
             {
-                const uint32_t cost = (std::min)(4u, (std::max)(1u, static_cast<uint32_t>(copiedBytes >> 18)));
-                auto& bcBudget = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
+                const uint32_t cost = (std::min)(2u, (std::max)(1u, static_cast<uint32_t>(copiedBytes >> 18)));
                 if (cost <= bcBudget)
                 {
                     bcBudget -= cost;
@@ -1103,7 +1109,7 @@ namespace
                         tier.slots.erase(recycle);
                     }
                     const auto age = tier.age.insert(tier.age.end(), key);
-                    tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, copiedBytes, age, Signature(key) });
+                    tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, copiedBytes, age, Signature(key), true });
                     link.textureBytes += copiedBytes;
                     const Protocol::TextureRecord record{ slot, width, height, bcFlag | (copiedMips << Protocol::TextureFlags::MipShift) };
                     std::memcpy(dst, &record, sizeof(record));
@@ -1199,6 +1205,31 @@ namespace
             }
             // A promotion may pin a different slot even if decoding fails.
             budget.valid.reset(bucket);
+        }
+        // Native bindless BC textures are already full-resolution with full mip chains in any tier:
+        // reuse an existing full-res slot immediately instead of re-uploading into Close/Detailed when cars approach.
+        for (uint32_t t = Protocol::TextureTierCount; t-- > 0;)
+        {
+            auto& tier = link.textures[t];
+            const auto found = tier.slots.find(key);
+            if (found != tier.slots.end() && found->second.fullRes)
+            {
+                auto& slot = found->second;
+                if (slot.lastUsedSerial == serial || Signature(key) == slot.signature)
+                {
+                    if (slot.lastUsedSerial != serial)
+                    {
+                        slot.lastUsedSerial = serial;
+                        tier.age.splice(tier.age.end(), tier.age, slot.age);
+                    }
+                    if (budget.reuse)
+                    {
+                        link.textureLookups[bucket] = { key, dimensions, highest, slot.index };
+                        budget.valid.set(bucket);
+                    }
+                    return slot.index;
+                }
+            }
         }
         for (uint32_t i = highest + 1; i-- > 0;)
         {
