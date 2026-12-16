@@ -1366,7 +1366,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     // materials, where meta.w holds a multiplier instead of the mesh hash.
     info.meshKey = meta.x;
     info.triangleKey = triIndex;
-    info.family = stamp.w & 0x00ffffffu;
+    info.family = (stamp.w & 0x00fffffeu) | ((surface.x & 16u) ? 1u : 0u);
     info.foliage = (stamp.w & (1024u | 65536u)) != 0u;
     if (info.foliage)
     {
@@ -1888,6 +1888,37 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     const float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
     const float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
     return min(d * vis, 32.0) * fresnel * nl;
+}
+
+// Subsurface scattering wrap + rim bleed for skin materials (hit.family & 1).
+float3 SkinSubsurface(float3 normal, float3 viewDir, float3 lightDir, float3 lightRad, float3 albedo)
+{
+    const float nl = dot(normal, lightDir);
+    const float bleed = smoothstep(-0.35, 0.25, nl) * (1.0 - smoothstep(0.0, 0.55, nl));
+    const float rim = pow(saturate(dot(-lightDir, viewDir)), 3.0) * (1.0 - saturate(abs(dot(normal, viewDir))));
+    return albedo * lightRad * (bleed * float3(0.42, 0.14, 0.08) + rim * float3(0.28, 0.08, 0.04));
+}
+
+// World-space micro-facet glints on roads (asphalt aggregate / wet sparkle) and metallic car paint.
+float MicroGlint(float3 worldPos, float3 normal, float3 viewDir, float3 lightDir, uint family)
+{
+    const bool isRoad = (family & 8388608u) != 0u;
+    const bool isPaint = (family & 2048u) != 0u;
+    if (!isRoad && !isPaint) return 0.0;
+    const float dist = length(worldPos - eyePosition.xyz);
+    const float fade = 1.0 - smoothstep(8.0, isPaint ? 24.0 : 45.0, dist);
+    if (fade <= 0.001) return 0.0;
+    const float nl = dot(normal, lightDir);
+    if (nl <= 0.05) return 0.0;
+    const float freq = isPaint ? 85.0 : 28.0;
+    const int3 cell = int3(floor(worldPos * freq));
+    const uint h = Hash(asuint(cell.x) ^ Hash(asuint(cell.y) ^ Hash(asuint(cell.z) + 0x9e3779b9u)));
+    const float3 j = float3(h & 1023u, (h >> 10u) & 1023u, (h >> 20u) & 1023u) * (1.0 / 511.5) - 1.0;
+    const float3 microN = normalize(normal + j * (isPaint ? 0.16 : 0.28));
+    const float3 halfVec = normalize(lightDir + viewDir);
+    const float sparkle = pow(saturate(dot(microN, halfVec)), isPaint ? 140.0 : 96.0);
+    const float gain = isPaint ? 0.45 : lerp(0.18, 0.95, saturate(surfaceWetness.x));
+    return sparkle * fade * gain * saturate(nl * 2.0);
 }
 
 struct NeeTriangle
@@ -2618,12 +2649,21 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             // generic local-light rolloff and metallic diffuse attenuation.
             if (nativePaint)
                 paintLight += sunLight * (albedo * saturate(nl * paintCurve.x + paintCurve.y) +
-                    PaintSunHighlight(normal, viewDir, hitRoughness, hit.specular));
+                    PaintSunHighlight(normal, viewDir, hitRoughness, hit.specular) +
+                    MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
             else
             {
                 diffuse += albedo * sunLight * nl;
-                highlight += sunLight * GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness);
+                if (hit.family & 1u)
+                    diffuse += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
+                highlight += sunLight * (GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness) +
+                    MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
             }
+        }
+        else if ((hit.family & 1u) && nl <= 0.0 && nl > -0.35 &&
+                 !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0), 0u, probePass))
+        {
+            diffuse += SkinSubsurface(normal, viewDir, sunDirection, sunColor * sunIntensity, albedo);
         }
         else if (hit.foliage && nl < 0.0 &&
                  !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
@@ -2774,7 +2814,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             }
         }
         diffuse += albedo * rad;
-        highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
+        const float3 lDir = normalize(toLight);
+        if (hit.family & 1u)
+            diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
+        highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
+            MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
     }
     if (chosen != 0xffffffffu && chosenScore > 0.002)
     {
@@ -2782,7 +2826,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float3 toLight = light.position - worldPos;
         const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
         diffuse += albedo * rad;
-        highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
+        const float3 lDir = normalize(toLight);
+        if (hit.family & 1u)
+            diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
+        highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
+            MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
     }
 
     if (!diffuseBounce && (flags & FlagEmissive) && (flags & FlagHasEmissive))
