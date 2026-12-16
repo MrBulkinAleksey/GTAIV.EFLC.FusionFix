@@ -1248,7 +1248,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         {
             SurfaceHit endpoint;
             float3x4 transform;
-            uint traceFlags = (!glossy && firstHit.t > 18.0) ? RAY_FLAG_CULL_NON_OPAQUE : RAY_FLAG_NONE;
+            uint traceFlags = (k > 0u || (!glossy && firstHit.t > 15.0)) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
             found = IntersectMaterial(ray,traceFlags,k>0u,false,endpoint,transform);
             if ((giMode & 64u) && (parity == 21u || parity == 22u))
             {
@@ -1288,6 +1288,8 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         {
             sum += throughput*(light*air.a+air.rgb);
             if (!found || h.ticker) break;
+            // Early worldBounce exit on 2+ bounce distant diffuse hits (already has temporal multi-bounce).
+            if (k >= 1u && h.t > 12.0) break;
             throughput *= air.a;
         }
         else
@@ -1302,6 +1304,13 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
             sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
             if (!found || h.ticker) break;
             throughput *= through*emission.a*air.a;
+        }
+        // Russian Roulette termination on 2+ bounce paths in multi-bounce PT (mode 22).
+        if (k >= 1u && k + 1u < steps)
+        {
+            float survive = clamp(RadiancePeak(throughput), 0.12, 0.90);
+            if (Random(seed) >= survive) break;
+            throughput /= survive;
         }
     }
     return LimitRadiance(max(0.0,sum),max(6.0,RadiancePeak(skyHorizonColor)*2.5));

@@ -1793,14 +1793,28 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     ray.Direction = dir;
     ray.TMin = 0.04;
     ray.TMax = maxDist;
-    // Only non-opaque candidates need a texture lookup. Even a short
-    // headlight ray can cross a chain-link fence or an LOD transition.
+    // Distant shadow origins use pure hardware FORCE_OPAQUE traversal on RDNA3 RT cores.
+    float3 toEye = origin - EyePosition();
+    if (dot(toEye, toEye) > 35.0 * 35.0)
+    {
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> fastQ;
+        fastQ.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
+        fastQ.Proceed();
+        if (fastQ.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+        uint instanceId = fastQ.CommittedInstanceID();
+        uint info = instanceMeta.Load(instanceId * MetaStride + 88u);
+        building = (info & 1u) != 0u;
+        if (info >> 1u) key = 1u + 4u*instanceId + (fastQ.CommittedPrimitiveIndex() & 3u);
+        return true;
+    }
+    // Only nearby non-opaque candidates need a texture lookup; distant candidates commit directly.
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
     masked.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
     while (masked.Proceed())
     {
         if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection()))
+            (masked.CandidateTriangleRayT() > 18.0 ||
+                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection())))
             masked.CommitNonOpaqueTriangleHit();
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
