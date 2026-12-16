@@ -1874,10 +1874,13 @@ private:
 
                     static auto refSunShafts = FusionFixSettings.GetRef("PREF_SUNSHAFTS");
                     // Nothing to add with the timecycle's shafts at 0 and no flare of a sun above the horizon (as at
-                    // night): the four half and full size passes, 0.6 ms on an iGPU, drew nothing into the frame
+                    // night): the four half and full size passes, 0.6 ms on an iGPU, drew nothing into the frame.
+                    // In standalone DXR / Path Tracing views the DX12 renderer draws its own sun disc and volumetric
+                    // godrays, so skip the D3D9 sun flare/shafts overlay (which otherwise draws a second sun).
                     static auto refSunFlare = FusionFixSettings.GetRef("PREF_SUN_FLARE");
-                    const bool flareSeen = refSunFlare && refSunFlare->get() && !(RenderSkip::SunElevation() < 0.0f);
-                    if (refSunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen))
+                    const bool dxrSceneView = Upscaler::RayReflectionView.load() >= RayTracingSceneProtocol::SceneView;
+                    const bool flareSeen = !dxrSceneView && refSunFlare && refSunFlare->get() && !(RenderSkip::SunElevation() < 0.0f);
+                    if (!dxrSceneView && refSunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen))
                     {
                         // 2 passes at half res
                         if (PostFxResources.SSPrepass_PS && PostFxResources.SSDraw_PS)

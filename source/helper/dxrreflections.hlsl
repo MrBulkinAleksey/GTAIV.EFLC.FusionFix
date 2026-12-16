@@ -2621,14 +2621,17 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
 float CloudShadowAt(float3 worldPos)
 {
     if (!(giMode & 2097152u) || interiorFactor > 0.5 || sunDirection.z < 0.05) return 1.0;
-    float cover = clamp(max(gridOrigin.z, wetness * 0.88), 0.18, 0.95);
+    float rawCover = max(gridOrigin.z, wetness * 0.88);
+    if (rawCover <= 0.16) return 1.0;
+    float cover = clamp(rawCover, 0.16, 0.95);
     float t = max(0.0, (1050.0 - worldPos.z) / max(sunDirection.z, 0.12));
     float3 p = worldPos + sunDirection * min(t, 12000.0);
     float3 uvw = float3(p.xy * 0.00026 + float2(0.011, 0.006) * waterTime, 0.35);
     float4 s = cloudBaseVol.SampleLevel(linearSampler, uvw, 0.0);
     float shape = s.r * 0.625 + s.g * 0.25 + s.b * 0.125;
     float d = saturate((shape - (1.0 - cover)) / max(cover, 0.05));
-    return lerp(1.0, 0.32, smoothstep(0.05, 0.75, d * d) * saturate(cover * 1.15));
+    float strength = smoothstep(0.16, 0.42, rawCover);
+    return lerp(1.0, 0.35, smoothstep(0.05, 0.75, d * d) * strength);
 }
 
 // Physically-based soft RT sun visibility with contact-hardening penumbra.

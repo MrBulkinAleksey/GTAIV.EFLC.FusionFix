@@ -1280,6 +1280,8 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
                 float lNew = RadiancePeak(light);
                 float lOld = RadiancePeak(old.rgb);
                 float keep = min(1.0,(0.15+min(lNew,lOld)*2.5)/max(max(lNew,lOld),1e-4));
+                if (lNew < lOld && confidence > 0.5)
+                    keep = max(keep, lerp(0.55, 0.85, confidence));
                 float maxWeight = (s.material.y & (1u<<24u)) ? 0.45 : (parity == 22u ? 0.90 : 0.84);
                 float w = keep*lerp(0.25,maxWeight,confidence);
                 light = lerp(light,old.rgb,w);
@@ -1951,14 +1953,36 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
 #endif
     if (!demod)
     {
+        float3 nSum = center.rgb;
+        float nW = 1.0;
+        [unroll] for (uint j = 0u; j < 4u; ++j)
+        {
+            int2 q = int2(p) + offsets[j];
+            if (any(q < 0) || any(q >= int2(renderSize))) continue;
+#ifdef DXR_FILTER_FINAL
+            float4 tap = filterScratch[uint2(q)];
+#else
+            float4 tap = ScratchSignal(uint2(q));
+#endif
+            float dz = abs(tap.w - center.w);
+            if (tap.w <= 0.0 || dz >= tolerance) continue;
+            RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+            float alignment = dot(n, UnpackOctUint(other.geometry.y));
+            float2 delta = abs(rm - UnpackHalf2(other.material.x));
+            float w = smoothstep(0.92, 0.995, alignment) * (1.0 - dz / tolerance) *
+                saturate(1.0 - 5.0 * max(delta.x, delta.y)) * 0.65 * blur;
+            nSum += tap.rgb * w;
+            nW += w;
+        }
+        float3 filteredDark = min(nSum / nW, 65504.0);
         if (finalPass)
         {
             float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,specBlur);
             float3 direct = litComposite[p].rgb;
-            litComposite[p] = float4(min(direct+center.rgb+specAdd,65504.0),1.0);
+            litComposite[p] = float4(min(direct+filteredDark+specAdd,65504.0),1.0);
         }
         else
-            filterScratch[p] = center;
+            filterScratch[p] = float4(filteredDark, center.w);
         return;
     }
     float m1 = centerLuma, m2 = centerLuma * centerLuma, mCnt = 1.0;
@@ -1995,14 +2019,22 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     }
     float meanL = m1 / mCnt;
     float sigmaL = max(sqrt(max(0.0, m2 / mCnt - meanL * meanL)), tempSigma) * disoccBoost;
-    float invSigma = 1.0 / max(0.18, 3.0 * sigmaL);
-    if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
-        sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);
+    float invSigma = 1.0 / max(0.22, 3.0 * sigmaL);
+    float minL = max(0.0, meanL - 1.5 * sigmaL);
+    float maxL = meanL + 2.5 * sigmaL + 0.15;
+    if (centerLuma > maxL)
+        sum *= maxL / max(centerLuma, 1e-4);
+    else if (centerLuma < minL && mCnt >= 4.0)
+    {
+        sum *= 0.25;
+        total = 0.25;
+    }
+    float refL = clamp(centerLuma, minL, maxL);
     [unroll] for (uint j2=0u; j2<8u; ++j2)
     {
         if (tapGeomW[j2] <= 0.0) continue;
         float l = dot(tapVals[j2], float3(0.2126, 0.7152, 0.0722));
-        float w = tapGeomW[j2] * exp(-abs(l - centerLuma) * invSigma);
+        float w = tapGeomW[j2] * exp(-abs(l - refL) * invSigma);
         total += w;
         sum += w * tapVals[j2];
     }
@@ -2055,14 +2087,22 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         }
         float meanL = m1 / mCnt;
         float sigmaL = max(sqrt(max(0.0, m2 / mCnt - meanL * meanL)), tempSigma) * disoccBoost;
-        float invSigma = 1.0 / max(0.18, 3.0 * sigmaL);
-        if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
-            sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);
+        float invSigma = 1.0 / max(0.22, 3.0 * sigmaL);
+        float minL = max(0.0, meanL - 1.5 * sigmaL);
+        float maxL = meanL + 2.5 * sigmaL + 0.15;
+        if (centerLuma > maxL)
+            sum *= maxL / max(centerLuma, 1e-4);
+        else if (centerLuma < minL && mCnt >= 4.0)
+        {
+            sum *= 0.25;
+            total = 0.25;
+        }
+        float refL = clamp(centerLuma, minL, maxL);
         [unroll] for (uint j2=0u; j2<8u; ++j2)
         {
             if (tapGeomW[j2] <= 0.0) continue;
             float l = dot(tapVals[j2], float3(0.2126, 0.7152, 0.0722));
-            float w = tapGeomW[j2] * exp(-abs(l - centerLuma) * invSigma);
+            float w = tapGeomW[j2] * exp(-abs(l - refL) * invSigma);
             total += w;
             sum += w * tapVals[j2];
         }
