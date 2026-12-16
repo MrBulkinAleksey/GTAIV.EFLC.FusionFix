@@ -1186,7 +1186,8 @@ namespace DxrReflections
                     if (hudOverlay)
                         cb.giMode |= 1048576u;
                     if (frame->Fx.Debug >= 21u && raster.cloudVolume && raster.skyCloudLut && raster.renderClouds &&
-                        raster.cloudBaseVol && raster.cloudDetailVol && raster.skyCloudLutTex && raster.cloudsHistory[0])
+                        raster.cloudBaseVol && raster.cloudDetailVol && raster.skyCloudLutTex &&
+                        raster.skyTransmittanceLut && raster.cloudsHistory[0])
                         cb.giMode |= 2097152u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && (!mixedLengths || (options & Protocol::RasterExperiment::CompactedBounce)));
@@ -1414,16 +1415,6 @@ namespace DxrReflections
                         cmd->Dispatch(gx,gy,1);
                         UavBarrier(cmd,nullptr);
                         rasterStamp(2);
-                        if (cb.flags & F::Fog)
-                        {
-                            // Run fog integration synchronously on the direct queue in rasterView:
-                            // startAsync ran IntegrateFog on compute.queue concurrently with prefix
-                            // (which builds lightGrid) and accessed froxels without COMMON decay,
-                            // causing 0x887A0005 DEVICE_REMOVED on AMD RDNA3 on the first fog frame.
-                            integrate(cmd);
-                            TransitionLighting(cmd,froxels.Get(),true);
-                        }
-                        rasterStamp(3);
                         if (cb.giMode & 2097152u)
                         {
                             if (!raster.cloudVolumeBuilt)
@@ -1449,6 +1440,14 @@ namespace DxrReflections
                             cmd->Dispatch((halfW + 7u) / 8u, (halfH + 7u) / 8u, 1);
                             UavBarrier(cmd, raster.cloudsHistory[cb.frame & 1u].Get());
                         }
+                        if (cb.flags & F::Fog)
+                        {
+                            // Run fog integration synchronously on the direct queue after cloud LUTs are built
+                            // and transitioned to SRV, avoiding both cross-queue lightGrid races and UAV/SRV state faults.
+                            integrate(cmd);
+                            TransitionLighting(cmd,froxels.Get(),true);
+                        }
+                        rasterStamp(3);
                         if (cb.giMode & 8388608u)
                             nrd.TransitionExternal(cmd, nrd.inPenumbra, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         cmd->SetPipelineState(raster.shade.Get());
