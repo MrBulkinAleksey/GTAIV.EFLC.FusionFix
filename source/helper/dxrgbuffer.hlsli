@@ -923,14 +923,16 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             // continuation replaces a fraction of that estimate, not the sun.
             colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,
                                   parity == 22u,traceBounce ? 0.65 : 1.0);
-            // Supply a bounded multi-bounce diffuse floor in mode 22 so deep urban
-            // shadows do not crush to black, rising when adaptive PT truncates bounces.
+            // Supply a bounded multi-bounce diffuse floor in mode 22 so open-sky
+            // shadows do not crush to black, while attenuating sky ambient under roofs/tunnels.
             if (parity == 22u)
             {
-                const float floorScale = ((giMode & 16u) && budgetPressure >= 0.85) ? 0.34 : 0.20;
+                const float baseFloor = ((giMode & 16u) && budgetPressure >= 0.85) ? 0.24 : 0.16;
+                const bool underRoof = interiorFactor > 0.5 || TraceShadowAny(pos + hit.worldNormal * 0.08, float3(0, 0, 1), 40.0);
+                const float floorScale = underRoof ? (baseFloor * 0.12) : baseFloor;
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
                 float3 hemi = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*hit.worldNormal.z));
-                float3 multi = probeHistory ? (floorScale + 0.08)*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : floorScale*hemi;
+                float3 multi = probeHistory ? (floorScale + 0.06)*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : floorScale*hemi;
                 colour += multi*(1.0-f0)*(1.0-hit.metallic);
             }
         }
