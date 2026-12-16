@@ -545,8 +545,9 @@ float3 HillaireSkyScattering(float3 dir, float3 sunDir)
         float3 stepTrans = exp(-ext * dt);
         float3 sunT = SampleAtmoTransmittance(alt, sunDir.z);
         float3 scat = (AtmoRayleighS * dR * phaseR + AtmoMieS * dM * phaseM) * sunT;
-        // Analytical isotropic multi-scattering approximation (Hillaire 2020).
-        float3 multiScat = (AtmoRayleighS * dR + AtmoMieS * dM) * (0.08 + 0.14 * saturate(sunDir.z + 0.15));
+        // Analytical isotropic multi-scattering approximation (Hillaire 2020) keeps blue zenith vibrant at low sun.
+        float3 multiScat = AtmoRayleighS * dR * (0.26 + 0.28 * saturate(sunDir.z + 0.25)) +
+                           AtmoMieS * dM * (0.05 + 0.08 * saturate(sunDir.z + 0.15));
         lum += trans * (scat + multiScat) * ((1.0 - stepTrans) / max(ext, 1e-6));
         trans *= stepTrans;
     }
@@ -577,13 +578,14 @@ float CloudDensityVol(float3 p, float baseH, float thick, float cover, float str
     // Wind shear leans cumulus tops downwind.
     float3 uvw = float3(p.xy * 0.00026 + float2(0.011, 0.006) * windT + float2(0.14, 0.07) * h, h * 0.85);
     float4 baseSample = cloudBaseVol.SampleLevel(linearSampler, uvw, 0.0);
-    float c = baseSample.r * 0.625 + baseSample.g * 0.25 + baseSample.b * 0.125;
+    float cRaw = baseSample.r * 0.625 + baseSample.g * 0.25 + baseSample.b * 0.125;
+    // Expand Perlin-Worley FBM range (~0.30..0.75) to full [0..1] so fair-weather cumulus forms cleanly.
+    float c = saturate((cRaw - 0.28) * (1.0 / 0.48));
     c = lerp(c, max(c, 1.0 - cover * 0.5), stratus);
-    float d = saturate((c - (1.0 - cover)) / max(cover, 0.05));
-    d *= d;
+    float d = saturate((c - (1.0 - cover)) / max(cover, 0.08));
     float curl = max(1.0 - 4.0 * h, 0.0);
-    float dome = (h * sqrt(h) * 1.10 + 0.34 * curl * curl) * (1.0 - stratus) * (1.0 - stratus);
-    d = saturate((d - dome) / max(1.0 - dome, 0.05)) * smoothstep(1.0, 0.84, h);
+    float dome = (h * sqrt(h) * 0.85 + 0.24 * curl * curl) * (1.0 - stratus) * (1.0 - stratus);
+    d = saturate((d - dome) / max(1.0 - dome, 0.08)) * smoothstep(1.0, 0.82, h);
     if (d <= 0.001) return 0.0;
     if (detail)
     {
@@ -607,14 +609,14 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     float up = saturate(dir.z);
     float daylight = saturate(1.0-nightEmission);
     float storm = saturate(wetness*0.75 + max(0.0,gridOrigin.z-0.65)*1.4);
-    float3 zenith = max(skyZenithColor, lerp(float3(0.015,0.025,0.05), float3(0.10,0.24,0.56), daylight));
-    float3 horizon = max(skyHorizonColor, lerp(float3(0.03,0.04,0.065), float3(0.32,0.44,0.62), daylight));
+    float3 zenith = max(skyZenithColor, lerp(float3(0.015,0.025,0.05), float3(0.14,0.36,0.82), daylight));
+    float3 horizon = max(skyHorizonColor, lerp(float3(0.03,0.04,0.065), float3(0.42,0.56,0.78), daylight));
     float3 sky = lerp(horizon,zenith,pow(up,0.52));
     if ((giMode & 2097152u) && daylight > 0.02)
     {
         float3 physSky = HillaireSkyScattering(dir, sunDirection);
-        float targetScale = max(RadiancePeak(horizon), 0.35) * 4.2;
-        sky = lerp(sky, physSky * targetScale, 0.62 * daylight * (1.0 - storm * 0.5));
+        float targetScale = max(RadiancePeak(horizon), 0.55) * 3.2;
+        sky = lerp(sky, physSky * targetScale, 0.72 * daylight * (1.0 - storm * 0.55));
     }
     float luma = dot(sky,float3(0.2126,0.7152,0.0722));
     sky = lerp(sky,luma.xxx*(0.68+0.22*(1.0-up)),storm*0.55);
@@ -669,7 +671,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     // 3D curved-shell volumetric cumulus raymarcher (adaptive empty-space stepping + dual-lobe HG).
     if ((giMode & 2097152u) && up > 0.015)
     {
-        float cover = clamp(max(gridOrigin.z, wetness * 0.88), 0.22, 0.95);
+        float cover = clamp(max(gridOrigin.z, wetness * 0.88), 0.40, 0.95);
         float stratus = smoothstep(0.55, 0.92, cover);
         float baseH = 850.0;
         float thick = lerp(1200.0, 800.0, stratus);
