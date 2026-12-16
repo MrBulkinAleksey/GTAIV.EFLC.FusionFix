@@ -208,7 +208,7 @@ namespace RenderScene
         {
             auto& f = packet.Frame;
             if (!(f.NearClip > 0.f && f.FarClip > f.NearClip) ||
-                f.BlasBudgetMiB < MinBlasBudgetMiB || f.BlasBudgetMiB > DefaultBlasBudgetMiB ||
+                f.BlasBudgetMiB < MinBlasBudgetMiB || f.BlasBudgetMiB > MaxBlasBudgetMiB ||
                 !SelectCamera(f,view,history)) return false;
             ++packet.FrameSerial;
             ++packet.Serial;

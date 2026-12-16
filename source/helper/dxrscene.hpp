@@ -994,7 +994,7 @@ namespace DxrScene
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-            blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::DefaultBlasBudgetMiB);
+            blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::MaxBlasBudgetMiB);
             // All 4736 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
             // texturePool only stores headers, 8x8 opacity maps, and the procedural SurfaceAtlas (~1.5 MiB vs ~582 MiB).
             texturePoolBytes = 0;

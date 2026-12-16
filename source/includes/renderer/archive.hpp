@@ -138,7 +138,7 @@ namespace RenderScene::Archive
         const auto& f = p.Frame;
         Require(f.LightCount <= MaxLights && f.Tickers.Count <= MaxTickerRuns && f.Tickers.Columns <= MaxTickerColumns &&
             f.Fx.Areas <= 8 && f.Fx.Distant <= 128 && f.Fx.Particles <= 64 &&
-            f.BlasBudgetMiB >= MinBlasBudgetMiB && f.BlasBudgetMiB <= DefaultBlasBudgetMiB &&
+            f.BlasBudgetMiB >= MinBlasBudgetMiB && f.BlasBudgetMiB <= MaxBlasBudgetMiB &&
             f.NearClip > 0 && f.FarClip > f.NearClip && std::isfinite(f.FarClip), "invalid scene frame");
         for (uint32_t i=0; i<f.Tickers.Count; ++i)
         {

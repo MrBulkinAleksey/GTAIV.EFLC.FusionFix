@@ -20,6 +20,7 @@ namespace RenderScene
     constexpr uint32_t BlasAlignment = 64u << 10;
     constexpr uint32_t MinBlasBudgetMiB = 64;
     constexpr uint32_t DefaultBlasBudgetMiB = 640;
+    constexpr uint32_t MaxBlasBudgetMiB = 1024;
     constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
     constexpr uint32_t MaxLights = 256;
     constexpr float StorefrontRange = 80.0f;

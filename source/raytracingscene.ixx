@@ -10,6 +10,7 @@ module;
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <dxgi1_4.h>
 #include <format>
 #include <list>
 #include <memory>
@@ -7052,9 +7053,57 @@ namespace
                 };
                 readBuildingSetting(ini);
                 IniReload::Add(readBuildingSetting);
-                const int configuredBudget = ini.ReadInteger("REFLECTIONS", "RayTracedReflectionsBlasBudget", Protocol::DefaultBlasBudgetMiB);
-                blasBudgetMiB.store(static_cast<uint32_t>(std::clamp(configuredBudget, int(Protocol::MinBlasBudgetMiB),
-                    int(Protocol::DefaultBlasBudgetMiB))), std::memory_order_relaxed);
+                const int configuredBudget = ini.ReadInteger("REFLECTIONS", "RayTracedReflectionsBlasBudget", 0);
+                uint32_t chosenBudget = Protocol::DefaultBlasBudgetMiB;
+                if (configuredBudget > 0)
+                {
+                    chosenBudget = static_cast<uint32_t>(std::clamp(configuredBudget,
+                        int(Protocol::MinBlasBudgetMiB), int(Protocol::MaxBlasBudgetMiB)));
+                }
+                else
+                {
+                    // Query 64-bit DXGI_QUERY_VIDEO_MEMORY_INFO::Budget (safe in 32-bit processes where SIZE_T clamps at 4 GiB).
+                    uint64_t bestVramBudget = 0;
+                    if (HMODULE dxgi = LoadLibraryA("dxgi.dll"))
+                    {
+                        using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+                        if (auto createFactory = reinterpret_cast<CreateFactoryFn>(GetProcAddress(dxgi, "CreateDXGIFactory1")))
+                        {
+                            IDXGIFactory1* factory = nullptr;
+                            if (SUCCEEDED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory)
+                            {
+                                IDXGIAdapter1* adapter1 = nullptr;
+                                for (UINT ai = 0; factory->EnumAdapters1(ai, &adapter1) != DXGI_ERROR_NOT_FOUND; ++ai)
+                                {
+                                    if (!adapter1) continue;
+                                    DXGI_ADAPTER_DESC1 desc{};
+                                    if (SUCCEEDED(adapter1->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                                    {
+                                        IDXGIAdapter3* adapter3 = nullptr;
+                                        if (SUCCEEDED(adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) && adapter3)
+                                        {
+                                            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                                            if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+                                                bestVramBudget = (std::max)(bestVramBudget, info.Budget);
+                                            adapter3->Release();
+                                        }
+                                    }
+                                    adapter1->Release();
+                                }
+                                factory->Release();
+                            }
+                        }
+                        FreeLibrary(dxgi);
+                    }
+                    const uint64_t vramMiB = bestVramBudget >> 20;
+                    if (vramMiB >= 14000) chosenBudget = 768;
+                    else if (vramMiB >= 10000) chosenBudget = 512;
+                    else if (vramMiB >= 6500) chosenBudget = 384;
+                    else if (vramMiB > 0) chosenBudget = 256;
+                    FusionLog::Write("RayTracing", "Budget", "auto BLAS budget %u MiB (GPU local VRAM budget %llu MiB)\n",
+                        chosenBudget, static_cast<unsigned long long>(vramMiB));
+                }
+                blasBudgetMiB.store(chosenBudget, std::memory_order_relaxed);
                 const float configured = ini.ReadFloat("REFLECTIONS", "RayTracedReflectionsRadius",
                     ini.ReadFloat("DEBUG", "RayTracingSceneRadius", 200.0f));
                 if (std::isfinite(configured))
