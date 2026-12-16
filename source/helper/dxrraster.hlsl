@@ -155,7 +155,18 @@ Vertex RasterVS(uint id : SV_VertexID)
 {
     Vertex result;
     float3 local = asfloat(vertices.Load3(indices.Load(4u*id)*12u));
-    result.position = Project(mul(Transform(instance),float4(local,1)));
+    float3 world = mul(Transform(instance),float4(local,1));
+    uint extraFlags = metadata.Load(instance * 160u + 92u);
+    if (extraFlags & (1024u | 65536u))
+    {
+        float t = float(frame) * 0.032;
+        float gust = lerp(0.035, 0.11, saturate(wetness));
+        float bend = (extraFlags & 65536u) ? (saturate(local.z * 2.2) * gust)
+                                           : (saturate((local.z - 0.8) * 0.25) * gust * 1.4);
+        float phase = world.x * 0.37 + world.y * 0.29 + t;
+        world.xy += float2(sin(phase), cos(phase * 0.83 + 1.1)) * bend;
+    }
+    result.position = Project(world);
     // Interpolate clip W with perspective correction. Both Hi-Z and the
     // material resolve need linear view depth, independent of reverse Z.
     result.viewDepth = result.position.w;
