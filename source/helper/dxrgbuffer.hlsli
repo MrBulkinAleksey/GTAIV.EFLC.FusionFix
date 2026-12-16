@@ -723,19 +723,19 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
                         lightDepth += CloudDensityVol(q, baseH, thick, cover, stratus, waterTime, false, uSoft) * lStep;
                         lStep *= 2.0;
                     }
-                    float tau = lightDepth * sigma * 0.40;
-                    float multi = dot(exp(-tau * float4(1.0, 0.25, 0.0625, 0.0156)), float4(0.50, 0.25, 0.15, 0.10));
-                    float sunLit = lerp(0.18, 1.0, multi);
-                    sunLit *= 1.0 - powderView * exp(-110.0 * d * sigma);
-                    float h = saturate((p.z - baseH) / thick);
-                    float thin = saturate(1.0 - soft);
-                    float stepTrans = exp(-d * sigma * fineDt);
-                    float w = trans * (1.0 - stepTrans);
-                    sumSun += w * sunLit;
-                    sumShade += w * (1.0 - sunLit) * (0.60 + 0.65 * sqrt(h));
-                    sumSilver += w * sunLit * thin * thin;
-                    sumDepth += w * t;
-                    trans *= stepTrans;
+                    float16_t tau = float16_t(lightDepth * sigma * 0.40);
+                    float16_t multi = dot(exp(-tau * float16_t4(1.0h, 0.25h, 0.0625h, 0.0156h)), float16_t4(0.50h, 0.25h, 0.15h, 0.10h));
+                    float16_t sunLit = lerp(0.18h, 1.0h, multi);
+                    sunLit *= 1.0h - float16_t(powderView) * exp(-110.0h * float16_t(d * sigma));
+                    float16_t h = saturate(float16_t((p.z - baseH) / thick));
+                    float16_t thin = saturate(1.0h - float16_t(soft));
+                    float16_t stepTrans = exp(-float16_t(d * sigma * fineDt));
+                    float16_t w = float16_t(trans) * (1.0h - stepTrans);
+                    sumSun += float(w * sunLit);
+                    sumShade += float(w * (1.0h - sunLit) * (0.60h + 0.65h * sqrt(h)));
+                    sumSilver += float(w * sunLit * thin * thin);
+                    sumDepth += float(w) * t;
+                    trans *= float(stepTrans);
                 }
                 else
                 {
@@ -2436,20 +2436,22 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         0.04,  0.04,  0.04,  0.04,
         0.02,  0.02,  0.02,  0.02
     };
-    float3 bloom = 0.0;
-    float localLogSum = 0.0;
-    float localLogW = 0.0;
+    float16_t3 bloom16 = 0.0h;
+    float16_t localLogSum = 0.0h;
+    float16_t localLogW = 0.0h;
     [unroll] for (uint k=0u; k<17u; ++k)
     {
         int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
-        float4 sTap = ScratchSignal(uint2(q));
-        bloom += sTap.rgb * weights[k];
+        float16_t4 sTap = float16_t4(ScratchSignal(uint2(q)));
+        float16_t w16 = float16_t(weights[k]);
+        bloom16 += sTap.rgb * w16;
         if (k >= 5u)
         {
-            localLogSum += sTap.w * weights[k];
-            localLogW += weights[k];
+            localLogSum += sTap.w * w16;
+            localLogW += w16;
         }
     }
+    float3 bloom = float3(bloom16);
     int2 c = int2(gtid.xy) + int2(2, 2);
     float3 base = postFxTileRgb[c.y][c.x];
     float centerDist = postFxTileDist[c.y][c.x];
@@ -2532,9 +2534,9 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         adapt = lerp(1.0, clamp(0.38 / max(avgLuma, 0.04), 0.82, 1.85), 0.35);
     }
     // Local tone mapping: gently lift deep alleys and tame bright skies relative to global exposure.
-    if (localLogW > 1e-4)
+    if (float(localLogW) > 1e-4)
     {
-        float localLog = localLogSum / localLogW;
+        float localLog = float(localLogSum) / float(localLogW);
         float localGain = clamp(exp2((globalAvgLog - localLog) * 0.18), 0.86, 1.22);
         adapt *= localGain;
     }
@@ -2600,23 +2602,25 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         0.06, 0.06, 0.06, 0.06,
         0.04, 0.04, 0.04, 0.04
     };
-    float3 acc = 0.0;
-    float wSum = 0.0;
+    float16_t3 acc16 = 0.0h;
+    float16_t wSum16 = 0.0h;
     float centerLuma = 0.0;
-    float localLuma = 0.0;
+    float16_t localLuma16 = 0.0h;
     [unroll] for (uint k=0u; k<13u; ++k)
     {
         int2 q = clamp(int2(p) + taps[k], int2(0,0), int2(renderSize) - 1);
-        float3 c = min(litComposite[uint2(q)].rgb, 16.0);
-        float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
-        if (k == 0u) centerLuma = luma;
-        localLuma += luma * tw[k];
-        float knee = max(0.0, luma - 1.15) / max(luma, 1e-4);
-        float karis = tw[k] / (1.0 + luma * 0.65);
-        acc += c * (knee * karis);
-        wSum += karis;
+        float16_t3 c = float16_t3(min(litComposite[uint2(q)].rgb, 16.0));
+        float16_t luma = dot(c, float16_t3(0.2126h, 0.7152h, 0.0722h));
+        if (k == 0u) centerLuma = float(luma);
+        float16_t tk = float16_t(tw[k]);
+        localLuma16 += luma * tk;
+        float16_t knee = max(0.0h, luma - 1.15h) / max(luma, 1e-4h);
+        float16_t karis = tk / (1.0h + luma * 0.65h);
+        acc16 += c * (knee * karis);
+        wSum16 += karis;
     }
-    acc /= max(wSum, 1e-4);
+    float3 acc = float3(acc16 / max(wSum16, 1e-4h));
+    float localLuma = float(localLuma16);
     if (((p.x | p.y) & 7u) == 0u)
     {
         uint qLog = uint(round(clamp(log2(max(centerLuma, 0.01)) + 8.0, 0.0, 16.0) * 256.0));
