@@ -1421,6 +1421,7 @@ namespace DxrReflections
                                 cmd->Dispatch(16, 16, 16);
                                 TransitionLighting(cmd, raster.cloudBaseVol.Get(), true);
                                 TransitionLighting(cmd, raster.cloudDetailVol.Get(), true);
+                                TransitionLighting(cmd, raster.skyTransmittanceLut.Get(), true);
                                 raster.cloudVolumeBuilt = true;
                             }
                             if (raster.skyCloudLutSrv)
@@ -1766,9 +1767,9 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 27;
+        static constexpr UINT SrvCount = 28;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 57;
+        static constexpr UINT UavCount = 58;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -2594,6 +2595,7 @@ namespace DxrReflections
                 device->CreateShaderResourceView(raster.cloudDetailVol.Get(), &d3, CpuHandle(25));
             }
             makeTexSrv(26, raster.skyCloudLutTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(27, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
             {
                 uploadedBindlessVersion[slot] = scene.BindlessVersion();
@@ -2702,6 +2704,7 @@ namespace DxrReflections
             makeTexUav(UavBase + 54, raster.filterScratch.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 55, raster.moments[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 56, raster.moments[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 57, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

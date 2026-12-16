@@ -217,6 +217,7 @@ Texture2D<float> materialId : register(t15); // null SRV reads as category zero
 Texture3D<float4> cloudBaseVol : register(t24);
 Texture3D<float4> cloudDetailVol : register(t25);
 Texture2D<float4> skyCloudLut : register(t26);
+Texture2D<float4> skyTransmittanceLut : register(t27);
 
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
 RWTexture2D<float4> outputReflection : register(u0);

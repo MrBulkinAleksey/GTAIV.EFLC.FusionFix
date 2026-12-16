@@ -38,6 +38,7 @@ RWTexture2D<float4> cloudsHistoryB : register(u53);
 RWTexture2D<float4> filterScratch : register(u54);
 RWTexture2D<float4> momentsA : register(u55);
 RWTexture2D<float4> momentsB : register(u56);
+RWTexture2D<float4> skyTransmittanceLutUav : register(u57);
 
 uint RasterHalf(float2 v)
 {
@@ -441,7 +442,37 @@ float CloudPerlin3D(float3 uvw, float freq)
     return saturate(lerp(nx0, nx1, u.z) * 0.5 + 0.5);
 }
 
-// One-time GPU compute pass: builds 64^3 Perlin-Worley base volume + 32^3 Worley detail volume.
+// Hillaire Sky-Atmosphere physical constants (Earth radius 6360 km, atmosphere top 6460 km).
+static const float AtmoBottomR = 6360.0;
+static const float AtmoTopR = 6460.0;
+static const float3 AtmoRayleighS = float3(0.005802, 0.013558, 0.033100);
+static const float3 AtmoOzoneAbs = float3(0.000650, 0.001881, 0.000085);
+static const float AtmoMieS = 0.003996;
+static const float AtmoMieExt = 0.004440;
+
+float AtmoSphereHit(float r, float mu, float targetR)
+{
+    float d = r * r * (mu * mu - 1.0) + targetR * targetR;
+    return d < 0.0 ? 0.0 : max(0.0, -r * mu + sqrt(d));
+}
+
+float3 AtmoExtinction(float altKm)
+{
+    float dR = exp(-altKm / 8.0);
+    float dM = exp(-altKm / 1.2);
+    float dO = max(0.0, 1.0 - abs(altKm - 25.0) / 15.0);
+    return AtmoRayleighS * dR + AtmoMieExt * dM + AtmoOzoneAbs * dO;
+}
+
+float3 SampleAtmoTransmittance(float altKm, float cosTheta)
+{
+    float u = clamp(cosTheta * 0.5 + 0.5, 0.5 / 64.0, 1.0 - 0.5 / 64.0);
+    float v = clamp(sqrt(saturate(altKm / (AtmoTopR - AtmoBottomR))), 0.5 / 64.0, 1.0 - 0.5 / 64.0);
+    return skyTransmittanceLut.SampleLevel(linearSampler, float2(u, v), 0.0).rgb;
+}
+
+// One-time GPU compute pass: builds 64^3 Perlin-Worley base volume, 32^3 Worley detail volume,
+// and 64x64 Hillaire Sky-Atmosphere transmittance LUT.
 [numthreads(4,4,4)]
 void BuildCloudVolume(uint3 tid : SV_DispatchThreadID)
 {
@@ -464,6 +495,55 @@ void BuildCloudVolume(uint3 tid : SV_DispatchThreadID)
         float curl = CloudPerlin3D(uvw, 6.0);
         cloudDetailVolUav[tid] = float4(d1, d2, d3, curl);
     }
+    if (tid.z == 0u && all(tid.xy < 64u))
+    {
+        float2 uv = (float2(tid.xy) + 0.5) / 64.0;
+        float cosTheta = uv.x * 2.0 - 1.0;
+        float altKm = uv.y * uv.y * (AtmoTopR - AtmoBottomR);
+        float r = AtmoBottomR + altKm;
+        float len = AtmoSphereHit(r, cosTheta, AtmoTopR);
+        float dt = len / 24.0;
+        float3 opticalDepth = 0.0;
+        [unroll] for (uint k = 0u; k < 24u; ++k)
+        {
+            float t = (float(k) + 0.5) * dt;
+            float rk = sqrt(r * r + t * t + 2.0 * r * t * cosTheta);
+            opticalDepth += AtmoExtinction(max(0.0, rk - AtmoBottomR)) * dt;
+        }
+        skyTransmittanceLutUav[tid.xy] = float4(exp(-opticalDepth), 1.0);
+    }
+}
+
+float3 HillaireSkyScattering(float3 dir, float3 sunDir)
+{
+    float r = AtmoBottomR + max(0.05, EyePosition().z * 0.001);
+    float mu = max(dir.z, 0.002);
+    float len = AtmoSphereHit(r, mu, AtmoTopR);
+    float dt = len / 8.0;
+    float cosTheta = dot(dir, sunDir);
+    float phaseR = (3.0 / (16.0 * 3.14159265)) * (1.0 + cosTheta * cosTheta);
+    float g = 0.76;
+    float phaseM = (3.0 / (8.0 * 3.14159265)) * ((1.0 - g * g) * (1.0 + cosTheta * cosTheta)) /
+        max((2.0 + g * g) * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 1e-4), 1.5), 1e-4);
+    float3 trans = 1.0;
+    float3 lum = 0.0;
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        float t = (float(i) + 0.5) * dt;
+        float rk = sqrt(r * r + t * t + 2.0 * r * t * mu);
+        float alt = max(0.0, rk - AtmoBottomR);
+        float dR = exp(-alt / 8.0);
+        float dM = exp(-alt / 1.2);
+        float3 ext = AtmoExtinction(alt);
+        float3 stepTrans = exp(-ext * dt);
+        float3 sunT = SampleAtmoTransmittance(alt, sunDir.z);
+        float3 scat = (AtmoRayleighS * dR * phaseR + AtmoMieS * dM * phaseM) * sunT;
+        // Analytical isotropic multi-scattering approximation (Hillaire 2020).
+        float3 multiScat = (AtmoRayleighS * dR + AtmoMieS * dM) * (0.08 + 0.14 * saturate(sunDir.z + 0.15));
+        lum += trans * (scat + multiScat) * ((1.0 - stepTrans) / max(ext, 1e-6));
+        trans *= stepTrans;
+    }
+    return max(lum, 0.0);
 }
 
 float CloudHG(float cosTheta, float g)
@@ -523,6 +603,12 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     float3 zenith = max(skyZenithColor, lerp(float3(0.015,0.025,0.05), float3(0.10,0.24,0.56), daylight));
     float3 horizon = max(skyHorizonColor, lerp(float3(0.03,0.04,0.065), float3(0.32,0.44,0.62), daylight));
     float3 sky = lerp(horizon,zenith,pow(up,0.52));
+    if ((giMode & 2097152u) && daylight > 0.02)
+    {
+        float3 physSky = HillaireSkyScattering(dir, sunDirection);
+        float targetScale = max(RadiancePeak(horizon), 0.35) * 4.2;
+        sky = lerp(sky, physSky * targetScale, 0.62 * daylight * (1.0 - storm * 0.5));
+    }
     float luma = dot(sky,float3(0.2126,0.7152,0.0722));
     sky = lerp(sky,luma.xxx*(0.68+0.22*(1.0-up)),storm*0.55);
 

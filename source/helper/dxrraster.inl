@@ -9,7 +9,7 @@ struct RasterState
     ComPtr<ID3D12PipelineState> postFxExtract, postFxCombine;
     bool postFxFailed = false;
     ComPtr<ID3D12PipelineState> cloudVolume, skyCloudLut, renderClouds;
-    ComPtr<ID3D12Resource> cloudBaseVol, cloudDetailVol, skyCloudLutTex, cloudsHistory[2];
+    ComPtr<ID3D12Resource> cloudBaseVol, cloudDetailVol, skyCloudLutTex, skyTransmittanceLut, cloudsHistory[2];
     bool cloudVolumeBuilt = false, skyCloudLutSrv = false, cloudsFailed = false;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12Resource> diffuseAlbedo, specularAlbedo, normalRoughness;
@@ -163,6 +163,7 @@ void CreateRasterTargets()
         r.cloudBaseVol = CreateUavTexture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 64);
         r.cloudDetailVol = CreateUavTexture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, 32);
         r.skyCloudLutTex = CreateUavTexture(256, 128, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        r.skyTransmittanceLut = CreateUavTexture(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT);
         r.cloudVolumeBuilt = false;
         r.skyCloudLutSrv = false;
     }
