@@ -789,7 +789,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
                 }
             }
             [branch] if (found && !cached)
-                found = EvaluateSurface(ray,k>0u,endpoint,transform,h);
+                found = EvaluateSurface(ray,!glossy || k>0u,endpoint,transform,h);
         }
 #if defined(DXR_COMPACT_KIND) && (DXR_COMPACT_KIND == 0)
         // Dedicated diffuse queue: compile out glossy glass/emission/sign paths
@@ -926,14 +926,14 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             // continuation replaces a fraction of that estimate, not the sun.
             colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,
                                   parity == 22u,traceBounce ? 0.65 : 1.0);
-            // Adaptive PT at high pressure truncates paths to one segment.
-            // Supply a bounded multi-bounce diffuse floor from the world probe cache
-            // so deep shadows do not crush to black when higher bounces are skipped.
-            if (parity == 22u && (giMode & 16u) && budgetPressure >= 0.85)
+            // Supply a bounded multi-bounce diffuse floor in mode 22 so deep urban
+            // shadows do not crush to black, rising when adaptive PT truncates bounces.
+            if (parity == 22u)
             {
+                const float floorScale = ((giMode & 16u) && budgetPressure >= 0.85) ? 0.34 : 0.20;
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
                 float3 hemi = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*hit.worldNormal.z));
-                float3 multi = probeHistory ? 0.25*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : 0.15*hemi;
+                float3 multi = probeHistory ? (floorScale + 0.08)*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : floorScale*hemi;
                 colour += multi*(1.0-f0)*(1.0-hit.metallic);
             }
         }
@@ -1224,7 +1224,7 @@ void ResolveRasterBounce(uint3 tid : SV_DispatchThreadID)
     }
     [branch] if (!cached)
     {
-        if (!EvaluateSurface(ray,false,endpoint,InstanceTransform(endpoint.instanceId),h))
+        if (!EvaluateSurface(ray,!glossy,endpoint,InstanceTransform(endpoint.instanceId),h))
         {
             rasterEndpoints[index] = (RasterEndpoint)0;
             return;
@@ -1753,14 +1753,14 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     {
         float avgLog = float(rasterCounts[24u]) / (float(samples) * 256.0) - 8.0;
         float avgLuma = exp2(avgLog);
-        adapt = lerp(1.0, clamp(0.28 / max(avgLuma, 0.03), 0.65, 1.85), 0.45);
+        adapt = lerp(1.0, clamp(0.38 / max(avgLuma, 0.04), 0.82, 1.85), 0.35);
     }
     float3 finalRgb = (base + bloom * postFxGrade.z) * adapt;
-    // Host-driven color grading: tint, desaturation, contrast, vignette & screen fade.
+    // Host-driven color grading: tint, desaturation, linear mid-grey contrast, vignette & screen fade.
     finalRgb *= postFxScreen.xyz;
     float luma = dot(finalRgb, float3(0.2126, 0.7152, 0.0722));
     finalRgb = lerp(finalRgb, luma.xxx, postFxGrade.x);
-    finalRgb = max(0.0, (finalRgb - 0.18) * postFxGrade.y + 0.18);
+    finalRgb = 0.18 * pow(max(finalRgb * (1.0 / 0.18), 0.0), clamp(postFxGrade.y, 0.75, 1.25));
     if (postFxScreen.w > 0.001)
     {
         float2 ndc = (float2(p) + 0.5) / float2(renderSize) * 2.0 - 1.0;

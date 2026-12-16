@@ -204,6 +204,7 @@ ByteAddressBuffer instanceMeta : register(t6);
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 SamplerState anisoSampler : register(s1);
+SamplerState linearSampler : register(s2);
 Texture2D<float4> bindlessTextures[1088] : register(t0, space1);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
@@ -466,7 +467,7 @@ float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
     if ((info.w & (1u << 16u)) != 0u)
     {
         uint idx = (info.w >> 20u) & 2047u;
-        float4 s = bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(anisoSampler, uv, lod);
+        float4 s = bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(linearSampler, uv, lod);
         if ((info.w & 1u) != 0u)
             s.rgb = DecodeSrgb(s.rgb);
         return s;
@@ -530,7 +531,7 @@ float SampleTextureAlpha(uint slot, float2 uv)
     if ((info.w & (1u << 16u)) != 0u)
     {
         uint idx = (info.w >> 20u) & 2047u;
-        return bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(anisoSampler, uv, 0.0).a;
+        return bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(linearSampler, uv, 0.0).a;
     }
     const uint2 extent = info.yz;
     const uint2 coord = min(uint2(frac(uv) * float2(extent)), extent - 1u);
@@ -1173,7 +1174,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         [branch] if (!(qualityFlags & 16777216u) && coarse && plainWorld &&
             (surfaceWetness.x <= 0.0 || (surface.x & 1u)))
         {
-            float3 base = SampleTexturePool(diffuseSlot,uv);
+            float coarseLod = clamp(log2(max(info.t, 1.0) * 0.25), 2.0, 6.0);
+            float3 base = SampleTextureRGBALod(diffuseSlot, uv, coarseLod).rgb;
             if (surface.x & 64u) base *= UnpackRgba8(surface.z).rgb;
             info.albedo = clamp(base, 0.02, 0.92);
             info.staticBuilding = (stamp.z & 1u) != 0u;
@@ -1266,12 +1268,13 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 #endif
             info.worldNormal = normalize(info.worldNormal + 0.24 * relief);
         }
-        float lod = info.t > 12.0 ? clamp(log2(info.t * 0.085), 0.0, 5.0) : 0.0;
+        float lod = coarse ? clamp(log2(max(info.t, 1.0) * 0.25), 2.0, 6.0)
+            : (info.t > 12.0 ? clamp(log2(info.t * 0.085), 0.0, 5.0) : 0.0);
         float3 tex = SampleTextureRGBALod(diffuseSlot, uv, lod).rgb;
 #ifdef DXR_RASTER
         // Soft distance pre-filtering on far primary surfaces reduces texture
         // aliasing/moire without hardware mipmaps in the RGBA8 texture pool.
-        if (!coarse && info.t > 28.0)
+        if (!coarse && info.t > 28.0 && (texturePool.Load4((diffuseSlot - 1u) * 16u).w & (1u << 16u)) == 0u)
         {
             float spread = min(0.012, (info.t - 28.0) * 0.00012);
             tex = 0.5 * tex +

@@ -2309,7 +2309,7 @@ namespace DxrReflections
             params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             rsDesc.NumParameters = 6;
             rsDesc.pParameters = params;
-            D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+            D3D12_STATIC_SAMPLER_DESC samplers[3]{};
             samplers[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
             samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
             samplers[0].MaxAnisotropy = 1;
@@ -2323,7 +2323,14 @@ namespace DxrReflections
             samplers[1].MaxLOD = D3D12_FLOAT32_MAX;
             samplers[1].ShaderRegister = 1;
             samplers[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            rsDesc.NumStaticSamplers = 2;
+            samplers[2].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            samplers[2].AddressU = samplers[2].AddressV = samplers[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+            samplers[2].MaxAnisotropy = 1;
+            samplers[2].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            samplers[2].MaxLOD = D3D12_FLOAT32_MAX;
+            samplers[2].ShaderRegister = 2;
+            samplers[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            rsDesc.NumStaticSamplers = 3;
             rsDesc.pStaticSamplers = samplers;
             ComPtr<ID3DBlob> blob, err;
             Check(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "could not serialize DXR root signature");

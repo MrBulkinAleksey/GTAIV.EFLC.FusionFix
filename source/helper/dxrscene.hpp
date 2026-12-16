@@ -1141,7 +1141,80 @@ namespace DxrScene
                             residentTextureBytes += static_cast<uint32_t>(payloadBytes);
                             textureSizes[index] = static_cast<uint32_t>(payloadBytes);
 
-                            const uint32_t opacity[4] = { 0xaaaaaaaaU, 0xaaaaaaaaU, 0xaaaaaaaaU, 0xaaaaaaaaU };
+                            uint32_t opacity[4]{};
+                            const uint8_t* mip0 = shared->TextureData + pixelsOffset;
+                            const uint32_t bw = (record.Width + 3u) / 4u;
+                            const uint32_t bh = (record.Height + 3u) / 4u;
+                            auto blockState = [&](uint32_t bx, uint32_t by) -> unsigned
+                            {
+                                const uint8_t* blk = mip0 + (size_t(by) * bw + bx) * blockBytes;
+                                if (bcFormat == Protocol::TextureFlags::Bc1)
+                                {
+                                    const uint16_t c0 = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
+                                    const uint16_t c1 = uint16_t(blk[2]) | (uint16_t(blk[3]) << 8);
+                                    if (c0 > c1) return 2u;
+                                    uint32_t bits = uint32_t(blk[4]) | (uint32_t(blk[5]) << 8) |
+                                        (uint32_t(blk[6]) << 16) | (uint32_t(blk[7]) << 24);
+                                    unsigned st = 3u;
+                                    for (int k = 0; k < 16 && st; ++k, bits >>= 2)
+                                        st &= ((bits & 3u) == 3u) ? 1u : 2u;
+                                    return st;
+                                }
+                                if (bcFormat == Protocol::TextureFlags::Bc2)
+                                {
+                                    uint64_t a = 0;
+                                    std::memcpy(&a, blk, 8);
+                                    if (a == 0ull) return 1u;
+                                    if (a == ~0ull) return 2u;
+                                    return 0u;
+                                }
+                                const uint8_t a0 = blk[0], a1 = blk[1];
+                                uint64_t bits = 0;
+                                std::memcpy(&bits, blk + 2, 6);
+                                if (a0 == 255 && a1 == 255)
+                                {
+                                    for (int k = 0; k < 16; ++k, bits >>= 3)
+                                        if ((bits & 7u) == 6u) return 0u;
+                                    return 2u;
+                                }
+                                if (a0 == 0 && a1 == 0)
+                                {
+                                    for (int k = 0; k < 16; ++k, bits >>= 3)
+                                        if ((bits & 7u) == 7u) return 0u;
+                                    return 1u;
+                                }
+                                unsigned st = 3u;
+                                for (int k = 0; k < 16 && st; ++k, bits >>= 3)
+                                {
+                                    const unsigned c = unsigned(bits & 7u);
+                                    uint32_t alpha;
+                                    if (c == 0u) alpha = a0;
+                                    else if (c == 1u) alpha = a1;
+                                    else if (a0 > a1) alpha = ((8u - c) * a0 + (c - 1u) * a1 + 3u) / 7u;
+                                    else if (c == 6u) alpha = 0u;
+                                    else if (c == 7u) alpha = 255u;
+                                    else alpha = ((6u - c) * a0 + (c - 1u) * a1 + 2u) / 5u;
+                                    st &= alpha == 0u ? 1u : alpha == 255u ? 2u : 0u;
+                                }
+                                return st;
+                            };
+                            for (unsigned y = 0; y < 8; ++y)
+                                for (unsigned x = 0; x < 8; ++x)
+                                {
+                                    unsigned state = 3u;
+                                    const int y0 = int(y * bh / 8) - 1;
+                                    const int y1 = int(((y + 1) * bh + 7) / 8);
+                                    const int x0 = int(x * bw / 8) - 1;
+                                    const int x1 = int(((x + 1) * bw + 7) / 8);
+                                    for (int j = y0; state && j <= y1; ++j)
+                                        for (int i = x0; state && i <= x1; ++i)
+                                        {
+                                            const uint32_t u = uint32_t((i % int(bw) + int(bw)) % int(bw));
+                                            const uint32_t v = uint32_t((j % int(bh) + int(bh)) % int(bh));
+                                            state &= blockState(u, v);
+                                        }
+                                    opacity[y / 2] |= state << (2 * (x + 8 * (y & 1)));
+                                }
                             std::memcpy(coverage[index].words, opacity, sizeof(opacity));
                             ++coverage[index].version;
                             const uint64_t mapOffset = uint64_t(index) * 16;
