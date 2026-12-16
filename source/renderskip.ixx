@@ -1137,7 +1137,11 @@ namespace RenderSkip
     HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
     {
         if (DropDraw())
+        {
+            if (depth > 0 && stack[depth - 1].kind == DeferredGbuffer && pBufferedSpriteObserver && type == D3DPT_TRIANGLELIST)
+                pBufferedSpriteObserver(device, 0, start, count * 3, count);
             return D3D_OK;
+        }
         if (pDrawObserver)
             pDrawObserver(device, type, count);
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
@@ -1149,7 +1153,11 @@ namespace RenderSkip
     HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start, UINT count)
     {
         if (DropDraw())
+        {
+            if (depth > 0 && stack[depth - 1].kind == DeferredGbuffer && pBufferedSpriteObserver && type == D3DPT_TRIANGLELIST)
+                pBufferedSpriteObserver(device, base, minIndex, vertices, count);
             return D3D_OK;
+        }
         if (pDrawObserver)
             pDrawObserver(device, type, count);
         // Later sprites can overwrite c12..15 before the target unlocks.
@@ -1168,7 +1176,16 @@ namespace RenderSkip
     HRESULT __stdcall DrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT count, const void* data, UINT stride)
     {
         if (DropDraw())
+        {
+            if (depth > 0 && stack[depth - 1].kind == DeferredGbuffer && pSpriteObserver)
+            {
+                if (type == D3DPT_TRIANGLELIST && count <= 65536)
+                    pSpriteObserver(device, 0, count * 3, count, nullptr, D3DFMT_UNKNOWN, data, stride);
+                else if ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count == 2)
+                    pSpriteObserver(device, 0, 4, 2, nullptr, D3DFMT_UNKNOWN, data, stride);
+            }
             return D3D_OK;
+        }
         if (pDrawObserver)
             pDrawObserver(device, type, count);
         if (pSpriteObserver && type == D3DPT_TRIANGLELIST && count <= 65536)
@@ -1183,7 +1200,12 @@ namespace RenderSkip
         D3DFORMAT format, const void* data, UINT stride)
     {
         if (DropDraw())
+        {
+            if (depth > 0 && stack[depth - 1].kind == DeferredGbuffer && pSpriteObserver &&
+                (type == D3DPT_TRIANGLELIST || ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count == 2)) && indices)
+                pSpriteObserver(device, minIndex, vertices, count, indices, format, data, stride);
             return D3D_OK;
+        }
         if (pDrawObserver)
             pDrawObserver(device, type, count);
         if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)) && indices)
