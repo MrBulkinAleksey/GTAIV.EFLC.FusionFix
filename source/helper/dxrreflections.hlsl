@@ -1682,7 +1682,7 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
         float cosine = saturate(-dot(ray.Direction,normal));
         float cosInside = sqrt(1.0 - (1.0-cosine*cosine) / 2.25);
         float fresnel = 0.04 + 0.96 * pow(1.0-cosine,5.0);
-        float3 tint = pow(0.35 + 0.65*saturate(texel.rgb), 1.0/cosInside);
+        float3 tint = pow(0.55 + 0.45*saturate(texel.rgb), 1.0/cosInside);
         // The transmission already pays for both interfaces. Return the
         // reflected share of the nearest pane to the camera or paint ray.
         bool eligiblePane = captureAll || (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u));
