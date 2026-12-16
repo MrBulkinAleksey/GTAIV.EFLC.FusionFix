@@ -222,16 +222,17 @@ jobs:
         git clone --depth 1 --branch v4.9.4 --recursive https://github.com/NVIDIA-RTX/NRD.git nrd-src
         $dxc = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -Filter "10.*" | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "x64\dxc.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1)
         if (-not $dxc) { $dxc = (Get-Command dxc.exe).Source }
-        Write-Host "Using DXC: $dxc"
+        $dxcDir = (Split-Path $dxc -Parent) -replace '\\', '/'
+        Write-Host "Using DXC: $dxc (dir: $dxcDir)"
         cmake -S nrd-src -B nrd-build -A x64 `
           -DNRD_EMBEDS_DXIL_SHADERS=ON `
           -DNRD_EMBEDS_SPIRV_SHADERS=OFF `
           -DNRD_EMBEDS_DXBC_SHADERS=OFF `
           -DNRD_NORMAL_ENCODING=4 `
           -DNRD_ROUGHNESS_ENCODING=1 `
-          -DDXC_CUSTOM_PATH="$dxc" `
-          -DDXC_PATH="$dxc" `
-          -DNRD_DXC_CUSTOM_PATH="$dxc"
+          -DSHADERMAKE_FIND_DXC_SPIRV=OFF `
+          -DSHADERMAKE_FIND_FXC=OFF `
+          -DDXC_CUSTOM_PATH="$dxcDir"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cmake --build nrd-build --config Release --parallel
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
