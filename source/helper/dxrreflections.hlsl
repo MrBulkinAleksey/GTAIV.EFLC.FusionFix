@@ -2757,7 +2757,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     uint best[4] = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu };
     float bestScore[4] = { 0.0, 0.0, 0.0, 0.0 };
     float bestAtten[4] = { 0.0, 0.0, 0.0, 0.0 };
-    uint state = primary ? 0x9e3779b9u :
+    uint state = (primary && !directOnly) ? 0x9e3779b9u :
+        primary ? Hash(asuint(floor(worldPos.x * 8.0)) ^ Hash(asuint(floor(worldPos.y * 8.0))) ^ asuint(floor(worldPos.z * 8.0))) :
         Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
     float reservoirTotal = 0.0;
     float chosenScore = 0.0;
@@ -2840,9 +2841,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         }
         if (idx != 0xffffffffu && score > 0.0)
         {
-            // Sum the displaced light once. Only accumulated reflection rays
-            // can average out a stochastic choice of one secondary light.
-            if (primary || storefront)
+            // In non-PT hybrid/storefront paths, sum remaining weak lights directly.
+            // In Path Tracing (directOnly) and secondary bounces, stream into the RIS/ReSTIR DI reservoir
+            // so lights 5..256 also receive shadow visibility instead of leaking through walls.
+            if ((primary && !directOnly) || storefront)
             {
                 const float3 rad = lights[idx].color * aVal;
                 diffuse += albedo * rad;
@@ -2895,6 +2897,48 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
             ClearcoatLobe(normal, viewDir, toLight, hit.family) +
             MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
+    }
+    // Quad-level ReSTIR DI spatial reservoir exchange for primary Path Tracing:
+    // merges compatible 2x2 neighbor reservoirs to eliminate single-sample variance on 5..256 local lights.
+    if (primary && directOnly)
+    {
+        uint nIdxX = QuadReadAcrossX(chosen);
+        float nTotX = QuadReadAcrossX(reservoirTotal);
+        float3 nPosX = QuadReadAcrossX(worldPos);
+        float3 nNormX = QuadReadAcrossX(normal);
+        uint nIdxY = QuadReadAcrossY(chosen);
+        float nTotY = QuadReadAcrossY(reservoirTotal);
+        float3 nPosY = QuadReadAcrossY(worldPos);
+        float3 nNormY = QuadReadAcrossY(normal);
+        float mergedTotal = reservoirTotal;
+        uint mergedCount = 1u;
+        [unroll] for (uint qn = 0u; qn < 2u; ++qn)
+        {
+            uint candIdx = qn == 0u ? nIdxX : nIdxY;
+            float candTot = qn == 0u ? nTotX : nTotY;
+            float3 candPos = qn == 0u ? nPosX : nPosY;
+            float3 candNorm = qn == 0u ? nNormX : nNormY;
+            if (candIdx == 0xffffffffu || candTot <= 0.002) continue;
+            if (dot(normal, candNorm) < 0.92 || dot(worldPos - candPos, worldPos - candPos) > 1.5) continue;
+            const LocalLight cl = lights[candIdx];
+            const float3 toL = cl.position - worldPos;
+            const float d2 = dot(toL, toL);
+            const float rx = d2 * cl.inverseRadius * cl.inverseRadius;
+            if (rx >= 1.0 || d2 <= 0.04) continue;
+            const float aDist = RangeAttenuation(cl, 1.0 - rx);
+            const float cAtt = DirectAttenuation(cl, normal, toL * rsqrt(d2), aDist);
+            const float cScore = RadiancePeak(cl.color) * cAtt;
+            if (cScore <= 0.002) continue;
+            ++mergedCount;
+            mergedTotal += candTot;
+            if (Random(state) * mergedTotal < candTot)
+            {
+                chosen = candIdx;
+                chosenScore = cScore;
+                chosenAtten = cAtt;
+            }
+        }
+        reservoirTotal = mergedTotal / float(mergedCount);
     }
     if (chosen != 0xffffffffu && chosenScore > 0.002)
     {
