@@ -1410,11 +1410,34 @@ namespace DxrReflections
                     InvalidateHistory();
                     if (rasterView)
                     {
-                        dispatchGrid();
+                        // Overlap async compute (BuildLightGrid + UpdateSkyCloudLut + IntegrateFog)
+                        // with direct-queue visibility rasterization & primary ray resolve.
+                        // Only runs asynchronously once cloudVolumeBuilt is true and skyCloudLutTex
+                        // is already in UNORDERED_ACCESS from the end of the previous frame.
+                        const bool asyncCloudLut = (cb.giMode & 2097152u) && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
+                        const bool wantAsyncRaster = (cb.flags & F::Fog) || asyncCloudLut || changes.gridState;
+                        const bool overlapped = wantAsyncRaster && startAsync([&](ID3D12GraphicsCommandList* target)
+                        {
+                            if (changes.gridState)
+                            {
+                                UavBarrier(target, lightGrid.Get());
+                                target->SetPipelineState(psoBuildGrid.Get());
+                                target->Dispatch(4, 4, (disabled & Protocol::PerfDisable::SparseLights) ? 64 : 8);
+                                UavBarrier(target, lightGrid.Get());
+                            }
+                            if (asyncCloudLut)
+                            {
+                                target->SetPipelineState(raster.skyCloudLut.Get());
+                                target->Dispatch(32, 16, 1);
+                                UavBarrier(target, raster.skyCloudLutTex.Get());
+                            }
+                        });
+                        if (!overlapped) dispatchGrid();
                         cmd->SetPipelineState(raster.unpack.Get());
                         cmd->Dispatch(gx,gy,1);
                         UavBarrier(cmd,nullptr);
                         rasterStamp(2);
+                        if (overlapped) joinAsync();
                         if (cb.giMode & 2097152u)
                         {
                             if (!raster.cloudVolumeBuilt)
@@ -1426,13 +1449,16 @@ namespace DxrReflections
                                 TransitionLighting(cmd, raster.skyTransmittanceLut.Get(), true);
                                 raster.cloudVolumeBuilt = true;
                             }
-                            if (raster.skyCloudLutSrv)
+                            if (!overlapped || !asyncCloudLut)
                             {
-                                TransitionLighting(cmd, raster.skyCloudLutTex.Get(), false);
-                                raster.skyCloudLutSrv = false;
+                                if (raster.skyCloudLutSrv)
+                                {
+                                    TransitionLighting(cmd, raster.skyCloudLutTex.Get(), false);
+                                    raster.skyCloudLutSrv = false;
+                                }
+                                cmd->SetPipelineState(raster.skyCloudLut.Get());
+                                cmd->Dispatch(32, 16, 1);
                             }
-                            cmd->SetPipelineState(raster.skyCloudLut.Get());
-                            cmd->Dispatch(32, 16, 1);
                             TransitionLighting(cmd, raster.skyCloudLutTex.Get(), true);
                             raster.skyCloudLutSrv = true;
                             const UINT halfW = (width + 1u) / 2u, halfH = (height + 1u) / 2u;
@@ -1442,10 +1468,7 @@ namespace DxrReflections
                         }
                         if (cb.flags & F::Fog)
                         {
-                            // The volume reads immutable scene inputs. The direct queue
-                            // can rasterize, resolve materials and bin lights before joining.
-                            if (startAsync([](ID3D12GraphicsCommandList*) {})) joinAsync();
-                            else integrate(cmd);
+                            if (!overlapped) integrate(cmd);
                             TransitionLighting(cmd,froxels.Get(),true);
                         }
                         rasterStamp(3);
@@ -1490,6 +1513,11 @@ namespace DxrReflections
                         }
                         rasterStamp(6);
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
+                        if ((cb.giMode & 2097152u) && raster.skyCloudLutSrv)
+                        {
+                            TransitionLighting(cmd, raster.skyCloudLutTex.Get(), false);
+                            raster.skyCloudLutSrv = false;
+                        }
                         if (cb.giMode & 8u)
                         {
                             if (cb.giMode & 8388608u)
@@ -2638,10 +2666,11 @@ namespace DxrReflections
             }
             makeTexSrv(26, raster.skyCloudLutTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(27, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexSrv(28, nrd.outDiffRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexSrv(29, nrd.outSpecRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            const bool nrdReady = nrd.Ready();
+            makeTexSrv(28, nrdReady ? nrd.outDiffRadHit.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(29, nrdReady ? nrd.outSpecRadHit.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(30, raster.farTarget.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexSrv(31, nrd.outShadow.resource.Get(), DXGI_FORMAT_R8_UNORM);
+            makeTexSrv(31, nrdReady ? nrd.outShadow.resource.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
             if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
             {
                 uploadedBindlessVersion[slot] = scene.BindlessVersion();
@@ -2751,12 +2780,12 @@ namespace DxrReflections
             makeTexUav(UavBase + 55, raster.moments[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 56, raster.moments[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 57, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 58, nrd.inMv.resource.Get(), DXGI_FORMAT_R16G16_FLOAT);
-            makeTexUav(UavBase + 59, nrd.inNormalRoughness.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 60, nrd.inViewZ.resource.Get(), DXGI_FORMAT_R32_FLOAT);
-            makeTexUav(UavBase + 61, nrd.inDiffRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 62, nrd.inSpecRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 63, nrd.inPenumbra.resource.Get(), DXGI_FORMAT_R16_FLOAT);
+            makeTexUav(UavBase + 58, nrdReady ? nrd.inMv.resource.Get() : nullptr, DXGI_FORMAT_R16G16_FLOAT);
+            makeTexUav(UavBase + 59, nrdReady ? nrd.inNormalRoughness.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 60, nrdReady ? nrd.inViewZ.resource.Get() : nullptr, DXGI_FORMAT_R32_FLOAT);
+            makeTexUav(UavBase + 61, nrdReady ? nrd.inDiffRadHit.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 62, nrdReady ? nrd.inSpecRadHit.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 63, nrdReady ? nrd.inPenumbra.resource.Get() : nullptr, DXGI_FORMAT_R16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

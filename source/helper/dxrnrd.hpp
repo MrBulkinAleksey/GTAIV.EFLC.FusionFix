@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../external/nrd/Include/NRD.h"
@@ -111,69 +113,90 @@ namespace DxrNrd
             Shutdown();
         }
 
-        bool Ready() const { return ready && !failed; }
+        bool Ready() const { return ready.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire); }
         bool Attempted() const { return attempted; }
 
         template <typename LogFn>
         bool Initialize(ID3D12Device* dev, UINT width, UINT height, LogFn&& log)
         {
-            if (failed) return false;
-            if (ready && poolWidth == width && poolHeight == height) return true;
+            if (failed.load(std::memory_order_acquire)) return false;
+            if (initRunning.load(std::memory_order_acquire)) return false;
+            if (initThread.joinable()) initThread.join();
+            if (failed.load(std::memory_order_acquire)) return false;
+            if (ready.load(std::memory_order_acquire) && poolWidth == width && poolHeight == height) return true;
             device = dev;
             if (!attempted)
             {
                 attempted = true;
-                if (!LoadLibraryAndSymbols(log))
+                initRunning.store(true, std::memory_order_release);
+                auto logCopy = log;
+                initThread = std::thread([this, dev, width, height, logCopy]() mutable
                 {
-                    failed = true;
-                    return false;
-                }
-                const nrd::LibraryDesc& lib = pGetLibraryDesc();
-                log("NRD v%u.%u.%u loaded (normalEnc=%u, roughEnc=%u)",
-                    lib.versionMajor, lib.versionMinor, lib.versionBuild,
-                    unsigned(lib.normalEncoding), unsigned(lib.roughnessEncoding));
-                if (lib.normalEncoding != nrd::NormalEncoding::RGBA16_SNORM ||
-                    lib.roughnessEncoding != nrd::RoughnessEncoding::LINEAR)
-                {
-                    log("NRD encoding mismatch (expected RGBA16_SNORM=4, LINEAR=1); falling back to SVGF");
-                    failed = true;
-                    return false;
-                }
-                nrd::DenoiserDesc denoiserDescs[2]{};
-                denoiserDescs[0].identifier = kRelaxId;
-                denoiserDescs[0].denoiser = nrd::Denoiser::RELAX_DIFFUSE_SPECULAR;
-                denoiserDescs[1].identifier = kSigmaId;
-                denoiserDescs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
-                nrd::InstanceCreationDesc createDesc{};
-                createDesc.denoisers = denoiserDescs;
-                createDesc.denoisersNum = 2;
-                if (pCreateInstance(createDesc, instance) != nrd::Result::SUCCESS || !instance)
-                {
-                    log("NRD CreateInstance failed; falling back to SVGF");
-                    failed = true;
-                    return false;
-                }
-                if (!CreatePipelines(log) || !CreateDescriptorAndCbHeaps(log))
-                {
-                    Shutdown();
-                    failed = true;
-                    return false;
-                }
+                    const bool ok = InitializeSync(dev, width, height, logCopy);
+                    if (!ok) failed.store(true, std::memory_order_release);
+                    initRunning.store(false, std::memory_order_release);
+                });
+                return false;
             }
             if (!ResizePools(width, height, log))
             {
                 Shutdown();
-                failed = true;
+                failed.store(true, std::memory_order_release);
                 return false;
             }
-            ready = true;
+            ready.store(true, std::memory_order_release);
             hasPrevMatrices = false;
+            return true;
+        }
+
+        template <typename LogFn>
+        bool InitializeSync(ID3D12Device* dev, UINT width, UINT height, LogFn&& log)
+        {
+            device = dev;
+            if (!LoadLibraryAndSymbols(log))
+                return false;
+            const nrd::LibraryDesc& lib = pGetLibraryDesc();
+            log("NRD v%u.%u.%u loaded (normalEnc=%u, roughEnc=%u)",
+                lib.versionMajor, lib.versionMinor, lib.versionBuild,
+                unsigned(lib.normalEncoding), unsigned(lib.roughnessEncoding));
+            if (lib.normalEncoding != nrd::NormalEncoding::RGBA16_SNORM ||
+                lib.roughnessEncoding != nrd::RoughnessEncoding::LINEAR)
+            {
+                log("NRD encoding mismatch (expected RGBA16_SNORM=4, LINEAR=1); falling back to SVGF");
+                return false;
+            }
+            nrd::DenoiserDesc denoiserDescs[2]{};
+            denoiserDescs[0].identifier = kRelaxId;
+            denoiserDescs[0].denoiser = nrd::Denoiser::RELAX_DIFFUSE_SPECULAR;
+            denoiserDescs[1].identifier = kSigmaId;
+            denoiserDescs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
+            nrd::InstanceCreationDesc createDesc{};
+            createDesc.denoisers = denoiserDescs;
+            createDesc.denoisersNum = 2;
+            if (pCreateInstance(createDesc, instance) != nrd::Result::SUCCESS || !instance)
+            {
+                log("NRD CreateInstance failed; falling back to SVGF");
+                return false;
+            }
+            if (!CreatePipelines(log) || !CreateDescriptorAndCbHeaps(log) || !ResizePools(width, height, log))
+            {
+                ReleaseResources();
+                return false;
+            }
+            hasPrevMatrices = false;
+            ready.store(true, std::memory_order_release);
             return true;
         }
 
         void Shutdown()
         {
-            ready = false;
+            if (initThread.joinable()) initThread.join();
+            ReleaseResources();
+        }
+
+        void ReleaseResources()
+        {
+            ready.store(false, std::memory_order_release);
             if (cbMapped && cbBuffer)
             {
                 cbBuffer->Unmap(0, nullptr);
@@ -457,8 +480,10 @@ namespace DxrNrd
         ID3D12Device* device = nullptr;
         nrd::Instance* instance = nullptr;
         bool attempted = false;
-        bool ready = false;
-        bool failed = false;
+        std::atomic<bool> ready{ false };
+        std::atomic<bool> failed{ false };
+        std::atomic<bool> initRunning{ false };
+        std::thread initThread;
         UINT poolWidth = 0;
         UINT poolHeight = 0;
 

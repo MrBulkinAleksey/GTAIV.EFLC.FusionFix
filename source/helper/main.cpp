@@ -2394,8 +2394,11 @@ namespace
                 if (auto* packet = gameScene.Acquire(shared.GameProcessId))
                 {
                     const bool updated = packet->Serial != packet->SeenSerial;
-                    const bool available = renderer.Update(*packet,device.device.Get(),device.queue.Get(),Log,
-                        dxrStartup == DxrStartup::Compiling);
+                    auto* sceneQueue = device.compute.queue ? device.compute.queue.Get() : device.queue.Get();
+                    auto* waitFence = device.cpuSync ? nullptr : device.FrameFence();
+                    const uint64_t waitVal = device.cpuSync ? 0ull : device.direct.lastSignal;
+                    const bool available = renderer.Update(*packet,device.device.Get(),sceneQueue,Log,
+                        dxrStartup == DxrStartup::Compiling,waitFence,waitVal);
                     recorder.Observe(*packet,dynamicResolution ? shared.RenderWidth : width,
                         dynamicResolution ? shared.RenderHeight : height,updated,
                         capturedEpoch != packet->Frame.SceneEpoch,shared.LogPath,Log);
@@ -2609,6 +2612,8 @@ namespace
             shared.Progress = Protocol::EvaluateStage::Submit;
             const auto submitStart = GetTickCount64();
             // Answered once the output is in the shared texture
+            if (device.compute.queue && renderer.SceneFence() && renderer.SceneSubmittedFence())
+                device.direct.queue->Wait(renderer.SceneFence(), renderer.SceneSubmittedFence());
             if (device.cpuSync)
                 evaluated = device.SubmitFrameAndWait() && evaluated;
             else

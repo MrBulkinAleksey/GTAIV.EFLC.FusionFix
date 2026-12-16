@@ -63,6 +63,8 @@ namespace RenderScene::DX12
 
         Upscaler& GetUpscaler() { return upscaler; }
         const Upscaler& GetUpscaler() const { return upscaler; }
+        ID3D12Fence* SceneFence() const { return scene ? scene->Fence() : nullptr; }
+        uint64_t SceneSubmittedFence() const { return scene ? scene->SubmittedFence() : 0; }
 
         // Call after draining in-flight work, before unmapping the packet.
         void Release()
@@ -74,14 +76,15 @@ namespace RenderScene::DX12
             adapter = nullptr;
         }
 
-        bool Update(Packet& packet, ID3D12Device* device, ID3D12CommandQueue* queue, Log log, bool warmingUp = false)
+        bool Update(Packet& packet, ID3D12Device* device, ID3D12CommandQueue* queue, Log log, bool warmingUp = false,
+            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0)
         {
             if (!device || !queue || !log || (direct && (direct!=queue || adapter!=device))) return false;
             if (packet.Signature != Magic) return true; // producer has not published yet
             if (!scene) scene = std::make_unique<DxrScene::Scene>();
             adapter = device;
             direct = queue;
-            scene->Update(packet,device,queue,log,warmingUp);
+            scene->Update(packet,device,queue,log,warmingUp,waitBefore,waitBeforeValue);
             return !scene->Unavailable();
         }
 

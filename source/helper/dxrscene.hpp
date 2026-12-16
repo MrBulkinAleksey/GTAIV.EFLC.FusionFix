@@ -89,7 +89,8 @@ namespace DxrScene
 
         // The adapter retains the packet through Execute and completion feedback.
         // GPU staging owns its copies after submission.
-        void Update(Protocol::Packet& packet, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log, bool warmingUp)
+        void Update(Protocol::Packet& packet, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log, bool warmingUp,
+            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0)
         {
             shared = &packet;
             if (shared->Signature != Protocol::Magic ||
@@ -101,6 +102,8 @@ namespace DxrScene
                 lastMotionFrame = shared->Frame.FrameIndex;
                 return;
             }
+            pendingWaitFence = waitBefore;
+            pendingWaitValue = waitBeforeValue;
             try
             {
                 const bool firstBuild = !device;
@@ -169,6 +172,8 @@ namespace DxrScene
             return shared && shared->Result == Protocol::Status::Ready &&
                 top != nullptr && placedInstances > 0 && normalBuffer != nullptr && metaBuffer != nullptr && texturePool != nullptr;
         }
+        ID3D12Fence* Fence() const { return fence.Get(); }
+        uint64_t SubmittedFence() const { return fenceValue; }
         bool Unavailable() const
         {
             return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
@@ -508,6 +513,9 @@ namespace DxrScene
         Protocol::Packet* shared = nullptr;
         ComPtr<ID3D12Device5> device;
         ID3D12CommandQueue* queue = nullptr;
+        D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12Fence* pendingWaitFence = nullptr;
+        uint64_t pendingWaitValue = 0;
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList4> list;
         ComPtr<ID3D12Fence> fence;
@@ -1015,7 +1023,7 @@ namespace DxrScene
                     try
                     {
                         p.index = nextPacket + 1;
-                        Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&p.allocator)), "scene packet allocator");
+                        Check(device->CreateCommandAllocator(listType, IID_PPV_ARGS(&p.allocator)), "scene packet allocator");
                         p.instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
                         p.metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
                         p.billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -1189,6 +1197,8 @@ namespace DxrScene
                 options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || FAILED(adapter->QueryInterface(IID_PPV_ARGS(&device))))
                 return false;
             queue = direct;
+            listType = (queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+                ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
             D3D12_QUERY_HEAP_DESC q{ D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 9, 0 };
             if (SUCCEEDED(queue->GetTimestampFrequency(&gpuHz)) && gpuHz &&
                 SUCCEEDED(device->CreateQueryHeap(&q, IID_PPV_ARGS(&buildQueries))))
@@ -1203,8 +1213,8 @@ namespace DxrScene
                 if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buildResults)))) buildQueries.Reset();
             }
-            Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "could not create scene allocator");
-            Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "could not create scene list");
+            Check(device->CreateCommandAllocator(listType, IID_PPV_ARGS(&allocator)), "could not create scene allocator");
+            Check(device->CreateCommandList(0, listType, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "could not create scene list");
             Check(list->Close(), "could not close scene list");
             Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "could not create scene fence");
             event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -2381,6 +2391,8 @@ namespace DxrScene
         void ResetSceneContents(LogFunction log)
         {
             // The previous Evaluate may still be tracing the old scene after its build fence.
+            if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && pendingWaitFence && pendingWaitValue)
+                queue->Wait(pendingWaitFence, pendingWaitValue);
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
             WaitForSceneFence(fenceValue);
             WaitForCopyFence(copyFenceValue);
@@ -3287,6 +3299,12 @@ namespace DxrScene
                 {
                     queue->Wait(copyFence.Get(), pendingCopyWait);
                     pendingCopyWait = 0;
+                }
+                if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && pendingWaitFence && pendingWaitValue)
+                {
+                    queue->Wait(pendingWaitFence, pendingWaitValue);
+                    pendingWaitFence = nullptr;
+                    pendingWaitValue = 0;
                 }
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);
