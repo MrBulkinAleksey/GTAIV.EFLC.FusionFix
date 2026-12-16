@@ -727,46 +727,10 @@ namespace DxrScene
 
         bool RunPendingCompactions()
         {
-            if (pendingCompacts.empty() || !compactInfoReadback || !fence) return false;
-            const uint64_t done = fence->GetCompletedValue();
-            if (done == UINT64_MAX || done < pendingCompacts.front().readyFence) return false;
-            void* mapped = nullptr;
-            const D3D12_RANGE rr{ 0, MaxCompactsPerFrame * sizeof(uint64_t) };
-            if (FAILED(compactInfoReadback->Map(0, &rr, &mapped)) || !mapped) return false;
-            const auto* sizes = static_cast<const uint64_t*>(mapped);
-            bool anyCompacted = false;
-            std::vector<PendingCompact> remaining;
-            for (const auto& pc : pendingCompacts)
-            {
-                if (done < pc.readyFence) { remaining.push_back(pc); continue; }
-                const auto it = bottoms.find(pc.meshId);
-                if (it == bottoms.end() || it->second.dynamic || !it->second.result) continue;
-                const uint64_t compactBytes = sizes[pc.slot];
-                if (compactBytes > 0 && compactBytes + 8192ull < it->second.bytes)
-                {
-                    try
-                    {
-                        auto compactBuf = Buffer(compactBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-                        list->CopyRaytracingAccelerationStructure(
-                            compactBuf->GetGPUVirtualAddress(),
-                            it->second.result->GetGPUVirtualAddress(),
-                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-                        Barrier(compactBuf.Get());
-                        const uint64_t saved = it->second.bytes - compactBytes;
-                        staging.push_back(std::move(it->second.result));
-                        it->second.result = std::move(compactBuf);
-                        it->second.bytes = compactBytes;
-                        if (residentBytes >= saved) residentBytes -= saved;
-                        if (it->second.storefront && residentStorefrontBytes >= saved) residentStorefrontBytes -= saved;
-                        anyCompacted = true;
-                    }
-                    catch (...) {}
-                }
-            }
-            const D3D12_RANGE noWrite{ 0, 0 };
-            compactInfoReadback->Unmap(0, &noWrite);
-            pendingCompacts = std::move(remaining);
-            return anyCompacted;
+            // Disabled: BLAS compaction mid-stream is unnecessary with 512..2048 MiB budgets
+            // and risks AMD RDNA3 driver hangs (0x887A0006) under heavy TLAS churn.
+            pendingCompacts.clear();
+            return false;
         }
         struct TextureSlab
         {
@@ -851,116 +815,11 @@ namespace DxrScene
             outOffset = 0;
             outSize = 0;
             outAliased = false;
-            const uint64_t completedFence = fence ? fence->GetCompletedValue() : 0ull;
-            const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
-            if (info.SizeInBytes > 0 && info.SizeInBytes <= 16ull * 1024 * 1024)
-            {
-                const uint64_t align = (std::max)(uint64_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT), info.Alignment);
-                auto tryAlloc = [&](uint32_t si) -> bool
-                {
-                    auto& slab = textureSlabs[si];
-                    if (!slab.heap) return false;
-                    slab.ReclaimPending(completedFence);
-                    // First-fit reuse of freed sub-ranges prevents slab fragmentation leaks on teleportation.
-                    for (size_t fi = 0; fi < slab.freeList.size(); ++fi)
-                    {
-                        const auto range = slab.freeList[fi];
-                        const uint64_t aligned = (range.offset + align - 1) & ~(align - 1);
-                        const uint64_t end = aligned + info.SizeInBytes;
-                        if (end <= range.offset + range.size)
-                        {
-                            if (FAILED(device->CreatePlacedResource(slab.heap.Get(), aligned, &desc,
-                                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out))))
-                                return false;
-                            const uint64_t origEnd = range.offset + range.size;
-                            if (aligned > range.offset && end < origEnd)
-                            {
-                                slab.freeList[fi] = { range.offset, aligned - range.offset };
-                                slab.freeList.push_back({ end, origEnd - end });
-                            }
-                            else if (aligned > range.offset)
-                                slab.freeList[fi] = { range.offset, aligned - range.offset };
-                            else if (end < origEnd)
-                                slab.freeList[fi] = { end, origEnd - end };
-                            else
-                            {
-                                slab.freeList[fi] = slab.freeList.back();
-                                slab.freeList.pop_back();
-                            }
-                            ++slab.liveCount;
-                            outSlab = si;
-                            outOffset = aligned;
-                            outSize = info.SizeInBytes;
-                            outAliased = true;
-                            return true;
-                        }
-                    }
-                    const uint64_t aligned = (slab.cursor + align - 1) & ~(align - 1);
-                    if (aligned + info.SizeInBytes > slab.size) return false;
-                    if (FAILED(device->CreatePlacedResource(slab.heap.Get(), aligned, &desc,
-                        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out))))
-                        return false;
-                    slab.cursor = aligned + info.SizeInBytes;
-                    ++slab.liveCount;
-                    outSlab = si;
-                    outOffset = aligned;
-                    outSize = info.SizeInBytes;
-                    outAliased = slab.hadAllocations;
-                    return true;
-                };
-                for (uint32_t si = 0; si < static_cast<uint32_t>(textureSlabs.size()); ++si)
-                    if (tryAlloc(si)) return true;
-                // Trim excess completely empty slabs if any accumulated before creating a new heap.
-                uint32_t emptySlabs = 0;
-                for (auto& slab : textureSlabs)
-                {
-                    if (!slab.heap) continue;
-                    slab.ReclaimPending(completedFence);
-                    if (slab.liveCount == 0 && slab.pendingFrees.empty() &&
-                        completedFence != UINT64_MAX && completedFence >= slab.retiredFence)
-                    {
-                        if (++emptySlabs > 2)
-                        {
-                            slab.heap.Reset();
-                            slab.size = 0;
-                            slab.cursor = 0;
-                            slab.freeList.clear();
-                        }
-                    }
-                }
-                D3D12_HEAP_DESC hd{};
-                hd.SizeInBytes = 32ull * 1024 * 1024;
-                hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-                hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
-                ComPtr<ID3D12Heap> heap;
-                if (SUCCEEDED(device->CreateHeap(&hd, IID_PPV_ARGS(&heap))))
-                {
-                    uint32_t si = UINT32_MAX;
-                    for (uint32_t i = 0; i < static_cast<uint32_t>(textureSlabs.size()); ++i)
-                    {
-                        if (!textureSlabs[i].heap) { si = i; break; }
-                    }
-                    if (si == UINT32_MAX)
-                    {
-                        si = static_cast<uint32_t>(textureSlabs.size());
-                        textureSlabs.emplace_back();
-                    }
-                    auto& slab = textureSlabs[si];
-                    slab.heap = std::move(heap);
-                    slab.size = hd.SizeInBytes;
-                    slab.cursor = 0;
-                    slab.liveCount = 0;
-                    slab.retiredFence = 0;
-                    slab.hadAllocations = false;
-                    slab.freeList.clear();
-                    slab.pendingFrees.clear();
-                    if (tryAlloc(si)) return true;
-                }
-            }
+            // Use committed resources per texture: avoids placed-heap aliasing hazards on AMD RDNA3
+            // while RetireBindlessTexture cleanly frees replaced textures via the 2-frame staging ring.
             D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
             return SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out)));
         }
 
         // Persistent 64 MiB (2 x 32 MiB) texture upload ring + dedicated DMA Copy Queue.
@@ -1412,14 +1271,9 @@ namespace DxrScene
             EnsureTextureUploadInfra();
             const uint32_t ringSlot = packetIndex & 1u;
             uint64_t ringCursor = 0;
-            bool useCopyQueue = false;
-            if (copyQueue && copyList && copyAllocators[ringSlot])
-            {
-                WaitForCopyFence(copyDone[ringSlot]);
-                if (SUCCEEDED(copyAllocators[ringSlot]->Reset()) &&
-                    SUCCEEDED(copyList->Reset(copyAllocators[ringSlot].Get(), nullptr)))
-                    useCopyQueue = true;
-            }
+            // Upload directly on the scene Direct command list (using the persistent 64 MiB upload ring)
+            // to avoid cross-queue SDMA/COPY-queue hangs on Windows AMD RDNA3 drivers.
+            const bool useCopyQueue = false;
             ID3D12GraphicsCommandList* texCopyList = useCopyQueue ? copyList.Get() : list.Get();
             uint32_t asyncCopyCount = 0;
             auto allocTexUpload = [&](uint64_t bytes, ID3D12Resource*& outBuf, uint64_t& outOffset,
@@ -1921,8 +1775,7 @@ namespace DxrScene
             build.Inputs.Flags = dynamic
                 ? (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
-                : (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
-                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION);
+                : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
             build.Inputs.NumDescs = 1;
             build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             build.Inputs.pGeometryDescs = &geometry;
@@ -2126,8 +1979,7 @@ namespace DxrScene
             auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
             build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
             build.ScratchAccelerationStructureData = bottomScratch->GetGPUVirtualAddress();
-            const bool emitCompact = !dynamic && bytes >= 65536ull &&
-                (pendingCompacts.empty() || frameCompactCount > 0) && frameCompactCount < MaxCompactsPerFrame;
+            const bool emitCompact = false;
             if (emitCompact)
             {
                 EnsureCompactBuffers();
