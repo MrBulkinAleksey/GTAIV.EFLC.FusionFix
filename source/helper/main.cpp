@@ -2560,10 +2560,12 @@ namespace
             {
                 if (!device.cpuSync && !device.WaitFence(device.outputFence.Get(), shared.SignalValue, 5000))
                 {
-                    Log("DXR startup stall frame %llu: input %llu/%llu, output %llu/%llu, fog %llu/%llu",
+                    const HRESULT removedReason = device.device ? device.device->GetDeviceRemovedReason() : S_OK;
+                    Log("DXR startup stall frame %llu: input %llu/%llu, output %llu/%llu, fog %llu/%llu, removed 0x%08X",
                         frame.frameId, device.inputFence->GetCompletedValue(), shared.WaitValue,
                         device.outputFence->GetCompletedValue(), shared.SignalValue,
-                        device.fog.done ? device.fog.done->GetCompletedValue() : 0ull, device.fog.serial);
+                        device.fog.done ? device.fog.done->GetCompletedValue() : 0ull, device.fog.serial,
+                        unsigned(removedReason));
                     RequireGpu(false, "DXR startup output");
                 }
                 if (evaluated && !rendered.pending)

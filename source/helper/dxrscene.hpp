@@ -729,7 +729,7 @@ namespace DxrScene
         {
             if (pendingCompacts.empty() || !compactInfoReadback || !fence) return false;
             const uint64_t done = fence->GetCompletedValue();
-            if (done < pendingCompacts.front().readyFence) return false;
+            if (done == UINT64_MAX || done < pendingCompacts.front().readyFence) return false;
             void* mapped = nullptr;
             const D3D12_RANGE rr{ 0, MaxCompactsPerFrame * sizeof(uint64_t) };
             if (FAILED(compactInfoReadback->Map(0, &rr, &mapped)) || !mapped) return false;
@@ -779,22 +779,24 @@ namespace DxrScene
             {
                 uint64_t offset = 0;
                 uint64_t size = 0;
-                uint32_t readyTick = 0;
+                uint64_t readyFence = 0;
             };
             ComPtr<ID3D12Heap> heap;
             uint64_t size = 0;
             uint64_t cursor = 0;
             uint32_t liveCount = 0;
-            uint64_t retiredAt = 0;
+            uint64_t retiredFence = 0;
+            bool hadAllocations = false;
             std::vector<FreeRange> freeList;
             std::vector<PendingFree> pendingFrees;
 
-            void ReclaimPending(uint32_t nowTick)
+            void ReclaimPending(uint64_t completedFence)
             {
+                if (completedFence == UINT64_MAX) return;
                 bool added = false;
                 for (size_t i = 0; i < pendingFrees.size(); )
                 {
-                    if (nowTick >= pendingFrees[i].readyTick)
+                    if (completedFence >= pendingFrees[i].readyFence)
                     {
                         freeList.push_back({ pendingFrees[i].offset, pendingFrees[i].size });
                         pendingFrees[i] = pendingFrees.back();
@@ -819,10 +821,11 @@ namespace DxrScene
                     }
                     freeList.resize(dst + 1);
                 }
-                if (liveCount == 0 && pendingFrees.empty() && cursor > 0 && nowTick >= retiredAt + 4)
+                if (liveCount == 0 && pendingFrees.empty() && cursor > 0 && completedFence >= retiredFence)
                 {
                     cursor = 0;
                     freeList.clear();
+                    hadAllocations = true;
                 }
             }
         };
@@ -837,7 +840,7 @@ namespace DxrScene
         uint32_t bindlessVersion = 0;
 
         bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out,
-            uint32_t& outSlab, uint64_t& outOffset, uint64_t& outSize)
+            uint32_t& outSlab, uint64_t& outOffset, uint64_t& outSize, bool& outAliased)
         {
             if (!bindlessSlabInit)
             {
@@ -847,6 +850,8 @@ namespace DxrScene
             outSlab = UINT32_MAX;
             outOffset = 0;
             outSize = 0;
+            outAliased = false;
+            const uint64_t completedFence = fence ? fence->GetCompletedValue() : 0ull;
             const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
             if (info.SizeInBytes > 0 && info.SizeInBytes <= 16ull * 1024 * 1024)
             {
@@ -855,7 +860,7 @@ namespace DxrScene
                 {
                     auto& slab = textureSlabs[si];
                     if (!slab.heap) return false;
-                    slab.ReclaimPending(buildTick);
+                    slab.ReclaimPending(completedFence);
                     // First-fit reuse of freed sub-ranges prevents slab fragmentation leaks on teleportation.
                     for (size_t fi = 0; fi < slab.freeList.size(); ++fi)
                     {
@@ -886,6 +891,7 @@ namespace DxrScene
                             outSlab = si;
                             outOffset = aligned;
                             outSize = info.SizeInBytes;
+                            outAliased = true;
                             return true;
                         }
                     }
@@ -899,6 +905,7 @@ namespace DxrScene
                     outSlab = si;
                     outOffset = aligned;
                     outSize = info.SizeInBytes;
+                    outAliased = slab.hadAllocations;
                     return true;
                 };
                 for (uint32_t si = 0; si < static_cast<uint32_t>(textureSlabs.size()); ++si)
@@ -908,8 +915,9 @@ namespace DxrScene
                 for (auto& slab : textureSlabs)
                 {
                     if (!slab.heap) continue;
-                    slab.ReclaimPending(buildTick);
-                    if (slab.liveCount == 0 && slab.pendingFrees.empty() && buildTick >= slab.retiredAt + 4)
+                    slab.ReclaimPending(completedFence);
+                    if (slab.liveCount == 0 && slab.pendingFrees.empty() &&
+                        completedFence != UINT64_MAX && completedFence >= slab.retiredFence)
                     {
                         if (++emptySlabs > 2)
                         {
@@ -943,7 +951,8 @@ namespace DxrScene
                     slab.size = hd.SizeInBytes;
                     slab.cursor = 0;
                     slab.liveCount = 0;
-                    slab.retiredAt = 0;
+                    slab.retiredFence = 0;
+                    slab.hadAllocations = false;
                     slab.freeList.clear();
                     slab.pendingFrees.clear();
                     if (tryAlloc(si)) return true;
@@ -1026,10 +1035,10 @@ namespace DxrScene
             {
                 auto& slab = textureSlabs[oldSlab];
                 if (bindlessSlabSize[bindlessIdx] > 0)
-                    slab.pendingFrees.push_back({ bindlessSlabOffset[bindlessIdx], bindlessSlabSize[bindlessIdx], buildTick + 4u });
+                    slab.pendingFrees.push_back({ bindlessSlabOffset[bindlessIdx], bindlessSlabSize[bindlessIdx], fenceValue + 1ull });
                 --slab.liveCount;
                 if (slab.liveCount == 0)
-                    slab.retiredAt = buildTick;
+                    slab.retiredFence = fenceValue + 1ull;
             }
             if (bindlessSlabInit)
             {
@@ -1488,7 +1497,8 @@ namespace DxrScene
                     ComPtr<ID3D12Resource> tex;
                     uint32_t newSlab = UINT32_MAX;
                     uint64_t newOffset = 0, newSize = 0;
-                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize))
+                    bool texAliased = false;
+                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize, texAliased))
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[12]{};
                         UINT numRows[12]{};
@@ -1515,6 +1525,16 @@ namespace DxrScene
                                 mh = mh > 1u ? (mh >> 1u) : 1u;
                             }
                             if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
+                            const bool useAsyncForThis = useCopyQueue && !texAliased;
+                            if (texAliased)
+                            {
+                                D3D12_RESOURCE_BARRIER ab{};
+                                ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                                ab.Aliasing.pResourceBefore = nullptr;
+                                ab.Aliasing.pResourceAfter = tex.Get();
+                                list->ResourceBarrier(1, &ab);
+                            }
+                            ID3D12GraphicsCommandList* dstCmd = useAsyncForThis ? texCopyList : list.Get();
                             for (UINT m = 0; m < mipCount; ++m)
                             {
                                 D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
@@ -1522,10 +1542,10 @@ namespace DxrScene
                                 D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
                                 srcLoc.PlacedFootprint = footprints[m];
                                 srcLoc.PlacedFootprint.Offset += texUploadOff;
-                                texCopyList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                                dstCmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
                             }
-                            if (useCopyQueue) ++asyncCopyCount;
-                            Transition(tex.Get(), useCopyQueue ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
+                            if (useAsyncForThis) ++asyncCopyCount;
+                            Transition(tex.Get(), useAsyncForThis ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
                             RetireBindlessTexture(bindlessIdx);
@@ -1650,7 +1670,8 @@ namespace DxrScene
                     ComPtr<ID3D12Resource> tex;
                     uint32_t newSlab = UINT32_MAX;
                     uint64_t newOffset = 0, newSize = 0;
-                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize))
+                    bool texAliased = false;
+                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize, texAliased))
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
                         UINT numRows = 0;
@@ -1669,14 +1690,24 @@ namespace DxrScene
                                 std::memcpy(dstMip + size_t(r) * footprint.Footprint.RowPitch, pixels + size_t(r) * srcPitch, srcPitch);
                             if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
 
+                            const bool useAsyncForThis = useCopyQueue && !texAliased;
+                            if (texAliased)
+                            {
+                                D3D12_RESOURCE_BARRIER ab{};
+                                ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                                ab.Aliasing.pResourceBefore = nullptr;
+                                ab.Aliasing.pResourceAfter = tex.Get();
+                                list->ResourceBarrier(1, &ab);
+                            }
+                            ID3D12GraphicsCommandList* dstCmd = useAsyncForThis ? texCopyList : list.Get();
                             D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
                             dstLoc.SubresourceIndex = 0;
                             D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
                             srcLoc.PlacedFootprint = footprint;
                             srcLoc.PlacedFootprint.Offset += texUploadOff;
-                            texCopyList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-                            if (useCopyQueue) ++asyncCopyCount;
-                            Transition(tex.Get(), useCopyQueue ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
+                            dstCmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                            if (useAsyncForThis) ++asyncCopyCount;
+                            Transition(tex.Get(), useAsyncForThis ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
                             RetireBindlessTexture(bindlessIdx);
@@ -2689,16 +2720,10 @@ namespace DxrScene
             Check(allocator->Reset(), "could not reset scene allocator");
             Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
             frameCompactCount = 0;
-            if (RunPendingCompactions()) evicted = true;
+            const bool compacted = RunPendingCompactions();
+            if (compacted) evicted = true;
 
             const UINT queryBase = packetIndex * 3;
-            if (frameCompactCount > 0 && compactInfoGpu && compactInfoReadback)
-            {
-                Transition(compactInfoGpu.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                list->CopyBufferRegion(compactInfoReadback.Get(), 0, compactInfoGpu.Get(), 0,
-                    uint64_t(frameCompactCount) * sizeof(uint64_t));
-                Transition(compactInfoGpu.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            }
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
             Barrier(nullptr);
             UploadAtlas();
@@ -3185,11 +3210,11 @@ namespace DxrScene
                 ((shared->Frame.Fx.Paint.DisabledQuality & 1024u) ? FullWorld : 0u) |
                 ((shared->Frame.Fx.Paint.DisabledQuality & 524288u) ? 0u : StableTop);
             const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
-                newBottoms || !updatedBottoms.empty() || nextMode != subsetMode;
-            membershipChanged |= count != placedInstances || nextMode != subsetMode ||
+                newBottoms || compacted || !updatedBottoms.empty() || nextMode != subsetMode;
+            membershipChanged |= compacted || count != placedInstances || nextMode != subsetMode ||
                 (nextMode & Protocol::PerfDisable::ReuseSubsets) != 0;
             if (membershipChanged) ++subsetRevision;
-            if (membershipChanged || newBottoms) changedMasks = 15u;
+            if (membershipChanged || newBottoms || compacted) changedMasks = 15u;
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
@@ -3302,6 +3327,7 @@ namespace DxrScene
             billboardCount = nextBillboards;
             if (frameCompactCount > 0 && compactInfoGpu && compactInfoReadback)
             {
+                Barrier(compactInfoGpu.Get());
                 Transition(compactInfoGpu.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 list->CopyBufferRegion(compactInfoReadback.Get(), 0, compactInfoGpu.Get(), 0,
                     uint64_t(frameCompactCount) * sizeof(uint64_t));
@@ -3328,8 +3354,8 @@ namespace DxrScene
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
                 // The original build always allows updates. All records have
                 // non-null BLAS addresses and DXR requires the same NumDescs.
-                const bool canUpdate = stableTop ? sameLayout && !churn :
-                    motion && !membershipChanged && priorWorldCount == worldCount;
+                const bool canUpdate = !compacted && (stableTop ? sameLayout && !churn :
+                    motion && !membershipChanged && priorWorldCount == worldCount);
                 if (canUpdate && drift < 32.0f && refits < 240)
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
@@ -3356,13 +3382,6 @@ namespace DxrScene
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(top.Get());
                 BuildSubsets(changedMasks,count);
-            }
-            if (frameCompactCount > 0 && compactInfoGpu && compactInfoReadback)
-            {
-                Transition(compactInfoGpu.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                list->CopyBufferRegion(compactInfoReadback.Get(), 0, compactInfoGpu.Get(), 0,
-                    uint64_t(frameCompactCount) * sizeof(uint64_t));
-                Transition(compactInfoGpu.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             if (buildQueries)
             {
