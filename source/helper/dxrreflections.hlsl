@@ -214,6 +214,9 @@ Texture2D<float> receiverReactive : register(t13);
 Texture2D<float4> waterGuide : register(t14);
 Texture2D<float4> environmentMap : register(t16);
 Texture2D<float> materialId : register(t15); // null SRV reads as category zero
+Texture3D<float4> cloudBaseVol : register(t24);
+Texture3D<float4> cloudDetailVol : register(t25);
+Texture2D<float4> skyCloudLut : register(t26);
 
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
 RWTexture2D<float4> outputReflection : register(u0);
@@ -410,6 +413,12 @@ float3 ReflectionNormal(int2 pixel, float3 centre)
 
 float3 SkyRadiance(float3 dir)
 {
+    if ((giMode & 2097152u) && dir.z > 0.005)
+    {
+        float u = atan2(dir.y, dir.x) * (1.0 / 6.28318530718) + 0.5;
+        float v = clamp(sqrt(saturate(dir.z)), 0.5 / 128.0, 1.0 - 0.5 / 128.0);
+        return max(skyCloudLut.SampleLevel(linearSampler, float2(u, v), 0.0).rgb, 0.0);
+    }
     const float up = saturate(dir.z);
     const float3 ambFloor = ambientColor * ambientScale;
     const float3 horizon = max(skyHorizonColor, float3(0.05, 0.065, 0.10) * nightEmission + ambFloor * 0.35);
@@ -2597,6 +2606,20 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
     return environment * fresnel * (1.0 - 0.75 * rough);
 }
 
+// Transmittance of sunlight through the 3D volumetric cloud layer at worldPos.
+float CloudShadowAt(float3 worldPos)
+{
+    if (!(giMode & 2097152u) || interiorFactor > 0.5 || sunDirection.z < 0.05) return 1.0;
+    float cover = clamp(max(gridOrigin.z, wetness * 0.88), 0.18, 0.95);
+    float t = max(0.0, (1050.0 - worldPos.z) / max(sunDirection.z, 0.12));
+    float3 p = worldPos + sunDirection * min(t, 12000.0);
+    float3 uvw = float3(p.xy * 0.00026 + float2(0.011, 0.006) * waterTime, 0.35);
+    float4 s = cloudBaseVol.SampleLevel(linearSampler, uvw, 0.0);
+    float shape = s.r * 0.625 + s.g * 0.25 + s.b * 0.125;
+    float d = saturate((shape - (1.0 - cover)) / max(cover, 0.05));
+    return lerp(1.0, 0.32, smoothstep(0.05, 0.75, d * d) * saturate(cover * 1.15));
+}
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false)
 {
     const float3 normal = hit.worldNormal;
@@ -2644,7 +2667,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             sunOrigin = worldPos + normal * 0.022 + sunDirection * 0.035;
         if (nl > 0.0 && !SecondaryShadow(sunOrigin, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
         {
-            float3 sunLight = sunColor * sunIntensity;
+            float3 sunLight = sunColor * sunIntensity * CloudShadowAt(worldPos);
 #ifndef DXR_COMPACT_TRACE
             // Vehicle glass lives outside the opaque shadow TLAS. A seat can
             // receive sunlight through a second window facing the sun.

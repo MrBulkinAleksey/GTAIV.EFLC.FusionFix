@@ -57,6 +57,9 @@
 #include "dxr_FilterRasterWide.h"
 #include "dxr_PostFxExtract.h"
 #include "dxr_PostFxCombine.h"
+#include "dxr_CloudVolume.h"
+#include "dxr_SkyCloudLut.h"
+#include "dxr_RenderClouds.h"
 
 namespace DxrReflections
 {
@@ -1175,6 +1178,9 @@ namespace DxrReflections
                         cb.giMode |= 524288u;
                     if (hudOverlay)
                         cb.giMode |= 1048576u;
+                    if (frame->Fx.Debug >= 21u && raster.cloudVolume && raster.skyCloudLut && raster.renderClouds &&
+                        raster.cloudBaseVol && raster.cloudDetailVol && raster.skyCloudLutTex && raster.cloudsHistory[0])
+                        cb.giMode |= 2097152u;
                     const bool singleStep = frame->Fx.Debug == 21u ||
                         (frame->Fx.Debug == 22u && (cb.giMode & 16u) && (!mixedLengths || (options & Protocol::RasterExperiment::CompactedBounce)));
                     if (singleStep && !(cb.giMode & 256u))
@@ -1413,6 +1419,30 @@ namespace DxrReflections
                             TransitionLighting(cmd,froxels.Get(),true);
                         }
                         rasterStamp(3);
+                        if (cb.giMode & 2097152u)
+                        {
+                            if (!raster.cloudVolumeBuilt)
+                            {
+                                cmd->SetPipelineState(raster.cloudVolume.Get());
+                                cmd->Dispatch(16, 16, 16);
+                                TransitionLighting(cmd, raster.cloudBaseVol.Get(), true);
+                                TransitionLighting(cmd, raster.cloudDetailVol.Get(), true);
+                                raster.cloudVolumeBuilt = true;
+                            }
+                            if (raster.skyCloudLutSrv)
+                            {
+                                TransitionLighting(cmd, raster.skyCloudLutTex.Get(), false);
+                                raster.skyCloudLutSrv = false;
+                            }
+                            cmd->SetPipelineState(raster.skyCloudLut.Get());
+                            cmd->Dispatch(32, 16, 1);
+                            TransitionLighting(cmd, raster.skyCloudLutTex.Get(), true);
+                            raster.skyCloudLutSrv = true;
+                            const UINT halfW = (width + 1u) / 2u, halfH = (height + 1u) / 2u;
+                            cmd->SetPipelineState(raster.renderClouds.Get());
+                            cmd->Dispatch((halfW + 7u) / 8u, (halfH + 7u) / 8u, 1);
+                            UavBarrier(cmd, raster.cloudsHistory[cb.frame & 1u].Get());
+                        }
                         cmd->SetPipelineState(raster.shade.Get());
                         cmd->Dispatch(gx,gy,1);
                         rasterStamp(4);
@@ -1749,9 +1779,9 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 24;
+        static constexpr UINT SrvCount = 27;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 49;
+        static constexpr UINT UavCount = 54;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -2567,6 +2597,16 @@ namespace DxrReflections
                 device->CreateShaderResourceView(scene.BillboardBuffer(), &bd, CpuHandle(22));
             }
             makeTexSrv(23, hudOverlay, DXGI_FORMAT_B8G8R8A8_UNORM);
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC d3{};
+                d3.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                d3.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                d3.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                d3.Texture3D.MipLevels = 1;
+                device->CreateShaderResourceView(raster.cloudBaseVol.Get(), &d3, CpuHandle(24));
+                device->CreateShaderResourceView(raster.cloudDetailVol.Get(), &d3, CpuHandle(25));
+            }
+            makeTexSrv(26, raster.skyCloudLutTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
             {
                 uploadedBindlessVersion[slot] = scene.BindlessVersion();
@@ -2660,6 +2700,18 @@ namespace DxrReflections
             makeTexUav(UavBase + 46, raster.normalRoughness.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 47, raster.specHistory[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 48, raster.specHistory[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC u3{};
+                u3.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                u3.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                u3.Texture3D.WSize = 64;
+                device->CreateUnorderedAccessView(raster.cloudBaseVol.Get(), nullptr, &u3, CpuHandle(UavBase + 49));
+                u3.Texture3D.WSize = 32;
+                device->CreateUnorderedAccessView(raster.cloudDetailVol.Get(), nullptr, &u3, CpuHandle(UavBase + 50));
+            }
+            makeTexUav(UavBase + 51, raster.skyCloudLutTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 52, raster.cloudsHistory[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 53, raster.cloudsHistory[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

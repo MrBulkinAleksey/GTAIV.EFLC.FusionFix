@@ -8,6 +8,9 @@ struct RasterState
     ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter, filterWide;
     ComPtr<ID3D12PipelineState> postFxExtract, postFxCombine;
     bool postFxFailed = false;
+    ComPtr<ID3D12PipelineState> cloudVolume, skyCloudLut, renderClouds;
+    ComPtr<ID3D12Resource> cloudBaseVol, cloudDetailVol, skyCloudLutTex, cloudsHistory[2];
+    bool cloudVolumeBuilt = false, skyCloudLutSrv = false, cloudsFailed = false;
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12Resource> diffuseAlbedo, specularAlbedo, normalRoughness;
     bool exportGuides = false;
@@ -154,6 +157,16 @@ void CreateRasterTargets()
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
     for (auto& h : r.specHistory) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const UINT halfW = (texWidth + 1u) / 2u, halfH = (texHeight + 1u) / 2u;
+    for (auto& h : r.cloudsHistory) h = CreateUavTexture(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (!r.cloudBaseVol)
+    {
+        r.cloudBaseVol = CreateUavTexture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 64);
+        r.cloudDetailVol = CreateUavTexture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, 32);
+        r.skyCloudLutTex = CreateUavTexture(256, 128, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        r.cloudVolumeBuilt = false;
+        r.skyCloudLutSrv = false;
+    }
 }
 
 // Queries 8 and 9 subdivide interval 4..5 on split frames only.
@@ -296,6 +309,20 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             {
                 r.postFxFailed = true;
                 log("DX12 PostFX unavailable: %s",ex.what());
+            }
+        }
+        if (mode >= 21u && !r.renderClouds && !r.cloudsFailed)
+        {
+            try
+            {
+                Pipeline(r.cloudVolume,log,"BuildCloudVolume",DxrCloudVolumeShader);
+                Pipeline(r.skyCloudLut,log,"UpdateSkyCloudLut",DxrSkyCloudLutShader);
+                Pipeline(r.renderClouds,log,"RenderClouds",DxrRenderCloudsShader);
+            }
+            catch (const std::exception& ex)
+            {
+                r.cloudsFailed = true;
+                log("DX12 volumetric clouds unavailable: %s",ex.what());
             }
         }
         if (!r.upload)

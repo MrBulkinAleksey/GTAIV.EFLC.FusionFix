@@ -30,6 +30,11 @@ RWTexture2D<float4> rasterSpecularAlbedo : register(u45);
 RWTexture2D<float4> rasterNormalRoughness : register(u46);
 RWTexture2D<float4> rasterSpecHistoryA : register(u47);
 RWTexture2D<float4> rasterSpecHistoryB : register(u48);
+RWTexture3D<float4> cloudBaseVolUav : register(u49);
+RWTexture3D<float4> cloudDetailVolUav : register(u50);
+RWTexture2D<float4> skyCloudLutUav : register(u51);
+RWTexture2D<float4> cloudsHistoryA : register(u52);
+RWTexture2D<float4> cloudsHistoryB : register(u53);
 
 uint RasterHalf(float2 v)
 {
@@ -386,22 +391,82 @@ float SkyFbm(float2 p)
     return sum;
 }
 
-float SkyNoise3D(float3 p)
+// Tileable 3D hash for precomputed Perlin-Worley cloud volumes.
+float3 CloudHash3(float3 p, float period)
 {
+    p = fmod(fmod(p, period) + period, period);
+    float3 q = float3(dot(p, float3(127.1, 311.7, 74.7)),
+                      dot(p, float3(269.5, 183.3, 246.1)),
+                      dot(p, float3(113.5, 271.9, 124.6)));
+    return frac(sin(q) * 43758.5453123);
+}
+
+float CloudWorley3D(float3 uvw, float freq)
+{
+    float3 p = uvw * freq;
+    float3 id = floor(p);
+    float3 f = frac(p);
+    float minD = 1.0;
+    [unroll] for (int z = -1; z <= 1; ++z)
+    [unroll] for (int y = -1; y <= 1; ++y)
+    [unroll] for (int x = -1; x <= 1; ++x)
+    {
+        float3 o = float3(x, y, z);
+        float3 rnd = CloudHash3(id + o, freq);
+        float3 diff = o + rnd - f;
+        minD = min(minD, dot(diff, diff));
+    }
+    return 1.0 - saturate(sqrt(minD));
+}
+
+float CloudPerlin3D(float3 uvw, float freq)
+{
+    float3 p = uvw * freq;
     float3 i = floor(p);
     float3 f = frac(p);
-    float3 u = f*f*(3.0-2.0*f);
-    float n000 = SkyHash(i.xy + i.z*float2(37.0, 17.0));
-    float n100 = SkyHash(i.xy + float2(1,0) + i.z*float2(37.0, 17.0));
-    float n010 = SkyHash(i.xy + float2(0,1) + i.z*float2(37.0, 17.0));
-    float n110 = SkyHash(i.xy + float2(1,1) + i.z*float2(37.0, 17.0));
-    float n001 = SkyHash(i.xy + (i.z+1.0)*float2(37.0, 17.0));
-    float n101 = SkyHash(i.xy + float2(1,0) + (i.z+1.0)*float2(37.0, 17.0));
-    float n011 = SkyHash(i.xy + float2(0,1) + (i.z+1.0)*float2(37.0, 17.0));
-    float n111 = SkyHash(i.xy + float2(1,1) + (i.z+1.0)*float2(37.0, 17.0));
+    float3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float n000 = dot(CloudHash3(i + float3(0,0,0), freq) * 2.0 - 1.0, f - float3(0,0,0));
+    float n100 = dot(CloudHash3(i + float3(1,0,0), freq) * 2.0 - 1.0, f - float3(1,0,0));
+    float n010 = dot(CloudHash3(i + float3(0,1,0), freq) * 2.0 - 1.0, f - float3(0,1,0));
+    float n110 = dot(CloudHash3(i + float3(1,1,0), freq) * 2.0 - 1.0, f - float3(1,1,0));
+    float n001 = dot(CloudHash3(i + float3(0,0,1), freq) * 2.0 - 1.0, f - float3(0,0,1));
+    float n101 = dot(CloudHash3(i + float3(1,0,1), freq) * 2.0 - 1.0, f - float3(1,0,1));
+    float n011 = dot(CloudHash3(i + float3(0,1,1), freq) * 2.0 - 1.0, f - float3(0,1,1));
+    float n111 = dot(CloudHash3(i + float3(1,1,1), freq) * 2.0 - 1.0, f - float3(1,1,1));
     float nx0 = lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y);
     float nx1 = lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y);
-    return lerp(nx0, nx1, u.z);
+    return saturate(lerp(nx0, nx1, u.z) * 0.5 + 0.5);
+}
+
+// One-time GPU compute pass: builds 64^3 Perlin-Worley base volume + 32^3 Worley detail volume.
+[numthreads(4,4,4)]
+void BuildCloudVolume(uint3 tid : SV_DispatchThreadID)
+{
+    if (all(tid < 64u))
+    {
+        float3 uvw = (float3(tid) + 0.5) / 64.0;
+        float perlin = CloudPerlin3D(uvw, 4.0) * 0.6 + CloudPerlin3D(uvw, 8.0) * 0.3 + CloudPerlin3D(uvw, 16.0) * 0.1;
+        float w1 = CloudWorley3D(uvw, 4.0);
+        float w2 = CloudWorley3D(uvw, 8.0);
+        float w3 = CloudWorley3D(uvw, 16.0);
+        float pw = saturate(lerp(perlin, w1, 0.55));
+        cloudBaseVolUav[tid] = float4(pw, w1, w2, w3);
+    }
+    if (all(tid < 32u))
+    {
+        float3 uvw = (float3(tid) + 0.5) / 32.0;
+        float d1 = CloudWorley3D(uvw, 4.0);
+        float d2 = CloudWorley3D(uvw, 8.0);
+        float d3 = CloudWorley3D(uvw, 16.0);
+        float curl = CloudPerlin3D(uvw, 6.0);
+        cloudDetailVolUav[tid] = float4(d1, d2, d3, curl);
+    }
+}
+
+float CloudHG(float cosTheta, float g)
+{
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5));
 }
 
 float2 CloudShellCross(float a, float dz, float c)
@@ -414,41 +479,40 @@ float2 CloudShellCross(float a, float dz, float c)
     return float2(min(r1, r2), max(r1, r2));
 }
 
-float CloudDensity3D(float3 p, float baseH, float thick, float cover, float stratus, float windT, bool detail, out float soft)
+float CloudDensityVol(float3 p, float baseH, float thick, float cover, float stratus, float windT, bool detail, out float soft)
 {
     soft = 0.0;
     float h = (p.z - baseH) / thick;
     if (h <= 0.0 || h >= 1.0) return 0.0;
     // Wind shear leans cumulus tops downwind.
-    float2 uv = p.xy * 0.00028 + float2(0.011, 0.006) * windT + float2(0.18, 0.09) * h;
-    float c = SkyFbm(uv);
+    float3 uvw = float3(p.xy * 0.00026 + float2(0.011, 0.006) * windT + float2(0.14, 0.07) * h, h * 0.85);
+    float4 baseSample = cloudBaseVol.SampleLevel(linearSampler, uvw, 0.0);
+    float c = baseSample.r * 0.625 + baseSample.g * 0.25 + baseSample.b * 0.125;
     c = lerp(c, max(c, 1.0 - cover * 0.5), stratus);
-    float thresh = 1.0 - cover;
-    float d = saturate((c - thresh) / max(cover, 0.05));
+    float d = saturate((c - (1.0 - cover)) / max(cover, 0.05));
     d *= d;
     float curl = max(1.0 - 4.0 * h, 0.0);
-    float dome = (h * sqrt(h) * 1.12 + 0.35 * curl * curl) * (1.0 - stratus) * (1.0 - stratus);
+    float dome = (h * sqrt(h) * 1.10 + 0.34 * curl * curl) * (1.0 - stratus) * (1.0 - stratus);
     d = saturate((d - dome) / max(1.0 - dome, 0.05)) * smoothstep(1.0, 0.84, h);
     if (d <= 0.001) return 0.0;
     if (detail)
     {
-        float3 q = p * 0.0014 + float3(0.035, 0.018, 0.012) * windT;
-        q.z -= 0.35 * d;
-        float b1 = 1.0 - abs(SkyNoise3D(q) * 2.0 - 1.0);
-        float b2 = 1.0 - abs(SkyNoise3D(q * 2.4 + 13.1) * 2.0 - 1.0);
-        float billow = b1 * 0.68 + b2 * 0.32;
-        d -= 0.42 * billow * billow;
-        d -= 0.22 * b1 * saturate(1.0 - h * 7.0);
+        float3 q = p * 0.0012 + float3(0.032, 0.016, 0.010) * windT;
+        q.z -= 0.30 * d;
+        float4 det = cloudDetailVol.SampleLevel(linearSampler, q, 0.0);
+        float wFbm = 1.0 - (det.r * 0.625 + det.g * 0.25 + det.b * 0.125);
+        d -= 0.38 * wFbm * wFbm * lerp(0.55, 1.0, h);
+        d -= 0.18 * (1.0 - det.r) * saturate(1.0 - h * 7.0);
         if (d <= 0.001) return 0.0;
     }
     soft = d;
-    float k = lerp(1.5, 3.2, h);
+    float k = lerp(1.6, 3.4, h);
     d = d * (1.0 + k) / (1.0 + k * d);
     return d * lerp(0.55, 1.0, smoothstep(0.02, 0.20, h));
 }
 
-// Universal procedural Rayleigh/Mie sky, moon and 3D raymarched volumetric clouds for primary camera rays.
-float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
+// Universal procedural Rayleigh/Mie sky, moon, 3D Perlin-Worley volumetric cumulus + high Cirrus layer.
+float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
 {
     float up = saturate(dir.z);
     float daylight = saturate(1.0-nightEmission);
@@ -456,7 +520,6 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
     float3 zenith = max(skyZenithColor, lerp(float3(0.015,0.025,0.05), float3(0.10,0.24,0.56), daylight));
     float3 horizon = max(skyHorizonColor, lerp(float3(0.03,0.04,0.065), float3(0.32,0.44,0.62), daylight));
     float3 sky = lerp(horizon,zenith,pow(up,0.52));
-    // Desaturate and darken the upper sky slightly during rain/storm weather.
     float luma = dot(sky,float3(0.2126,0.7152,0.0722));
     sky = lerp(sky,luma.xxx*(0.68+0.22*(1.0-up)),storm*0.55);
 
@@ -469,7 +532,6 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
         sky += sunColor*sunIntensity*(mie*sunVis+disc);
     }
 
-    // Moon disc and stars at night above the horizon.
     float3 lightDir = sunDirection;
     float3 lightCol = sunColor * sunIntensity;
     if (nightEmission > 0.25 && up > 0.04)
@@ -493,57 +555,80 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
         }
     }
 
-    // 3D curved-shell volumetric cloud raymarcher (multi-scattering Beer-Lambert + powder + silver lining).
-    if (up > 0.015)
+    // High-altitude wispy Cirrus layer at 4.5 km (catches warm sunrise/sunset glow above cumulus).
+    if ((giMode & 2097152u) && up > 0.03 && storm < 0.85)
+    {
+        float2 cirrusUv = (dir.xy / (up + 0.08)) * 0.35 + float2(0.004, 0.002) * waterTime;
+        float4 c1 = cloudDetailVol.SampleLevel(linearSampler, float3(cirrusUv * 1.4, 0.25), 0.0);
+        float4 c2 = cloudBaseVol.SampleLevel(linearSampler, float3(cirrusUv * 0.55 + c1.rg * 0.12, 0.65), 0.0);
+        float cirrus = smoothstep(0.56, 0.88, c2.r * 0.7 + c1.a * 0.3) * smoothstep(0.03, 0.22, up) * (1.0 - storm);
+        if (cirrus > 0.005)
+        {
+            float sunsetWarm = saturate(1.0 - abs(sunDirection.z) * 3.0) * daylight;
+            float3 cirrusTint = lerp(horizon * 1.1 + lightCol * 0.35, lightCol * float3(1.15, 0.72, 0.52) + horizon * 0.5, sunsetWarm);
+            sky = lerp(sky, cirrusTint, cirrus * 0.42);
+        }
+    }
+
+    // 3D curved-shell volumetric cumulus raymarcher (adaptive empty-space stepping + dual-lobe HG).
+    if ((giMode & 2097152u) && up > 0.015)
     {
         float cover = clamp(max(gridOrigin.z, wetness * 0.88), 0.22, 0.95);
         float stratus = smoothstep(0.55, 0.92, cover);
         float baseH = 850.0;
-        float thick = lerp(1100.0, 750.0, stratus);
+        float thick = lerp(1200.0, 800.0, stratus);
         float a = (1.0 - dir.z * dir.z) / (2.0 * 6371000.0);
         float eyeZ = EyePosition().z;
         float2 topS = CloudShellCross(a, dir.z, eyeZ - (baseH + thick));
         float2 baseS = CloudShellCross(a, dir.z, eyeZ - baseH);
         float t0 = max(baseS.y > baseS.x ? baseS.y : 0.0, 0.0);
-        float t1 = min(topS.y, 26000.0);
-        if (eyeZ > baseH) { t0 = 0.0; t1 = min(topS.y, 26000.0); }
+        float t1 = min(topS.y, 28000.0);
+        if (eyeZ > baseH) { t0 = 0.0; t1 = min(topS.y, 28000.0); }
         if (t1 > t0 + 50.0)
         {
-            const uint steps = 16u;
-            float dt = (t1 - t0) / float(steps);
-            float jitterPx = SkyHash(float2(pixel) + float2(frame & 63u, (frame >> 6u) & 63u) * 5.588);
-            float t = t0 + dt * jitterPx;
+            float fineDt = (t1 - t0) / float(maxSteps);
+            float t = t0 + fineDt * jitterPx;
             float trans = 1.0;
             float sumSun = 0.0, sumShade = 0.0, sumSilver = 0.0, sumDepth = 0.0;
-            float lightCos = saturate(dot(dir, lightDir));
-            float silverPhase = pow(lightCos, 8.0) * 0.75 + pow(lightCos, 32.0) * 1.4;
-            float powderView = 0.55 * (1.0 - lightCos * 0.5);
-            float sigma = lerp(0.0085, 0.013, storm);
-            [loop] for (uint si = 0u; si < steps && trans > 0.02; ++si)
+            float lightCos = dot(dir, lightDir);
+            float hgPhase = lerp(CloudHG(lightCos, 0.78), CloudHG(lightCos, -0.35), 0.28) * 3.8;
+            float silverPhase = pow(saturate(lightCos), 10.0) * 0.85 + pow(saturate(lightCos), 36.0) * 1.5;
+            float powderView = 0.55 * (1.0 - saturate(lightCos) * 0.5);
+            float sigma = lerp(0.0085, 0.0135, storm);
+            uint emptyStreak = 0u;
+            [loop] for (uint si = 0u; si < maxSteps && t < t1 && trans > 0.02; ++si)
             {
+                float stepDt = emptyStreak >= 2u ? fineDt * 2.0 : fineDt;
                 float3 p = EyePosition() + dir * t;
                 p.z -= a * t * t;
                 float soft;
-                float d = CloudDensity3D(p, baseH, thick, cover, stratus, waterTime, true, soft);
+                float d = CloudDensityVol(p, baseH, thick, cover, stratus, waterTime, emptyStreak < 2u, soft);
                 if (d > 0.002)
                 {
+                    if (emptyStreak >= 2u)
+                    {
+                        t = max(t0, t - fineDt);
+                        emptyStreak = 0u;
+                        continue;
+                    }
+                    emptyStreak = 0u;
                     float lightDepth = 0.0;
-                    float lStep = 90.0;
+                    float lStep = 85.0;
                     float3 q = p;
                     [unroll] for (uint li = 0u; li < 4u; ++li)
                     {
                         q += lightDir * lStep;
                         float uSoft;
-                        lightDepth += CloudDensity3D(q, baseH, thick, cover, stratus, waterTime, false, uSoft) * lStep;
+                        lightDepth += CloudDensityVol(q, baseH, thick, cover, stratus, waterTime, false, uSoft) * lStep;
                         lStep *= 2.0;
                     }
-                    float tau = lightDepth * sigma * 0.42;
+                    float tau = lightDepth * sigma * 0.40;
                     float multi = dot(exp(-tau * float4(1.0, 0.25, 0.0625, 0.0156)), float4(0.50, 0.25, 0.15, 0.10));
                     float sunLit = lerp(0.18, 1.0, multi);
                     sunLit *= 1.0 - powderView * exp(-110.0 * d * sigma);
                     float h = saturate((p.z - baseH) / thick);
                     float thin = saturate(1.0 - soft);
-                    float stepTrans = exp(-d * sigma * dt);
+                    float stepTrans = exp(-d * sigma * fineDt);
                     float w = trans * (1.0 - stepTrans);
                     sumSun += w * sunLit;
                     sumShade += w * (1.0 - sunLit) * (0.60 + 0.65 * sqrt(h));
@@ -551,14 +636,18 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
                     sumDepth += w * t;
                     trans *= stepTrans;
                 }
-                t += dt;
+                else
+                {
+                    ++emptyStreak;
+                }
+                t += stepDt;
             }
             float cloudAlpha = (1.0 - trans) * smoothstep(0.015, 0.12, up);
             if (cloudAlpha > 0.002)
             {
                 float meanDepth = sumDepth / max(1.0 - trans, 1e-4);
                 float stormDim = lerp(1.0, 0.45, storm);
-                float3 sunContrib = lightCol * (sumSun * 0.65 + sumSilver * silverPhase * 0.85) * stormDim;
+                float3 sunContrib = lightCol * (sumSun * (0.52 + 0.28 * hgPhase) + sumSilver * silverPhase * 0.75) * stormDim;
                 float3 shadeContrib = lerp(horizon * 0.55, horizon * 1.15, daylight) * sumShade * stormDim;
                 float3 cloudRgb = (sunContrib + shadeContrib) / max(1.0 - trans, 1e-4);
                 float haze = exp(-meanDepth * 0.000075);
@@ -566,7 +655,6 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
                 sky = lerp(sky, cloudRgb, cloudAlpha);
             }
         }
-        // Periodic storm lightning flashes and jagged sky bolt during heavy storms.
         if (wetness > 0.7 && gridOrigin.z > 0.85)
         {
             float cycle = floor(waterTime * 0.14);
@@ -587,7 +675,101 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
             }
         }
     }
-    return max(sky,0.0);
+    return max(sky, 0.0);
+}
+
+// Per-frame 256x128 sky+clouds equirectangular LUT for instant 3D cloud reflections in cars, windows, and water.
+[numthreads(8,8,1)]
+void UpdateSkyCloudLut(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= 256u || tid.y >= 128u) return;
+    float u = (float(tid.x) + 0.5) / 256.0;
+    float v = (float(tid.y) + 0.5) / 128.0;
+    float az = (u - 0.5) * 6.28318530718;
+    float sinEl = v * v;
+    float cosEl = sqrt(max(0.0, 1.0 - sinEl * sinEl));
+    float3 dir = float3(cosEl * cos(az), cosEl * sin(az), sinEl);
+    float3 col = EvaluateSkyAndClouds(dir, 0.5, 16u);
+    skyCloudLutUav[tid.xy] = float4(all(isfinite(col)) ? clamp(col, 0.0, 65504.0) : 0.0, 1.0);
+}
+
+// Half-res temporally accumulated 48-step volumetric cloud pass (sky pixels only).
+[numthreads(8,8,1)]
+void RenderClouds(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 halfSize = (renderSize + 1u) >> 1u;
+    uint2 hp = tid.xy;
+    if (any(hp >= halfSize)) return;
+    uint2 baseP = hp * 2u;
+    bool hasSky = false;
+    [unroll] for (uint dy = 0u; dy < 2u; ++dy)
+    [unroll] for (uint dx = 0u; dx < 2u; ++dx)
+    {
+        uint2 fp = min(baseP + uint2(dx, dy), renderSize - 1u);
+        RasterSurface s = rasterSurfaces[fp.y * renderSize.x + fp.x];
+        if (asfloat(s.geometry.x) <= 0.0 && !(s.material.y & (1u << 31))) hasSky = true;
+    }
+    if (!hasSky)
+    {
+        if (frame & 1u) cloudsHistoryB[hp] = 0.0;
+        else cloudsHistoryA[hp] = 0.0;
+        return;
+    }
+    uint2 centerP = min(baseP + uint2(1u, 1u), renderSize - 1u);
+    RayDesc ray = CameraSegment(centerP);
+    float jitterPx = frac(SkyHash(float2(hp)) + float(frame & 63u) * 0.61803398875);
+    float3 fresh = EvaluateSkyAndClouds(ray.Direction, jitterPx, 48u);
+    float3 outCol = fresh;
+    if (giMode & 4u)
+    {
+        float4 skyPrev = mul(relativeWorldToPreviousClip, float4(ray.Direction, 0.0));
+        if (skyPrev.w > 0.01)
+        {
+            float2 prevUv = skyPrev.xy / skyPrev.w * float2(0.5, -0.5) + 0.5;
+            if (all(prevUv >= 0.0) && all(prevUv < 1.0))
+            {
+                uint2 prevHp = min(uint2(prevUv * float2(halfSize)), halfSize - 1u);
+                float4 prev = (frame & 1u) ? cloudsHistoryA[prevHp] : cloudsHistoryB[prevHp];
+                if (prev.a > 0.5 && all(isfinite(prev.rgb)))
+                {
+                    float diff = RadiancePeak(abs(prev.rgb - fresh)) / max(RadiancePeak(fresh), 0.15);
+                    float w = lerp(0.84, 0.25, saturate(diff * 1.5));
+                    outCol = lerp(fresh, prev.rgb, w);
+                }
+            }
+        }
+    }
+    float4 packed = float4(all(isfinite(outCol)) ? clamp(outCol, 0.0, 65504.0) : 0.0, 1.0);
+    if (frame & 1u) cloudsHistoryB[hp] = packed;
+    else cloudsHistoryA[hp] = packed;
+}
+
+float3 SampleCloudsHalfRes(uint2 p)
+{
+    uint2 halfSize = (renderSize + 1u) >> 1u;
+    float2 hf = (float2(p) + 0.5) * 0.5 - 0.5;
+    int2 c0 = clamp(int2(floor(hf)), int2(0, 0), int2(halfSize) - 1);
+    int2 c1 = min(c0 + 1, int2(halfSize) - 1);
+    float2 f = saturate(hf - float2(c0));
+    float4 t00 = (frame & 1u) ? cloudsHistoryB[uint2(c0)] : cloudsHistoryA[uint2(c0)];
+    float4 t10 = (frame & 1u) ? cloudsHistoryB[uint2(c1.x, c0.y)] : cloudsHistoryA[uint2(c1.x, c0.y)];
+    float4 t01 = (frame & 1u) ? cloudsHistoryB[uint2(c0.x, c1.y)] : cloudsHistoryA[uint2(c0.x, c1.y)];
+    float4 t11 = (frame & 1u) ? cloudsHistoryB[uint2(c1)] : cloudsHistoryA[uint2(c1)];
+    float w00 = (1.0 - f.x) * (1.0 - f.y) * t00.a;
+    float w10 = f.x * (1.0 - f.y) * t10.a;
+    float w01 = (1.0 - f.x) * f.y * t01.a;
+    float w11 = f.x * f.y * t11.a;
+    float wSum = w00 + w10 + w01 + w11;
+    if (wSum > 1e-4)
+        return (t00.rgb * w00 + t10.rgb * w10 + t01.rgb * w01 + t11.rgb * w11) / wSum;
+    return 0.0;
+}
+
+float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
+{
+    if (giMode & 2097152u)
+        return SampleCloudsHalfRes(pixel);
+    return EvaluateSkyAndClouds(dir, 0.5, 16u);
 }
 
 // Depth-tested procedural rain sheets for independent DX12 cameras when raining.
@@ -1599,14 +1781,12 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             float fogWeight = (solid || water) ? 1.0 : saturate(1.0-saturate(ray.Direction.z)*4.0);
             fogWeight *= (1.0 - interiorFactor * 0.85);
             float trans = lerp(1.0,air.a,fogWeight);
-            // Modulate sunlit volumetric haze by procedural cloud breaks for volumetric godrays.
+            // Modulate sunlit volumetric haze by the live 3D cloud shadow volume for accurate godrays.
             float3 fogScatter = air.rgb;
             if ((giMode & 64u) && gridOrigin.z > 0.15 && sunDirection.z > 0.08 && interiorFactor < 0.5)
             {
                 float3 samplePos = ray.Origin + ray.Direction * min(reach, 70.0) * 0.55;
-                float2 cloudUv = (samplePos.xy + sunDirection.xy * (120.0 / max(sunDirection.z, 0.15))) * 0.0028 + float2(0.008, 0.004) * waterTime;
-                float cloudMask = smoothstep(0.45, 0.75, SkyFbm(cloudUv));
-                fogScatter *= lerp(1.22, 0.62, cloudMask * saturate(gridOrigin.z));
+                fogScatter *= lerp(0.55, 1.25, CloudShadowAt(samplePos));
             }
             colour *= trans;
             bounce = bounce*trans+fogScatter*fogWeight;
