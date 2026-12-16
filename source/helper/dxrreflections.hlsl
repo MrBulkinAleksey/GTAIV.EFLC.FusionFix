@@ -1068,10 +1068,16 @@ float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 directi
     return dot(normal, direction) > 0.0 ? -normal : normal;
 }
 
-float3 ApplyDecal(RayDesc ray, float depth, float3 base)
+float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
 {
-    ray.TMin = max(ray.TMin, depth - 0.065);
-    ray.TMax = min(ray.TMax, depth + 0.012);
+    // A decal floating a few cm above a road spans much more ray distance at
+    // grazing view angles (dh / cos(theta)). Scale the search band by 1/cos(theta)
+    // so road markings ahead of the camera do not pop in only when overhead.
+    float cosTheta = max(0.08, abs(dot(ray.Direction, normal)));
+    float before = clamp(0.055 / cosTheta, 0.065, 0.65);
+    float after = clamp(0.012 / cosTheta, 0.012, 0.12);
+    ray.TMin = max(ray.TMin, depth - before);
+    ray.TMax = min(ray.TMax, depth + after);
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 16u, ray);
     float4 overlay = 0;
@@ -1474,11 +1480,11 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     }
     info.roughness = lerp(info.roughness, min(info.roughness, cloth ? 0.38 : wetLimit), damp);
 #ifdef DXR_RASTER
-    if (!coarse && info.t < 65.0)
+    if (!coarse && info.t < 110.0)
 #else
     if (!coarse && info.t < 35.0 && budgetPressure < 0.75)
 #endif
-        info.albedo = ApplyDecal(ray, info.t, info.albedo);
+        info.albedo = ApplyDecal(ray, info.t, info.worldNormal, info.albedo);
     info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
     if (isVehicle && !(surface.x & 32u) && !(stamp.w & 8192u) && (stamp.w >> 24u))
     {

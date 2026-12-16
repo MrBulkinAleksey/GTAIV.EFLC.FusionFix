@@ -4635,7 +4635,7 @@ namespace
         std::bitset<ModelCount> seenModels;
         const bool independentView = radius > 250.0f;
         const float nonBuildingRadius = (std::min)(radius, 100.0f);
-        const float decalRadius = (std::min)(radius, independentView ? 120.0f : 50.0f);
+        const float decalRadius = (std::min)(radius, 120.0f);
         // Collection is centred on the player and cached while the camera can move around them.
         const float storefrontRadius = (std::min)(radius, Protocol::StorefrontRange + 20.0f);
         const float radiusSquared = radius * radius;
