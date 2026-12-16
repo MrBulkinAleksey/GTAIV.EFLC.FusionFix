@@ -722,6 +722,8 @@ namespace
         // frame generation's contexts among it (a Generate the game dropped is waited for by nobody else)
         bool Flush()
         {
+            if (device && device->GetDeviceRemovedReason() != S_OK)
+                return false;
             if (!localFence)
                 return true;
             bool done = true;
@@ -2371,6 +2373,8 @@ namespace
         {
             rayTracingFailed = true;
             connection.shared->DXRAvailable = 0;
+            if (gDredDevice && gDredDevice->GetDeviceRemovedReason() != S_OK)
+                RequireGpu(false, "retire ray tracing");
             RequireGpu(device.Flush(), "retire ray tracing");
             renderer.Release();
             recorder.Stop();
