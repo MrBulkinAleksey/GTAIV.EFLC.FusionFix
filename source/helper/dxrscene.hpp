@@ -63,7 +63,7 @@ namespace DxrScene
         static constexpr uint64_t AtlasOffset = TextureHeaderBytes * 2;
         static constexpr uint64_t TextureTableBytes = AtlasOffset + SurfaceAtlas::Bytes;
         static_assert(SurfaceAtlas::SliceWords == 87296 && SurfaceAtlas::Count == 4);
-        static_assert(Protocol::MaxTextureSlots == 4736); // shader opacity table offset
+        static_assert(Protocol::MaxTextureSlots == 8192); // shader opacity table offset
 
         ~Scene()
         {
@@ -963,8 +963,8 @@ namespace DxrScene
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
         }
 
-        // Persistent 32 MiB (2 x 16 MiB) texture upload ring + dedicated DMA Copy Queue.
-        static constexpr uint64_t TexRingHalfBytes = 16ull * 1024 * 1024;
+        // Persistent 64 MiB (2 x 32 MiB) texture upload ring + dedicated DMA Copy Queue.
+        static constexpr uint64_t TexRingHalfBytes = 32ull * 1024 * 1024;
         ComPtr<ID3D12Resource> texUploadRing;
         uint8_t* texUploadRingMapped = nullptr;
         ComPtr<ID3D12CommandQueue> copyQueue;
@@ -1354,7 +1354,7 @@ namespace DxrScene
             billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
             billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::MaxBlasBudgetMiB);
-            // All 4736 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
+            // All 8192 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
             // texturePool only stores headers, 8x8 opacity maps, and the procedural SurfaceAtlas (~1.5 MiB vs ~582 MiB).
             texturePoolBytes = 0;
 #ifdef FF_DXR_OMM
@@ -1471,10 +1471,13 @@ namespace DxrScene
                 const uint64_t payloadBytes = Protocol::TexturePayloadBytes(record);
                 if (payloadBytes > shared->TextureBytes - pixelsOffset)
                     break;
+                constexpr uint32_t closeSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Close);
+                constexpr uint32_t detailedSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Detailed);
+                constexpr uint32_t standardSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Standard);
                 const uint32_t bindlessIdx = tier == Protocol::TextureTier::Close ? tierIndex :
-                    tier == Protocol::TextureTier::Detailed ? (256u + tierIndex) :
-                    tier == Protocol::TextureTier::Standard ? (1088u + tierIndex) :
-                    tier == Protocol::TextureTier::Fallback ? (2368u + tierIndex) : UINT32_MAX;
+                    tier == Protocol::TextureTier::Detailed ? (closeSlots + tierIndex) :
+                    tier == Protocol::TextureTier::Standard ? (closeSlots + detailedSlots + tierIndex) :
+                    tier == Protocol::TextureTier::Fallback ? (closeSlots + detailedSlots + standardSlots + tierIndex) : UINT32_MAX;
                 if (bcFormat && bindlessIdx < Protocol::MaxBindlessTextures)
                 {
                     const DXGI_FORMAT dxgiFmt = bcFormat == Protocol::TextureFlags::Bc1 ? DXGI_FORMAT_BC1_UNORM :
@@ -2695,7 +2698,7 @@ namespace DxrScene
                         continue;
                     }
                     if (!bottom.unusedSince) bottom.unusedSince = buildTick;
-                    if (!pressure && !bottom.dynamic && buildTick - bottom.unusedSince < 60)
+                    if (!pressure && !bottom.dynamic && buildTick - bottom.unusedSince < 600)
                     {
                         ++it;
                         continue;

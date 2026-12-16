@@ -20,7 +20,7 @@ struct RasterSurface
 RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
 RWStructuredBuffer<uint> rasterCounts : register(u37);
 RWStructuredBuffer<uint4> worldBounce : register(u42);
-static const uint WorldSlots = 262144u;
+static const uint WorldSlots = 1048576u;
 RWTexture2D<float4> rasterHistoryA : register(u38);
 RWTexture2D<float4> rasterHistoryB : register(u39);
 RWTexture2D<float> rasterDepth : register(u40);
@@ -105,12 +105,12 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit)
     return ResolveMaterial(ray,false,hit,id,packed.y,bary,m,local);
 }
 
-// MaxInstances is 16384. Zero means no reusable face. Large meshes
+// MaxInstances is 32768. Zero means no reusable face. Large meshes
 // keep normal shading rather than aliasing a truncated primitive ID.
 uint RasterFace(SurfaceHit surface)
 {
-    return surface.instanceId < 16384u && surface.primitiveId < 262143u ?
-        ((surface.primitiveId+1u)<<14u) | surface.instanceId : 0u;
+    return surface.instanceId < 32768u && surface.primitiveId < 131071u ?
+        ((surface.primitiveId+1u)<<15u) | surface.instanceId : 0u;
 }
 
 void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurface s)
@@ -196,8 +196,8 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         {
             uint4 raw = rasterVisibility[p];
             uint id = raw.x & 65535u;
-            if (id && id <= 16384u && raw.y < 262143u)
-                face = ((raw.y + 1u) << 14u) | (id - 1u);
+            if (id && id <= 32768u && raw.y < 131071u)
+                face = ((raw.y + 1u) << 15u) | (id - 1u);
         }
     }
     bool water = covered && !solid;
@@ -1041,8 +1041,8 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     float3 sky = 0.0, diffuseWeight = 0.0;
     [branch] if (canReuse)
     {
-        // Hash 40 cm world cell, lighting revision and coarse normal.
-        int3 cell = int3(floor(at*2.5));
+        // Hash 25 cm world cell, lighting revision and coarse normal.
+        int3 cell = int3(floor(at*4.0));
         key = RadianceKey(cell,ScreenSlot(at,0u),h.worldNormal,h.frontFace);
         uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*15.0));
         uint cellBits = (uint(cell.x & 127) << 9u) | (uint(cell.y & 127) << 16u) | (uint(cell.z & 127) << 23u);

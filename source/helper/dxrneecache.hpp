@@ -12,7 +12,7 @@ namespace DxrReflections
     // Geometry proposals only. Visibility, animated UVs and radiance are evaluated at the hit.
     class NeeCache
     {
-        static constexpr size_t Capacity = 768;
+        static constexpr size_t Capacity = 1024;
         struct Triangle
         {
             float p[3], gain;
@@ -32,7 +32,7 @@ namespace DxrReflections
             Triangle triangles[Capacity];
             uint32_t cells[1024][4]; // 1-based indices
         } data{};
-        static_assert(sizeof(Triangle) == 48 && sizeof(Data) == 53248);
+        static_assert(sizeof(Triangle) == 48 && sizeof(Data) == 65536);
 
         uint64_t DataVersion() const { return dataVersion; }
 

@@ -205,7 +205,7 @@ ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 SamplerState anisoSampler : register(s1);
 SamplerState linearSampler : register(s2);
-Texture2D<float4> bindlessTextures[4736] : register(t0, space1);
+Texture2D<float4> bindlessTextures[8192] : register(t0, space1);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
 Texture2D<float4> gbufferDiffuse : register(t11);
@@ -516,7 +516,7 @@ float4 SurfaceDetail(uint id, float2 uv, float distanceToEye)
 {
     uint level = min(4u, (uint)floor(log2(max(1.0, distanceToEye * 0.6))));
     uint side = 256u >> level;
-    uint start = 4736u*8u + (id-1u)*87296u + (65536u - side*side)*4u/3u;
+    uint start = 8192u*8u + (id-1u)*87296u + (65536u - side*side)*4u/3u;
     float2 coord = frac(uv * 4.0) * side - 0.5;
     uint2 a = uint2(int2(floor(coord))) & (side-1u);
     uint2 b = (a+1u) & (side-1u);
@@ -604,7 +604,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     }
     // Software opacity micromap for inline queries. 00 is unknown.
     uint2 cell = min(uint2(frac(uv)*8.0),7u);
-    uint packedMap = texturePool.Load(4736u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
+    uint packedMap = texturePool.Load(8192u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
     uint opacityState = (packedMap >> (2u*(cell.x+8u*(cell.y&1u)))) & 3u;
     if (opacityState==1u) return false;
     if (opacityState==2u) return true;
@@ -1964,7 +1964,7 @@ struct NeeTriangle
 
 cbuffer NeeGuides : register(b1)
 {
-    NeeTriangle neeTriangles[768];
+    NeeTriangle neeTriangles[1024];
     uint4 neeCells[1024];
     float4 rippleSources[32];
     float4 ripplePower[8];

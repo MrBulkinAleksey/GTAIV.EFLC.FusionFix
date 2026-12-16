@@ -414,7 +414,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache) &&
             !r.worldCache && !r.worldFailed)
         {
-            try { r.worldCache = MakeBuffer(2u * 262144u * 16u); }
+            try { r.worldCache = MakeBuffer(2u * 1048576u * 16u); }
             catch (const std::exception& ex)
             {
                 r.worldFailed = true;

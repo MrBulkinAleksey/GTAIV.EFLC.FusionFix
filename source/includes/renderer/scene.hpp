@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 41;
+    constexpr uint32_t Version = 42;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -40,15 +40,15 @@ namespace RenderScene
         return 0u;
     }
     constexpr uint32_t RasterEpoch = 0x80000000u;
-    constexpr size_t MaxInstances = 16384;
-    constexpr size_t GeometryCapacity = 4u << 20;
-    constexpr size_t TextureCapacity = 2u << 20;
-    constexpr uint32_t MaxNewMeshes = 96;
+    constexpr size_t MaxInstances = 32768;
+    constexpr size_t GeometryCapacity = 6u << 20;
+    constexpr size_t TextureCapacity = 4u << 20;
+    constexpr uint32_t MaxNewMeshes = 192;
     constexpr uint32_t BlasAlignment = 64u << 10;
     constexpr uint32_t MinBlasBudgetMiB = 64;
-    constexpr uint32_t DefaultBlasBudgetMiB = 640;
-    constexpr uint32_t MaxBlasBudgetMiB = 1024;
-    constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
+    constexpr uint32_t DefaultBlasBudgetMiB = 1024;
+    constexpr uint32_t MaxBlasBudgetMiB = 2048;
+    constexpr uint32_t StorefrontBlasBudgetBytes = 16u << 20;
     constexpr uint32_t MaxLights = 256;
     constexpr float StorefrontRange = 80.0f;
 
@@ -57,11 +57,11 @@ namespace RenderScene
     constexpr uint32_t TextureSide(TextureTier tier) { return 64u << uint32_t(tier); }
     constexpr uint32_t TextureSlots(uint32_t blasBudgetMiB, TextureTier tier)
     {
-        // Preserve MaxTextureSlots == 4736 while giving 4x more 512px Close slots
-        // and 2.6x more 256px Detailed slots for primary-camera texture sharpness.
-        constexpr uint32_t counts[TextureTierCount] = { 2368, 1280, 832, 256 };
-        const uint32_t scale = blasBudgetMiB < 384u ? blasBudgetMiB : 384u;
-        return counts[uint32_t(tier)] * scale / 384u;
+        // MaxTextureSlots == 8192: 1024 Close (up to 2K + normal/spec), 2048 Detailed (up to 1K),
+        // 2560 Standard, 2560 Fallback. Scales down smoothly on lower-VRAM cards.
+        constexpr uint32_t counts[TextureTierCount] = { 2560, 2560, 2048, 1024 };
+        const uint32_t scale = blasBudgetMiB < 512u ? blasBudgetMiB : 512u;
+        return counts[uint32_t(tier)] * scale / 512u;
     }
     // Slot IDs keep fixed ranges, while the actual GPU allocation scales with the budget.
     constexpr uint32_t TextureBase(TextureTier tier)
@@ -134,7 +134,7 @@ namespace RenderScene
         constexpr uint32_t MipShift = 4u;
         constexpr uint32_t MipMask = 15u << 4u;
     }
-    constexpr uint32_t MaxBindlessTextures = 4736; // 256 Close + 832 Detailed + 1280 Standard + 2368 Fallback
+    constexpr uint32_t MaxBindlessTextures = 8192; // 1024 Close + 2048 Detailed + 2560 Standard + 2560 Fallback
 
     struct TextureRecord
     {
@@ -378,7 +378,7 @@ namespace RenderScene
         float Position[3], Radius;
         float Color[3], Opacity; // negative for alpha-composited particles
     };
-    constexpr uint32_t MaxBillboards = 512;
+    constexpr uint32_t MaxBillboards = 2048;
     constexpr uint32_t MaxFarVertices = 65536;
     constexpr uint32_t MaxFarIndices = 131072;
 

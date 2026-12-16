@@ -220,8 +220,8 @@ namespace
     constexpr uint16_t ModelCount = 31000;
     constexpr uint64_t CollectionInterval = 0;
     constexpr uint64_t UnusedLifetime = 5000;
-    constexpr float CloseTextureRadiusSquared = 24.0f * 24.0f;
-    constexpr float DetailedTextureRadiusSquared = 55.0f * 55.0f;
+    constexpr float CloseTextureRadiusSquared = 48.0f * 48.0f;
+    constexpr float DetailedTextureRadiusSquared = 120.0f * 120.0f;
     constexpr float DetailedBuildingRadiusSquared = 100.0f * 100.0f;
 
     std::mutex farHorizonMutex;
@@ -7451,10 +7451,10 @@ namespace
                         FreeLibrary(dxgi);
                     }
                     const uint64_t vramMiB = bestVramBudget >> 20;
-                    if (vramMiB >= 14000) chosenBudget = 768;
-                    else if (vramMiB >= 10000) chosenBudget = 512;
-                    else if (vramMiB >= 6500) chosenBudget = 384;
-                    else if (vramMiB > 0) chosenBudget = 256;
+                    if (vramMiB >= 14000) chosenBudget = 1536;
+                    else if (vramMiB >= 10000) chosenBudget = 1024;
+                    else if (vramMiB >= 6500) chosenBudget = 768;
+                    else if (vramMiB > 0) chosenBudget = 512;
                     FusionLog::Write("RayTracing", "Budget", "auto BLAS budget %u MiB (GPU local VRAM budget %llu MiB)\n",
                         chosenBudget, static_cast<unsigned long long>(vramMiB));
                 }
