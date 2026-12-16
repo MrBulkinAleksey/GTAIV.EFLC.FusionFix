@@ -229,6 +229,7 @@ jobs:
           -DNRD_EMBEDS_DXBC_SHADERS=OFF `
           -DNRD_NORMAL_ENCODING=4 `
           -DNRD_ROUGHNESS_ENCODING=1 `
+          -DDXC_CUSTOM_PATH="$dxc" `
           -DDXC_PATH="$dxc" `
           -DNRD_DXC_CUSTOM_PATH="$dxc"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

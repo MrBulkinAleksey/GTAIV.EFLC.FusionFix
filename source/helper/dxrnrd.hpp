@@ -664,7 +664,7 @@ namespace DxrNrd
             for (uint32_t i = 0; i < desc.permanentPoolSize; ++i)
             {
                 const auto& td = desc.permanentPool[i];
-                const UINT df = (std::max)<UINT>(1u, td.downsampleFactor);
+                const UINT df = (std::max)(UINT(1u), UINT(td.downsampleFactor));
                 if (!CreateTex((width + df - 1u) / df, (height + df - 1u) / df, ToDxgiFormat(td.format), permanentPool[i]))
                 {
                     log("NRD permanent pool texture %u creation failed", i);
@@ -674,7 +674,7 @@ namespace DxrNrd
             for (uint32_t i = 0; i < desc.transientPoolSize; ++i)
             {
                 const auto& td = desc.transientPool[i];
-                const UINT df = (std::max)<UINT>(1u, td.downsampleFactor);
+                const UINT df = (std::max)(UINT(1u), UINT(td.downsampleFactor));
                 if (!CreateTex((width + df - 1u) / df, (height + df - 1u) / df, ToDxgiFormat(td.format), transientPool[i]))
                 {
                     log("NRD transient pool texture %u creation failed", i);
