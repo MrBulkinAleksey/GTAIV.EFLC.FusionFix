@@ -2408,7 +2408,9 @@ namespace
                     if (vehicleLamp) additiveBlend = Protocol::Additive;
                     const bool emissive = signal || additiveBlend || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
                         EffectNamed(shader, "gta_glass_emissive", true);
-                    const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture;
+                    // Keep vehicle lens meshes in the opaque world TLAS as well as the emissive
+                    // TLAS so unlit headlight/taillight reflectors still render their lens textures.
+                    const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture && !vehicleLamp;
                     const bool pedPropForward = selection == DrawableMeshes::PedProp && forward;
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
