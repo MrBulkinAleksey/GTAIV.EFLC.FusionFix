@@ -9,13 +9,16 @@ module;
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <dxgi1_4.h>
 #include <format>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <thread>
 #include <raytracing_scene_protocol.hpp>
 #include <renderer/writer.hpp>
 #include <dxr_instance_index.hpp>
@@ -490,7 +493,11 @@ namespace
 
     struct Connection
     {
-        static constexpr uint32_t StartupMeshBatchStep = 16;
+        static constexpr uint32_t StartupMeshBatchStep = 32;
+
+        float lastEyePos[3]{};
+        bool hasLastEyePos = false;
+        uint32_t burstFrames = 0;
 
         struct MeshCost
         {
@@ -2048,92 +2055,211 @@ namespace
         const size_t last = size_t(source.vertexCount) * source.stride;
         if (last > UINTPTR_MAX - source.vertices)
             return {};
-        for (size_t i = 0; i < mesh->positions.size(); ++i)
+        // Lightweight persistent 3-worker pool for parallel CPU vertex/normal/UV/skin unpacking on large meshes.
+        struct MeshWorkerPool
         {
-            const uintptr_t vAddr = source.vertices + i * source.stride;
-            auto& position = mesh->positions[i];
-            if (!Copy(position.data(), vAddr + source.positionOffset, sizeof(position)) ||
-                !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
-                return {};
-            if (!morph.empty())
-                for (int axis = 0; axis < 3; ++axis) position[axis] += morph[i][axis];
-            if (source.hasFragmentTransform)
+            std::mutex mtx;
+            std::condition_variable cvStart, cvDone;
+            std::vector<std::thread> workers;
+            std::function<void(size_t, size_t)> currentJob;
+            size_t totalItems = 0;
+            size_t chunkCount = 0;
+            std::atomic<size_t> nextChunk{ 0 };
+            uint64_t generation = 0;
+            size_t activeWorkers = 0;
+            bool stopping = false;
+
+            void EnsureStarted()
             {
-                const auto p = position;
-                const auto& m = source.fragmentTransform;
-                for (int c = 0; c < 3; ++c)
+                if (!workers.empty()) return;
+                const unsigned hw = std::thread::hardware_concurrency();
+                const unsigned count = hw > 4 ? 3u : (hw > 2 ? hw - 1u : 1u);
+                workers.reserve(count);
+                for (unsigned i = 0; i < count; ++i)
                 {
-                    position[c] = p[0] * m[c] + p[1] * m[3 + c] + p[2] * m[6 + c] + m[9 + c];
-                    if (!std::isfinite(position[c]))
-                        return {};
+                    workers.emplace_back([this]
+                    {
+                        uint64_t seenGen = 0;
+                        for (;;)
+                        {
+                            std::function<void(size_t, size_t)> job;
+                            size_t nItems = 0, nChunks = 0;
+                            {
+                                std::unique_lock lock(mtx);
+                                cvStart.wait(lock, [&] { return stopping || generation != seenGen; });
+                                if (stopping) return;
+                                seenGen = generation;
+                                job = currentJob;
+                                nItems = totalItems;
+                                nChunks = chunkCount;
+                            }
+                            for (;;)
+                            {
+                                const size_t ci = nextChunk.fetch_add(1, std::memory_order_relaxed);
+                                if (ci >= nChunks) break;
+                                const size_t beg = (ci * nItems) / nChunks;
+                                const size_t end = ((ci + 1) * nItems) / nChunks;
+                                if (beg < end) job(beg, end);
+                            }
+                            {
+                                std::lock_guard lock(mtx);
+                                if (--activeWorkers == 0)
+                                    cvDone.notify_one();
+                            }
+                        }
+                    });
                 }
             }
-            // Reject a bad optional stream without losing the mesh.
-            if (!mesh->normals.empty() && !ReadVertexNormal(source,vAddr,mesh->normals[i]))
-                mesh->normals.clear();
-            if (secondUV)
+
+            void ParallelFor(size_t nItems, const std::function<void(size_t, size_t)>& fn)
             {
-                if (source.uv1Type == 2) mesh->colors[i] = Read<uint32_t>(vAddr + source.uv1Offset);
-                else
+                EnsureStarted();
+                const size_t nChunks = workers.size() + 1;
+                {
+                    std::lock_guard lock(mtx);
+                    currentJob = fn;
+                    totalItems = nItems;
+                    chunkCount = nChunks;
+                    nextChunk.store(0, std::memory_order_relaxed);
+                    activeWorkers = workers.size();
+                    ++generation;
+                }
+                cvStart.notify_all();
+                for (;;)
+                {
+                    const size_t ci = nextChunk.fetch_add(1, std::memory_order_relaxed);
+                    if (ci >= nChunks) break;
+                    const size_t beg = (ci * nItems) / nChunks;
+                    const size_t end = ((ci + 1) * nItems) / nChunks;
+                    if (beg < end) fn(beg, end);
+                }
+                std::unique_lock lock(mtx);
+                cvDone.wait(lock, [&] { return activeWorkers == 0; });
+            }
+
+            ~MeshWorkerPool()
+            {
+                {
+                    std::lock_guard lock(mtx);
+                    stopping = true;
+                }
+                cvStart.notify_all();
+                for (auto& t : workers)
+                    if (t.joinable()) t.join();
+            }
+        };
+        static MeshWorkerPool meshPool;
+
+        std::atomic<bool> vertexFailed{ false };
+        std::atomic<bool> normalsFailed{ false };
+        const bool hasNormals = !mesh->normals.empty();
+        std::mutex infMutex;
+        auto processVertexRange = [&](size_t beg, size_t end)
+        {
+            BoneMask localInf{};
+            for (size_t i = beg; i < end; ++i)
+            {
+                if (vertexFailed.load(std::memory_order_relaxed)) return;
+                const uintptr_t vAddr = source.vertices + i * source.stride;
+                auto& position = mesh->positions[i];
+                if (!Copy(position.data(), vAddr + source.positionOffset, sizeof(position)) ||
+                    !std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
+                {
+                    vertexFailed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                if (!morph.empty())
+                    for (int axis = 0; axis < 3; ++axis) position[axis] += morph[i][axis];
+                if (source.hasFragmentTransform)
+                {
+                    const auto p = position;
+                    const auto& m = source.fragmentTransform;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        position[c] = p[0] * m[c] + p[1] * m[3 + c] + p[2] * m[6 + c] + m[9 + c];
+                        if (!std::isfinite(position[c]))
+                        {
+                            vertexFailed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                }
+                if (hasNormals && !normalsFailed.load(std::memory_order_relaxed) &&
+                    !ReadVertexNormal(source, vAddr, mesh->normals[i]))
+                    normalsFailed.store(true, std::memory_order_relaxed);
+                if (secondUV)
+                {
+                    if (source.uv1Type == 2) mesh->colors[i] = Read<uint32_t>(vAddr + source.uv1Offset);
+                    else
+                    {
+                        float uv[2]{};
+                        if (Copy(uv, vAddr + source.uv1Offset, sizeof(uv))) mesh->colors[i] = PackHalf2(uv[0], uv[1]);
+                    }
+                }
+                else if (!source.damageWeights && !mesh->colors.empty())
+                {
+                    uint32_t argb = 0xffffffffu;
+                    Copy(&argb, vAddr + source.colorOffset, sizeof(argb));
+                    mesh->colors[i] = source.rgbaColor ? argb : (argb & 0xff00ff00u) | ((argb & 0xffu) << 16) | ((argb >> 16) & 0xffu);
+                }
+                if (source.uvType == 1)
                 {
                     float uv[2]{};
-                    if (Copy(uv,vAddr + source.uv1Offset,sizeof(uv))) mesh->colors[i] = PackHalf2(uv[0],uv[1]);
+                    if (Copy(uv, vAddr + source.uvOffset, sizeof(uv)))
+                        mesh->uvs[i] = PackHalf2(uv[0], uv[1]);
                 }
-            }
-            else if (!source.damageWeights && !mesh->colors.empty())
-            {
-                uint32_t argb = 0xffffffffu;
-                Copy(&argb, vAddr + source.colorOffset, sizeof(argb));
-                // D3DCOLOR is AARRGGBB; the helper consumes bytes in RGBA order.
-                mesh->colors[i] = source.rgbaColor ? argb : (argb & 0xff00ff00u) | ((argb & 0xffu) << 16) | ((argb >> 16) & 0xffu);
-            }
-            if (source.uvType == 1)
-            {
-                float uv[2]{};
-                if (Copy(uv, vAddr + source.uvOffset, sizeof(uv)))
-                    mesh->uvs[i] = PackHalf2(uv[0], uv[1]);
-            }
-            else if (source.uvType == 2)
-            {
-                uint32_t half2 = 0;
-                if (Copy(&half2, vAddr + source.uvOffset, sizeof(half2)))
-                    mesh->uvs[i] = half2;
-            }
-            if (source.hasSkinning)
-            {
-                uint8_t bw[4]{255}, bi[4]{};
-                if ((source.weightOffset == UINT16_MAX || Copy(bw, vAddr + source.weightOffset, 4)) && Copy(bi, vAddr + source.indexOffset, 4))
+                else if (source.uvType == 2)
                 {
-                    if (source.vehicleLamp)
+                    uint32_t half2 = 0;
+                    if (Copy(&half2, vAddr + source.uvOffset, sizeof(half2)))
+                        mesh->uvs[i] = half2;
+                }
+                if (source.hasSkinning)
+                {
+                    uint8_t bw[4]{ 255 }, bi[4]{};
+                    if ((source.weightOffset == UINT16_MAX || Copy(bw, vAddr + source.weightOffset, 4)) && Copy(bi, vAddr + source.indexOffset, 4))
                     {
-                        // Lens VS2/4/8 use BLENDINDICES.x alone. D3DCOLOR
-                        // exposes red (byte 2) as X, unlike normalized UBYTE4.
-                        if (source.packedIndices) bi[0] = bi[2];
-                        bw[0] = 255;
-                        bw[1] = bw[2] = bw[3] = 0;
-                    }
-                    if (source.damageWeights)
-                    {
-                        // Retain the two strongest local influences before skeleton remapping.
-                        int a = 0, b = 1;
-                        if (bw[b] > bw[a]) std::swap(a,b);
-                        for (int j = 2; j < 4; ++j)
-                            if (bw[j] > bw[a]) { b = a; a = j; }
-                            else if (bw[j] > bw[b]) b = j;
-                        mesh->colors[i] = bi[a] | (uint32_t(bi[b]) << 8) | (uint32_t(bw[a]) << 16) | (uint32_t(bw[b]) << 24);
-                    }
-                    auto& sv = mesh->skin[i];
-                    for (int j = 0; j < 4; ++j)
-                    {
-                        sv.weights[j] = bw[j];
-                        const uint16_t mapped = (!boneMap.empty() && bi[j] < boneMap.size()) ? boneMap[bi[j]] : bi[j];
-                        sv.bones[j] = static_cast<uint8_t>(mapped < 255 ? mapped : 0);
-                        if (bw[j] && sv.bones[j] < mesh->influences.size())
-                            mesh->influences[sv.bones[j]] = true;
+                        if (source.vehicleLamp)
+                        {
+                            if (source.packedIndices) bi[0] = bi[2];
+                            bw[0] = 255;
+                            bw[1] = bw[2] = bw[3] = 0;
+                        }
+                        if (source.damageWeights)
+                        {
+                            int a = 0, b = 1;
+                            if (bw[b] > bw[a]) std::swap(a, b);
+                            for (int j = 2; j < 4; ++j)
+                                if (bw[j] > bw[a]) { b = a; a = j; }
+                                else if (bw[j] > bw[b]) b = j;
+                            mesh->colors[i] = bi[a] | (uint32_t(bi[b]) << 8) | (uint32_t(bw[a]) << 16) | (uint32_t(bw[b]) << 24);
+                        }
+                        auto& sv = mesh->skin[i];
+                        for (int j = 0; j < 4; ++j)
+                        {
+                            sv.weights[j] = bw[j];
+                            const uint16_t mapped = (!boneMap.empty() && bi[j] < boneMap.size()) ? boneMap[bi[j]] : bi[j];
+                            sv.bones[j] = static_cast<uint8_t>(mapped < 255 ? mapped : 0);
+                            if (bw[j] && sv.bones[j] < localInf.size())
+                                localInf[sv.bones[j]] = true;
+                        }
                     }
                 }
             }
-        }
+            if (source.hasSkinning && localInf.any())
+            {
+                std::lock_guard lock(infMutex);
+                mesh->influences |= localInf;
+            }
+        };
+        if (mesh->positions.size() >= 512)
+            meshPool.ParallelFor(mesh->positions.size(), processVertexRange);
+        else
+            processVertexRange(0, mesh->positions.size());
+        if (vertexFailed.load(std::memory_order_relaxed))
+            return {};
+        if (normalsFailed.load(std::memory_order_relaxed))
+            mesh->normals.clear();
         if (source.groundOnly)
         {
             const auto vertex = [&](uint32_t index)
@@ -6747,6 +6873,32 @@ namespace
         link.nextTextureRetry = 0;
         TextureDecodeBudget decodeBudget;
         decodeBudget.reuse = !(shared.Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::TextureLookups);
+        // Detect teleports (> 25 m jump) or scene resets and activate a 14-frame burst upload window.
+        {
+            const float* eye = shared.Frame.EyePosition;
+            bool teleported = sceneChanged;
+            if (link.hasLastEyePos)
+            {
+                const float dx = eye[0] - link.lastEyePos[0];
+                const float dy = eye[1] - link.lastEyePos[1];
+                const float dz = eye[2] - link.lastEyePos[2];
+                if (dx * dx + dy * dy + dz * dz > 25.0f * 25.0f)
+                    teleported = true;
+            }
+            std::copy_n(eye, 3, link.lastEyePos);
+            link.hasLastEyePos = true;
+            if (teleported)
+            {
+                link.burstFrames = 14;
+                link.newMeshLimit = Protocol::MaxNewMeshes;
+            }
+            if (link.burstFrames > 0)
+            {
+                --link.burstFrames;
+                decodeBudget.regular = 56;
+                decodeBudget.close = 28;
+            }
+        }
         // Motion packets retain the last full membership. Within this build
         // the next generation marks only meshes that passed every budget.
         const auto nextGeneration = link.fullGeneration + 1;

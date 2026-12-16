@@ -67,11 +67,23 @@ namespace DxrScene
 
         ~Scene()
         {
+            if (copyEvent)
+            {
+                if (copyFence && copyFenceValue && copyFence->GetCompletedValue() < copyFenceValue &&
+                    SUCCEEDED(copyFence->SetEventOnCompletion(copyFenceValue, copyEvent)))
+                    WaitForSingleObject(copyEvent, 2000);
+                CloseHandle(copyEvent);
+            }
             if (event)
             {
                 if (fenceValue && fence->GetCompletedValue() < fenceValue && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)))
                     WaitForSingleObject(event, 2000);
                 CloseHandle(event);
+            }
+            if (texUploadRing && texUploadRingMapped)
+            {
+                texUploadRing->Unmap(0, nullptr);
+                texUploadRingMapped = nullptr;
             }
         }
 
@@ -781,7 +793,7 @@ namespace DxrScene
                         if (end <= range.offset + range.size)
                         {
                             if (FAILED(device->CreatePlacedResource(slab.heap.Get(), aligned, &desc,
-                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out))))
+                                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out))))
                                 return false;
                             const uint64_t origEnd = range.offset + range.size;
                             if (aligned > range.offset && end < origEnd)
@@ -808,7 +820,7 @@ namespace DxrScene
                     const uint64_t aligned = (slab.cursor + align - 1) & ~(align - 1);
                     if (aligned + info.SizeInBytes > slab.size) return false;
                     if (FAILED(device->CreatePlacedResource(slab.heap.Get(), aligned, &desc,
-                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out))))
+                        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out))))
                         return false;
                     slab.cursor = aligned + info.SizeInBytes;
                     ++slab.liveCount;
@@ -867,7 +879,70 @@ namespace DxrScene
             }
             D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
             return SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out)));
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
+        }
+
+        // Persistent 32 MiB (2 x 16 MiB) texture upload ring + dedicated DMA Copy Queue.
+        static constexpr uint64_t TexRingHalfBytes = 16ull * 1024 * 1024;
+        ComPtr<ID3D12Resource> texUploadRing;
+        uint8_t* texUploadRingMapped = nullptr;
+        ComPtr<ID3D12CommandQueue> copyQueue;
+        ComPtr<ID3D12CommandAllocator> copyAllocators[2];
+        ComPtr<ID3D12GraphicsCommandList> copyList;
+        ComPtr<ID3D12Fence> copyFence;
+        HANDLE copyEvent = nullptr;
+        uint64_t copyFenceValue = 0;
+        uint64_t copyDone[2]{};
+        uint64_t pendingCopyWait = 0;
+        bool asyncCopyInit = false;
+
+        void EnsureTextureUploadInfra()
+        {
+            if (asyncCopyInit) return;
+            asyncCopyInit = true;
+            // Persistent 32 MiB upload ring buffer (eliminates per-texture CreateCommittedResource/Map/Unmap).
+            try
+            {
+                auto ring = Buffer(TexRingHalfBytes * 2ull, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                D3D12_RANGE noRead{ 0, 0 };
+                void* p = nullptr;
+                if (SUCCEEDED(ring->Map(0, &noRead, &p)) && p)
+                {
+                    texUploadRing = std::move(ring);
+                    texUploadRingMapped = static_cast<uint8_t*>(p);
+                }
+            }
+            catch (...) {}
+
+            // Dedicated DMA Copy Queue for overlapping texture uploads with graphics/DXR work.
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+            if (SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&copyQueue))) &&
+                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&copyAllocators[0]))) &&
+                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&copyAllocators[1]))) &&
+                SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, copyAllocators[0].Get(), nullptr, IID_PPV_ARGS(&copyList))) &&
+                SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copyFence))))
+            {
+                copyList->Close();
+                copyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            }
+            else
+            {
+                copyQueue.Reset();
+                copyAllocators[0].Reset();
+                copyAllocators[1].Reset();
+                copyList.Reset();
+                copyFence.Reset();
+            }
+        }
+
+        void WaitForCopyFence(uint64_t target)
+        {
+            if (!copyFence || !target || copyFence->GetCompletedValue() >= target) return;
+            if (copyEvent && SUCCEEDED(copyFence->SetEventOnCompletion(target, copyEvent)))
+                WaitForSingleObject(copyEvent, INFINITE);
+            else
+                while (copyFence->GetCompletedValue() < target) SwitchToThread();
         }
 
         void RetireBindlessTexture(uint32_t bindlessIdx)
@@ -1240,6 +1315,20 @@ namespace DxrScene
             const D3D12_RANGE noRead{0,0};
             Check(upload->Map(0, &noRead, &mapped), "could not map surface atlas");
             std::memcpy(mapped, pixels.data(), SurfaceAtlas::Bytes);
+            if (useCopyQueue)
+            {
+                copyList->Close();
+                if (asyncCopyCount > 0)
+                {
+                    ID3D12CommandList* cLists[] = { copyList.Get() };
+                    copyQueue->ExecuteCommandLists(1, cLists);
+                    if (SUCCEEDED(copyQueue->Signal(copyFence.Get(), ++copyFenceValue)))
+                    {
+                        copyDone[ringSlot] = copyFenceValue;
+                        pendingCopyWait = copyFenceValue;
+                    }
+                }
+            }
             upload->Unmap(0, nullptr);
             Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             list->CopyBufferRegion(texturePool.Get(), AtlasOffset, upload.Get(), 0, SurfaceAtlas::Bytes);
@@ -1252,6 +1341,44 @@ namespace DxrScene
         {
             if (shared->TextureBytes == 0 || shared->TextureBytes > Protocol::TextureCapacity)
                 return;
+
+            EnsureTextureUploadInfra();
+            const uint32_t ringSlot = packetIndex & 1u;
+            uint64_t ringCursor = 0;
+            bool useCopyQueue = false;
+            if (copyQueue && copyList && copyAllocators[ringSlot])
+            {
+                WaitForCopyFence(copyDone[ringSlot]);
+                if (SUCCEEDED(copyAllocators[ringSlot]->Reset()) &&
+                    SUCCEEDED(copyList->Reset(copyAllocators[ringSlot].Get(), nullptr)))
+                    useCopyQueue = true;
+            }
+            ID3D12GraphicsCommandList* texCopyList = useCopyQueue ? copyList.Get() : list.Get();
+            uint32_t asyncCopyCount = 0;
+            auto allocTexUpload = [&](uint64_t bytes, ID3D12Resource*& outBuf, uint64_t& outOffset,
+                uint8_t*& outPtr, ComPtr<ID3D12Resource>& fallbackOwner) -> bool
+            {
+                if (texUploadRing && texUploadRingMapped)
+                {
+                    const uint64_t aligned = (ringCursor + 511ull) & ~511ull;
+                    if (aligned + bytes <= TexRingHalfBytes)
+                    {
+                        outBuf = texUploadRing.Get();
+                        outOffset = uint64_t(ringSlot) * TexRingHalfBytes + aligned;
+                        outPtr = texUploadRingMapped + outOffset;
+                        ringCursor = aligned + bytes;
+                        return true;
+                    }
+                }
+                fallbackOwner = Buffer(bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                const D3D12_RANGE noR{ 0, 0 };
+                void* p = nullptr;
+                if (FAILED(fallbackOwner->Map(0, &noR, &p)) || !p) return false;
+                outBuf = fallbackOwner.Get();
+                outOffset = 0;
+                outPtr = static_cast<uint8_t*>(p);
+                return true;
+            };
 
             // One 8x8, two-bit opacity map per slot. Each cell covers the full
             // bilinear footprint, including wrap, so mixed cells always fall back.
@@ -1310,9 +1437,11 @@ namespace DxrScene
                         UINT64 rowSizes[12]{};
                         UINT64 totalBytes = 0;
                         device->GetCopyableFootprints(&texDesc, 0, mipCount, 0, footprints, numRows, rowSizes, &totalBytes);
-                        auto texUpload = Buffer(totalBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                        void* texMapped = nullptr;
-                        if (SUCCEEDED(texUpload->Map(0, &noRead, &texMapped)))
+                        ID3D12Resource* texUploadRes = nullptr;
+                        uint64_t texUploadOff = 0;
+                        uint8_t* texMapped = nullptr;
+                        ComPtr<ID3D12Resource> fallbackUpload;
+                        if (allocTexUpload(totalBytes, texUploadRes, texUploadOff, texMapped, fallbackUpload))
                         {
                             const uint8_t* srcPtr = shared->TextureData + pixelsOffset;
                             uint32_t mw = record.Width, mh = record.Height;
@@ -1320,24 +1449,27 @@ namespace DxrScene
                             {
                                 const uint32_t srcPitch = ((mw + 3u) / 4u) * blockBytes;
                                 const uint32_t rows = (mh + 3u) / 4u;
-                                uint8_t* dstMip = static_cast<uint8_t*>(texMapped) + footprints[m].Offset;
+                                uint8_t* dstMip = texMapped + footprints[m].Offset;
                                 for (uint32_t r = 0; r < rows; ++r)
                                     std::memcpy(dstMip + size_t(r) * footprints[m].Footprint.RowPitch, srcPtr + size_t(r) * srcPitch, srcPitch);
                                 srcPtr += size_t(rows) * srcPitch;
                                 mw = mw > 1u ? (mw >> 1u) : 1u;
                                 mh = mh > 1u ? (mh >> 1u) : 1u;
                             }
-                            texUpload->Unmap(0, nullptr);
+                            if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
                             for (UINT m = 0; m < mipCount; ++m)
                             {
                                 D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
                                 dstLoc.SubresourceIndex = m;
-                                D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+                                D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
                                 srcLoc.PlacedFootprint = footprints[m];
-                                list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                                srcLoc.PlacedFootprint.Offset += texUploadOff;
+                                texCopyList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
                             }
-                            Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                            staging.push_back(std::move(texUpload));
+                            if (useCopyQueue) ++asyncCopyCount;
+                            Transition(tex.Get(), useCopyQueue ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
                             RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
                             bindlessSlabIndex[bindlessIdx] = newSlab;
@@ -1466,24 +1598,29 @@ namespace DxrScene
                         UINT numRows = 0;
                         UINT64 rowSize = 0, totalBytes = 0;
                         device->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
-                        auto texUpload = Buffer(totalBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                        void* texMapped = nullptr;
-                        if (SUCCEEDED(texUpload->Map(0, &noRead, &texMapped)))
+                        ID3D12Resource* texUploadRes = nullptr;
+                        uint64_t texUploadOff = 0;
+                        uint8_t* texMapped = nullptr;
+                        ComPtr<ID3D12Resource> fallbackUpload;
+                        if (allocTexUpload(totalBytes, texUploadRes, texUploadOff, texMapped, fallbackUpload))
                         {
                             const auto* pixels = shared->TextureData + pixelsOffset;
                             const uint32_t srcPitch = record.Width * 4u;
-                            auto* dstMip = static_cast<uint8_t*>(texMapped) + footprint.Offset;
+                            auto* dstMip = texMapped + footprint.Offset;
                             for (uint32_t r = 0; r < record.Height; ++r)
                                 std::memcpy(dstMip + size_t(r) * footprint.Footprint.RowPitch, pixels + size_t(r) * srcPitch, srcPitch);
-                            texUpload->Unmap(0, nullptr);
+                            if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
 
                             D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
                             dstLoc.SubresourceIndex = 0;
-                            D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+                            D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
                             srcLoc.PlacedFootprint = footprint;
-                            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-                            Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                            staging.push_back(std::move(texUpload));
+                            srcLoc.PlacedFootprint.Offset += texUploadOff;
+                            texCopyList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                            if (useCopyQueue) ++asyncCopyCount;
+                            Transition(tex.Get(), useCopyQueue ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
                             RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
                             bindlessSlabIndex[bindlessIdx] = newSlab;
@@ -1531,6 +1668,20 @@ namespace DxrScene
                     }
                 }
                 offset = pixelsOffset + pixelBytes;
+            }
+            if (useCopyQueue)
+            {
+                copyList->Close();
+                if (asyncCopyCount > 0)
+                {
+                    ID3D12CommandList* cLists[] = { copyList.Get() };
+                    copyQueue->ExecuteCommandLists(1, cLists);
+                    if (SUCCEEDED(copyQueue->Signal(copyFence.Get(), ++copyFenceValue)))
+                    {
+                        copyDone[ringSlot] = copyFenceValue;
+                        pendingCopyWait = copyFenceValue;
+                    }
+                }
             }
             upload->Unmap(0, nullptr);
             if (transitioned)
@@ -1851,6 +2002,20 @@ namespace DxrScene
                 std::memcpy(dst + paletteOffset, palette, mesh.Reserved * 48);
             }
             else std::memcpy(dst, data, vertexBytes + indexBytes);
+            if (useCopyQueue)
+            {
+                copyList->Close();
+                if (asyncCopyCount > 0)
+                {
+                    ID3D12CommandList* cLists[] = { copyList.Get() };
+                    copyQueue->ExecuteCommandLists(1, cLists);
+                    if (SUCCEEDED(copyQueue->Signal(copyFence.Get(), ++copyFenceValue)))
+                    {
+                        copyDone[ringSlot] = copyFenceValue;
+                        pendingCopyWait = copyFenceValue;
+                    }
+                }
+            }
             upload->Unmap(0, nullptr);
             ComPtr<ID3D12Resource> persistentVb, persistentIb;
             auto vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -2234,6 +2399,8 @@ namespace DxrScene
             // The previous Evaluate may still be tracing the old scene after its build fence.
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
             WaitForSceneFence(fenceValue);
+            WaitForCopyFence(copyFenceValue);
+            pendingCopyWait = 0;
             for (auto& p : spare) p = {};
             singlePacket = false;
             packetIndex = nextPacket = 0;
@@ -2254,7 +2421,19 @@ namespace DxrScene
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
                 bottoms.size(), residentBytes / 1048576.0, residentTextures);
             bottoms.clear();
+            opacitySlots.clear();
             staging.clear();
+            for (uint32_t bi = 0; bi < Protocol::MaxBindlessTextures; ++bi)
+            {
+                bindlessTextures[bi].Reset();
+                bindlessFormats[bi] = DXGI_FORMAT_UNKNOWN;
+                bindlessSlabIndex[bi] = UINT32_MAX;
+                bindlessSlabOffset[bi] = 0;
+                bindlessSlabSize[bi] = 0;
+                ++bindlessSlotVersions[bi];
+            }
+            textureSlabs.clear();
+            ++bindlessVersion;
             residentBytes = residentStorefrontBytes = 0;
             placedInstances = placedStorefronts = placedEmissive = 0;
             textureSizes.fill(0);
@@ -3062,6 +3241,11 @@ namespace DxrScene
             Check(list->Close(), "could not close scene build");
             if ((placed && dirty) || dirtyBytes || billboardsDirty || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
+                if (pendingCopyWait && copyFence)
+                {
+                    queue->Wait(copyFence.Get(), pendingCopyWait);
+                    pendingCopyWait = 0;
+                }
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
