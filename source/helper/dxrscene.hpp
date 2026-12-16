@@ -1072,7 +1072,8 @@ namespace DxrScene
                 if (payloadBytes > shared->TextureBytes - pixelsOffset)
                     break;
                 const uint32_t bindlessIdx = tier == Protocol::TextureTier::Close ? tierIndex :
-                    tier == Protocol::TextureTier::Detailed ? (256u + tierIndex) : UINT32_MAX;
+                    tier == Protocol::TextureTier::Detailed ? (256u + tierIndex) :
+                    tier == Protocol::TextureTier::Standard ? (1088u + tierIndex) : UINT32_MAX;
                 if (bcFormat && bindlessIdx < Protocol::MaxBindlessTextures)
                 {
                     const DXGI_FORMAT dxgiFmt = bcFormat == Protocol::TextureFlags::Bc1 ? DXGI_FORMAT_BC1_UNORM :
