@@ -547,15 +547,18 @@ namespace DxrScene
         {
             ComPtr<ID3D12Resource> resource;
             uint64_t readyFence = 0;
+            ID3D12Fence* directFence = nullptr;
+            uint64_t directReadyFence = 0;
         };
         std::vector<RetiredResource> retired;
 
         void RetireResource(ComPtr<ID3D12Resource> res)
         {
             if (!res) return;
-            // Hold retired BLAS/textures for 4 scene fences so neither direct.queue
-            // nor async compute.queue (asyncFog) can ever fault on a freed VA.
-            retired.push_back({ std::move(res), fenceValue + 4ull });
+            // Hold retired resources until BOTH 16 scene builds AND 4 direct-queue frames
+            // have completed so neither direct.queue nor async compute can fault on a freed VA.
+            retired.push_back({ std::move(res), fenceValue + 16ull,
+                pendingWaitFence, pendingWaitValue ? pendingWaitValue + 4ull : 0ull });
         }
 
         void ReclaimRetired()
@@ -566,7 +569,15 @@ namespace DxrScene
             size_t write = 0;
             for (size_t i = 0; i < retired.size(); ++i)
             {
-                if (done < retired[i].readyFence)
+                const auto& r = retired[i];
+                bool ready = done >= r.readyFence;
+                if (ready && r.directFence && r.directReadyFence)
+                {
+                    const uint64_t directDone = r.directFence->GetCompletedValue();
+                    if (directDone == UINT64_MAX || directDone < r.directReadyFence)
+                        ready = false;
+                }
+                if (!ready)
                 {
                     if (write != i) retired[write] = std::move(retired[i]);
                     ++write;
@@ -2246,7 +2257,7 @@ namespace DxrScene
                 {
                     if (normalBuffer)
                         RetireResource(std::move(normalBuffer));
-                    normalCapacityBytes = ((std::max)(required, normalCapacityBytes + normalCapacityBytes / 2) + 65535) & ~uint64_t(65535);
+                    normalCapacityBytes = ((std::max)(required, (std::max)(normalCapacityBytes + normalCapacityBytes / 2, uint64_t(96ull << 20))) + 65535) & ~uint64_t(65535);
                     normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
                     if (normalBuffer) normalBuffer->SetName(L"DxrNormalBuffer");
                 }
