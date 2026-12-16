@@ -2020,7 +2020,7 @@ namespace DxrScene
             {
                 if (bottomScratch)
                     staging.push_back(std::move(bottomScratch));
-                bottomScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, scratchCapacity * 2),
+                bottomScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, (std::max)(scratchCapacity * 2, uint64_t(8ull << 20))),
                     false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
@@ -2658,14 +2658,14 @@ namespace DxrScene
                 {
                     if (dynamicUpload)
                         staging.push_back(std::move(dynamicUpload));
-                    dynamicUploadCapacity = ((std::max)(totalDynUploadBytes, dynamicUploadCapacity * 2) + 65535) & ~uint64_t(65535);
+                    dynamicUploadCapacity = ((std::max)(totalDynUploadBytes, (std::max)(dynamicUploadCapacity * 2, uint64_t(4ull << 20))) + 65535) & ~uint64_t(65535);
                     dynamicUpload = Buffer(dynamicUploadCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
                 }
                 if (!dynamicScratch || totalDynScratchBytes > dynamicScratchCapacity)
                 {
                     if (dynamicScratch)
                         staging.push_back(std::move(dynamicScratch));
-                    dynamicScratchCapacity = ((std::max)(totalDynScratchBytes, dynamicScratchCapacity * 2) + 65535) & ~uint64_t(65535);
+                    dynamicScratchCapacity = ((std::max)(totalDynScratchBytes, (std::max)(dynamicScratchCapacity * 2, uint64_t(4ull << 20))) + 65535) & ~uint64_t(65535);
                     dynamicScratch = Buffer(dynamicScratchCapacity, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
                 const D3D12_RANGE noRead{ 0, 0 };
