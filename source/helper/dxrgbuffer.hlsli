@@ -773,6 +773,11 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
             }
         }
     }
+    if (dir.z < 0.0)
+    {
+        float3 ground = ambientColor * ambientScale * 0.28 + float3(0.025, 0.03, 0.035);
+        sky = lerp(sky, ground, smoothstep(0.0, -0.10, dir.z));
+    }
     return max(sky, 0.0);
 }
 

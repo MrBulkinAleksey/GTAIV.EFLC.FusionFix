@@ -686,21 +686,74 @@ namespace DxrScene
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
         struct TextureSlab
         {
+            struct FreeRange
+            {
+                uint64_t offset = 0;
+                uint64_t size = 0;
+            };
+            struct PendingFree
+            {
+                uint64_t offset = 0;
+                uint64_t size = 0;
+                uint32_t readyTick = 0;
+            };
             ComPtr<ID3D12Heap> heap;
             uint64_t size = 0;
             uint64_t cursor = 0;
             uint32_t liveCount = 0;
             uint64_t retiredAt = 0;
+            std::vector<FreeRange> freeList;
+            std::vector<PendingFree> pendingFrees;
+
+            void ReclaimPending(uint32_t nowTick)
+            {
+                bool added = false;
+                for (size_t i = 0; i < pendingFrees.size(); )
+                {
+                    if (nowTick >= pendingFrees[i].readyTick)
+                    {
+                        freeList.push_back({ pendingFrees[i].offset, pendingFrees[i].size });
+                        pendingFrees[i] = pendingFrees.back();
+                        pendingFrees.pop_back();
+                        added = true;
+                    }
+                    else
+                        ++i;
+                }
+                if (added && freeList.size() > 1)
+                {
+                    std::sort(freeList.begin(), freeList.end(),
+                        [](const FreeRange& a, const FreeRange& b) { return a.offset < b.offset; });
+                    size_t dst = 0;
+                    for (size_t i = 1; i < freeList.size(); ++i)
+                    {
+                        if (freeList[dst].offset + freeList[dst].size >= freeList[i].offset)
+                            freeList[dst].size = (std::max)(freeList[dst].size,
+                                (freeList[i].offset + freeList[i].size) - freeList[dst].offset);
+                        else
+                            freeList[++dst] = freeList[i];
+                    }
+                    freeList.resize(dst + 1);
+                }
+                if (liveCount == 0 && pendingFrees.empty() && cursor > 0 && nowTick >= retiredAt + 4)
+                {
+                    cursor = 0;
+                    freeList.clear();
+                }
+            }
         };
         std::vector<TextureSlab> textureSlabs;
         ComPtr<ID3D12Resource> bindlessTextures[Protocol::MaxBindlessTextures];
         DXGI_FORMAT bindlessFormats[Protocol::MaxBindlessTextures]{};
         uint32_t bindlessSlotVersions[Protocol::MaxBindlessTextures]{};
         uint32_t bindlessSlabIndex[Protocol::MaxBindlessTextures]{};
+        uint64_t bindlessSlabOffset[Protocol::MaxBindlessTextures]{};
+        uint64_t bindlessSlabSize[Protocol::MaxBindlessTextures]{};
         bool bindlessSlabInit = false;
         uint32_t bindlessVersion = 0;
 
-        bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out, uint32_t& outSlab)
+        bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out,
+            uint32_t& outSlab, uint64_t& outOffset, uint64_t& outSize)
         {
             if (!bindlessSlabInit)
             {
@@ -708,6 +761,8 @@ namespace DxrScene
                 bindlessSlabInit = true;
             }
             outSlab = UINT32_MAX;
+            outOffset = 0;
+            outSize = 0;
             const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
             if (info.SizeInBytes > 0 && info.SizeInBytes <= 16ull * 1024 * 1024)
             {
@@ -715,8 +770,41 @@ namespace DxrScene
                 auto tryAlloc = [&](uint32_t si) -> bool
                 {
                     auto& slab = textureSlabs[si];
-                    if (slab.liveCount == 0 && slab.cursor > 0 && buildTick >= slab.retiredAt + 4)
-                        slab.cursor = 0;
+                    if (!slab.heap) return false;
+                    slab.ReclaimPending(buildTick);
+                    // First-fit reuse of freed sub-ranges prevents slab fragmentation leaks on teleportation.
+                    for (size_t fi = 0; fi < slab.freeList.size(); ++fi)
+                    {
+                        const auto range = slab.freeList[fi];
+                        const uint64_t aligned = (range.offset + align - 1) & ~(align - 1);
+                        const uint64_t end = aligned + info.SizeInBytes;
+                        if (end <= range.offset + range.size)
+                        {
+                            if (FAILED(device->CreatePlacedResource(slab.heap.Get(), aligned, &desc,
+                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out))))
+                                return false;
+                            const uint64_t origEnd = range.offset + range.size;
+                            if (aligned > range.offset && end < origEnd)
+                            {
+                                slab.freeList[fi] = { range.offset, aligned - range.offset };
+                                slab.freeList.push_back({ end, origEnd - end });
+                            }
+                            else if (aligned > range.offset)
+                                slab.freeList[fi] = { range.offset, aligned - range.offset };
+                            else if (end < origEnd)
+                                slab.freeList[fi] = { end, origEnd - end };
+                            else
+                            {
+                                slab.freeList[fi] = slab.freeList.back();
+                                slab.freeList.pop_back();
+                            }
+                            ++slab.liveCount;
+                            outSlab = si;
+                            outOffset = aligned;
+                            outSize = info.SizeInBytes;
+                            return true;
+                        }
+                    }
                     const uint64_t aligned = (slab.cursor + align - 1) & ~(align - 1);
                     if (aligned + info.SizeInBytes > slab.size) return false;
                     if (FAILED(device->CreatePlacedResource(slab.heap.Get(), aligned, &desc,
@@ -725,10 +813,29 @@ namespace DxrScene
                     slab.cursor = aligned + info.SizeInBytes;
                     ++slab.liveCount;
                     outSlab = si;
+                    outOffset = aligned;
+                    outSize = info.SizeInBytes;
                     return true;
                 };
                 for (uint32_t si = 0; si < static_cast<uint32_t>(textureSlabs.size()); ++si)
                     if (tryAlloc(si)) return true;
+                // Trim excess completely empty slabs if any accumulated before creating a new heap.
+                uint32_t emptySlabs = 0;
+                for (auto& slab : textureSlabs)
+                {
+                    if (!slab.heap) continue;
+                    slab.ReclaimPending(buildTick);
+                    if (slab.liveCount == 0 && slab.pendingFrees.empty() && buildTick >= slab.retiredAt + 4)
+                    {
+                        if (++emptySlabs > 2)
+                        {
+                            slab.heap.Reset();
+                            slab.size = 0;
+                            slab.cursor = 0;
+                            slab.freeList.clear();
+                        }
+                    }
+                }
                 D3D12_HEAP_DESC hd{};
                 hd.SizeInBytes = 32ull * 1024 * 1024;
                 hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -737,8 +844,24 @@ namespace DxrScene
                 ComPtr<ID3D12Heap> heap;
                 if (SUCCEEDED(device->CreateHeap(&hd, IID_PPV_ARGS(&heap))))
                 {
-                    const uint32_t si = static_cast<uint32_t>(textureSlabs.size());
-                    textureSlabs.push_back({ std::move(heap), hd.SizeInBytes, 0, 0, 0 });
+                    uint32_t si = UINT32_MAX;
+                    for (uint32_t i = 0; i < static_cast<uint32_t>(textureSlabs.size()); ++i)
+                    {
+                        if (!textureSlabs[i].heap) { si = i; break; }
+                    }
+                    if (si == UINT32_MAX)
+                    {
+                        si = static_cast<uint32_t>(textureSlabs.size());
+                        textureSlabs.emplace_back();
+                    }
+                    auto& slab = textureSlabs[si];
+                    slab.heap = std::move(heap);
+                    slab.size = hd.SizeInBytes;
+                    slab.cursor = 0;
+                    slab.liveCount = 0;
+                    slab.retiredAt = 0;
+                    slab.freeList.clear();
+                    slab.pendingFrees.clear();
                     if (tryAlloc(si)) return true;
                 }
             }
@@ -754,11 +877,19 @@ namespace DxrScene
             const uint32_t oldSlab = bindlessSlabInit ? bindlessSlabIndex[bindlessIdx] : UINT32_MAX;
             if (oldSlab < textureSlabs.size() && textureSlabs[oldSlab].liveCount > 0)
             {
-                --textureSlabs[oldSlab].liveCount;
-                if (textureSlabs[oldSlab].liveCount == 0)
-                    textureSlabs[oldSlab].retiredAt = buildTick;
+                auto& slab = textureSlabs[oldSlab];
+                if (bindlessSlabSize[bindlessIdx] > 0)
+                    slab.pendingFrees.push_back({ bindlessSlabOffset[bindlessIdx], bindlessSlabSize[bindlessIdx], buildTick + 4u });
+                --slab.liveCount;
+                if (slab.liveCount == 0)
+                    slab.retiredAt = buildTick;
             }
-            if (bindlessSlabInit) bindlessSlabIndex[bindlessIdx] = UINT32_MAX;
+            if (bindlessSlabInit)
+            {
+                bindlessSlabIndex[bindlessIdx] = UINT32_MAX;
+                bindlessSlabOffset[bindlessIdx] = 0;
+                bindlessSlabSize[bindlessIdx] = 0;
+            }
         }
         uint32_t billboardCount = 0;
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
@@ -1171,7 +1302,8 @@ namespace DxrScene
 
                     ComPtr<ID3D12Resource> tex;
                     uint32_t newSlab = UINT32_MAX;
-                    if (CreateBindlessTexture(texDesc, tex, newSlab))
+                    uint64_t newOffset = 0, newSize = 0;
+                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize))
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[12]{};
                         UINT numRows[12]{};
@@ -1209,6 +1341,8 @@ namespace DxrScene
                             RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
                             bindlessSlabIndex[bindlessIdx] = newSlab;
+                            bindlessSlabOffset[bindlessIdx] = newOffset;
+                            bindlessSlabSize[bindlessIdx] = newSize;
                             bindlessFormats[bindlessIdx] = dxgiFmt;
                             ++bindlessSlotVersions[bindlessIdx];
                             ++bindlessVersion;
@@ -1325,7 +1459,8 @@ namespace DxrScene
 
                     ComPtr<ID3D12Resource> tex;
                     uint32_t newSlab = UINT32_MAX;
-                    if (CreateBindlessTexture(texDesc, tex, newSlab))
+                    uint64_t newOffset = 0, newSize = 0;
+                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize))
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
                         UINT numRows = 0;
@@ -1352,6 +1487,8 @@ namespace DxrScene
                             RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
                             bindlessSlabIndex[bindlessIdx] = newSlab;
+                            bindlessSlabOffset[bindlessIdx] = newOffset;
+                            bindlessSlabSize[bindlessIdx] = newSize;
                             bindlessFormats[bindlessIdx] = DXGI_FORMAT_R8G8B8A8_UNORM;
                             ++bindlessSlotVersions[bindlessIdx];
                             ++bindlessVersion;
