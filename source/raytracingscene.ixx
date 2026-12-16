@@ -3689,21 +3689,22 @@ namespace
                     }
             }
             // Collapse shattered vehicle window bones to zero-area triangles so broken glass disappears in DXR.
+            // IS_VEH_WINDOW_INTACT (0xBCCED0) maps only 4 indices (0..3 -> slots 30..33) with no bounds check;
+            // passing >= 4 reads .rdata floats as component IDs and crashes in Matrix34::Copy (0x432AF4).
             if (auto* vehPool = CVehicle::GetCheckedVehiclePool())
             {
                 const Vehicle handle = vehPool->GetIndex(reinterpret_cast<void*>(entity));
                 if (handle)
                 {
-                    static std::unordered_map<uint64_t, std::array<int16_t, 8>> windowBoneCache;
+                    static std::unordered_map<uint64_t, std::array<int16_t, 4>> windowBoneCache;
                     if (windowBoneCache.size() > 512) windowBoneCache.clear();
                     const uint64_t skelKey = uint64_t(skelData) ^ (uint64_t(boneCount) << 48);
                     auto [it, inserted] = windowBoneCache.try_emplace(skelKey);
                     if (inserted)
                     {
                         it->second.fill(-1);
-                        static constexpr const char* kWinNames[8] = {
-                            "window_lf", "window_rf", "window_lr", "window_rr",
-                            "window_lm", "window_rm", "windscreen", "windscreen_r"
+                        static constexpr const char* kWinNames[4] = {
+                            "window_lf", "window_rf", "window_lr", "window_rr"
                         };
                         for (uint32_t b = 0; b < boneCount; ++b)
                         {
@@ -3711,13 +3712,13 @@ namespace
                             if (!namePtr) continue;
                             char bname[24]{};
                             if (!Copy(bname, namePtr, sizeof(bname) - 1)) continue;
-                            for (int w = 0; w < 8; ++w)
+                            for (int w = 0; w < 4; ++w)
                                 if (std::strcmp(bname, kWinNames[w]) == 0)
                                     it->second[w] = static_cast<int16_t>(b);
                         }
                     }
                     const auto& winBones = it->second;
-                    for (uint32_t w = 0; w < 8; ++w)
+                    for (uint32_t w = 0; w < 4; ++w)
                     {
                         const int16_t wb = winBones[w];
                         if (wb >= 0 && uint32_t(wb) < boneCount && !Natives::IsVehWindowIntact(handle, w))
