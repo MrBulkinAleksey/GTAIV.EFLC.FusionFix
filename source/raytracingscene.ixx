@@ -6930,9 +6930,11 @@ namespace
                     link.auditSerial, shared.BuiltInstances, link.auditSubmitted);
                 link.auditSubmitted = 0;
             }
-            // Increase the limit only after the helper has processed geometry. Empty startup packets keep the small first batch.
+            // Cap per-frame BLAS uploads at 48 meshes so initial scene streaming and teleports
+            // stay well below the 2-second Windows GPU TDR limit while keeping protocol v42 unchanged.
+            constexpr uint32_t RuntimeMaxNewMeshes = 48u;
             if (shared.MeshResultCount != 0)
-                link.newMeshLimit = (std::min)(link.newMeshLimit + Connection::StartupMeshBatchStep, Protocol::MaxNewMeshes);
+                link.newMeshLimit = (std::min)(link.newMeshLimit + Connection::StartupMeshBatchStep, RuntimeMaxNewMeshes);
             for (uint32_t i = 0; i < (std::min)(shared.MeshResultCount, Protocol::MaxNewMeshes); ++i)
             {
                 const auto& result = shared.MeshResults[i];
@@ -7023,7 +7025,7 @@ namespace
             if (teleported)
             {
                 link.burstFrames = 14;
-                link.newMeshLimit = Protocol::MaxNewMeshes;
+                link.newMeshLimit = 48u;
             }
             if (link.burstFrames > 0)
             {
