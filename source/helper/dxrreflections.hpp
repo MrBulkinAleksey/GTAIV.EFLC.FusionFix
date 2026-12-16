@@ -677,7 +677,7 @@ namespace DxrReflections
                 }
                 cb.sunIntensity = frame->SunIntensity;
                 cb.ambientScale = frame->AmbientScale;
-                if (cameraRays)
+                if (sceneView)
                 {
                     // The game's sky shader can supply normalized tint or no
                     // colour at all. Bound daylight from below using the same
@@ -685,12 +685,12 @@ namespace DxrReflections
                     const float daylight = 1.f-std::clamp(frame->NightEmission,0.f,1.f);
                     const float elevation = std::clamp(cb.sunDirection[2],0.f,1.f);
                     const float clear = 1.f-std::clamp(frame->CloudCover,0.f,1.f);
-                    constexpr float blueSky[] = {0.35f,0.64f,1.f};
+                    constexpr float blueSky[] = {0.32f,0.62f,1.f};
                     for (int i=0; i<3; ++i)
                     {
                         const float ambient = (std::max)(0.f,cb.ambientColor[i]*cb.ambientScale);
                         const float sun = (std::max)(0.f,cb.sunColor[i]*cb.sunIntensity)*elevation;
-                        const float sky = daylight*(1.35f*ambient+0.65f*sun+0.25f);
+                        const float sky = daylight*(1.75f*ambient+0.85f*sun+0.35f);
                         const float tint = 1.f-clear*(1.f-blueSky[i]);
                         cb.skyZenithColor[i] = (std::max)(sky*tint,cb.skyZenithColor[i]);
                         cb.skyHorizonColor[i] = (std::max)(sky*(0.85f+0.45f*tint),cb.skyHorizonColor[i]);

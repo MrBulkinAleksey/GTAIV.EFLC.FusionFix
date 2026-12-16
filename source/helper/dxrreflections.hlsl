@@ -564,7 +564,8 @@ bool KeepLod(uint surface, float3 direction)
 {
     if (!(surface & 1024u)) return true;
     uint3 bits = asuint(direction);
-    uint seed = Hash(bits.x ^ Hash(bits.y) ^ Hash(bits.z) ^ (surface >> 24u) ^ (frame*131u));
+    uint temporal = (flags & FlagHistoryValid) ? (frame*131u) : 0u;
+    uint seed = Hash(bits.x ^ Hash(bits.y) ^ Hash(bits.z) ^ (surface >> 24u) ^ temporal);
     bool detail = (seed % 255u) < ((surface >> 16u) & 255u);
     return (surface & 512u) ? !detail : detail;
 }

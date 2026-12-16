@@ -425,7 +425,7 @@ float3 PrimarySkyRadiance(float3 dir)
     // Procedural single-layer cloud dome synchronized to game time (waterTime).
     if (up > 0.02)
     {
-        float cover = clamp(max(gridOrigin.z,wetness*0.85),0.28,0.95);
+        float cover = clamp(max(gridOrigin.z,wetness*0.85),0.12,0.95);
         float2 uv = dir.xy/(up+0.16)*1.45 + float2(0.008,0.004)*waterTime;
         float d0 = SkyFbm(uv);
         float cloud = smoothstep(0.68-cover*0.34,0.84-cover*0.22,d0);
@@ -826,7 +826,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
             throughput *= through*emission.a*air.a;
         }
     }
-    return LimitRadiance(max(0.0,sum),4.0);
+    return LimitRadiance(max(0.0,sum),max(6.0,RadiancePeak(skyHorizonColor)*2.5));
 }
 
 float4 PreviousSignal(uint2 p, RasterSurface s, bool samePixel = false)
@@ -927,12 +927,25 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             // shadows do not crush to black, while attenuating sky ambient under roofs/tunnels.
             if (parity == 22u)
             {
-                const float baseFloor = ((giMode & 16u) && budgetPressure >= 0.85) ? 0.24 : 0.16;
-                const bool underRoof = interiorFactor > 0.5 || TraceShadowAny(pos + hit.worldNormal * 0.08, float3(0, 0, 1), 40.0);
+                const float baseFloor = ((giMode & 16u) && budgetPressure >= 0.85) ? 0.30 : 0.22;
+                bool underRoof = interiorFactor > 0.5;
+                if (!underRoof)
+                {
+                    RayDesc roofRay;
+                    roofRay.Origin = pos + hit.worldNormal * 0.55;
+                    roofRay.Direction = float3(0, 0, 1);
+                    roofRay.TMin = 0.25;
+                    roofRay.TMax = 40.0;
+                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq;
+                    rq.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, roofRay);
+                    rq.Proceed();
+                    underRoof = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                }
                 const float floorScale = underRoof ? (baseFloor * 0.12) : baseFloor;
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
                 float3 hemi = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*hit.worldNormal.z));
-                float3 multi = probeHistory ? (floorScale + 0.06)*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : floorScale*hemi;
+                float3 cached = probeHistory ? (floorScale + 0.08)*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : 0.0;
+                float3 multi = max(cached, floorScale * (probeHistory ? 0.55 : 1.0) * hemi);
                 colour += multi*(1.0-f0)*(1.0-hit.metallic);
             }
         }
@@ -1644,7 +1657,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             if (tap.w <= 0.0 || dz >= tolerance) continue;
             RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
             float2 otherRm = UnpackHalf2(other.material.x);
-            if (otherRm.x < 0.15 || otherRm.y >= 0.5) continue;
+            if ((!splitSpec && otherRm.x < 0.15) || otherRm.y >= 0.5) continue;
             float alignment = dot(n,UnpackOctUint(other.geometry.y));
             float2 delta = abs(rm-otherRm);
             float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
