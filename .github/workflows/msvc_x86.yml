@@ -70,6 +70,13 @@ jobs:
         "source\dxsdk\lib\x86\fxc.exe" /T fx_2_0 /nologo /Fo "%TEMP%\GpuGrass.fxo" "source\resources\GpuGrass.fx" || exit 1
         "source\dxsdk\lib\x86\fxc.exe" /T fx_2_0 /nologo /Fo "%TEMP%\WaterFarLayer.fxo" "source\resources\WaterFarLayer.fx" || exit 1
 
+    - name: Upload compiled shaders
+      uses: actions/upload-artifact@v7
+      with:
+        name: shaders-data
+        path: data/update
+        retention-days: 1
+
   # Parallel Job 1: Win32 game plugin, d3d9 wrapper, installer, and unit tests.
   build-plugin:
     runs-on: windows-2025-vs2026
@@ -195,9 +202,9 @@ jobs:
         path: bin
         retention-days: 1
 
-  # Stage 2: Package outputs once both parallel build jobs succeed.
+  # Stage 2: Package outputs once all parallel build jobs succeed.
   package:
-    needs: [build-plugin, build-helper]
+    needs: [shaders, build-plugin, build-helper]
     runs-on: windows-2025-vs2026
 
     steps:
@@ -205,6 +212,12 @@ jobs:
       uses: actions/checkout@v7
       with:
         submodules: recursive
+
+    - name: Download compiled shaders
+      uses: actions/download-artifact@v4
+      with:
+        name: shaders-data
+        path: data/update
 
     - name: Download plugin binaries
       uses: actions/download-artifact@v4
@@ -247,8 +260,8 @@ jobs:
         copy /Y bin\d3d9.dll data\d3d9.dll
         call buildimg.bat
         call buildwtd.bat
-        call buildshaders.bat
         call buildgxt.bat
+        del /F /Q data\update\common\shaders\preload.list 2>nul
         7z a "GTAIV.EFLC.FusionFix.zip" ".\data\*" -x!update\GTAIV.EFLC.FusionFix\GTAIV.EFLC.FusionFix -x!update\GTAIV.EFLC.FusionFix\GTAIV.FusionFix -x!update\GTAIV.EFLC.FusionFix\TLAD.FusionFix -x!update\GTAIV.EFLC.FusionFix\TBOGT.FusionFix -x!update\GTAIV.EFLC.FusionFix\FusionTrees -x!update\GTAIV.EFLC.FusionFix\FusionLights -x!update\GTAIV.EFLC.FusionFix\cdimagemake.ims -xr!*\.gitkeep
 
     - name: Upload ZIP artifact
