@@ -511,17 +511,19 @@ float3 RainStreaks(RayDesc ray, float reach)
     return sum*rainTint*(0.28*rainStrength);
 }
 
-// Universal soft-depth textured billboard renderer for particles/effects in DX12.
-void RenderBillboards(RayDesc ray, float reach, inout float3 colour)
+groupshared uint tileBillboards[64];
+groupshared uint tileBillboardCount;
+
+// Universal soft-depth textured billboard renderer for particles/effects in DX12 (tile-culled).
+void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 colour)
 {
-    uint count = min(billboardCount, 512u);
-    if (!count) return;
+    if (!tileCount) return;
     float3 glow = 0.0;
     float4 blended = 0.0;
     float transmission = 1.0;
-    for (uint i=0u; i<count; ++i)
+    for (uint ti=0u; ti<tileCount; ++ti)
     {
-        SceneBillboard b = sceneBillboards[i];
+        SceneBillboard b = sceneBillboards[tileBillboards[ti]];
         float3 offset = b.position - ray.Origin;
         float t = dot(offset, ray.Direction);
         if (t <= ray.TMin || t >= reach) continue;
@@ -593,13 +595,13 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     if (any(xy < 0.0) || any(xy >= float2(renderSize))) return false;
     uint2 pixel = uint2(xy);
     RasterSurface s = rasterSurfaces[pixel.y*renderSize.x+pixel.x];
-    if (s.material.z != face || (s.material.y & ((1u<<24u)|(1u<<31u)))) return false;
+    if (s.material.y & ((1u<<24u)|(1u<<31u))) return false;
     float distanceToEye = length(relative);
-    float tolerance = max(0.015,0.0015*distanceToEye);
+    float tolerance = max(0.08, 0.012 * distanceToEye);
     if (abs(asfloat(s.geometry.x)-distanceToEye) > tolerance) return false;
     float3 n = UnpackOctUint(s.geometry.y);
     float3 towardEye = -relative/max(distanceToEye,1e-5);
-    if (dot(n,-ray.Direction) < 0.25 || dot(n,towardEye) < 0.25) return false;
+    if (dot(n,-ray.Direction) < 0.15 || dot(n,towardEye) < 0.15) return false;
     float4 primary = litComposite[pixel];
     if (primary.a == 0.0) return false; // ticker or a surface without a continuation
 
@@ -1367,8 +1369,37 @@ void TraceCompactedBounce(uint3 tid : SV_DispatchThreadID)
 #endif
 
 [numthreads(8,8,1)]
-void CompositeRaster(uint3 tid : SV_DispatchThreadID)
+void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
+    // Cooperatively frustum-cull up to 512 billboards once per 8x8 tile (64x less work per pixel).
+    if (lane == 0u) tileBillboardCount = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    const uint totalBillboards = (giMode & 64u) ? min(billboardCount, 512u) : 0u;
+    if (totalBillboards)
+    {
+        uint2 tileCenterPx = min(gid.xy * 8u + 4u, renderSize - 1u);
+        RayDesc tileRay = CameraSegment(tileCenterPx);
+        RayDesc cornerRay = CameraSegment(min(gid.xy * 8u, renderSize - 1u));
+        float tileSin = sqrt(max(0.0, 1.0 - pow(saturate(dot(tileRay.Direction, cornerRay.Direction)), 2.0))) * 1.45 + 0.015;
+        for (uint bi = lane; bi < totalBillboards; bi += 64u)
+        {
+            SceneBillboard b = sceneBillboards[bi];
+            float3 off = b.position - tileRay.Origin;
+            float t = dot(off, tileRay.Direction);
+            if (t + b.radius <= tileRay.TMin) continue;
+            float3 perp = off - tileRay.Direction * max(t, 0.0);
+            float coneR = b.radius + max(t, 0.0) * tileSin;
+            if (dot(perp, perp) <= coneR * coneR)
+            {
+                uint dst;
+                InterlockedAdd(tileBillboardCount, 1u, dst);
+                if (dst < 64u) tileBillboards[dst] = bi;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint tileBCount = min(tileBillboardCount, 64u);
+
     uint2 p = tid.xy;
     if (any(p >= renderSize)) return;
     RasterSurface s = rasterSurfaces[p.y*renderSize.x+p.x];
@@ -1443,8 +1474,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID)
         float3 filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal);
         float3 filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal) : 0.0;
         if (!(giMode & 8u) || !stable) colour += filtered + filteredSpec;
-        if ((giMode & 64u) && billboardCount)
-            RenderBillboards(ray,reach,colour);
+        if ((giMode & 64u) && tileBCount)
+            RenderBillboards(ray,reach,tileBCount,colour);
         if ((giMode & 64u) && wetness > 0.35 && !water && EyePosition().z >= 0.0)
             colour += RainStreaks(ray,reach);
         // Underwater absorption and animated seabed caustics when camera is submerged.
@@ -1526,12 +1557,14 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float3 n = UnpackOctUint(s.geometry.y);
     float2 rm = UnpackHalf2(s.material.x);
     float3 base = float3(UnpackHalf2(s.geometry.z),UnpackHalf2(s.geometry.w).x);
-    bool demod = (giMode & 16384u) != 0u && rm.x >= 0.35 && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    bool demod = (giMode & 16384u) != 0u && rm.x >= 0.15 && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base,0.04);
-    float3 sum = demod ? center.rgb/baseSafe : center.rgb;
+    float3 centerDemod = demod ? center.rgb/baseSafe : center.rgb;
+    float3 sum = centerDemod;
     float total = 1.0;
-    float blur = smoothstep(0.07,0.55,rm.x);
+    float blur = smoothstep(0.05,0.50,rm.x);
     float tolerance = max(0.035,0.006*center.w);
+    float centerLuma = dot(centerDemod, float3(0.2126, 0.7152, 0.0722));
 #ifdef DXR_FILTER_WIDE
     float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,blur);
     if (!demod)
@@ -1544,8 +1577,13 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         int2(2,0), int2(-2,0), int2(0,2), int2(0,-2),
         int2(4,4), int2(-4,4), int2(4,-4), int2(-4,-4)
     };
+    float m1 = centerLuma, m2 = centerLuma * centerLuma, mCnt = 1.0;
+    float3 tapVals[8];
+    float tapGeomW[8];
     [unroll] for (uint j=0u; j<8u; ++j)
     {
+        tapVals[j] = 0.0;
+        tapGeomW[j] = 0.0;
         int2 q = int2(p) + offsets[j];
         if (any(q < 0) || any(q >= int2(renderSize))) continue;
         float4 tap = ScratchSignal(uint2(q));
@@ -1553,7 +1591,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         if (tap.w <= 0.0 || dz >= tolerance) continue;
         RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
         float2 otherRm = UnpackHalf2(other.material.x);
-        if (otherRm.x < 0.35 || otherRm.y >= 0.5) continue;
+        if (otherRm.x < 0.15 || otherRm.y >= 0.5) continue;
         float alignment = dot(n,UnpackOctUint(other.geometry.y));
         float2 delta = abs(rm-otherRm);
         float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
@@ -1561,8 +1599,24 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         float weight = smoothstep(0.9,0.995,alignment)*(1.0-dz/tolerance)*
             saturate(1.0-4.0*max(delta.x,delta.y));
         weight *= (j < 4u ? 0.65 : 0.3)*blur;
-        total += weight;
-        sum += weight*(tap.rgb/max(albedo,0.04));
+        float3 v = tap.rgb / max(albedo, 0.04);
+        float l = dot(v, float3(0.2126, 0.7152, 0.0722));
+        tapVals[j] = v;
+        tapGeomW[j] = weight;
+        m1 += l; m2 += l * l; mCnt += 1.0;
+    }
+    float meanL = m1 / mCnt;
+    float sigmaL = sqrt(max(0.0, m2 / mCnt - meanL * meanL));
+    float invSigma = 1.0 / max(0.08, 2.2 * sigmaL);
+    if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
+        sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);
+    [unroll] for (uint j2=0u; j2<8u; ++j2)
+    {
+        if (tapGeomW[j2] <= 0.0) continue;
+        float l = dot(tapVals[j2], float3(0.2126, 0.7152, 0.0722));
+        float w = tapGeomW[j2] * exp(-abs(l - centerLuma) * invSigma);
+        total += w;
+        sum += w * tapVals[j2];
     }
     float3 direct = litComposite[p].rgb;
     litComposite[p] = float4(min(direct+(sum/total)*baseSafe+specAdd,65504.0),1.0);
@@ -1574,8 +1628,13 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
             int2(2,2), int2(-2,2), int2(2,-2), int2(-2,-2)
         };
+        float m1 = centerLuma, m2 = centerLuma * centerLuma, mCnt = 1.0;
+        float3 tapVals[8];
+        float tapGeomW[8];
         [unroll] for (uint j=0u; j<8u; ++j)
         {
+            tapVals[j] = 0.0;
+            tapGeomW[j] = 0.0;
             int2 q = int2(p) + offsets[j];
             if (any(q < 0) || any(q >= int2(renderSize))) continue;
             float4 tap = CurrentSignal(uint2(q));
@@ -1583,7 +1642,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             if (tap.w <= 0.0 || dz >= tolerance) continue;
             RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
             float2 otherRm = UnpackHalf2(other.material.x);
-            if (otherRm.x < 0.35 || otherRm.y >= 0.5) continue;
+            if (otherRm.x < 0.15 || otherRm.y >= 0.5) continue;
             float alignment = dot(n,UnpackOctUint(other.geometry.y));
             float2 delta = abs(rm-otherRm);
             float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
@@ -1591,8 +1650,24 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             float weight = smoothstep(0.9,0.995,alignment)*(1.0-dz/tolerance)*
                 saturate(1.0-4.0*max(delta.x,delta.y));
             weight *= (j < 4u ? 0.85 : 0.45)*blur;
-            total += weight;
-            sum += weight*(tap.rgb/max(albedo,0.04));
+            float3 v = tap.rgb / max(albedo, 0.04);
+            float l = dot(v, float3(0.2126, 0.7152, 0.0722));
+            tapVals[j] = v;
+            tapGeomW[j] = weight;
+            m1 += l; m2 += l * l; mCnt += 1.0;
+        }
+        float meanL = m1 / mCnt;
+        float sigmaL = sqrt(max(0.0, m2 / mCnt - meanL * meanL));
+        float invSigma = 1.0 / max(0.08, 2.2 * sigmaL);
+        if (centerLuma > meanL + 2.5 * sigmaL + 0.15)
+            sum *= (meanL + 2.5 * sigmaL + 0.15) / max(centerLuma, 1e-4);
+        [unroll] for (uint j2=0u; j2<8u; ++j2)
+        {
+            if (tapGeomW[j2] <= 0.0) continue;
+            float l = dot(tapVals[j2], float3(0.2126, 0.7152, 0.0722));
+            float w = tapGeomW[j2] * exp(-abs(l - centerLuma) * invSigma);
+            total += w;
+            sum += w * tapVals[j2];
         }
         float3 filtered = (sum/total)*baseSafe;
         if (twoPass) StoreScratchSignal(p,float4(min(filtered,65504.0),center.w));
