@@ -2334,6 +2334,8 @@ export namespace TimeCycle
         float desaturation = 0.0f;
         float contrast = 1.0f;
         float bloomScale = 0.14f;
+        float dofStart = 0.0f;
+        float dofBlur = 0.0f;
         bool valid = false;
     };
     Grading (*SampleGrading)() = nullptr;

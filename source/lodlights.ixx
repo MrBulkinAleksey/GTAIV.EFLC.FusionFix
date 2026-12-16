@@ -697,7 +697,7 @@ public:
                 const uint32_t w0 = (std::min)(uint32_t(*CWeather::OldWeatherType), uint32_t(NUM_WEATHERS - 1));
                 const uint32_t w1 = (std::min)(uint32_t(*CWeather::NewWeatherType), uint32_t(NUM_WEATHERS - 1));
                 const float wt = CWeather::InterpolationValue ? std::clamp(*CWeather::InterpolationValue, 0.0f, 1.0f) : 0.0f;
-                auto sample = [&](int32_t ti, uint32_t wi, float& r, float& gr, float& b, float& desat, float& cont, float& bloom) {
+                auto sample = [&](int32_t ti, uint32_t wi, float& r, float& gr, float& b, float& desat, float& cont, float& bloom, float& dofS, float& dofB) {
                     const auto& p = mTimeCycle->mParams[ti][wi];
                     r = float((p.mColorCorrection >> 16) & 255u) / 255.0f;
                     gr = float((p.mColorCorrection >> 8) & 255u) / 255.0f;
@@ -705,15 +705,17 @@ public:
                     desat = p.mDesaturation;
                     cont = p.mContrast;
                     bloom = p.mBloomIntensity;
+                    dofS = p.mDOFStart;
+                    dofB = p.mFarDOFBlur;
                 };
-                float r0, g0, b0, d0, c0, bl0;
-                float r1, g1, b1, d1, c1, bl1;
-                float r2, g2, b2, d2, c2, bl2;
-                float r3, g3, b3, d3, c3, bl3;
-                sample(idx0, w0, r0, g0, b0, d0, c0, bl0);
-                sample(idx0, w1, r1, g1, b1, d1, c1, bl1);
-                sample(idx1, w0, r2, g2, b2, d2, c2, bl2);
-                sample(idx1, w1, r3, g3, b3, d3, c3, bl3);
+                float r0, g0, b0, d0, c0, bl0, ds0, db0;
+                float r1, g1, b1, d1, c1, bl1, ds1, db1;
+                float r2, g2, b2, d2, c2, bl2, ds2, db2;
+                float r3, g3, b3, d3, c3, bl3, ds3, db3;
+                sample(idx0, w0, r0, g0, b0, d0, c0, bl0, ds0, db0);
+                sample(idx0, w1, r1, g1, b1, d1, c1, bl1, ds1, db1);
+                sample(idx1, w0, r2, g2, b2, d2, c2, bl2, ds2, db2);
+                sample(idx1, w1, r3, g3, b3, d3, c3, bl3, ds3, db3);
                 auto bilerp = [&](float a, float b, float c, float d) {
                     const float x0 = a + (b - a) * wt;
                     const float x1 = c + (d - c) * wt;
@@ -730,6 +732,8 @@ public:
                 g.desaturation = std::clamp(bilerp(d0, d1, d2, d3) * 0.55f, 0.0f, 0.75f);
                 g.contrast = std::clamp(bilerp(c0, c1, c2, c3), 0.80f, 1.30f);
                 g.bloomScale = std::clamp(bilerp(bl0, bl1, bl2, bl3) * 0.18f, 0.06f, 0.30f);
+                g.dofStart = std::clamp(bilerp(ds0, ds1, ds2, ds3), 0.0f, 300.0f);
+                g.dofBlur = std::clamp(bilerp(db0, db1, db2, db3), 0.0f, 1.0f);
                 g.valid = true;
                 return g;
             };

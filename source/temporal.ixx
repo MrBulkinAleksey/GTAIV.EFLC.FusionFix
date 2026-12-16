@@ -2505,15 +2505,21 @@ public:
             }
             rtInput.InteriorFactor = TimeCycle::m_InteriorBlendStrength
                 ? std::clamp(*TimeCycle::m_InteriorBlendStrength, 0.0f, 1.0f) : 0.0f;
+            const auto tcGrade = TimeCycle::SampleGrading ? TimeCycle::SampleGrading() : TimeCycle::Grading{};
             if (CCutsceneManager::IsRunning())
             {
-                rtInput.DofFocus = 4.5f;
-                rtInput.DofStrength = 0.55f;
+                rtInput.DofFocus = tcGrade.valid && tcGrade.dofStart > 0.5f ? tcGrade.dofStart : 4.5f;
+                rtInput.DofStrength = tcGrade.valid && tcGrade.dofBlur > 0.01f ? std::clamp(tcGrade.dofBlur, 0.15f, 0.75f) : 0.55f;
             }
-            const auto tcGrade = TimeCycle::SampleGrading ? TimeCycle::SampleGrading() : TimeCycle::Grading{};
+            else if (tcGrade.valid && tcGrade.dofStart > 1.0f && tcGrade.dofBlur > 0.02f)
+            {
+                rtInput.DofFocus = tcGrade.dofStart;
+                rtInput.DofStrength = std::clamp(tcGrade.dofBlur * 0.45f, 0.0f, 0.35f);
+            }
             rtInput.PostFxGrade[0] = tcGrade.valid ? tcGrade.desaturation : 0.0f;
             rtInput.PostFxGrade[1] = tcGrade.valid ? tcGrade.contrast : 1.0f;
             rtInput.PostFxGrade[2] = tcGrade.valid ? tcGrade.bloomScale : 0.14f;
+            rtInput.PostFxGrade[3] = (CCamera::isScreenFadedOut && CCamera::isScreenFadedOut()) ? 1.0f : 0.0f;
             rtInput.PostFxScreen[0] = tcGrade.valid ? tcGrade.colorTint[0] : 1.0f;
             rtInput.PostFxScreen[1] = tcGrade.valid ? tcGrade.colorTint[1] : 1.0f;
             rtInput.PostFxScreen[2] = tcGrade.valid ? tcGrade.colorTint[2] : 1.0f;
