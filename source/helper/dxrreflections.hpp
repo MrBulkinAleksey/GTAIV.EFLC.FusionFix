@@ -1756,9 +1756,9 @@ namespace DxrReflections
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount + BindlessCount;
-        uint32_t uploadedBindlessVersion = UINT32_MAX;
-        uint32_t uploadedBindlessSlots[Protocol::MaxBindlessTextures]{};
-        bool bindlessInitialized = false;
+        uint32_t uploadedBindlessVersion[FrameSlots]{};
+        uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
+        bool bindlessInitialized[FrameSlots]{};
         static constexpr UINT TimestampsPerFrame = 12;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
@@ -2567,15 +2567,15 @@ namespace DxrReflections
                 device->CreateShaderResourceView(scene.BillboardBuffer(), &bd, CpuHandle(22));
             }
             makeTexSrv(23, hudOverlay, DXGI_FORMAT_B8G8R8A8_UNORM);
-            if (uploadedBindlessVersion != scene.BindlessVersion() || !bindlessInitialized)
+            if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
             {
-                uploadedBindlessVersion = scene.BindlessVersion();
+                uploadedBindlessVersion[slot] = scene.BindlessVersion();
                 for (UINT bi = 0; bi < BindlessCount; ++bi)
                 {
                     const uint32_t ver = scene.BindlessSlotVersion(bi);
-                    if (bindlessInitialized && uploadedBindlessSlots[bi] == ver)
+                    if (bindlessInitialized[slot] && uploadedBindlessSlots[slot][bi] == ver)
                         continue;
-                    uploadedBindlessSlots[bi] = ver;
+                    uploadedBindlessSlots[slot][bi] = ver;
                     ID3D12Resource* bt = scene.BindlessTexture(bi);
                     D3D12_SHADER_RESOURCE_VIEW_DESC bd{};
                     bd.Format = bt ? scene.BindlessFormat(bi) : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2584,7 +2584,7 @@ namespace DxrReflections
                     bd.Texture2D.MipLevels = bt ? UINT(-1) : 1u;
                     device->CreateShaderResourceView(bt, &bd, CpuHandle(BindlessBase + bi));
                 }
-                bindlessInitialized = true;
+                bindlessInitialized[slot] = true;
             }
             makeTexSrv(1, depth, DXGI_FORMAT_R32_FLOAT);
             makeTexSrv(2, color, DXGI_FORMAT_R16G16B16A16_FLOAT);
