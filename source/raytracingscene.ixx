@@ -1071,10 +1071,8 @@ namespace
             format = SafeGetD3DFormat(reinterpret_cast<IDirect3DTexture9*>(key.d3d));
         if (!format) return 0;
 
-        // Native compressed BC1/BC2/BC3 bindless fast-path for all 4 tiers: Close (2048px), Detailed (1024px), Standard (512px), Fallback (256px).
-        const uint32_t maxBcDim = level == Protocol::TextureTier::Close ? 2048u :
-            level == Protocol::TextureTier::Detailed ? 1024u :
-            level == Protocol::TextureTier::Standard ? 512u : 256u;
+        // Native compressed BC1/BC2/BC3 bindless fast-path for all 4 tiers (up to 2048px Close/Detailed, 1024px Standard/Fallback).
+        const uint32_t maxBcDim = (level == Protocol::TextureTier::Close || level == Protocol::TextureTier::Detailed) ? 2048u : 1024u;
         const bool canBindlessBc = !key.lens && key.d3d &&
             (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5) &&
             width >= 32u && height >= 32u && width <= maxBcDim && height <= maxBcDim &&
