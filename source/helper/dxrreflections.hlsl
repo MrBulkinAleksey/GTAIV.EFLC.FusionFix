@@ -6647,7 +6647,13 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         const int2 center = PreviousCell(projected);
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         const int2 offset = (frame & 2u) ? side : -side;
+#ifdef DXR_RASTER
+        // Full spatio-temporal ReSTIR GI in Path Tracing: 1 temporal + 3 rotated-disk spatial neighbors (6..18 px).
+        uint candidates = 4u;
+        float spAngle = Random(state) * 6.2831853;
+#else
         uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
+#endif
         // Spend reconnection tests on noisy receivers. Uninitialised history,
         // disocclusions and large movements keep the pressure-based policy.
         if (!(qualityFlags & 2097152u) && passOptions.y && (flags & FlagAdaptive) &&
@@ -6665,10 +6671,26 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         }
         [loop] for (uint j = 0; j < candidates; ++j)
         {
+#ifdef DXR_RASTER
+            int2 spOff = int2(0, 0);
+            if (j > 0u)
+            {
+                float rad = j == 1u ? 2.5 : j == 2u ? 5.0 : 8.5;
+                float a = spAngle + float(j - 1u) * 2.0943951;
+                spOff = int2(round(float2(cos(a), sin(a)) * rad));
+            }
+            int2 tap = center + spOff;
+#else
             int2 tap = center + (j == 0 ? int2(0,0) : j == 1 ? offset : int2(-offset.y,offset.x));
+#endif
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
             float4 guide = previousSurface[tap];
-            if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.06,0.012 * prev.w) ||
+#ifdef DXR_RASTER
+            float depthTol = j == 0u ? max(0.06, 0.012 * prev.w) : max(0.12, 0.025 * prev.w);
+#else
+            float depthTol = max(0.06, 0.012 * prev.w);
+#endif
+            if (guide.z <= 0.0 || abs(guide.z - prev.w) > depthTol ||
                 dot(n,UnpackOctNormal(guide.xy)) < 0.95) continue;
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
