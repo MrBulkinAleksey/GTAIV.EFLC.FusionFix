@@ -678,6 +678,8 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     float3 diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
     float specWeight = RadiancePeak(fresnel);
     float chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
+    if (h.roughness < 0.30)
+        chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
 #ifdef DXR_COMPACT_KIND
     (void)Random(seed);
     glossy = DXR_COMPACT_KIND != 0;
@@ -1345,6 +1347,8 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID)
     float3 diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
     float specWeight = RadiancePeak(fresnel);
     float chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
+    if (h.roughness < 0.30)
+        chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
     uint seed = Hash(index ^ (frame*0x85ebca6bu));
     bool glossy = Random(seed) < chance;
     uint packed = (p.y << 16u) | p.x;

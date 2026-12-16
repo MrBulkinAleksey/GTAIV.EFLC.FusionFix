@@ -19,7 +19,7 @@ namespace RenderScene
     constexpr uint32_t MaxNewMeshes = 96;
     constexpr uint32_t BlasAlignment = 64u << 10;
     constexpr uint32_t MinBlasBudgetMiB = 64;
-    constexpr uint32_t DefaultBlasBudgetMiB = 384;
+    constexpr uint32_t DefaultBlasBudgetMiB = 640;
     constexpr uint32_t StorefrontBlasBudgetBytes = 8u << 20;
     constexpr uint32_t MaxLights = 256;
     constexpr float StorefrontRange = 80.0f;
@@ -32,7 +32,8 @@ namespace RenderScene
         // Preserve MaxTextureSlots == 4736 while giving 4x more 512px Close slots
         // and 2.6x more 256px Detailed slots for primary-camera texture sharpness.
         constexpr uint32_t counts[TextureTierCount] = { 2368, 1280, 832, 256 };
-        return counts[uint32_t(tier)] * blasBudgetMiB / DefaultBlasBudgetMiB;
+        const uint32_t scale = blasBudgetMiB < 384u ? blasBudgetMiB : 384u;
+        return counts[uint32_t(tier)] * scale / 384u;
     }
     // Slot IDs keep fixed ranges, while the actual GPU allocation scales with the budget.
     constexpr uint32_t TextureBase(TextureTier tier)

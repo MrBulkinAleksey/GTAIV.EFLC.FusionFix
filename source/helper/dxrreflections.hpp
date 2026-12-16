@@ -405,7 +405,7 @@ namespace DxrReflections
                 bool sceneView = false;
                 const bool rasterView = frame->Fx.Debug >= Protocol::RasterView;
                 const bool cameraRays = independent && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u);
-                const bool rasterPrimary = cameraRays && frame->Fx.Debug == 21u &&
+                const bool rasterPrimary = cameraRays && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u) &&
                     (scene.RasterDisabled() & Protocol::RasterExperiment::RasterPrimary) &&
                     (frame->SceneEpoch & Protocol::RasterEpoch);
                 if (frame->Fx.Debug >= Protocol::SceneView && !sceneViewFailed)
