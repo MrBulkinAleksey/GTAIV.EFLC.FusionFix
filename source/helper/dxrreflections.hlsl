@@ -2634,6 +2634,29 @@ float CloudShadowAt(float3 worldPos)
     return lerp(1.0, 0.35, smoothstep(0.05, 0.75, d * d) * strength);
 }
 
+// Thread-local deferred sun shadow handoff when NRD SIGMA_SHADOW is active (1 sun ray/px instead of 4).
+static float gDeferredSunHitDist = 65504.0;
+static float3 gDeferredSunLight = 0.0;
+
+// 1-ray distance-to-occluder query for NRD SIGMA_SHADOW (handles opaque + cutout alpha).
+float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = 0.015;
+    ray.TMax = maxDist;
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+    while (query.Proceed())
+    {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            CandidateOpaque(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+            query.CommitNonOpaqueTriangleHit();
+    }
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : 65504.0;
+}
+
 // Physically-based soft RT sun visibility with contact-hardening penumbra.
 // Uses a 2-tap opposite early-out so ~88% of pixels (fully lit/occluded) trace 2 rays
 // and only penumbra edges trace all 4 rotated Vogel-disk samples.
@@ -2702,6 +2725,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 
     // Sun / moon directional light matching deferred_lighting (albedo * c18.xyz * c18.w * nl, no / PI)
+    gDeferredSunHitDist = 0.0;
+    gDeferredSunLight = 0.0;
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
@@ -2710,7 +2735,30 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         float3 sunOrigin = worldPos + normal * 0.06;
         if (!(qualityFlags & 536870912u) && nativePaint && hit.t < 18.0)
             sunOrigin = worldPos + normal * 0.022 + sunDirection * 0.035;
-        const float sunVis = nl > 0.0 ? SunShadowVisibility(sunOrigin, sunDirection, min(maxRayDistance, 120.0), primary && hit.t < 90.0, probePass) : 0.0;
+        const bool nrdSigmaSun = primary && !probePass && !reflection && ((giMode & 8388608u) != 0u);
+        float sunVis = 0.0;
+        if (nl > 0.0)
+        {
+            if (nrdSigmaSun)
+            {
+                float radius = lerp(0.0095, 0.036, saturate(gridOrigin.z));
+                float3 up = abs(sunDirection.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0);
+                float3 tAxis = normalize(cross(up, sunDirection));
+                float3 bAxis = cross(sunDirection, tAxis);
+                float4 cl = mul(worldToClip, float4(sunOrigin - EyePosition(), 0.0));
+                float2 sp = (cl.xy / max(abs(cl.w), 1e-4) * float2(0.5, -0.5) + 0.5) * float2(renderSize);
+                float ign = frac(52.9829189 * frac(dot(floor(sp), float2(0.06711056, 0.00583715))));
+                float ang = frac(ign + float(frame & 63u) * 0.61803398875) * 6.2831853;
+                float rDisk = sqrt(frac(ign * 1.6180339 + float(frame & 31u) * 0.381966)) * radius;
+                float s0, c0;
+                sincos(ang, s0, c0);
+                float3 jitterDir = normalize(sunDirection + (tAxis * c0 + bAxis * s0) * rDisk);
+                gDeferredSunHitDist = TraceSunOccluderDist(sunOrigin, jitterDir, min(maxRayDistance, 120.0));
+                sunVis = 1.0; // NRD SIGMA_SHADOW applies denoised shadow in ResolveNrd
+            }
+            else
+                sunVis = SunShadowVisibility(sunOrigin, sunDirection, min(maxRayDistance, 120.0), primary && hit.t < 90.0, probePass);
+        }
         if (sunVis > 0.0)
         {
             float3 sunLight = sunColor * sunIntensity * sunVis * CloudShadowAt(worldPos);
@@ -2731,18 +2779,29 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             // The game adds the sun after the shadow test, outside the
             // generic local-light rolloff and metallic diffuse attenuation.
             if (nativePaint)
-                paintLight += sunLight * (albedo * saturate(nl * paintCurve.x + paintCurve.y) +
+            {
+                float3 pSun = sunLight * (albedo * saturate(nl * paintCurve.x + paintCurve.y) +
                     PaintSunHighlight(normal, viewDir, hitRoughness, hit.specular) +
                     ClearcoatLobe(normal, viewDir, sunDirection, hit.family) +
                     MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
+                if (nrdSigmaSun) gDeferredSunLight = pSun;
+                else paintLight += pSun;
+            }
             else
             {
-                diffuse += albedo * sunLight * nl;
+                float3 sDiff = albedo * sunLight * nl;
                 if (hit.family & 1u)
-                    diffuse += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
-                highlight += sunLight * (GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness) +
+                    sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
+                float3 sSpec = sunLight * (GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness) +
                     ClearcoatLobe(normal, viewDir, sunDirection, hit.family) +
                     MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
+                if (nrdSigmaSun)
+                    gDeferredSunLight = sDiff * (1.0 - f0) * (1.0 - hit.metallic) + sSpec;
+                else
+                {
+                    diffuse += sDiff;
+                    highlight += sSpec;
+                }
             }
         }
         else if ((hit.family & 1u) && nl <= 0.0 && nl > -0.35 &&

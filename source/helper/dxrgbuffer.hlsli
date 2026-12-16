@@ -44,9 +44,11 @@ RWTexture2D<float4> nrdInNormalRoughness : register(u59);
 RWTexture2D<float> nrdInViewZ : register(u60);
 RWTexture2D<float4> nrdInDiff : register(u61);
 RWTexture2D<float4> nrdInSpec : register(u62);
+RWTexture2D<float> nrdInPenumbra : register(u63);
 Texture2D<float4> nrdOutDiff : register(t28);
 Texture2D<float4> nrdOutSpec : register(t29);
 Texture2D<float4> farHorizonTex : register(t30);
+Texture2D<float> nrdOutShadow : register(t31);
 
 uint RasterHalf(float2 v)
 {
@@ -1378,6 +1380,13 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             // continuation replaces a fraction of that estimate, not the sun.
             colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,
                                   parity == 22u,traceBounce ? 0.65 : 1.0);
+            if (giMode & 8388608u)
+            {
+                filterScratch[p] = float4(all(isfinite(gDeferredSunLight)) ? clamp(gDeferredSunLight, 0.0, 65504.0) : 0.0, 1.0);
+                float tanSun = lerp(0.0095, 0.036, saturate(gridOrigin.z));
+                float pen = gDeferredSunHitDist >= 65504.0 ? 65504.0 : min(gDeferredSunHitDist * tanSun * 0.5, 32768.0);
+                nrdInPenumbra[p] = pen;
+            }
             // Supply a bounded multi-bounce diffuse floor in mode 22 so open-sky
             // shadows do not crush to black, while attenuating sky ambient under roofs/tunnels.
             if (parity == 22u)
@@ -1408,6 +1417,11 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     }
     else if (!water)
     {
+        if (giMode & 8388608u)
+        {
+            filterScratch[p] = 0.0;
+            nrdInPenumbra[p] = 65504.0;
+        }
         float4 farH = farHorizonTex[p];
         colour = (farH.a > 0.5 && all(isfinite(farH.rgb))) ? farH.rgb : PrimarySkyRadiance(ray.Direction, p);
     }
@@ -1670,55 +1684,89 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 }
 
 // Compact active single-segment secondary pixels into separate dense diffuse
-// and glossy queues so indirect trace waves have zero idle lanes and no
-// diffuse/glossy divergence.
+// and glossy queues, sorted in LDS into 8 direction octant bins per 8x8 tile
+// so trace waves have coherent BVH traversal on RDNA3/DXR without SER.
+groupshared uint classifyBins[16];
+groupshared uint classifyOffsets[16];
+groupshared uint classifySorted[64];
+
 [numthreads(8,8,1)]
-void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID)
+void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
+    if (lane < 16u) classifyBins[lane] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
     uint2 p = tid.xy;
-    if (any(p >= renderSize)) return;
-    uint steps = PrepareBounce(p);
-    if (!steps)
-    {
-        if ((giMode & 3u) && RasterRepresentative(p)) ClearBounceCell(p);
-        return;
-    }
-    uint index = p.y*renderSize.x+p.x;
-    HitInfo h = RasterMaterial(rasterSurfaces[index]);
-    RayDesc ray = CameraSegment(p);
-    float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
-    float3 fresnel = lerp(f0,1.0,pow(1.0-saturate(-dot(ray.Direction,h.worldNormal)),5.0));
-    float3 diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
-    float specWeight = RadiancePeak(fresnel);
-    float chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
-    if (h.roughness < 0.30)
-        chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
-    uint seed = Hash(index ^ (frame*0x85ebca6bu));
-    bool glossy = Random(seed) < chance;
+    bool active = false;
+    bool glossy = false;
+    uint bin = 0u;
     uint packed = (p.y << 16u) | p.x;
-    uint waveDiffuse = WaveActiveCountBits(!glossy);
-    uint waveGlossy = WaveActiveCountBits(glossy);
-    uint baseDiffuse = 0u, baseGlossy = 0u;
-    if (waveDiffuse && WaveIsFirstLane())
+    if (all(p < renderSize))
     {
-        InterlockedAdd(rasterCounts[22u],waveDiffuse,baseDiffuse);
-        InterlockedMax(rasterCounts[16u],(baseDiffuse+waveDiffuse+63u)>>6u);
+        uint steps = PrepareBounce(p);
+        if (!steps)
+        {
+            if ((giMode & 3u) && RasterRepresentative(p)) ClearBounceCell(p);
+        }
+        else
+        {
+            active = true;
+            uint index = p.y*renderSize.x+p.x;
+            HitInfo h = RasterMaterial(rasterSurfaces[index]);
+            RayDesc ray = CameraSegment(p);
+            float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
+            float3 fresnel = lerp(f0,1.0,pow(1.0-saturate(-dot(ray.Direction,h.worldNormal)),5.0));
+            float3 diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
+            float specWeight = RadiancePeak(fresnel);
+            float chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
+            if (h.roughness < 0.30)
+                chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
+            uint seed = Hash(index ^ (frame*0x85ebca6bu));
+            glossy = Random(seed) < chance;
+            float3 d = glossy ? reflect(ray.Direction, h.worldNormal) : h.worldNormal;
+            uint oct = (d.x >= 0.0 ? 1u : 0u) | (d.y >= 0.0 ? 2u : 0u) | (d.z >= 0.0 ? 4u : 0u);
+            bin = (glossy ? 8u : 0u) | oct;
+        }
     }
-    if (waveGlossy && WaveIsFirstLane())
+    uint localRank = 0u;
+    if (active)
+        InterlockedAdd(classifyBins[bin], 1u, localRank);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u)
     {
-        InterlockedAdd(rasterCounts[23u],waveGlossy,baseGlossy);
-        InterlockedMax(rasterCounts[19u],(baseGlossy+waveGlossy+63u)>>6u);
+        uint dSum = 0u;
+        [unroll] for (uint b = 0u; b < 8u; ++b) { classifyOffsets[b] = dSum; dSum += classifyBins[b]; }
+        uint gSum = 0u;
+        [unroll] for (uint b = 8u; b < 16u; ++b) { classifyOffsets[b] = dSum + gSum; gSum += classifyBins[b]; }
+        uint baseD = 0u, baseG = 0u;
+        if (dSum)
+        {
+            InterlockedAdd(rasterCounts[22u], dSum, baseD);
+            InterlockedMax(rasterCounts[16u], (baseD + dSum + 63u) >> 6u);
+        }
+        if (gSum)
+        {
+            InterlockedAdd(rasterCounts[23u], gSum, baseG);
+            InterlockedMax(rasterCounts[19u], (baseG + gSum + 63u) >> 6u);
+        }
+        classifyBins[0] = dSum;
+        classifyBins[1] = gSum;
+        classifyBins[2] = baseD;
+        classifyBins[3] = baseG;
     }
-    if (!glossy)
-    {
-        uint slot = WaveReadLaneFirst(baseDiffuse) + WavePrefixCountBits(!glossy);
-        rasterEndpoints[slot].a.x = packed;
-    }
-    else
-    {
-        uint slot = WaveReadLaneFirst(baseGlossy) + WavePrefixCountBits(glossy);
-        rasterEndpoints[slot].a.y = packed;
-    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (active)
+        classifySorted[classifyOffsets[bin] + localRank] = packed;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint totalD = classifyBins[0];
+    uint totalG = classifyBins[1];
+    if (lane < totalD)
+        rasterEndpoints[classifyBins[2] + lane].a.x = classifySorted[lane];
+    else if (lane < totalD + totalG)
+        rasterEndpoints[classifyBins[3] + (lane - totalD)].a.y = classifySorted[lane];
 }
 
 #ifdef DXR_COMPACT_KIND
@@ -1792,25 +1840,33 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         specBounce *= transmission;
         if (paneWeight > 0.002 && s.panes.y != 0u)
         {
+            float paneDist = asfloat(s.panes.y);
             float3 n = UnpackOctUint(s.panes.z);
             RayDesc glassRay;
-            glassRay.Origin = ray.Origin + asfloat(s.panes.y)*ray.Direction + 0.012*n;
+            glassRay.Origin = ray.Origin + paneDist*ray.Direction + 0.012*n;
             glassRay.Direction = reflect(ray.Direction,n);
-            glassRay.TMin = 0.02;
-            glassRay.TMax = min(80.0,maxRayDistance);
-            HitInfo other;
-            bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other);
-            float glassReach = found ? other.t : glassRay.TMax;
-            float3 radiance;
-            if (found)
-                radiance = RebuiltLight(other,glassRay.Origin+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
+            if (paneWeight < 0.025 || paneDist > 45.0)
+            {
+                colour += paneWeight * SkyRadiance(glassRay.Direction);
+            }
             else
-                radiance = SkyRadiance(glassRay.Direction);
-            float gt;
-            uint gtag;
-            float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,other.vehicleOwner);
-            radiance = radiance * gEmit.a + (gt >= 0.0 ? gEmit.rgb : 0.0);
-            colour += paneWeight*radiance*PaneTransmission(glassRay,glassReach,8u | StorefrontMask);
+            {
+                glassRay.TMin = 0.02;
+                glassRay.TMax = min(55.0,maxRayDistance);
+                HitInfo other;
+                bool found = TraceMaterial(glassRay,RAY_FLAG_CULL_NON_OPAQUE,false,other);
+                float glassReach = found ? other.t : glassRay.TMax;
+                float3 radiance;
+                if (found)
+                    radiance = RebuiltLight(other,glassRay.Origin+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
+                else
+                    radiance = SkyRadiance(glassRay.Direction);
+                float gt;
+                uint gtag;
+                float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,other.vehicleOwner);
+                radiance = radiance * gEmit.a + (gt >= 0.0 ? gEmit.rgb : 0.0);
+                colour += paneWeight*radiance*PaneTransmission(glassRay,glassReach,8u | StorefrontMask);
+            }
         }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
         if (flags & FlagFog)
@@ -2423,6 +2479,9 @@ void ResolveNrd(uint3 tid : SV_DispatchThreadID)
     d = max(d, 0.0);
     sp = max(sp, 0.0);
     float3 indirect = (demod ? d * baseSafe : d) + sp;
+    float sunS = saturate(nrdOutShadow[p]);
+    float3 sunAdd = filterScratch[p].rgb * (sunS * sunS);
+    if (!all(isfinite(sunAdd))) sunAdd = 0.0;
     float3 direct = litComposite[p].rgb;
-    litComposite[p] = float4(min(direct + indirect, 65504.0), 1.0);
+    litComposite[p] = float4(min(direct + sunAdd + indirect, 65504.0), 1.0);
 }

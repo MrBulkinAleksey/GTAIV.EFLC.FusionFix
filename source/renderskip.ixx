@@ -1138,7 +1138,7 @@ namespace RenderSkip
     {
         if (DropDraw())
         {
-            if (depth > 0 && (stack[depth - 1].kind == DeferredGbuffer || stack[depth - 1].kind == None) &&
+            if (depth > 0 && stack[depth - 1].kind == None &&
                 pBufferedSpriteObserver && type == D3DPT_TRIANGLELIST)
                 pBufferedSpriteObserver(device, 0, start, count * 3, count);
             return D3D_OK;
@@ -1155,7 +1155,7 @@ namespace RenderSkip
     {
         if (DropDraw())
         {
-            if (depth > 0 && (stack[depth - 1].kind == DeferredGbuffer || stack[depth - 1].kind == None) &&
+            if (depth > 0 && stack[depth - 1].kind == None &&
                 pBufferedSpriteObserver && type == D3DPT_TRIANGLELIST)
                 pBufferedSpriteObserver(device, base, minIndex, vertices, count);
             return D3D_OK;
@@ -1179,7 +1179,7 @@ namespace RenderSkip
     {
         if (DropDraw())
         {
-            if (depth > 0 && (stack[depth - 1].kind == DeferredGbuffer || stack[depth - 1].kind == None) && pSpriteObserver)
+            if (depth > 0 && stack[depth - 1].kind == None && pSpriteObserver)
             {
                 if (type == D3DPT_TRIANGLELIST && count <= 65536)
                     pSpriteObserver(device, 0, count * 3, count, nullptr, D3DFMT_UNKNOWN, data, stride);
@@ -1203,7 +1203,7 @@ namespace RenderSkip
     {
         if (DropDraw())
         {
-            if (depth > 0 && (stack[depth - 1].kind == DeferredGbuffer || stack[depth - 1].kind == None) && pSpriteObserver &&
+            if (depth > 0 && stack[depth - 1].kind == None && pSpriteObserver &&
                 (type == D3DPT_TRIANGLELIST || ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count == 2)) && indices)
                 pSpriteObserver(device, minIndex, vertices, count, indices, format, data, stride);
             return D3D_OK;

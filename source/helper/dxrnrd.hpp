@@ -92,16 +92,19 @@ namespace DxrNrd
     {
     public:
         static constexpr nrd::Identifier kRelaxId = 1u;
+        static constexpr nrd::Identifier kSigmaId = 2u;
 
-        // 7 external I/O textures owned by this wrapper so the caller's PrepareNrd/ResolveNrd
-        // shaders can bind them directly as UAVs/SRVs.
+        // External I/O textures owned by this wrapper so PrepareNrd/ResolveNrd
+        // can bind them directly as UAVs/SRVs.
         TrackedTexture inMv;               // RG16F: 2D screen-space UV motion (prevUV - currUV)
         TrackedTexture inNormalRoughness;  // RGBA16F: (worldNormal.xyz, linearRoughness)
         TrackedTexture inViewZ;            // R32F: linear view-space depth (+Z forward)
         TrackedTexture inDiffRadHit;       // RGBA16F: demodulated diffuse radiance + hitDist
         TrackedTexture inSpecRadHit;       // RGBA16F: specular radiance + hitDist
+        TrackedTexture inPenumbra;         // R16F: SIGMA sun penumbra distance
         TrackedTexture outDiffRadHit;      // RGBA16F: denoised demodulated diffuse
         TrackedTexture outSpecRadHit;      // RGBA16F: denoised specular
+        TrackedTexture outShadow;          // R8_UNORM: SIGMA denoised sun shadow
 
         ~Denoiser()
         {
@@ -136,12 +139,14 @@ namespace DxrNrd
                     failed = true;
                     return false;
                 }
-                nrd::DenoiserDesc denoiserDesc{};
-                denoiserDesc.identifier = kRelaxId;
-                denoiserDesc.denoiser = nrd::Denoiser::RELAX_DIFFUSE_SPECULAR;
+                nrd::DenoiserDesc denoiserDescs[2]{};
+                denoiserDescs[0].identifier = kRelaxId;
+                denoiserDescs[0].denoiser = nrd::Denoiser::RELAX_DIFFUSE_SPECULAR;
+                denoiserDescs[1].identifier = kSigmaId;
+                denoiserDescs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
                 nrd::InstanceCreationDesc createDesc{};
-                createDesc.denoisers = &denoiserDesc;
-                createDesc.denoisersNum = 1;
+                createDesc.denoisers = denoiserDescs;
+                createDesc.denoisersNum = 2;
                 if (pCreateInstance(createDesc, instance) != nrd::Result::SUCCESS || !instance)
                 {
                     log("NRD CreateInstance failed; falling back to SVGF");
@@ -184,8 +189,10 @@ namespace DxrNrd
             inViewZ = {};
             inDiffRadHit = {};
             inSpecRadHit = {};
+            inPenumbra = {};
             outDiffRadHit = {};
             outSpecRadHit = {};
+            outShadow = {};
             if (instance && pDestroyInstance)
             {
                 pDestroyInstance(*instance);
@@ -230,6 +237,7 @@ namespace DxrNrd
             const float worldToClipRowMajor[4][4],
             const float clipToRelWorldRowMajor[4][4],
             const float eyePos[3],
+            const float sunDir[3],
             const float jitterPx[2],
             const float prevJitterPx[2],
             UINT width,
@@ -302,10 +310,18 @@ namespace DxrNrd
             relax.enableAntiFirefly = true;
             pSetDenoiserSettings(*instance, kRelaxId, &relax);
 
-            const nrd::Identifier ids[] = { kRelaxId };
+            nrd::SigmaSettings sigma{};
+            sigma.lightDirection[0] = sunDir[0];
+            sigma.lightDirection[1] = sunDir[1];
+            sigma.lightDirection[2] = sunDir[2];
+            sigma.planeDistanceSensitivity = 0.005f;
+            sigma.stabilizationStrength = 0.9f;
+            pSetDenoiserSettings(*instance, kSigmaId, &sigma);
+
+            const nrd::Identifier ids[] = { kRelaxId, kSigmaId };
             const nrd::DispatchDesc* dispatches = nullptr;
             uint32_t dispatchCount = 0;
-            if (pGetComputeDispatches(*instance, ids, 1, dispatches, dispatchCount) != nrd::Result::SUCCESS || !dispatchCount)
+            if (pGetComputeDispatches(*instance, ids, 2, dispatches, dispatchCount) != nrd::Result::SUCCESS || !dispatchCount)
                 return;
 
             ID3D12DescriptorHeap* heaps[] = { descHeap.Get() };
@@ -414,6 +430,7 @@ namespace DxrNrd
             // Ensure final outputs are visible as SRVs for ResolveNrd.
             TransitionExternal(cmd, outDiffRadHit, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             TransitionExternal(cmd, outSpecRadHit, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            TransitionExternal(cmd, outShadow, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
     private:
@@ -686,8 +703,10 @@ namespace DxrNrd
                 !CreateTex(width, height, DXGI_FORMAT_R32_FLOAT, inViewZ) ||
                 !CreateTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, inDiffRadHit) ||
                 !CreateTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, inSpecRadHit) ||
+                !CreateTex(width, height, DXGI_FORMAT_R16_FLOAT, inPenumbra) ||
                 !CreateTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, outDiffRadHit) ||
-                !CreateTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, outSpecRadHit))
+                !CreateTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, outSpecRadHit) ||
+                !CreateTex(width, height, DXGI_FORMAT_R8_UNORM, outShadow))
             {
                 log("NRD external I/O texture creation failed");
                 return false;
@@ -708,8 +727,10 @@ namespace DxrNrd
                 case nrd::ResourceType::IN_VIEWZ:                 return &inViewZ;
                 case nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST: return &inDiffRadHit;
                 case nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST: return &inSpecRadHit;
+                case nrd::ResourceType::IN_PENUMBRA:              return &inPenumbra;
                 case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST:return &outDiffRadHit;
                 case nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST:return &outSpecRadHit;
+                case nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY:  return &outShadow;
                 case nrd::ResourceType::PERMANENT_POOL:
                     return r.indexInPool < permanentPool.size() ? &permanentPool[r.indexInPool] : nullptr;
                 case nrd::ResourceType::TRANSIENT_POOL:

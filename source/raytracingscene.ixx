@@ -6957,7 +6957,7 @@ namespace
         }
 
         if (snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
-            !sweepCaches && shared.SeenSerial == shared.Serial && PublishMotion(shared, *snapshot))
+            !sweepCaches && (shared.Serial - shared.SeenSerial <= 1u) && PublishMotion(shared, *snapshot))
         {
             PublishSigns(shared, snapshot.get());
             link.sent = std::move(snapshot);
