@@ -2262,9 +2262,10 @@ namespace DxrScene
                 if (required > normalCapacityBytes)
                 {
                     if (normalBuffer)
-                        staging.push_back(std::move(normalBuffer));
+                        RetireResource(std::move(normalBuffer));
                     normalCapacityBytes = ((std::max)(required, normalCapacityBytes + normalCapacityBytes / 2) + 65535) & ~uint64_t(65535);
                     normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                    if (normalBuffer) normalBuffer->SetName(L"DxrNormalBuffer");
                 }
             }
 
@@ -3221,8 +3222,8 @@ namespace DxrScene
                         list->CopyBufferRegion(ibGpu.Get(), 0, ibUp.Get(), 0, ibBytes);
                         Transition(vbGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                         Transition(ibGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                        if (farHorizonVB) staging.push_back(std::move(farHorizonVB));
-                        if (farHorizonIB) staging.push_back(std::move(farHorizonIB));
+                        if (farHorizonVB) RetireResource(std::move(farHorizonVB));
+                        if (farHorizonIB) RetireResource(std::move(farHorizonIB));
                         staging.push_back(std::move(vbUp));
                         staging.push_back(std::move(ibUp));
                         farHorizonVB = std::move(vbGpu);
