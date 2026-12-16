@@ -965,7 +965,43 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
             {
                 float phase = 0.65 + 0.35 * saturate(dot(ray.Direction, sunDirection));
                 float3 env = ambientColor * ambientScale + sunColor * sunIntensity * (0.45 * phase);
-                rgb *= clamp(env, 0.15, 3.0);
+                // Illuminate smoke/exhaust/steam billboards with nearby headlights & streetlamps from sharedLightGrid.
+                uint cOff = ClusterOffset(b.position);
+                if (cOff)
+                {
+                    uint base = cOff - 1u;
+                    uint words = sharedLightGrid[ClusterHeaders + base / 10u];
+                    float3 localLit = 0.0;
+                    uint litCount = 0u;
+                    while (words && litCount < 6u)
+                    {
+                        uint w = firstbitlow(words);
+                        words &= words - 1u;
+                        uint mask = sharedLightGrid[base + w];
+                        while (mask && litCount < 6u)
+                        {
+                            uint bit = firstbitlow(mask);
+                            mask &= mask - 1u;
+                            LocalLight l = lights[w * 32u + bit];
+                            float3 toL = l.position - b.position;
+                            float d2 = dot(toL, toL);
+                            float rx = d2 * l.inverseRadius * l.inverseRadius;
+                            if (rx >= 1.0) continue;
+                            float att = RangeAttenuation(l, 1.0 - rx);
+                            float3 lDir = toL * rsqrt(max(d2, 1e-4));
+                            float hg = 0.55 + 0.45 * pow(saturate(dot(-ray.Direction, lDir)), 2.0);
+                            if (l.outerCos > 0.0)
+                            {
+                                float cone = saturate((dot(-lDir, l.direction) - l.outerCos) / max(0.01, l.innerCos - l.outerCos));
+                                att *= cone;
+                            }
+                            localLit += l.color * (att * hg * 0.65);
+                            ++litCount;
+                        }
+                    }
+                    env += localLit;
+                }
+                rgb *= clamp(env, 0.15, 4.5);
             }
             blended += float4(rgb, 1.0) * alpha;
             transmission *= (1.0 - alpha);
@@ -1462,7 +1498,37 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float d = found ? remote.t : reflected.TMax;
         reflectedLight *= PaneTransmission(reflected,d,8u|StorefrontMask);
         float fresnel = 0.0204+0.9796*pow(1.0-saturate(-dot(ray.Direction,hit.worldNormal)),5.0);
-        colour = lerp(SceneWaterTransmission(pos,ray.Direction,hit.worldNormal),reflectedLight,fresnel);
+        float3 under = SceneWaterTransmission(pos,ray.Direction,hit.worldNormal);
+        if (parity >= 21u)
+        {
+            float3 refrDir = refract(ray.Direction, hit.worldNormal, 1.0 / 1.333);
+            if (dot(refrDir, refrDir) > 0.01)
+            {
+                RayDesc refrRay;
+                refrRay.Origin = pos - float3(0, 0, 0.06);
+                refrRay.Direction = normalize(refrDir);
+                refrRay.TMin = 0.05;
+                refrRay.TMax = 20.0;
+                HitInfo bed;
+                if (TraceMaterial(refrRay, RAY_FLAG_FORCE_OPAQUE, true, bed))
+                {
+                    float depth = bed.t;
+                    float3 bedPos = refrRay.Origin + refrRay.Direction * depth;
+                    float3 beer = exp(-depth * float3(0.42, 0.14, 0.08));
+                    // Dual-layer animated sine caustics modulated by sunlight and water depth.
+                    float tC = float(frame) * 0.035;
+                    float2 cUv = bedPos.xy * 1.15 + refrDir.xy * 0.35;
+                    float c1 = sin(cUv.x * 2.1 + tC) * cos(cUv.y * 2.3 - tC * 0.8);
+                    float c2 = sin((cUv.x * 1.4 - cUv.y * 1.8) * 1.7 - tC * 1.1) * cos((cUv.x * 1.9 + cUv.y * 1.3) * 1.5 + tC * 0.6);
+                    float caustic = pow(saturate(0.5 + 0.5 * (c1 + c2) * 0.5), 4.0) * exp(-depth * 0.22);
+                    float3 bedLight = bed.albedo * (ambientColor * ambientScale * 0.7 +
+                        sunColor * sunIntensity * (saturate(dot(bed.worldNormal, sunDirection)) * 0.75 + caustic * 0.85));
+                    float deepFade = saturate((depth - 12.0) / 8.0);
+                    under = lerp(bedLight * beer + under * (1.0 - beer) * 0.65, under, deepFade);
+                }
+            }
+        }
+        colour = lerp(under,reflectedLight,fresnel);
     }
     // Alpha is private to the lighting passes until the final composite.
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,(traceBounce || parity == 15u) ? 1.0 : 0.0);

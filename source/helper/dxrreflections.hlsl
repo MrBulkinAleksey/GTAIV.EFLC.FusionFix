@@ -2815,8 +2815,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         else if (hit.foliage && nl < 0.0 &&
                  !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
         {
-            // Thin cutout leaves transmit tinted backlight without changing alpha.
-            diffuse += albedo * sunColor * sunIntensity * (-nl * 0.28);
+            // Thin cutout leaves transmit tinted backlight with view-dependent forward scattering.
+            float fwd = pow(saturate(dot(-viewDir, sunDirection)), 3.0);
+            float3 leafTint = albedo * float3(1.12, 1.18, 0.78);
+            diffuse += leafTint * sunColor * sunIntensity * ((-nl) * 0.28 + fwd * 0.42);
         }
     }
 
@@ -2980,6 +2982,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
         if (hit.family & 1u)
             diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
+        else if (hit.foliage)
+            diffuse += albedo * float3(1.08, 1.14, 0.82) * rad * (0.22 * pow(saturate(dot(-viewDir, lDir)), 2.5));
         highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, areaRough) +
             ClearcoatLobe(normal, viewDir, toLight, hit.family) +
             MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
