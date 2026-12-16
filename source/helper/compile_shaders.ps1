@@ -47,6 +47,8 @@ $shaders = @(
     @("cs_6_0", "CullScene",           "-O3",                          "DxrCullSceneShader",          "dxr_CullScene.h",           "dxrraster.hlsl"),
     @("vs_6_0", "RasterVS",            "-O3",                          "DxrRasterVSShader",           "dxr_RasterVS.h",            "dxrraster.hlsl"),
     @("ps_6_0", "RasterPS",            "-O3",                          "DxrRasterPSShader",           "dxr_RasterPS.h",            "dxrraster.hlsl"),
+    @("vs_6_0", "FarHorizonVS",        "-O3",                          "DxrFarHorizonVSShader",       "dxr_FarHorizonVS.h",        "dxrraster.hlsl"),
+    @("ps_6_0", "FarHorizonPS",        "-O3",                          "DxrFarHorizonPSShader",       "dxr_FarHorizonPS.h",        "dxrraster.hlsl"),
     @("cs_6_5", "ResolveVisibility",   "-O3 -D DXR_RASTER=1",          "DxrResolveVisibilityShader",  "dxr_ResolveVisibility.h",   "dxrreflections.hlsl"),
     @("cs_6_5", "ShadeRaster",         "-O3 -D DXR_RASTER=1",          "DxrShadeRasterShader",        "dxr_ShadeRaster.h",         "dxrreflections.hlsl"),
     @("cs_6_5", "TraceRasterBounce",   "-O3 -D DXR_RASTER=1",          "DxrTraceRasterBounceShader",  "dxr_TraceRasterBounce.h",   "dxrreflections.hlsl"),

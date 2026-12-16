@@ -46,6 +46,7 @@ RWTexture2D<float4> nrdInDiff : register(u61);
 RWTexture2D<float4> nrdInSpec : register(u62);
 Texture2D<float4> nrdOutDiff : register(t28);
 Texture2D<float4> nrdOutSpec : register(t29);
+Texture2D<float4> farHorizonTex : register(t30);
 
 uint RasterHalf(float2 v)
 {
@@ -1406,7 +1407,10 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         }
     }
     else if (!water)
-        colour = PrimarySkyRadiance(ray.Direction, p);
+    {
+        float4 farH = farHorizonTex[p];
+        colour = (farH.a > 0.5 && all(isfinite(farH.rgb))) ? farH.rgb : PrimarySkyRadiance(ray.Direction, p);
+    }
     if (water)
     {
         float3 pos = ray.Origin+ray.Direction*hit.t;

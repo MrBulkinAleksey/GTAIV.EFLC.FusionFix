@@ -42,6 +42,8 @@
 #include "dxr_BuildRasterHiZ.h"
 #include "dxr_RasterVS.h"
 #include "dxr_RasterPS.h"
+#include "dxr_FarHorizonVS.h"
+#include "dxr_FarHorizonPS.h"
 #include "dxr_ResolveVisibility.h"
 #include "dxr_ShadeRaster.h"
 #include "dxr_TraceRasterBounce.h"
@@ -1392,6 +1394,8 @@ namespace DxrReflections
                 {
                     rasterStamp(0);
                     DrawVisibility(cmd,scene,address);
+                    if (frame->Fx.Debug >= 21u)
+                        DrawFarHorizon(cmd,scene,address);
                     rasterStamp(1);
                 }
                 bind(cmd);
@@ -1795,7 +1799,7 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 30;
+        static constexpr UINT SrvCount = 31;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 63;
         DxrNrd::Denoiser nrd;
@@ -2627,6 +2631,7 @@ namespace DxrReflections
             makeTexSrv(27, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(28, nrd.outDiffRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(29, nrd.outSpecRadHit.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(30, raster.farTarget.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
             {
                 uploadedBindlessVersion[slot] = scene.BindlessVersion();

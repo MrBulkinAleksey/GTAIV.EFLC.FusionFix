@@ -5,7 +5,10 @@ struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, unpack, shade, bounce, composite, filter, filterWide, filterFinal;
+    ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, composite, filter, filterWide, filterFinal;
+    ComPtr<ID3D12Resource> farTarget, farDepth;
+    ComPtr<ID3D12DescriptorHeap> farRtv, farDsv;
+    bool farFailed = false;
     ComPtr<ID3D12PipelineState> prepareNrd, resolveNrd;
     bool nrdPipeFailed = false;
     ComPtr<ID3D12PipelineState> postFxExtract, postFxCombine;
@@ -342,6 +345,61 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 volumetric clouds unavailable: %s",ex.what());
             }
         }
+        if (mode >= 21u && !r.farGraphics && !r.farFailed)
+        {
+            try
+            {
+                if (!r.root) CreateRasterVisibility(log);
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC fp{};
+                fp.pRootSignature = r.root.Get();
+                fp.VS = { DxrFarHorizonVSShader, sizeof(DxrFarHorizonVSShader) };
+                fp.PS = { DxrFarHorizonPSShader, sizeof(DxrFarHorizonPSShader) };
+                fp.SampleMask = UINT_MAX;
+                fp.SampleDesc.Count = 1;
+                fp.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                fp.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                fp.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                fp.RasterizerState.DepthClipEnable = TRUE;
+                fp.DepthStencilState.DepthEnable = TRUE;
+                fp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                fp.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+                fp.DepthStencilState.FrontFace = fp.DepthStencilState.BackFace = {
+                    D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
+                fp.NumRenderTargets = 1;
+                fp.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                fp.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+                fp.BlendState.RenderTarget[0] = { FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+                    D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL };
+                Check(device->CreateGraphicsPipelineState(&fp, IID_PPV_ARGS(&r.farGraphics)), "far horizon pipeline");
+                D3D12_DESCRIPTOR_HEAP_DESC hd{};
+                hd.NumDescriptors = 1;
+                hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+                Check(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&r.farRtv)), "far horizon RTV");
+                hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+                Check(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&r.farDsv)), "far horizon DSV");
+                D3D12_HEAP_PROPERTIES mem{ D3D12_HEAP_TYPE_DEFAULT };
+                D3D12_RESOURCE_DESC td{};
+                td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                td.Width = texWidth;
+                td.Height = texHeight;
+                td.DepthOrArraySize = td.MipLevels = td.SampleDesc.Count = 1;
+                td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                Check(device->CreateCommittedResource(&mem, D3D12_HEAP_FLAG_NONE, &td,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&r.farTarget)), "far horizon target");
+                td.Format = DXGI_FORMAT_D32_FLOAT;
+                td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+                Check(device->CreateCommittedResource(&mem, D3D12_HEAP_FLAG_NONE, &td,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&r.farDepth)), "far horizon depth");
+                device->CreateRenderTargetView(r.farTarget.Get(), nullptr, r.farRtv->GetCPUDescriptorHandleForHeapStart());
+                device->CreateDepthStencilView(r.farDepth.Get(), nullptr, r.farDsv->GetCPUDescriptorHandleForHeapStart());
+            }
+            catch (const std::exception& ex)
+            {
+                r.farFailed = true;
+                log("DX12 far horizon raster unavailable: %s", ex.what());
+            }
+        }
         if (!r.upload)
         {
             CreateRasterTargets();
@@ -528,4 +586,40 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
         UavBarrier(cmd,r.levels.Get());
         draw(2);
     }
+}
+
+void DrawFarHorizon(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene, UINT64 camera)
+{
+    auto& r = raster;
+    if (!r.farGraphics || !r.farTarget || !r.farDepth || !r.root) return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r.farTarget.Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    cmd->ResourceBarrier(1, &b);
+    const auto rtvH = r.farRtv->GetCPUDescriptorHandleForHeapStart();
+    const auto dsvH = r.farDsv->GetCPUDescriptorHandleForHeapStart();
+    const float clear[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+    cmd->ClearRenderTargetView(rtvH, clear, 0, nullptr);
+    cmd->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+    const uint32_t idxCount = scene.FarHorizonIndexCount();
+    if (idxCount >= 3 && scene.FarHorizonVB() && scene.FarHorizonIB())
+    {
+        const D3D12_VIEWPORT vp{ 0, 0, float(activeWidth), float(activeHeight), 0, 1 };
+        const D3D12_RECT sc{ 0, 0, LONG(activeWidth), LONG(activeHeight) };
+        cmd->RSSetViewports(1, &vp);
+        cmd->RSSetScissorRects(1, &sc);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+        cmd->SetGraphicsRootSignature(r.root.Get());
+        cmd->SetGraphicsRootConstantBufferView(0, camera);
+        cmd->SetGraphicsRootShaderResourceView(2, scene.FarHorizonVB()->GetGPUVirtualAddress());
+        cmd->SetGraphicsRootShaderResourceView(3, scene.FarHorizonIB()->GetGPUVirtualAddress());
+        cmd->SetPipelineState(r.farGraphics.Get());
+        cmd->DrawInstanced(idxCount, 1, 0, 0);
+        cmd->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+    }
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    cmd->ResourceBarrier(1, &b);
 }

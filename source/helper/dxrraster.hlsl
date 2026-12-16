@@ -11,6 +11,8 @@ cbuffer Camera : register(b0)
     float4 skyLighting[5];
     float wetness, nearClip, farClip;
     uint flags;
+    uint lightCount;
+    float storefrontRange, nightEmission, glassRoughness;
 };
 cbuffer Draw : register(b1) { uint instance, properties, phase; };
 ByteAddressBuffer metadata : register(t0);
@@ -178,4 +180,69 @@ uint4 RasterPS(Vertex v, uint primitiveId : SV_PrimitiveID, bool front : SV_IsFr
 {
     uint2 bary = uint2(round(saturate(v.bary)*65535.0));
     return uint4(v.key | (front ? 0x80000000u : 0u),primitiveId,bary.x | (bary.y<<16u),asuint(v.viewDepth));
+}
+
+struct FarOut
+{
+    float4 position : SV_Position;
+    float3 worldPos : TEXCOORD0;
+    float3 worldNormal : TEXCOORD1;
+    float3 albedo : TEXCOORD2;
+    float viewDist : TEXCOORD3;
+};
+
+float3 UnpackFarNormal10(uint p)
+{
+    int3 s = int3(int(p << 22) >> 22, int(p << 12) >> 22, int(p << 2) >> 22);
+    float3 n = float3(s) * (1.0 / 511.0);
+    float len = length(n);
+    return len > 1e-4 ? n / len : float3(0, 0, 1);
+}
+
+FarOut FarHorizonVS(uint id : SV_VertexID)
+{
+    FarOut o;
+    uint vi = indices.Load(4u * id);
+    uint off = vi * 20u;
+    float3 world = asfloat(vertices.Load3(off));
+    uint col = vertices.Load(off + 12u);
+    uint pn = vertices.Load(off + 16u);
+    float3 rel = world - eye.xyz;
+    float4 proj = mul(viewProjection, float4(rel, 0.0));
+    proj.xy += jitter * float2(2.0, -2.0) / float2(size) * proj.w;
+    float farLimit = max(farClip, 4500.0);
+    proj.z = nearClip * (farLimit - proj.w) / (farLimit - nearClip);
+    o.position = proj;
+    o.worldPos = world;
+    o.worldNormal = UnpackFarNormal10(pn);
+    float3 srgb = float3(col & 255u, (col >> 8u) & 255u, (col >> 16u) & 255u) * (1.0 / 255.0);
+    o.albedo = srgb * srgb;
+    o.viewDist = length(rel);
+    return o;
+}
+
+float4 FarHorizonPS(FarOut i) : SV_Target
+{
+    float3 n = normalize(i.worldNormal);
+    float3 sunDir = skyLighting[0].xyz;
+    float sunInt = skyLighting[0].w;
+    float3 sunCol = skyLighting[1].xyz;
+    float ambScale = skyLighting[1].w;
+    float3 horizon = max(skyLighting[3].xyz, float3(0.08, 0.11, 0.16));
+    float3 amb = skyLighting[4].xyz * ambScale;
+    float nl = saturate(dot(n, sunDir));
+    float hemi = lerp(0.55, 1.0, saturate(n.z * 0.5 + 0.5));
+    float3 lit = i.albedo * (amb * hemi + sunCol * sunInt * nl * 0.85);
+    // Subtle procedural lit skyscraper windows at night on vertical distant facades.
+    if (nightEmission > 0.15 && abs(n.z) < 0.45)
+    {
+        float2 cell = floor(float2(i.worldPos.x + i.worldPos.y, i.worldPos.z) * float2(0.18, 0.24));
+        float h = frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
+        if (h > 0.72)
+            lit += float3(1.0, 0.82, 0.55) * (0.45 * nightEmission * (h - 0.72) * 3.5);
+    }
+    // Physical aerial perspective blending smoothly into the sky horizon with distance.
+    float haze = 1.0 - exp(-max(0.0, i.viewDist - 220.0) * lerp(0.00048, 0.0012, saturate(wetness)));
+    float3 rgb = lerp(lit, horizon, saturate(haze * 0.88));
+    return float4(max(rgb, 0.0), 1.0);
 }

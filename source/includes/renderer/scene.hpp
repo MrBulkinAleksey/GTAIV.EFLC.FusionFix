@@ -379,6 +379,15 @@ namespace RenderScene
         float Color[3], Opacity; // negative for alpha-composited particles
     };
     constexpr uint32_t MaxBillboards = 512;
+    constexpr uint32_t MaxFarVertices = 65536;
+    constexpr uint32_t MaxFarIndices = 131072;
+
+    struct FarVertex
+    {
+        float X, Y, Z;
+        uint32_t ColorRgb8;
+        uint32_t PackedNormal; // signed 10:10:10 normal (X, Y, Z in [-511..511])
+    };
     struct Billboard
     {
         float Position[3], Radius;
@@ -580,7 +589,14 @@ namespace RenderScene
         uint32_t BillboardCount;
         uint32_t BillboardPad;
         Billboard Billboards[MaxBillboards];
+        uint32_t FarHorizonSerial;
+        uint32_t FarVertexCount;
+        uint32_t FarIndexCount;
+        uint32_t FarHorizonPad;
+        FarVertex FarVertices[MaxFarVertices];
+        uint32_t FarIndices[MaxFarIndices];
     };
+    static_assert(sizeof(FarVertex) == 20);
     static_assert(std::is_standard_layout_v<Packet> && std::is_trivially_copyable_v<Packet>);
     static_assert(sizeof(Geometry) == 24);
     static_assert(sizeof(TextureRecord) == 16);

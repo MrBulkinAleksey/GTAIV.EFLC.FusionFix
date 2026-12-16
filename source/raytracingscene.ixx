@@ -224,6 +224,25 @@ namespace
     constexpr float DetailedTextureRadiusSquared = 55.0f * 55.0f;
     constexpr float DetailedBuildingRadiusSquared = 100.0f * 100.0f;
 
+    std::mutex farHorizonMutex;
+    struct FarHorizonData
+    {
+        std::vector<Protocol::FarVertex> vertices;
+        std::vector<uint32_t> indices;
+        uint32_t serial = 0;
+        uint64_t lastBuild = 0;
+        float centre[3]{};
+    } farHorizonData;
+
+    uint32_t PackFarNormal10(float nx, float ny, float nz)
+    {
+        auto q = [](float v) -> uint32_t {
+            const int s = std::clamp(int(std::round(v * 511.0f)), -511, 511);
+            return static_cast<uint32_t>(s & 0x3FF);
+        };
+        return q(nx) | (q(ny) << 10u) | (q(nz) << 20u);
+    }
+
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
     std::atomic<std::shared_ptr<const Snapshot>> published;
     std::atomic<bool> reflectionsEnabled{ false };
@@ -4831,6 +4850,8 @@ namespace
         // streaming can replace a drawable even when the model index is stable.
         static std::vector<Candidate> staticCandidates;
         staticCandidates.clear();
+        static std::vector<Candidate> farCandidates;
+        farCandidates.clear();
         static std::array<Model, ModelCount> models{};
         std::bitset<ModelCount> seenModels;
         const bool independentView = radius > 250.0f;
@@ -4915,6 +4936,19 @@ namespace
             const float distanceSquared = bounds.DistanceSquared(centre);
             const float limitSquared = (flags & Protocol::InstanceFlags::Building) != 0
                 ? buildingRadiusSquared : nonBuildingRadiusSquared;
+            const float farLimit = std::clamp(currentFrame.FarClip > 100.f ? currentFrame.FarClip : 2500.f, 500.f, 4500.f);
+            if (independentView && (flags & Protocol::InstanceFlags::Building) &&
+                distanceSquared > 320.f * 320.f && distanceSquared <= farLimit * farLimit)
+            {
+                if (!SceneCEBase() || Read<uint8_t>(entity + 0x63) > 0)
+                {
+                    const float sx = bounds.max[0] - bounds.min[0];
+                    const float sy = bounds.max[1] - bounds.min[1];
+                    const float sz = bounds.max[2] - bounds.min[2];
+                    if (sx * sx + sy * sy + sz * sz > 225.f && !Read<uintptr_t>(entity + 0x4c))
+                        farCandidates.push_back({ placement, entity, 0, index, flags, distanceSquared, bounds, 0.f, 0, false, -1 });
+                }
+            }
             if (distanceSquared <= limitSquared)
             {
                 // Skip faded-out MLO interior LOD shells (e.g., SS_hospLOD) and hidden entities whose
@@ -5363,6 +5397,73 @@ namespace
             staticCache.buildingsReplacedByLod = stats.buildingsReplacedByLod;
             staticCache.includeBuildings = includeBuildings;
             staticCache.valid = true;
+
+            // Rebuild far-horizon SLOD skyline mesh (320 m .. 4.5 km) every 2.5 s or after > 60 m travel.
+            if (independentView && !farCandidates.empty())
+            {
+                const float fdx = centre[0] - farHorizonData.centre[0];
+                const float fdy = centre[1] - farHorizonData.centre[1];
+                const float fdz = centre[2] - farHorizonData.centre[2];
+                if (!farHorizonData.serial || now - farHorizonData.lastBuild >= 2500 ||
+                    fdx * fdx + fdy * fdy + fdz * fdz > 60.0f * 60.0f)
+                {
+                    std::sort(farCandidates.begin(), farCandidates.end(),
+                        [](const Candidate& a, const Candidate& b) { return a.distanceSquared < b.distanceSquared; });
+                    std::vector<Protocol::FarVertex> fv;
+                    std::vector<uint32_t> fi;
+                    fv.reserve(32768);
+                    fi.reserve(65536);
+                    for (const auto& fc : farCandidates)
+                    {
+                        if (fv.size() >= Protocol::MaxFarVertices - 128 || fi.size() >= Protocol::MaxFarIndices - 384)
+                            break;
+                        const auto& meshes = resolveModelMeshes(fc);
+                        for (const auto& mesh : meshes)
+                        {
+                            if (!mesh || mesh->decal || mesh->storefront || mesh->positions.empty() || mesh->indices.empty())
+                                continue;
+                            if (fv.size() + mesh->positions.size() > Protocol::MaxFarVertices ||
+                                fi.size() + mesh->indices.size() > Protocol::MaxFarIndices)
+                                continue;
+                            const uint32_t baseV = static_cast<uint32_t>(fv.size());
+                            const uint32_t tint = mesh->albedoRgb8 ? mesh->albedoRgb8 : 0x008A8E92u;
+                            const auto& m = fc.placement.rows;
+                            const bool hasN = mesh->normals.size() == mesh->positions.size();
+                            for (size_t vi = 0; vi < mesh->positions.size(); ++vi)
+                            {
+                                const auto& lp = mesh->positions[vi];
+                                Protocol::FarVertex v{};
+                                v.X = lp[0] * m[0][0] + lp[1] * m[0][1] + lp[2] * m[0][2] + m[0][3];
+                                v.Y = lp[0] * m[1][0] + lp[1] * m[1][1] + lp[2] * m[1][2] + m[1][3];
+                                v.Z = lp[0] * m[2][0] + lp[1] * m[2][1] + lp[2] * m[2][2] + m[2][3];
+                                v.ColorRgb8 = tint;
+                                float nx = 0.0f, ny = 0.0f, nz = 1.0f;
+                                if (hasN)
+                                {
+                                    const auto& ln = mesh->normals[vi];
+                                    nx = ln[0] * m[0][0] + ln[1] * m[0][1] + ln[2] * m[0][2];
+                                    ny = ln[0] * m[1][0] + ln[1] * m[1][1] + ln[2] * m[1][2];
+                                    nz = ln[0] * m[2][0] + ln[1] * m[2][1] + ln[2] * m[2][2];
+                                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                                    if (len > 1e-4f) { nx /= len; ny /= len; nz /= len; }
+                                }
+                                v.PackedNormal = PackFarNormal10(nx, ny, nz);
+                                fv.push_back(v);
+                            }
+                            for (uint32_t idx : mesh->indices)
+                                fi.push_back(baseV + idx);
+                        }
+                    }
+                    std::lock_guard lock(farHorizonMutex);
+                    farHorizonData.vertices = std::move(fv);
+                    farHorizonData.indices = std::move(fi);
+                    farHorizonData.centre[0] = centre[0];
+                    farHorizonData.centre[1] = centre[1];
+                    farHorizonData.centre[2] = centre[2];
+                    farHorizonData.lastBuild = now;
+                    ++farHorizonData.serial;
+                }
+            }
         }
         else
         {
@@ -7213,6 +7314,19 @@ namespace
         }
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);
+        {
+            std::lock_guard lock(farHorizonMutex);
+            if (farHorizonData.serial && shared.FarHorizonSerial != farHorizonData.serial)
+            {
+                const uint32_t vc = static_cast<uint32_t>((std::min)(farHorizonData.vertices.size(), Protocol::MaxFarVertices));
+                const uint32_t ic = static_cast<uint32_t>((std::min)(farHorizonData.indices.size(), Protocol::MaxFarIndices));
+                if (vc) std::memcpy(shared.FarVertices, farHorizonData.vertices.data(), vc * sizeof(Protocol::FarVertex));
+                if (ic) std::memcpy(shared.FarIndices, farHorizonData.indices.data(), ic * sizeof(uint32_t));
+                shared.FarVertexCount = vc;
+                shared.FarIndexCount = ic;
+                shared.FarHorizonSerial = farHorizonData.serial;
+            }
+        }
         uint32_t textureCount = 0;
         for (auto& tier : link.textures)
         {
@@ -7482,7 +7596,7 @@ namespace
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
                     const bool independentCam = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
                     if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
-                        activeRadius.store(independentCam ? (std::max)(sceneRadius, 1600.0f) : sceneRadius);
+                        activeRadius.store(independentCam ? (std::max)(sceneRadius, 600.0f) : sceneRadius);
                     return independentCam;
                 };
                 Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t view, uint32_t mask) -> bool

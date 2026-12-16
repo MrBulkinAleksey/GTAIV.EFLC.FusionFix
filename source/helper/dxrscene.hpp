@@ -189,6 +189,9 @@ namespace DxrScene
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
         ID3D12Resource* BillboardBuffer() const { return billboardBuffer.Get(); }
         uint32_t BillboardCount() const { return billboardCount; }
+        ID3D12Resource* FarHorizonVB() const { return farHorizonVB.Get(); }
+        ID3D12Resource* FarHorizonIB() const { return farHorizonIB.Get(); }
+        uint32_t FarHorizonIndexCount() const { return farHorizonIndexCount; }
         ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
         uint32_t BindlessVersion() const { return bindlessVersion; }
@@ -696,6 +699,8 @@ namespace DxrScene
             }
         }
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
+        ComPtr<ID3D12Resource> farHorizonVB, farHorizonIB;
+        uint32_t farHorizonSerial = 0, farHorizonIndexCount = 0;
         struct TextureSlab
         {
             struct FreeRange
@@ -2433,6 +2438,10 @@ namespace DxrScene
                 ++bindlessSlotVersions[bi];
             }
             textureSlabs.clear();
+            farHorizonVB.Reset();
+            farHorizonIB.Reset();
+            farHorizonSerial = 0;
+            farHorizonIndexCount = 0;
             ++bindlessVersion;
             residentBytes = residentStorefrontBytes = 0;
             placedInstances = placedStorefronts = placedEmissive = 0;
@@ -3170,6 +3179,45 @@ namespace DxrScene
             }
             const uint32_t nextBillboards = std::min(shared->BillboardCount, Protocol::MaxBillboards);
             bool billboardsDirty = false;
+            if (shared->FarHorizonSerial && shared->FarHorizonSerial != farHorizonSerial)
+            {
+                farHorizonSerial = shared->FarHorizonSerial;
+                const uint32_t vc = (std::min)(shared->FarVertexCount, static_cast<uint32_t>(Protocol::MaxFarVertices));
+                const uint32_t ic = (std::min)(shared->FarIndexCount, static_cast<uint32_t>(Protocol::MaxFarIndices));
+                if (vc > 0 && ic >= 3)
+                {
+                    const uint64_t vbBytes = uint64_t(vc) * sizeof(Protocol::FarVertex);
+                    const uint64_t ibBytes = uint64_t(ic) * sizeof(uint32_t);
+                    auto vbUp = Buffer(vbBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    auto ibUp = Buffer(ibBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    auto vbGpu = Buffer(vbBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                    auto ibGpu = Buffer(ibBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                    void* pV = nullptr;
+                    void* pI = nullptr;
+                    const D3D12_RANGE noR{ 0, 0 };
+                    if (SUCCEEDED(vbUp->Map(0, &noR, &pV)) && SUCCEEDED(ibUp->Map(0, &noR, &pI)))
+                    {
+                        std::memcpy(pV, shared->FarVertices, vbBytes);
+                        std::memcpy(pI, shared->FarIndices, ibBytes);
+                        vbUp->Unmap(0, nullptr);
+                        ibUp->Unmap(0, nullptr);
+                        list->CopyBufferRegion(vbGpu.Get(), 0, vbUp.Get(), 0, vbBytes);
+                        list->CopyBufferRegion(ibGpu.Get(), 0, ibUp.Get(), 0, ibBytes);
+                        Transition(vbGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        Transition(ibGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        if (farHorizonVB) staging.push_back(std::move(farHorizonVB));
+                        if (farHorizonIB) staging.push_back(std::move(farHorizonIB));
+                        staging.push_back(std::move(vbUp));
+                        staging.push_back(std::move(ibUp));
+                        farHorizonVB = std::move(vbGpu);
+                        farHorizonIB = std::move(ibGpu);
+                        farHorizonIndexCount = ic;
+                        billboardsDirty = true;
+                    }
+                }
+                else
+                    farHorizonIndexCount = 0;
+            }
             if (nextBillboards > 0 && billboardUpload && billboardBuffer)
             {
                 void* bbMapped = nullptr;
