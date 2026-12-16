@@ -1964,7 +1964,7 @@ struct NeeTriangle
 
 cbuffer NeeGuides : register(b1)
 {
-    NeeTriangle neeTriangles[1024];
+    NeeTriangle neeTriangles[768];
     uint4 neeCells[1024];
     float4 rippleSources[32];
     float4 ripplePower[8];
