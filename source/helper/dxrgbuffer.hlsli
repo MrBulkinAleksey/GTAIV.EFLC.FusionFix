@@ -1723,9 +1723,17 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
                 chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
             uint seed = Hash(index ^ (frame*0x85ebca6bu));
             glossy = Random(seed) < chance;
-            float3 d = glossy ? reflect(ray.Direction, h.worldNormal) : h.worldNormal;
-            uint oct = (d.x >= 0.0 ? 1u : 0u) | (d.y >= 0.0 ? 2u : 0u) | (d.z >= 0.0 ? 4u : 0u);
-            bin = (glossy ? 8u : 0u) | oct;
+            // Under NRD RELAX, trace diffuse bounce at checkerboard half-rate (glossy stays full-res).
+            if (!glossy && (giMode & 8388608u) != 0u && ((p.x ^ p.y ^ frame) & 1u) != 0u)
+            {
+                active = false;
+            }
+            else
+            {
+                float3 d = glossy ? reflect(ray.Direction, h.worldNormal) : h.worldNormal;
+                uint oct = (d.x >= 0.0 ? 1u : 0u) | (d.y >= 0.0 ? 2u : 0u) | (d.z >= 0.0 ? 4u : 0u);
+                bin = (glossy ? 8u : 0u) | oct;
+            }
         }
     }
     uint localRank = 0u;
@@ -2446,6 +2454,34 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base, 0.04);
     float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
+    // Bilateral 4-tap fill for checkerboard-skipped diffuse pixels under NRD RELAX.
+    if (((p.x ^ p.y ^ frame) & 1u) != 0u && RadiancePeak(diffSig.rgb) < 1e-6)
+    {
+        float3 sumD = 0.0;
+        float sumW = 0.0;
+        static const int2 offs[4] = { int2(-1,0), int2(1,0), int2(0,-1), int2(0,1) };
+        [unroll] for (uint k = 0u; k < 4u; ++k)
+        {
+            int2 q = int2(p) + offs[k];
+            if (any(q < 0) || any(q >= int2(renderSize))) continue;
+            uint2 uq = uint2(q);
+            float4 nSig = CurrentSignal(uq);
+            if (!(nSig.w > 0.0)) continue;
+            RasterSurface ns = rasterSurfaces[uq.y * renderSize.x + uq.x];
+            if (ns.material.y & (1u << 31)) continue;
+            float3 nn = UnpackOctUint(ns.geometry.y);
+            float zRatio = abs(nSig.w - diffSig.w) / max(diffSig.w, 0.25);
+            float w = pow(saturate(dot(n, nn)), 8.0) * exp(-zRatio * 12.0);
+            if (w > 1e-4)
+            {
+                float3 nBase = max(float3(UnpackHalf2(ns.geometry.z), UnpackHalf2(ns.geometry.w).x), 0.04);
+                float3 nRad = demod ? (nSig.rgb / nBase) : nSig.rgb;
+                sumD += nRad * w;
+                sumW += w;
+            }
+        }
+        if (sumW > 1e-4) diffRad = sumD / sumW;
+    }
     float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
     diffRad = all(isfinite(diffRad)) ? clamp(diffRad, 0.0, 65504.0) : 0.0;
     specRad = all(isfinite(specRad)) ? clamp(specRad, 0.0, 65504.0) : 0.0;

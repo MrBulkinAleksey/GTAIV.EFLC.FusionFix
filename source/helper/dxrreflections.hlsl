@@ -653,7 +653,8 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
     while (q.Proceed())
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection()))
+            (q.CandidateTriangleRayT() > 25.0 ||
+                AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection())))
             q.CommitNonOpaqueTriangleHit();
     }
     distanceHit = -1.0;
@@ -1593,7 +1594,8 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
             }
             continue;
         }
-        if (AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
+        if ((coarse && query.CandidateTriangleRayT() > 25.0) ||
+            AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
             query.CommitNonOpaqueTriangleHit();
     }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
