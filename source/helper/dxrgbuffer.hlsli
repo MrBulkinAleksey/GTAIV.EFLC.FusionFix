@@ -1478,9 +1478,9 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             specBounce *= trans;
         }
         // Keep primary shading and high-frequency pane reflections sharp.
-        // Dynamic meshes (vehicles, peds) reproject via per-pixel velocity + depth validation.
-        bool stable = solid && !water && !hit.ticker && !tag && t < 0.0 &&
-            !s.panes.y && tint == 0x3fffffffu;
+        // Semi-transparent smoke/particles and glass tint attenuate bounce without
+        // disabling temporal/spatial GI denoising on the solid surface behind them.
+        bool stable = solid && !water && !hit.ticker && emission.a >= 0.05;
         float z = reach*dot(worldToClip[3].xyz,ray.Direction);
         if (!all(isfinite(bounce))) bounce = 0.0;
         if (!all(isfinite(specBounce))) specBounce = 0.0;
