@@ -303,7 +303,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 r.filterFailed = true;
                 log("DX12 spatial filter unavailable, using temporal only: %s",ex.what());
             }
-            if (!r.nrdPipeFailed && nrd.Initialize(device.Get(), activeWidth, activeHeight, log))
+            if (!r.nrdPipeFailed && nrd.Initialize(device, activeWidth, activeHeight, log))
             {
                 try
                 {
