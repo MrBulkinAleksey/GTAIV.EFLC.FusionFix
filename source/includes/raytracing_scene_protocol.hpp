@@ -37,6 +37,10 @@ namespace RayTracingSceneProtocol
 
     // These are properties of the source shaders, kept with the adapter
     // so old recordings can be translated without the game or its runtime.
+    // Five rows of orange corona sprites, including signs in building atlases.
+    constexpr uint32_t TickerStyle = RenderScene::DisplayStyle(5,8.38f,4.21f,0.f,true);
+    static_assert(TickerStyle != 0);
+
     inline void SetMaterialInputs(FrameData& frame, uint32_t signalRows)
     {
         auto& m = frame.Materials;

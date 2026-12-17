@@ -7040,7 +7040,7 @@ namespace
             out.Tickers = tickers.data;
         if (reflectedTickers.frame == FrameHistory::Frame() && reflectedTickers.data.Count)
             AppendReflectedTickers(out.Tickers, reflectedTickers.data);
-        out.Tickers.LensReplayMask = (RenderSkip::lensReplays ? 1u : 0u) | (RenderSkip::signalReplays ? 2u : 0u) |
+        out.Tickers.LensReplayMask = Protocol::TickerStyle | (RenderSkip::lensReplays ? 1u : 0u) | (RenderSkip::signalReplays ? 2u : 0u) |
             (RenderSkip::sirenReplays ? 4u : 0u);
         if (debugSceneLog)
         {

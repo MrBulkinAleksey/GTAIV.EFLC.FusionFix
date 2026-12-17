@@ -396,11 +396,23 @@ namespace RenderScene
     };
     struct TickerData
     {
-        uint32_t Count, Columns, Dots, LensReplayMask; // screen colour contains controlled (1), banded (2), flashing (4) emitters
+        // Low three bits indicate controlled, banded and flashing sources in
+        // the screen colour. The remaining bits describe the emissive display.
+        uint32_t Count, Columns, Dots, LensReplayMask;
         TickerRun Runs[MaxTickerRuns];
         uint8_t Masks[MaxTickerColumns];
     };
     static_assert(sizeof(TickerData) == 16 + 96 * 32 + 4096);
+
+    // One byte per column, one bit per row. Zero denotes an invalid style.
+    constexpr uint32_t DisplayStyle(uint32_t rows, float red, float green, float blue, bool projectOnWalls = false)
+    {
+        constexpr float peak = 255.f/24.f;
+        if (!rows || rows>8 || !(red>=0 && red<=peak && green>=0 && green<=peak && blue>=0 && blue<=peak)) return 0;
+        auto channel = [](float v) { return uint32_t(v*24.f+0.5f); };
+        return 128u | (projectOnWalls ? 8u : 0u) | ((rows-1u)<<4u) |
+            (channel(red)<<8u) | (channel(green)<<16u) | (channel(blue)<<24u);
+    }
 
     constexpr uint32_t MaxWindows = 16;
     struct WindowEmitter

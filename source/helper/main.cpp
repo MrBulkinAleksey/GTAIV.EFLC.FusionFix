@@ -3037,7 +3037,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                       std::wstring_view(argv[1]) == L"--scene-import" ||
                       std::wstring_view(argv[1]) == L"--scene-info"))
     {
-        const int result = SceneReplay::Command(argc,argv,&GtaIV::UpgradeArchive);
+        const int result = SceneReplay::Command(argc,argv,&GtaIV::UpgradeArchive,RayTracingSceneProtocol::TickerStyle);
         LocalFree(argv);
         return result;
     }

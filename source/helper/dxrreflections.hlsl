@@ -194,7 +194,7 @@ cbuffer Constants : register(b0)
     uint4 signMasks[64];
     float4 emissionRows[1024]; // two rows per draw, w = strength / active state
     uint4 flashMasks[2];
-    uint4 tickerInfo; // runs, columns, dots, native lens replay mask
+    uint4 tickerInfo; // runs, columns, dots, replay mask and display style
     TickerRun tickerRuns[96];
     uint4 tickerMasks[256]; // 16 columns per vector
     WindowEmitter windows[16];
@@ -1765,7 +1765,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.albedo = float3(0.45, 0.45, 0.46);
     }
     info.staticBuilding = (stamp.z & 1u) != 0u;
-    info.ticker = (stamp.w & 256u) != 0u; // InstanceFlags::Ticker
+    info.ticker = (stamp.w & 256u) != 0u; // Animated emissive backing
     // Restrict material overrides to known shader families. Keep the texture
     // response within each family, including the coarse fallback without maps.
     info.textured = diffuseSlot != 0u;
@@ -3869,9 +3869,8 @@ uint ScreenSlot(float3 position, uint slot)
     return slot ^ cacheEpoch ^ (grid.inGrid ? (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) : 0u);
 }
 
-// Intersect the live grid just in front of the solid ticker backing. The
-// native draw uses orange (0xffff8000) corona sprites, five rows per column.
-// Match its observed HDR peak and soften the edge of each reflected dot.
+// A column carries up to eight emissive dots. The producer selects
+// the number of rows and whether nearby walls may serve as a backing.
 bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float intensity)
 {
     intensity = 0.0;
@@ -3889,6 +3888,7 @@ bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float i
         runs[word] &= runs[word] - 1u;
         if (i >= min(tickerInfo.x, 96u)) break;
         const TickerRun run = tickerRuns[i];
+        if (!(run.pitch > 0.0)) continue;
         const float3 relative = hitPos - run.origin;
         const uint columns = run.range >> 16;
         const float2 axis = run.columnStep.xy;
@@ -3908,7 +3908,8 @@ bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float i
         const float u = dot(local.xy, axis) / dot(axis, axis);
         const float v = (u * run.columnStep.z - local.z) / run.pitch;
         const int2 cell = int2(floor(float2(u, v) + 0.5));
-        if (cell.x < 0 || cell.x >= int(columns) || cell.y < 0 || cell.y >= 5) continue;
+        int rows = (tickerInfo.w & 128u) ? int((tickerInfo.w>>4u)&7u)+1 : 8;
+        if (cell.x < 0 || cell.x >= int(columns) || cell.y < 0 || cell.y >= rows) continue;
         const uint col = (run.range & 65535u) + uint(cell.x);
         if (col >= min(tickerInfo.y, 4096u)) continue;
         const uint bits = tickerMasks[col >> 4][(col >> 2) & 3u];
@@ -3925,10 +3926,13 @@ bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float i
 bool ShadeTicker(HitInfo hit, float3 hitPos, float3 viewDir, out float3 colour)
 {
     colour = 0.0;
-    if ((!hit.ticker && !hit.staticBuilding) || !tickerInfo.x) return false;
+    bool project = hit.staticBuilding && (tickerInfo.w & 8u);
+    if ((!hit.ticker && !project) || !tickerInfo.x) return false;
     float intensity;
     if (!TickerAt(hitPos, viewDir, hit.ticker, hit.worldNormal, intensity)) return false;
-    colour = hit.albedo * ambientColor * ambientScale + float3(8.38, 4.21, 0.0) * intensity;
+    uint rgb = tickerInfo.w>>8u;
+    float3 radiance = (tickerInfo.w & 128u) ? float3(rgb&255u,(rgb>>8u)&255u,rgb>>16u)/24.0 : 1.0;
+    colour = hit.albedo * ambientColor * ambientScale + radiance * intensity;
     return true;
 }
 

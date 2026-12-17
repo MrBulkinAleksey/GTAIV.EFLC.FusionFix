@@ -531,7 +531,7 @@ namespace SceneReplay
         Require(!std::ferror(csv) && std::fclose(file.release())==0,"cannot write benchmark CSV");
     }
 
-    int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade)
+    int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade, uint32_t legacyDisplay)
     {
         Require(argc>=4 && argc<=9,"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
@@ -600,6 +600,8 @@ namespace SceneReplay
         {
             const auto r = reader.Next(*packet);
             auto& f = packet->Frame;
+            if (f.Tickers.Count && !(f.Tickers.LensReplayMask & 128u))
+                f.Tickers.LensReplayMask |= legacyDisplay;
             if (preview && i+1==last) *preceding = f;
             if (benchmark && i==last) selected = r;
             if (preview && i==last)
@@ -678,7 +680,7 @@ namespace SceneReplay
         return 0;
     }
 
-    int Command(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade = nullptr)
+    int Command(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade = nullptr, uint32_t legacyDisplay = 0)
     {
         int result = 1;
         try
@@ -689,7 +691,7 @@ namespace SceneReplay
                 path += L".log";
                 gLog = _wfopen(path.c_str(),L"wbx");
             }
-            result = Run(argc,argv,upgrade);
+            result = Run(argc,argv,upgrade,legacyDisplay);
         }
         catch (const std::exception& e)
         {
