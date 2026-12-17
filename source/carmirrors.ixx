@@ -333,10 +333,10 @@ namespace CarMirrors
     }
 
     // The plane's normal in the car's space: halfway between the way to the eye and the way to what the mirror shows.
-    static void Aim(const CarMirrorGlass& glass, float (&out)[3])
+    export void Aim(const CarMirrorGlass& glass, const float* eye, float (&out)[3])
     {
         std::copy_n(glass.normal, 3, out);
-        if (!eyeKnown)
+        if (!eye)
             return;
         const float* c = glass.centre;
         const bool side = glass.kind != 2;
@@ -345,9 +345,9 @@ namespace CarMirrors
                                   : std::tan(interiorAimX * 0.01745329f);
         const float rise = std::tan((side ? sideAimY : interiorAimY) * 0.01745329f);
         const float toTarget[3] = { 10.0f * across, -10.0f, 10.0f * rise };
-        float toEye[3] = { eyeInCar[0] - c[0], eyeInCar[1] - c[1], eyeInCar[2] - c[2] };
+        float toEye[3] = { eye[0] - c[0], eye[1] - c[1], eye[2] - c[2] };
         const float eyeLength = std::sqrt(Dot(toEye, toEye)), targetLength = std::sqrt(Dot(toTarget, toTarget));
-        if (eyeLength < 0.05f)
+        if (!std::isfinite(eyeLength) || eyeLength < 0.05f)
             return;
         float n[3];
         for (int i = 0; i < 3; ++i) n[i] = toEye[i] / eyeLength + toTarget[i] / targetLength;
@@ -363,7 +363,7 @@ namespace CarMirrors
     static void PlacePlane(const float* m, const CarMirrorGlass& glass)
     {
         float aimed[3], centre[3], normal[3], right[3], up[3];
-        Aim(glass, aimed);
+        Aim(glass, eyeKnown ? eyeInCar : nullptr, aimed);
         Transform(m, glass.centre, centre, true);
         Transform(m, aimed, normal, false);
         Transform(m, glass.right, right, false);

@@ -62,6 +62,7 @@ import vtablepatch;
 import procedural;
 import vehiclepaint;
 import firstperson;
+import carmirrors;
 
 namespace
 {
@@ -5235,7 +5236,7 @@ namespace
     // Match the fitted planes against the loaded drawable once per model.
     // Replacements without a matching glass patch keep their own material.
     void AddMirrors(const Candidate& car, uintptr_t modelInfo, const std::vector<std::shared_ptr<const Mesh>>& meshes,
-        const std::vector<SkinMatrix>* bones, Snapshot& scene, Stats& stats)
+        const std::vector<SkinMatrix>* bones, bool driver, Snapshot& scene, Stats& stats)
     {
         if (!modelInfo || meshes.empty() || car.distanceSquared > CloseTextureRadiusSquared) return;
         struct Layout { uint64_t signature = 0; std::vector<MirrorInset> insets; };
@@ -5288,6 +5289,20 @@ namespace
                 layout.insets.push_back({&glass,std::move(mesh),bone});
             }
         }
+        if (layout.insets.empty()) return;
+        float eye[3]{};
+        Cam camera = 0;
+        if (driver) Natives::GetRootCam(&camera);
+        if (camera)
+        {
+            float world[3]{};
+            Natives::GetCamPos(camera, &world[0], &world[1], &world[2]);
+            for (int r = 0; r < 3; ++r)
+            {
+                const auto& row = car.placement.rows[r];
+                for (int j = 0; j < 3; ++j) eye[j] += (world[r] - row[3]) * row[j];
+            }
+        }
         for (const auto& inset : layout.insets)
         {
             if (scene.instances.size() >= Protocol::MaxInstances) break;
@@ -5298,7 +5313,12 @@ namespace
             item.modelIndex = car.model;
             item.flags = car.flags;
             item.owner = car.entity;
-            const float* axes[] = {glass.right,glass.up,glass.normal,glass.centre};
+            // The inset vertices lie at z=0. Keep coverage and lift on the
+            // physical glass while column 2 steers the outgoing ray.
+            float aimed[3], centre[3];
+            CarMirrors::Aim(glass, camera ? eye : nullptr, aimed);
+            for (int j = 0; j < 3; ++j) centre[j] = glass.centre[j] + 0.002f * glass.normal[j];
+            const float* axes[] = {glass.right,glass.up,aimed,centre};
             for (int c=0; c<4; ++c)
             {
                 float v[3]{};
@@ -5317,10 +5337,7 @@ namespace
             }
             float length2 = 0.f;
             for (auto& row : item.objectToWorld)
-            {
-                row[3] += 0.002f*row[2];
                 length2 += row[2]*row[2];
-            }
             if (!(length2 > 0.5f)) continue;
             stats.triangles += item.mesh->indices.size()/3;
             scene.instances.push_back(std::move(item));
@@ -6057,6 +6074,7 @@ namespace
 
         auto snapshot = std::make_shared<Snapshot>();
         snapshot->hidePlayerHead = FirstPersonHidesHead();
+        const auto driverCar = FirstPersonInVehicle() && playerPed ? SeatedVehicle(playerPed) : 0;
         snapshot->sceneEpoch = sceneEpoch;
         snapshot->signUV.resize(staticCache.signTracks.size());
         for (size_t j = 0; j < staticCache.signTracks.size(); ++j)
@@ -6282,7 +6300,8 @@ namespace
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
             {
-                AddMirrors(candidate,models[candidate.model].info,modelMeshes,carBones.get(),*snapshot,stats);
+                AddMirrors(candidate,models[candidate.model].info,modelMeshes,carBones.get(),
+                    driverCar == candidate.entity,*snapshot,stats);
                 AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info,
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
             }
