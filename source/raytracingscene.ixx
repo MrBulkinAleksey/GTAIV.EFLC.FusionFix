@@ -4869,7 +4869,7 @@ namespace
 #include "dxrdistant.inl"
 
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted,
-        const std::vector<Protocol::Light>& lights)
+        std::span<const Protocol::Light> apertures)
     {
         namespace Sprites = RenderScene::ReflectionSprites;
         auto& fx = out.Fx;
@@ -4930,10 +4930,10 @@ namespace
         const bool cameraLamps = link.shared && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions);
         if (cameraLamps)
         {
-            for (const auto& light : lights)
+            for (const auto& aperture : apertures)
             {
                 Protocol::Billboard pair[2]{};
-                const unsigned count = Protocol::HeadlightSprites(light,out.EyePosition,pair);
+                const unsigned count = Protocol::HeadlightSprites(aperture,out.EyePosition,pair);
                 if (billboardCount+count > Protocol::MaxBillboards) break;
                 for (unsigned j=0; j<count; ++j)
                 {
@@ -5069,7 +5069,8 @@ namespace
 
     // CE component slots 50..57. Place each live lamp in the same chassis
     // transform as the geometry, even when skeleton updates lag the entity.
-    void CollectVehicleLamps(const Candidate& car, uintptr_t model, Snapshot& scene)
+    void CollectVehicleLamps(const Candidate& car, uintptr_t model,
+        const std::vector<std::shared_ptr<const Mesh>>& meshes, Snapshot& scene)
     {
         if (!model || !SceneCEBase()) return;
         auto components = Read<uintptr_t>(model+0xCC);
@@ -5085,6 +5086,15 @@ namespace
             !Copy(bones,components+50*sizeof(int32_t),sizeof(bones))) return;
         VehicleLamps lamps{};
         lamps.ownerKey = VehicleBeamHistoryKey(uint32_t(car.entity));
+        // Cache the local projection plane per drawable. Multiple cars of
+        // the same model share it regardless of their position or heading.
+        struct Fit { uint64_t signature = 0; float clearance[2]{}; unsigned fitted = 0; };
+        static std::unordered_map<uint16_t,Fit> fits;
+        auto& fit = fits[car.model];
+        uint64_t signature = model;
+        for (const auto& m : meshes) signature = signature*16777619u ^ m->id;
+        if (fit.signature != signature) fit = Fit{signature};
+        float clearance = 0.f;
         for (unsigned i=0; i<8; ++i)
         {
             Vector pos;
@@ -5094,6 +5104,23 @@ namespace
             if (!(Dot(delta,delta)<144.f)) continue;
             float local[3]{}, placed[3]{};
             for (int j=0; j<3; ++j) local[j] = Dot(delta,{root[j][0],root[j][1],root[j][2]});
+            if (i < 2 && lamps.ownerKey)
+            {
+                if (!(fit.fitted & (1u<<i)))
+                {
+                    const VehicleLamps::Point lens{local[0],local[1],local[2]};
+                    for (const auto& m : meshes)
+                    {
+                        // Controlled bulbs also participate in opaque shadow queries.
+                        if (!(m->materialFlags & Protocol::InstanceFlags::VehicleLamp) &&
+                            (m->emissive || m->decal || m->storefront || m->cutout ||
+                             (m->materialFlags & Protocol::InstanceFlags::ThinGlass))) continue;
+                        fit.clearance[i] = (std::max)(fit.clearance[i],Protocol::FrontBeamClearance(lens,m->positions));
+                    }
+                    fit.fitted |= 1u<<i;
+                }
+                clearance = (std::max)(clearance,fit.clearance[i]);
+            }
             for (int j=0; j<3; ++j)
             {
                 const auto& r = car.placement.rows[j];
@@ -5102,6 +5129,10 @@ namespace
             lamps.positions[i] = {placed[0],placed[1],placed[2]};
             lamps.valid |= 1u<<i;
         }
+        // Shift both apertures together along the chassis, never down
+        // the tilted beam. Preserve lens spacing and the visible emitters.
+        const auto& r = car.placement.rows;
+        lamps.frontOffset = {r[0][1]*clearance,r[1][1]*clearance,r[2][1]*clearance};
         if (lamps.valid) scene.lamps.push_back(lamps);
     }
 
@@ -5177,9 +5208,13 @@ namespace
                     light.HalfSpacing = 0.0f;
                     ++emergency;
                 }
-        if (snapshot && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
-            for (auto& light : lights) Protocol::BindVehicleLamps(light,snapshot->lamps);
-        FillSprites(out, submitted, lights);
+        static std::vector<Protocol::Light> apertures;
+        apertures.clear();
+        if (Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
+            for (auto& light : lights)
+                if (light.Flags & Protocol::LightFlags::Vehicle)
+                    apertures.push_back(snapshot ? Protocol::BindVehicleLamps(light,snapshot->lamps) : light);
+        FillSprites(out, submitted, apertures);
         out.PostFxGrade[3] = screenFadeAlpha.load(std::memory_order_relaxed);
         out.PostFxScreen[3] = damageVignette.load(std::memory_order_relaxed);
         if (const auto key = cinematicKey.load())
@@ -6271,10 +6306,7 @@ namespace
                 }
             }
             if (isCar)
-            {
                 ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers, vehiclePaint);
-                if (independentView) CollectVehicleLamps(candidate,models[candidate.model].info,*snapshot);
-            }
             if (isPed)
             {
                 const auto& pedMeshes = byPed.at(candidate.entity);
@@ -6413,6 +6445,7 @@ namespace
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
             {
+                if (independentView) CollectVehicleLamps(candidate,models[candidate.model].info,modelMeshes,*snapshot);
                 AddMirrors(candidate,models[candidate.model].info,modelMeshes,carBones.get(),
                     driverCar == candidate.entity,*snapshot,stats);
                 AddVehicleWheels(body.flats, vehiclePaint, candidate.entity, candidate.model, models[candidate.model].info,

@@ -2,6 +2,7 @@
 
 #include "raytracing_scene_protocol.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <span>
 
@@ -13,7 +14,25 @@ namespace RayTracingSceneProtocol
         uint32_t ownerKey = 0;
         uint32_t valid = 0;
         Point positions[8]{}; // front pair, rear pair, four indicators
+        Point frontOffset{}; // world-space clearance for the projected beam only
     };
+
+    // Model space is +Y forward. Only a lip directly below the lens
+    // can set the projection plane. Ignore the hood, ground and outliers.
+    inline float FrontBeamClearance(VehicleLamps::Point lens, std::span<const std::array<float,3>> positions)
+    {
+        float forward = 0.f;
+        for (const auto& p : positions)
+        {
+            const float depth = p[1]-lens.y, drop = lens.z-p[2];
+            // Clear downward rays up to about 68 degrees. A lower lip
+            // needs less setback compensation than a recessed lens.
+            if (depth > 0.f && depth <= 0.40f && drop >= 0.f && drop <= 0.25f &&
+                std::abs(p[0]-lens.x) <= 0.16f)
+                forward = (std::max)(forward,depth-0.4f*drop);
+        }
+        return (std::min)(forward,0.30f);
+    }
 
     inline unsigned HeadlightSprites(const Light& light, const float (&eye)[3], Billboard (&sprites)[2])
     {
@@ -60,15 +79,16 @@ namespace RayTracingSceneProtocol
         return channel == 6u || (channel < 2u && IsBrakeProjection(light) && light.OuterCos < 0.4f);
     }
 
-    inline void BindVehicleLamps(Light& light, std::span<const VehicleLamps> vehicles)
+    // Update the projection and return the physical aperture for distant sprites.
+    inline Light BindVehicleLamps(Light& light, std::span<const VehicleLamps> vehicles)
     {
         namespace F = LightFlags;
         using Point = VehicleLamps::Point;
-        if (!(light.Flags & F::Vehicle) || (light.Flags & F::Emergency)) return;
+        if (!(light.Flags & F::Vehicle) || (light.Flags & F::Emergency)) return light;
         const bool amber = light.HalfSpacing == 0.f && light.Color[0] > light.Color[1]*1.15f && light.Color[1] > light.Color[0]*0.15f &&
             light.Color[1] > light.Color[2]*1.8f;
         const uint32_t key = (light.Flags & F::Spot) && !(light.Flags & F::Fill) ? uint32_t(light.Pad[0]) : 0u;
-        if (!amber && !key) return;
+        if (!amber && !key) return light;
         const uint32_t channel = key ? (key-1u)&7u : 0u;
         const bool rearPair = key && (!amber || channel >= 4u) && RearLampPair(light,channel);
         const bool rear = channel >= 4u || (!amber && IsBrakeProjection(light));
@@ -80,11 +100,13 @@ namespace RayTracingSceneProtocol
             const float x=a.x-b.x, y=a.y-b.y, z=a.z-b.z;
             return x*x+y*y+z*z;
         };
-        auto tryLamp = [&](Point at, float spacing)
+        Point correction{};
+        auto tryLamp = [&](Point at, float spacing, Point offset = {})
         {
             const float distance = distanceSquared(at,origin);
             if (!(distance < best)) return;
             best = distance;
+            correction = offset;
             light.Position[0] = at.x;
             light.Position[1] = at.y;
             light.Position[2] = at.z;
@@ -101,6 +123,7 @@ namespace RayTracingSceneProtocol
             }
             const unsigned first = rear ? 2u : 0u;
             const Point a = car.positions[first], b = car.positions[first+1];
+            const Point offset = rear ? Point{} : car.frontOffset;
             const bool both = ((car.valid>>first)&3u)==3u;
             // Keep the native centre if either rear anchor is unavailable.
             // Snapping a centred beam to the nearest lamp flips sides under
@@ -110,13 +133,18 @@ namespace RayTracingSceneProtocol
             {
                 const float half = std::sqrt(distanceSquared(a,b))*0.5f;
                 if (half >= 0.15f && half <= 1.6f)
-                    tryLamp({(a.x+b.x)*0.5f,(a.y+b.y)*0.5f,(a.z+b.z)*0.5f},half);
+                    tryLamp({(a.x+b.x)*0.5f,(a.y+b.y)*0.5f,(a.z+b.z)*0.5f},half,offset);
             }
             else
             {
-                if (car.valid & (1u<<first)) tryLamp(a,0.f);
-                if (car.valid & (2u<<first)) tryLamp(b,0.f);
+                if (car.valid & (1u<<first)) tryLamp(a,0.f,offset);
+                if (car.valid & (2u<<first)) tryLamp(b,0.f,offset);
             }
         }
+        const Light aperture = light;
+        light.Position[0] += correction.x;
+        light.Position[1] += correction.y;
+        light.Position[2] += correction.z;
+        return aperture;
     }
 }

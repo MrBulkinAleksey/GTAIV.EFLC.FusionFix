@@ -75,6 +75,50 @@ TEST(rear_pair_rejects_missing_anchors_and_unrelated_vehicles)
     CHECK(front.Flags & Flags::AsymmetricBeam);
 }
 
+TEST(front_beam_uses_only_bodywork_below_and_in_front_of_the_lens)
+{
+    const Adapter::VehicleLamps::Point lens{0.63f,2.218f,0.261f};
+    const std::array<float,3> other[]{
+        {0.63f,2.10f,0.15f}, {0.63f,2.40f,0.35f}, {0.f,2.42f,0.11f},
+        {0.63f,2.44f,-0.1f}, {0.63f,2.90f,0.12f}
+    };
+    CHECK(Adapter::FrontBeamClearance(lens,other) == 0.f);
+    const std::array<float,3> bumper[]{{0.61f,2.30f,0.12f},{0.66f,2.37f,0.07f}};
+    CHECK(std::abs(Adapter::FrontBeamClearance(lens,bumper)-0.0756f) < 0.0001f);
+    const std::array<float,3> longLip[]{{0.63f,2.58f,0.18f}};
+    CHECK(Adapter::FrontBeamClearance(lens,longLip) == 0.30f);
+}
+
+TEST(front_projection_preserves_pair_spacing_and_leaves_other_lights_in_place)
+{
+    Adapter::VehicleLamps cars[]{RearAnchors()};
+    auto& car = cars[0];
+    car.valid |= 0x13u;
+    car.positions[0] = {-0.625f,0,0};
+    car.positions[1] = { 0.625f,0,0};
+    car.positions[4] = { 0.8f,0,0};
+    car.frontOffset = {0,0.15f,0};
+    auto pair = RearBeam(0u,0.f);
+    pair.Color[1] = pair.Color[2] = pair.Color[0];
+    pair.HalfSpacing = 0.6f;
+    auto single = pair;
+    const auto aperture = Adapter::BindVehicleLamps(pair,cars);
+    CHECK(aperture.Position[1] == 0.f && aperture.HalfSpacing == 0.625f);
+    CHECK(pair.Position[0] == 0.f && pair.Position[1] == 0.15f && pair.HalfSpacing == 0.625f);
+    single.Pad[0] += 2.f;
+    single.Position[0] = 0.6f;
+    Adapter::BindVehicleLamps(single,cars);
+    CHECK(single.Position[0] == 0.625f && single.Position[1] == 0.15f && single.HalfSpacing == 0.f);
+    auto rear = RearBeam(6u,0.f);
+    Adapter::BindVehicleLamps(rear,cars);
+    CHECK(rear.Position[1] == 0.f && rear.HalfSpacing == 0.75f);
+    auto indicator = RearBeam(0u,0.7f);
+    indicator.Color[1] = 30.f;
+    Adapter::BindVehicleLamps(indicator,cars);
+    CHECK(indicator.Position[0] == 0.8f && indicator.Position[1] == 0.f);
+    CHECK(car.positions[0].y == 0.f && car.positions[1].y == 0.f);
+}
+
 TEST(camera_headlights_use_lamp_spacing_direction_and_range)
 {
     Adapter::Billboard sprites[2]{};
