@@ -1,0 +1,170 @@
+diff --git a/win32_30_nv8/rage_postfx/rage_postfxPS12.asm b/win32_30_nv8/rage_postfx/rage_postfxPS12.asm
+--- a/win32_30_nv8/rage_postfx/rage_postfxPS12.asm
++++ b/win32_30_nv8/rage_postfx/rage_postfxPS12.asm
+@@ -71,2 +71,3 @@
+     def c11, 0.003921568627, 0.0019607843137, 0.996078, 0.00196078
++    def c117, 0.1031, 0.1030, 0.0973, 33.33
+     def c13, 0, 2.2, 1e-5, 0
+@@ -83,2 +84,3 @@
+     defi i0, 7, 0, 0, 0
++    dcl vPos.xy
+     dcl_texcoord v0.xy
+@@ -283,8 +285,18 @@
+     // dithering
+-    mul r1.xy, v0.xy, c44.xy
+-    dp2add r1.x, r1.xy, c118.xy, c118.w
++    // Stable pixel hash. A linear phase produces diagonal lines after sharpening.
++    mov r1.xy, vPos.xy
++    mul r1.xyz, r1.xyxx, c117
++    frc r1.xyz, r1
++    add r2.xyz, r1.yzxw, c117.w
++    dp3 r1.w, r1, r2
++    add r1.xyz, r1, r1.w
++    add r1.x, r1.x, r1.y
++    mul r1.x, r1.x, r1.z
+     frc r1.x, r1.x
+     mad r1.x, r1.x, c11.x, -c11.y
+-    add r0.xyz, r0, r1.x
+-    max oC0.xyz, r0, c1.x
++    // Soften the dither near black and keep it out of the FXAA edge signal.
++    dp3 r2.w, r0, c1.yzw
++    mad_sat r2.w, r2.w, c3.z, c2.x
++    mad r2.xyz, r1.x, r2.w, r0
++    max oC0.xyz, r2, c1.x
+     dp3 oC0.w, r0, c1.yzw // compute luma for FXAA
+diff --git a/win32_30_nv8/rage_postfx/rage_postfxPS14.asm b/win32_30_nv8/rage_postfx/rage_postfxPS14.asm
+--- a/win32_30_nv8/rage_postfx/rage_postfxPS14.asm
++++ b/win32_30_nv8/rage_postfx/rage_postfxPS14.asm
+@@ -71,2 +71,3 @@
+     def c11, 0.003921568627, 0.0019607843137, 0.996078, 0.00196078
++    def c117, 0.1031, 0.1030, 0.0973, 33.33
+     def c13, 0, 2.2, 1e-5, 0
+@@ -83,2 +84,3 @@
+     defi i0, 7, 0, 0, 0
++    dcl vPos.xy
+     dcl_texcoord v0.xy
+@@ -283,8 +285,18 @@
+     // dithering
+-    mul r1.xy, v0.xy, c44.xy
+-    dp2add r1.x, r1.xy, c118.xy, c118.w
++    // Stable pixel hash. A linear phase produces diagonal lines after sharpening.
++    mov r1.xy, vPos.xy
++    mul r1.xyz, r1.xyxx, c117
++    frc r1.xyz, r1
++    add r2.xyz, r1.yzxw, c117.w
++    dp3 r1.w, r1, r2
++    add r1.xyz, r1, r1.w
++    add r1.x, r1.x, r1.y
++    mul r1.x, r1.x, r1.z
+     frc r1.x, r1.x
+     mad r1.x, r1.x, c11.x, -c11.y
+-    add r0.xyz, r0, r1.x
+-    max oC0.xyz, r0, c1.x
++    // Soften the dither near black and keep it out of the FXAA edge signal.
++    dp3 r2.w, r0, c1.yzw
++    mad_sat r2.w, r2.w, c3.z, c2.x
++    mad r2.xyz, r1.x, r2.w, r0
++    max oC0.xyz, r2, c1.x
+     dp3 oC0.w, r0, c1.yzw // compute luma for FXAA
+diff --git a/win32_30_nv8/rage_postfx/rage_postfxPS24.asm b/win32_30_nv8/rage_postfx/rage_postfxPS24.asm
+--- a/win32_30_nv8/rage_postfx/rage_postfxPS24.asm
++++ b/win32_30_nv8/rage_postfx/rage_postfxPS24.asm
+@@ -71,2 +71,3 @@
+     def c11, 0.003921568627, 0.0019607843137, 0.996078, 0.00196078
++    def c117, 0.1031, 0.1030, 0.0973, 33.33
+     def c13, 0, 2.2, 1e-5, 0
+@@ -83,2 +84,3 @@
+     defi i0, 7, 0, 0, 0
++    dcl vPos.xy
+     dcl_texcoord v0.xy
+@@ -294,8 +296,18 @@
+     // dithering
+-    mul r1.xy, v0.xy, c44.xy
+-    dp2add r1.x, r1.xy, c118.xy, c118.w
++    // Stable pixel hash. A linear phase produces diagonal lines after sharpening.
++    mov r1.xy, vPos.xy
++    mul r1.xyz, r1.xyxx, c117
++    frc r1.xyz, r1
++    add r2.xyz, r1.yzxw, c117.w
++    dp3 r1.w, r1, r2
++    add r1.xyz, r1, r1.w
++    add r1.x, r1.x, r1.y
++    mul r1.x, r1.x, r1.z
+     frc r1.x, r1.x
+     mad r1.x, r1.x, c11.x, -c11.y
+-    add r0.xyz, r0, r1.x
+-    max oC0.xyz, r0, c1.x
++    // Soften the dither near black and keep it out of the FXAA edge signal.
++    dp3 r2.w, r0, c1.yzw
++    mad_sat r2.w, r2.w, c3.z, c2.x
++    mad r2.xyz, r1.x, r2.w, r0
++    max oC0.xyz, r2, c1.x
+     dp3 oC0.w, r0, c1.yzw // compute luma for FXAA
+diff --git a/win32_30_nv8/rage_postfx/rage_postfxPS26.asm b/win32_30_nv8/rage_postfx/rage_postfxPS26.asm
+--- a/win32_30_nv8/rage_postfx/rage_postfxPS26.asm
++++ b/win32_30_nv8/rage_postfx/rage_postfxPS26.asm
+@@ -71,2 +71,3 @@
+     def c11, 0.003921568627, 0.0019607843137, 0.996078, 0.00196078
++    def c117, 0.1031, 0.1030, 0.0973, 33.33
+     def c13, 0, 2.2, 1e-5, 0
+@@ -83,2 +84,3 @@
+     defi i0, 7, 0, 0, 0
++    dcl vPos.xy
+     dcl_texcoord v0.xy
+@@ -294,8 +296,18 @@
+     // dithering
+-    mul r1.xy, v0.xy, c44.xy
+-    dp2add r1.x, r1.xy, c118.xy, c118.w
++    // Stable pixel hash. A linear phase produces diagonal lines after sharpening.
++    mov r1.xy, vPos.xy
++    mul r1.xyz, r1.xyxx, c117
++    frc r1.xyz, r1
++    add r2.xyz, r1.yzxw, c117.w
++    dp3 r1.w, r1, r2
++    add r1.xyz, r1, r1.w
++    add r1.x, r1.x, r1.y
++    mul r1.x, r1.x, r1.z
+     frc r1.x, r1.x
+     mad r1.x, r1.x, c11.x, -c11.y
+-    add r0.xyz, r0, r1.x
+-    max oC0.xyz, r0, c1.x
++    // Soften the dither near black and keep it out of the FXAA edge signal.
++    dp3 r2.w, r0, c1.yzw
++    mad_sat r2.w, r2.w, c3.z, c2.x
++    mad r2.xyz, r1.x, r2.w, r0
++    max oC0.xyz, r2, c1.x
+     dp3 oC0.w, r0, c1.yzw // compute luma for FXAA
+diff --git a/win32_30_nv8/rage_postfx/rage_postfxPS28.asm b/win32_30_nv8/rage_postfx/rage_postfxPS28.asm
+--- a/win32_30_nv8/rage_postfx/rage_postfxPS28.asm
++++ b/win32_30_nv8/rage_postfx/rage_postfxPS28.asm
+@@ -71,2 +71,3 @@
+     def c11, 0.003921568627, 0.0019607843137, 0.996078, 0.00196078
++    def c117, 0.1031, 0.1030, 0.0973, 33.33
+     def c13, 0, 2.2, 1e-5, 0
+@@ -83,2 +84,3 @@
+     defi i0, 7, 0, 0, 0
++    dcl vPos.xy
+     dcl_texcoord v0.xy
+@@ -259,8 +261,18 @@
+     // dithering
+-    mul r1.xy, v0.xy, c44.xy
+-    dp2add r1.x, r1.xy, c118.xy, c118.w
++    // Stable pixel hash. A linear phase produces diagonal lines after sharpening.
++    mov r1.xy, vPos.xy
++    mul r1.xyz, r1.xyxx, c117
++    frc r1.xyz, r1
++    add r2.xyz, r1.yzxw, c117.w
++    dp3 r1.w, r1, r2
++    add r1.xyz, r1, r1.w
++    add r1.x, r1.x, r1.y
++    mul r1.x, r1.x, r1.z
+     frc r1.x, r1.x
+     mad r1.x, r1.x, c11.x, -c11.y
+-    add r0.xyz, r0, r1.x
+-    max oC0.xyz, r0, c1.x
++    // Soften the dither near black and keep it out of the FXAA edge signal.
++    dp3 r2.w, r0, c1.yzw
++    mad_sat r2.w, r2.w, c3.z, c2.x
++    mad r2.xyz, r1.x, r2.w, r0
++    max oC0.xyz, r2, c1.x
+     dp3 oC0.w, r0, c1.yzw // compute luma for FXAA

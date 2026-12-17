@@ -39,11 +39,14 @@ float3 Rec709Encode(float3 color)
     return (color >= 0.018f) ? powerSection : linearSection;
 }
 
-// Low-discrepancy grid dither
-// https://blog.demofox.org/2022/02/01/two-low-discrepancy-grids-plus-shaped-sampling-ldg-and-r2-ldg/
-float R2LDG(float2 pos)
+// Keep the final quantization noise fixed to the display. Offset the hash
+// from the earlier post-processing pass so the two errors do not reinforce.
+float GammaDither(float2 uv)
 {
-    return frac(dot(pos, float2(0.754877666247f, 0.569840290998f)));
+    float2 pixel = floor(globalScreenSize.xy * uv) + float2(37.0f, 113.0f);
+    float3 p = frac(pixel.xyx * float3(0.1031f, 0.1030f, 0.0973f));
+    p += dot(p, p.yzx + 33.33f);
+    return (frac((p.x + p.y) * p.z) - 0.5f) * (1.0f / 255.0f);
 }
 
 float4 PSMain_BlitXenonGamma(float2 uv : TEXCOORD0) : COLOR0
@@ -52,10 +55,7 @@ float4 PSMain_BlitXenonGamma(float2 uv : TEXCOORD0) : COLOR0
 
     color.rgb = Rec709Encode(SRGBDecode(color.rgb));
 
-    float noise = R2LDG(globalScreenSize.xy * uv);
-    noise -= 0.5f;
-
-    color.rgb += noise * (1.0f / 255.0f);
+    color.rgb += GammaDither(uv);
 
     return color;
 }
@@ -67,10 +67,7 @@ float4 PSMain_BlitCellGamma(float2 uv : TEXCOORD0) : COLOR0
     float3 clampedColor = max(color.rgb, 0.0f);
     color.rgb = pow(clampedColor, 1.2f);
 
-    float noise = R2LDG(globalScreenSize.xy * uv);
-    noise -= 0.5f;
-
-    color.rgb += noise * (1.0f / 255.0f);
+    color.rgb += GammaDither(uv);
 
     return color;
 }
