@@ -1072,8 +1072,7 @@ float3 RainStreaks(RayDesc ray, float reach)
 
 RWStructuredBuffer<uint> billboardMasks : register(u68);
 groupshared uint tileBillboards[64];
-groupshared uint tileOffsets[64];
-groupshared float tileDepth[64];
+groupshared uint tileWords[2];
 
 uint BillboardBase(uint2 tile)
 {
@@ -1122,18 +1121,29 @@ void BinBillboards(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     billboardMasks[BillboardBase(gid.xy)+lane] = mask;
 }
 
-groupshared uint tileBillboardCount;
-
 // Universal soft-depth textured billboard renderer for particles/effects in DX12 (tile-culled).
-void RenderBillboards(RayDesc ray, float reach, uint tileCount, uint2 pixel, inout float3 colour)
+void RenderBillboards(RayDesc ray, float reach, uint2 wordsLeft, uint2 pixel, inout float3 colour)
 {
-    if (!tileCount) return;
     float3 glow = 0.0;
     float3 blended = 0.0;
     float3 transmission = 1.0;
-    for (uint ti=0u; ti<tileCount; ++ti)
+    // The upload is already in front-to-back order. Walk only nonempty
+    // words, then set bits within the word, without truncating crowded tiles.
+    uint candidates = 0u, first = 0u;
+    [loop] while (candidates || any(wordsLeft))
     {
-        SceneBillboard b = sceneBillboards[tileBillboards[ti]];
+        if (!any(transmission > 0.0)) break;
+        if (!candidates)
+        {
+            uint halfIndex = wordsLeft.x ? 0u : 1u;
+            uint word = 32u*halfIndex + firstbitlow(wordsLeft[halfIndex]);
+            wordsLeft[halfIndex] &= wordsLeft[halfIndex]-1u;
+            candidates = tileBillboards[word];
+            first = word*32u;
+        }
+        uint id = first+firstbitlow(candidates);
+        candidates &= candidates-1u;
+        SceneBillboard b = sceneBillboards[id];
         float3 offset = b.position - ray.Origin;
         float t = dot(offset, ray.Direction);
         if (t+b.radius <= ray.TMin || t-b.radius > reach+0.01) continue;
@@ -2620,7 +2630,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
 [numthreads(8,8,1)]
 void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    uint tileBCount = 0u;
+    uint2 liveWords = 0u;
     if ((giMode & 64u) && billboardCount)
     {
         RayDesc axis;
@@ -2636,45 +2646,12 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             if (id >= billboardCount) break;
             if (BillboardVisible(id,axis,slope)) accepted |= 1u<<bit;
         }
-        // Keep the first 64 in upload order even when the tile overflows.
-        tileOffsets[lane] = countbits(accepted);
+        tileBillboards[lane] = accepted;
+        if (lane < 2u) tileWords[lane] = 0u;
         GroupMemoryBarrierWithGroupSync();
-        if (!lane)
-        {
-            uint sum = 0u;
-            [unroll] for (uint i=0u;i<64u;i++)
-            {
-                uint count = tileOffsets[i];
-                tileOffsets[i] = sum;
-                sum += count;
-            }
-            tileBillboardCount = min(sum,64u);
-        }
+        if (accepted) InterlockedOr(tileWords[lane >> 5u],1u << (lane & 31u));
         GroupMemoryBarrierWithGroupSync();
-        tileBCount = tileBillboardCount;
-        uint dst = tileOffsets[lane];
-        while (accepted && dst < 64u)
-        {
-            uint id = lane*32u+firstbitlow(accepted);
-            accepted &= accepted-1u;
-            tileDepth[dst] = dot(sceneBillboards[id].position-axis.Origin,axis.Direction);
-            tileBillboards[dst++] = id;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (tileBCount > 1u)
-        {
-            uint rank = 0u, id = 0u;
-            if (lane < tileBCount)
-            {
-                id = tileBillboards[lane];
-                float z = tileDepth[lane];
-                for (uint i=0u;i<tileBCount;i++)
-                    rank += (tileDepth[i]<z || (tileDepth[i]==z && i<lane)) ? 1u : 0u;
-            }
-            GroupMemoryBarrierWithGroupSync();
-            if (lane < tileBCount) tileBillboards[rank] = id;
-            GroupMemoryBarrierWithGroupSync();
-        }
+        liveWords = uint2(tileWords[0],tileWords[1]);
     }
 
     uint2 p = tid.xy;
@@ -2744,8 +2721,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             }
             colour = colour*trans+fogScatter*fogWeight;
         }
-        if ((giMode & 64u) && tileBCount)
-            RenderBillboards(ray,reach,tileBCount,p,colour);
+        if (any(liveWords))
+            RenderBillboards(ray,reach,liveWords,p,colour);
         [branch] if (giMode & RasterEffectLayer)
         {
             float4 fx = glassSceneColor[p];
