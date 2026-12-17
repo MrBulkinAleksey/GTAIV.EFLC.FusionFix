@@ -22,6 +22,7 @@ module;
 #include <thread>
 #include <raytracing_scene_protocol.hpp>
 #include <vehicle_lamps.hpp>
+#include <ticker_capture.hpp>
 #include <skin_binding.hpp>
 #include <renderer/writer.hpp>
 #include <renderer/acceleration.hpp>
@@ -7211,8 +7212,8 @@ namespace
     struct TickerCapture
     {
         Protocol::TickerData data{};
-        uint32_t frame{}, nextRun{}, previousCount{};
-        uintptr_t board{};
+        Protocol::TickerCursor cursor{};
+        uint32_t frame{};
     };
     thread_local TickerCapture tickers, reflectedTickers;
     thread_local bool reflectionOnlyBoard = false;
@@ -7268,11 +7269,7 @@ namespace
             Read<uintptr_t>(sp + 0x20) != sp + 0xc4 + runIndex * 16)
             return;
 
-        const auto first = runIndex && runIndex == capture.nextRun && board == capture.board &&
-            count >= capture.previousCount ? capture.previousCount : 0u;
-        capture.previousCount = count;
-        capture.nextRun = runIndex + 1;
-        capture.board = board;
+        const auto first = capture.cursor.Advance(board,runIndex,count);
 
         Protocol::TickerRun run{};
         const uintptr_t start = sp + 0xc0 + runIndex * 16;
@@ -7295,15 +7292,12 @@ namespace
         for (uint32_t i = first; i < count; ++i)
         {
             float dot[3];
-            if (!Copy(dot, sp + 0x2d0 + i * 16, sizeof(dot))) return;
-            const float x = dot[0] - run.Origin[0], y = dot[1] - run.Origin[1];
-            const float u = (x * dx + y * dy) / length2;
-            if (!(u > -0.5f && u < float(columns) - 0.5f)) continue;
-            const auto col = uint32_t(u + 0.5f);
-            const float v = (run.Origin[2] + col * run.Step[2] - dot[2]) / run.RowPitch;
-            if (!(v > -0.5f && v < 4.5f)) continue;
-            data.Masks[data.Columns + col] |= uint8_t(1u << uint32_t(v + 0.5f));
-            ++dots;
+            if (!Copy(dot, sp + 0x2d0 + i * 16, sizeof(dot)))
+            {
+                std::memset(data.Masks + data.Columns, 0, columns);
+                return;
+            }
+            if (Protocol::StoreTickerDot(run,dot,data.Masks)) ++dots;
         }
         data.Dots += dots;
         data.Runs[data.Count++] = run;
@@ -7317,6 +7311,8 @@ namespace
 
     void __cdecl DrawTickerWithHistory(void* dots, void* colors, uint32_t* count, void* right, void* up)
     {
+        auto& capture = reflectionOnlyBoard ? reflectedTickers : tickers;
+        capture.cursor = {};
         if (reflectionOnlyBoard)
         {
             reflectionOnlyBoard = false;
@@ -7339,7 +7335,7 @@ namespace
         {
             capture.data.Count = capture.data.Columns = capture.data.Dots = 0;
             std::memset(capture.data.Masks, 0, sizeof(capture.data.Masks));
-            capture.nextRun = 0;
+            capture.cursor = {};
             capture.frame = frame;
         }
         CaptureTickerRun(regs.esp, capture);
