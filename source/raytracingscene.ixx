@@ -3532,6 +3532,24 @@ namespace
         }
     }
 
+    struct FragmentChildren
+    {
+        uintptr_t list;
+        uint32_t count;
+    };
+
+    FragmentChildren ReadFragmentChildren(uintptr_t frag)
+    {
+        // CE 0x8DE360 indexes the array at +0xD4 and 0x8DE408 tests
+        // +0x1F3. The preceding byte counts groups, which can each own
+        // several children mapped to the same skeleton bone.
+        if (frag <= 0x10000) return {};
+        const auto list = Read<uintptr_t>(frag + 0xD4);
+        const auto count = Read<uint8_t>(frag + 0x1F3);
+        if (list <= 0x10000 || !count || count > 128) return {};
+        return {list,count};
+    }
+
     void AddVehicleWheels(uint32_t flats, const VehiclePaint& paint, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
         Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models)
     {
@@ -3547,9 +3565,8 @@ namespace
         if (first && modelInfo)
         {
             const auto frag = Read<uintptr_t>(modelInfo + 8);
-            const auto children = frag ? Read<uintptr_t>(frag + 0xD4) : 0;
-            const auto count = frag ? Read<uint8_t>(frag + 0x1F2) : 0;
-            for (int i = 0; children && count <= 128 && i < count; ++i)
+            const auto [children,count] = ReadFragmentChildren(frag);
+            for (uint32_t i = 0; i < count; ++i)
             {
                 const auto child = Read<uintptr_t>(children + i * sizeof(uintptr_t));
                 uint16_t index{};
@@ -5803,8 +5820,7 @@ namespace
                 if (distantVehicle && !hasWorldGeometry(entry->second))
                     entry->second = ReadMeshes(drawable, modelIndex, now, stats, true, selection);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
-                // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
-                // child+0x90 = undamaged rmcDrawable*).
+                // and store the undamaged component drawables at fragTypeChild +0x90.
                 const bool missingRoot = selection == DrawableMeshes::Storefronts ? entry->second.empty() : !hasWorldGeometry(entry->second);
                 const auto info = models[modelIndex].info;
                 const bool traffic = selection == DrawableMeshes::WorldAndStorefronts && info &&
@@ -5818,14 +5834,13 @@ namespace
                         const auto frag = Read<uintptr_t>(info + 8);
                         if (frag > 0x10000)
                         {
-                            const auto children = Read<uintptr_t>(frag + 0xD4);
-                            const auto childCount = Read<uint8_t>(frag + 0x1F2);
-                            if (children > 0x10000 && childCount > 0 && childCount <= 64)
+                            const auto [children,childCount] = ReadFragmentChildren(frag);
+                            if (childCount)
                             {
                                 const bool bindChildren = traffic || (candidate.flags & Protocol::InstanceFlags::Object) != 0;
                                 uintptr_t skeleton{};
                                 const bool readable = !bindChildren || Copy(&skeleton, drawable + 0x0C, sizeof(skeleton));
-                                for (uint8_t k = 0; k < childCount; ++k)
+                                for (uint32_t k = 0; k < childCount; ++k)
                                 {
                                     const auto child = Read<uintptr_t>(children + size_t(k) * sizeof(uintptr_t));
                                     if (child <= 0x10000)
