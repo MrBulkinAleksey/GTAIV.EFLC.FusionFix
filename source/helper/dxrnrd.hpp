@@ -350,7 +350,7 @@ namespace DxrNrd
             ID3D12DescriptorHeap* heaps[] = { descHeap.Get() };
             cmd->SetDescriptorHeaps(1, heaps);
 
-            const uint32_t ringSlot = frameIndex & 1u;
+            const uint32_t ringSlot = frameIndex % kRingSlots;
             uint32_t descCursor = ringSlot * kDescsPerFrame;
             uint32_t cbOffset = ringSlot * kCbBytesPerFrame;
             D3D12_GPU_VIRTUAL_ADDRESS lastCbAddr = 0;
@@ -457,6 +457,7 @@ namespace DxrNrd
         }
 
     private:
+        static constexpr uint32_t kRingSlots = 6u;
         static constexpr uint32_t kDescsPerFrame = 4096u;
         static constexpr uint32_t kCbBytesPerFrame = 65536u;
 
@@ -641,7 +642,7 @@ namespace DxrNrd
         {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = kDescsPerFrame * 2u;
+            hd.NumDescriptors = kDescsPerFrame * kRingSlots;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&descHeap))))
             {
@@ -654,7 +655,7 @@ namespace DxrNrd
             hp.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC rd{};
             rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rd.Width = kCbBytesPerFrame * 2u;
+            rd.Width = kCbBytesPerFrame * kRingSlots;
             rd.Height = 1;
             rd.DepthOrArraySize = 1;
             rd.MipLevels = 1;
