@@ -71,6 +71,7 @@
 #include "dxr_RenderClouds.h"
 #include "dxr_PrepareNrd.h"
 #include "dxr_ResolveNrd.h"
+#include "dxr_ResolveRawNrd.h"
 #include "dxrnrd.hpp"
 
 namespace DxrReflections
@@ -1782,13 +1783,21 @@ namespace DxrReflections
                                 nrd.TransitionExternal(cmd, nrd.inSpecRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                                 cmd->SetPipelineState(raster.prepareNrd.Get());
                                 cmd->Dispatch(gx,gy,1);
-                                nrd.Denoise(cmd, cb.worldToClip, cb.clipToRelativeWorld, cb.eyePosition,
+                                const bool denoised = nrd.Denoise(cmd, cb.worldToClip, cb.clipToRelativeWorld, cb.eyePosition,
                                     cb.sunDirection, cb.jitter, cb.previousJitter, width, height, cb.frame, slot,
                                     !(cb.giMode & 4u), cb.maxRayDistance);
                                 ID3D12DescriptorHeap* mainHeaps[] = { srvUavHeap.Get() };
                                 cmd->SetDescriptorHeaps(1, mainHeaps);
                                 bind(cmd);
-                                cmd->SetPipelineState(raster.resolveNrd.Get());
+                                if (!denoised)
+                                {
+                                    log("NRD dispatch validation failed, resolving raw lighting and switching to SVGF");
+                                    raster.nrdPipeFailed = true;
+                                    UavBarrier(cmd,nrd.inPenumbra.resource.Get());
+                                    UavBarrier(cmd,nrd.inDiffRadHit.resource.Get());
+                                    UavBarrier(cmd,nrd.inSpecRadHit.resource.Get());
+                                }
+                                cmd->SetPipelineState(denoised ? raster.resolveNrd.Get() : raster.resolveRawNrd.Get());
                                 cmd->Dispatch(gx,gy,1);
                             }
                             else

@@ -88,7 +88,7 @@ bool Hidden(float2 low, float2 high, float depth)
 
 float3x4 Transform(uint id)
 {
-    uint at = id * 160u + 112u;
+    uint at = id * 168u + 112u;
     return float3x4(asfloat(metadata.Load4(at)),asfloat(metadata.Load4(at+16u)),asfloat(metadata.Load4(at+32u)));
 }
 
@@ -159,7 +159,7 @@ Vertex RasterVS(uint id : SV_VertexID)
     Vertex result;
     float3 local = asfloat(vertices.Load3(indices.Load(4u*id)*12u));
     float3 world = mul(Transform(instance),float4(local,1));
-    uint extraFlags = metadata.Load(instance * 160u + 92u);
+    uint extraFlags = metadata.Load(instance * 168u + 92u);
     if (extraFlags & 65536u)
     {
         float t = float(frame) * 0.032;

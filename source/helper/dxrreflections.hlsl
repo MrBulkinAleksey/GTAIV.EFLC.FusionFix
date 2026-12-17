@@ -242,7 +242,7 @@ static const uint LightFlagAsymmetricBeam = 4096u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
-static const uint MetaStride = 160u;
+static const uint MetaStride = 168u;
 static const uint WorldMask = 0x01u;
 static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
@@ -528,6 +528,7 @@ struct HitInfo
     uint triangleKey;
     uint family;
     uint vehicleOwner;
+    uint historyOwner;
     float4 motion;
 };
 
@@ -1332,13 +1333,18 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     return result;
 }
 
+float3 TransformSurfaceNormal(float3x4 transform, float3 local)
+{
+    float3 a = transform[0].xyz, b = transform[1].xyz, c = transform[2].xyz;
+    return float3(dot(cross(b,c),local),dot(cross(c,a),local),dot(cross(a,b),local));
+}
+
 float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction)
 {
     const float3 objectNormal = UnpackOctUint(surfaceNormals.Load(triangleIndex * 4u));
-    float3 normal = float3(dot(objectToWorld[0].xyz, objectNormal), dot(objectToWorld[1].xyz, objectNormal),
-        dot(objectToWorld[2].xyz, objectNormal));
+    float3 normal = TransformSurfaceNormal(objectToWorld,objectNormal);
     const float lenSq = dot(normal, normal);
-    normal = lenSq > 1e-8 ? normal * rsqrt(lenSq) : -direction;
+    normal = lenSq > 1e-20 && isfinite(lenSq) ? normal * rsqrt(lenSq) : -direction;
     return dot(normal, direction) > 0.0 ? -normal : normal;
 }
 
@@ -1352,8 +1358,7 @@ float3 ShadingNormal(uint offset, uint face, float2 bary, float3x4 transform,
         uint3 codes = surfaceUvs.Load3(offset*4u + face*12u);
         float3 local = UnpackOctUint(codes.x)*(1.0-bary.x-bary.y) +
             UnpackOctUint(codes.y)*bary.x + UnpackOctUint(codes.z)*bary.y;
-        float3 a = transform[0].xyz, b = transform[1].xyz, c = transform[2].xyz;
-        float3 n = float3(dot(cross(b,c),local),dot(cross(c,a),local),dot(cross(a,b),local));
+        float3 n = TransformSurfaceNormal(transform,local);
         float n2 = dot(n,n);
         if (n2 > 1e-20)
         {
@@ -1480,6 +1485,20 @@ float FinishGrain(float3 local, float footprint)
     return (fleck*(0.6+0.8*float(h>>24u)/255.0)-0.07)*(1.0-smoothstep(0.25,1.0,footprint*230.0));
 }
 
+float3 PoseDelta(uint word)
+{
+    uint2 code = surfaceUvs.Load2(word*4u);
+    return float3(UnpackHalf2(code.x),f16tof32(code.y));
+}
+
+float3 PreviousPose(float3 position, uint tableOffset, uint primitiveId, float2 bary)
+{
+    if (!tableOffset) return position;
+    uint3 words = tableOffset - surfaceUvs.Load3(tableOffset*4u+primitiveId*12u);
+    return position + PoseDelta(words.x)*(1.0-bary.x-bary.y) +
+        PoseDelta(words.y)*bary.x + PoseDelta(words.z)*bary.y;
+}
+
 bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instanceId,
     uint primitiveId, float2 bary, float3x4 objectToWorld, float3 objectPosition, float coneWidth = 0.0)
 {
@@ -1487,6 +1506,9 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint address = instanceId * MetaStride;
     const uint4 stamp = instanceMeta.Load4(address + 80u);
     const uint4 surface = instanceMeta.Load4(address + 96u);
+    uint2 temporal = instanceMeta.Load2(address+160u);
+    info.historyOwner = temporal.x;
+    info.dynamic = info.dynamic || temporal.x != 0u;
     info.dry = (surface.x & 1u) != 0u;
     const uint profile = (surface.x & 16384u) ? ((meta.w >> 24u) & 7u) : 0u;
     float4 detail = 0.0;
@@ -1915,6 +1937,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     info.roughness = sqrt(saturate(info.roughness*info.roughness+normalVariance));
     if ((stamp.y & 1u) && stamp.x == frame)
     {
+        objectPosition = PreviousPose(objectPosition,temporal.y,primitiveId,bary);
         const float3 world = ray.Origin + ray.Direction * info.t;
         const float4 localPos = float4(objectPosition, 1.0);
         const float3 previous = float3(dot(asfloat(instanceMeta.Load4(address + 32u)), localPos),
@@ -2168,13 +2191,14 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
             if (stamp.x == frame && (stamp.y & 1u))
             {
                 float3 world = ray.Origin + pane.t * ray.Direction;
-                float4 local = float4(mul(q.CandidateWorldToObject3x4(), float4(world,1)),1);
+                float3 objectPoint = mul(q.CandidateWorldToObject3x4(), float4(world,1));
+                float4 local = float4(PreviousPose(objectPoint,instanceMeta.Load(address+164u),
+                    q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics()),1);
                 float3 prev = float3(dot(asfloat(instanceMeta.Load4(address+32u)),local),
                     dot(asfloat(instanceMeta.Load4(address+48u)),local), dot(asfloat(instanceMeta.Load4(address+64u)),local));
                 if (length(prev-world) < 8.0) pane.motion = float4(prev-world,1);
             }
-            float interfaceMask = captureAll ? smoothstep(0.005, 0.08, coverage) : coverage;
-            pane.weight = interfaceMask * (2.0 * fresnel / (1.0 + fresnel));
+            pane.weight = coverage * (2.0 * fresnel / (1.0 + fresnel));
         }
         float3 attenuation = lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
         if (!complete)
@@ -2877,8 +2901,10 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
 
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
-float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight)
+float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
+    bool needWeight, out float4 guide, float cosineReach)
 {
+    guide = 0.0;
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
     if (any(cell < 0) || any(cell >= 16)) return 0.0;
@@ -2936,7 +2962,8 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     float c = saturate(dot(ray.Direction,axis));
     float ratio = nl * area * c*c*c / 3.14159265;
     // Secondary hits have no companion cosine ray. Bound their grazing weights.
-    float weight = any(diffuseDir != 0.0) ? ratio / (1.0 + ratio) : min(1.0, ratio);
+    guide = float4(ray.Direction,t);
+    float weight = any(diffuseDir != 0.0) && t <= cosineReach ? ratio / (1.0 + ratio) : min(1.0, ratio);
     return emitted * weight;
 }
 
@@ -2962,8 +2989,9 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
 }
 
 float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, float lampWeight, out float lampScale)
+    bool needWeight, float lampWeight, out float lampScale, out float4 guide, float cosineReach)
 {
+    guide = 0.0;
     lampScale = 1.0;
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy - 64.0) / 8.0));
@@ -2983,7 +3011,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
-    if (total <= 1e-6) return SampleSignBounds(origin, n, diffuseDir, state, diffuseWeight, needWeight);
+    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach);
 
     // Combine the triangle proposals and the resampled local-light tail before
     // tracing visibility. Keep both reciprocal selection probabilities bounded.
@@ -3034,13 +3062,15 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     float density = NeePdf(ids, weights, origin, ray.Direction);
     if (density <= 0.0) return 0.0;
     float cosine = saturate(dot(n,ray.Direction)) / 3.14159265;
-    return emitted * (emitterScale*min(1.0, cosine / (density + (companion ? cosine : 0.0))));
+    guide = float4(ray.Direction,t);
+    return emitted * (emitterScale*min(1.0, cosine / (density + (companion && t <= cosineReach ? cosine : 0.0))));
 }
 
 float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight = true)
 {
     float unused;
-    return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused);
+    float4 guide;
+    return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,16.0);
 }
 
 // Pick a point on each bounded editor light. Axis is the outward normal of
@@ -3352,7 +3382,7 @@ float3 LightTransmission(float3 origin, float3 direction, float minT, float limi
     return PaneTransmission(segment,limit,(giMode & 64u) ? (8u | StorefrontMask) : 8u);
 }
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false)
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false, float emitterWeight = 1.0)
 {
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
@@ -3731,11 +3761,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             gSelectedLamp = chosen | (count<<8u) | (f32tof16(min(65504.0,reservoirTotal/chosenScore))<<16u);
     }
 #endif
-    if ((!diffuseBounce || !directOnly) && (flags & FlagEmissive) && (flags & FlagHasEmissive))
+    if (emitterWeight > 0.0 && (!diffuseBounce || !directOnly) && (flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
         float unused, scale;
-        diffuse += albedo * SampleEmitter(worldPos+normal*0.04,normal,0.0,state,unused,false,
-            reuseDirect && chosenScore > 0.002 ? reservoirTotal : 0.0,scale);
+        float4 guide;
+        diffuse += emitterWeight * albedo * SampleEmitter(worldPos+normal*0.04,normal,0.0,state,unused,false,
+            reuseDirect && chosenScore > 0.002 ? reservoirTotal : 0.0,scale,guide,16.0);
         reservoirTotal *= scale;
     }
     if (chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0)
@@ -4550,7 +4581,7 @@ float3 FogSign(float3 p)
 
 // Only integrate from the reflector to the reflected object. The camera
 // segment is already in ResolveLighting. Alpha attenuates sharp sources too.
-float4 ReflectedAir(RayDesc ray, float reach)
+float4 ReflectedAir(RayDesc ray, float reach, bool transmissionOnly = false)
 {
     float4 air = float4(0,0,0,1);
     if (!(flags & FlagFog) || debugView || reach < 0.5 || (eyePosition.w <= 0.0 && fogLightDensity <= 0.0)) return air;
@@ -4564,6 +4595,13 @@ float4 ReflectedAir(RayDesc ray, float reach)
         float3 p = ray.Origin + (float(j) + 0.5) * ds * ray.Direction;
         float2 weights = AirWeights(p,ds);
         float opacity = weights.x;
+        // Reconnecting an endpoint only needs extinction. Scattering is
+        // sampled on the original path, including its light visibility rays.
+        if (transmissionOnly)
+        {
+            air.a *= 1.0-opacity;
+            continue;
+        }
         float3 sun = 0.0, lamp = 0.0;
         CountEvent(46);
         float4 incident;
@@ -7440,8 +7478,9 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
 }
 
 float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
-    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction)
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction, out float4 connection)
 {
+    connection = 0.0;
     CountEvent(24);
     reuseFraction = 0.0;
     if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
@@ -7576,6 +7615,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
                 abs(lengthNow-float(chosen.tail >> 8u)/32.0) > 0.02) return fresh;
             CountEvent(58);
         }
+        connection = float4(testRay.Direction,distanceToHit);
         CountEvent(26);
     }
     // Store the same energy that can reach the receiver. Otherwise a
@@ -8015,7 +8055,10 @@ bool WriteLightingSample(uint3 id)
         // Only the diffuse bounce participates. Emissive sampling and native
         // storefront corrections stay current even when the bounce is reused.
         if (giMode && solid)
-            indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse);
+        {
+            float4 unusedConnection;
+            indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse, unusedConnection);
+        }
         indirect += directEmission + glossy;
         if (areaCount && (flags & FlagEmissive))
             indirect += EditedLight(origin,n,state);

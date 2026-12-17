@@ -1,6 +1,6 @@
 // Bind buffer: indices, positions, weights and bone indices, optional oct32 normals and UVs.
-// Output: positions, face normals, optional corner normals, tangent pairs, scratch.
-// Faces, corners and tangent pairs share one copy to the shading buffer.
+// Output: positions, face normals, optional corners, tangents, pose deltas, scratch.
+// Faces, corners, tangent pairs and vertex motion share one copy to the shading buffer.
 ByteAddressBuffer bindMesh : register(t0);
 ByteAddressBuffer palette : register(t1);
 RWByteAddressBuffer posed : register(u0);
@@ -20,7 +20,22 @@ uint PackNormal(float3 n)
 
 uint CornerStart() { return vertices*12u + (indices/3u)*4u; }
 uint TangentStart() { return CornerStart() + ((poseFlags & 1u) ? indices*4u : 0u); }
-uint ScratchStart() { return TangentStart() + ((poseFlags & 2u) ? (indices/3u)*8u : 0u); }
+uint MotionStart() { return TangentStart() + ((poseFlags & 2u) ? (indices/3u)*8u : 0u); }
+uint ScratchStart() { return MotionStart() + ((poseFlags & 4u) ? vertices*8u : 0u); }
+
+// Capture the old local pose before overwriting the persistent vertex.
+// Half precision deltas preserve small motion far from the local origin.
+void StorePose(uint i, float3 position)
+{
+    if (poseFlags & 4u)
+    {
+        float3 delta = 0.0;
+        if (poseFlags & 8u) delta = asfloat(posed.Load3(i*12u))-position;
+        uint3 code = f32tof16(all(isfinite(delta)) ? clamp(delta,-65504.0,65504.0) : 0.0);
+        posed.Store2(MotionStart()+8u*i,uint2(code.x | (code.y<<16u),code.z));
+    }
+    posed.Store3(i*12u,asuint(position));
+}
 
 float2 BindUV(uint i)
 {
@@ -75,7 +90,7 @@ void Skin(uint i : SV_DispatchThreadID)
                 dz += (gradient.z*w.x*w.y)*displacement;
             }
         }
-        posed.Store3(i*12, asuint(p + delta));
+        StorePose(i,p+delta);
         if (poseFlags & 1u) PoseNormal(i,dx,dy,dz);
         return;
     }
@@ -100,7 +115,7 @@ void Skin(uint i : SV_DispatchThreadID)
         total += float(w);
     }
     bool valid = total > 2.55 && all(isfinite(result));
-    posed.Store3(i * 12, asuint(valid ? result / total : p));
+    StorePose(i,valid ? result / total : p);
     if (poseFlags & 1u)
     {
         if (valid) PoseNormal(i,axisX/total,axisY/total,axisZ/total);

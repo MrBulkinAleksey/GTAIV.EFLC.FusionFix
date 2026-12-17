@@ -7846,7 +7846,8 @@ namespace
                     const bool independent = reader.ReadInteger("DEBUG", "RayTracingIndependentCamera", 0) != 0 ||
                         reader.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
                     disabledRaster = (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & Protocol::RasterDisable::UserMask) |
-                        ((uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterExperiments", 114)) <<
+                        ((uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterExperiments",
+                            Protocol::CameraProfile::Standard >> Protocol::RasterExperiment::Shift)) <<
                             Protocol::RasterExperiment::Shift) & Protocol::RasterExperiment::Mask) |
                         (independent ? Protocol::RasterDisable::ScreenInputs : 0u);
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));

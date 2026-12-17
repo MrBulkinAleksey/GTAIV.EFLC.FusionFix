@@ -1,6 +1,6 @@
 // Private members of Pass. Draw packet uploads and telemetry follow the
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
-static constexpr UINT RasterSurfaceStride = 11u * sizeof(uint32_t);
+static constexpr UINT RasterSurfaceStride = 10u * sizeof(uint32_t);
 static constexpr UINT RasterCountsOffset = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
 static constexpr UINT RasterReadbackStride = RasterCountsOffset + 16u;
 struct RasterState
@@ -11,7 +11,7 @@ struct RasterState
     ComPtr<ID3D12Resource> farTarget, farDepth;
     ComPtr<ID3D12DescriptorHeap> farRtv, farDsv;
     bool farFailed = false;
-    ComPtr<ID3D12PipelineState> prepareNrd, resolveNrd;
+    ComPtr<ID3D12PipelineState> prepareNrd, resolveNrd, resolveRawNrd;
     bool nrdPipeFailed = false, nrdReady = false;
     ComPtr<ID3D12PipelineState> postFxExtract, postFxCombine;
     bool postFxFailed = false;
@@ -188,10 +188,6 @@ void CreateRasterTargets()
     r.gbuffer = MakeBuffer(texWidth*texHeight*RasterSurfaceStride);
     r.deviceDepth = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R32_FLOAT);
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
-    for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
-    for (auto& h : r.specHistory) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
-    r.filterScratch = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
-    for (auto& m : r.moments) m = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
 void CreateRasterClouds()
@@ -422,7 +418,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 try
                 {
                     r.nrdReady = Pipeline(r.prepareNrd,log,"PrepareNrd",DxrPrepareNrdShader) &&
-                        Pipeline(r.resolveNrd,log,"ResolveNrd",DxrResolveNrdShader);
+                        Pipeline(r.resolveNrd,log,"ResolveNrd",DxrResolveNrdShader) &&
+                        Pipeline(r.resolveRawNrd,log,"ResolveRawNrd",DxrResolveRawNrdShader);
                 }
                 catch (const std::exception& ex)
                 {
@@ -516,10 +513,30 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 far horizon raster unavailable: %s", ex.what());
             }
         }
-        if (!r.upload)
+        // Visibility/debug views do not consume the bounce histories.
+        // Allocate on first use and retain across mode changes for in-flight lists.
+        const bool newTargets = !r.upload;
+        if (newTargets) CreateRasterTargets();
+        bool grew = newTargets;
+        if (mode >= 21u)
         {
-            CreateRasterTargets();
-            log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*(RasterSurfaceStride+64)/1048576.0);
+            auto ensureSignal = [&](ComPtr<ID3D12Resource>& signal)
+            {
+                if (signal) return;
+                signal = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
+                grew = true;
+            };
+            for (auto& h : r.history) ensureSignal(h);
+            for (auto& m : r.moments) ensureSignal(m);
+            if (compact) for (auto& h : r.specHistory) ensureSignal(h);
+            if (r.nrdReady || r.filterFinal || (options & Protocol::RasterExperiment::PostFx))
+                ensureSignal(r.filterScratch);
+        }
+        if (grew)
+        {
+            const UINT stride = RasterSurfaceStride + 8u + (r.history[0] ? 32u : 0u) +
+                (r.specHistory[0] ? 16u : 0u) + (r.filterScratch ? 8u : 0u);
+            log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*stride/1048576.0);
         }
         if (r.exportGuides && !r.diffuseAlbedo)
         {

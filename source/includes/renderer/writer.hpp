@@ -166,12 +166,13 @@ namespace RenderScene
         Writer(const Writer&) = delete;
         Writer& operator=(const Writer&) = delete;
 
-        FrameData& Begin(uint32_t epoch, uint32_t index)
+        FrameData& Begin(uint32_t epoch, uint32_t index, uint32_t cameraOptions = CameraProfile::Standalone)
         {
             packet.Signature = Magic;
             packet.InstanceCount = packet.DynamicCount = packet.MotionOnly = 0;
             packet.GeometryBytes = packet.TextureBytes = packet.SkippedByBudget = 0;
-            packet.RecordFrames = packet.RasterDisabled = meshes = 0;
+            packet.RecordFrames = meshes = 0;
+            packet.RasterDisabled = cameraOptions;
             packet.BillboardCount = 0;
             packet.WaterMap = {};
             packet.NearWaterMap = {};

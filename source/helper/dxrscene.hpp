@@ -49,8 +49,9 @@ namespace DxrScene
         uint32_t motionFrame, motionAndNormals, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
         uint32_t surface, layers, tint, damage;
         float current[3][4]; // deferred hit material frame
+        uint32_t historyOwner, poseDeltaOffset; // independent of material payloads
     };
-    static_assert(sizeof(InstanceMeta) == 160 && offsetof(InstanceMeta, surface) == 96);
+    static_assert(sizeof(InstanceMeta) == 168 && offsetof(InstanceMeta, historyOwner) == 160 && offsetof(InstanceMeta, surface) == 96);
 
 #if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT) && D3D12_SDK_VERSION >= 619
     inline bool SupportsOpacityMaps(ID3D12Device* device)
@@ -550,14 +551,16 @@ namespace DxrScene
             bool colors = false, tangents = false;
             uint32_t smoothOffset = 0;
             // dxrskin.hlsl writes faces, optional corners and tangent pairs contiguously.
-            static constexpr uint32_t Corners = 1u, TangentPairs = 2u;
+            static constexpr uint32_t Corners = 1u, TangentPairs = 2u, PoseDelta = 4u, Refit = 8u;
+            uint32_t refitFrame = 0, poseIndices = 0;
             uint32_t poseFlags = 0;
-            static uint32_t PoseWords(uint32_t flags, uint32_t count)
+            static uint32_t PoseWords(uint32_t flags, uint32_t count, uint32_t vertexCount)
             {
                 return count/3u + ((flags & Corners) ? count : 0u) +
-                    ((flags & TangentPairs) ? count/3u*2u : 0u);
+                    ((flags & TangentPairs) ? count/3u*2u : 0u) +
+                    ((flags & PoseDelta) ? vertexCount*2u : 0u);
             }
-            uint32_t NormalWords() const { return PoseWords(poseFlags, indices); }
+            uint32_t NormalWords() const { return PoseWords(poseFlags, indices, vertices); }
             uint32_t Words() const { return NormalWords() + uint32_t(uvs.size()); }
             uint32_t triangleOffset = 0, blockerOffset = 0, rasterOffset = 0;
             bool dynamic = false;
@@ -2062,10 +2065,11 @@ namespace DxrScene
             const bool posedNormals = dynamic && (mesh.Flags & Protocol::GeometryFlags::HasNormals);
             const uint64_t vertexNormalBytes = posedNormals ? uint64_t(mesh.Vertices)*4 : 0;
             const bool posedTangents = dynamic && hasUvs && (mesh.Flags & Protocol::GeometryFlags::Tangents);
-            const uint32_t poseFlags = (posedNormals ? Bottom::Corners : 0u) | (posedTangents ? Bottom::TangentPairs : 0u);
+            const uint32_t poseFlags = (posedNormals ? Bottom::Corners : 0u) | (posedTangents ? Bottom::TangentPairs : 0u) |
+                (dynamic ? Bottom::PoseDelta : 0u);
             const uint64_t bindAttributes = indexBytes + uint64_t(mesh.Vertices)*20;
             const auto bindBytes = bindAttributes + vertexNormalBytes + (posedTangents ? uint64_t(mesh.Vertices)*4 : 0);
-            const auto posedBytes = vertexBytes + Bottom::PoseWords(poseFlags,mesh.Indices)*4ull + vertexNormalBytes;
+            const auto posedBytes = vertexBytes + Bottom::PoseWords(poseFlags,mesh.Indices,mesh.Vertices)*4ull + vertexNormalBytes;
             const auto bytes = allocationBytes(sizes.ResultDataMaxSizeInBytes) +
                 (dynamic ? allocationBytes(posedBytes) + allocationBytes(bindBytes) :
                  (shared->Frame.SceneEpoch & Protocol::RasterEpoch) ? vertexBytes + indexBytes : 0u);
@@ -2284,6 +2288,18 @@ namespace DxrScene
                 attributes.resize(first + (vertexBytes + indexBytes) / 4);
                 std::memcpy(attributes.data()+first,data,vertexBytes+indexBytes);
             }
+            if (poseFlags & Bottom::PoseDelta)
+            {
+                // Index the per-vertex motion stream backwards from this static
+                // table. Repacking then needs no fixups or per-refit index copy.
+                entry.poseIndices = uint32_t(attributes.size());
+                attributes.reserve(attributes.size()+mesh.Indices);
+                for (uint32_t k = 0; k < mesh.Indices; ++k)
+                {
+                    uint32_t vertex = idx[k] < mesh.Vertices ? idx[k] : 0u;
+                    attributes.push_back(entry.poseIndices + 2u*(mesh.Vertices-vertex));
+                }
+            }
             entry.uvs = std::move(attributes);
             entry.colors = hasColors;
             entry.smoothOffset = smooth ? smoothBase : 0u;
@@ -2344,7 +2360,8 @@ namespace DxrScene
             constexpr UINT PositionSize = 3 * sizeof(float);
             std::memcpy(dynMapped + dynUploadCursor, palette, bones * 48);
             bottom.vertexState = Skin(bottom.indexBuffer.Get(), bottom.vertexBuffer.Get(), dynamicUpload->GetGPUVirtualAddress() + dynUploadCursor,
-                bottom.vertices, bottom.indices, deform ? 0u : bones, bottom.poseFlags, bottom.vertexState);
+                bottom.vertices, bottom.indices, deform ? 0u : bones, bottom.poseFlags | Bottom::Refit, bottom.vertexState);
+            bottom.refitFrame = shared->Frame.FrameIndex;
             dynUploadCursor += bones * 48;
 
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
@@ -3284,11 +3301,20 @@ namespace DxrScene
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
                 if (bottom.poseFlags & Bottom::TangentPairs)
-                    meta.tangentOffset = meta.uvOffset - tris*3u;
+                    meta.tangentOffset = meta.triangleOffset + tris + ((bottom.poseFlags & Bottom::Corners) ? tris*3u : 0u);
                 if (bottom.poseFlags & Bottom::Corners)
                     meta.motionAndNormals = (meta.triangleOffset + tris) << 1;
                 else if (bottom.smoothOffset)
                     meta.motionAndNormals = (meta.uvOffset + bottom.smoothOffset) << 1;
+                if (i < shared->DynamicCount)
+                {
+                    // An unkeyed delta retains its packet slot. Do not match
+                    // two copies of the same mesh just because their IDs agree.
+                    meta.historyOwner = instance.Owner ? instance.Owner :
+                        ((uint32_t(instance.Id ^ (instance.Id >> 32)) * 2654435761u) ^ (i+1u)) | 0x80000000u;
+                    if ((bottom.poseFlags & Bottom::PoseDelta) && bottom.refitFrame == shared->Frame.FrameIndex)
+                        meta.poseDeltaOffset = meta.triangleOffset + bottom.NormalWords() + bottom.poseIndices;
+                }
                 meta.materialSlots = instance.MaterialSlots;
                 std::memcpy(meta.current, instance.Transform, sizeof(meta.current));
                 meta.surface = instance.Surface;
@@ -3308,7 +3334,7 @@ namespace DxrScene
                 meta.diffuseTexSlot = texSlot;
                 meta.meshSlot = (emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & 8u)) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
-                if (instance.Owner && i < shared->DynamicCount && consecutive)
+                if ((instance.Owner || motion) && i < shared->DynamicCount && consecutive)
                 {
                     const auto matches = [&](size_t slotIndex)
                     {

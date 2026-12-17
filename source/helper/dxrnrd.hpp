@@ -256,7 +256,7 @@ namespace DxrNrd
 
         // Run NRD RELAX_DIFFUSE_SPECULAR on the prepared input textures.
         // Caller must re-bind its own descriptor heap and root signature afterwards.
-        void Denoise(
+        bool Denoise(
             ID3D12GraphicsCommandList* cmd,
             const float worldToClipRowMajor[4][4],
             const float clipToRelWorldRowMajor[4][4],
@@ -270,7 +270,7 @@ namespace DxrNrd
             bool resetHistory,
             float maxRayDist)
         {
-            if (!ready || !instance || width > poolWidth || height > poolHeight || ringSlot >= kRingSlots) return;
+            if (!ready || !instance || width > poolWidth || height > poolHeight || ringSlot >= kRingSlots) return false;
             resetHistory |= !hasPrevMatrices || lastNrdFrame + 1u != frameIndex;
 
             float worldToViewCol[16]{};
@@ -312,14 +312,8 @@ namespace DxrNrd
                 : nrd::AccumulationMode::CONTINUE;
             common.isMotionVectorInWorldSpace = false;
 
-            std::memcpy(prevWorldToViewCol, worldToViewCol, sizeof(worldToViewCol));
-            std::memcpy(prevViewToClipCol, viewToClipCol, sizeof(viewToClipCol));
-            lastNrdFrame = frameIndex;
-            prevRect[0] = common.rectSize[0];
-            prevRect[1] = common.rectSize[1];
-            hasPrevMatrices = true;
-
-            pSetCommonSettings(*instance, common);
+            hasPrevMatrices = false;
+            if (pSetCommonSettings(*instance, common) != nrd::Result::SUCCESS) return false;
 
             nrd::RelaxSettings relax{};
             relax.diffuseMaxAccumulatedFrameNum = 28;
@@ -335,7 +329,7 @@ namespace DxrNrd
             relax.depthThreshold = 0.005f;
             relax.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
             relax.enableAntiFirefly = true;
-            pSetDenoiserSettings(*instance, kRelaxId, &relax);
+            if (pSetDenoiserSettings(*instance, kRelaxId, &relax) != nrd::Result::SUCCESS) return false;
 
             nrd::SigmaSettings sigma{};
             sigma.lightDirection[0] = sunDir[0];
@@ -343,14 +337,52 @@ namespace DxrNrd
             sigma.lightDirection[2] = sunDir[2];
             sigma.planeDistanceSensitivity = 0.008f;
             sigma.stabilizationStrength = 0.85f;
-            pSetDenoiserSettings(*instance, kSigmaId, &sigma);
+            if (pSetDenoiserSettings(*instance, kSigmaId, &sigma) != nrd::Result::SUCCESS) return false;
 
             const nrd::Identifier ids[] = { kRelaxId, kSigmaId };
             const nrd::DispatchDesc* dispatches = nullptr;
             uint32_t dispatchCount = 0;
-            if (pGetComputeDispatches(*instance, ids, 2, dispatches, dispatchCount) != nrd::Result::SUCCESS || !dispatchCount)
-                return;
+            if (pGetComputeDispatches(*instance, ids, 2, dispatches, dispatchCount) != nrd::Result::SUCCESS || !dispatchCount || !dispatches)
+                return false;
 
+            // Validate the entire list before recording any transitions or partial writes.
+            uint64_t bytes = 0, descriptors = 0;
+            bool writesDiffuse = false, writesSpecular = false, writesShadow = false;
+            for (uint32_t di = 0; di < dispatchCount; ++di)
+            {
+                const auto& d = dispatches[di];
+                if (d.pipelineIndex >= pipelines.size() || !d.gridWidth || !d.gridHeight ||
+                    (d.resourcesNum && !d.resources)) return false;
+                const auto& pipe = pipelines[d.pipelineIndex];
+                if (!pipe.pso || !pipe.rootSig) return false;
+                if (pipe.hasConstantData && (!d.constantBufferDataMatchesPreviousDispatch || !bytes))
+                {
+                    if (!d.constantBufferData || !d.constantBufferDataSize) return false;
+                    bytes += (uint64_t(d.constantBufferDataSize) + 255ull) & ~255ull;
+                    if (bytes > kCbBytesPerFrame) return false;
+                }
+                uint32_t ri = 0;
+                for (const auto& range : pipe.ranges)
+                {
+                    descriptors += range.descriptorsNum;
+                    if (descriptors > kDescsPerFrame) return false;
+                    for (uint32_t k = 0; k < range.descriptorsNum; ++k, ++ri)
+                    {
+                        if (ri >= d.resourcesNum || d.resources[ri].descriptorType != range.descriptorType) return false;
+                        auto* tex = ResolveResource(d.resources[ri]);
+                        if (!tex || !tex->resource) return false;
+                        if (range.descriptorType == nrd::DescriptorType::STORAGE_TEXTURE)
+                        {
+                            writesDiffuse |= tex == &outDiffRadHit;
+                            writesSpecular |= tex == &outSpecRadHit;
+                            writesShadow |= tex == &outShadow;
+                        }
+                    }
+                }
+                if (ri != d.resourcesNum) return false;
+            }
+
+            if (!writesDiffuse || !writesSpecular || !writesShadow) return false;
             ID3D12DescriptorHeap* heaps[] = { descHeap.Get() };
             cmd->SetDescriptorHeaps(1, heaps);
 
@@ -365,14 +397,12 @@ namespace DxrNrd
             for (uint32_t di = 0; di < dispatchCount; ++di)
             {
                 const nrd::DispatchDesc& d = dispatches[di];
-                if (d.pipelineIndex >= pipelines.size()) continue;
                 const PipelineEntry& pipe = pipelines[d.pipelineIndex];
 
                 barriers.clear();
                 for (uint32_t ri = 0; ri < d.resourcesNum; ++ri)
                 {
                     TrackedTexture* tex = ResolveResource(d.resources[ri]);
-                    if (!tex || !tex->resource) continue;
                     const D3D12_RESOURCE_STATES needed =
                         (d.resources[ri].descriptorType == nrd::DescriptorType::STORAGE_TEXTURE)
                             ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -408,12 +438,9 @@ namespace DxrNrd
                     if (d.constantBufferDataSize > 0 && (!d.constantBufferDataMatchesPreviousDispatch || lastCbAddr == 0))
                     {
                         const uint32_t aligned = (d.constantBufferDataSize + 255u) & ~255u;
-                        if (cbOffset + aligned <= (ringSlot + 1u) * kCbBytesPerFrame)
-                        {
-                            std::memcpy(cbMapped + cbOffset, d.constantBufferData, d.constantBufferDataSize);
-                            lastCbAddr = cbBuffer->GetGPUVirtualAddress() + cbOffset;
-                            cbOffset += aligned;
-                        }
+                        std::memcpy(cbMapped + cbOffset, d.constantBufferData, d.constantBufferDataSize);
+                        lastCbAddr = cbBuffer->GetGPUVirtualAddress() + cbOffset;
+                        cbOffset += aligned;
                     }
                     cmd->SetComputeRootConstantBufferView(rootParam++, lastCbAddr);
                 }
@@ -421,7 +448,6 @@ namespace DxrNrd
                 uint32_t resIdx = 0;
                 for (const auto& range : pipe.ranges)
                 {
-                    if (descCursor + range.descriptorsNum > (ringSlot + 1u) * kDescsPerFrame) break;
                     const D3D12_GPU_DESCRIPTOR_HANDLE tableGpu = {
                         descHeap->GetGPUDescriptorHandleForHeapStart().ptr + SIZE_T(descCursor) * descStride
                     };
@@ -458,6 +484,13 @@ namespace DxrNrd
             TransitionExternal(cmd, outDiffRadHit, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             TransitionExternal(cmd, outSpecRadHit, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             TransitionExternal(cmd, outShadow, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            std::memcpy(prevWorldToViewCol, worldToViewCol, sizeof(worldToViewCol));
+            std::memcpy(prevViewToClipCol, viewToClipCol, sizeof(viewToClipCol));
+            lastNrdFrame = frameIndex;
+            prevRect[0] = common.rectSize[0];
+            prevRect[1] = common.rectSize[1];
+            hasPrevMatrices = true;
+            return true;
         }
 
     private:

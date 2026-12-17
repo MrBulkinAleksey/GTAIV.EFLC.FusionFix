@@ -75,7 +75,8 @@ $shaders = @(
     @("cs_6_5", "UpdateSkyCloudLut",   "-O3 -D DXR_RASTER=1",          "DxrSkyCloudLutShader",        "dxr_SkyCloudLut.h",         "dxrreflections.hlsl"),
     @("cs_6_5", "RenderClouds",        "-O3 -D DXR_RASTER=1",          "DxrRenderCloudsShader",       "dxr_RenderClouds.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "PrepareNrd",          "-O3 -D DXR_RASTER=1",          "DxrPrepareNrdShader",         "dxr_PrepareNrd.h",          "dxrreflections.hlsl"),
-    @("cs_6_5", "ResolveNrd",          "-O3 -D DXR_RASTER=1",          "DxrResolveNrdShader",         "dxr_ResolveNrd.h",          "dxrreflections.hlsl")
+    @("cs_6_5", "ResolveNrd",          "-O3 -D DXR_RASTER=1",          "DxrResolveNrdShader",         "dxr_ResolveNrd.h",          "dxrreflections.hlsl"),
+    @("cs_6_5", "ResolveNrd",          "-O3 -D DXR_RASTER=1 -D DXR_NRD_RAW=1", "DxrResolveRawNrdShader", "dxr_ResolveRawNrd.h",   "dxrreflections.hlsl")
 )
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()

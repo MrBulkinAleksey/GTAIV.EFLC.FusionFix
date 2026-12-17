@@ -497,6 +497,15 @@ namespace RenderScene
             FastDiffuse | DemodFilter | CompactedBounce | RasterPrimary | PostFx;
     }
 
+    // Shared defaults for new cameras. Recorded packets retain their original options.
+    namespace CameraProfile
+    {
+        constexpr uint32_t Standard = RasterExperiment::WorldCache | RasterExperiment::FastDiffuse |
+            RasterExperiment::DemodFilter | RasterExperiment::CompactedBounce;
+        constexpr uint32_t Standalone = Standard | RasterDisable::ScreenInputs;
+        constexpr uint32_t StandaloneSvgf = Standalone | RasterExperiment::NoNrd;
+    }
+
     constexpr bool IndependentCamera(uint32_t view, uint32_t options)
     {
         return (view == 21u || view == 22u) && (options & RasterDisable::ScreenInputs);
