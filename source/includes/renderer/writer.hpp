@@ -200,6 +200,28 @@ namespace RenderScene
             return true;
         }
 
+        bool Effect(const Billboard& effect)
+        {
+            if (packet.BillboardCount >= MaxBillboards || effect.TextureSlot > MaxTextureSlots ||
+                !(effect.Radius > 0.f) || !std::isfinite(effect.Radius) || !std::isfinite(effect.Opacity) ||
+                !std::isfinite(effect.Rotation)) return false;
+            for (float v : effect.Position) if (!std::isfinite(v)) return false;
+            for (float v : effect.Color) if (!std::isfinite(v)) return false;
+            if (effect.Flags & BillboardFlags::Triangle)
+            {
+                for (const auto& corner : effect.Corners)
+                {
+                    for (float v : corner.Offset) if (!std::isfinite(v)) return false;
+                    if ((corner.UV & 0x7c00u) == 0x7c00u || (corner.UV & 0x7c000000u) == 0x7c000000u) return false;
+                }
+            }
+            else for (unsigned i=0; i<2; ++i)
+                if (!std::isfinite(effect.Size[i]) || !std::isfinite(effect.UvMin[i]) || !std::isfinite(effect.UvMax[i]))
+                    return false;
+            packet.Billboards[packet.BillboardCount++] = effect;
+            return true;
+        }
+
         bool Illuminate(const Light& light)
         {
             auto& f = packet.Frame;

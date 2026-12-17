@@ -951,7 +951,7 @@ bool HasCameraSky(uint2 p)
     return depthTex[p] >= 0.99999 && all(isfinite(sceneColor[p].rgb));
 }
 
-// Half-res temporally accumulated 48-step volumetric cloud pass (sky pixels only).
+// Half-res temporally accumulated 24-step volumetric cloud pass (sky pixels only).
 [numthreads(8,8,1)]
 void RenderClouds(uint3 tid : SV_DispatchThreadID)
 {
@@ -1046,8 +1046,9 @@ float3 RainStreaks(RayDesc ray, float reach)
     [unroll] for (uint k=0u; k<3u; ++k)
     {
         float dist = layerDist[k];
-        if (reach <= dist) continue;
-        float3 hitPos = ray.Origin + ray.Direction*(dist/horiz);
+        float t = dist/horiz;
+        if (reach <= t) continue;
+        float3 hitPos = ray.Origin + ray.Direction*t;
         float col = angle * (layerCols[k]/6.2831853) + float(k)*17.3;
         float cid = floor(col);
         float cf = frac(col);
@@ -1061,7 +1062,7 @@ float3 RainStreaks(RayDesc ray, float reach)
             if (TraceShadowAny(hitPos + float3(0, 0, 0.2), float3(0, 0, 1), 45.0)) continue;
             float width = smoothstep(0.42,0.08,abs(cf-0.5));
             float streak = smoothstep(0.0,0.2,rf)*smoothstep(1.0,0.45,rf);
-            float fade = saturate((reach-dist)*0.25)*(1.0-0.25*float(k));
+            float fade = saturate((reach-t)*0.25)*(1.0-0.25*float(k));
             sum += (width*streak*fade);
         }
     }
@@ -1198,8 +1199,10 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, uint2 pixel, ino
             transmission *= saturate(tint.rgb*texel.rgb);
             continue;
         }
-        if (alpha <= 0.002) continue;
-        if (b.flags & 1u) alpha *= saturate((reach - t) / max(0.05, b.radius * 0.6));
+        const float fade = (b.flags & 1u) ? saturate((reach-t)/max(0.05,b.radius*0.6)) : 1.0;
+        alpha *= fade;
+        const float weight = (b.flags & 128u) ? fade : alpha;
+        if (weight <= 0.002) continue;
         float3 rgb = tint.rgb * texel.rgb;
         if (b.opacity < 0.0)
         {
@@ -1257,10 +1260,10 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, uint2 pixel, ino
                 float4 air = FogAt(pixel,t);
                 rgb = rgb*air.a+air.rgb;
             }
-            blended += rgb * (transmission*alpha);
+            blended += rgb * (transmission*weight);
             transmission *= (1.0 - alpha);
         }
-        else glow += min(rgb,8.0)*(transmission*alpha);
+        else glow += min(rgb,8.0)*(transmission*weight);
     }
     colour = colour*transmission+blended;
     colour += glow;

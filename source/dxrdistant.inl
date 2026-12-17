@@ -34,6 +34,18 @@ namespace DistantTraffic
         uint32_t count = 0, frame = 0;
     } glows;
     std::mutex guard;
+    struct Counters
+    {
+        std::atomic<uint32_t> submitted{}, indexed{}, textured{}, supported{}, emitted{}, glowBatches{}, glowSprites{};
+    } counters;
+    std::atomic<uint32_t> installed{};
+
+    std::string Report()
+    {
+        return std::format("distant hooks {} vehicle batches {} indexed {} textured {} supported {} emitted {} glow batches {} emitted {} ",
+            installed.load(),counters.submitted.load(),counters.indexed.load(),counters.textured.load(),
+            counters.supported.load(),counters.emitted.load(),counters.glowBatches.load(),counters.glowSprites.load());
+    }
 
     bool Active()
     {
@@ -155,10 +167,12 @@ namespace DistantTraffic
     void ObserveDraw(IDirect3DDevice9* device, INT base, UINT first, UINT vertices, UINT start, UINT faces)
     {
         if (!capturing || capturing->shape) return;
+        ++counters.indexed;
         auto* real = RageDirect3DDevice9::RealDevice(device);
         if (!real) return;
         auto texture = EffectTexture(real);
         if (!texture.d3d) return;
+        ++counters.textured;
         if (auto shape = ReadShape(real,base,first,vertices,start,faces))
             *capturing = {std::move(shape),std::move(texture),variant == 3};
     }
@@ -177,6 +191,7 @@ namespace DistantTraffic
         if (capture && Copy(copy.data(),uintptr_t(records),count*sizeof(Record)))
         {
             variant = caller >= base+0x966070 ? 3u : uint32_t(model);
+            ++counters.submitted;
             capturing = &draw;
             RenderSkip::pInstanceDraw = &ObserveDraw;
         }
@@ -185,6 +200,7 @@ namespace DistantTraffic
         RenderSkip::pInstanceDraw = nullptr;
         capturing = nullptr;
         if (!draw.shape) return;
+        ++counters.supported;
         const auto frame = FrameHistory::Frame();
         std::lock_guard lock(guard);
         if (traffic.frame != frame)
@@ -210,6 +226,7 @@ namespace DistantTraffic
             flushGlows.ccall<void>(positions,colors,size,right,up);
             return;
         }
+        ++counters.glowBatches;
         // The texture may be bound inside the flush. Read it on the first
         // actual draw, before any pass suppression, never from an earlier batch.
         struct Point { float xyz[4]; };
@@ -255,12 +272,14 @@ namespace DistantTraffic
             Read<uint32_t>(base+0x964970+8) == 0xaa8 && Read<uint32_t>(base+0x966070+8) == 0xab8)
         {
             flush = safetyhook::create_inline(reinterpret_cast<void*>(vehicles),CaptureBatch);
+            if (flush) installed.fetch_or(1u);
         }
         const auto sprites = base+0x9670b0;
         if (Read<uint32_t>(sprites) == 0x83ec8b55 && Read<uint32_t>(sprites+4) == 0xec81f0e4 &&
             Read<uint32_t>(sprites+12) == 0x8b144d8b && Read<uint16_t>(sprites+16) == 0x1845)
         {
             flushGlows = safetyhook::create_inline(reinterpret_cast<void*>(sprites),CaptureGlows);
+            if (flushGlows) installed.fetch_or(2u);
         }
     }
 
@@ -317,6 +336,7 @@ namespace DistantTraffic
             if (!ValidAxes(r) || !std::ranges::all_of(r.tint,[](float x){ return std::isfinite(x); })) continue;
             const float fade = std::clamp(r.tint[3],0.f,1.f);
             if (fade <= 0.f) continue;
+            ++counters.emitted;
             Protocol::Billboard b{};
             namespace B = Protocol::BillboardFlags;
             b.Flags = B::Triangle | B::RequireTexture | (draw.emissive ? 0u : B::Lit | B::SurfaceLighting);
@@ -377,6 +397,7 @@ namespace DistantTraffic
             b.UvMax[0] = b.UvMax[1] = 1.f;
             b.Flags = Protocol::BillboardFlags::RequireTexture;
             emit(b,glows.binding);
+            ++counters.glowSprites;
         }
         if (glows.binding.owner) retained.push_back(std::move(glows.binding));
         glows.count = 0;

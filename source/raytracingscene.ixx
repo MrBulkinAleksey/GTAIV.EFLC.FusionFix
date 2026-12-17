@@ -897,9 +897,8 @@ namespace
         __try
         {
             D3DSURFACE_DESC desc{};
-            if (FAILED(d3dTex->GetLevelDesc(0, &desc)))
+            if (d3dTex->GetType() != D3DRTYPE_TEXTURE || FAILED(d3dTex->GetLevelDesc(0, &desc)))
                 return false;
-            TextureWrites::ObserveLocks(d3dTex);
             if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM)
             {
                 // Support dynamic in-world render targets (e.g. TV screens, computer monitors)
@@ -934,6 +933,7 @@ namespace
             }
             if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format))
                 return false;
+            TextureWrites::ObserveLocks(d3dTex);
             // Use the game's filtered mip instead of decimating level zero. Lens atlases
             // need the original alpha for the coverage-preserving reduction below.
             UINT level = 0;
@@ -974,10 +974,10 @@ namespace
         __try
         {
             D3DSURFACE_DESC desc{};
-            if (FAILED(d3dTex->GetLevelDesc(0, &desc))) return false;
-            TextureWrites::ObserveLocks(d3dTex);
+            if (d3dTex->GetType() != D3DRTYPE_TEXTURE || FAILED(d3dTex->GetLevelDesc(0, &desc))) return false;
             if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM) return false;
             if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format)) return false;
+            TextureWrites::ObserveLocks(d3dTex);
             const UINT totalLevels = d3dTex->GetLevelCount();
             const UINT maxMips = (std::min)(totalLevels, 12u);
             size_t written = 0;
@@ -1024,7 +1024,7 @@ namespace
         __try
         {
             D3DSURFACE_DESC desc{};
-            if (SUCCEEDED(d3dTex->GetLevelDesc(0, &desc)))
+            if (d3dTex->GetType() == D3DRTYPE_TEXTURE && SUCCEEDED(d3dTex->GetLevelDesc(0, &desc)))
                 return static_cast<uint32_t>(desc.Format);
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1056,7 +1056,9 @@ namespace
                 if (changed.contains(key.d3d))
                 {
                     slot.dirty = true;
-                    active |= slot.lastUsedSerial == tier.lastFull;
+                    const auto failed = link.failedTextures.find(key);
+                    active |= slot.lastUsedSerial == tier.lastFull &&
+                        (failed == link.failedTextures.end() || failed->second <= now);
                 }
         return active;
     }
@@ -1071,8 +1073,9 @@ namespace
             {
                 const auto& key = it->first;
                 if (!key.texture || it->second.lastUsedSerial != tier.lastFull) continue;
-                if (Read<uintptr_t>(key.texture + 0x48) != key.pixels || Read<uintptr_t>(key.texture + 0x18) != key.d3d ||
-                    Signature(key) != it->second.signature) return true;
+                if (Read<uintptr_t>(key.texture + 0x48) != key.pixels || Read<uintptr_t>(key.texture + 0x18) != key.d3d)
+                    return true;
+                if (!link.failedTextures.contains(key) && Signature(key) != it->second.signature) return true;
             }
         }
         return false;
@@ -1232,9 +1235,9 @@ namespace
             decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens);
         if (!decoded)
         {
-            // Streamed replacements get a new TextureKey and upload immediately;
-            // keep permanently unlockable textures backed off for 30s to avoid periodic full-packet stalls.
-            const uint64_t retryAt = now + 30000;
+            // Back off permanent failures. An existing image can become readable
+            // again on the next pass, so retry its slot sooner.
+            const uint64_t retryAt = now + (updating ? 1000 : 30000);
             link.failedTextures.emplace(key, retryAt);
             scheduleRetry(retryAt);
             return previousSlot;
@@ -4442,18 +4445,23 @@ namespace
             (dst != D3DBLEND_ONE && dst != D3DBLEND_INVSRCALPHA && dst != D3DBLEND_SRCCOLOR && dst != D3DBLEND_ZERO) ||
             FAILED(real->GetVertexShaderConstantF(0,world[0],4))) return;
         namespace B = Protocol::BillboardFlags;
-        DWORD blend = 0, src = 0;
+        DWORD blend = 0, src = 0, op = 0;
+        // These mesh particle variants transform POSITION by c0..3. Screen
+        // space variants can use unrelated transform registers.
+        const bool meshParticle = id == 2543 || id == 2547 || id == 2548 || id == 2552;
         if (isSprite && ((triangles & 1u) || (type != D3DPT_TRIANGLELIST && triangles != 2))) return;
-        if (!isSprite && (dst == D3DBLEND_ONE || FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend))
-            return;
+        if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend ||
+            FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) ||
+            FAILED(real->GetRenderState(D3DRS_BLENDOP,&op)) || op != D3DBLENDOP_ADD) return;
         uint32_t flags = (RenderSkip::effectTarget ? B::Covered : 0u) |
             (isSprite ? B::SoftDepth | B::Lit : B::Triangle | B::Lit);
-        if (!isSprite)
+        if ((dst == D3DBLEND_SRCCOLOR && src == D3DBLEND_ZERO) || (dst == D3DBLEND_ZERO && src == D3DBLEND_DESTCOLOR))
+            flags = (flags & ~B::Lit) | B::Multiply;
+        else
         {
-            if (FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src))) return;
-            if ((dst == D3DBLEND_SRCCOLOR && src == D3DBLEND_ZERO) || (dst == D3DBLEND_ZERO && src == D3DBLEND_DESTCOLOR))
-                flags = (flags & ~B::Lit) | B::Multiply;
-            else if (dst != D3DBLEND_INVSRCALPHA) return;
+            if (dst != D3DBLEND_INVSRCALPHA && !(dst == D3DBLEND_ONE && (isSprite || meshParticle))) return;
+            if (src == D3DBLEND_ONE) flags |= B::Premultiplied;
+            else if (src != D3DBLEND_SRCALPHA) return;
         }
         DWORD enabled = 0, ref = 0, func = 0;
         if (SUCCEEDED(real->GetRenderState(D3DRS_ALPHATESTENABLE,&enabled)) && enabled &&
@@ -4482,6 +4490,11 @@ namespace
         }
         if (pos > stride-12 || color > stride-4 || (isSprite ? size > stride-12 : texcoord > stride-8)) return;
         const auto binding = EffectTexture(real);
+        if (!isSprite || (flags & B::Multiply))
+        {
+            if (!binding.d3d) return;
+            flags |= B::RequireTexture;
+        }
         const auto frame = FrameHistory::Frame();
         // A strip or fan uses N+2 entries. Only the buffered particle mirror
         // supplies a compact sequence of four vertices per two list triangles.
@@ -4554,7 +4567,7 @@ namespace
                     r2 = (std::max)(r2,d2);
                 }
                 b.Radius = std::sqrt(r2);
-                b.Opacity = -1.f;
+                b.Opacity = dst == D3DBLEND_ONE ? 1.f : -1.f;
                 std::fill_n(b.Color,3,1.f);
             }
             else
@@ -8133,6 +8146,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("siren quads {} transition meshes {} cinematic lights {} ",sirenCount,fades,cinematic) +
+        DistantTraffic::Report() +
         std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
         "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {} effect replays {}",
