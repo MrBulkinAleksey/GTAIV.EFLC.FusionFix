@@ -32,7 +32,14 @@ Start-Process -FilePath $helper -ArgumentList "--scene-info effects.ffscene effe
 Start-Process -FilePath $helper -ArgumentList "--scene-replay effects.ffscene effects.bmp 21 17 4" -Wait
 ```
 
-**Transmission** places three white panels behind the camera and shows their reflections in a clear pane. A blue filter sits between the pane and the left panel. The other filter sits beyond the right panel. On frames 1 and 3, expect a blue tint on the left and matching neutral reflections in the centre and on the right. A blue cast on the right indicates that a filter behind the source affected its light. Only the centre panel switches off on frame 2. Compare views 21 and 22 with **History** set to 2. Only frame 1 uploads the four meshes, two textures and seven static instances.
+**Transmission** shows three white panels behind the camera reflected in a clear pane. Each outer panel has a smaller white inset at half opacity. On the left a blue filter separates the inset and the panel. On the right the filter sits beyond both sources. Compare views 21 and 22 with **History** set to 2. Only frame 1 uploads the four meshes, three textures and nine static instances.
+
+| Frame | Left | Centre | Right |
+| --- | --- | --- | --- |
+| 1 and 3 | Blue panel with a lighter blue inset | White | Uniform white |
+| 2 | Blue panel with a darker blue inset | Off | White with a grey inset |
+
+A white inset on the left indicates missing attenuation between the two sources. A blue cast on the right indicates that a filter behind both sources affected their light. On frame 2 the insets stop emitting and retain their texture coverage.
 
 ```powershell
 Start-Process -FilePath $helper -ArgumentList "--scene-demo transmission transmission.ffscene" -Wait

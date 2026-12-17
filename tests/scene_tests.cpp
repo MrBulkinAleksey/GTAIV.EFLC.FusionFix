@@ -2,6 +2,7 @@
 #include "helper/effectstudy.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/effectorder.hpp"
+#include <cmath>
 #include <memory>
 #ifdef _WIN32
 #include <filesystem>
@@ -115,13 +116,32 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
         CHECK((r.changed != 0) == (i == 0));
         CHECK((r.geometry != 0) == (i == 0));
         CHECK((r.textures != 0) == (i == 0));
-        CHECK(RS::Archive::InstanceBytes(r) == (i ? 0 : 7*sizeof(RS::Instance)));
-        CHECK(packet->InstanceCount == 7 && !packet->DynamicCount);
+        CHECK(RS::Archive::InstanceBytes(r) == (i ? 0 : 9*sizeof(RS::Instance)));
+        CHECK(packet->InstanceCount == 9 && !packet->DynamicCount);
         CHECK(packet->Frame.FrameIndex == i+1);
         CHECK(((packet->Frame.Flags & RS::ReflectionFlags::HistoryValid) != 0) == (i != 0));
         const auto& items = packet->Instances;
-        CHECK(items[2].Transform[1][3] > items[4].Transform[1][3]);
-        CHECK(items[3].Transform[1][3] < items[6].Transform[1][3]);
+        // The virtual eye lies across the reflecting plane. Its rays must
+        // cross the centres of each inset, blue filter and outer panel.
+        const float eye = 2*items[0].Transform[1][3]-packet->Frame.EyePosition[1];
+        for (unsigned side=0; side<2; ++side)
+        {
+            const auto& filter = items[2+side];
+            const auto& panel = items[4+2*side];
+            const auto& inset = items[7+side];
+            const auto slope = [eye](const RS::Instance& item)
+            {
+                return item.Transform[0][3]/(eye-item.Transform[1][3]);
+            };
+            CHECK(std::abs(slope(inset)-slope(panel)) < 1e-5f);
+            CHECK(std::abs(slope(filter)-slope(panel)) < 1e-5f);
+            CHECK(inset.Transform[1][3] < packet->Frame.EyePosition[1]);
+            CHECK(inset.Transform[1][3] > filter.Transform[1][3]);
+            CHECK(inset.Transform[1][3] > panel.Transform[1][3]);
+            CHECK((filter.Transform[1][3] > panel.Transform[1][3]) == (side == 0));
+            CHECK(inset.DiffuseTextureSlot == 3 && inset.Id == items[5].Id);
+            CHECK(filter.DiffuseTextureSlot == 2 && panel.DiffuseTextureSlot == 1);
+        }
         CHECK(items[4].Id == items[6].Id && items[4].Id != items[5].Id);
         if (!i)
         {
@@ -141,8 +161,15 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
                     CHECK(colors[j*4+3] == (mesh.Id == items[5].Id ? 1 : 0));
             }
             CHECK(panels == 2);
+            constexpr size_t stride = sizeof(RS::TextureRecord)+4*4*4;
+            CHECK(r.textures == 3*stride);
+            RS::TextureRecord inset{};
+            std::memcpy(&inset,packet->TextureData+2*stride,sizeof(inset));
+            CHECK(inset.Slot == 3 && inset.Width == 4 && inset.Height == 4);
+            const auto* rgba = packet->TextureData+2*stride+sizeof(inset);
+            for (unsigned j=0; j<16; ++j) CHECK(rgba[4*j+3] == 128);
         }
-        for (unsigned j=4; j<7; ++j)
+        for (unsigned j=4; j<9; ++j)
             CHECK(RS::EmissionControl::Row(items[j]) == 1);
         const auto& gains = packet->Frame.Fx.Dimmers[0];
         CHECK(gains[0] == 1.f && gains[1] == (i == 1 ? 0.f : 1.f));

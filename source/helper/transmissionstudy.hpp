@@ -5,8 +5,8 @@
 #include "renderer/view.hpp"
 #include <bit>
 
-// Three identical emitters behind the eye, seen via a single front pane.
-// Only the left emitter has tinted glass between it and the reflection point.
+// Three reflected panels and two translucent insets. Only the left filter
+// separates an inset from the panel behind it.
 namespace TransmissionStudy
 {
     namespace RS = RenderScene;
@@ -35,6 +35,8 @@ namespace TransmissionStudy
         Require(writer.Texture({1,4,4,0},RS::Raw(pixels)),"neutral texture failed");
         pixels.fill(0xffff3004u);
         Require(writer.Texture({2,4,4,0},RS::Raw(pixels)),"tint texture failed");
+        pixels.fill(0x80ffffffu);
+        Require(writer.Texture({3,4,4,0},RS::Raw(pixels)),"inset texture failed");
 
         auto place = [&](uint32_t mesh, uint32_t flags, uint32_t slot, float x, float y, float w, float h)
         {
@@ -67,6 +69,10 @@ namespace TransmissionStudy
         place(3,emitter,1,-2.4f,-7,0.72f,1);
         place(4,emitter,1,0,-7,0.72f,1);
         place(3,emitter,1,2.4f,-7,0.72f,1);
+        // Both insets sit 10.5 units from the virtual eye and cover the
+        // central half of each panel in both dimensions.
+        place(4,emitter,3,-2.1f,-5.5f,0.315f,0.4375f);
+        place(4,emitter,3, 2.1f,-5.5f,0.315f,0.4375f);
     }
 
     inline void SetControls(RS::FrameData& frame, uint32_t index)
