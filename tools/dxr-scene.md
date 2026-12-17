@@ -384,7 +384,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 256 | Second strongest local lamp blocker reuse | Verified blockers with bit 8 clear, especially at night |
 | 512 | Shared 3D lamp masks and secondary shadow hints | Shared light grid, trace including grid build, surface and total |
 | 1024 | Concurrent fog and probe updates | Async fog, async probes, total and resolve including the queue wait |
-| 2048 | Reuse of subset block offsets and unchanged specialised TLAS | Subset reuse counts, instance upload KiB, scene CPU and TLAS time |
+| 2048 | Reuse of subset block offsets, GPU lists and unchanged specialised TLAS | Subset reuse counts, instance upload KiB, scene CPU and TLAS time |
 | 4096 | Sparse lamp masks, dense per-lamp masks in tree order, clustered primary selection and emergency light word rejection | Trace including grid build, surface and total with bit 512 clear in a night scene with at least 64 lamps and more than 48 in one 24 m cell |
 | 8192 | Fog lamp masks by cell and height, including empty slab rejection | Fog, trace for reflected air and total in a street with many lamps |
 | 16384 | Verified lamp blockers and parallel sun segments along a fog column | Volume shadow segments and avoided traversals with ray counters on |
@@ -412,6 +412,8 @@ Compare 0 and 1073741824 on a route with repeated vehicles, storefronts and buil
 Compare 0 and 805306368 on a busy street with animated signs. Keep the camera still while traffic changes, then move across several blocks. Check glass and sign visibility, scene CPU time and both reuse counters. Dynamic bounds update every packet. Sign brightness and animation still update independently of geometry. The paint lighting correction stays enabled in both runs.
 
 Compare 0 and 234881024 with lighting history, diffuse GI and emissive lighting enabled. Use the same camera and compare surface time, diffuse traversal and total DXR p95 over several 300-frame samples at similar budget pressure. Check moving headlights, signs, water edges, distant silhouettes and the first frames after a camera cut. Both modes trace the diffuse emitter query before the guided query and combine fast history writes into one final store.
+
+`DXR TLAS work` counts main TLAS updates avoided when only separate pane or emitter instances change, GPU gathers avoided for in-place pose refits, and shadow TLAS refits. Check these counters on a busy street with GPU gathering active. A compact main list excludes special-only instances. Thin surfaces and decal layers still participate in the main list. Shadow refits require a stable layout and a main TLAS refit, with a rebuild after at most 64 consecutive shadow refits. Quality bit 524288 disables shadow refits.
 
 Compare 0 and 29360128 over the same drive, including a stop by illuminated signs and a transition to a street without signs. Check moving vehicles, pedestrians and light from signs after a camera cut and world reload. Descriptor uploads merge adjacent blocks of 64 records. Each frame buffer can skip a 52 KiB copy when its emitter data is current. The comparison retains version bookkeeping.
 

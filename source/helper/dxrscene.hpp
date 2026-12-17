@@ -633,6 +633,7 @@ namespace DxrScene
         uint32_t fullRefits = 0, sizeRebuilds = 0, churnRebuilds = 0;
         uint64_t subsetRevision = 0, uploadedSubsetRevision = 0;
         unsigned reusedIndices = 0, reusedStructures = 0;
+        unsigned skippedWorld = 0, skippedGathers = 0, shadowUpdates = 0, shadowRefits = 0;
 
         bool PrepareGather()
         {
@@ -662,7 +663,7 @@ namespace DxrScene
                 else if (mask & 10u) panes += delta;
                 if (mask & 1u) shadows += delta;
                 // Main queries include solids, thin panes and decal layers.
-                if (mask & 25u) world += delta;
+                if (mask & TopPlan::WorldMask) world += delta;
             }
         };
         std::array<SubsetBlock,(Protocol::MaxInstances+63)/64> subsetBlocks{};
@@ -724,7 +725,7 @@ namespace DxrScene
             }
         }
 
-        void CompactInstances(UINT count)
+        void CompactInstances(UINT count, UINT lists)
         {
             Transition(compactInstances.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list->SetComputeRootSignature(skinRoot.Get());
@@ -732,20 +733,16 @@ namespace DxrScene
             list->SetComputeRootShaderResourceView(1,instances->GetGPUVirtualAddress()+IndexOffset);
             list->SetComputeRootUnorderedAccessView(2,compactInstances->GetGPUVirtualAddress());
             const UINT args[]{count,subsetCounts[0] | (subsetCounts[1]<<16u),
-                shadowCount | (worldCount << 16u),0u};
+                shadowCount | (worldCount << 16u),lists};
             list->SetComputeRoot32BitConstants(3,4,args,0);
             list->SetPipelineState(gatherPipeline.Get());
             list->Dispatch((count+63)/64,1,1);
             Transition(compactInstances.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
-        void BuildSubsets(UINT changedMasks, UINT sourceCount)
+        void BuildSubsets(UINT lists, bool refitShadow)
         {
-            const UINT count = subsetCounts[0]+subsetCounts[1]+shadowCount;
-            if (!count) return;
-            const UINT activeMasks = (subsetCounts[0] ? 10u : 0u) | (subsetCounts[1] ? 4u : 0u) |
-                (shadowCount ? 1u : 0u);
-            if (gpuLists && !worldCount && (activeMasks & changedMasks)) CompactInstances(sourceCount);
+            if (!subsetCounts[0] && !subsetCounts[1] && !shadowCount) return;
             auto address = gpuLists ? compactInstances->GetGPUVirtualAddress() :
                 instances->GetGPUVirtualAddress()+IndexOffset;
             for (UINT i = 0; i < 3; ++i)
@@ -755,8 +752,7 @@ namespace DxrScene
                 if (!n) continue;
                 const auto source = address;
                 address += n * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
-                const UINT mask = shadow ? 1u : (i ? 4u : 10u);
-                if (!(changedMasks & mask))
+                if (!(lists & (1u << i)))
                 {
                     ++reusedStructures;
                     continue;
@@ -771,7 +767,18 @@ namespace DxrScene
                 build.Inputs.NumDescs = n;
                 build.Inputs.InstanceDescs = source;
                 build.DestAccelerationStructureData = (shadow ? shadowTop.Get() : subsets[i].Get())->GetGPUVirtualAddress();
-                if (shadow) Barrier(topScratch.Get());
+                if (shadow)
+                {
+                    Barrier(topScratch.Get());
+                    if (refitShadow && shadowRefits < 64)
+                    {
+                        build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                        build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
+                        ++shadowRefits;
+                        ++shadowUpdates;
+                    }
+                    else shadowRefits = 0;
+                }
                 build.ScratchAccelerationStructureData = (shadow ? topScratch.Get() : subsetScratch.Get())->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(nullptr);
@@ -2519,7 +2526,9 @@ namespace DxrScene
                     double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount);
             log("DXR subset reuse: %u prefix packets, %u TLAS builds avoided, main instances %u/%u",
                 reusedIndices, reusedStructures, worldCount ? worldCount : placedInstances, placedInstances);
-            reusedIndices = reusedStructures = 0;
+            log("DXR TLAS work: %u compact world updates avoided, %u GPU gathers avoided, %u shadow refits",
+                skippedWorld, skippedGathers, shadowUpdates);
+            reusedIndices = reusedStructures = skippedWorld = skippedGathers = shadowUpdates = 0;
             log("DXR scene slots: %llu/%llu retained, %u full packets reused static tail",
                 matchedSlots, examinedSlots, staticReuses);
             matchedSlots = examinedSlots = staticReuses = 0;
@@ -2601,6 +2610,8 @@ namespace DxrScene
             residentBytes = residentStorefrontBytes = 0;
             placedInstances = placedStorefronts = placedEmissive = 0;
             tlasPoolSize = 0;
+            subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = shadowRefits = 0;
+            gpuLists = false;
             textureSizes.fill(0);
             residentTextures = 0;
             residentTextureBytes = 0;
@@ -2961,7 +2972,8 @@ namespace DxrScene
                 previousMeshes.resize(shared->InstanceCount);
             }
             uint32_t changed = 0, changedMasks = 0;
-            for (const auto* bottom : updatedBottoms) changedMasks |= bottom->instanceMasks;
+            uint32_t poseMasks = 0;
+            for (const auto* bottom : updatedBottoms) poseMasks |= bottom->instanceMasks;
             bool membershipChanged = !comparable;
             if (!comparable) subsetBlocks.fill(SubsetBlock{});
             float travel = 0, motionSum = 0;
@@ -3312,12 +3324,21 @@ namespace DxrScene
             membershipChanged |= count != placedInstances || nextMode != subsetMode ||
                 (nextMode & Protocol::PerfDisable::ReuseSubsets) != 0;
             if (membershipChanged) ++subsetRevision;
-            if (membershipChanged) changedMasks = 15u;
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
+            const auto priorShadowCount = shadowCount;
             const uint32_t nextPoolSize = count;
-            if (dirty && count)
+            // A compact main list and its subsets reside in GPU memory across
+            // packet rotation. Pose-only refits do not need the upload heap.
+            const bool residentLists = gpuLists && worldCount && !membershipChanged && !changed && !compacted;
+            if (!count)
+            {
+                subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = shadowRefits = 0;
+                gpuLists = false;
+                tlasPoolSize = 0;
+            }
+            else if (dirty && !residentLists)
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
                 auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
@@ -3418,8 +3439,25 @@ namespace DxrScene
                 Transition(compactInfoGpu.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
-            if (placed && !dirty) ++skipped;
-            if (placed && dirty)
+            const bool layoutChanged = membershipChanged || priorWorldCount != worldCount ||
+                priorShadowCount != shadowCount || compacted;
+            const TopPlan plan(layoutChanged,changedMasks,poseMasks);
+            const bool buildMain = dirty && plan.Main(worldCount != 0);
+            if (placed && !buildMain)
+            {
+                ++skipped;
+                if (dirty) ++skippedWorld;
+            }
+            if (placed && dirty && gpuLists)
+            {
+                const UINT active = (subsetCounts[0] ? TopPlan::Panes : 0u) |
+                    (subsetCounts[1] ? TopPlan::Emitters : 0u) | (shadowCount ? TopPlan::Shadows : 0u) |
+                    (worldCount ? TopPlan::World : 0u);
+                if (active & plan.gather) CompactInstances(placed,active & plan.gather);
+                else ++skippedGathers;
+            }
+            bool refitShadow = false;
+            if (placed && buildMain)
             {
                 // A replacement across town should not force a global rebuild
                 // for every streaming packet. Accumulate displacement over the
@@ -3446,6 +3484,7 @@ namespace DxrScene
                     build.SourceAccelerationStructureData = top->GetGPUVirtualAddress();
                     ++refits;
                     ++updated;
+                    refitShadow = stableTop && !layoutChanged && changed <= shadowCount/2;
                     if (!motion) ++fullRefits;
                 }
                 else
@@ -3458,7 +3497,6 @@ namespace DxrScene
                 }
                 tlasPoolSize = worldCount ? 0u : nextPoolSize;
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-                if (worldCount) CompactInstances(placed);
                 build.Inputs.NumDescs = nextSize;
                 build.Inputs.InstanceDescs = worldCount ?
                     compactInstances->GetGPUVirtualAddress() + InstanceBytes : instances->GetGPUVirtualAddress();
@@ -3466,8 +3504,8 @@ namespace DxrScene
                 build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(top.Get());
-                BuildSubsets(changedMasks,count);
             }
+            if (placed && dirty) BuildSubsets(plan.build,refitShadow);
             if (buildQueries)
             {
                 list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 2);

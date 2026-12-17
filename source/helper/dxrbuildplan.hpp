@@ -10,6 +10,29 @@
 // CPU decisions shared by the live and offline DXR scene builders.
 namespace DxrScene
 {
+    // The four bits match the output lists of GatherInstances. The visibility
+    // masks below are DXR InstanceMask values, not the output list indices.
+    struct TopPlan
+    {
+        static constexpr uint32_t Panes = 1, Emitters = 2, Shadows = 4, World = 8;
+        static constexpr uint32_t WorldMask = 1 | 8 | 16;
+
+        static constexpr uint32_t Lists(uint32_t masks)
+        {
+            return ((masks & 10) ? Panes : 0u) | ((masks & 4) ? Emitters : 0u) |
+                   ((masks & 1) ? Shadows : 0u) | ((masks & WorldMask) ? World : 0u);
+        }
+
+        // A mask or layout change moves the packed ranges. Write every
+        // active list in that case. In-place BLAS refits keep addresses.
+        uint32_t build, gather;
+        constexpr TopPlan(bool layoutChanged, uint32_t descriptorMasks, uint32_t poseMasks)
+            : build(layoutChanged ? 15u : Lists(descriptorMasks | poseMasks)),
+              gather(layoutChanged ? 15u : Lists(descriptorMasks)) {}
+
+        constexpr bool Main(bool compact) const { return !compact || (build & World); }
+    };
+
     struct PoseState
     {
         bool deform = false;

@@ -79,3 +79,30 @@ TEST(scene_deformation_updates_do_not_use_the_bone_mask)
     plan.Prepare(true,KeepAll);
     CHECK(plan.jobs.size() == 1 && plan.uploadBytes == 8*48);
 }
+
+TEST(scene_top_plan_keeps_special_only_updates_out_of_compact_world)
+{
+    using Plan = DxrScene::TopPlan;
+    const Plan special(false,2u|4u,0u);
+    CHECK(special.build == (Plan::Panes | Plan::Emitters));
+    CHECK(special.gather == special.build);
+    CHECK(!special.Main(true) && special.Main(false));
+
+    const Plan thin(false,8u,0u);
+    CHECK(thin.Main(true) && thin.gather == (Plan::Panes | Plan::World));
+    const Plan layer(false,16u,0u);
+    CHECK(layer.Main(true) && layer.build == Plan::World);
+}
+
+TEST(scene_top_plan_keeps_descriptors_on_in_place_pose_refits)
+{
+    using Plan = DxrScene::TopPlan;
+    const Plan pose(false,0u,1u|4u);
+    CHECK(pose.Main(true) && !pose.gather);
+    CHECK(pose.build == (Plan::World | Plan::Shadows | Plan::Emitters));
+    const Plan mixed(false,4u,1u);
+    CHECK(mixed.gather == Plan::Emitters && mixed.build == pose.build);
+    const Plan reorder(true,0u,0u);
+    CHECK(reorder.gather == (Plan::Panes | Plan::Emitters | Plan::Shadows | Plan::World));
+    CHECK(reorder.build == reorder.gather);
+}

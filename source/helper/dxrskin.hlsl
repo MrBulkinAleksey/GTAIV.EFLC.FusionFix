@@ -165,6 +165,12 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     bool emitter = (mask & 4u) != 0u && (indices >> 16u) != 0u;
     bool caster = (mask & 1u) != 0u && (bones & 65535u) != 0u;
     bool world = (mask & 25u) != 0u && (bones >> 16u) != 0u;
+    // poseFlags selects the output lists that need fresh descriptors.
+    // Keep the full counts in indices/bones for the offsets of later lists.
+    pane = pane && (poseFlags & 1u) != 0u;
+    emitter = emitter && (poseFlags & 2u) != 0u;
+    caster = caster && (poseFlags & 4u) != 0u;
+    world = world && (poseFlags & 8u) != 0u;
     if (pane) InterlockedOr(membership[word],bit);
     if (emitter) InterlockedOr(membership[2u+word],bit);
     if (caster) InterlockedOr(membership[4u+word],bit);
