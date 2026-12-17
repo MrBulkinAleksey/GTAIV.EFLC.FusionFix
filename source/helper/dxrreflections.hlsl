@@ -2242,7 +2242,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
 {
     key = 0u;
     building = false;
-    if (maxDist <= 0.05) return false;
+    if (maxDist <= minT) return false;
     CountEvent(5);
     RayDesc ray;
     ray.Origin = origin;
@@ -2623,6 +2623,7 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
 
 bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = 0.04)
 {
+    if (limit <= minT) return false;
     // Probes may run before the direct queue has populated sharedLightGrid.
     if (probePass) return TraceShadowAny(origin,dir,limit);
 #ifdef DXR_DIRECT_TRACE
@@ -3171,7 +3172,8 @@ float CloudShadowAt(float3 worldPos)
 uint CurrentLightIndex(uint oldIndex);
 #ifdef DXR_RASTER
 // Per-invocation data. The caller validates reprojection before loading either record.
-static uint4 gLightCandidates = 0u;
+static uint4 gLampHistory = 0u; // centre sample, previous pixel XY, one-based current index
+uint4 LampCandidates();
 static uint gSunBlocker = 0u;
 static uint gLampBlocker = 0u;
 static uint gSelectedLamp = 0u;
@@ -3294,6 +3296,13 @@ void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 r
     }
     highlight += rad*GgxHighlight(n,view,l,f0,roughness);
     if (hit.family & 8388608u) highlight += rad*MicroGlint(pos,n,view,l,hit.family,hit.flakes);
+}
+
+// Keep the endpoint gap proportional for close lights. A fixed gap can
+// discard the entire shadow segment between nearby surfaces.
+float ShadowReach(float distanceToSource, float gap)
+{
+    return distanceToSource-min(gap,0.12*distanceToSource);
 }
 
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false)
@@ -3489,7 +3498,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float3 l = d*rsqrt(d2);
                 float power = DirectAttenuation(light,normal,l,RangeAttenuation(light,fall));
                 if (power <= 0.0) continue;
-                if (SecondaryShadow(worldPos+normal*shadowOffset,l,max(0.0,sqrt(d2)-0.14),1u,false,shadowMin)) continue;
+                float3 fromSurface = d-normal*shadowOffset;
+                float reach = length(fromSurface);
+                if (SecondaryShadow(worldPos+normal*shadowOffset,fromSurface/max(reach,1e-5),
+                    ShadowReach(reach,0.14),1u,false,shadowMin)) continue;
                 float3 rad = 0.5*power*light.color;
                 ShadeLocalMaterial(hit,worldPos,viewDir,l,rad,f0,hitRoughness,diffuse,highlight);
             }
@@ -3521,8 +3533,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         // centre every frame so neither rank changes nor area jitter blink them.
         if ((light.flags & LightFlagEmergency) || ((giMode & 64u) && (light.flags & LightFlagFixedSource)))
         {
-            const float dist = sqrt(distSq);
-            if (!SecondaryShadow(worldPos + normal*shadowOffset, dir, max(0.0, dist - 0.35),1u,probePass,shadowMin))
+            float3 fromSurface = toLight-normal*shadowOffset;
+            float reach = length(fromSurface);
+            if (!SecondaryShadow(worldPos+normal*shadowOffset,fromSurface/max(reach,1e-5),
+                ShadowReach(reach,0.35),1u,probePass,shadowMin))
             {
                 const float3 rad = light.color * atten;
                 ShadeLocalMaterial(hit,worldPos,viewDir,dir,rad,f0,hitRoughness,diffuse,highlight);
@@ -3607,11 +3621,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float r = sqrt(u1) * areaRadius;
                 samplePos += (tU * cos(u2) + tV * sin(u2) * ((light.flags & LightFlagWindow) ? 0.55 : 1.0)) * r;
             }
-            const float3 toSample = samplePos - worldPos;
-            const float sampleDist = length(toSample);
             float3 shadowOrigin = worldPos + normal*shadowOffset;
-            float3 shadowDir = toSample / max(sampleDist,1e-4);
-            float limit = max(0.0,sampleDist-0.35);
+            const float3 toSample = samplePos - shadowOrigin;
+            const float sampleDist = length(toSample);
+            float3 shadowDir = toSample / max(sampleDist,1e-5);
+            float limit = ShadowReach(sampleDist,0.35);
 #ifdef DXR_RASTER
             if (reuseDirect && !rank && !(light.flags & LightFlagVehicle))
             {
@@ -3625,11 +3639,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             if (!diffuseBounce && hit.t < 20.0 && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5) && sampleDist > 0.4)
             {
                 RayDesc segment;
-                segment.Origin = worldPos + normal * 0.05;
-                segment.Direction = toSample / sampleDist;
-                segment.TMin = 0.025;
-                segment.TMax = sampleDist - 0.35;
-                rad *= PaneTransmission(segment,segment.TMax);
+                segment.Origin = shadowOrigin;
+                segment.Direction = shadowDir;
+                segment.TMin = shadowMin;
+                segment.TMax = limit;
+                rad *= PaneTransmission(segment,limit,(giMode & 64u) ? (8u | StorefrontMask) : 8u);
             }
         }
         const float3 lDir = toLight / max(dist, 1e-4);
@@ -3637,15 +3651,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         ShadeLocalMaterial(hit,worldPos,viewDir,lDir,rad,f0,areaRough,diffuse,highlight);
     }
 #ifdef DXR_RASTER
-    if (reuseDirect && reservoirTotal > 0.0)
+    [branch] if (reuseDirect && reservoirTotal > 0.0)
     {
+        // Only a nonempty light tail can use the three spatial proposals.
+        uint4 candidates = LampCandidates();
         const float freshTotal = reservoirTotal;
         // Each candidate represents M previous tail estimates. Re-evaluate the
         // selected lamp at this receiver and exclude its exact lights.
         uint count = 1u;
         [loop] for (uint j=0;j<4u;++j)
         {
-            uint packed = gLightCandidates[j];
+            uint packed = candidates[j];
             uint m = min((packed>>8u)&255u,j ? 2u : 6u);
             if (!m) continue;
             uint id = CurrentLightIndex(packed & 255u);
@@ -3690,7 +3706,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const LocalLight light = lights[chosen];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
-        if (diffuseBounce || (!reuseDirect && hit.t >= 35.0) || !SecondaryShadow(worldPos + normal*shadowOffset, toLight / max(dist, 1e-4), max(0.0, dist - 0.35), 1u, probePass,shadowMin))
+        float3 fromSurface = toLight-normal*shadowOffset;
+        float reach = length(fromSurface);
+        if ((!reuseDirect && hit.t >= 35.0) || !SecondaryShadow(worldPos+normal*shadowOffset,
+            fromSurface/max(reach,1e-5),ShadowReach(reach,0.35),1u,probePass,shadowMin))
         {
             const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
             ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);
@@ -6400,10 +6419,11 @@ float BlockedPower(float3 origin, float3 target, float power)
 // Even texels hold two lamp hints, odd texels one full-width sun hint.
 RWTexture2D<uint> shadowBlockers : register(u30);
 
-bool InsideShadowFace(float3 s, float3 e1, float3 e2, float3 q, float3 dir, float det, float limit)
+bool InsideShadowFace(float3 s, float3 e1, float3 e2, float3 q, float3 dir, float det, float limit, out float t)
 {
     float3 h = cross(s,e1);
     float3 uvT = float3(dot(s,q),dot(h,dir),dot(h,e2))/det;
+    t = uvT.z;
     // Leave grazing rays, shared edges and endpoints to hardware.
     return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && uvT.z > 0.055 && uvT.z < limit-0.015;
 }
@@ -6429,11 +6449,11 @@ bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
     float3 e1 = mul(m,float4(b-a,0)), e2 = mul(m,float4(c-a,0));
     float3 q = cross(dir,e2);
     float det = dot(e1,q);
-    if (abs(det) < max(1e-5,0.015*length(e1)*length(e2))) return false;
+    if (det*det < max(1e-10,0.000225*dot(e1,e1)*dot(e2,e2))) return false;
     float3 vertex = mul(m,float4(a,1));
-    if (!InsideShadowFace(origin - vertex,e1,e2,q,dir,det,limit)) return false;
-    distanceHit = dot(cross(origin-vertex,e1),e2)/det;
-    if (checkEnd) coversSpan = InsideShadowFace(endOrigin - vertex,e1,e2,q,dir,det,limit);
+    if (!InsideShadowFace(origin-vertex,e1,e2,q,dir,det,limit,distanceHit)) return false;
+    float unused;
+    if (checkEnd) coversSpan = InsideShadowFace(endOrigin-vertex,e1,e2,q,dir,det,limit,unused);
     return true;
 }
 

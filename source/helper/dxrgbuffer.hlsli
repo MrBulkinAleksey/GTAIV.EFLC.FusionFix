@@ -1395,8 +1395,13 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
             source = delta;
         }
     }
-    if (totalPower > 0.0 && !SecondaryShadow(origin,normalize(source),max(0.0,length(source)-0.35),1u,false))
-        irradiance += selected*totalPower;
+    if (totalPower > 0.0)
+    {
+        float3 delta = source-n*0.05;
+        float reach = length(delta);
+        if (!SecondaryShadow(origin,delta/max(reach,1e-5),ShadowReach(reach,0.35),1u,false))
+            irradiance += selected*totalPower;
+    }
     if (h.t < 36.0) irradiance += 0.22*CachedBounce(at,n);
     return weight*irradiance+sky;
 }
@@ -1967,6 +1972,18 @@ uint2 PreviousLamp(RasterSurface s, int2 tap)
     return (frame & 1u) ? directA[index] : directB[index];
 }
 
+uint4 LampCandidates()
+{
+    if (!gLampHistory.w) return 0u;
+    RasterSurface s = rasterSurfaces[gLampHistory.w-1u];
+    int2 prev = int2(gLampHistory.yz);
+    int d = (frame & 2u) ? -1 : 1;
+    int2 axis = (frame & 1u) ? int2(d,0) : int2(0,d);
+    int2 side = int2(-axis.y,axis.x);
+    return uint4(gLampHistory.x,PreviousLamp(s,prev+axis).x,PreviousLamp(s,prev+side).x,
+        PreviousLamp(s,prev-axis-side).x);
+}
+
 void StoreLamp(uint index, uint2 value)
 {
     if (frame & 1u) directB[index] = value;
@@ -2098,16 +2115,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                     uint2 old = PreviousLamp(s,int2(prev));
                     gLampBlocker = old.y&65535u;
                     gSunBlocker = old.y>>16u;
-                    gLightCandidates.x = old.x;
-                    if (lightCount)
-                    {
-                        int d = (frame & 2u) ? -1 : 1;
-                        int2 axis = (frame & 1u) ? int2(d,0) : int2(0,d);
-                        int2 side = int2(-axis.y,axis.x);
-                        gLightCandidates.y = PreviousLamp(s,int2(prev)+axis).x;
-                        gLightCandidates.z = PreviousLamp(s,int2(prev)+side).x;
-                        gLightCandidates.w = PreviousLamp(s,int2(prev)-axis-side).x;
-                    }
+                    gLampHistory = uint4(old.x,uint2(prev),index+1u);
                 }
             }
             colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,
