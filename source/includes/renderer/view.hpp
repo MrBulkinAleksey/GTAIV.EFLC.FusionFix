@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scene.hpp"
+#include "sprites.hpp"
 #include <array>
 #include <cmath>
 
@@ -140,7 +141,7 @@ namespace RenderScene
             inv[1][3] = 1;
             inv[2][1] = 1.f/sy;
             inv[3][2] = 1.f/b; inv[3][3] = -a/b;
-            return Move(f,orientation);
+            return Move(f,orientation) && (!f.Fx.Distant || ReflectionSprites::Reindex(f));
         }
 
         // Call once per decoded frame, before building the acceleration structures.
@@ -150,6 +151,8 @@ namespace RenderScene
             if (view.right || view.forward || view.up || view.yaw || view.pitch)
             {
                 if (!Move(f,view)) return false;
+                if (f.Fx.Distant && (view.right || view.forward || view.up) && !ReflectionSprites::Reindex(f))
+                    return false;
             }
             else havePrevious = false;
             if (view.azimuth)

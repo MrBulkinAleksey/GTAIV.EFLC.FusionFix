@@ -24,6 +24,7 @@ module;
 #include <renderer/writer.hpp>
 #include <renderer/acceleration.hpp>
 #include <renderer/emission.hpp>
+#include <renderer/sprites.hpp>
 #include <renderer/water.hpp>
 #include <dxr_instance_index.hpp>
 #include <surface_atlas.hpp>
@@ -4724,6 +4725,7 @@ namespace
 
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted)
     {
+        namespace Sprites = RenderScene::ReflectionSprites;
         auto& fx = out.Fx;
         const auto frame = FrameHistory::Frame();
         std::erase_if(spriteDraws,[frame](const auto& d){ return frame-d.frame > 1u; });
@@ -4741,8 +4743,7 @@ namespace
             for (const auto& q : sirenQuads)
             {
                 if (fx.Particles >= 56) break;
-                fx.ParticleShape[fx.Particles][2] = q.toward;
-                fx.Particle[fx.Particles++] = q.sprite;
+                Sprites::Add(out,q.sprite,0.f,0.f,q.toward);
             }
         }
         sirenQuads.clear();
@@ -4770,12 +4771,12 @@ namespace
                 duplicate |= distance2(s.Position,fx.Particle[j].Position) < 0.01f*s.Radius*s.Radius;
             if (!duplicate)
             {
-                std::copy_n(s.Size,2,fx.ParticleShape[fx.Particles]);
-                auto& particle = fx.Particle[fx.Particles++];
+                Protocol::Sprite particle{};
                 std::copy_n(s.Position,3,particle.Position);
                 std::copy_n(s.Color,3,particle.Color);
                 particle.Radius = s.Radius;
                 particle.Opacity = s.Opacity;
+                Sprites::Add(out,particle,s.Size[0],s.Size[1]);
             }
         }
         DistantTraffic::Append(out,billboardCount);
@@ -4786,11 +4787,7 @@ namespace
             if (fx.Distant >= 128) return;
             const float dx = sprite.Position[0]-out.EyePosition[0], dy = sprite.Position[1]-out.EyePosition[1];
             if (!(dx*dx + dy*dy > 55.f*55.f && dx*dx + dy*dy < 500.f*500.f)) return;
-            const int sector = int(std::floor(std::atan2(dy,dx)*(32.f/3.14159265f)));
-            const unsigned id = fx.Distant++;
-            fx.Far[id] = sprite;
-            for (int j = -6; j <= 6; ++j)
-                fx.Sectors[(sector+j+64)&63][id/32] |= 1u << (id&31);
+            Sprites::AddDistant(out,sprite);
         };
         for (const auto& source : submitted)
         {
@@ -4811,7 +4808,7 @@ namespace
                     covered |= distance2(s.Position,fx.Particle[j].Position) < s.Radius*s.Radius;
                 if (covered) continue;
                 s.Opacity = 0.42f;
-                fx.Particle[fx.Particles++] = s;
+                Sprites::Add(out,s);
             }
             else
             {
