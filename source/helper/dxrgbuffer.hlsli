@@ -1698,7 +1698,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
 #ifdef DXR_COMPACT_KIND
     if (!k) glossy = DXR_COMPACT_KIND != 0;
 #endif
-    float2 xi = DiffuseSample(pixelIndex ^ (k*0x51d7348du));
+    float2 xi = DiffuseSample(pixelIndex ^ (k*0x51d7348du),k);
     float3 origin = ray.Origin + ray.Direction*h.t;
     if (glossy)
     {
@@ -1727,6 +1727,8 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
             if (coat) spec = CoatFresnel(h,vm)/probability;
             else spec *= (1.0-film)*(1.0-CoatFresnel(h,nl))/(1.0-probability);
         }
+        float coatF0 = 0.04*max(1.0,h.coatStrength);
+        if (!mirror) spec *= GgxEnergy(coat ? coatF0.xxx : f0,roughness,nv);
         float g1 = 2.0*nv/(nv+sqrt(a2+(1.0-a2)*nv*nv));
         // Density of the sampled VNDF after reflection. Delta events do
         // not have a solid-angle PDF and must retain sharp highlights.
@@ -1785,7 +1787,7 @@ void GrowDispatch(uint base, uint count)
 }
 
 void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayDesc ray,
-    float3 throughput, float width, uint seed, float confidence)
+    float3 throughput, float width, float incomingSpread, uint seed, float confidence)
 {
     bool glossy;
     float raySpread;
@@ -1812,6 +1814,7 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
     }
     // The host limits wavefront capacity to 2^24 pixels. The remaining
     // byte carries the two lobe bits, depth and quantized angular spread.
+    raySpread = max(incomingSpread,raySpread);
     uint spread = uint(round(saturate((raySpread-PixelCone())/0.08)*31.0));
     uint job = index | (spread<<24u) | (steps == 3u ? 1u<<29u : 0u) |
         (glossy ? 1u<<30u : 0u) | (specular ? 1u<<31u : 0u);
@@ -2078,6 +2081,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
     RayDesc ray = camera;
     uint seed = Hash(pixelIndex ^ (frame*0x85ebca6bu));
     float width = PixelCone()*h.t;
+    float incomingSpread = PixelCone();
     float confidence = 1.0;
 #ifdef DXR_SINGLE_BOUNCE
     [unroll] for (uint k=0; k<1u; ++k)
@@ -2089,6 +2093,10 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         bool glossy;
         float reach, spread;
         if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy,spread,confidence)) break;
+        // A polished next surface preserves the angular extent of the
+        // incoming cone, including any earlier diffuse scatter.
+        spread = max(incomingSpread,spread);
+        incomingSpread = spread;
         bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & 32768u),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
             seed,throughput,sum,h,reach);
         if (!k) firstDistance = min(reach,65472.0);
@@ -2114,7 +2122,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         if (!more) break;
         ray.Origin += h.paneOffset;
 #ifdef DXR_WAVEFRONT
-        QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,seed,confidence);
+        QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,spread,seed,confidence);
 #endif
     }
     return LimitRadiance(max(0.0,sum),BounceLimit());
@@ -2877,7 +2885,7 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     signal.rgb = LimitRadiance(max(0.0,sum),BounceLimit());
     if (specular) StoreSpecSignal(p,signal);
     else StoreSignal(p,signal);
-    if (k == 1u && more) QueueSegment(index,2u,steps,specular,hit,ray,throughput,width,seed,confidence);
+    if (k == 1u && more) QueueSegment(index,2u,steps,specular,hit,ray,throughput,width,spread,seed,confidence);
 }
 #endif
 

@@ -2559,6 +2559,14 @@ bool ReadRadiance(uint key, out float3 color, uint lifetime)
     return true;
 }
 
+// Use the same directional energy correction in direct evaluation and
+// in the importance-sampled continuation of the corresponding GGX lobe.
+float3 GgxEnergy(float3 f0, float roughness, float nv)
+{
+    float ess = saturate(1.0 - roughness * (0.28 + 0.45 * (1.0 - nv) * (1.0 - nv)));
+    return 1.0 + f0 * (rcp(max(ess, 0.35)) - 1.0) * (0.65 * roughness);
+}
+
 // GGX highlight with height-correlated Smith visibility and Schlick Fresnel (from FEAR rt_trace.hlsl)
 float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float roughness)
 {
@@ -2575,10 +2583,7 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     const float d = a2 / (3.14159265 * q * q);
     const float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
     const float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-    // Kulla-Conty / Turquin analytical multi-scattering GGX energy compensation for rough metals & wet surfaces.
-    const float ess = saturate(1.0 - roughness * (0.28 + 0.45 * (1.0 - nv) * (1.0 - nv)));
-    const float3 multiScatter = 1.0 + f0 * (rcp(max(ess, 0.35)) - 1.0) * (0.65 * roughness);
-    return min(d * vis, 32.0) * fresnel * multiScatter * nl;
+    return min(d * vis, 32.0) * fresnel * GgxEnergy(f0,roughness,nv) * nl;
 }
 
 // A dielectric film over the base material. Each crossing removes the
@@ -6941,13 +6946,16 @@ float3 DiffuseDirection(float3 n, float2 sampleUV)
     return sqrt(1.0 - r2) * n + sqrt(r2) * (t * cos(phi) + cross(n, t) * sin(phi));
 }
 
-// A distinct rotation per cell and an R2 sequence over time. One ray per
-// update still covers the hemisphere without long runs of similar directions.
-float2 DiffuseSample(uint key)
+// Fixed-point rotations keep subpixel precision over the full frame counter.
+// Distinct increments per vertex avoid locking successive scatter directions
+// together. The first pair is R2, followed by fractional roots of 2,3,5,7.
+float2 DiffuseSample(uint key, uint vertex = 0u)
 {
-    const uint seed = Hash(key);
-    const float2 shift = float2(seed & 65535u, seed >> 16u) / 65536.0;
-    return frac(shift + float(frame & 4095u) * float2(0.754877666, 0.569840296));
+    uint2 stepBits = vertex == 0u ? uint2(0xc13fa9a9u,0x91e10da7u) :
+        (vertex == 1u ? uint2(0x6a09e669u,0xbb67ae87u) : uint2(0x3c6ef373u,0xa54ff53bu));
+    uint2 shift = uint2(Hash(key),Hash(key^0x2d61abcdu));
+    uint2 bits = shift + frame*stepBits;
+    return (float2(bits>>9u)+0.5)*(1.0/8388608.0);
 }
 
 
@@ -7682,9 +7690,10 @@ RayDesc GiTailRay(float3 position, float3 normal, uint tail)
     float2 oct = round(saturate(PackOctNormal(normal)*0.5+0.5)*1023.0);
     float3 axis = UnpackOctNormal(oct*(2.0/1023.0)-1.0);
     RayDesc ray;
-    ray.Origin = position + 0.035*axis;
+    float bias = OriginBias(position,0.0);
+    ray.Origin = position + bias*axis;
     ray.Direction = DiffuseDirection(axis,uv);
-    ray.TMin = 0.035;
+    ray.TMin = bias*0.5;
     ray.TMax = (tail >> 8u) ? float(tail >> 8u)/32.0 + 0.021 : 7.95;
     return ray;
 }
@@ -7869,10 +7878,11 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         RayDesc testRay;
         testRay.Origin = origin;
         testRay.Direction = delta / distanceToHit;
-        testRay.TMin = 0.035;
-        testRay.TMax = distanceToHit + 0.025;
+        testRay.TMin = ray.TMin;
+        float tolerance = max(0.001,2.0*OriginBias(chosen.position,distanceToHit));
+        testRay.TMax = distanceToHit + tolerance;
         float t;
-        if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > 0.024) return fresh;
+        if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > tolerance) return fresh;
         if (chosen.tail)
         {
             RayDesc link = GiTailRay(chosen.position,chosen.normal,chosen.tail);
