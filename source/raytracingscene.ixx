@@ -21,6 +21,7 @@ module;
 #include <numeric>
 #include <thread>
 #include <raytracing_scene_protocol.hpp>
+#include <vehicle_lamps.hpp>
 #include <renderer/writer.hpp>
 #include <renderer/acceleration.hpp>
 #include <renderer/emission.hpp>
@@ -209,12 +210,7 @@ namespace
 
     using SignUV = std::array<float, 6>;
 
-    struct VehicleLamps
-    {
-        uint32_t ownerKey = 0;
-        uint32_t valid = 0;
-        Vector positions[8]{}; // front pair, rear pair, four indicators
-    };
+    using VehicleLamps = RayTracingSceneProtocol::VehicleLamps;
 
     struct Snapshot
     {
@@ -4045,15 +4041,6 @@ namespace
         return current;
     }
 
-    // The red projection lights the road. Only the native lens mesh is
-    // visible in reflections, even when the forward pass was culled.
-    bool IsBrakeProjection(const Protocol::Light& light)
-    {
-        namespace F = Protocol::LightFlags;
-        return (light.Flags & (F::Vehicle | F::Spot | F::Emergency)) == (F::Vehicle | F::Spot) &&
-            light.Color[0] > 3.f * (std::max)(light.Color[1], light.Color[2]);
-    }
-
     bool ConvertLight(const rage::CLightSource* light, Protocol::Light& entry)
     {
         if (light->mType != rage::LT_POINT && light->mType != rage::LT_SPOT)
@@ -4869,7 +4856,7 @@ namespace
             if (particle ? fx.Particles >= 64 : (!(source.mFlags & rage::LF_VEHICLE) ||
                 source.mType != rage::LT_SPOT || fx.Distant >= 32)) continue;
             Protocol::Light light{};
-            if (!ConvertLight(&source,light) || IsBrakeProjection(light)) continue;
+            if (!ConvertLight(&source,light) || Protocol::IsBrakeProjection(light)) continue;
             Protocol::Sprite s{};
             std::copy_n(light.Position,3,s.Position);
             std::copy_n(light.Color,3,s.Color);
@@ -5015,54 +5002,6 @@ namespace
         if (lamps.valid) scene.lamps.push_back(lamps);
     }
 
-    void BindVehicleLamps(Protocol::Light& light, const Snapshot& scene)
-    {
-        namespace F = Protocol::LightFlags;
-        if (!(light.Flags & F::Vehicle) || (light.Flags & F::Emergency)) return;
-        const bool amber = light.HalfSpacing == 0.f && light.Color[0] > light.Color[1]*1.15f && light.Color[1] > light.Color[0]*0.15f &&
-            light.Color[1] > light.Color[2]*1.8f;
-        const uint32_t key = (light.Flags & F::Spot) && !(light.Flags & F::Fill) ? uint32_t(light.Pad[0]) : 0u;
-        if (!amber && !key) return;
-        const uint32_t channel = key ? (key-1u)&7u : 0u;
-        const bool split = channel >= 2u;
-        if (split) light.HalfSpacing = 0.f;
-        const Vector origin{light.Position[0],light.Position[1],light.Position[2]};
-        float best = key ? 1.5f*1.5f : 0.75f*0.75f;
-        auto tryLamp = [&](Vector at, float spacing)
-        {
-            const Vector delta = at-origin;
-            const float distance = Dot(delta,delta);
-            if (!(distance < best)) return;
-            best = distance;
-            light.Position[0] = at.x;
-            light.Position[1] = at.y;
-            light.Position[2] = at.z;
-            light.HalfSpacing = spacing;
-        };
-        for (const auto& car : scene.lamps)
-        {
-            if (key && (!car.ownerKey || (key-1u)/8u != (car.ownerKey-1u)/8u)) continue;
-            if (amber)
-            {
-                for (unsigned j=4; j<8; ++j)
-                    if (car.valid & (1u<<j)) tryLamp(car.positions[j],0.f);
-                continue;
-            }
-            const unsigned first = IsBrakeProjection(light) || channel >= 4u ? 2u : 0u;
-            const Vector a = car.positions[first], b = car.positions[first+1];
-            if (light.HalfSpacing > 0.f && ((car.valid>>first)&3u)==3u)
-            {
-                float half = std::sqrt(Dot(a-b,a-b))*0.5f;
-                if (half >= 0.15f && half <= 1.6f) tryLamp((a+b)*0.5f,half);
-            }
-            else
-            {
-                if (car.valid & (1u<<first)) tryLamp(a,0.f);
-                if (car.valid & (2u<<first)) tryLamp(b,0.f);
-            }
-        }
-    }
-
     void FillLights(Protocol::FrameData& out, const Snapshot* snapshot)
     {
         // The CopyLight callbacks left the main view with an empty list. Use the actual drawn lights,
@@ -5136,7 +5075,7 @@ namespace
                     ++emergency;
                 }
         if (snapshot && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
-            for (auto& light : lights) BindVehicleLamps(light,*snapshot);
+            for (auto& light : lights) Protocol::BindVehicleLamps(light,snapshot->lamps);
         FillSprites(out, submitted);
         out.PostFxGrade[3] = screenFadeAlpha.load(std::memory_order_relaxed);
         out.PostFxScreen[3] = damageVignette.load(std::memory_order_relaxed);

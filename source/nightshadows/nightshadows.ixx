@@ -408,7 +408,8 @@ static bool CarLightShadowsOffBySun()
 
 #include "LibertyLighting20Runtime.inl"
 
-// CE beams use car or car+1. Lighting20 adds two front and two rear channels.
+// CE beams use car or car+1. Lighting20 reserves channels 2..3 for
+// individual front lamps, 4..5 for rear lamps and 6 for the rear pair.
 // Only send the pool reference (including generation) and channel to the helper.
 export uint32_t VehicleBeamHistoryKey(uint32_t key) noexcept
 {
@@ -416,17 +417,18 @@ export uint32_t VehicleBeamHistoryKey(uint32_t key) noexcept
     if (!key) return 0;
     const auto pool = CVehicle::GetCheckedVehiclePool();
     if (!pool) return 0;
-    const bool split = lamps::Contains(key);
-    const uintptr_t owner = split ? lamps::Owner(key) : key;
+    static_assert(2u + lamps::TailLightPair == 6u && 2u + lamps::Channels <= 8u);
+    const bool tagged = lamps::Contains(key);
+    const uintptr_t owner = tagged ? lamps::Owner(key) : key;
     const auto base = reinterpret_cast<uintptr_t>(pool->m_aStorage);
     if (owner < base) return 0;
     const auto stride = static_cast<uintptr_t>(pool->m_nStorageSize);
     const auto index = (owner-base) / stride;
     const auto offset = (owner-base) % stride;
-    if (index >= static_cast<uintptr_t>(pool->m_nSize) || offset > (split ? 0u : 1u)) return 0;
+    if (index >= static_cast<uintptr_t>(pool->m_nSize) || offset > (tagged ? 0u : 1u)) return 0;
     const auto generation = pool->GetFlags(static_cast<int32_t>(index));
     if (generation & 0x80) return 0;
-    const uint32_t channel = split ? 2u + lamps::ChannelOf(key) : uint32_t(offset);
+    const uint32_t channel = tagged ? 2u + lamps::ChannelOf(key) : uint32_t(offset);
     // The helper receives this as a float. Reserve zero for unverified sources.
     if (index >= (1u << 13)) return 0;
     return 1u + (((uint32_t(index) << 8) | generation) << 3) + channel;

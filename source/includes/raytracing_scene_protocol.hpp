@@ -82,12 +82,21 @@ namespace RayTracingSceneProtocol
         }
     }
 
+    // Only the lens mesh is visible in reflections. The red projection
+    // provides road illumination and has no asymmetric headlight cutoff.
+    constexpr bool IsBrakeProjection(const Light& light)
+    {
+        namespace F = LightFlags;
+        return (light.Flags & (F::Vehicle | F::Spot | F::Emergency | F::Fill)) == (F::Vehicle | F::Spot) &&
+            light.Color[0] > 3.f * light.Color[1] && light.Color[0] > 3.f * light.Color[2];
+    }
+
     inline void SetLightProperties(Light& light)
     {
         if (!(light.Flags & LightFlags::Vehicle)) return;
         if (light.Flags & LightFlags::Fill)
             light.Flags |= LightFlags::WrappedFill | LightFlags::OccludeFill;
-        else if (light.Flags & LightFlags::Spot)
+        else if ((light.Flags & LightFlags::Spot) && !IsBrakeProjection(light))
             light.Flags |= LightFlags::AsymmetricBeam;
     }
 

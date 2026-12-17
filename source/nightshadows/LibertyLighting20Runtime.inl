@@ -46,7 +46,7 @@ namespace Lighting20
     // in the slot takes the same keys, which only matters for the frame it is seen first.
     namespace LampKeys
     {
-        enum Channel : uint32_t { LeftHeadlight, RightHeadlight, TailLight0, TailLight1, Channels };
+        enum Channel : uint32_t { LeftHeadlight, RightHeadlight, TailLight0, TailLight1, TailLightPair, Channels };
         static constexpr uint32_t MaxVehicles = 4096;
         alignas(16) static uint32_t block[MaxVehicles * Channels];
         static std::atomic<uintptr_t> owners[MaxVehicles * Channels];
@@ -199,9 +199,12 @@ namespace Lighting20
             return installed && Pref(pref) && bHeadlightShadows && bVehicleNightShadows && PlayerShadowAllocation::Enabled();
         }
 
-        // At the calls 0xA43376 / 0xA4342D -> 0xA3DE90 (the beam of one or both rear lamps), ESI the car. The words:
+        // CE submits a combined rear projection at 0xA43376 and a surviving
+        // lamp at 0xA4342D. Both paths can use car+1. Preserve the call site
+        // in the lamp channel so the scene adapter can distinguish the pair.
         // [0] matrix, [1] position, [2] direction (0, -1, 0), [3] colour, [4..7] intensity and range, [10] key (the car,
-        // or the car + 1 for the second lamp alone), [11] cast a shadow (0 from the game).
+        // or car + 1), [11] cast a shadow (0 from the game).
+        template<bool Pair>
         static void Submit(SafetyHookContext& regs) noexcept
         {
             if (!On()) return;
@@ -219,7 +222,9 @@ namespace Lighting20
             std::memcpy(&intensity, &words[4], 4);
             std::memcpy(&range, &words[5], 4);
             if (!std::isfinite(intensity) || !std::isfinite(range) || intensity <= 0 || range <= 0) { ++refused; return; }
-            const auto key = LampKeys::Key(car, words[10] == car ? LampKeys::TailLight0 : LampKeys::TailLight1);
+            const auto channel = Pair ? LampKeys::TailLightPair :
+                (words[10] == car ? LampKeys::TailLight0 : LampKeys::TailLight1);
+            const auto key = LampKeys::Key(car, channel);
             if (!key) { ++refused; return; }
             words[10] = key;
             words[11] = 1;
@@ -241,8 +246,8 @@ namespace Lighting20
                 installStatus += " tail=code_differs";
                 return;
             }
-            combined = safetyhook::create_mid(game + 0x643376, Submit);
-            single = safetyhook::create_mid(game + 0x64342D, Submit);
+            combined = safetyhook::create_mid(game + 0x643376, Submit<true>);
+            single = safetyhook::create_mid(game + 0x64342D, Submit<false>);
             installed = combined && single;
             installStatus += installed ? " tail=1" : " tail=hook_failed";
         }
