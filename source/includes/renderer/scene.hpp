@@ -175,7 +175,7 @@ namespace RenderScene
         constexpr uint32_t Emissive = 1u << 5;
         constexpr uint32_t EmissiveOnly = 1u << 6;
         constexpr uint32_t TimeModulatedEmissive = 1u << 7;
-        // Higher flags travel in the extraFlags at byte 92 of the helper instance metadata.
+        // Higher flags except the CPU-only ArticulatedPart travel in extraFlags at byte 92.
         constexpr uint32_t AnimatedEmissive = 1u << 8;
         constexpr uint32_t ThinSubsurface = 1u << 10;
         constexpr uint32_t Clearcoat = 1u << 11;
@@ -267,7 +267,7 @@ namespace RenderScene
         uint64_t Id;
         float Transform[3][4];
         uint32_t Flags;
-        uint32_t AlbedoRgb8; // low 24 bits BBGGRR tint, 0 = default neutral. Bit 24 hides solid geometry from the camera.
+        uint32_t AlbedoRgb8; // low 24 bits BBGGRR tint, 0 = default neutral. Upper bits hold visibility settings.
         uint32_t MaterialSlots; // normal/specular slots, or emission band and flags (low) and draw index (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
@@ -286,6 +286,15 @@ namespace RenderScene
             AlbedoRgb8 = visible ? (AlbedoRgb8 & ~hidden) : (AlbedoRgb8 | hidden);
         }
         constexpr bool CameraVisible() const { return !(AlbedoRgb8 & (1u << 24)); }
+
+        // An opaque cover can have a recessed controlled emitter behind it.
+        // Both placements must have the same nonzero rigid owner.
+        constexpr void SetEmitterCover(bool enabled)
+        {
+            constexpr uint32_t cover = 1u << 25;
+            AlbedoRgb8 = enabled ? (AlbedoRgb8 | cover) : (AlbedoRgb8 & ~cover);
+        }
+        constexpr bool EmitterCover() const { return (AlbedoRgb8 & (1u << 25)) != 0; }
     };
 
     // Texture-driven finishes retain both material maps. Zero keeps the

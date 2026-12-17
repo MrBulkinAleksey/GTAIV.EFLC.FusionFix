@@ -3328,7 +3328,12 @@ namespace DxrScene
                 meta.tint = instance.Tint;
                 // Rigid owner and skinned damage share the same metadata word.
                 meta.damage = (instance.Flags & Protocol::InstanceFlags::DynamicRigid) ? instance.Owner : instance.Damage;
-                meta.extraFlags = instance.Flags & ~0xffu;
+                // Articulation is consumed on the CPU. Reuse its bit for
+                // the cover in both material queries and the packed G-buffer.
+                constexpr uint32_t coverBit = 1u << 12;
+                static_assert(coverBit == Protocol::InstanceFlags::ArticulatedPart);
+                meta.extraFlags = instance.Flags & ~(0xffu | coverBit);
+                if (instance.EmitterCover()) meta.extraFlags |= coverBit;
                 meta.blockerInfo = i >= shared->DynamicCount && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;
                 if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&

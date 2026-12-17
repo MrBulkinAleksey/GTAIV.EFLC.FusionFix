@@ -534,6 +534,13 @@ struct HitInfo
     float4 motion;
 };
 
+// Only identified housings can expose a controlled emitter behind the
+// nearest solid. Rigid ownership alone also matches opaque panels.
+uint EmitterCoverOwner(HitInfo hit)
+{
+    return (hit.family & (1u << 12)) ? hit.vehicleOwner : 0u;
+}
+
 float3 DecodeSrgb(float3 value)
 {
     const float3 decoded = pow((value + 0.055) / 1.055, 2.4);
@@ -818,13 +825,13 @@ struct EmissionHits
 };
 
 EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedHit,
-    bool lighting, uint vehicleOwner, bool mainReflection)
+    bool lighting, uint coverOwner, bool mainReflection)
 {
     animatedHit = 0u;
     EmissionHits hits = (EmissionHits)0;
     if ((flags & FlagHasEmissive) == 0u) return hits;
-    // A recessed emitter must belong to the same rigid assembly as the hit.
-    ray.TMax = min(ray.TMax, solidDistance + (vehicleOwner ? 0.16 : 0.03));
+    // Retain the placement tolerance for ordinary sign overlays.
+    ray.TMax = min(ray.TMax, solidDistance + (coverOwner ? 0.16 : 0.03));
     if (ray.TMax <= ray.TMin) return hits;
     if (EmptySegment(ray,1u)) return hits;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
@@ -862,9 +869,11 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         const bool solidBand = banded && (offsets.w & 0x2000u);
         if ((!solidBand && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
             continue;
-        if (t > solidDistance + 0.03 &&
-            (!controlledEmitter || !(materialFlags & 4u) || !vehicleOwner ||
-             instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != vehicleOwner)) continue;
+        // The emitter and world structures may share a coplanar surface.
+        // The sign tolerance alone would leak light through thin occluders.
+        if (t > solidDistance + (controlledEmitter ? 0.001 : 0.03) &&
+            (!controlledEmitter || !(materialFlags & 4u) || !coverOwner ||
+             instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != coverOwner)) continue;
         if (inspect) InterlockedOr(workList[report + 1u], channelMask);
         float strength = asfloat(meta.w);
         const uint tri = query.CandidatePrimitiveIndex();
@@ -1249,7 +1258,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker)
 }
 
 float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint vehicleOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false,
+    uint coverOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false,
     bool diffuseOnly = false)
 {
     dynamicEmission = 0u;
@@ -1259,7 +1268,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     bool lamp = aperture.w > 0.0;
     uint animated;
     EmissionHits hits = GatherEmission(ray,lamp ? aperture.w : solidDistance,animated,diffuseOnly,
-        lamp ? 0u : vehicleOwner,mainReflection);
+        lamp ? 0u : coverOwner,mainReflection);
     if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission,animated);
     if (debugView == 7u)
     {
@@ -4741,7 +4750,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     }
     float emissionDistance;
     uint dynamicEmission;
-    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner,8u);
+    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, EmitterCoverOwner(hit),8u);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
     if (!debugView)
         light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,8u,
@@ -5467,7 +5476,7 @@ void FinishReflection(ReflectionJob job)
         }
         float emissionDistance;
         const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
-        const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,hit.vehicleOwner,8u,true);
+        const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,EmitterCoverOwner(hit),8u,true);
         if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
             const uint key = dynamicEmission - FirstControlTag;
@@ -6336,7 +6345,7 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     float t;
     uint tag;
     const uint glassMask = 8u | StorefrontMask;
-    const float4 emission = ReflectionEmission(ray, distanceToSurface, t, tag, hit.vehicleOwner,glassMask);
+    const float4 emission = ReflectionEmission(ray, distanceToSurface, t, tag, EmitterCoverOwner(hit),glassMask);
     float3 sourceTint;
     const float3 through = PanePair(ray,distanceToSurface,t,emission.a,glassMask,sourceTint);
     colour *= through * emission.a;
@@ -8248,7 +8257,7 @@ float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out floa
         return SkyRadiance(ray.Direction);
     }
     travel = hit.t;
-    owner = hit.vehicleOwner;
+    owner = EmitterCoverOwner(hit);
     float3 hitPos = ray.Origin+ray.Direction*travel;
     float3 radiance = RebuiltLight(hit,hitPos,-ray.Direction,false,false,!bedRay);
     if (!bedRay) return radiance;
@@ -8523,7 +8532,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
             float t;
             uint dynamicEmission;
-            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, hit.vehicleOwner,8u);
+            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, EmitterCoverOwner(hit),8u);
             moving = moving || dynamicEmission != 0u || (solid && (hit.ticker || hit.emissionChanged));
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)

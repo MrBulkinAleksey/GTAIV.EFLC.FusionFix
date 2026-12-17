@@ -1922,7 +1922,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     float distanceHit;
     uint animated;
     const uint glassMask = 8u | StorefrontMask;
-    float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,glossy ? h.vehicleOwner : 0u,glassMask,false,false,!glossy);
+    float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,glossy ? EmitterCoverOwner(h) : 0u,glassMask,false,false,!glossy);
     float3 sourceTint;
     float3 through = PanePair(ray,reach,distanceHit,emission.a,glassMask,sourceTint);
     float3 emitted = distanceHit >= 0.0 ? emission.rgb * sourceTint : 0.0;
@@ -2897,7 +2897,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     {
         float t;
         uint tag;
-        float4 emission = ReflectionEmission(ray,reach,t,tag,hit.vehicleOwner,8u | StorefrontMask,false,true);
+        float4 emission = ReflectionEmission(ray,reach,t,tag,EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
         paneWeight *= paneWeight;
         uint tint = s.panes.x;
@@ -2931,7 +2931,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                     radiance = SkyRadiance(glassRay.Direction);
                 float gt;
                 uint gtag;
-                float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,other.vehicleOwner,8u | StorefrontMask);
+                float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,EmitterCoverOwner(other),8u | StorefrontMask);
                 float3 sourceTint;
                 float3 backgroundTint = PanePair(glassRay,glassReach,gt,gEmit.a,8u | StorefrontMask,sourceTint);
                 radiance *= gEmit.a * backgroundTint;

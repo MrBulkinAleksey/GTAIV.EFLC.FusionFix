@@ -122,6 +122,7 @@ namespace
         bool ticker = false;
         bool cutout = false;
         bool decal = false;
+        bool emitterCover = false;
         bool storefront = false;
         bool emissive = false;
         bool emissiveNight = false;
@@ -2139,9 +2140,10 @@ namespace
         }
         if (EffectNamed(shader,"gta_terrain",false))
             mesh.surface |= S::Livery;
+        mesh.emitterCover = EffectNamed(shader,"gta_vehicle_lights",true);
         if (mesh.surface & S::Interior || EffectNamed(shader,"gta_vehicle_badges",true) ||
             EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
-            EffectNamed(shader,"gta_vehicle_lights",true) || EffectNamed(shader,"gta_vehicle_nosplash",true))
+            mesh.emitterCover || EffectNamed(shader,"gta_vehicle_nosplash",true))
         {
             const auto hashes = Read<uintptr_t>(shader+0x34), params = Read<uintptr_t>(shader+0x14);
             const auto count = Read<uint8_t>(shader+0x1c);
@@ -7680,6 +7682,7 @@ namespace
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 if (hidePlayerHead && instance.playerHead) out.SetCameraVisible(false);
+                if (mesh.emitterCover) out.SetEmitterCover(true);
                 out.DiffuseTextureSlot = diffuseSlot;
                 // Transition coverage and seed own the upper sixteen bits.
                 out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?
