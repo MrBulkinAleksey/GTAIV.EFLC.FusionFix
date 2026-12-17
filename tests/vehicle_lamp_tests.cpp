@@ -74,3 +74,34 @@ TEST(rear_pair_rejects_missing_anchors_and_unrelated_vehicles)
     Adapter::SetLightProperties(front);
     CHECK(front.Flags & Flags::AsymmetricBeam);
 }
+
+TEST(camera_headlights_use_lamp_spacing_direction_and_range)
+{
+    Adapter::Billboard sprites[2]{};
+    const float eye[3]{};
+    auto light = RearBeam(6,0.f);
+    light.Position[1] = 100.f;
+    light.Direction[1] = -1.f;
+    light.HalfSpacing = 0.75f;
+    CHECK(!Adapter::HeadlightSprites(light,eye,sprites));
+    light.Color[0] = light.Color[1] = light.Color[2] = 3.f;
+    CHECK(Adapter::HeadlightSprites(light,eye,sprites) == 2);
+    CHECK(sprites[0].Position[0] == -0.75f && sprites[1].Position[0] == 0.75f);
+    CHECK(sprites[0].Position[1] < light.Position[1]);
+    CHECK(sprites[0].Flags & Adapter::BillboardFlags::Atmospheric);
+    const auto combined = sprites[0].Opacity+sprites[1].Opacity;
+    light.HalfSpacing = 0.f;
+    CHECK(Adapter::HeadlightSprites(light,eye,sprites) == 1);
+    CHECK(sprites[0].Opacity == combined && combined > 0.f);
+    light.Flags |= Flags::Fill;
+    CHECK(!Adapter::HeadlightSprites(light,eye,sprites));
+    light.Flags &= ~Flags::Fill;
+    light.Direction[1] = 1.f;
+    CHECK(!Adapter::HeadlightSprites(light,eye,sprites));
+    light.Direction[1] = -1.f;
+    light.Position[1] = 50.f;
+    CHECK(!Adapter::HeadlightSprites(light,eye,sprites));
+    light.Position[1] = 300.f;
+    CHECK(Adapter::HeadlightSprites(light,eye,sprites) == 1);
+    CHECK(sprites[0].Radius > 0.18f && sprites[0].Opacity > 0.f && sprites[0].Opacity < combined);
+}

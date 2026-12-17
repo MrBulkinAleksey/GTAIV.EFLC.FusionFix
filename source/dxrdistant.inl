@@ -30,8 +30,9 @@ namespace DistantTraffic
         float positions[BatchLimit*2][4];
         uint32_t colors[BatchLimit*2];
         std::array<float,2> extent[BatchLimit*2];
-        EffectBinding binding;
-        uint32_t count = 0, frame = 0;
+        uint8_t batch[BatchLimit*2];
+        EffectBinding bindings[16];
+        uint32_t batches = 0, count = 0, frame = 0;
     } glows;
     std::mutex guard;
     struct Counters
@@ -53,114 +54,50 @@ namespace DistantTraffic
             Protocol::IndependentCamera(Upscaler::RayReflectionView.load(std::memory_order_relaxed),disabledRaster.load(std::memory_order_relaxed));
     }
 
-    // Cache only small static meshes. Private stamps prevent a recycled COM
-    // pointer from silently retaining the previous object's vertex data.
-    constexpr GUID meshStamp{0xe0c91ca8,0x0e28,0x4efb,{0x92,0x82,0xfa,0x37,0x87,0x16,0x2d,0x97}};
-    struct MeshKey
-    {
-        UINT offset, stride, first, vertices, start, faces, position, uv;
-        bool half;
-        bool operator==(const MeshKey&) const = default;
-    };
-    struct Cache
-    {
-        MeshKey key{};
-        DWORD vertexToken = 0, indexToken = 0;
-        std::shared_ptr<Shape> shape;
-    };
-    thread_local Cache cache[4];
     thread_local Draw* capturing = nullptr;
-    thread_local uint32_t variant = 0;
+    thread_local uint32_t modelIndex = 0;
+    thread_local bool emissivePass = false;
 
-    static DWORD Stamp(IDirect3DResource9* resource)
+    // The instanced draw uses a combined declaration and can bind write-only
+    // buffers. Resolve the same drawable as the CE flush and copy its CPU
+    // streams, as for other scene meshes. Never lock the live draw buffers.
+    std::shared_ptr<const Shape> ReadShape(INT baseVertex, UINT first, UINT vertices, UINT start, UINT faces)
     {
-        DWORD token = 0, bytes = sizeof(token);
-        if (SUCCEEDED(resource->GetPrivateData(meshStamp,&token,&bytes))) return token;
-        static std::atomic<DWORD> serial{1};
-        token = serial.fetch_add(1,std::memory_order_relaxed);
-        if (!token || FAILED(resource->SetPrivateData(meshStamp,&token,sizeof(token),0))) return 0;
-        return token;
-    }
-
-    template<class T> struct Ref
-    {
-        T* p = nullptr;
-        ~Ref() { if (p) p->Release(); }
-    };
-
-    std::shared_ptr<const Shape> ReadShape(IDirect3DDevice9* device, INT base, UINT first, UINT vertices, UINT start, UINT faces)
-    {
-        if (!vertices || vertices > 256 || !faces || faces > 64 || int64_t(base)+first < 0) return {};
-        Ref<IDirect3DVertexBuffer9> vb;
-        Ref<IDirect3DIndexBuffer9> ib;
-        Ref<IDirect3DVertexDeclaration9> decl;
-        UINT offset = 0, stride = 0;
-        if (FAILED(device->GetStreamSource(0,&vb.p,&offset,&stride)) || !vb.p || stride < 16 || stride > 256 ||
-            FAILED(device->GetIndices(&ib.p)) || !ib.p ||
-            FAILED(device->GetVertexDeclaration(&decl.p)) || !decl.p) return {};
-        UINT count = MAXD3DDECLLENGTH+1;
-        D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH+1]{};
-        if (FAILED(decl.p->GetDeclaration(elements,&count)) || count > std::size(elements)) return {};
-        const auto vertexOffset = offset+(int64_t(base)+first)*stride;
-        if (vertexOffset > UINT32_MAX) return {};
-        MeshKey key{UINT(vertexOffset),stride,first,vertices,start,faces,UINT32_MAX,UINT32_MAX,false};
-        for (UINT i=0; i<count; ++i)
-        {
-            const auto& e = elements[i];
-            if (e.Stream || e.UsageIndex) continue;
-            if (e.Usage == D3DDECLUSAGE_POSITION && (e.Type == D3DDECLTYPE_FLOAT3 || e.Type == D3DDECLTYPE_FLOAT4))
-                key.position = e.Offset;
-            if (e.Usage == D3DDECLUSAGE_TEXCOORD && (e.Type == D3DDECLTYPE_FLOAT2 || e.Type == D3DDECLTYPE_FLOAT16_2))
-            {
-                key.uv = e.Offset;
-                key.half = e.Type == D3DDECLTYPE_FLOAT16_2;
-            }
-        }
-        if (key.position > stride-12 || key.uv > stride-(key.half ? 4u : 8u)) return {};
-        auto& saved = cache[variant];
-        const DWORD vertexToken = Stamp(vb.p), indexToken = Stamp(ib.p);
-        if (!vertexToken || !indexToken) return {};
-        if (saved.shape && saved.key == key && vertexToken == saved.vertexToken && indexToken == saved.indexToken)
-            return saved.shape;
-        D3DVERTEXBUFFER_DESC vd{};
-        D3DINDEXBUFFER_DESC id{};
-        if (FAILED(vb.p->GetDesc(&vd)) || FAILED(ib.p->GetDesc(&id)) ||
-            ((vd.Usage|id.Usage) & (D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC)) ||
-            vertexOffset+vertices*stride > vd.Size ||
-            (id.Format != D3DFMT_INDEX16 && id.Format != D3DFMT_INDEX32)) return {};
-        const UINT bytes = id.Format == D3DFMT_INDEX16 ? 2 : 4;
-        if ((uint64_t(start)+faces*3)*bytes > id.Size) return {};
-        uint32_t indices[64*3]{};
-        void* data = nullptr;
-        if (FAILED(ib.p->Lock(start*bytes,faces*3*bytes,&data,D3DLOCK_READONLY))) return {};
-        if (data)
-            for (UINT i=0; i<faces*3; ++i)
-                std::memcpy(&indices[i],static_cast<const uint8_t*>(data)+i*bytes,bytes);
-        if (FAILED(ib.p->Unlock()) || !data) return {};
+        if (baseVertex || first || start || !vertices || vertices > 256 || !faces || faces > 64) return {};
+        const auto base = SceneCEBase();
+        if (!base || modelIndex >= 3) return {};
+        const auto slot = Read<uint8_t>(base+0xc56400) ? 0x1390438u + 4u*modelIndex : 0x1397600u;
+        const auto drawable = Read<uintptr_t>(base+slot);
+        const auto lod = Read<uintptr_t>(drawable+0x40);
+        const auto model = Read<uintptr_t>(Read<uintptr_t>(lod));
+        const auto geometry = Read<uintptr_t>(Read<uintptr_t>(model+4));
+        MeshSource source{};
+        if (!geometry || GetMeshSource(geometry,0,source,false) != MeshStatus::Ready ||
+            source.vertexCount != vertices || source.indexCount != faces*3 || !source.uvType) return {};
+        uint16_t indices[64*3];
+        static thread_local std::vector<uint8_t> data;
+        data.resize(vertices*source.stride);
+        if (!Copy(indices,source.indices,faces*3*sizeof(uint16_t)) ||
+            !Copy(data.data(),source.vertices,data.size())) return {};
         auto mesh = std::make_shared<Shape>();
-        data = nullptr;
-        if (FAILED(vb.p->Lock(key.offset,vertices*stride,&data,D3DLOCK_READONLY))) return {};
-        bool valid = data != nullptr;
-        for (UINT i=0; valid && i<faces*3; ++i)
+        for (UINT i=0; i<faces*3; ++i)
         {
-            if (indices[i] < first || indices[i]-first >= vertices) { valid = false; break; }
-            const auto* v = static_cast<const uint8_t*>(data)+(indices[i]-first)*stride;
+            if (indices[i] >= vertices) return {};
+            const auto* v = data.data()+indices[i]*source.stride;
             auto& corner = mesh->corners[i/3][i%3];
-            std::memcpy(corner.Offset,v+key.position,12);
-            for (float x : corner.Offset) valid &= std::abs(x) < 12.f;
-            if (key.half) std::memcpy(&corner.UV,v+key.uv,4);
+            std::memcpy(corner.Offset,v+source.positionOffset,12);
+            for (float x : corner.Offset) if (!(std::abs(x) < 12.f)) return {};
+            if (source.uvType == 2) std::memcpy(&corner.UV,v+source.uvOffset,4);
             else
             {
                 float uv[2];
-                std::memcpy(uv,v+key.uv,8);
-                valid &= std::abs(uv[0]) <= 64.f && std::abs(uv[1]) <= 64.f;
+                std::memcpy(uv,v+source.uvOffset,8);
+                if (!(std::abs(uv[0]) <= 64.f && std::abs(uv[1]) <= 64.f)) return {};
                 corner.UV = PackHalf2(uv[0],uv[1]);
             }
-            valid &= (corner.UV & 0x7c00u) != 0x7c00u && (corner.UV & 0x7c000000u) != 0x7c000000u;
+            if ((corner.UV & 0x7c00u) == 0x7c00u || (corner.UV & 0x7c000000u) == 0x7c000000u) return {};
         }
-        if (FAILED(vb.p->Unlock()) || !valid) return {};
         mesh->faces = faces;
-        saved = {key,vertexToken,indexToken,mesh};
         return mesh;
     }
 
@@ -173,8 +110,8 @@ namespace DistantTraffic
         auto texture = EffectTexture(real);
         if (!texture.d3d) return;
         ++counters.textured;
-        if (auto shape = ReadShape(real,base,first,vertices,start,faces))
-            *capturing = {std::move(shape),std::move(texture),variant == 3};
+        if (auto shape = ReadShape(base,first,vertices,start,faces))
+            *capturing = {std::move(shape),std::move(texture),emissivePass};
     }
 
     SafetyHookInline flush;
@@ -190,7 +127,8 @@ namespace DistantTraffic
         if (capture) copy.resize(count);
         if (capture && Copy(copy.data(),uintptr_t(records),count*sizeof(Record)))
         {
-            variant = caller >= base+0x966070 ? 3u : uint32_t(model);
+            modelIndex = uint32_t(model);
+            emissivePass = caller >= base+0x966070;
             ++counters.submitted;
             capturing = &draw;
             RenderSkip::pInstanceDraw = &ObserveDraw;
@@ -252,14 +190,27 @@ namespace DistantTraffic
         if (!(extent[0] > 0.01f && extent[0] <= 4.f && extent[1] > 0.01f && extent[1] <= 4.f)) return;
         const auto frame = FrameHistory::Frame();
         std::lock_guard lock(guard);
-        if (glows.frame != frame) { glows.frame = frame; glows.count = 0; }
-        if (glows.count && glows.binding.d3d != texture.d3d) return;
-        if (count > std::size(glows.positions)-glows.count) return;
-        glows.binding = std::move(texture);
-        std::memcpy(glows.positions+glows.count,points.data(),count*sizeof(Point));
-        std::copy_n(tints.data(),count,glows.colors+glows.count);
-        std::fill_n(glows.extent+glows.count,count,extent);
-        glows.count += count;
+        if (glows.frame != frame)
+        {
+            for (uint32_t j=0; j<glows.batches; ++j) glows.bindings[j] = {};
+            glows.frame = frame;
+            glows.count = glows.batches = 0;
+        }
+        // Signs and traffic can use different textures in the same frame.
+        // Keep the binding with each sprite and skip fully dark entries.
+        uint32_t batch = 0;
+        while (batch < glows.batches && glows.bindings[batch].d3d != texture.d3d) ++batch;
+        if (batch == std::size(glows.bindings)) return;
+        if (batch == glows.batches) glows.bindings[glows.batches++] = std::move(texture);
+        for (uint32_t j=0; j<count && glows.count < std::size(glows.positions); ++j)
+        {
+            if (!(tints[j] >> 24) || !(tints[j] & 0x00ffffffu)) continue;
+            const auto idx = glows.count++;
+            glows.batch[idx] = uint8_t(batch);
+            std::copy_n(points[j].xyz,4,glows.positions[idx]);
+            glows.colors[idx] = tints[j];
+            glows.extent[idx] = extent;
+        }
     }
 
     void Install(uintptr_t base)
@@ -313,6 +264,7 @@ namespace DistantTraffic
             for (uint32_t i=0; i<stream.count; ++i)
             {
                 const auto* p = position(i);
+                if (!p) continue;
                 const float x=p[0], y=p[1], z=p[2];
                 const Vector delta = Vector{x,y,z}-camera.eye;
                 const float d2 = Dot(delta,delta);
@@ -326,12 +278,22 @@ namespace DistantTraffic
             order.resize(admitted);
         };
         std::lock_guard lock(guard);
-        select(traffic,[](uint32_t i){ return traffic.cars[i].position; },160);
+        // Reserve only visible glows. A long street can fill the entire
+        // buffer with body triangles before any headlights are submitted.
+        select(glows,[](uint32_t i){ return glows.positions[i]; },384);
+        static std::vector<Rank> glowOrder;
+        glowOrder.swap(order);
+        static_assert(Protocol::MaxBillboards >= 384);
+        const auto bodyLimit = Protocol::MaxBillboards - uint32_t(glowOrder.size());
+        select(traffic,[](uint32_t i) -> const float* {
+            const auto& car = traffic.cars[i];
+            return car.tint[3] > 0.f ? car.position : nullptr;
+        },160);
         for (const auto& entry : order)
         {
             const auto& draw = traffic.draws[traffic.batch[entry.second]];
             const auto& shape = *draw.shape;
-            if (used+shape.faces > Protocol::MaxBillboards) break;
+            if (used+shape.faces > bodyLimit) continue;
             const auto& r = traffic.cars[entry.second];
             if (!ValidAxes(r) || !std::ranges::all_of(r.tint,[](float x){ return std::isfinite(x); })) continue;
             const float fade = std::clamp(r.tint[3],0.f,1.f);
@@ -339,7 +301,7 @@ namespace DistantTraffic
             ++counters.emitted;
             Protocol::Billboard b{};
             namespace B = Protocol::BillboardFlags;
-            b.Flags = B::Triangle | B::RequireTexture | (draw.emissive ? 0u : B::Lit | B::SurfaceLighting);
+            b.Flags = B::Triangle | B::RequireTexture | (draw.emissive ? B::Atmospheric : B::Lit | B::SurfaceLighting);
             b.Opacity = draw.emissive ? fade : -fade;
             std::fill_n(b.Colors,3,UINT32_MAX);
             for (int k=0; k<3; ++k) b.Color[k] = std::clamp(r.tint[k],0.f,1.f);
@@ -382,8 +344,7 @@ namespace DistantTraffic
             traffic.draws[j] = {};
         }
         traffic.count = traffic.batches = 0;
-        select(glows,[](uint32_t i){ return glows.positions[i]; },384);
-        for (const auto& entry : order)
+        for (const auto& entry : glowOrder)
         {
             if (used >= Protocol::MaxBillboards) break;
             const auto i = entry.second, argb = glows.colors[i];
@@ -391,15 +352,21 @@ namespace DistantTraffic
             Protocol::Billboard b{};
             std::copy_n(glows.positions[i],3,b.Position);
             for (int k=0; k<3; ++k) b.Color[k] = float((argb >> (16-8*k)) & 255u)/255.f;
-            std::copy_n(glows.extent[i].begin(),2,b.Size);
+            // Spread subpixel lights over a small angular footprint while
+            // conserving projected energy as the sprite grows.
+            const auto& extent = glows.extent[i];
+            const float scale = (std::max)(1.f,0.001f*std::sqrt(entry.first)/(std::max)(extent[0],extent[1]));
+            b.Size[0] = extent[0]*scale;
+            b.Size[1] = extent[1]*scale;
             b.Radius = std::sqrt(b.Size[0]*b.Size[0]+b.Size[1]*b.Size[1]);
-            b.Opacity = float(argb >> 24)/255.f;
+            b.Opacity = float(argb >> 24)/(255.f*scale*scale);
             b.UvMax[0] = b.UvMax[1] = 1.f;
-            b.Flags = Protocol::BillboardFlags::RequireTexture;
-            emit(b,glows.binding);
+            b.Flags = Protocol::BillboardFlags::RequireTexture | Protocol::BillboardFlags::Atmospheric;
+            emit(b,glows.bindings[glows.batch[i]]);
             ++counters.glowSprites;
         }
-        if (glows.binding.owner) retained.push_back(std::move(glows.binding));
-        glows.count = 0;
+        for (uint32_t j=0; j<glows.batches; ++j)
+            retained.push_back(std::move(glows.bindings[j]));
+        glows.count = glows.batches = 0;
     }
 }

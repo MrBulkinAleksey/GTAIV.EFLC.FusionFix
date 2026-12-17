@@ -843,6 +843,7 @@ private:
                 out.ScreenGIRange = R.fGIMaxDistance;
                 out.ScreenGIIntensity = R.fGIIntensity;
                 const float density = R.bInteriorScene ? 0.0008f : 0.0015f + 0.0025f * std::clamp(R.fWetness, 0.0f, 1.0f);
+                out.SceneFogDensity = density;
                 out.FogDensity = (std::max)(0.0f, density - AerialExtinction());
                 // Aerial perspective already attenuates the background, but
                 // has no visibility term for local beams or sun shafts.

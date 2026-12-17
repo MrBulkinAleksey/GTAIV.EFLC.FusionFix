@@ -15,6 +15,7 @@ namespace RenderScene::ReflectionSprites
     {
         auto& fx = frame.Fx;
         fx.Particles = fx.Distant = 0;
+        std::memset(frame.SecondaryDistant,0,sizeof(frame.SecondaryDistant));
         std::memset(fx.Sectors,0,sizeof(fx.Sectors));
     }
 
@@ -70,12 +71,16 @@ namespace RenderScene::ReflectionSprites
         }
     }
 
-    inline bool AddDistant(FrameData& frame, const Sprite& sprite)
+    inline bool AddDistant(FrameData& frame, const Sprite& sprite, bool secondaryOnly = false)
     {
         auto& fx = frame.Fx;
         if (fx.Distant >= MaxDistant || !Valid(sprite) || !std::isfinite(frame.EyePosition[0]) ||
             !std::isfinite(frame.EyePosition[1])) return false;
         fx.Far[fx.Distant] = sprite;
+        const uint32_t bit = 1u << (fx.Distant & 31u);
+        auto& mask = frame.SecondaryDistant[fx.Distant >> 5u];
+        if (secondaryOnly) mask |= bit;
+        else mask &= ~bit;
         Detail::Index(frame,fx.Distant);
         ++fx.Distant;
         return true;

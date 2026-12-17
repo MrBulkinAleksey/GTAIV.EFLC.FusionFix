@@ -320,6 +320,7 @@ namespace
     {
         PriorityFrustum frustum;
         Vector eye{};
+        bool independent = false;
         bool storefronts = false;
         bool adaptive = false;
         float lodPressure = 0.f;
@@ -1639,6 +1640,7 @@ namespace
         camera.eye = { frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2] };
         if (!std::isfinite(Dot(camera.eye, camera.eye)))
             return {};
+        camera.independent = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
         camera.water = frame.Water != 0;
         camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;
         if (camera.adaptive && !(disabledQuality.load(std::memory_order_relaxed) & 2048u) && std::isfinite(frame.EffectPressure))
@@ -2795,7 +2797,7 @@ namespace
     // the highest detail; when it is absent the first resident list is used.
     // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
     std::vector<DrawableGeometry> ReadDrawableGeometries(uintptr_t drawable, uint16_t modelId, uint32_t& skipped, DrawableMeshes selection,
-        bool includeOpaqueFragment, bool animatedBuilding)
+        bool includeOpaqueFragment, bool animatedBuilding, bool distantVehicle)
     {
         std::vector<DrawableGeometry> result;
         const auto group = Read<uintptr_t>(drawable + 8);
@@ -2803,8 +2805,12 @@ namespace
         const auto shaderCount = Read<uint16_t>(group + 0xc);
         if (!shaders || !shaderCount)
             return result;
-        for (int lod = 0; lod < 4; ++lod)
+        // Preserve the detailed slot for nearby vehicles. Prefer the
+        // intermediate streamed models in the extended camera range.
+        constexpr int trafficOrder[] = {1,2,0,3};
+        for (int slot = 0; slot < 4; ++slot)
         {
+            const int lod = distantVehicle ? trafficOrder[slot] : slot;
             const auto list = Read<uintptr_t>(drawable + 0x40 + lod * 4);
             const auto models = Read<uintptr_t>(list);
             const auto count = Read<uint16_t>(list + 4);
@@ -2876,7 +2882,7 @@ namespace
                         (bucket == 2 || overlay) && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal, bone });
                 }
             }
-            break;
+            if (!distantVehicle || !result.empty()) break;
         }
         return result;
     }
@@ -3325,12 +3331,13 @@ namespace
 
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
         bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World, bool includeOpaqueFragment = false,
-        const std::array<float, 12>* fragmentTransform = nullptr, bool animatedBuilding = false)
+        const std::array<float, 12>* fragmentTransform = nullptr, bool animatedBuilding = false, bool distantVehicle = false)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
             return meshes;
-        for (const auto& dg : ReadDrawableGeometries(drawable, model, stats.meshes[size_t(MeshStatus::Shader)], selection, includeOpaqueFragment, animatedBuilding))
+        for (const auto& dg : ReadDrawableGeometries(drawable, model, stats.meshes[size_t(MeshStatus::Shader)],
+            selection, includeOpaqueFragment, animatedBuilding, distantVehicle))
         {
             MeshSource source{};
             source.model = model;
@@ -4841,7 +4848,8 @@ namespace
 #include "dxrparticles.inl"
 #include "dxrdistant.inl"
 
-    void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted)
+    void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted,
+        const std::vector<Protocol::Light>& lights)
     {
         namespace Sprites = RenderScene::ReflectionSprites;
         auto& fx = out.Fx;
@@ -4897,15 +4905,32 @@ namespace
                 Sprites::Add(out,particle,s.Size[0],s.Size[1]);
             }
         }
+        // The camera uses depth-tested, directional apertures. Retain the
+        // original projection sprites for secondary rays around the vehicle.
+        const bool cameraLamps = link.shared && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions);
+        if (cameraLamps)
+        {
+            for (const auto& light : lights)
+            {
+                Protocol::Billboard pair[2]{};
+                const unsigned count = Protocol::HeadlightSprites(light,out.EyePosition,pair);
+                if (billboardCount+count > Protocol::MaxBillboards) break;
+                for (unsigned j=0; j<count; ++j)
+                {
+                    link.shared->Billboards[billboardCount] = pair[j];
+                    BindEffectTexture(billboardCount++,{},false);
+                }
+            }
+        }
         DistantTraffic::Append(out,billboardCount);
         if (link.shared) link.shared->BillboardCount = billboardCount;
         const auto captured = fx.Particles;
         capturedSpriteCount = captured;
-        const auto append = [&](const Protocol::Sprite& sprite) {
+        const auto append = [&](const Protocol::Sprite& sprite, bool secondaryOnly = false) {
             if (fx.Distant >= 128) return;
             const float dx = sprite.Position[0]-out.EyePosition[0], dy = sprite.Position[1]-out.EyePosition[1];
             if (!(dx*dx + dy*dy > 55.f*55.f && dx*dx + dy*dy < 500.f*500.f)) return;
-            Sprites::AddDistant(out,sprite);
+            Sprites::AddDistant(out,sprite,secondaryOnly);
         };
         for (const auto& source : submitted)
         {
@@ -4932,7 +4957,7 @@ namespace
             {
                 s.Radius = 0.26f;
                 s.Opacity = 0.65f;
-                append(s);
+                append(s,cameraLamps);
             }
         }
         std::lock_guard lock(coronaLock);
@@ -5026,7 +5051,7 @@ namespace
     // transform as the geometry, even when skeleton updates lag the entity.
     void CollectVehicleLamps(const Candidate& car, uintptr_t model, Snapshot& scene)
     {
-        if (!model || car.distanceSquared > 65.f*65.f || !SceneCEBase()) return;
+        if (!model || !SceneCEBase()) return;
         auto components = Read<uintptr_t>(model+0xCC);
         auto frag = Read<uintptr_t>(car.entity+0xDC4);
         auto cache = frag ? Read<uintptr_t>(frag+0x64) : 0;
@@ -5134,7 +5159,7 @@ namespace
                 }
         if (snapshot && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
             for (auto& light : lights) Protocol::BindVehicleLamps(light,snapshot->lamps);
-        FillSprites(out, submitted);
+        FillSprites(out, submitted, lights);
         out.PostFxGrade[3] = screenFadeAlpha.load(std::memory_order_relaxed);
         out.PostFxScreen[3] = damageVignette.load(std::memory_order_relaxed);
         if (const auto key = cinematicKey.load())
@@ -5489,6 +5514,18 @@ namespace
         static std::array<Model, ModelCount> models{};
         std::bitset<ModelCount> seenModels;
         const bool independentView = radius > 250.0f;
+        PriorityCamera camera;
+        std::vector<CasterRegion> casters;
+        {
+            std::lock_guard lock(priorityCameraMutex);
+            camera = priorityCamera;
+            if (camera.adaptive) casters = priorityCasters;
+        }
+        // Bridge the gap to the native distant traffic fade. Only the
+        // independent camera needs the additional visible pool vehicles.
+        const auto ce = camera.independent ? SceneCEBase() : 0;
+        const float fadeEnd = ce ? Read<float>(ce+0xc56444) : 0.f;
+        const float vehicleRadius = (std::min)(radius,fadeEnd >= 100.f && fadeEnd <= 600.f ? fadeEnd : 325.f);
         const float nonBuildingRadius = (std::min)(radius, 100.0f);
         const float decalRadius = (std::min)(radius, 120.0f);
         // Collection is centred on the player and cached while the camera can move around them.
@@ -5568,8 +5605,11 @@ namespace
             }
             const auto bounds = WorldBounds(placement, model);
             const float distanceSquared = bounds.DistanceSquared(centre);
-            const float limitSquared = (flags & Protocol::InstanceFlags::Building) != 0
+            float limitSquared = (flags & Protocol::InstanceFlags::Building) != 0
                 ? buildingRadiusSquared : nonBuildingRadiusSquared;
+            if (camera.independent && (flags & Protocol::InstanceFlags::Vehicle) && distanceSquared > limitSquared &&
+                camera.frustum.count && bounds.Intersects(camera.frustum))
+                limitSquared = vehicleRadius*vehicleRadius;
             const float farLimit = std::clamp(currentFrame.FarClip > 100.f ? currentFrame.FarClip : 2500.f, 500.f, 4500.f);
             if (independentView && (flags & Protocol::InstanceFlags::Building) &&
                 distanceSquared > 320.f * 320.f && distanceSquared <= farLimit * farLimit)
@@ -5636,13 +5676,6 @@ namespace
         });
         const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle, candidates); });
         CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped, candidates); });
-        PriorityCamera camera;
-        std::vector<CasterRegion> casters;
-        {
-            std::lock_guard lock(priorityCameraMutex);
-            camera = priorityCamera;
-            if (camera.adaptive) casters = priorityCasters;
-        }
         if (camera.water) CollectWaterBlasts(now,centre);
         const auto reflections = ReflectedPriorityFrusta(camera);
         {
@@ -5756,7 +5789,9 @@ namespace
                 selection = groundCandidate ? DrawableMeshes::GroundAndStorefronts : DrawableMeshes::Storefronts;
             }
             const bool animated = candidate.animatedHandle >= 0;
-            const uint32_t key = uint32_t(modelIndex) | (uint32_t(selection) << 16) | (animated ? (1u << 22) : 0u) |
+            const bool distantVehicle = allowSkinned && candidate.distanceSquared > nonBuildingRadiusSquared;
+            const uint32_t key = (distantVehicle ? (1u << 23) : 0u) |
+                uint32_t(modelIndex) | (uint32_t(selection) << 16) | (animated ? (1u << 22) : 0u) |
                 (allowSkinned ? (1u << 20) : 0u) | ((candidate.flags & Protocol::InstanceFlags::Object) ? (1u << 21) : 0u);
             auto [entry, added] = byModel.try_emplace(key);
             if (added)
@@ -5764,7 +5799,9 @@ namespace
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable)
                     ++stats.unloaded;
-                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated);
+                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated, distantVehicle);
+                if (distantVehicle && !hasWorldGeometry(entry->second))
+                    entry->second = ReadMeshes(drawable, modelIndex, now, stats, true, selection);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store their actual component rmcDrawables in fragTypeChild[] (frag+0xD4, count byte at frag+0x1F2,
                 // child+0x90 = undamaged rmcDrawable*).

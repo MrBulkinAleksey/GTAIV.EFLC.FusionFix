@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 47;
+    constexpr uint32_t Version = 48;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -562,6 +562,7 @@ namespace RenderScene
         // Alpha acceptance mask in bits 8..10 (less, equal, greater), reference byte in bits 24..31.
         // Zero mask disables comparison. Producers should discard never-passing draws.
         constexpr uint32_t TestShift = 8u, ReferenceShift = 24u;
+        constexpr uint32_t Atmospheric = 1u << 11; // attenuate additive radiance over the camera path
     }
     struct EffectCorner
     {
@@ -767,8 +768,12 @@ namespace RenderScene
         float PostFxGrade[4];  // desaturation, contrast (0->1.0), bloomScale (0->0.14), fadeAlpha
         float PostFxScreen[4]; // colorTint RGB (0->1.0), vignetteStrength
         MaterialInputs Materials;
+        // Optional analytic camera medium. Extinction per metre at Z=0,
+        // exponential height falloff, opacity exponent, eye altitude scale.
+        float HeightFog[4];
+        uint32_t SecondaryDistant[4]; // bit per Far sprite replaced by a camera billboard
     };
-    static_assert(offsetof(FrameData, Materials) + sizeof(MaterialInputs) == sizeof(FrameData));
+    static_assert(offsetof(FrameData, SecondaryDistant) + sizeof(FrameData::SecondaryDistant) == sizeof(FrameData));
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
     struct MeshResult

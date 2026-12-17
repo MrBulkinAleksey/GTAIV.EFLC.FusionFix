@@ -142,6 +142,8 @@ cbuffer NeeGuides : register(b1)
     float4 spriteSpheres[8];
     uint4 spriteGroups[4]; // two 64-bit masks per register
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
+    float4 heightFog;
+    uint4 secondaryDistant;
 };
 
 cbuffer Constants : register(b0)
@@ -1269,7 +1271,7 @@ uint2 LocalSpriteCandidates(RayDesc ray, float limit)
     return mask;
 }
 
-SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker)
+SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool camera)
 {
     SpriteStack stack = (SpriteStack)0;
     stack.first.t = stack.second.t = stack.tailDepth = NoSprite;
@@ -1302,6 +1304,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker)
     {
         int sector = int(floor(atan2(ray.Direction.y,ray.Direction.x)*10.18591636));
         uint4 mask = farSectors[(sector+64)&63];
+        if (camera) mask &= ~secondaryDistant;
         float limit = solidDistance >= ray.TMax ? 500.0 : min(500.0,solidDistance+0.5);
         [loop] for (uint k = 0; k < 4; ++k)
         {
@@ -1346,7 +1349,7 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     // analytic light proxies represent a visible source only on glossy rays.
     SpriteStack sprites = (SpriteStack)0;
     sprites.first.t = NoSprite;
-    if (!diffuseOnly) sprites = GatherSprites(ray,solidDistance,blocker);
+    if (!diffuseOnly) sprites = GatherSprites(ray,solidDistance,blocker,skipLampSpheres);
     if (sprites.tag) dynamicEmission = sprites.tag;
     if (!sprites.tag)
     {

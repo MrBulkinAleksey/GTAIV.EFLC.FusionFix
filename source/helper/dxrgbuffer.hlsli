@@ -1271,6 +1271,42 @@ void BinBillboards(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     billboardMasks[BillboardBase(gid.xy)+lane] = mask;
 }
 
+// Analytic integral of an exponential height profile along the camera
+// segment. Use the horizontal limit to avoid cancellation at the horizon.
+float CameraHaze(RayDesc ray, float distanceToEye)
+{
+    if (heightFog.x <= 0.0) return 0.0;
+    float depth = heightFog.x * distanceToEye;
+    if (heightFog.y == 0.0 && heightFog.z == 1.0) return 1.0-exp(-depth);
+    float dz = clamp(heightFog.y * ray.Direction.z * distanceToEye,-60.0,60.0);
+    float mean = abs(dz) < 0.001 ? 1.0-0.5*dz : (1.0-exp(-dz))/dz;
+    return pow(saturate(1.0-exp(-depth*mean)),heightFog.z);
+}
+
+float4 CameraAir(uint2 pixel, RayDesc ray, float reach, bool surface)
+{
+    float4 air = float4(0,0,0,1);
+    if (flags & FlagFog)
+    {
+        air = FogAt(pixel,reach);
+        if ((giMode & 64u) && gridOrigin.z > 0.15 && sunDirection.z > 0.08 && interiorFactor < 0.5)
+        {
+            float3 samplePos = ray.Origin + ray.Direction * min(reach,70.0) * 0.55;
+            air.rgb *= lerp(0.55,1.25,CloudShadowAt(samplePos));
+        }
+    }
+    if (surface && heightFog.x > 0.0)
+    {
+        // The local volume already integrated the first part of the ray.
+        // Add only missing optical depth behind its direct scattering.
+        float extra = max(0.0,CameraHaze(ray,reach)-(1.0-air.a));
+        air.rgb += max(0.0,skyHorizonColor)*extra;
+        air.a -= extra;
+    }
+    float weight = surface ? 1.0 : saturate(1.0-ray.Direction.z*4.0);
+    return lerp(float4(0,0,0,1),air,weight*(1.0-interiorFactor*0.85));
+}
+
 // Universal soft-depth textured billboard renderer for particles/effects in DX12 (tile-culled).
 void RenderBillboards(RayDesc ray, float reach, uint2 wordsLeft, uint2 pixel, inout float3 colour)
 {
@@ -1415,15 +1451,19 @@ void RenderBillboards(RayDesc ray, float reach, uint2 wordsLeft, uint2 pixel, in
                 }
                 rgb *= clamp(env, 0.15, 4.5);
             }
-            if ((b.flags & 64u) && (flags & FlagFog))
+            if (b.flags & 64u)
             {
-                float4 air = FogAt(pixel,t);
+                float4 air = CameraAir(pixel,ray,t,true);
                 rgb = rgb*air.a+air.rgb;
             }
             blended += rgb * (transmission*weight);
             transmission *= (1.0 - alpha);
         }
-        else glow += min(rgb,8.0)*(transmission*weight);
+        else
+        {
+            if (b.flags & 2048u) rgb *= 1.0-CameraHaze(ray,t)*(1.0-interiorFactor*0.85);
+            glow += min(rgb,8.0)*(transmission*weight);
+        }
     }
     colour = colour*transmission+blended;
     colour += glow;
@@ -2504,6 +2544,12 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     {
         float4 farH = farHorizonTex[p];
         colour = (farH.a > 0.5 && all(isfinite(farH.rgb))) ? farH.rgb : PrimarySkyRadiance(ray.Direction, p);
+        if (farH.a > 0.5 && heightFog.x <= 0.0)
+        {
+            // Preserve the procedural horizon for producers without a profile.
+            float haze = 1.0-exp(-max(0.0,farH.a-220.0)*lerp(0.00048,0.0012,saturate(wetness)));
+            colour = lerp(colour,max(skyHorizonColor,float3(0.08,0.11,0.16)),haze*0.88);
+        }
     }
     else if (parity >= 21u) QueueWater(index | PrimaryWaterJob);
     // Alpha is private to the lighting passes until the final composite.
@@ -3045,7 +3091,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     bool solid = hit.t > 0.0;
     bool water = (s.material.y & (1u<<28)) != 0u;
     RayDesc ray = CameraSegment(p);
-    float reach = solid ? hit.t : ray.TMax;
+    float horizonDepth = solid ? 0.0 : farHorizonTex[p].a;
+    float reach = solid ? hit.t : horizonDepth > 0.5 ? min(ray.TMax,horizonDepth) : ray.TMax;
     float3 colour = litComposite[p].rgb;
     // Keep camera-only multi-bounce fill out of the endpoint cache.
     if (parity == 22u && solid && !water && !hit.ticker)
@@ -3150,25 +3197,21 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 rasterNormalRoughness[p] = float4(imageGuide.normal,imageGuide.roughness);
             }
         }
-        if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
         // A supplied background already includes its own aerial perspective.
-        if ((flags & FlagFog) && (optical || solid || water || farHorizonTex[p].a > 0.5 || !HasCameraSky(p)))
+        bool surface = optical || solid || water || horizonDepth > 0.5;
+        float4 air = float4(0,0,0,1);
+        if (surface || !HasCameraSky(p)) air = CameraAir(p,ray,reach,surface);
+        colour *= air.a;
+        if (t >= 0.0)
         {
-            float4 air = FogAt(p,reach);
-            // Only apply ground-level fog extinction near the horizon on sky pixels
-            // so the upper sky dome and clouds remain crisp.
-            float fogWeight = (optical || solid || water) ? 1.0 : saturate(1.0-saturate(ray.Direction.z)*4.0);
-            fogWeight *= (1.0 - interiorFactor * 0.85);
-            float trans = lerp(1.0,air.a,fogWeight);
-            // Modulate sunlit volumetric haze by the live 3D cloud shadow volume for accurate godrays.
-            float3 fogScatter = air.rgb;
-            if ((giMode & 64u) && gridOrigin.z > 0.15 && sunDirection.z > 0.08 && interiorFactor < 0.5)
-            {
-                float3 samplePos = ray.Origin + ray.Direction * min(reach, 70.0) * 0.55;
-                fogScatter *= lerp(0.55, 1.25, CloudShadowAt(samplePos));
-            }
-            colour = colour*trans+fogScatter*fogWeight;
+            // Foreground emitters can sit well in front of a hazy skyline.
+            float4 frontAir = air;
+            if (heightFog.x > 0.0 && t+0.5 < reach)
+                frontAir = CameraAir(p,ray,t,true);
+            colour += emission.rgb*frontAir.a*PaneTransmission(ray,t,8u | StorefrontMask);
+            air.rgb = lerp(frontAir.rgb,air.rgb,emission.a);
         }
+        colour += air.rgb;
         if (any(liveWords))
             RenderBillboards(ray,reach,liveWords,p,colour);
         [branch] if (giMode & RasterEffectLayer)

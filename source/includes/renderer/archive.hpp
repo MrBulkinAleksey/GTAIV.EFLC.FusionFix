@@ -15,7 +15,7 @@ namespace RenderScene::Archive
     struct Header
     {
         uint32_t magic = 0x43534646u; // FFSC
-        uint32_t format = 6, protocol = Version, frameBytes = sizeof(FrameData);
+        uint32_t format = 7, protocol = Version, frameBytes = sizeof(FrameData);
         uint32_t instanceBytes = sizeof(Instance), count = 0;
     };
     struct Record
@@ -207,6 +207,8 @@ namespace RenderScene::Archive
     // Formats 1..4 store exactly the frame prefix through PostFxScreen.
     // Pin it here so a future ABI change cannot silently shift archive reads.
     constexpr size_t LegacyFrameBytes = 41988;
+    constexpr size_t MaterialFrameBytes = 42692; // formats 5 and 6
+    static_assert(offsetof(FrameData, HeightFog) == MaterialFrameBytes);
     static_assert(offsetof(FrameData, Materials) == LegacyFrameBytes);
     static_assert(offsetof(FrameData, EmissionBandCount) == 376);
 
@@ -239,8 +241,9 @@ namespace RenderScene::Archive
                  (h.format == 3 && h.protocol == 43) ||
                  (h.format == 4 && (h.protocol == 44 || h.protocol == 45)) ||
                  (h.format == 5 && h.protocol == 46) ||
+                 (h.format == 6 && h.protocol == 47) ||
                  (h.format == expected.format && h.protocol == Version)) &&
-                h.frameBytes == (h.format < 5 ? LegacyFrameBytes : sizeof(FrameData)) &&
+                h.frameBytes == (h.format < 5 ? LegacyFrameBytes : h.format < 7 ? MaterialFrameBytes : sizeof(FrameData)) &&
                 h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
             Require(h.format >= 5 || upgrade, "legacy scene archive requires an adapter");
@@ -284,7 +287,7 @@ namespace RenderScene::Archive
             p.Signature = Magic;
             p.FrameSerial = ++next;
             p.RasterDisabled = r.disabled;
-            if (frameBytes < sizeof(FrameData)) p.Frame.Materials = {};
+            if (frameBytes < sizeof(FrameData)) p.Frame = {};
             take(&p.Frame,frameBytes);
             if (hasWater)
             {
@@ -335,7 +338,7 @@ namespace RenderScene::Archive
                     Require(p.FarIndices[i] < extra.vertices,"invalid far horizon index");
             }
             Validate(p);
-            if (frameBytes < sizeof(FrameData))
+            if (frameBytes == LegacyFrameBytes)
                 upgrade(p,r.motionOnly ? r.moving : r.instances);
             Require(p.Frame.EmissionBandCount <= MaxEmissionBands,"invalid emission band count");
             return r;

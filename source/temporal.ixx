@@ -15,6 +15,7 @@ import framegeneration;
 import hdr;
 import renderscale;
 import settings;
+import timecycext;
 import upscaler;
 import vtablepatch;
 import inireload;
@@ -2470,6 +2471,28 @@ public:
                     rtInput.Wetness = rainNow;
                 if (rtInput.CloudCover <= 0.001f)
                     rtInput.CloudCover = wCloud;
+                if (sceneView == 21u || sceneView == 22u)
+                {
+                    // Independent shading replaces the host fog pass. Its local
+                    // light volume only covers the first 96 m of a camera ray.
+                    static auto volume = FusionFixSettings.GetRef("PREF_VOLUMETRICFOG");
+                    auto& heightFog = rtInput.HeightFog;
+                    if (volume && volume->get() && CTimeCycleExt::GetVolFogDensity() > 0.f)
+                    {
+                        // The original shader uses exp2 for both the height
+                        // integral and extinction, with an unscaled divisor.
+                        constexpr float ln2 = 0.69314718f;
+                        heightFog[0] = CTimeCycleExt::GetVolFogDensity()*ln2*ln2;
+                        heightFog[1] = (std::max)(0.0000001f,CTimeCycleExt::GetVolFogHeightFalloff())*ln2;
+                        heightFog[2] = (std::max)(0.001f,CTimeCycleExt::GetVolFogPower());
+                        heightFog[3] = std::clamp(CTimeCycleExt::GetVolFogAltitudeTweak(),0.f,1.f);
+                    }
+                    else
+                    {
+                        heightFog[0] = (std::max)(wFog,rtTargets.SceneFogDensity);
+                        heightFog[2] = heightFog[3] = 1.f;
+                    }
+                }
                 if (rtInput.FogDensity <= 0.0f && wFog > 0.0f)
                     rtInput.FogDensity = wFog;
                 if (rtInput.FogLightDensity <= 0.0f && wFog > 0.0f)

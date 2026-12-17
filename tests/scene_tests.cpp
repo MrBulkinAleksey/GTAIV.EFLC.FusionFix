@@ -135,6 +135,56 @@ static auto SceneFile()
     return std::unique_ptr<std::FILE,decltype(&std::fclose)>(stream,std::fclose);
 }
 
+TEST(scene_height_fog_round_trip_and_protocol_47_default)
+{
+    namespace A = RS::Archive;
+    auto packet = std::make_unique<RS::Packet>();
+    for (bool legacy : {false,true})
+    {
+        auto file = SceneFile();
+        CHECK(file);
+        if (!file) return;
+        auto& frame = packet->Frame;
+        frame.BlasBudgetMiB = RS::MinBlasBudgetMiB;
+        frame.NearClip = 0.05f;
+        frame.FarClip = 4500.f;
+        frame.HeightFog[0] = 0.002f;
+        frame.HeightFog[1] = 0.01f;
+        frame.HeightFog[2] = 1.2f;
+        frame.HeightFog[3] = 0.7f;
+        frame.SecondaryDistant[3] = 1u << 31;
+        frame.Materials.CutoutReference[3] = 0.25f;
+        packet->BillboardCount = 1;
+        packet->Billboards[0].Rotation = 0.75f;
+        auto data = A::Encode(*packet,1920,1080,0,true);
+        A::Header header{};
+        header.count = 1;
+        if (legacy)
+        {
+            header.format = 6;
+            header.protocol = 47;
+            header.frameBytes = A::MaterialFrameBytes;
+            auto at = data.begin()+sizeof(A::Record)+sizeof(A::FrameExtras)+header.frameBytes;
+            data.erase(at,at+(sizeof(frame)-header.frameBytes));
+        }
+        const auto checksum = A::Checksum(data.data(),data.size());
+        std::memcpy(data.data()+offsetof(A::Record,checksum),&checksum,sizeof(checksum));
+        CHECK(std::fwrite(&header,sizeof(header),1,file.get()) == 1);
+        CHECK(std::fwrite(data.data(),data.size(),1,file.get()) == 1);
+        std::rewind(file.get());
+        frame.HeightFog[0] = 10.f;
+        frame.Materials.CutoutReference[3] = 0.f;
+        packet->Billboards[0] = {};
+        A::Reader reader(file.get());
+        reader.Next(*packet);
+        CHECK(frame.HeightFog[0] == (legacy ? 0.f : 0.002f));
+        CHECK(frame.HeightFog[3] == (legacy ? 0.f : 0.7f));
+        CHECK(frame.SecondaryDistant[3] == (legacy ? 0u : (1u << 31)));
+        CHECK(frame.Materials.CutoutReference[3] == 0.25f);
+        CHECK(packet->Billboards[0].Rotation == 0.75f);
+    }
+}
+
 TEST(scene_effects_keep_depth_order_and_texture_updates)
 {
     auto file = SceneFile();

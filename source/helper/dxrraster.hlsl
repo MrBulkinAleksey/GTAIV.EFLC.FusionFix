@@ -229,7 +229,6 @@ float4 FarHorizonPS(FarOut i) : SV_Target
     float sunInt = skyLighting[0].w;
     float3 sunCol = skyLighting[1].xyz;
     float ambScale = skyLighting[1].w;
-    float3 horizon = max(skyLighting[3].xyz, float3(0.08, 0.11, 0.16));
     float3 amb = skyLighting[4].xyz * ambScale;
     float nl = saturate(dot(n, sunDir));
     float hemi = lerp(0.55, 1.0, saturate(n.z * 0.5 + 0.5));
@@ -242,8 +241,6 @@ float4 FarHorizonPS(FarOut i) : SV_Target
         if (h > 0.72)
             lit += float3(1.0, 0.82, 0.55) * (0.45 * nightEmission * (h - 0.72) * 3.5);
     }
-    // Physical aerial perspective blending smoothly into the sky horizon with distance.
-    float haze = 1.0 - exp(-max(0.0, i.viewDist - 220.0) * lerp(0.00048, 0.0012, saturate(wetness)));
-    float3 rgb = lerp(lit, horizon, saturate(haze * 0.88));
-    return float4(max(rgb, 0.0), 1.0);
+    // Keep actual depth for camera fog and foreground effect occlusion.
+    return float4(max(lit, 0.0), clamp(i.viewDist, 1.0, 65504.0));
 }

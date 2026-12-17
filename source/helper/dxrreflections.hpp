@@ -1342,6 +1342,18 @@ namespace DxrReflections
                     &frame->Materials, sizeof(frame->Materials));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + ReflectorOffset,
                     mirrorTiles.data(),sizeof(mirrorTiles));
+                float heightProfile[4]{};
+                if (cameraRays && std::ranges::all_of(frame->HeightFog,[](float x){ return std::isfinite(x); }) &&
+                    frame->HeightFog[0] > 0.f && frame->HeightFog[2] > 0.f)
+                {
+                    std::copy_n(frame->HeightFog,4,heightProfile);
+                    // The initial density is common to all primary rays.
+                    heightProfile[0] *= std::exp(std::clamp(-heightProfile[1]*cb.eyePosition[2]*heightProfile[3],-60.f,60.f));
+                }
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HeightFogOffset,
+                    heightProfile,sizeof(heightProfile));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SecondaryDistantOffset,
+                    frame->SecondaryDistant,sizeof(frame->SecondaryDistant));
                 if (SpriteGroups::Enabled(frame->Fx))
                 {
                     const auto groups = SpriteGroups::Build(frame->Fx);
@@ -2190,7 +2202,10 @@ namespace DxrReflections
         static constexpr UINT64 SpriteGroupsOffset = MaterialsOffset + sizeof(Protocol::MaterialInputs);
         static constexpr UINT64 ReflectorOffset = SpriteGroupsOffset + sizeof(SpriteGroups);
         using ReflectorTiles = std::array<uint32_t,72>; // 64 x 36 bits
-        static constexpr UINT64 EffectsOffset = (ReflectorOffset + sizeof(ReflectorTiles) + 255) & ~UINT64(255);
+        static constexpr UINT64 HeightFogOffset = ReflectorOffset + sizeof(ReflectorTiles);
+        static_assert(HeightFogOffset - NeeOffset == 39200);
+        static constexpr UINT64 SecondaryDistantOffset = HeightFogOffset + sizeof(Protocol::FrameData::HeightFog);
+        static constexpr UINT64 EffectsOffset = (SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant) + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 

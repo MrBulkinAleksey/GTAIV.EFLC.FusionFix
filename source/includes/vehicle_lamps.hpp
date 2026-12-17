@@ -1,6 +1,7 @@
 #pragma once
 
 #include "raytracing_scene_protocol.hpp"
+#include <algorithm>
 #include <cmath>
 #include <span>
 
@@ -13,6 +14,43 @@ namespace RayTracingSceneProtocol
         uint32_t valid = 0;
         Point positions[8]{}; // front pair, rear pair, four indicators
     };
+
+    inline unsigned HeadlightSprites(const Light& light, const float (&eye)[3], Billboard (&sprites)[2])
+    {
+        namespace F = LightFlags;
+        constexpr auto front = F::Vehicle | F::Spot;
+        if ((light.Flags & (front | F::Emergency | F::Fill)) != front || IsBrakeProjection(light)) return 0;
+        const auto& d = light.Direction;
+        const float x = eye[0]-light.Position[0], y = eye[1]-light.Position[1], z = eye[2]-light.Position[2];
+        const float distance = std::sqrt(x*x+y*y+z*z);
+        if (!(distance > 55.f && distance < 500.f)) return 0;
+        const float facing = (x*d[0]+y*d[1]+z*d[2])/distance;
+        const float edge = (std::max)(light.OuterCos,0.f);
+        if (!(facing > edge)) return 0;
+        const float gain = std::clamp((facing-edge)/(std::max)(0.01f,light.InnerCos-edge),0.f,1.f) *
+            std::clamp((distance-55.f)/20.f,0.f,1.f) * std::clamp((500.f-distance)/100.f,0.f,1.f);
+        const float horizontal = std::sqrt(d[0]*d[0]+d[1]*d[1]);
+        const bool split = light.HalfSpacing > 0.f && horizontal > 0.01f;
+        const unsigned count = split ? 2u : 1u;
+        for (unsigned i=0; i<count; ++i)
+        {
+            auto& b = sprites[i];
+            b = {};
+            const float shift = split ? (i ? -1.f : 1.f)*light.HalfSpacing/horizontal : 0.f;
+            for (int k=0; k<3; ++k)
+            {
+                b.Position[k] = light.Position[k] + 0.06f*d[k];
+                b.Color[k] = light.Color[k];
+            }
+            b.Position[0] -= shift*d[1];
+            b.Position[1] += shift*d[0];
+            b.Radius = (std::max)(0.18f,distance*0.0015f);
+            const float coverage = 0.18f/b.Radius;
+            b.Opacity = gain*coverage*coverage*0.65f/float(count);
+            b.Flags = BillboardFlags::Atmospheric;
+        }
+        return count;
+    }
 
     constexpr bool RearLampPair(const Light& light, uint32_t channel)
     {

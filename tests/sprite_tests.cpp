@@ -52,16 +52,18 @@ TEST(distant_sprite_masks_cover_displaced_rays_and_all_four_words)
 {
     RS::FrameData frame{};
     RS::Sprite source{{400,0,0},1,{1,1,1},1};
-    for (unsigned i=0; i<128; ++i) CHECK(Sprites::AddDistant(frame,source));
+    for (unsigned i=0; i<128; ++i) CHECK(Sprites::AddDistant(frame,source,(i & 1u) != 0));
     CHECK(!Sprites::AddDistant(frame,source) && frame.Fx.Distant == 128);
     auto& sectors = frame.Fx.Sectors;
     for (unsigned word=0; word<4; ++word)
     {
+        CHECK(frame.SecondaryDistant[word] == 0xaaaaaaaau);
         CHECK(sectors[63][word] == 0xffffffffu && sectors[0][word] == 0xffffffffu);
         CHECK(!sectors[1][word] && !sectors[62][word]);
     }
     Sprites::Clear(frame);
     for (const auto& sector : sectors) for (auto mask : sector) CHECK(!mask);
+    for (auto mask : frame.SecondaryDistant) CHECK(!mask);
     // A ray starting near the edge of the 25 m disc can cross a much
     // wider set of sectors than one launched at the camera.
     source.Position[0] = 56;
