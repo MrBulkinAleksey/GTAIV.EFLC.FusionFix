@@ -34,6 +34,15 @@ namespace RenderScene
             return true;
         }
 
+        // A PBR override has no procedural profile. Its upper five bits
+        // encode a separate film roughness, with zero reserved for defaults.
+        bool SetCoatedSurface(uint64_t id, float roughness, float metallic, float specular, float film)
+        {
+            if (!(film >= 0.f && film <= 1.f) || !SetSurface(id,roughness,metallic,specular)) return false;
+            surfaces[id] |= (1u+uint32_t(std::lround(30.f*film)))<<27u;
+            return true;
+        }
+
         bool SetTexture(uint64_t key, uint32_t width, uint32_t height, std::vector<uint8_t> rgba)
         {
             if (!width || !height || width > TextureSide(TextureTier::Close) ||
@@ -56,6 +65,7 @@ namespace RenderScene
                     {
                         instance.Surface |= SurfaceFlags::Pbr;
                         instance.Reserved = match->second;
+                        if (match->second>>27u) instance.Flags |= MaterialTraits::Clearcoat;
                     }
                 }
             if (textures.empty()) return;

@@ -27,13 +27,18 @@ namespace SceneReplay
                 packet.Frame.LightCount,r.geometry,r.textures);
             std::fprintf(file.get(),"billboards %u horizon %u vertices %u indices %u\n",
                 packet.BillboardCount,packet.FarHorizonSerial,packet.FarVertexCount,packet.FarIndexCount);
-            unsigned wet = 0, dry = 0;
-            for (auto code : packet.WaterMap.cells)
+            auto reportWater = [&](const char* name, const auto& grid)
             {
-                wet += code && code <= packet.WaterMap.count;
-                dry += code == 255;
-            }
-            std::fprintf(file.get(),"water levels %u wet cells %u dry cells %u\n",packet.WaterMap.count,wet,dry);
+                unsigned wet = 0, dry = 0;
+                for (auto code : grid.cells)
+                {
+                    wet += code && code <= grid.count;
+                    dry += code == 255;
+                }
+                std::fprintf(file.get(),"%s levels %u wet cells %u dry cells %u\n",name,grid.count,wet,dry);
+            };
+            reportWater("water",packet.WaterMap);
+            reportWater("near water",packet.NearWaterMap);
             const auto& f = packet.Frame;
             std::fprintf(file.get(),"eye %.4f %.4f %.4f sun %.4f %.4f %.4f intensity %.4f ambient %.4f fog %.6f\n",
                 f.EyePosition[0],f.EyePosition[1],f.EyePosition[2],f.SunDirection[0],f.SunDirection[1],
@@ -90,6 +95,12 @@ namespace SceneReplay
                 float roughness,metallic,specular;
                 Require((row>>roughness>>metallic>>specular) && result.SetSurface(key,roughness,metallic,specular),
                     "invalid PBR override");
+            }
+            else if (type=="coat")
+            {
+                float roughness,metallic,specular,film;
+                Require((row>>roughness>>metallic>>specular>>film) &&
+                    result.SetCoatedSurface(key,roughness,metallic,specular,film),"invalid coated surface");
             }
             else if (type=="texture")
             {

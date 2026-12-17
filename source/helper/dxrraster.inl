@@ -1,12 +1,12 @@
 // Private members of Pass. Draw packet uploads and telemetry follow the
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
 static constexpr UINT RasterSurfaceStride = 11u * sizeof(uint32_t);
-static constexpr UINT RasterReadbackStride = 64u + 8u * sizeof(uint64_t) + 8u;
+static constexpr UINT RasterReadbackStride = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t) + 8u;
 struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, composite, filter, filterWide, filterFinal;
+    ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, accumulate, composite, filter, filterWide, filterFinal;
     ComPtr<ID3D12Resource> farTarget, farDepth;
     ComPtr<ID3D12DescriptorHeap> farRtv, farDsv;
     bool farFailed = false;
@@ -20,12 +20,15 @@ struct RasterState
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12Resource> diffuseAlbedo, specularAlbedo, normalRoughness;
     bool exportGuides = false;
-    ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs;
+    ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs[3];
     ComPtr<ID3D12PipelineState> classifyBounce, diffuseBounce, glossyBounce;
     ComPtr<ID3D12PipelineState> waveDiffuse, waveGlossy, waveSecond, waveThird, binBillboards;
     ComPtr<ID3D12Resource> pathStates, continuations, directHistory[2], billboardMasks;
     bool waveReady = false, waveFailed = false, binFailed = false, directFailed = false;
-    uint32_t cloudEpoch = 0, staticRevision = 0;
+    uint32_t cloudEpoch = 0;
+    uint32_t geometryKeys[256]{}, movingKeys[256]{}, lightKeys[256]{};
+    UINT geometryChanges = 0, motionChanges = 0, lightChanges = 0, resets = 0;
+    bool needWave = false;
     float cloudEye[3]{};
     bool compactReady = false, compactFailed = false;
     bool worldFailed = false;
@@ -42,13 +45,16 @@ struct RasterState
         float budget;
         bool cameraRays;
         UINT giMode;
+        double computeTicksPerMs;
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
         uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
         uint64_t waveFrames, second, third, directFrames, lutFrames;
     } secondary{};
-    double elapsed[7]{}, budgetSum = 0;
+    double elapsed[RasterTicks-1]{}, budgetSum = 0;
+    std::array<double,ComputeTicks-1> computeMs{};
+    UINT computeFrames = 0;
     UINT measurements = 0, overBudget = 0;
     float pressure = 0, windowPressure = 0;
     Sample window{};
@@ -209,19 +215,32 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary = {};
         r.pressure = r.windowPressure = 0;
         r.budgetSum = 0;
-        std::fill_n(r.elapsed,7,0.0);
+        std::fill_n(r.elapsed,RasterTicks-1,0.0);
+        r.computeMs = {};
+        r.computeFrames = 0;
     }
-    uint64_t ticks[8]{};
+    uint64_t ticks[RasterTicks]{};
     std::memcpy(ticks,counters+16,sizeof(ticks));
-    for (UINT i=0; i<7; ++i) if (ticks[i+1]<ticks[i]) return;
-    for (UINT i=0; i<7; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
+    for (UINT i=0; i<RasterTicks-1; ++i) if (ticks[i+1]<ticks[i]) return;
+    for (UINT i=0; i<RasterTicks-1; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
+    if (sample.computeTicksPerMs > 0)
+    {
+        uint64_t times[ComputeTicks];
+        std::memcpy(times,counters+16+2*RasterTicks,sizeof(times));
+        if (std::is_sorted(times,times+ComputeTicks))
+        {
+            for (UINT i=0;i<ComputeTicks-1;++i)
+                r.computeMs[i] += double(times[i+1]-times[i])/sample.computeTicksPerMs;
+            ++r.computeFrames;
+        }
+    }
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
     const bool adaptive = sample.budget > 0 && mode == 22u &&
         !(sample.options & Protocol::RasterDisable::Adaptive);
     if (adaptive)
     {
-        const double ratio = double(ticks[7]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
+        const double ratio = double(ticks[RasterTicks-1]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
         r.budgetSum += ratio;
         // A 60-frame feedback interval lasts 12 s at 5 FPS. React to
         // sustained severe overruns early, ignoring isolated driver stalls.
@@ -248,8 +267,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         if (sample.giMode & RasterWavefront)
         {
             ++r.secondary.waveFrames;
-            r.secondary.second += counters[32];
-            r.secondary.third += counters[33];
+            r.secondary.second += counters[16+2*(RasterTicks+ComputeTicks)];
+            r.secondary.third += counters[17+2*(RasterTicks+ComputeTicks)];
         }
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
@@ -261,8 +280,21 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
     log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
-        mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2],
-        r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],total,r.pressure);
+        mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2]+r.elapsed[3]+r.elapsed[4]+r.elapsed[5]+r.elapsed[6],
+        r.elapsed[7],r.elapsed[8]+r.elapsed[9]+r.elapsed[10]+r.elapsed[11],r.elapsed[12]+r.elapsed[14],r.elapsed[13],total,r.pressure);
+    log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, accumulate %.3f, final/post %.3f",
+        r.elapsed[2],r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],r.elapsed[8],r.elapsed[9],r.elapsed[10],r.elapsed[11],r.elapsed[12],r.elapsed[14]);
+    if (r.computeFrames)
+    {
+        for (auto& ms : r.computeMs) ms /= r.computeFrames;
+        log("DX12 async ms (%u frames): grid %.3f, probes %.3f, sky LUT %.3f, fog %.3f",
+            r.computeFrames,r.computeMs[0],r.computeMs[1],r.computeMs[2],r.computeMs[3]);
+        r.computeFrames = 0;
+        r.computeMs = {};
+    }
+    log("DX12 GI changed cells: static %u, motion %u, light %u, history resets %u",
+        r.geometryChanges,r.motionChanges,r.lightChanges,r.resets);
+    r.geometryChanges = r.motionChanges = r.lightChanges = r.resets = 0;
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
@@ -282,7 +314,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             r.pressure = (std::min)(1.f,r.pressure+0.125f);
         r.windowPressure = r.pressure;
     }
-    std::fill_n(r.elapsed,7,0.0);
+    std::fill_n(r.elapsed,RasterTicks-1,0.0);
     r.measurements = 0;
     r.budgetSum = 0;
 }
@@ -296,6 +328,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader) ||
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
         if (mode >= 21u && (!Pipeline(r.bounce,log,"TraceRasterBounce",DxrTraceRasterBounceShader) ||
+                            !Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
         r.nrdReady = false;
         if (mode >= 21u && !r.filterFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial))
@@ -453,7 +486,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                         if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
                         r.endpoints = MakeBuffer(UINT(bytes));
                     }
-                    if (!r.dispatchArgs) r.dispatchArgs = MakeBuffer(64);
+                    for (auto& args : r.dispatchArgs) if (!args) args = MakeBuffer(24);
                     r.compactReady = true;
                     log("DX12 compacted diffuse/glossy bounce ready");
                 }
@@ -464,7 +497,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 compacted bounce unavailable, keeping unified pass: %s",ex.what());
             }
         }
-        if (cameraRays && mode == 22u && r.compactReady && !r.waveReady && !r.waveFailed)
+        const bool allowPaths = !(scene.RasterDisabled() & (Protocol::RasterExperiment::ForceQueue | Protocol::RasterDisable::BounceQueue));
+        if (cameraRays && mode == 22u && r.needWave && allowPaths && r.compactReady && !r.waveReady && !r.waveFailed)
         {
             try
             {
@@ -474,12 +508,12 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                     Pipeline(r.waveThird,log,"WaveThird",DxrWaveThirdShader))
                 {
                     const uint64_t pixels = uint64_t(texWidth)*texHeight;
-                    if (pixels*36 > 384ull*1024*1024) throw std::runtime_error("path buffers above 384 MiB");
-                    auto paths = MakeBuffer(UINT(pixels*32));
+                    if (pixels > (1ull<<24) || pixels*28 > 384ull*1024*1024) throw std::runtime_error("path buffers above 384 MiB");
+                    auto paths = MakeBuffer(UINT(pixels*24));
                     r.continuations = MakeBuffer(UINT(pixels*4));
                     r.pathStates = std::move(paths);
                     r.waveReady = true;
-                    log("DX12 wavefront PT ready, %.1f MiB",double(pixels)*36/1048576);
+                    log("DX12 wavefront PT ready, %.1f MiB",double(pixels)*28/1048576);
                 }
             }
             catch (const std::exception& ex)

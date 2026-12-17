@@ -446,6 +446,7 @@ struct HitInfo
     float metallic;
     bool customPbr;
     float roughness;
+    uint coatCode;
     bool frontFace;
     bool dynamic;
     bool ticker;
@@ -485,12 +486,16 @@ float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
             s.rgb = DecodeSrgb(s.rgb);
         return s;
     }
+    // A legacy linear pool has only level zero. Expand the four taps over
+    // the cone footprint without reading beyond the slot's base image.
     const int2 extent = int2(info.yz);
+    const int stepSize = 1 << uint(clamp(floor(lod),0.0,10.0));
     const float2 texel = frac(uv) * float2(extent) - 0.5;
     const int2 corner = int2(floor(texel));
-    const float2 weight = frac(texel);
-    const int2 a = int2(corner.x < 0 ? extent.x - 1 : corner.x, corner.y < 0 ? extent.y - 1 : corner.y);
-    const int2 b = int2(a.x + 1 == extent.x ? 0 : a.x + 1, a.y + 1 == extent.y ? 0 : a.y + 1);
+    const float2 weight = stepSize == 1 ? frac(texel) : float2(0.5,0.5);
+    int2 spread = min(stepSize/2,extent-1);
+    const int2 a = int2(uint2(corner-spread+extent*2)%uint2(extent));
+    const int2 b = int2(uint2(corner+1+spread)%uint2(extent));
     const int2 coords[4] = { a, int2(b.x, a.y), int2(a.x, b.y), b };
     float4 c[4];
     [unroll]
@@ -580,7 +585,9 @@ bool KeepLod(uint surface, float3 direction)
     return (surface & 512u) ? !detail : detail;
 }
 
-bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction)
+float PixelCone();
+float MaterialLod(uint slot, float footprint);
+bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction, float rayT = 0.0)
 {
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint diffuseSlot = meta.z;
@@ -614,12 +621,19 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     if (family & (1024u | 16384u | 32768u | 65536u))
     {
         float cutoff = (family & 65536u) ? 0.60 : (family & 16384u) ? 0.32 : (family & 32768u) ? 0.43 : 0.51;
-        float coverage = SampleTextureRGBA(diffuseSlot,uv).a;
-        if ((flags & FlagHistoryValid) && !(family & 32768u))
+        float lod = 0.0;
+        if ((giMode & 64u) && rayT > 0.0)
+        {
+            float density = asfloat(surfaceUvs.Load((baseUV-1u-primitiveId)*4u));
+            lod = MaterialLod(diffuseSlot,rayT*PixelCone()*density);
+        }
+        float coverage = SampleTextureRGBALod(diffuseSlot,uv,lod).a;
+        if (((flags & FlagHistoryValid) || (giMode & 4u)) && !(family & 32768u))
         {
             uint2 texel = uint2(frac(uv) * 256.0);
             uint seed = Hash(texel.x + texel.y*256u + primitiveId*65537u + frame*131u);
-            cutoff += (float(seed & 255u)/255.0 - 0.5) * 0.28;
+            float threshold = (float(seed & 255u)+0.5)/256.0;
+            cutoff = lerp(cutoff+(threshold-0.5)*0.28,threshold,saturate(lod));
         }
         return coverage >= cutoff;
     }
@@ -654,7 +668,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             ((!(giMode & 64u) && q.CandidateTriangleRayT() > 25.0) ||
-                AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection())))
+                AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection(),q.CandidateTriangleRayT())))
             q.CommitNonOpaqueTriangleHit();
     }
     distanceHit = -1.0;
@@ -1193,6 +1207,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             }
         }
     }
+    float normalVariance = 0.0;
     float2 roughMetal = 1.0;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     info.vehicleOwner = isVehicle ? surface.w : 0u;
@@ -1256,7 +1271,14 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             const float3x3 rotation = (float3x3)objectToWorld;
             const float3 tangent = mul(rotation, UnpackOctUint(axes.x));
             const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
-            const float2 xy = SampleTextureRGBALod(normalSlot,uv,MaterialLod(normalSlot,footprint)).rg * 2.0 - 1.0;
+            float normalLod = MaterialLod(normalSlot,footprint);
+            const float2 xy = SampleTextureRGBALod(normalSlot,uv,normalLod).rg * 2.0 - 1.0;
+            if (normalLod > 0.0)
+            {
+                // Approximate slope variance lost to minification from two adjacent footprints.
+                float2 fine = SampleTextureRGBALod(normalSlot,uv,max(0.0,normalLod-1.0)).rg*2.0-1.0;
+                normalVariance = min(0.12,0.5*dot(xy-fine,xy-fine));
+            }
             const float3 n = info.worldNormal;
             if (abs(dot(cross(tangent, bitangent), n)) > 0.01)
             {
@@ -1458,6 +1480,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     info.customPbr = (surface.x & 16384u) != 0u;
     if (info.customPbr)
     {
+        if (!profile && (info.family & 2048u)) info.coatCode = meta.w>>27u;
         const uint3 codes = uint3(meta.w, meta.w >> 8u, meta.w >> 16u) & 255u;
         const float3 values = (float3(codes) - 1.0) / 254.0;
         if (codes.x) info.roughness = (codes.x == 1u && codes.y >= 250u) ? 0.01 : max(0.045, values.x * roughMetal.x);
@@ -1535,6 +1558,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
         info.roughness = lerp(info.roughness, 0.34-0.14*damp, mud);
     }
+    info.roughness = sqrt(saturate(info.roughness*info.roughness+normalVariance));
     if ((stamp.y & 1u) && stamp.x == frame)
     {
         const float3 world = ray.Origin + ray.Direction * info.t;
@@ -1625,7 +1649,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
             continue;
         }
         if ((!(giMode & 64u) && coarse && query.CandidateTriangleRayT() > 25.0) ||
-            AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
+            AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
             query.CommitNonOpaqueTriangleHit();
     }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
@@ -1643,7 +1667,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
         query.TraceRayInline(scene, rayFlags, WorldMask, ray);
         while (query.Proceed())
             if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
+                AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
                 query.CommitNonOpaqueTriangleHit();
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     }
@@ -1844,7 +1868,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     {
         if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             ((!(giMode & 64u) && masked.CandidateTriangleRayT() > 18.0) ||
-                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection())))
+                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection(),masked.CandidateTriangleRayT())))
             masked.CommitNonOpaqueTriangleHit();
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
@@ -1963,11 +1987,26 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     return min(d * vis, 32.0) * fresnel * multiScatter * nl;
 }
 
-// Dual-layer automotive clearcoat lobe (sharp dielectric coat over metallic base paint).
-float3 ClearcoatLobe(float3 normal, float3 view, float3 toLight, uint family)
+// A dielectric film over the base material. Each crossing removes the
+// reflected energy from the base layer, including at grazing angles.
+float CoatFresnel(float cosine)
 {
-    if (!(family & 2048u)) return 0.0;
-    return GgxHighlight(normal, view, toLight, float3(0.04, 0.04, 0.04), 0.045) * 0.55;
+    return 0.04+0.96*pow(1.0-saturate(cosine),5.0);
+}
+float CoatRoughness(HitInfo hit)
+{
+    if (hit.coatCode) return max(0.035,float(hit.coatCode-1u)/30.0);
+    return clamp(0.025+hit.roughness*0.18,0.035,0.16);
+}
+float CoatTransmission(float3 n, float3 view, float3 l, uint family)
+{
+    if (!(family & 2048u)) return 1.0;
+    return (1.0-CoatFresnel(dot(n,view)))*(1.0-CoatFresnel(dot(n,l)));
+}
+float3 ClearcoatLobe(HitInfo hit, float3 view, float3 toLight)
+{
+    if (!(hit.family & 2048u)) return 0.0;
+    return GgxHighlight(hit.worldNormal,view,toLight,float3(0.04,0.04,0.04),CoatRoughness(hit));
 }
 
 // Subsurface scattering wrap + rim bleed for skin materials (hit.family & 1).
@@ -2031,6 +2070,11 @@ cbuffer NeeGuides : register(b1)
     uint waterLevelCount, waterReserved;
     float4 waterLevels[4];
     uint4 waterCells[256];
+    int2 detailWaterOrigin;
+    uint detailLevelCount, detailReserved;
+    float4 detailLevels[4];
+    uint4 detailCells[256];
+    uint4 probeGeometry[64];
 };
 
 // Eight lamp words and two opaque triangle hints per cluster. RebuiltLight
@@ -2488,8 +2532,10 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
     return pdf;
 }
 
-float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight = true)
+float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
+    bool needWeight, float lampWeight, out float lampScale)
 {
+    lampScale = 1.0;
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy - 64.0) / 8.0));
     uint4 ids = 0;
@@ -2510,6 +2556,20 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     float total = dot(weights, float4(1,1,1,1));
     if (total <= 1e-6) return SampleSignBounds(origin, n, diffuseDir, state, diffuseWeight, needWeight);
 
+    // Combine the triangle proposals and the resampled local-light tail before
+    // tracing visibility. Keep both reciprocal selection probabilities bounded.
+    float emitterScale = 1.0;
+    if (lampWeight > 0.0)
+    {
+        float probability = clamp(total/(total+lampWeight),0.125,0.875);
+        if (Random(state) >= probability)
+        {
+            lampScale = rcp(1.0-probability);
+            return 0.0;
+        }
+        lampScale = 0.0;
+        emitterScale = rcp(probability);
+    }
     weights /= total;
     float pick = Random(state);
     uint selected = 0;
@@ -2546,7 +2606,13 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     float density = NeePdf(ids, weights, origin, ray.Direction);
     if (density <= 0.0) return 0.0;
     float cosine = saturate(dot(n,ray.Direction)) / 3.14159265;
-    return emitted * min(1.0, cosine / (density + (companion ? cosine : 0.0)));
+    return emitted * (emitterScale*min(1.0, cosine / (density + (companion ? cosine : 0.0))));
+}
+
+float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight = true)
+{
+    float unused;
+    return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused);
 }
 
 // Pick a point on each bounded editor light. Axis is the outward normal of
@@ -2619,14 +2685,40 @@ float PaintSunHighlight(float3 n, float3 view, float roughness, float specular)
 RWTexture2D<float4> probeAtlas : register(u16);
 RWTexture2D<float4> nextProbeAtlas : register(u34);
 
-// A world-locked toroidal grid. Each probe owns six diffuse lobes and a cell tag.
-// One cosine-weighted observation per lobe per update, depth in the alpha channel.
-static const float ProbeStep = 4.0;
-int3 ProbeBase() { return int3(floor(EyePosition() / ProbeStep)) - int3(8,8,4); }
-uint2 ProbeAddress(int3 cell)
+// Six directional radiance/depth lobes, two packed second-moment texels and a tag.
+float ProbeSpacing(uint level) { return float(1u << (2u*level)); }
+uint ProbeLevel(float3 p)
+{
+    if (!(giMode & 64u)) return 1u;
+    float3 a = abs(p-EyePosition());
+    float extent = max(max(a.x,a.y),2.5*a.z);
+    return extent < 5.0 ? 0u : (extent < 20.0 ? 1u : 2u);
+}
+int3 ProbeBase(uint level) { return int3(floor(EyePosition()/ProbeSpacing(level))) - int3(8,8,4); }
+uint2 ProbeAddress(int3 cell, uint level)
 {
     const uint3 p = uint3(cell) & uint3(15,15,7);
-    return uint2(p.x * 7u, p.y + p.z * 16u);
+    return uint2(p.x*9u, p.y + p.z*16u + level*128u);
+}
+
+float4 ProbeTag(int3 cell, uint level)
+{
+    int2 tile = int2(floor((float2(cell.xy)*ProbeSpacing(level)-gridOrigin.xy)/24.0));
+    uint i = uint(clamp(tile.y,0,15)*16 + clamp(tile.x,0,15));
+    uint salt = probeGeometry[i>>2u][i&3u];
+    // All four integers are exactly representable even far from the origin.
+    uint key = Hash(salt ^ Hash(asuint(cell.x)) ^ Hash(asuint(cell.y)*31u) ^ asuint(cell.z));
+    return float4(float3(uint3(cell)&2047u),float(key&2047u));
+}
+
+float ProbeVisibility(uint2 base, uint face, float d, float spacing)
+{
+    float mean = probeAtlas[base+uint2(face,0)].w;
+    float m2 = probeAtlas[base+uint2(7u+(face-1u)/3u,0)][(face-1u)%3u];
+    float variance = max(0.01,m2-mean*mean);
+    float excess = max(0.0,d-mean-min(0.35,0.12*spacing));
+    float p = variance/(variance+excess*excess);
+    return p*p*p;
 }
 
 // Read the last completed world grid. Never sample the atlas being updated.
@@ -2634,16 +2726,17 @@ uint2 ProbeAddress(int3 cell)
 float3 CachedBounce(float3 pos, float3 n)
 {
     if (!probeHistory || (qualityFlags & 1u)) return 0.0;
-    int3 cell = int3(round((pos + n * 0.35) / ProbeStep));
-    uint2 base = ProbeAddress(cell);
-    if (any(probeAtlas[base].xyz != float3(cell))) return 0.0;
-    float3 delta = float3(cell) * ProbeStep - pos;
+    uint level = ProbeLevel(pos);
+    float spacing = ProbeSpacing(level);
+    int3 cell = int3(round((pos + n * 0.35) / spacing));
+    uint2 base = ProbeAddress(cell,level);
+    if (any(probeAtlas[base] != ProbeTag(cell,level))) return 0.0;
+    float3 delta = float3(cell) * spacing - pos;
     float d = max(length(delta),0.01);
     float3 a = abs(delta);
     uint face = a.x > max(a.y,a.z) ? (delta.x > 0 ? 2u : 1u) :
         (a.y > a.z ? (delta.y > 0 ? 4u : 3u) : (delta.z > 0 ? 6u : 5u));
-    float reach = probeAtlas[base + uint2(face,0)].w;
-    float visibility = saturate(reach - d + 0.5) * saturate(0.65 + dot(n,delta) / d);
+    float visibility = ProbeVisibility(base,face,d,spacing) * saturate(0.65 + dot(n,delta) / d);
     if (visibility <= 0.0) return 0.0;
     float3 w = n*n;
     return visibility * (w.x * probeAtlas[base + uint2(n.x < 0 ? 2 : 1,0)].rgb +
@@ -2688,7 +2781,8 @@ float CloudShadowAt(float3 worldPos)
 uint CurrentLightIndex(uint oldIndex);
 #ifdef DXR_RASTER
 // Per-invocation data. The caller validates reprojection before loading either record.
-static uint2 gLightCandidates = 0u;
+static uint4 gLightCandidates = 0u;
+static uint gSunBlocker = 0u;
 static uint gLampBlocker = 0u;
 static uint gSelectedLamp = 0u;
 #endif
@@ -2696,23 +2790,54 @@ static uint gSelectedLamp = 0u;
 static float gDeferredSunHitDist = 65504.0;
 static float3 gDeferredSunLight = 0.0;
 
+bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
+    bool checkEnd, float3 endOrigin, out bool coversSpan, out float distanceHit);
+
+bool SunBlocked(float3 origin, float3 dir, float limit)
+{
+#ifdef DXR_RASTER
+    if (giMode & RasterDirectHistory)
+    {
+        if (OccludesSegment(gSunBlocker,origin,dir,limit)) return true;
+        bool building;
+        return QueryBlocker(origin,dir,limit,building,gSunBlocker);
+    }
+#endif
+    return SecondaryShadow(origin,dir,limit,0u,false);
+}
+
 // 1-ray distance-to-occluder query for NRD SIGMA_SHADOW (handles opaque + cutout alpha).
 float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist)
 {
+    // SIGMA needs the nearest blocker. A verified face bounds traversal,
+    // leaving nearer dynamic objects and alpha cutouts in the query.
+    float upper = 65504.0;
+#ifdef DXR_RASTER
+    bool unused;
+    float bound;
+    if (OccludesSpan(gSunBlocker,origin,dir,maxDist,false,origin,unused,bound))
+        upper = bound;
+#endif
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
     ray.TMin = 0.015;
-    ray.TMax = maxDist;
+    ray.TMax = min(maxDist,upper);
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
     while (query.Proceed())
     {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection()))
+            AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
             query.CommitNonOpaqueTriangleHit();
     }
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : 65504.0;
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return upper;
+#ifdef DXR_RASTER
+    uint id = query.CommittedInstanceID();
+    if (instanceMeta.Load(id*MetaStride+88u)>>1u)
+        gSunBlocker = 1u+4u*id+(query.CommittedPrimitiveIndex()&3u);
+#endif
+    return query.CommittedRayT();
 }
 
 // Physically-based soft RT sun visibility with contact-hardening penumbra.
@@ -2736,14 +2861,47 @@ float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool prim
     sincos(angle, s0, c0);
     float3 d0 = normalize(sunDir + (t * c0 + b * s0) * (radius * 0.72));
     float3 d1 = normalize(sunDir - (t * c0 + b * s0) * (radius * 0.72));
-    float v0 = SecondaryShadow(origin, d0, maxDist, 0u, false) ? 0.0 : 1.0;
-    float v1 = SecondaryShadow(origin, d1, maxDist, 0u, false) ? 0.0 : 1.0;
+    float v0 = SunBlocked(origin,d0,maxDist) ? 0.0 : 1.0;
+    float v1 = SunBlocked(origin,d1,maxDist) ? 0.0 : 1.0;
     if (v0 == v1) return v0;
     float3 d2 = normalize(sunDir + (-t * s0 + b * c0) * (radius * 0.42));
     float3 d3 = normalize(sunDir - (-t * s0 + b * c0) * (radius * 0.95));
-    float v2 = SecondaryShadow(origin, d2, maxDist, 0u, false) ? 0.0 : 1.0;
-    float v3 = SecondaryShadow(origin, d3, maxDist, 0u, false) ? 0.0 : 1.0;
+    float v2 = SunBlocked(origin,d2,maxDist) ? 0.0 : 1.0;
+    float v3 = SunBlocked(origin,d3,maxDist) ? 0.0 : 1.0;
     return 0.25 * (v0 + v1 + v2 + v3);
+}
+
+// All sampled local lights use the same material response, regardless of
+// their rank or whether they came from temporal reuse.
+void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 rad,
+    float3 f0, float roughness, inout float3 diffuse, inout float3 highlight)
+{
+    float3 n = hit.worldNormal;
+    float3 base = hit.albedo*rad;
+    [branch] if (hit.family & 2048u)
+    {
+        float transmission = CoatTransmission(n,view,l,hit.family);
+        diffuse += base*transmission;
+        highlight += rad*(transmission*(GgxHighlight(n,view,l,f0,roughness)+
+            MicroGlint(pos,n,view,l,hit.family))+ClearcoatLobe(hit,view,l));
+        return;
+    }
+    diffuse += base;
+    [branch] if (hit.foliage)
+    {
+        diffuse += base*float3(1.08,1.14,0.82)*(0.22*pow(saturate(dot(-view,l)),2.5));
+        highlight += rad*GgxHighlight(n,view,l,f0,max(0.62,roughness));
+        return;
+    }
+    if (hit.family & 1u) diffuse += SkinSubsurface(n,view,l,rad,hit.albedo);
+    if (hit.family & 1048576u)
+    {
+        float sheen = pow(1.0-saturate(dot(n,view)),4.0);
+        highlight += base*(0.12*sheen);
+        return;
+    }
+    highlight += rad*GgxHighlight(n,view,l,f0,roughness);
+    if (hit.family & 8388608u) highlight += rad*MicroGlint(pos,n,view,l,hit.family);
 }
 
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false)
@@ -2757,7 +2915,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
     float3 highlight = 0.0;
-    const bool nativePaint = (reflection || primary) && (hit.family & 2048u) && !hit.customPbr && paintCurve.z > 0.0;
+    const bool nativePaint = !(giMode & 64u) && (reflection || primary) && (hit.family & 2048u) && !hit.customPbr && paintCurve.z > 0.0;
     float3 paintLight = 0.0;
     if (nativePaint)
     {
@@ -2838,21 +2996,23 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             // generic local-light rolloff and metallic diffuse attenuation.
             if (nativePaint)
             {
-                float3 pSun = sunLight * (albedo * saturate(nl * paintCurve.x + paintCurve.y) +
-                    PaintSunHighlight(normal, viewDir, hitRoughness, hit.specular) +
-                    ClearcoatLobe(normal, viewDir, sunDirection, hit.family) +
-                    MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
+                float3 base = albedo*saturate(nl*paintCurve.x+paintCurve.y) +
+                    PaintSunHighlight(normal,viewDir,hitRoughness,hit.specular) +
+                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family);
+                float3 pSun = sunLight * (base*CoatTransmission(normal,viewDir,sunDirection,hit.family) +
+                    ClearcoatLobe(hit,viewDir,sunDirection));
                 if (nrdSigmaSun) gDeferredSunLight = pSun;
                 else paintLight += pSun;
             }
             else
             {
-                float3 sDiff = albedo * sunLight * nl;
+                float baseEnergy = CoatTransmission(normal,viewDir,sunDirection,hit.family);
+                float3 sDiff = albedo * sunLight * (nl*baseEnergy);
                 if (hit.family & 1u)
                     sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
-                float3 sSpec = sunLight * (GgxHighlight(normal, viewDir, sunDirection, f0, hitRoughness) +
-                    ClearcoatLobe(normal, viewDir, sunDirection, hit.family) +
-                    MicroGlint(worldPos, normal, viewDir, sunDirection, hit.family));
+                float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) +
+                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family)) +
+                    ClearcoatLobe(hit,viewDir,sunDirection));
                 if (nrdSigmaSun)
                     gDeferredSunLight = sDiff * (1.0 - f0) * (1.0 - hit.metallic) + sSpec;
                 else
@@ -2872,8 +3032,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         {
             // Thin cutout leaves transmit tinted backlight with view-dependent forward scattering.
             float fwd = pow(saturate(dot(-viewDir, sunDirection)), 3.0);
-            float3 leafTint = albedo * float3(1.12, 1.18, 0.78);
-            diffuse += leafTint * sunColor * sunIntensity * ((-nl) * 0.28 + fwd * 0.42);
+            float3 leafTint = sqrt(saturate(albedo))*albedo;
+            float thickness = rcp(max(0.18,-nl));
+            float3 transmission = leafTint*exp(-thickness*float3(0.38,0.19,0.48));
+            diffuse += transmission * sunColor * sunIntensity * CloudShadowAt(worldPos) * ((-nl)*0.45+fwd*0.55);
         }
     }
 
@@ -2907,6 +3069,27 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     {
         const LocalLight light = lights[i];
         const float3 toLight = light.position - worldPos;
+#ifndef DXR_COMPACT_TRACE
+        // A paired spot is one submitted power split over two apertures.
+        if (primary && light.halfSpacing > 0.0 && (light.flags & LightFlagSpot))
+        {
+            float2 side = float2(-light.direction.y,light.direction.x);
+            side *= light.halfSpacing*rsqrt(max(1e-6,dot(side,side)));
+            [unroll] for (int aperture=0;aperture<2;++aperture)
+            {
+                float3 d = toLight+float3(aperture ? side : -side,0.0);
+                float d2 = dot(d,d);
+                float fall = 1.0-d2*light.inverseRadius*light.inverseRadius;
+                if (d2 <= 0.04 || fall <= 0.0) continue;
+                float3 l = d*rsqrt(d2);
+                float power = DirectAttenuation(light,normal,l,RangeAttenuation(light,fall));
+                if (power <= 0.0 || SecondaryShadow(worldPos+normal*0.05,l,max(0.0,sqrt(d2)-0.14),1u,false)) continue;
+                float3 rad = 0.5*power*light.color;
+                ShadeLocalMaterial(hit,worldPos,viewDir,l,rad,f0,hitRoughness,diffuse,highlight);
+            }
+            continue;
+        }
+#endif
         const float distSq = dot(toLight, toLight);
         const float x = distSq * light.inverseRadius * light.inverseRadius;
         if (x >= 1.0 || distSq <= 0.04) continue;
@@ -2943,8 +3126,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             if (!SecondaryShadow(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35),1u,probePass))
             {
                 const float3 rad = light.color * atten;
-                diffuse += albedo * rad;
-                highlight += rad * GgxHighlight(normal, viewDir, toLight, f0, hitRoughness);
+                ShadeLocalMaterial(hit,worldPos,viewDir,dir,rad,f0,hitRoughness,diffuse,highlight);
             }
             continue;
         }
@@ -2990,9 +3172,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 
 #ifndef DXR_COMPACT_TRACE
-    // A headlight pair can exchange rank under subpixel jitter. Give both
-    // members the same visibility test in TraceScene, and keep the original
-    // single-shadow budget on secondary reflection rays.
+    // Use the same shadow radius across ranks to avoid visibility changes
+    // under subpixel jitter. Secondary rays test the dominant source.
     [unroll]
     for (uint rank = 0; rank < 4; ++rank)
     {
@@ -3004,7 +3185,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             (light.outerCos > 0.0 ? 0.14 : 0.22);
         float3 rad = light.color * bestAtten[rank];
         const bool nrdActive = (giMode & 8388608u) != 0u;
-        const bool shadowTest = primary ? (hit.t < (rank < 2u ? 55.0 : (nrdActive ? 16.0 : 38.0))) : (rank == 0u && hit.t < 50.0);
+        const bool shadowTest = primary ? (hit.t < 55.0) : (rank == 0u && hit.t < 50.0);
         if (shadowTest)
         {
             float3 samplePos = light.position;
@@ -3043,24 +3224,18 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 rad *= PaneTransmission(segment,segment.TMax);
             }
         }
-        diffuse += albedo * rad;
         const float3 lDir = toLight / max(dist, 1e-4);
-        const float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
-        if (hit.family & 1u)
-            diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
-        else if (hit.foliage)
-            diffuse += albedo * float3(1.08, 1.14, 0.82) * rad * (0.22 * pow(saturate(dot(-viewDir, lDir)), 2.5));
-        highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, areaRough) +
-            ClearcoatLobe(normal, viewDir, toLight, hit.family) +
-            MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
+        float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
+        ShadeLocalMaterial(hit,worldPos,viewDir,lDir,rad,f0,areaRough,diffuse,highlight);
     }
 #ifdef DXR_RASTER
     if (reuseDirect && reservoirTotal > 0.0)
     {
+        const float freshTotal = reservoirTotal;
         // Each candidate represents M previous tail estimates. Re-evaluate the
         // selected lamp at this receiver and exclude the exact top four.
         uint count = 1u;
-        [unroll] for (uint j=0;j<2u;++j)
+        [unroll] for (uint j=0;j<4u;++j)
         {
             uint packed = gLightCandidates[j];
             uint m = min((packed>>8u)&255u,j ? 2u : 6u);
@@ -3068,14 +3243,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             uint id = CurrentLightIndex(packed & 255u);
             if (id >= lightCount || id == best[0] || id == best[1] || id == best[2] || id == best[3]) continue;
             LocalLight l = lights[id];
-            if (l.flags & (LightFlagFill | LightFlagEmergency)) continue;
+            if ((l.flags & (LightFlagFill | LightFlagEmergency)) || (l.halfSpacing > 0.0 && (l.flags & LightFlagSpot))) continue;
             float3 delta = l.position-worldPos;
             float d2 = dot(delta,delta);
             float range = 1.0-d2*l.inverseRadius*l.inverseRadius;
             if (d2 <= 0.04 || range <= 0.0) continue;
             float atten = DirectAttenuation(l,normal,delta*rsqrt(d2),RangeAttenuation(l,range));
             float score = RadiancePeak(l.color)*atten;
-            float w = score*f16tof32(packed>>16u)*m;
+            // Limit stale multiplicities after a change of support or intensity.
+            float proposal = score*f16tof32(packed>>16u);
+            if (proposal < 0.25*freshTotal || proposal > 4.0*freshTotal) continue;
+            float w = proposal*m;
             if (!isfinite(w) || w <= 0.0) continue;
             reservoirTotal += w;
             count += m;
@@ -3091,7 +3269,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             gSelectedLamp = chosen | (count<<8u) | (f32tof16(min(65504.0,reservoirTotal/chosenScore))<<16u);
     }
 #endif
-    if (chosen != 0xffffffffu && chosenScore > 0.002)
+    if (!diffuseBounce && (flags & FlagEmissive) && (flags & FlagHasEmissive))
+    {
+        float unused, scale;
+        diffuse += albedo * SampleEmitter(worldPos+normal*0.04,normal,0.0,state,unused,false,
+            reuseDirect && chosenScore > 0.002 ? reservoirTotal : 0.0,scale);
+        reservoirTotal *= scale;
+    }
+    if (chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0)
     {
         const LocalLight light = lights[chosen];
         const float3 toLight = light.position - worldPos;
@@ -3099,21 +3284,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (diffuseBounce || (!reuseDirect && hit.t >= 35.0) || !SecondaryShadow(worldPos + normal * 0.05, toLight / max(dist, 1e-4), max(0.0, dist - 0.35), 1u, probePass))
         {
             const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
-            diffuse += albedo * rad;
-            const float3 lDir = toLight / max(dist, 1e-4);
-            if (hit.family & 1u)
-                diffuse += SkinSubsurface(normal, viewDir, lDir, rad, albedo);
-            highlight += rad * (GgxHighlight(normal, viewDir, toLight, f0, hitRoughness) +
-                MicroGlint(worldPos, normal, viewDir, lDir, hit.family));
+            ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);
         }
     }
-
-    if (!diffuseBounce && (flags & FlagEmissive) && (flags & FlagHasEmissive))
-    {
-        float unused;
-        diffuse += albedo * SampleSign(worldPos + normal * 0.04, normal, 0.0, state, unused);
-    }
-
 #endif
 
     if (areaCount && (flags & FlagEmissive))
@@ -5817,8 +5990,9 @@ bool InsideShadowFace(float3 s, float3 e1, float3 e2, float3 q, float3 dir, floa
 // this frame's finite segment. Even a reused instance index is safe because
 // both geometry and transform come from the current TLAS metadata.
 bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
-    bool checkEnd, float3 endOrigin, out bool coversSpan)
+    bool checkEnd, float3 endOrigin, out bool coversSpan, out float distanceHit)
 {
+    distanceHit = limit;
     coversSpan = false;
     if (!key || (key-1u)/4u >= sceneInstanceCount) return false;
     uint address = ((key-1u)/4u) * MetaStride;
@@ -5836,6 +6010,7 @@ bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
     if (abs(det) < max(1e-5,0.015*length(e1)*length(e2))) return false;
     float3 vertex = mul(m,float4(a,1));
     if (!InsideShadowFace(origin - vertex,e1,e2,q,dir,det,limit)) return false;
+    distanceHit = dot(cross(origin-vertex,e1),e2)/det;
     if (checkEnd) coversSpan = InsideShadowFace(endOrigin - vertex,e1,e2,q,dir,det,limit);
     return true;
 }
@@ -5843,7 +6018,8 @@ bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
 bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
 {
     bool unused;
-    return OccludesSpan(key,origin,dir,limit,false,origin,unused);
+    float t;
+    return OccludesSpan(key,origin,dir,limit,false,origin,unused,t);
 }
 
 // The sun has a fixed direction and reach throughout this column. The
@@ -5867,7 +6043,8 @@ bool FogSunBlocked(float3 p, float3 view, float limit, uint k, uint slices,
         float endDistance = 96.0 * float(last*last) / float(slices*slices);
         float3 endOrigin = EyePosition() + view * (0.5 * (start + endDistance));
         bool covered;
-        if (OccludesSpan(hint,p,sunDirection,limit,last > k,endOrigin,covered))
+        float spanDistance;
+        if (OccludesSpan(hint,p,sunDirection,limit,last > k,endOrigin,covered,spanDistance))
         {
             if (covered) coveredThrough = last;
             CountEvent(43);
@@ -5996,31 +6173,40 @@ RWTexture2D<uint> oldReservoirs : register(u19);
 // six serial traces per surviving lane would leave most lanes idle.
 groupshared uint probeCount;
 groupshared uint probeJobs[64];
+groupshared float probeMoments[384];
 
 [numthreads(8,8,1)]
 void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     if (lane == 0u) probeCount = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const int3 tag = ProbeBase() + int3(id);
-    const uint2 address = ProbeAddress(tag);
+    const uint level = (giMode & 64u) ? id.z >> 3u : 1u;
+    id.z &= 7u;
+    const float spacing = ProbeSpacing(level);
+    const int3 tag = ProbeBase(level) + int3(id);
+    const uint2 address = ProbeAddress(tag,level);
+    const float4 tagValue = ProbeTag(tag,level);
     bool valid = false;
     // An 11-bit stamp is exact in FP16. A collision only delays refresh.
-    float epoch = float(Hash(ScreenSlot(float3(tag)*ProbeStep,0u)) & 2047u);
+    float epoch = float(Hash(ScreenSlot(float3(tag)*spacing,0u)) & 2047u);
     float previousEpoch = epoch;
     if (probeHistory)
     {
         float4 oldTag = probeAtlas[address];
-        valid = all(oldTag.xyz == float3(tag));
-        previousEpoch = oldTag.w;
+        valid = all(oldTag == tagValue);
+        previousEpoch = probeAtlas[address+uint2(7,0)].w;
     }
     bool changed = previousEpoch != epoch;
-    uint state = Hash(1u + address.x + address.y * 112u + frame * 0x9e3779b9u);
+    uint state = Hash(1u + address.x + address.y * 144u + frame * 0x9e3779b9u);
     // Give near-field probes more updates at the same expected budget.
     // The central 8x8x4 cells are exactly one eighth of the grid.
     bool nearEye = all(id.xy >= 4u) && all(id.xy < 12u) && id.z >= 2u && id.z < 6u;
     float skipRate = (flags & FlagAdaptive) ? (nearEye ? 0.40 : 0.80) : 0.75;
-    bool update = !valid || ((giMode & 64u) ? ((lane+frame)&3u) == 0u : Random(state) >= skipRate * budgetPressure);
+    // Keep the independent camera's steady-state budget of 512 updates.
+    // Allocate 256 to the near cascade and 128 each to the other two.
+    uint phase = id.x*3u + id.y*5u + id.z*7u + frame;
+    bool scheduled = (phase & (level == 0u ? 7u : 15u)) == 0u;
+    bool update = !valid || ((giMode & 64u) ? scheduled : Random(state) >= skipRate * budgetPressure);
     // Transfer slots from unchanged probes to changed neighbours. Keep
     // newly exposed cells and the exact per-wave ray budget even in traffic.
     if ((flags & FlagAdaptive) && budgetPressure > 0.0)
@@ -6034,7 +6220,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (donate && donorRank < transfers) update = false;
         if (request && requestRank < transfers) update = true;
     }
-    nextProbeAtlas[address] = float4(float3(tag),update ? epoch : previousEpoch);
+    nextProbeAtlas[address] = tagValue;
     if (update)
     {
         // Reserve one contiguous run per active wave, including partial waves.
@@ -6046,7 +6232,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     else
     {
-        [unroll] for (uint j = 1u; j <= 6u; ++j)
+        [unroll] for (uint j = 1u; j <= 8u; ++j)
             nextProbeAtlas[address + uint2(j,0)] = probeAtlas[address + uint2(j,0)];
     }
     GroupMemoryBarrierWithGroupSync();
@@ -6059,15 +6245,15 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const uint k = job / count;
         const uint item = probeJobs[job - k * count];
         const bool keep = (item & 64u) != 0u;
-        const int3 cell = ProbeBase() + int3((id.xy & ~7u) + uint2(item & 7u, (item >> 3u) & 7u), id.z);
-        const uint2 base = ProbeAddress(cell);
-        const float3 origin = float3(cell) * ProbeStep;
+        const int3 cell = ProbeBase(level) + int3((id.xy & ~7u) + uint2(item & 7u, (item >> 3u) & 7u), id.z);
+        const uint2 base = ProbeAddress(cell,level);
+        const float3 origin = float3(cell) * spacing;
         const float3 axis = k < 2u ? float3(1,0,0) : (k < 4u ? float3(0,1,0) : float3(0,0,1));
         RayDesc ray;
         ray.Origin = origin;
-        ray.Direction = DiffuseDirection((k & 1u) ? -axis : axis, DiffuseSample(base.x + base.y * 112u + k));
+        ray.Direction = DiffuseDirection((k & 1u) ? -axis : axis, DiffuseSample(base.x + base.y * 144u + k));
         ray.TMin = 0.04;
-        ray.TMax = 32.0;
+        ray.TMax = max(16.0,spacing*8.0);
         HitInfo hit;
         float3 incident = lerp(skyHorizonColor, skyZenithColor, saturate(ray.Direction.z)) * saturate(ray.Direction.z);
         float d = ray.TMax;
@@ -6079,22 +6265,35 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const uint2 at = base + uint2(k + 1u, 0);
         float4 value = float4(LimitRadiance(max(incident, 0.0), 2.0), d);
         if (!all(isfinite(value))) value = 0.0;
+        float moment = value.w*value.w;
         if (keep)
         {
             const float4 old = probeAtlas[at];
-            value = lerp(old, value, (item & 128u) ? 0.22 : (abs(old.w - d) > 4.0 ? 0.16 : 0.08));
+            float blend = (item & 128u) ? 0.22 : (abs(old.w - d) > spacing ? 0.16 : 0.08);
+            value = lerp(old,value,blend);
+            moment = lerp(probeAtlas[base+uint2(7u+k/3u,0)][k%3u],moment,blend);
         }
         nextProbeAtlas[at] = value;
+        probeMoments[(item&63u)*6u+k] = moment;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (update)
+    {
+        uint j = lane*6u;
+        nextProbeAtlas[address+uint2(7,0)] = float4(probeMoments[j],probeMoments[j+1],probeMoments[j+2],epoch);
+        nextProbeAtlas[address+uint2(8,0)] = float4(probeMoments[j+3],probeMoments[j+4],probeMoments[j+5],0.0);
     }
 }
 
 float3 ProbeLight(float3 position, float3 normal)
 {
     if (!probeHistory) return 0.0;
-    const float3 coord = (position + normal * 0.15) / ProbeStep;
+    const uint level = ProbeLevel(position);
+    const float spacing = ProbeSpacing(level);
+    const float3 coord = (position + normal * 0.15) / spacing;
     const int3 low = int3(floor(coord));
     const float3 fraction = frac(coord);
-    const int3 begin = ProbeBase();
+    const int3 begin = ProbeBase(level);
     const float3 edge = min(coord - float3(begin), float3(begin + int3(15,15,7)) - coord);
     const float fade = saturate(min(edge.x, min(edge.y, edge.z)));
     if (fade <= 0.0) return 0.0;
@@ -6106,19 +6305,18 @@ float3 ProbeLight(float3 position, float3 normal)
         const int3 corner = int3(k & 1, (k >> 1) & 1, k >> 2);
         const int3 cell = low + corner;
         const float3 tri = lerp(1.0 - fraction, fraction, float3(corner));
-        const float3 delta = float3(cell) * ProbeStep - position;
+        const float3 delta = float3(cell) * spacing - position;
         const float dist = max(0.01, length(delta));
         const float3 dir = delta / dist;
-        const uint2 base = ProbeAddress(cell);
+        const uint2 base = ProbeAddress(cell,level);
         const float3 a = abs(dir);
         const uint face = a.x > max(a.y,a.z) ? (dir.x > 0 ? 2u : 1u) :
             (a.y > a.z ? (dir.y > 0 ? 4u : 3u) : (dir.z > 0 ? 6u : 5u));
         // Reject only exact zero weights before fetching the directional lobes.
         const float facing = tri.x * tri.y * tri.z * saturate(0.35 + dot(dir,normal));
         [branch] if (facing == 0.0) continue;
-        if (any(probeAtlas[base].xyz != float3(cell))) continue;
-        const float reach = probeAtlas[base + uint2(face,0)].w;
-        const float w = facing * saturate(reach - dist + 0.5);
+        if (any(probeAtlas[base] != ProbeTag(cell,level))) continue;
+        const float w = facing * ProbeVisibility(base,face,dist,spacing);
         [branch] if (w == 0.0) continue;
         const float3 n2 = normal * normal;
         sum += w * (n2.x * probeAtlas[base + uint2(normal.x < 0 ? 2 : 1,0)].rgb +
@@ -7090,7 +7288,7 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     q.TraceRayInline(scene,RAY_FLAG_NONE,WorldMask,ray);
     while (q.Proceed())
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection()))
+            AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection(),q.CandidateTriangleRayT()))
             q.CommitNonOpaqueTriangleHit();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -7487,6 +7685,11 @@ float3 SceneWaterTransmission(float3 pos, float3 view, float3 n)
     float caustic = pow(saturate(0.5+0.25*(a+b)),4.0)*exp(-bottom.t*0.22);
     bed += bottom.albedo*max(light-ambientColor*ambientScale,0.0)*caustic*saturate(bottom.worldNormal.z);
 #endif
+    float depth = max(0.0,pos.z-bedPos.z);
+    float sunPath = depth/max(0.2,sunDirection.z);
+    // The bed receives attenuated sunlight before the return through water.
+    float sunFraction = saturate(nl*sunIntensity/max(0.001,nl*sunIntensity+RadiancePeak(ambientColor)*ambientScale));
+    bed *= lerp(1.0,exp(-sunPath*WaterExtinction),sunFraction);
     return lerp(deep, bed, exp(-bottom.t * WaterExtinction));
 }
 

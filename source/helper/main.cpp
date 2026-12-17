@@ -2503,6 +2503,7 @@ namespace
                 if (hudOverlay) device.Transition(cmd, true, { T::RtHudOverlay });
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,hudOverlay};
+                device.fog.ticksPerMs = device.compute.ticksPerMs;
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     independent ? nullptr : &screen,device.compute.queue ? &device.fog : nullptr);
                 frame.litColor = rendered.color;

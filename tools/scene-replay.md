@@ -1,6 +1,6 @@
 # RenderScene with GTA IV
 
-The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 3 with scene protocol 43. The reader also accepts formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Both older formats lack the water grid. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 4 with scene protocol 44. The reader also accepts format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
 
 ## Start without game assets
 
@@ -117,7 +117,7 @@ Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene rel
 
 The replay arguments are input, output BMP, optional view (default 21), one-based frame (0 selects the last), history length (default 0), optional material list and optional view settings file. Use `-` to skip the material list when passing view settings. Exit status 0 indicates success. Supported views are 15 static, 17 albedo, 18 normals, 19 surface, 20 motion, 21 hybrid and 22 path tracing.
 
-The archive contains game-provided scene data, including lights, poses, camera transforms, effects and uploaded textures. Format 2 stores particle billboards every frame and replaces the far horizon mesh when its serial changes. Check both counts with `--scene-info`. Format 3 also records the 64×64 water grid after each frame header. Scene inspection reports height and cell counts. Views 21 and 22 use sea level where coverage is unknown. Archives exclude shared screen textures, the screen water mask, original colour and depth, UI, upscaling and presentation. Sky can show through missing geometry. Comparison view 16 and reduced-pass view 23 require the game. The BMP uses fixed tone mapping for lit views and a display gamma curve. Renderer timings here include a different workload from live gameplay. Verify performance and final appearance in the game.
+The archive contains game-provided scene data, including lights, poses, camera transforms, effects and uploaded textures. Format 2 stores particle billboards every frame and replaces the far horizon mesh when its serial changes. Check both counts with `--scene-info`. Format 3 adds the 64×64 water grid with 4 m spacing. Format 4 adds a second 64×64 grid with 1 m spacing. Scene inspection reports height and cell counts for both. Empty detail cells use the coarse grid. Views 21 and 22 use sea level where coverage is unknown. Archives exclude shared screen textures, the screen water mask, original colour and depth, UI, upscaling and presentation. Sky can show through missing geometry. Comparison view 16 and reduced-pass view 23 require the game. The BMP uses fixed tone mapping for lit views and a display gamma curve. Renderer timings here include a different workload from live gameplay. Verify performance and final appearance in the game.
 
 ## Material experiments
 
@@ -126,6 +126,8 @@ Save a UTF-8 text file without a BOM. Replace the illustrative hexadecimal IDs w
 ```text
 # Mesh ID, roughness, metallic, specular F0
 surface 0123456789abcdef 0.22 0.95 0.04
+# Mesh ID, base roughness, metallic, specular F0, clearcoat roughness
+coat 0123456789abcdee 0.32 0.85 0.04 0.06
 # Texture content key, original width, original height, relative raw file
 texture 67aabbcc00112233 256 256 paint.rgba
 ```
@@ -138,7 +140,8 @@ The public C++20 headers live in `source/includes/renderer/`. They have no Windo
 
 - `scene.hpp` defines the versioned packet, mesh flags, texture tiers, instance data, camera, environment, lights and optional effects.
 - `writer.hpp` provides a full-frame writer, mesh and pose serialization and texture validation. GTA IV retains its own admission policy and uses the shared mesh serializer.
-- `materials.hpp` applies overrides to private packets before the GPU scene consumes them.
+- `materials.hpp` applies overrides to private packets before the GPU scene consumes them. `SetCoatedSurface` sets `MaterialTraits::Clearcoat` and encodes the film roughness separately from the base layer. The five high bits of `Reserved` carry the film code for profile-free coated PBR instances. Code zero uses the default film. Codes 1 through 31 map linearly from zero to one with a shader minimum of 0.035.
+- `water.hpp` provides `WaterSampler` for adapters with a height query. Keep two samplers per scene and call `Update` with the world centre, destination grid, time in milliseconds, spacing, query budget and a callable `bool(float x, float y, float& z)`. Use 4 m for `WaterMap` and 1 m for `NearWaterMap`. Each grid has a separate height table. Cell codes are 0 for unknown, 255 for dry land or a one-based level index. An adapter with its own water data can populate either grid directly.
 - `view.hpp` provides `ViewSequence::Perspective` for a new camera facing +Y with Z up. Set the history flag before calling it on consecutive frames. It also adjusts the camera and lighting and tracks the preceding edited projection for motion reprojection.
 - `archive.hpp` provides `Archive::Output` and `Archive::Reader`. Open a seekable binary file, call `Begin`, pass each mutable `Encode` result to `Append`, then call `Finish` and close the file. Check each return value. Only producer-owned data is recorded.
 

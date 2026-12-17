@@ -21,6 +21,7 @@ module;
 #include <thread>
 #include <raytracing_scene_protocol.hpp>
 #include <renderer/writer.hpp>
+#include <renderer/water.hpp>
 #include <dxr_instance_index.hpp>
 #include <surface_atlas.hpp>
 #include <surface_catalog.hpp>
@@ -194,55 +195,6 @@ namespace
 
     using SignUV = std::array<float, 6>;
 
-    // The collector owns this rolling cache. Publish only the immutable snapshot.
-    void CollectWater(const float* centre, RayTracingSceneProtocol::WaterGrid& grid, uint64_t now)
-    {
-        struct Cell { int x, y; float height; uint64_t updated; };
-        static Cell cells[4096]{};
-        static const auto order = []
-        {
-            std::array<int,4096> indices{};
-            for (int i=0;i<4096;++i) indices[i] = i;
-            auto distance = [](int i)
-            {
-                const int x = i%64-32, y = i/64-32;
-                return x*x+y*y;
-            };
-            std::sort(indices.begin(),indices.end(),[&](int a, int b){ return distance(a)<distance(b); });
-            return indices;
-        }();
-        grid.x = int(std::floor(centre[0]*0.25f))-32;
-        grid.y = int(std::floor(centre[1]*0.25f))-32;
-        grid.count = 1;
-        grid.heights[0] = 0.f;
-        unsigned budget = 64;
-        for (int i : order)
-        {
-            const int x = grid.x+i%64, y = grid.y+i/64;
-            auto& cell = cells[(x&63)+64*(y&63)];
-            const bool known = cell.updated && cell.x == x && cell.y == y;
-            if (budget && (!known || now-cell.updated >= 12000))
-            {
-                --budget;
-                float z = 0.f;
-                const bool wet = Natives::GetWaterHeightNoWaves(4.f*x+2.f,4.f*y+2.f,centre[2]+10.f,&z)
-                    && std::isfinite(z) && std::abs(z)<1000.f;
-                cell = {x,y,wet ? z : -65504.f,now};
-            }
-            else if (!known) continue;
-            if (cell.height == -65504.f)
-            {
-                grid.cells[i] = 255;
-                continue;
-            }
-            uint32_t level = 0;
-            while (level < grid.count && std::abs(grid.heights[level]-cell.height)>0.08f) ++level;
-            if (level >= 16) continue;
-            if (level == grid.count) grid.heights[grid.count++] = cell.height;
-            grid.cells[i] = static_cast<uint8_t>(level+1);
-        }
-    }
-
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
@@ -259,7 +211,7 @@ namespace
         uint64_t geometrySerial = 0;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
-        RayTracingSceneProtocol::WaterGrid water{};
+        RayTracingSceneProtocol::WaterGrid water{}, nearWater{};
     };
 
     // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
@@ -5807,7 +5759,16 @@ namespace
                 stats.triangles += grassMesh->indices.size() / 3;
             }
         }
-        if (independentView) CollectWater(centre,snapshot->water,now);
+        if (independentView)
+        {
+            static RenderScene::WaterSampler farWater, nearWater;
+            auto sample = [&](float x, float y, float& z)
+            {
+                return Natives::GetWaterHeightNoWaves(x,y,centre[2]+10.f,&z);
+            };
+            farWater.Update(centre,snapshot->water,now,4.f,64,sample);
+            nearWater.Update(centre,snapshot->nearWater,now,1.f,64,sample);
+        }
         // Keep only moving parts in the dynamic prefix. Consecutive materials
         // of a rigid submodel share one pose and reuse their existing BLAS.
         int32_t lastHandle = -1;
@@ -6912,8 +6873,8 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
-        if (snapshot) shared.WaterMap = snapshot->water;
-        else shared.WaterMap = {};
+        shared.WaterMap = snapshot ? snapshot->water : RenderScene::WaterGrid{};
+        shared.NearWaterMap = snapshot ? snapshot->nearWater : RenderScene::WaterGrid{};
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;

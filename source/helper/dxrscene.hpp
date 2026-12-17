@@ -2,6 +2,7 @@
 
 #include <d3d12.h>
 #include "dxr_Skin.h"
+#include "dxr_ReduceTexture.h"
 #include "dxr_GatherInstances.h"
 #include "dxr_Faces.h"
 #include <wrl/client.h>
@@ -190,7 +191,6 @@ namespace DxrScene
         ID3D12Resource* PaneTop() const { return subsetCounts[0] ? subsets[0].Get() : Top(); }
         ID3D12Resource* EmitterTop() const { return subsetCounts[1] ? subsets[1].Get() : Top(); }
         ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
-        uint32_t StaticRevision() const { return staticRevision; }
         uint32_t SurfaceNormalWords() const { return normalWords; }
         ID3D12Resource* SurfaceUvs() const { return normalBuffer.Get(); }
         uint32_t SurfaceUvWords() const { return normalWords; }
@@ -292,22 +292,54 @@ namespace DxrScene
             return true;
         }
 
-        // Quantized moving casters invalidate nearby reconstructed lighting, including
-        // their previous cells when they leave. The grid moves in whole world cells.
         const std::vector<Protocol::Instance>& MovingInstances() const { return lastTransforms; }
 
+        void StaticKeys(const float* origin, uint32_t (&keys)[256]) const
+        {
+            if (!gridCached || std::memcmp(gridXY,origin,sizeof(gridXY)))
+            {
+                std::memcpy(gridXY,origin,sizeof(gridXY));
+                std::fill_n(geometryCells,256,0u);
+                for (const auto& box : footprints)
+                {
+                    int lo[2], hi[2];
+                    for (int a=0; a<2; ++a)
+                    {
+                        lo[a] = int(std::clamp(std::floor((box.lo[a]-origin[a]-12.f)/24.f),0.f,16.f));
+                        hi[a] = int(std::clamp(std::floor((box.hi[a]-origin[a]+12.f)/24.f),-1.f,15.f));
+                    }
+                    for (int y=lo[1];y<=hi[1];++y)
+                        for (int x=lo[0];x<=hi[0];++x)
+                            geometryCells[y*16+x] += box.key;
+                }
+                gridCached = true;
+            }
+            std::memcpy(keys,geometryCells,sizeof(keys));
+        }
+
+        // Quantize world transforms independently of the camera grid. Addition
+        // keeps the cell key stable when the adapter only reorders instances.
         void HashCasters(const float* origin, uint32_t (&keys)[256]) const
         {
             for (const auto& inst : lastTransforms)
             {
-                if (!(inst.Flags & (Protocol::InstanceFlags::Ped | Protocol::InstanceFlags::Vehicle))) continue;
                 const float x = inst.Transform[0][3], y = inst.Transform[1][3];
                 const float u = (x - origin[0]) / 24.f, v = (y - origin[1]) / 24.f;
                 if (!(u > -1 && v > -1 && u < 17 && v < 17)) continue;
-                const auto hash = inst.Owner ^ (uint32_t(int(u * 96)) * 73856093u) ^ (uint32_t(int(v * 96)) * 19349663u);
+                auto quantized = [](float v)
+                {
+                    return std::bit_cast<uint32_t>(std::floor(v));
+                };
+                uint32_t hash = inst.Owner ^ uint32_t(inst.Id) ^ uint32_t(inst.Id>>32u);
+                for (const auto& row : inst.Transform)
+                {
+                    hash = (hash ^ quantized(row[3]*4.f))*16777619u;
+                    for (int k=0;k<3;++k) hash = (hash ^ quantized(row[k]*8.f+0.5f))*16777619u;
+                }
+                hash ^= hash>>16u;
                 for (int j = std::max(0, int(std::floor(v - 0.5f))); j <= std::min(15, int(v + 0.5f)); ++j)
                     for (int i = std::max(0, int(std::floor(u - 0.5f))); i <= std::min(15, int(u + 0.5f)); ++i)
-                        keys[j * 16 + i] = keys[j * 16 + i] * 16777619u + hash;
+                        keys[j * 16 + i] += hash;
             }
         }
 
@@ -402,6 +434,7 @@ namespace DxrScene
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
         void ConfirmReducedRaster() const { shared->RasterSerial = shared->FrameSerial; }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
+        const Protocol::WaterGrid& NearWaterMap() const { return shared->NearWaterMap; }
         const Protocol::WaterGrid& WaterMap() const { return shared->WaterMap; }
         const Protocol::FrameData* Frame() const
         {
@@ -419,7 +452,11 @@ namespace DxrScene
         };
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         mutable VisibilityGrid staticGrid{};
-        uint32_t staticRevision = 0;
+        struct Footprint { float lo[2], hi[2]; uint32_t key; };
+        std::vector<Footprint> footprints;
+        mutable bool gridCached = false;
+        mutable float gridXY[2]{};
+        mutable uint32_t geometryCells[256]{};
         mutable bool staticGridValid = false;
         mutable unsigned visibilityHits = 0, visibilityBuilds = 0;
         struct GlassBounds
@@ -1004,6 +1041,7 @@ namespace DxrScene
         uint64_t metaBytes = 0, metaCopies = 0, instanceBytes = 0;
         uint32_t previousDynamicCount = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
+        std::vector<uint64_t> previousMeshes;
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
         uint64_t gpuHz = 0, blasTicks = 0, tlasTicks = 0, waitTicks = 0;
@@ -1306,6 +1344,94 @@ namespace DxrScene
             atlasUploaded = true;
         }
 
+        // Each descriptor page lives until BeginPacket waits on the matching
+        // allocator fence. A dispatch exposes only the preceding mip as an SRV.
+        static constexpr UINT MipPageSize = 4096;
+        std::vector<ComPtr<ID3D12DescriptorHeap>> mipPages[3];
+        ComPtr<ID3D12RootSignature> mipRoot;
+        ComPtr<ID3D12PipelineState> mipPipeline;
+        bool mipFailed = false;
+        bool PrepareMips(UINT cursor, UINT levels)
+        {
+            if (levels < 2 || mipFailed) return false;
+            if (!mipPipeline)
+            {
+                D3D12_DESCRIPTOR_RANGE ranges[2]{};
+                ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                ranges[0].NumDescriptors = ranges[1].NumDescriptors = 1;
+                ranges[1].OffsetInDescriptorsFromTableStart = 1;
+                D3D12_ROOT_PARAMETER params[2]{};
+                params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[0].DescriptorTable = {2,ranges};
+                params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                params[1].Constants.Num32BitValues = 1;
+                D3D12_ROOT_SIGNATURE_DESC layout{};
+                layout.NumParameters = 2;
+                layout.pParameters = params;
+                ComPtr<ID3DBlob> blob;
+                mipFailed = true;
+                if (FAILED(D3D12SerializeRootSignature(&layout,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
+                    FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&mipRoot))))
+                    return false;
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+                pso.pRootSignature = mipRoot.Get();
+                pso.CS = {DxrReduceTextureShader,sizeof(DxrReduceTextureShader)};
+                if (FAILED(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(&mipPipeline)))) return false;
+                mipFailed = false;
+            }
+            auto& pages = mipPages[packetIndex];
+            while (pages.size()*MipPageSize < cursor+2*(levels-1))
+            {
+                D3D12_DESCRIPTOR_HEAP_DESC desc{};
+                desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                desc.NumDescriptors = MipPageSize;
+                desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                ComPtr<ID3D12DescriptorHeap> heap;
+                if (FAILED(device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap)))) return false;
+                pages.push_back(std::move(heap));
+            }
+            return true;
+        }
+
+        void GenerateMips(ID3D12Resource* tex, const D3D12_RESOURCE_DESC& desc, UINT flags, UINT& cursor)
+        {
+            const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            list->SetComputeRootSignature(mipRoot.Get());
+            list->SetPipelineState(mipPipeline.Get());
+            list->SetComputeRoot32BitConstant(1,flags & Protocol::TextureFlags::Srgb,0);
+            for (UINT level=1;level<desc.MipLevels;++level,cursor+=2)
+            {
+                auto* heap = mipPages[packetIndex][cursor/MipPageSize].Get();
+                if (level == 1 || cursor%MipPageSize == 0) list->SetDescriptorHeaps(1,&heap);
+                auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+                auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+                cpu.ptr += (cursor%MipPageSize)*stride;
+                gpu.ptr += (cursor%MipPageSize)*stride;
+                D3D12_SHADER_RESOURCE_VIEW_DESC src{};
+                src.Format = desc.Format;
+                src.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                src.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                src.Texture2D.MostDetailedMip = level-1;
+                src.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(tex,&src,cpu);
+                cpu.ptr += stride;
+                D3D12_UNORDERED_ACCESS_VIEW_DESC dst{};
+                dst.Format = desc.Format;
+                dst.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                dst.Texture2D.MipSlice = level;
+                device->CreateUnorderedAccessView(tex,nullptr,&dst,cpu);
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition = {tex,level,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                list->ResourceBarrier(1,&b);
+                list->SetComputeRootDescriptorTable(0,gpu);
+                list->Dispatch((std::max(1u,UINT(desc.Width)>>level)+7)/8,(std::max(1u,desc.Height>>level)+7)/8,1);
+                std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
+                list->ResourceBarrier(1,&b);
+            }
+        }
+
         void UploadTextures()
         {
             if (shared->TextureBytes == 0 || shared->TextureBytes > Protocol::TextureCapacity)
@@ -1314,6 +1440,7 @@ namespace DxrScene
             EnsureTextureUploadInfra();
             const uint32_t ringSlot = packetIndex % 3u;
             uint64_t ringCursor = 0;
+            UINT mipCursor = 0;
             // Upload directly on the scene Direct command list (using the persistent 64 MiB upload ring)
             // to avoid cross-queue SDMA/COPY-queue hangs on Windows AMD RDNA3 drivers.
             const bool useCopyQueue = false;
@@ -1562,7 +1689,13 @@ namespace DxrScene
                     texDesc.Width = record.Width;
                     texDesc.Height = record.Height;
                     texDesc.DepthOrArraySize = 1;
+                    const UINT levels = std::bit_width(std::max(record.Width,record.Height));
                     texDesc.MipLevels = 1;
+                    if (PrepareMips(mipCursor,levels))
+                    {
+                        texDesc.MipLevels = UINT16(levels);
+                        texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    }
                     texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
                     texDesc.SampleDesc.Count = 1;
                     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -1571,7 +1704,13 @@ namespace DxrScene
                     uint32_t newSlab = UINT32_MAX;
                     uint64_t newOffset = 0, newSize = 0;
                     bool texAliased = false;
-                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize, texAliased))
+                    if (!CreateBindlessTexture(texDesc,tex,newSlab,newOffset,newSize,texAliased) && texDesc.MipLevels > 1)
+                    {
+                        texDesc.MipLevels = 1;
+                        texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        CreateBindlessTexture(texDesc,tex,newSlab,newOffset,newSize,texAliased);
+                    }
+                    if (tex)
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
                         UINT numRows = 0;
@@ -1590,7 +1729,7 @@ namespace DxrScene
                                 std::memcpy(dstMip + size_t(r) * footprint.Footprint.RowPitch, pixels + size_t(r) * srcPitch, srcPitch);
                             if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
 
-                            const bool useAsyncForThis = useCopyQueue && !texAliased;
+                            const bool useAsyncForThis = useCopyQueue && !texAliased && texDesc.MipLevels == 1;
                             if (texAliased)
                             {
                                 D3D12_RESOURCE_BARRIER ab{};
@@ -1609,6 +1748,7 @@ namespace DxrScene
                             if (useAsyncForThis) ++asyncCopyCount;
                             Transition(tex.Get(), useAsyncForThis ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            if (texDesc.MipLevels > 1) GenerateMips(tex.Get(),texDesc,record.Flags,mipCursor);
                             if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
                             RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
@@ -1621,8 +1761,11 @@ namespace DxrScene
 
                             if (!textureSizes[index]) ++residentTextures;
                             residentTextureBytes -= textureSizes[index];
-                            residentTextureBytes += pixelBytes;
-                            textureSizes[index] = pixelBytes;
+                            uint32_t bytes = pixelBytes;
+                            for (UINT m=1;m<texDesc.MipLevels;++m)
+                                bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
+                            residentTextureBytes += bytes;
+                            textureSizes[index] = bytes;
 
                             uint32_t opacity[4]{};
                             for (unsigned y=0;y<8;++y)
@@ -2415,6 +2558,7 @@ namespace DxrScene
             blockRevision.fill(0);
             subsetRevision = uploadedSubsetRevision = 0;
             previousDescs.clear();
+            previousMeshes.clear();
             slotOrder.clear();
             slotKeys.clear();
             staticPacket.clear();
@@ -2466,6 +2610,8 @@ namespace DxrScene
             buildTick = refits = 0;
             pressure = false;
             lastTransforms.clear();
+            footprints.clear();
+            gridCached = false;
             residentMeta.clear();
         }
 
@@ -2810,6 +2956,7 @@ namespace DxrScene
                 movingGlass = false;
                 fullRevision = revision;
                 previousDescs.resize(shared->InstanceCount);
+                previousMeshes.resize(shared->InstanceCount);
             }
             uint32_t changed = 0, changedMasks = 0;
             for (const auto* bottom : updatedBottoms) changedMasks |= bottom->instanceMasks;
@@ -2847,7 +2994,12 @@ namespace DxrScene
             uint32_t placed = 0;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
-            if (!reuseStatic) staticStorefronts = staticEmissives = 0;
+            if (!reuseStatic)
+            {
+                staticStorefronts = staticEmissives = 0;
+                footprints.clear();
+                gridCached = false;
+            }
             else movingGlass = false;
             if (sceneEpoch & Protocol::RasterEpoch) rasterIds.resize(total);
             else rasterIds.clear();
@@ -2870,6 +3022,24 @@ namespace DxrScene
                 {
                     staticStorefronts += storefront;
                     staticEmissives += emissive;
+                    // Hash scene content independently of placement order and BLAS addresses.
+                    auto& box = footprints.emplace_back();
+                    box.key = 2166136261u;
+                    for (auto word : std::bit_cast<std::array<uint32_t,sizeof(instance)/4>>(instance))
+                        box.key = (box.key ^ word)*16777619u;
+                    if (instance.DiffuseTextureSlot && instance.DiffuseTextureSlot <= coverage.size())
+                        box.key ^= coverage[instance.DiffuseTextureSlot-1].version * 0x85ebca6bu;
+                    for (int a=0; a<2; ++a)
+                    {
+                        const auto& m = desc.Transform[a];
+                        box.lo[a] = box.hi[a] = m[3];
+                        for (int k=0; k<3; ++k)
+                        {
+                            float u = m[k]*found->second.bounds[0][k], v = m[k]*found->second.bounds[1][k];
+                            box.lo[a] += std::min(u,v);
+                            box.hi[a] += std::max(u,v);
+                        }
+                    }
                 }
                 desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
                     (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
@@ -2916,7 +3086,10 @@ namespace DxrScene
 #endif
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
-                const bool different = !comparable || std::memcmp(&previousDescs[placed], &desc, sizeof(desc));
+                // A released allocation may have been reused at the same GPU address.
+                const bool replaced = comparable && previousMeshes[placed] != instance.Id;
+                const bool different = !comparable || replaced || std::memcmp(&previousDescs[placed], &desc, sizeof(desc));
+                previousMeshes[placed] = instance.Id;
                 if (comparable && different)
                 {
                     ++changed;
@@ -2934,7 +3107,7 @@ namespace DxrScene
                         distance = std::max(distance, std::abs(previousDescs[placed].Transform[axis][3] - desc.Transform[axis][3]));
                     travel = std::max(travel,distance);
                     motionSum += std::min(distance,16.f);
-                    replacements += distance > 8.f ||
+                    replacements += replaced || distance > 8.f ||
                         previousDescs[placed].AccelerationStructure != desc.AccelerationStructure;
                 }
                 if (!comparable) subsetBlocks[placed/64].Adjust(desc.InstanceMask,1);
@@ -3129,11 +3302,11 @@ namespace DxrScene
                 ((shared->Frame.Fx.Paint.DisabledQuality & 1024u) ? FullWorld : 0u) |
                 ((shared->Frame.Fx.Paint.DisabledQuality & 524288u) ? 0u : StableTop);
             const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
-                newBottoms || compacted || evicted || !updatedBottoms.empty() || nextMode != subsetMode;
-            membershipChanged |= compacted || evicted || count != placedInstances || nextMode != subsetMode ||
+                !updatedBottoms.empty() || nextMode != subsetMode;
+            membershipChanged |= count != placedInstances || nextMode != subsetMode ||
                 (nextMode & Protocol::PerfDisable::ReuseSubsets) != 0;
             if (membershipChanged) ++subsetRevision;
-            if (membershipChanged || newBottoms || compacted || evicted) changedMasks = 15u;
+            if (membershipChanged) changedMasks = 15u;
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
@@ -3257,9 +3430,9 @@ namespace DxrScene
                 build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-                // Fixed-slot TLAS pool keeps NumDescs stable with null-BLAS padding so
-                // streaming count deltas stay on PERFORM_UPDATE instead of size rebuilds.
-                const bool canUpdate = !compacted && !evicted && (stableTop ? sameLayout && !churn :
+                // Removed, unreferenced BLAS do not change the descriptor layout.
+                // Keep the original descriptor count for PERFORM_UPDATE.
+                const bool canUpdate = !compacted && (stableTop ? sameLayout && !churn :
                     motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize);
                 if (canUpdate && drift < 32.0f && refits < 120)
                 {
@@ -3312,7 +3485,6 @@ namespace DxrScene
             placedEmissive = emissives;
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
-            if (geometryChanged || evicted || compacted || newBottoms) ++staticRevision;
             return newBottoms;
         }
     };

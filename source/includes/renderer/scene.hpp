@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 43;
+    constexpr uint32_t Version = 44;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -560,7 +560,7 @@ namespace RenderScene
         uint32_t Resident;      // 1 if the BLAS is ready, otherwise 0
     };
 
-    // 4 m cells. Zero means unknown, 255 dry, 1..16 index the height table.
+    // Origins are in grid cells. Zero means unknown, 255 dry, 1..16 index the height table.
     struct WaterGrid
     {
         int32_t x, y;
@@ -607,7 +607,8 @@ namespace RenderScene
         uint32_t FarHorizonPad;
         FarVertex FarVertices[MaxFarVertices];
         uint32_t FarIndices[MaxFarIndices];
-        WaterGrid WaterMap;
+        WaterGrid WaterMap;     // 4 m cells
+        WaterGrid NearWaterMap; // optional 1 m cells, unknown falls back to WaterMap
     };
     static_assert(sizeof(FarVertex) == 20);
     static_assert(std::is_standard_layout_v<Packet> && std::is_trivially_copyable_v<Packet>);

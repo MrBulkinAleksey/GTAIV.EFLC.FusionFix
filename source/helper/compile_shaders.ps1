@@ -17,6 +17,7 @@ $buildDir = (Resolve-Path "..\build").Path
 $newestSrc = (Get-ChildItem -Path $helperDir -Include *.hlsl,*.hlsli,compile_shaders.ps1 -Recurse | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
 
 $shaders = @(
+    @("cs_6_5", "ReduceTexture",       "-O3",                          "DxrReduceTextureShader",      "dxr_ReduceTexture.h",       "dxrmips.hlsl"),
     @("cs_6_5", "Skin",                "-O3",                          "DxrSkinShader",               "dxr_Skin.h",                "dxrskin.hlsl"),
     @("cs_6_5", "Faces",               "-O3",                          "DxrFacesShader",              "dxr_Faces.h",               "dxrskin.hlsl"),
     @("cs_6_5", "GatherInstances",     "-O3",                          "DxrGatherInstancesShader",    "dxr_GatherInstances.h",     "dxrskin.hlsl"),
@@ -60,6 +61,7 @@ $shaders = @(
     @("cs_6_5", "TraceContinuation", "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_CONTINUATION=1", "DxrWaveSecondShader", "dxr_WaveSecond.h", "dxrreflections.hlsl"),
     @("cs_6_5", "TraceContinuation", "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_CONTINUATION=2", "DxrWaveThirdShader", "dxr_WaveThird.h", "dxrreflections.hlsl"),
     @("cs_6_5", "BinBillboards", "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_BIN_BILLBOARDS=1", "DxrBinBillboardsShader", "dxr_BinBillboards.h", "dxrreflections.hlsl"),
+    @("cs_6_5", "AccumulateRaster",     "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrAccumulateRasterShader",    "dxr_AccumulateRaster.h",     "dxrreflections.hlsl"),
     @("cs_6_5", "CompositeRaster",     "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrCompositeRasterShader",    "dxr_CompositeRaster.h",     "dxrreflections.hlsl"),
     @("cs_6_5", "FilterRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrFilterRasterShader",       "dxr_FilterRaster.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "FilterRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_FILTER_WIDE=1",  "DxrFilterRasterWideShader",  "dxr_FilterRasterWide.h",  "dxrreflections.hlsl"),
