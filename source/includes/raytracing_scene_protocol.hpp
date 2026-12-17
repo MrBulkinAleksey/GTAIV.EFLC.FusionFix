@@ -9,6 +9,63 @@ namespace RayTracingSceneProtocol
     using namespace RenderScene;
     using Shared = RenderScene::Packet;
 
+    // These are properties of the source shaders, kept with the adapter
+    // so old recordings can be translated without the game or its runtime.
+    inline void SetMaterialInputs(FrameData& frame, uint32_t signalRows)
+    {
+        auto& m = frame.Materials;
+        // Deferred world normals store three refinement fields in alpha.
+        m.FractionScale[0] = 0.998046875f;
+        m.FractionScale[1] = 7.984375f;
+        m.FractionScale[2] = 63.875f;
+        m.Carry = 0.125f;
+        m.ChannelScale = 256.f;
+        m.Bias = -127.999992f;
+        // gta_ped_skin and gta_ped_skin_blendshape use AG when A+R <= 1.
+        m.Normals[0] = {{1.f,0.f,0.f,1.f},1.f,3u,0u,1u};
+        // The coverage target contains the host's additional grass draws.
+        m.CoverageFamily = InstanceFlags::Foliage;
+        m.CoverageRoughness = 0.62f;
+        m.CoverageSpecular = 0.025f;
+        m.CutoutDefault = 0.45f;
+        m.StrandMinified = 0.24f;
+        m.CutoutJitter = 0.28f;
+        m.CutoutReference[0] = 0.51f;
+        m.CutoutReference[1] = 0.32f;
+        m.CutoutReference[2] = 0.43f;
+        m.CutoutReference[3] = 0.60f;
+        // BM_traff_colors has three rows. PS 11B uses a solid disc on
+        // reflective housings. Other fixtures sample the original atlas.
+        constexpr float tint[3][3] = {{1.f,0.f,0.f},{1.f,0.5f,0.05f/12.f},{0.015f,1.f,0.015f}};
+        frame.EmissionBandCount = 4;
+        for (uint32_t group=0; group<4; ++group)
+        {
+            const uint32_t row = (signalRows >> (2u*group)) & 3u;
+            auto& band = m.Bands[group];
+            band = {};
+            band.Revision = row;
+            if (row >= 3) continue;
+            band.Axis[1] = 1.f;
+            band.Lower = row == 0 ? -65536.f : float(row)/3.f;
+            band.Upper = row == 2 ? 65536.f : float(row+1)/3.f;
+            for (unsigned c=0; c<3; ++c) band.SolidColour[c] = tint[row][c];
+        }
+    }
+
+    inline void SetFillProperties(Light& light)
+    {
+        constexpr auto vehicleFill = LightFlags::Vehicle | LightFlags::Fill;
+        if ((light.Flags & vehicleFill) == vehicleFill)
+            light.Flags |= LightFlags::WrappedFill | LightFlags::OccludeFill;
+    }
+
+    inline void SetTintProperties(Instance& instance)
+    {
+        constexpr auto paint = InstanceFlags::Vehicle | InstanceFlags::CarPaint;
+        if ((instance.Flags & paint) == paint && !(instance.Surface & SurfaceFlags::LodTransition))
+            instance.Surface |= SurfaceFlags::TintNeutral;
+    }
+
     inline void MappingName(wchar_t (&name)[96], uint32_t process)
     {
         std::swprintf(name, 96, L"Local\\GTAIV.EFLC.FusionFix.DXR.%u.%u", process, Version);

@@ -408,7 +408,7 @@ namespace SceneReplay
         }
     };
 
-    int Run(int argc, wchar_t** argv)
+    int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade)
     {
         Require(argc>=4 && argc<=9,"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
@@ -442,7 +442,7 @@ namespace SceneReplay
             Log("Imported scene written: %u instances",packet->InstanceCount);
             return 0;
         }
-        RS::Archive::Reader reader(input.get());
+        RS::Archive::Reader reader(input.get(),upgrade);
         if (std::wstring_view(argv[1])==L"--scene-info")
         {
             Inspect(reader,*packet,output);
@@ -543,7 +543,7 @@ namespace SceneReplay
         return 0;
     }
 
-    int Command(int argc, wchar_t** argv)
+    int Command(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade = nullptr)
     {
         int result = 1;
         try
@@ -554,7 +554,7 @@ namespace SceneReplay
                 path += L".log";
                 gLog = _wfopen(path.c_str(),L"wbx");
             }
-            result = Run(argc,argv);
+            result = Run(argc,argv,upgrade);
         }
         catch (const std::exception& e)
         {

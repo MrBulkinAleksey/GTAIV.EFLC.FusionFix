@@ -3159,11 +3159,11 @@ namespace DxrScene
                     }
                 }
                 const auto tris = static_cast<uint32_t>(bottom.normals.size());
-                // The static tail survives motion packets. Exclude traffic lenses and moving lights.
-                const auto signalGroup = instance.MaterialSlots & (65535u & ~Protocol::SignalDisc);
+                // The static tail survives motion packets. Exclude banded emitters and moving lights.
+                const auto band = instance.MaterialSlots & Protocol::EmissionBandMask;
                 if (!motion && i >= shared->DynamicCount && !bottom.dynamic && emissive && texSlot && !storefront &&
                     !(instance.Flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) &&
-                    !(emissiveOnly && signalGroup >= 1 && signalGroup <= 4))
+                    !(emissiveOnly && band && band <= Protocol::MaxEmissionBands))
                 {
                     SignBounds box{};
                     std::memcpy(&box.strength, &instance.Reserved, sizeof(float));

@@ -15,7 +15,7 @@ namespace RenderScene::Archive
     struct Header
     {
         uint32_t magic = 0x43534646u; // FFSC
-        uint32_t format = 4, protocol = Version, frameBytes = sizeof(FrameData);
+        uint32_t format = 5, protocol = Version, frameBytes = sizeof(FrameData);
         uint32_t instanceBytes = sizeof(Instance), count = 0;
     };
     struct Record
@@ -204,12 +204,18 @@ namespace RenderScene::Archive
         }
     }
 
+    // The host translates producer-specific fields in old frame prefixes.
+    // Only the leading instances in the new record need conversion.
+    using LegacyUpgrade = void (*)(Packet&, uint32_t updatedInstances);
+
     class Reader
     {
         std::FILE* file;
         uint32_t next = 0, count = 0;
         bool hasExtras = false, hasWater = false, hasDetail = false;
         uint32_t protocol = 0;
+        size_t frameBytes = 0;
+        LegacyUpgrade upgrade;
         uint64_t bytes = sizeof(Header);
         std::vector<uint8_t> data;
         void Read(void* dst, size_t length)
@@ -217,7 +223,7 @@ namespace RenderScene::Archive
             Require(std::fread(dst,1,length,file) == length,"truncated scene archive");
         }
     public:
-        explicit Reader(std::FILE* input) : file(input)
+        explicit Reader(std::FILE* input, LegacyUpgrade legacy = nullptr) : file(input), upgrade(legacy)
         {
             Header h, expected;
             Require(file != nullptr,"cannot open scene archive");
@@ -225,9 +231,13 @@ namespace RenderScene::Archive
             Require(h.magic == expected.magic &&
                 (((h.format == 1 || h.format == 2) && h.protocol == 42) ||
                  (h.format == 3 && h.protocol == 43) ||
-                 (h.format == expected.format && (h.protocol == 44 || h.protocol == Version))) &&
-                h.frameBytes == sizeof(FrameData) && h.instanceBytes == sizeof(Instance) &&
+                 (h.format == 4 && (h.protocol == 44 || h.protocol == 45)) ||
+                 (h.format == expected.format && h.protocol == Version)) &&
+                h.frameBytes == (h.format < 5 ? offsetof(FrameData, Materials) : sizeof(FrameData)) &&
+                h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
+            Require(h.format == expected.format || upgrade, "legacy scene archive requires an adapter");
+            frameBytes = h.frameBytes;
             count = h.count;
             protocol = h.protocol;
             hasExtras = h.format >= 2;
@@ -244,7 +254,8 @@ namespace RenderScene::Archive
                 "scene stream does not start with a full packet");
             FrameExtras extra{};
             if (hasExtras) Read(&extra,sizeof(extra));
-            const auto length = Size(r,hasExtras ? &extra : nullptr) + (hasWater + hasDetail)*sizeof(WaterGrid);
+            const auto length = Size(r,hasExtras ? &extra : nullptr) - (sizeof(FrameData)-frameBytes)
+                + (hasWater + hasDetail)*sizeof(WaterGrid);
             const size_t prefix = sizeof(r) + (hasExtras ? sizeof(extra) : 0);
             bytes += length;
             Require(bytes <= MaxBytes,"oversized scene archive");
@@ -264,7 +275,8 @@ namespace RenderScene::Archive
             p.Signature = Magic;
             p.FrameSerial = ++next;
             p.RasterDisabled = r.disabled;
-            take(&p.Frame,sizeof(p.Frame));
+            if (frameBytes < sizeof(FrameData)) p.Frame.Materials = {};
+            take(&p.Frame,frameBytes);
             if (hasWater)
             {
                 take(&p.WaterMap,sizeof(p.WaterMap));
@@ -308,6 +320,9 @@ namespace RenderScene::Archive
                     Require(p.FarIndices[i] < extra.vertices,"invalid far horizon index");
             }
             Validate(p);
+            if (frameBytes < sizeof(FrameData))
+                upgrade(p,r.motionOnly ? r.moving : r.instances);
+            Require(p.Frame.EmissionBandCount <= MaxEmissionBands,"invalid emission band count");
             return r;
         }
     };

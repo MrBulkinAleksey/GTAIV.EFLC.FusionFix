@@ -289,10 +289,10 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
                 hit.worldNormal = UnpackOctNormal(data.ba*2.0-1.0);
                 hit.frontFace = dot(hit.worldNormal,ray.Direction)<0.0;
                 hit.dynamic = true;
-                hit.foliage = true;
-                hit.family = 1024u;
-                hit.roughness = 0.62;
-                hit.specular = 0.025;
+                hit.family = coverageFamily & (1024u | 16384u | 32768u | 65536u);
+                hit.foliage = (hit.family & (1024u | 65536u)) != 0u;
+                hit.roughness = coverageRoughness > 0.0 ? coverageRoughness : 0.5;
+                hit.specular = coverageSpecular > 0.0 ? coverageSpecular : 0.04;
                 face = 0u;
                 solid = true;
                 layerHit = true;
@@ -448,7 +448,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     }
     rasterDepth[p] = deviceDepth;
     rasterMotion[p] = velocity;
-    // RAGE may still have the nearer surface while mesh streaming catches up.
+    // The host may still have the nearer surface while mesh streaming catches up.
     if (repair)
     {
         s.material.y |= 1u<<31;
@@ -1311,8 +1311,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
         float3 dir = delta*rsqrt(d2);
         if (l.flags & LightFlagFill)
         {
-            float fill = PointFillAttenuation(falloff,dot(n,dir));
-            if (fill > 0.0 && !OccludedFill(l,at,n,false)) irradiance += l.color*fill;
+            irradiance += l.color * VisibleFill(l,falloff,dot(n,dir),at,n,false);
             continue;
         }
         float3 value = l.color*DirectAttenuation(l,n,dir,RangeAttenuation(l,falloff));

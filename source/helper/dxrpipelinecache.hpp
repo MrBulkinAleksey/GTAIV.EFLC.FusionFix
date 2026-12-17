@@ -80,7 +80,7 @@ namespace DxrReflections
             return seed;
         }
 
-        void Open(ID3D12Device5* device, uint64_t adapter, Logger logger) noexcept
+        void Open(ID3D12Device5* device, uint64_t adapter, Logger logger, const wchar_t* cacheFolder) noexcept
         {
             log = logger;
             D3D12_FEATURE_DATA_SHADER_CACHE support{};
@@ -99,7 +99,7 @@ namespace DxrReflections
                     return;
                 }
                 std::swprintf(name, 64, L"dxr-%016llx.bin", adapter);
-                path = std::filesystem::path(folder) / L"FusionFix" / name;
+                path = std::filesystem::path(folder) / cacheFolder / name;
                 std::filesystem::create_directories(path.parent_path());
                 if (Read())
                 {

@@ -11,6 +11,7 @@
 #include <future>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include "dxrpipelinecache.hpp"
@@ -35,6 +36,7 @@ namespace DxrReflections
         std::condition_variable wake;
         bool stopping = false;
         PipelineCache cache;
+        std::wstring cacheFolder = L"RenderScene";
         std::thread worker;
 
         void Run()
@@ -63,6 +65,11 @@ namespace DxrReflections
         }
 
     public:
+        void SetCacheFolder(const wchar_t* folder)
+        {
+            if (!worker.joinable() && folder && *folder) cacheFolder = folder;
+        }
+
         ~PipelineCompiler()
         {
             {
@@ -96,7 +103,7 @@ namespace DxrReflections
                 if (!worker.joinable())
                     worker = std::thread([this, dev, adapter, log]
                     {
-                        cache.Open(dev.Get(), adapter, log);
+                        cache.Open(dev.Get(), adapter, log, cacheFolder.c_str());
                         Run();
                     });
                 Job job([this, dev, rootHash,

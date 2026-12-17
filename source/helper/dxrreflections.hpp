@@ -117,7 +117,7 @@ namespace DxrReflections
         uint32_t cellKeys[256];
         uint32_t waterFlags, waterHistory;
         float waterIntensity;
-        uint32_t signalRows;
+        uint32_t emissionBandCount;
         uint32_t lampIndices[64];
         uint32_t lampMasks[256][2]; // two 32-bit masks per 24 m cell
         float waterTime;
@@ -254,8 +254,9 @@ namespace DxrReflections
     class Pass
     {
     public:
-        void SetAdapter(UINT vendor, UINT id, bool radv)
+        void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder)
         {
+            compiler.SetCacheFolder(cacheFolder);
             adapterKey = (uint64_t(vendor) << 32) | id;
             directTrace = radv;
         }
@@ -749,7 +750,7 @@ namespace DxrReflections
                             (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache))
                             cb.flags |= F::Probes;
                         // Independent DX12 camera always renders volumetric fog whenever
-                        // the scene supplies non-zero fog density (no RAGE fog fallback).
+                        // the scene supplies non-zero fog density (no host fog fallback).
                         if (rasterView && (frame->FogDensity > 0.f || frame->FogLightDensity > 0.f))
                             cb.flags |= F::Fog;
                     }
@@ -962,7 +963,7 @@ namespace DxrReflections
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 cb.storefrontRange = Protocol::StorefrontRange;
                 cb.nightEmission = frame->NightEmission;
-                cb.signalRows = frame->SignalRows;
+                cb.emissionBandCount = (std::min)(frame->EmissionBandCount,Protocol::MaxEmissionBands);
                 cb.glassRoughness = frame->GlassRoughness;
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
@@ -1301,6 +1302,8 @@ namespace DxrReflections
                 if (simulateWaves)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + DetailsOffset, &ripples.details, sizeof(ripples.details));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SceneExtrasOffset, &extras, sizeof(extras));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + MaterialsOffset,
+                    &frame->Materials, sizeof(frame->Materials));
                 if (cameraRays)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + WaterOffset,
                         &scene.WaterMap(), sizeof(Protocol::WaterGrid));
@@ -2119,8 +2122,10 @@ namespace DxrReflections
         static constexpr UINT64 WaterOffset = SceneExtrasOffset + sizeof(SceneExtras);
         static constexpr UINT64 NearWaterOffset = WaterOffset + sizeof(Protocol::WaterGrid);
         static constexpr UINT64 GeometryOffset = NearWaterOffset + sizeof(Protocol::WaterGrid);
-        static_assert(GeometryOffset + 1024 - NeeOffset <= 65536);
-        static constexpr UINT64 EffectsOffset = (GeometryOffset + 1024 + 255) & ~UINT64(255);
+        static constexpr UINT64 MaterialsOffset = GeometryOffset + 1024;
+        static_assert(MaterialsOffset - NeeOffset == 38016);
+        static_assert(Protocol::MaxEmissionBands == 16 && Protocol::MaxNormalLayouts == 4);
+        static constexpr UINT64 EffectsOffset = (MaterialsOffset + sizeof(Protocol::MaterialInputs) + 255) & ~UINT64(255);
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);

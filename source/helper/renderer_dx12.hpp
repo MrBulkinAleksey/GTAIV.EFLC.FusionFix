@@ -53,7 +53,10 @@ namespace RenderScene::DX12
         bool independent = false;
 
     public:
-        void SetAdapter(UINT vendor, UINT id, bool radv) { pass.SetAdapter(vendor,id,radv); }
+        void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder = nullptr)
+        {
+            pass.SetAdapter(vendor,id,radv,cacheFolder);
+        }
         void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
         bool Ready() const { return Frame() && scene->HasTop(); }
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }

@@ -1955,7 +1955,7 @@ namespace
         }
         if (EffectNamed(shader,"gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
         if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
-            mesh.surface |= S::Skin | S::Opaque | S::PackedNormalX | S::GlossInAlpha |
+            mesh.surface |= S::Skin | S::Opaque | (1u << S::NormalLayoutShift) | S::GlossInAlpha |
                 (AtlasSpecChannel(shader) << S::ReflectanceShift);
         if (EffectNamed(shader,"gta_wire",true)) mesh.surface |= S::Dry;
         if (EffectNamed(shader,"gta_mirror",true))
@@ -4806,6 +4806,7 @@ namespace
                 }
         }
         ApplyLightRules(out,lights);
+        for (auto& light : lights) Protocol::SetFillProperties(light);
         out.LightCount = uint32_t((std::min)(lights.size(), size_t(Protocol::MaxLights)));
         static uint64_t nextLightLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLightLog)
@@ -6695,7 +6696,7 @@ namespace
         }
         out.Fx.Rain[3] = rain;
         lastTime = time;
-        out.SignalRows = HasSubmission(out.FrameIndex) ? renderedScene.signals : SignalRows();
+        Protocol::SetMaterialInputs(out,HasSubmission(out.FrameIndex) ? renderedScene.signals : SignalRows());
         if (tickers.frame == FrameHistory::Frame() && tickers.data.Count)
             out.Tickers = tickers.data;
         if (reflectedTickers.frame == FrameHistory::Frame() && reflectedTickers.data.Count)
@@ -7336,6 +7337,7 @@ namespace
                     constexpr uint32_t families[]={0,I::Metal,I::Masonry,I::Fabric,I::Plastic,I::Road};
                     out.Flags=(out.Flags & ~(I::Metal|I::Masonry|I::Fabric|I::Plastic|I::Road)) | families[family];
                 }
+                Protocol::SetTintProperties(out);
                 out.Tint = mesh.tint;
                 out.Layers = out.Damage = 0;
                 if ((out.Flags & Protocol::InstanceFlags::Ped) && diffuseSlot && mesh.damageTexture &&
@@ -7359,7 +7361,7 @@ namespace
                 if (mesh.window && diffuseSlot && index >= snapshot->instances.size())
                     link.windowSlots[mesh.id] = diffuseSlot;
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
-                if (mesh.signalDisc) out.MaterialSlots |= Protocol::SignalDisc;
+                if (mesh.signalDisc) out.MaterialSlots |= Protocol::SolidEmission;
                 out.MaterialSlots |= mesh.additiveBlend;
                 if (diffuseSlot && sign.texture)
                 {

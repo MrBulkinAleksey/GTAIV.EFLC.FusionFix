@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 45;
+    constexpr uint32_t Version = 46;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -197,7 +197,7 @@ namespace RenderScene
     }
 
     // Game-agnostic material and geometry trait aliases over InstanceFlags so
-    // non-GTA producers and core DX12 passes can speak in universal PBR terms.
+    // producers and core DX12 passes can speak in universal PBR terms.
     namespace MaterialTraits
     {
         constexpr uint32_t StaticArchitecture = InstanceFlags::Building;
@@ -225,7 +225,16 @@ namespace RenderScene
     static_assert(sizeof(EmissiveDraw) == 32);
 
     // Low bits of MaterialSlots on emissive geometry only. Keep the high word for UV animation.
-    constexpr uint32_t SignalDisc = 1u << 13; // PS 11B over a reflective fixture
+    constexpr uint32_t EmissionBandMask = 0x1fffu; // one-based on emissive-only geometry
+    constexpr uint32_t SolidEmission = 1u << 13; // use the band colour without a texture
+    constexpr uint32_t MaxEmissionBands = 16;
+    struct EmissionBand
+    {
+        float Axis[2], Lower, Upper; // lower <= dot(triangle UV centroid, axis) < upper
+        float SolidColour[3];        // linear RGB for SolidEmission
+        uint32_t Revision;           // low four bits invalidate reflected history
+    };
+    static_assert(sizeof(EmissionBand) == 32);
     constexpr uint32_t Additive = 1u << 15; // SRCALPHA / ONE
     constexpr uint32_t UnscaledAdditive = Additive | (1u << 14); // ONE / ONE
 
@@ -251,7 +260,8 @@ namespace RenderScene
         constexpr uint32_t FlakeFinish = 1u << 16;
         constexpr uint32_t ReflectanceShift = 17; // 0/1 R, 2 G, 3 B
         constexpr uint32_t GlossInAlpha = 1u << 19; // use ReflectanceShift for the intensity channel
-        constexpr uint32_t PackedNormalX = 1u << 20; // X in A when R+A <= 1, otherwise R
+        constexpr uint32_t NormalLayoutShift = 20; // bits 20..22, zero = RG
+        constexpr uint32_t TintNeutral = 1u << 23; // tint bright neutral texels with AlbedoRgb8
         constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 
@@ -261,7 +271,7 @@ namespace RenderScene
         float Transform[3][4];
         uint32_t Flags;
         uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
-        uint32_t MaterialSlots; // normal/specular slots, or traffic group (low) and 1-based emissive draw (high)
+        uint32_t MaterialSlots; // normal/specular slots, or emission band and flags (low) and draw index (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved; // emissive multiplier as float bits, or packed PBR override on non-emissive surfaces
@@ -278,6 +288,8 @@ namespace RenderScene
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
         constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
+        constexpr uint32_t OccludeFill = 1u << 10; // test visibility to a fill emitter
+        constexpr uint32_t WrappedFill = 1u << 11; // broad diffuse lobe
         constexpr uint32_t FixedSource = 1u << 9; // small phased light, deterministic direct visibility
         constexpr uint32_t DxrContact = 1u << 8; // native contact disabled for this light
         constexpr uint32_t OutdoorFill = 1u << 7; // drawn exterior point fill without a pane
@@ -358,7 +370,7 @@ namespace RenderScene
     };
     struct TickerData
     {
-        uint32_t Count, Columns, Dots, LensReplayMask; // shared scene colour includes vehicle lenses (1), traffic signals (2), sirens (4)
+        uint32_t Count, Columns, Dots, LensReplayMask; // screen colour contains controlled (1), banded (2), flashing (4) emitters
         TickerRun Runs[MaxTickerRuns];
         uint8_t Masks[MaxTickerColumns];
     };
@@ -506,6 +518,30 @@ namespace RenderScene
     };
     static_assert(sizeof(FogCloudTile) == 80);
 
+    // Optional data-driven texture layouts. Channel indices use RGBA = 0..3.
+    // Equal X indices give a fixed swizzle, e.g. AG for BC3 normal maps.
+    constexpr uint32_t MaxNormalLayouts = 4;
+    struct NormalLayout
+    {
+        float Mask[4], Threshold;
+        uint32_t XBelow, XAbove, Y; // below includes equality
+    };
+    struct MaterialInputs
+    {
+        EmissionBand Bands[MaxEmissionBands];
+        NormalLayout Normals[MaxNormalLayouts];
+        // Optional low bits in screen normal alpha. Zero means RGB UNORM.
+        float FractionScale[3], Carry;
+        float ChannelScale, Bias;
+        float CoverageRoughness, CoverageSpecular;
+        uint32_t CoverageFamily; // flags for the optional screen cutout layer
+        float CutoutDefault, StrandMinified, CutoutJitter;
+        float CutoutReference[4]; // foliage, strands, perforated surfaces, grass
+    };
+    static_assert(sizeof(NormalLayout) == 32 && sizeof(MaterialInputs) == 704);
+    static_assert(offsetof(MaterialInputs, Normals) == 512 && offsetof(MaterialInputs, FractionScale) == 640);
+    static_assert(offsetof(MaterialInputs, CoverageFamily) == 672 && offsetof(MaterialInputs, CutoutReference) == 688);
+
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
@@ -544,7 +580,7 @@ namespace RenderScene
         float ScreenGIIntensity;
         uint32_t Water;
         float WaterIntensity;
-        uint32_t SignalRows; // two bits per traffic group, refreshed even on motion-only frames
+        uint32_t EmissionBandCount; // refreshed even on motion-only frames
         uint32_t WaterTimeMs; // game clock for shoreline foam, formerly padding
         Light Lights[MaxLights];
         TickerData Tickers;
@@ -558,7 +594,9 @@ namespace RenderScene
         float DofStrength;     // 0..1 cinematic DoF strength
         float PostFxGrade[4];  // desaturation, contrast (0->1.0), bloomScale (0->0.14), fadeAlpha
         float PostFxScreen[4]; // colorTint RGB (0->1.0), vignetteStrength
+        MaterialInputs Materials;
     };
+    static_assert(offsetof(FrameData, Materials) + sizeof(MaterialInputs) == sizeof(FrameData));
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
     struct MeshResult

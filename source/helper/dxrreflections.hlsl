@@ -1,5 +1,4 @@
-// DXR 1.1 inline ray-traced reflections for GTA IV FusionFix (cs_6_5).
-// Ported from the FEAR DXR reflection pipeline and adapted to GTA IV's meter-scale HDR world:
+// DXR 1.1 inline ray-traced reflections in a metre-scale HDR world (cs_6_5).
 // - Full-grid rays for smooth receivers (with optional checkerboard on non-anchors), 2x2 anchors for rough receivers
 // - On-screen hits read the linear HDR scene with a 4-tap roughness prefilter and feed a persistent world-space
 //   radiance cache (0.25 m road cells, 0.5 m elsewhere, quantized normal, symmetric 6:6:6 packing)
@@ -91,6 +90,57 @@ cbuffer SceneEffects : register(b2)
     uint4 fogCloudShade[4];
 };
 
+struct EmissionBand
+{
+    float2 axis;
+    float lower, upper;
+    float3 solidColour;
+    uint revision;
+};
+struct NormalLayout
+{
+    float4 mask;
+    float threshold;
+    uint xBelow, xAbove, yChannel;
+};
+
+cbuffer NeeGuides : register(b1)
+{
+    uint4 neeCells[1024];
+    float4 rippleSources[32];
+    float4 ripplePower[8];
+    uint4 rippleCells[256];
+    uint4 sprayMotion[8];
+    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, spray
+    float4 lightNodes[256]; // min position / max power, max position / min inverse radius
+    uint4 lightOrder[64];
+    uint4 denseLightCells[2];
+    uint4 foamRows[72];
+    uint4 sprayTiles[64];
+    uint billboardCount;
+    float interiorFactor, dofFocus, dofStrength;
+    float4 postFxGrade;  // x: desaturation, y: contrast, z: bloomScale, w: fadeAlpha
+    float4 postFxScreen; // xyz: colorTint, w: vignetteStrength
+    int2 waterGridOrigin;
+    uint waterLevelCount, waterReserved;
+    float4 waterLevels[4];
+    uint4 waterCells[256];
+    int2 detailWaterOrigin;
+    uint detailLevelCount, detailReserved;
+    float4 detailLevels[4];
+    uint4 detailCells[256];
+    uint4 probeGeometry[64];
+    EmissionBand emissionBands[16];
+    NormalLayout normalLayouts[4];
+    float3 screenNormalFraction;
+    float screenNormalCarry;
+    float screenNormalScale, screenNormalBias;
+    float coverageRoughness, coverageSpecular;
+    uint coverageFamily;
+    float cutoutDefault, strandMinified, cutoutJitter;
+    float4 cutoutReference;
+};
+
 cbuffer Constants : register(b0)
 {
     row_major float4x4 clipToRelativeWorld;
@@ -130,7 +180,7 @@ cbuffer Constants : register(b0)
     uint4 cellKeys[64];
     uint waterFlags, waterHistory;
     float waterIntensity;
-    uint signalRows;
+    uint emissionBandCount;
     uint4 lampIndices[16];
     uint4 lampMasks[128];
     float waterTime;
@@ -184,6 +234,8 @@ static const uint LightFlagVehicle = 4u;
 static const float TransientEmission = -2.0;
 static const uint LightFlagEmergency = 16u;
 static const uint LightFlagFixedSource = 512u;
+static const uint LightFlagOccludeFill = 1024u;
+static const uint LightFlagWrappedFill = 2048u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
@@ -325,14 +377,25 @@ float3 UnpackOctUint(uint packed)
     return UnpackOctNormal(float2(ox, oy));
 }
 
-// GTA IV _DEFERRED_GBUFFER_1_ 11-bit world normal decode (exact match with SSR.fx / deferred_lighting)
 float3 DecodeGBufferNormal(float4 g)
 {
-    float3 f = frac(g.w * float3(0.998046875, 7.984375, 63.875));
-    f.xy -= f.yz * 0.125;
-    float3 n = g.xyz * 256.0 + f - 127.999992;
+    float3 n = g.xyz * 2.0 - 1.0;
+    if (screenNormalScale > 0.0)
+    {
+        float3 f = frac(g.w * screenNormalFraction);
+        f.xy -= f.yz * screenNormalCarry;
+        n = g.xyz * screenNormalScale + f + screenNormalBias;
+    }
     const float lenSq = dot(n, n);
     return lenSq > 1e-6 ? n * rsqrt(lenSq) : float3(0.0, 0.0, 1.0);
+}
+
+float2 ReadNormalChannels(float4 texel, uint layoutIndex)
+{
+    if (!layoutIndex || layoutIndex > 4u) return texel.rg * 2.0 - 1.0;
+    NormalLayout rule = normalLayouts[layoutIndex-1u];
+    uint x = dot(texel,rule.mask) <= rule.threshold ? rule.xBelow : rule.xAbove;
+    return float2(texel[x & 3u],texel[rule.yChannel & 3u]) * 2.0 - 1.0;
 }
 
 float3 EyePosition()
@@ -618,11 +681,14 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     if (opacityState==1u) return false;
     if (opacityState==2u) return true;
     uint family = instanceMeta.Load(instanceId * MetaStride + 92u);
+    float baseCutoff = cutoutDefault > 0.0 ? cutoutDefault : 0.5;
     // Filter sub-texel coverage for cards. Use the same threshold for all rays
     // through one texel in a frame, then rotate it for temporal accumulation.
     if (family & (1024u | 16384u | 32768u | 65536u))
     {
-        float cutoff = (family & 65536u) ? 0.60 : (family & 16384u) ? 0.32 : (family & 32768u) ? 0.43 : 0.51;
+        float cutoff = (family & 65536u) ? cutoutReference.w : (family & 16384u) ? cutoutReference.y :
+            (family & 32768u) ? cutoutReference.z : cutoutReference.x;
+        if (cutoff <= 0.0) cutoff = baseCutoff;
         float lod = 0.0;
         if ((giMode & 64u) && rayT > 0.0)
         {
@@ -632,17 +698,18 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         float coverage = SampleTextureRGBALod(diffuseSlot,uv,lod).a;
         // A moving strand has no stable history behind it. Keep the filtered
         // coverage test fixed across frames and across adjacent triangles.
-        if (family & 16384u) return coverage >= lerp(0.32,0.24,saturate(lod*0.5));
-        if (((flags & FlagHistoryValid) || (giMode & 4u)) && !(family & 32768u))
+        if (family & 16384u)
+            return coverage >= lerp(cutoff,strandMinified > 0.0 ? strandMinified : cutoff,saturate(lod*0.5));
+        if (cutoutJitter > 0.0 && ((flags & FlagHistoryValid) || (giMode & 4u)) && !(family & 32768u))
         {
             uint2 texel = uint2(frac(uv) * 256.0);
             uint seed = Hash(texel.x + texel.y*256u + primitiveId*65537u + frame*131u);
             float threshold = (float(seed & 255u)+0.5)/256.0;
-            cutoff = lerp(cutoff+(threshold-0.5)*0.28,threshold,saturate(lod));
+            cutoff = lerp(cutoff+(threshold-0.5)*cutoutJitter,threshold,saturate(lod));
         }
         return coverage >= cutoff;
     }
-    return SampleTextureAlpha(diffuseSlot, uv) >= 0.45;
+    return SampleTextureAlpha(diffuseSlot, uv) >= baseCutoff;
 }
 
 float4 UnpackRgba8(uint color)
@@ -687,8 +754,8 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
 // Record dark lenses too, before any rejection on brightness or phase.
 static const uint FirstVehicleTag = 2u;
 static const uint SirenTag = 2047u; // exact in FP16, never reuse the previous flash
-static const uint FirstSignalTag = 1025u;
-static const uint FirstLampTag = FirstSignalTag + 4u * 3u * 3u;
+static const uint FirstBandTag = 1025u;
+static const uint FirstLampTag = FirstBandTag + 16u * 32u; // band, revision and on/off state
 uint MergeEmissionTag(uint prior, uint tag)
 {
     return prior == 0u || prior == tag ? tag : 1u;
@@ -765,10 +832,10 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + 16u);
         const uint materialFlags = meta.y >> 24;
-        const uint group = offsets.w & (65535u & ~0x2000u); // exclude SignalDisc
-        const bool signal = group != 0u && group <= 4u && (materialFlags & 64u) != 0u;
-        const bool disc = signal && (offsets.w & 0x2000u) != 0u;
-        if ((!disc && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
+        const uint bandId = offsets.w & 0x1fffu;
+        const bool banded = (materialFlags & 64u) && bandId && bandId <= emissionBandCount;
+        const bool solidBand = banded && (offsets.w & 0x2000u);
+        if ((!solidBand && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
             continue;
         if (t > solidDistance + 0.03 &&
             (!vehicleLamp || !vehicleOwner ||
@@ -785,8 +852,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             const uint table = family >> 24u;
             if (table == 0u || table > 64u) continue;
             base = (table - 1u) * 4u;
-            // c208..c222 belong to the car. PS c72 belongs to this lens
-            // material and can differ between draws of the same vehicle.
+            // One control table can drive several materials with individual gains.
             if (strength < 0.0) strength = dimmers[base + 3u].w;
             if (strength <= 0.0) { animatedHit = 1u; continue; }
         }
@@ -812,7 +878,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
-        if (!vehicleLamp && !disc)
+        if (!vehicleLamp && !solidBand)
         {
             bool animated;
             coord = EmissionUV(offsets.w, coord, strength, animated);
@@ -824,27 +890,23 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
             strength *= nightEmission;
         }
         if (strength <= 0.0) continue;
-        // Strong traffic emitters share one atlas. Keep unlit lenses dark over the housing.
-        float3 phaseColor = 0.0;
-        if (signal)
+        float3 bandColour = 1.0;
+        if (banded)
         {
-            // Use the triangle centre so all pixels of a lens switch together at atlas seams.
-            const float row = UnpackHalf2(uv.x).y + UnpackHalf2(uv.y).y + UnpackHalf2(uv.z).y;
-            const uint lens = (uint)clamp(row, 0.0, 2.0);
-            const uint activeRow = (signalRows >> (2u * (group - 1u))) & 3u;
-            animatedHit = MergeEmissionTag(animatedHit, FirstSignalTag + (group - 1u) * 9u + lens * 3u + activeRow);
-            if (lens != activeRow)
-                continue;
-            // PS 11B draws a solid disc. Only its position and row come
-            // from the fixture, whose diffuse atlas includes baked shading.
-            phaseColor = lens == 0u ? float3(1,0,0) : lens == 1u ?
-                float3(1,0.5,0.05/12.0) : float3(0.015,1,0.015);
+            EmissionBand band = emissionBands[bandId-1u];
+            float2 centre = (UnpackHalf2(uv.x)+UnpackHalf2(uv.y)+UnpackHalf2(uv.z))/3.0;
+            float at = dot(centre,band.axis);
+            bool enabled = at >= band.lower && at < band.upper;
+            uint tag = FirstBandTag + (bandId-1u)*32u + (band.revision & 15u)*2u + uint(enabled);
+            animatedHit = MergeEmissionTag(animatedHit,tag);
+            if (!enabled) continue;
+            bandColour = band.solidColour;
         }
         // Filter colour and coverage at the same UV so narrow strokes do not
         // disappear between point-sampled alpha texels. ONE/ONE ignores alpha.
         const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
         float4 texel;
-        if (disc) texel = float4(phaseColor, 1.0);
+        if (solidBand) texel = float4(bandColour, 1.0);
         else texel = SampleTextureRGBA(meta.z, coord);
         // The native lens VS writes one to output alpha after using
         // input alpha as the channel ID. The PS preserves texture coverage.
@@ -1263,7 +1325,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     float normalVariance = 0.0;
     float2 roughMetal = 1.0;
     const bool flakeFinish = (surface.x & (65536u|1024u)) == 65536u && !pbrMaps;
-    const bool packedNormalX = (surface.x & (1048576u|1024u)) == 1048576u && !pbrMaps;
+    const uint normalLayout = ((surface.x & 1024u) || pbrMaps) ? 0u : (surface.x >> 20u) & 7u;
     const bool glossInAlpha = flakeFinish || (surface.x & (524288u|1024u)) == 524288u;
     float grain = 0.0;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
@@ -1347,12 +1409,12 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
             float normalLod = MaterialLod(normalSlot,footprint);
             float4 bump = SampleFinishMap(normalSlot,uv,normalLod,gradients);
-            float2 xy = (packedNormalX && bump.r+bump.a <= 1.0 ? bump.ag : bump.rg)*2.0-1.0;
+            float2 xy = ReadNormalChannels(bump,normalLayout);
             if (normalLod > 0.0)
             {
                 // Approximate slope variance lost to minification from two adjacent footprints.
                 float4 detailBump = SampleTextureRGBALod(normalSlot,uv,max(0.0,normalLod-1.0));
-                float2 fine = (packedNormalX && detailBump.r+detailBump.a <= 1.0 ? detailBump.ag : detailBump.rg)*2.0-1.0;
+                float2 fine = ReadNormalChannels(detailBump,normalLayout);
                 normalVariance = min(0.12,0.5*dot(xy-fine,xy-fine));
             }
             const float3 n = info.worldNormal;
@@ -1435,10 +1497,9 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
                   0.25 * SampleTexturePool(diffuseSlot, uv - float2(spread * 0.6, spread));
         }
 #endif
-        if (isVehicle && (stamp.w & 2048u) && albedoRgb != 0u)
+        if ((surface.x & (8388608u | 1024u)) == 8388608u && albedoRgb != 0u)
         {
-            // GTA IV car paint uses a bright neutral/white diffuse texture tinted by CCustomShaderEffectVehicle primary RGB;
-            // apply paint tint to bright neutral texels while preserving colored decals, lights, and dark grilles/interior.
+            // Preserve coloured decals and dark detail on a neutral base.
             const float3 paint = float3(albedoRgb & 255u, (albedoRgb >> 8) & 255u, (albedoRgb >> 16) & 255u) * (1.0 / 255.0);
             const float texMin = min(tex.r, min(tex.g, tex.b));
             const float texMax = max(tex.r, max(tex.g, tex.b));
@@ -2145,34 +2206,6 @@ struct NeeTriangle
 
 StructuredBuffer<NeeTriangle> neeTriangles : register(t32);
 
-cbuffer NeeGuides : register(b1)
-{
-    uint4 neeCells[1024];
-    float4 rippleSources[32];
-    float4 ripplePower[8];
-    uint4 rippleCells[256];
-    uint4 sprayMotion[8];
-    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, spray
-    float4 lightNodes[256]; // min position / max power, max position / min inverse radius
-    uint4 lightOrder[64];
-    uint4 denseLightCells[2];
-    uint4 foamRows[72];
-    uint4 sprayTiles[64];
-    uint billboardCount;
-    float interiorFactor, dofFocus, dofStrength;
-    float4 postFxGrade;  // x: desaturation, y: contrast, z: bloomScale, w: fadeAlpha
-    float4 postFxScreen; // xyz: colorTint, w: vignetteStrength
-    int2 waterGridOrigin;
-    uint waterLevelCount, waterReserved;
-    float4 waterLevels[4];
-    uint4 waterCells[256];
-    int2 detailWaterOrigin;
-    uint detailLevelCount, detailReserved;
-    float4 detailLevels[4];
-    uint4 detailCells[256];
-    uint4 probeGeometry[64];
-};
-
 // Eight lamp words and two opaque triangle hints per cluster. RebuiltLight
 // is shared by reflections and diffuse hits. Never cache view-dependent RGB.
 RWStructuredBuffer<uint> sharedLightGrid : register(u31);
@@ -2195,7 +2228,7 @@ bool ReachesCluster(uint i, float3 center)
     float inv = lights[i].inverseRadius;
     const uint kind = lights[i].flags;
     const bool refine = !(qualityFlags & 67108864u);
-    const bool pointFill = refine && (kind & (LightFlagFill | LightFlagVehicle | LightFlagSpot |
+    const bool pointFill = refine && (kind & (LightFlagFill | LightFlagWrappedFill | LightFlagSpot |
         LightFlagWindow | LightFlagOutdoorFill)) == LightFlagFill;
     float limit = ((kind & LightFlagSpot) || pointFill) ? 0.423 : 1.0001;
     const float nearestSq = dot(d,d);
@@ -2383,7 +2416,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
 // floor. Test against the current pose, leaving a small gap at the emitter.
 bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass)
 {
-    if (!(giMode & 64u) || !(light.flags & LightFlagVehicle)) return false;
+    if (!(giMode & 64u) || !(light.flags & LightFlagOccludeFill)) return false;
     float3 origin = pos+n*0.012;
     float3 delta = light.position-origin;
     float d = length(delta);
@@ -2522,6 +2555,19 @@ float PointFillAttenuation(float range, float cosine)
 {
     range = saturate(range);
     return max(0.0, 1.5 * range * range - 0.5) * saturate((cosine - 0.2) * 1.25);
+}
+
+float VisibleFill(LocalLight light, float range, float cosine, float3 pos, float3 n, bool probePass)
+{
+    float fill = PointFillAttenuation(range,cosine);
+    if (light.flags & (LightFlagWrappedFill | LightFlagSpot))
+    {
+        float wrap = saturate(cosine * 0.5 + 0.5);
+        fill = RangeAttenuation(light,range) * wrap * wrap * 0.5;
+    }
+    [branch] if (fill > 0.0 && (light.flags & LightFlagOccludeFill))
+        if (OccludedFill(light,pos,n,probePass)) return 0.0;
+    return fill;
 }
 
 float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float attenDist)
@@ -3024,7 +3070,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float shadowOffset = fine ? 0.003 : 0.05;
     const float shadowMin = fine ? 0.002 : 0.04;
 
-    // Ambient hemisphere matching GTA IV's deferred_lighting (c37 gLightAmbient0)
+    // Ambient hemisphere from the environment inputs
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
     float3 highlight = 0.0;
@@ -3220,22 +3266,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float invDist = rsqrt(distSq);
         const float3 dir = toLight * invDist;
         const float falloff = 1.0 - x;
-        // Include submitted fills outside the camera as well as deferred draws.
-        if ((light.flags & (LightFlagFill | LightFlagVehicle | LightFlagSpot)) == LightFlagFill)
+        if (light.flags & LightFlagFill)
         {
-            diffuse += albedo * light.color * PointFillAttenuation(falloff, dot(normal, dir));
+            diffuse += albedo * light.color * VisibleFill(light,falloff,dot(normal,dir),worldPos,normal,probePass);
             continue;
         }
         const float attenDist = RangeAttenuation(light, falloff);
         if (attenDist <= 0.0) continue;
-
-        if (light.flags & LightFlagFill)
-        {
-            const float wrap = saturate(dot(normal, dir) * 0.5 + 0.5);
-            if (wrap > 0.0 && !OccludedFill(light,worldPos,normal,probePass))
-                diffuse += albedo * light.color * (attenDist * wrap * wrap * 0.5);
-            continue;
-        }
 
         const float atten = DirectAttenuation(light, normal, dir, attenDist);
         if (atten <= 0.0) continue;
@@ -3754,8 +3791,8 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWeight)
 {
     const float3 background = base * emission.a;
-    const uint replay = tag == SirenTag ? 4u : tag >= FirstSignalTag && tag < FirstLampTag ? 2u :
-                        tag >= FirstVehicleTag && tag < FirstSignalTag ? 1u : 0u;
+    const uint replay = tag == SirenTag ? 4u : tag >= FirstBandTag && tag < FirstLampTag ? 2u :
+                        tag >= FirstVehicleTag && tag < FirstBandTag ? 1u : 0u;
     if ((tickerInfo.w & replay) && (flags & FlagHasGlassSceneColor) && screenWeight > 0.0)
         return background + emission.rgb - min(background, emission.rgb * screenWeight);
     return background + emission.rgb;
@@ -5049,7 +5086,7 @@ void FinishReflection(ReflectionJob job)
         }
         float emissionDistance;
         const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner, true);
-        if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstSignalTag)
+        if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstBandTag)
         {
             const uint key = dynamicEmission - FirstVehicleTag;
             const float peak = RadiancePeak(emission.rgb);
@@ -5436,8 +5473,8 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     const uint oldLamp = lampHistory[lamp >> 2u][lamp & 3u];
                     if (oldLamp != 0u) expectedTag = -1.0 - float(FirstLampTag + oldLamp - 1u);
                 }
-                else if (tag >= FirstSignalTag)
-                    expectedTag = geometry.w; // group, lens and current phase must all match
+                else if (tag >= FirstBandTag)
+                    expectedTag = geometry.w; // band, revision and visibility must all match
                 else
                 {
                     const uint index = tag - FirstVehicleTag;

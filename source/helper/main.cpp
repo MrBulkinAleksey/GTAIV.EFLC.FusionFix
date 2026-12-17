@@ -2911,7 +2911,7 @@ namespace
             device.adapter->GetDesc1(&adapterDesc);
             Log("Adapter: %ls", adapterDesc.Description);
             const bool radv = std::wcsstr(adapterDesc.Description, L"RADV") != nullptr;
-            renderer.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv);
+            renderer.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv, L"FusionFix");
             if (radv) Log("RADV: using direct DXR reflection shading without material queues");
 
             // The runtimes are shipped in the game folder, next to vulkan.dll
@@ -3034,7 +3034,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                       std::wstring_view(argv[1]) == L"--scene-import" ||
                       std::wstring_view(argv[1]) == L"--scene-info"))
     {
-        const int result = SceneReplay::Command(argc,argv);
+        const int result = SceneReplay::Command(argc,argv,&GtaIV::UpgradeArchive);
         LocalFree(argv);
         return result;
     }
