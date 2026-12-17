@@ -458,12 +458,14 @@ namespace SceneReplay
         const Path output(argv[3]);
         if (std::wstring_view(argv[1])==L"--scene-demo")
         {
-            Require(argc==4 && std::wstring_view(argv[2])==L"materials","expected materials and output");
+            const std::wstring_view name(argv[2]);
+            Require(argc==4 && (name==L"materials" || name==L"effects"),"expected materials or effects and output");
             auto file = Open(output,L"wbx");
             auto scene = std::make_unique<RS::Packet>();
-            MaterialStudy::Write(file.get(),*scene);
+            if (name==L"effects") EffectStudy::Write(file.get(),*scene);
+            else MaterialStudy::Write(file.get(),*scene);
             Require(std::fclose(file.release())==0,"cannot close scene archive");
-            Log("Material study written: %u frames",MaterialStudy::Frames);
+            Log("Scene demo written: %u frames",scene->FrameSerial);
             return 0;
         }
         auto input = Open(argv[2],L"rb");

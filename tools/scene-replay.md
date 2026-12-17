@@ -4,7 +4,7 @@ The live adapter and the offline player use the same DX12 scene builder and rast
 
 ## Start without game assets
 
-Run `python3 tools/scene_viewer.py`, select the matching helper and press **Demo**. The viewer generates a temporary archive, reads its report and opens the last frame. To keep the archive, use fresh filenames in PowerShell.
+Run `python3 tools/scene_viewer.py`, select the matching helper and open **Demo** and choose **Materials** or **Effects**. The viewer generates a temporary archive, reads its report and opens the last frame. To keep the archive, use fresh filenames in PowerShell.
 
 ```powershell
 $helper = ".\GTAIV.EFLC.FusionFix.exe"
@@ -13,7 +13,7 @@ Start-Process -FilePath $helper -ArgumentList "--scene-info study.ffscene study.
 Start-Process -FilePath $helper -ArgumentList "--scene-replay study.ffscene study.bmp 21 25 4" -Wait
 ```
 
-Generation and inspection are CPU-only. Expect 25 frames at 1280×720, four instances, one moving instance and one local light per frame. Only frame 1 uploads geometry and a 64×64 checker texture. The camera moves 0.6 m to the right while the centre sphere moves 1 m towards the camera along −Y. Use **20 Motion** with **History** set to 1 or more on frame 13 to include the preceding transforms.
+Generation and inspection are CPU-only. For **Materials**, expect 25 frames at 1280×720, four instances, one moving instance and one local light per frame. Only frame 1 uploads geometry and a 64×64 checker texture. The camera moves 0.6 m to the right while the centre sphere moves 1 m towards the camera along −Y. Use **20 Motion** with **History** set to 1 or more on frame 13 to include the preceding transforms.
 
 | Mesh ID | Surface | Roughness | Metallic |
 | --- | --- | --- | --- |
@@ -23,6 +23,14 @@ Generation and inspection are CPU-only. Expect 25 frames at 1280×720, four inst
 | 4 | Tiled floor | 0.32 | 0 |
 
 Compare modes 21 and 22 with **Pin A**. To isolate the cool light on the right, set **Local ×** to 0 and render again. To compare the two outer spheres with the same roughness, load a material list containing `surface 1 0.76 1 0.04`. The demo covers smooth vertex normals on the spheres, opaque PBR materials and rigid motion. Use a street recording for vehicle glass, paint and other game-specific features.
+
+**Effects** produces 17 frames with a fixed camera and one static floor. Only the first frame supplies geometry and instance bytes. A vertical white stripe moves right across a panel made of two textured triangles. The floor changes from cool to warm tiles on frame 9. In front of the panel, 96 additive sprites form three overlapping red, green and blue fans. The blue fan starts at the 65th sorted sprite. Missing blue or a missing panel can indicate a truncated tile list. Compare frames 1, 9 and 17 in view 21.
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-demo effects effects.ffscene" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-info effects.ffscene effects.txt" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay effects.ffscene effects.bmp 21 17 4" -Wait
+```
 
 ## Import a static glTF scene
 
@@ -145,7 +153,7 @@ The public C++20 headers live in `source/includes/renderer/`. They have no Windo
 - `view.hpp` provides `ViewSequence::Perspective` for a new camera facing +Y with Z up. Set the history flag before calling it on consecutive frames. It also adjusts the camera and lighting and tracks the preceding edited projection for motion reprojection.
 - `archive.hpp` provides `Archive::Output` and `Archive::Reader`. Open a seekable binary file, call `Begin`, pass each mutable `Encode` result to `Append`, then call `Finish` and close the file. Check each return value. Only producer-owned data is recorded. For formats 1–4, pass the originating adapter's `LegacyUpgrade` callback to the reader. It receives the validated older frame and the count of replaced instances, which can be zero. The bundled helper supplies this callback automatically. Format 5 stores the material inputs directly.
 
-See `source/helper/materialstudy.hpp` for a complete producer using only the public C++20 headers. It accepts a file and a value-initialized packet and has no GPU or game dependencies.
+See `source/helper/materialstudy.hpp` and `source/helper/effectstudy.hpp` for complete producers using only the public C++20 headers. Both accept a file and a value-initialized packet and have no GPU or game dependencies.
 
 Allocate one value-initialized `RenderScene::Packet` on the heap per stream. Use `RenderScene::Writer::Begin(epoch, frameIndex)` and populate the returned frame. Supply the camera in a Z-up world with metre units, row-major matrices, column-vector multiplication, translation-free projection and inverse, near and far clip planes, jitter in pixels, sky colours and light parameters. Set a new epoch on a world reset and resend all resources. The budget is fixed for the session.
 

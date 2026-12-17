@@ -113,7 +113,12 @@ class Viewer:
                 for name, action in [("Save view", self.save_view), ("Load view", self.load_view),
                                      ("Pin A", self.pin), ("Clear A", self.unpin)]:
                     ttk.Button(line, text=name, command=action).pack(side="left", padx=2)
-                ttk.Button(line, text="Demo", command=self.demo).pack(side="left", padx=2)
+                demo = ttk.Menubutton(line, text="Demo")
+                choices = tk.Menu(demo, tearoff=False)
+                for name in ("materials", "effects"):
+                    choices.add_command(label=name.title(), command=lambda key=name: self.demo(key))
+                demo.configure(menu=choices)
+                demo.pack(side="left", padx=2)
                 ttk.Label(line, text="Drag to compare. Right-click for 1:1 / fit.").pack(side="left", padx=10)
         self.frame = tk.Scale(root, from_=1, to=1, orient="horizontal", label="Frame", resolution=1)
         self.frame.pack(fill="x", padx=8)
@@ -267,10 +272,10 @@ class Viewer:
         if 0 < x < self.photo.width():
             self.display.create_line(left+x, top, left+x, top+h, fill="white", tags="divider")
 
-    def demo(self):
+    def demo(self, name):
         if not self.job:
             self.stop_session()
-            self.launch("--scene-demo", ".ffscene")
+            self.launch("--scene-demo", ".ffscene", demo=name)
 
     def open(self, path=None):
         if self.job:
@@ -375,15 +380,15 @@ class Viewer:
             session.terminate()
             session.wait()
 
-    def launch(self, command, suffix, *args):
+    def launch(self, command, suffix, *args, demo=None):
         self.sequence += 1
         self.output = self.folder / f"{self.sequence}{suffix}"
         if command == "--scene-import":
             source = helper_path(self.staged)
             self.status.set("Writing scene archive…")
         elif command == "--scene-demo":
-            source = "materials"
-            self.status.set("Generating material study…")
+            source = demo
+            self.status.set(f"Generating {source} study…")
         else:
             source = helper_path(self.scene)
             self.status.set(f"{self.scene.name} · " + (self.pending_label if args else "Reading archive…"))

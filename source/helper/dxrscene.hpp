@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 #include "renderer/writer.hpp"
+#include "effectorder.hpp"
 #include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
 
@@ -200,29 +201,10 @@ namespace DxrScene
         uint32_t CopyBillboards(void* dest) const
         {
             if (!shared || !billboardBuffer) return 0;
-            // Sort compact keys once per view, before writing the upload heap.
-            // Every tile can now retain its entire 64 x 32 bit visibility mask.
-            static_assert(Protocol::MaxBillboards == 64u*32u);
-            const auto count = (std::min)(shared->BillboardCount, Protocol::MaxBillboards);
-            std::array<std::pair<float,uint32_t>,Protocol::MaxBillboards> order;
-            const auto& camera = shared->Frame;
-            const float* axis = camera.WorldToClip[3];
-            if (axis[0] == 0.f && axis[1] == 0.f && axis[2] == 0.f) axis = camera.WorldToClip[2];
-            uint32_t visible = 0;
-            for (uint32_t i=0; i<count; ++i)
+            return RenderScene::CopyCameraEffects(dest,*shared,[this](uint32_t slot)
             {
-                const auto& b = shared->Billboards[i];
-                if ((b.Flags & Protocol::BillboardFlags::RequireTexture) &&
-                    (!b.TextureSlot || b.TextureSlot > textureSizes.size() || !textureSizes[b.TextureSlot-1])) continue;
-                float depth = 0.f;
-                for (int k=0; k<3; ++k) depth += axis[k]*(b.Position[k]-camera.EyePosition[k]);
-                if (std::isfinite(depth) && b.Radius > 0.f) order[visible++] = {depth,i};
-            }
-            std::sort(order.begin(),order.begin()+visible);
-            auto* bytes = static_cast<uint8_t*>(dest);
-            for (uint32_t i=0; i<visible; ++i)
-                std::memcpy(bytes+i*sizeof(Protocol::Billboard),&shared->Billboards[order[i].second],sizeof(Protocol::Billboard));
-            return visible;
+                return slot <= textureSizes.size() && textureSizes[slot-1] != 0;
+            });
         }
         ID3D12Resource* FarHorizonVB() const { return farHorizonVB.Get(); }
         ID3D12Resource* FarHorizonIB() const { return farHorizonIB.Get(); }

@@ -1,0 +1,91 @@
+#include "check.hpp"
+#include "helper/effectstudy.hpp"
+#include "helper/effectorder.hpp"
+#include <memory>
+#ifdef _WIN32
+#include <filesystem>
+#include <process.h>
+#endif
+
+namespace RS = RenderScene;
+
+TEST(scene_update_requires_acknowledged_membership)
+{
+    auto packet = std::make_unique<RS::Packet>();
+    RS::Writer writer(*packet);
+    auto& frame = writer.Begin(1,1);
+    CHECK(!writer.BeginUpdate(2));
+    frame.NearClip = 0.1f;
+    frame.FarClip = 100;
+    EffectStudy::Floor(writer);
+    EffectStudy::Effects(writer,0);
+    CHECK(writer.Publish(21,false));
+    packet->Result = RS::Status::Ready;
+    CHECK(!writer.BeginUpdate(2));
+    packet->SeenSerial = packet->Serial;
+    packet->Result = RS::Status::Failed;
+    CHECK(!writer.BeginUpdate(2));
+    CHECK(packet->TextureBytes && packet->GeometryBytes && packet->BillboardCount);
+    packet->Result = RS::Status::Ready;
+    CHECK(writer.BeginUpdate(2) == &frame);
+    CHECK(packet->MotionOnly && frame.FrameIndex == 2);
+    CHECK(!packet->TextureBytes && !packet->GeometryBytes && !packet->BillboardCount);
+    CHECK(packet->InstanceCount == 1 && packet->Instances[0].DiffuseTextureSlot == 1);
+    CHECK(!writer.Place(packet->Instances[0],false));
+    const std::array<float,9> vertices{0,0,0, 1,0,0, 0,1,0};
+    const std::array<uint32_t,3> indices{0,1,2};
+    CHECK(!writer.Mesh({2,3,3,0,0},{RS::Raw(vertices),RS::Raw(indices)}));
+    CHECK(!packet->GeometryBytes && packet->InstanceCount == 1);
+}
+
+TEST(scene_effects_keep_depth_order_and_texture_updates)
+{
+#ifdef _WIN32
+    // CRT tmpfile may require write access to the root of the current drive.
+    const auto path = std::filesystem::temp_directory_path() /
+        (L"fusionfix-scene-" + std::to_wstring(_getpid()) + L".tmp");
+    auto* stream = _wfopen(path.c_str(),L"w+bxD");
+#else
+    auto* stream = std::tmpfile();
+#endif
+    std::unique_ptr<std::FILE,decltype(&std::fclose)> file(stream,std::fclose);
+    CHECK(file);
+    if (!file) return;
+    {
+        auto source = std::make_unique<RS::Packet>();
+        EffectStudy::Write(file.get(),*source);
+    }
+    std::rewind(file.get());
+    RS::Archive::Reader reader(file.get());
+    CHECK(reader.Count() == EffectStudy::Frames);
+    auto packet = std::make_unique<RS::Packet>();
+    std::vector<RS::Billboard> upload(RS::MaxBillboards);
+    constexpr size_t stride = sizeof(RS::TextureRecord)+64*64*4;
+    for (uint32_t i=0; i<reader.Count(); ++i)
+    {
+        const auto r = reader.Next(*packet);
+        CHECK(r.changed && r.motionOnly == (i != 0));
+        CHECK(r.instances == 1 && !r.moving && (r.geometry != 0) == (i == 0));
+        CHECK(RS::Archive::InstanceBytes(r) == (i ? 0 : sizeof(RS::Instance)));
+        CHECK(packet->Instances[0].Id == 1 && packet->Instances[0].DiffuseTextureSlot == 1);
+        CHECK(packet->Frame.FrameIndex == i+1);
+        const bool floorUpdate = !i || i == EffectStudy::FloorChange;
+        CHECK(r.textures == stride*(floorUpdate ? 2 : 1));
+        const auto* panel = packet->TextureData+(floorUpdate ? stride : 0);
+        RS::TextureRecord record{};
+        std::memcpy(&record,panel,sizeof(record));
+        CHECK(record.Slot == 2 && record.Width == 64 && record.Height == 64);
+        const auto* row = panel+sizeof(record);
+        CHECK(row[4*3*i] == 255);
+        CHECK(row[4*((3*i+63)%64)] != 255);
+        CHECK(packet->BillboardCount == 98);
+        CHECK(RS::CopyCameraEffects(upload.data(),*packet,[](uint32_t){ return false; }) == 96);
+        CHECK(RS::CopyCameraEffects(upload.data(),*packet,[](uint32_t slot){ return slot == 2; }) == 98);
+        for (unsigned j=0; j<96; ++j)
+        {
+            CHECK(upload[j].Color[j/32] == 1);
+            CHECK(upload[j].Rotation == packet->Billboards[j+2].Rotation);
+        }
+        CHECK(upload[96].TextureSlot == 2 && upload[97].Corners[2].UV == 0x3c000000);
+    }
+}
