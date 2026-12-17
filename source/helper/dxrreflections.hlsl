@@ -334,6 +334,18 @@ float Random(inout uint state)
     return (state >> 8) * (1.0 / 16777216.0);
 }
 
+// Fixed-point rotations keep subpixel precision over the full frame counter.
+// Distinct increments per vertex avoid locking successive scatter directions
+// together. The first pair is R2, followed by fractional roots of 2,3,5,7.
+float2 DiffuseSample(uint key, uint vertex = 0u)
+{
+    uint2 stepBits = vertex == 0u ? uint2(0xc13fa9a9u,0x91e10da7u) :
+        (vertex == 1u ? uint2(0x6a09e669u,0xbb67ae87u) : uint2(0x3c6ef373u,0xa54ff53bu));
+    uint2 shift = uint2(Hash(key),Hash(key^0x2d61abcdu));
+    uint2 bits = shift + frame*stepBits;
+    return (float2(bits>>9u)+0.5)*(1.0/8388608.0);
+}
+
 float RadiancePeak(float3 rgb)
 {
     return max(rgb.r, max(rgb.g, rgb.b));
@@ -3607,9 +3619,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float3 bAxis = cross(sunDirection, tAxis);
                 float4 cl = mul(worldToClip, float4(sunOrigin - EyePosition(), 0.0));
                 float2 sp = (cl.xy / max(abs(cl.w), 1e-4) * float2(0.5, -0.5) + 0.5) * float2(renderSize);
-                float ign = frac(52.9829189 * frac(dot(floor(sp), float2(0.06711056, 0.00583715))));
-                float ang = frac(ign + float(frame & 63u) * 0.61803398875) * 6.2831853;
-                float rDisk = sqrt(frac(ign * 1.6180339 + float(frame & 31u) * 0.381966)) * radius;
+                // Independent rotations for azimuth and area. Complementary
+                // increments put the entire temporal sequence on a spiral.
+                uint2 pixel = uint2(max(0.0,floor(sp)));
+                float2 disk = DiffuseSample((pixel.y*renderSize.x+pixel.x)^0x431d25a9u);
+                float ang = disk.x * 6.2831853;
+                float rDisk = sqrt(disk.y) * radius;
                 float s0, c0;
                 sincos(ang, s0, c0);
                 float3 jitterDir = normalize(sunDirection + (tAxis * c0 + bAxis * s0) * rDisk);
@@ -3935,10 +3950,16 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float dist = length(toLight);
         float3 fromSurface = toLight-lift;
         float reach = length(fromSurface);
+        float3 shadowDir = fromSurface/max(reach,1e-5);
+        float limit = ShadowReach(reach,0.35);
         if ((!reuseDirect && hit.t >= 35.0) || !SecondaryShadow(worldPos+lift,
-            fromSurface/max(reach,1e-5),ShadowReach(reach,0.35),1u,probePass,shadowMin))
+            shadowDir,limit,1u,probePass,shadowMin))
         {
-            const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
+            float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
+            // A reselected light can be on the other side of a sheet.
+            // Apply transmission on the current connection after selection.
+            if (reuseDirect && hit.t < 20.0 && reach > 0.4)
+                rad *= LightTransmission(worldPos+lift,shadowDir,shadowMin,limit);
             ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);
         }
     }
@@ -6954,19 +6975,6 @@ float3 DiffuseDirection(float3 n, float2 sampleUV)
     const float r2 = sampleUV.y;
     return sqrt(1.0 - r2) * n + sqrt(r2) * (t * cos(phi) + cross(n, t) * sin(phi));
 }
-
-// Fixed-point rotations keep subpixel precision over the full frame counter.
-// Distinct increments per vertex avoid locking successive scatter directions
-// together. The first pair is R2, followed by fractional roots of 2,3,5,7.
-float2 DiffuseSample(uint key, uint vertex = 0u)
-{
-    uint2 stepBits = vertex == 0u ? uint2(0xc13fa9a9u,0x91e10da7u) :
-        (vertex == 1u ? uint2(0x6a09e669u,0xbb67ae87u) : uint2(0x3c6ef373u,0xa54ff53bu));
-    uint2 shift = uint2(Hash(key),Hash(key^0x2d61abcdu));
-    uint2 bits = shift + frame*stepBits;
-    return (float2(bits>>9u)+0.5)*(1.0/8388608.0);
-}
-
 
 static const uint FlagReservoirs = 1u << 30;
 RWTexture3D<float4> fogOutput : register(u17);

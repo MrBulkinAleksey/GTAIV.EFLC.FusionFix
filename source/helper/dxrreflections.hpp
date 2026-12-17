@@ -1855,14 +1855,15 @@ namespace DxrReflections
                             }
                         }
                         rasterStamp(16);
+                        // Bounce filtering has finished reading motion. Composition
+                        // writes the virtual primary guides for the final consumer.
+                        TransitionLighting(cmd,raster.motion.Get(),false);
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nativeOutput);
-                            TransitionLighting(cmd,raster.motion.Get(),false);
                             if (layerHistory) UavBarrier(cmd,layerHistory.Get());
                             cmd->SetPipelineState(raster.composite.Get());
                             cmd->Dispatch(gx,gy,1);
-                            TransitionLighting(cmd,raster.motion.Get(),true);
                         }
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
                         if ((cb.giMode & 2097152u) && raster.skyCloudLutSrv)
@@ -1873,6 +1874,7 @@ namespace DxrReflections
                         if (cb.giMode & 524288u)
                         {
                             // Finish history reads and the last use of filterScratch.
+                            TransitionLighting(cmd,raster.motion.Get(),true);
                             UavBarrier(cmd,nullptr);
                             cmd->SetPipelineState(raster.postFxExtract.Get());
                             cmd->Dispatch(gx,gy,1);
@@ -1880,8 +1882,8 @@ namespace DxrReflections
                             UavBarrier(cmd,nullptr);
                             cmd->SetPipelineState(raster.postFxCombine.Get());
                             cmd->Dispatch(gx,gy,1);
+                            TransitionLighting(cmd,raster.motion.Get(),false);
                         }
-                        TransitionLighting(cmd,raster.motion.Get(),false);
                         rasterStamp(17);
                         rememberGrid();
                         const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
