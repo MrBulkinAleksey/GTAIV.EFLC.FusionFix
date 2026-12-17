@@ -19,7 +19,7 @@ struct RasterSurface
 {
     uint4 geometry; // ray distance, oct normal, albedo RG, B and specular
     uint4 material; // roughness and metal, family and flags, owner or static face, previous depth
-    uint2 panes; // RGB10 tint or debug status, oct normal
+    uint2 panes; // transmission, optional diffuse pigment, oct normal or debug status
 };
 RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
 RWStructuredBuffer<uint> rasterCounts : register(u37);
@@ -147,7 +147,7 @@ void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurfac
         (hit.customPbr ? 1u<<26 : 0u) | (hit.foliage ? 1u<<27 : 0u) | (water ? 1u<<28 : 0u) |
         (hit.frontFace ? 1u<<29 : 0u) | (hit.staticBuilding ? 1u<<30 : 0u);
     // Roughness 11, metallic 8, rigid owner 1, pane reflectance 10,
-    // pane distance 2. Keep the two full precision octahedral normals.
+    // pane distance 2. The pane payload is packed separately.
     uint2 rm = uint2(round(saturate(float2(hit.roughness,hit.metallic))*float2(2047,255)));
     s.material.xy = uint2(rm.x | (rm.y<<11u) | (hit.vehicleOwner ? 1u<<19u : 0u),bits);
 }
@@ -155,6 +155,43 @@ void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurfac
 float2 RasterRoughMetal(RasterSurface s)
 {
     return float2(s.material.x & 2047u,(s.material.x>>11u)&255u)/float2(2047,255);
+}
+
+// Keep the high two bits of x available for distance. A low tag in y
+// selects the compact layout only where the sheet has diffuse colour.
+// Each word holds one RGB6 triplet and part of the octahedral normal.
+uint2 PackPane(float3 transmission, VehiclePane pane)
+{
+    float2 n = saturate(PackOctNormal(pane.normal)*0.5+0.5);
+    if (any(pane.diffuse > 0.0))
+    {
+        uint3 t = uint3(round(saturate(transmission)*63.0));
+        uint3 d = uint3(round(sqrt(saturate(pane.diffuse))*63.0));
+        uint2 oct = uint2(round(n*4095.0));
+        return uint2(t.x | (t.y<<6u) | (t.z<<12u) | (oct.x<<18u),
+                     1u | (d.x<<1u) | (d.y<<7u) | (d.z<<13u) | (oct.y<<19u));
+    }
+    uint3 rgb = uint3(round(saturate(transmission)*1023.0));
+    uint2 oct = uint2(round(n*65535.0));
+    return uint2(rgb.x | (rgb.y<<10u) | (rgb.z<<20u), (oct.x & ~1u) | (oct.y<<16u));
+}
+
+void UnpackPane(uint2 packed, out float3 transmission, out float3 diffuse, out float3 normal)
+{
+    uint x = packed.x, y = packed.y;
+    if (y & 1u)
+    {
+        transmission = float3(x&63u,(x>>6u)&63u,(x>>12u)&63u)/63.0;
+        diffuse = float3((y>>1u)&63u,(y>>7u)&63u,(y>>13u)&63u)/63.0;
+        diffuse *= diffuse;
+        normal = UnpackOctNormal(float2((x>>18u)&4095u,(y>>19u)&4095u)*(2.0/4095.0)-1.0);
+    }
+    else
+    {
+        transmission = float3(x&1023u,(x>>10u)&1023u,(x>>20u)&1023u)/1023.0;
+        diffuse = 0.0;
+        normal = UnpackOctUint(y);
+    }
 }
 
 float RasterPaneDistance(RasterSurface s)
@@ -463,25 +500,24 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     {
         VehiclePane pane;
         float3 tint = TracePanes(ray,(solid || water) ? hit.t : ray.TMax,8u | StorefrontMask,true,pane,true);
-        uint3 rgb = uint3(round(saturate(tint)*1023.0));
-        s.panes.x = rgb.x | (rgb.y<<10u) | (rgb.z<<20u);
+        s.panes = uint2(0x3fffffffu,0u);
         if (pane.t > 0.0)
         {
-            uint2 oct = uint2(round(saturate(PackOctNormal(pane.normal)*0.5+0.5)*65535.0));
-            s.panes.y = oct.x | (oct.y << 16u);
+            s.panes = PackPane(tint,pane);
             uint code = (asuint(pane.t)+1024u)>>11u;
             s.material.w |= code<<16u;
             s.material.x |= ((code>>16u)<<30u) | (uint(round(sqrt(saturate(pane.weight))*1023.0))<<20u);
             s.panes.x |= (code>>18u)<<30u;
             // A single output vector represents both layers. Preserve
             // background motion in proportion to transmitted light.
-            if (pane.motion.w > 0.0 && pane.weight > 0.002)
+            float foreground = pane.weight + RadiancePeak(pane.diffuse);
+            if (pane.motion.w > 0.0 && foreground > 0.002)
             {
                 float4 prev = mul(relativeWorldToPreviousClip,float4(ray.Direction*pane.t+pane.motion.xyz,1));
                 if (prev.w > 0.01 && all(isfinite(prev)))
                 {
                     float2 paneVelocity = prev.xy/prev.w*float2(0.5,-0.5)+0.5-currentUV;
-                    float share = pane.weight/max(0.001,pane.weight+dot(tint,float3(0.2126,0.7152,0.0722)));
+                    float share = foreground/max(0.001,foreground+dot(tint,float3(0.2126,0.7152,0.0722)));
                     velocity = lerp(velocity,clamp(paneVelocity,-1.0,1.0),saturate(share));
                 }
             }
@@ -1923,8 +1959,8 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     uint animated;
     const uint glassMask = 8u | StorefrontMask;
     float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,glossy ? EmitterCoverOwner(h) : 0u,glassMask,false,false,!glossy);
-    float3 sourceTint;
-    float3 through = PanePair(ray,reach,distanceHit,emission.a,glassMask,sourceTint);
+    float3 sourceTint, surfaceLight;
+    float3 through = PanePair(ray,reach,distanceHit,emission.a,glassMask,sourceTint,surfaceLight);
     float3 emitted = distanceHit >= 0.0 ? emission.rgb * sourceTint : 0.0;
     // Pair one guided sample with this cosine sample, conditional on
     // choosing diffuse. Both share the lobe compensation in throughput.
@@ -1965,7 +2001,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     float sourceAir = air.a;
     if (distanceHit > 0.0 && distanceHit < reach)
         sourceAir = SegmentAir(ray,distanceHit,fastDiffuse,true).a;
-    sum += throughput*(attenuation*light+emitted*sourceAir+air.rgb);
+    sum += throughput*(attenuation*light+emitted*sourceAir+surfaceLight*air.a+air.rgb);
     throughput *= through*emission.a*air.a;
     if (emission.a == 0.0) return false;
     if (!found)
@@ -2900,14 +2936,18 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         float4 emission = ReflectionEmission(ray,reach,t,tag,EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
         paneWeight *= paneWeight;
-        uint tint = s.panes.x;
-        float3 transmission = float3(tint&1023u,(tint>>10u)&1023u,(tint>>20u)&1023u)*(emission.a/1023.0);
-        colour *= transmission;
         float paneDist = RasterPaneDistance(s);
-        if (t > 0.0 && t < paneDist) paneWeight *= emission.a;
+        colour *= emission.a;
+        float3 n = 0.0;
+        if (paneDist > 0.0)
+        {
+            float3 transmission, pigment;
+            UnpackPane(s.panes,transmission,pigment,n);
+            colour = colour*transmission + PaneDiffuseLight(pigment,paneDist,t,emission.a);
+            if (t > 0.0 && t < paneDist) paneWeight *= emission.a;
+        }
         if (paneWeight > 0.002 && paneDist > 0.0)
         {
-            float3 n = UnpackOctUint(s.panes.y);
             RayDesc glassRay;
             glassRay.Origin = ray.Origin + paneDist*ray.Direction + 0.012*n;
             glassRay.Direction = reflect(ray.Direction,n);
@@ -2932,9 +2972,9 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 float gt;
                 uint gtag;
                 float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,EmitterCoverOwner(other),8u | StorefrontMask);
-                float3 sourceTint;
-                float3 backgroundTint = PanePair(glassRay,glassReach,gt,gEmit.a,8u | StorefrontMask,sourceTint);
-                radiance *= gEmit.a * backgroundTint;
+                float3 sourceTint, surfaceLight;
+                float3 backgroundTint = PanePair(glassRay,glassReach,gt,gEmit.a,8u | StorefrontMask,sourceTint,surfaceLight);
+                radiance = radiance*gEmit.a*backgroundTint + surfaceLight;
                 if (gt >= 0.0) radiance += gEmit.rgb * sourceTint;
                 colour += paneWeight * radiance;
             }

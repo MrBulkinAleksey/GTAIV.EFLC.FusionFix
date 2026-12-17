@@ -328,14 +328,16 @@ namespace RenderScene
 
     // Dedicated non-emissive sheets can use the override word without
     // displacing normal or specular texture slots. Dimensions are metric.
-    constexpr bool SetPaneOptics(Instance& item, float thicknessMetres, float indexOfRefraction)
+    // Pigmented sheets use texture alpha as diffuse surface coverage.
+    // Optional vertex RGB and material tint modulate that surface only.
+    constexpr bool SetPaneOptics(Instance& item, float thicknessMetres, float indexOfRefraction, bool pigmented = false)
     {
         if (!(item.Flags & InstanceFlags::ThinGlass) ||
             (item.Flags & (InstanceFlags::Emissive | InstanceFlags::EmissiveOnly | InstanceFlags::Layer)) ||
             (item.Surface & SurfaceFlags::Pbr) ||
             !(thicknessMetres >= 0.000001f && thicknessMetres <= 0.065535f &&
               indexOfRefraction >= 1.f && indexOfRefraction <= 4.f)) return false;
-        item.Reserved = 0xa0000000u | (uint32_t(indexOfRefraction*1000.f+0.5f)<<16) |
+        item.Reserved = (pigmented ? 0xb0000000u : 0xa0000000u) | (uint32_t(indexOfRefraction*1000.f+0.5f)<<16) |
             uint32_t(thicknessMetres*1000000.f+0.5f);
         return true;
     }

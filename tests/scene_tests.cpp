@@ -12,6 +12,23 @@
 
 namespace RS = RenderScene;
 
+TEST(pane_pigment_preserves_optics_and_excludes_other_materials)
+{
+    RS::Instance sheet{};
+    sheet.Flags = RS::InstanceFlags::ThinGlass;
+    CHECK(RS::SetPaneOptics(sheet,0.005f,1.5f));
+    const auto clear = sheet.Reserved;
+    CHECK((clear >> 28) == 10u);
+    CHECK(RS::SetPaneOptics(sheet,0.005f,1.5f,true));
+    CHECK((sheet.Reserved >> 28) == 11u);
+    CHECK((sheet.Reserved ^ clear) == (1u << 28));
+    CHECK(RS::SetPaneOptics(sheet,0.005f,1.5f));
+    CHECK(sheet.Reserved == clear);
+    sheet.Flags |= RS::InstanceFlags::Emissive;
+    CHECK(!RS::SetPaneOptics(sheet,0.012f,1.4f,true));
+    CHECK(sheet.Reserved == clear);
+}
+
 TEST(scene_update_requires_acknowledged_membership)
 {
     auto packet = std::make_unique<RS::Packet>();

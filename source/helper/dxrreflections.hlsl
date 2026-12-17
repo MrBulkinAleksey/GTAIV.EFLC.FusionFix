@@ -1981,19 +1981,20 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 
 // Metres, IOR and absorption relative to a reference sheet. Old scene
 // packets have no tagged override, so keep their original response.
-float3 PaneOptics(uint address, bool rigid)
+// Thickness, IOR, relative optical path and optional diffuse surface coverage mode.
+float4 PaneOptics(uint address, bool rigid)
 {
     float reference = rigid ? 0.005 : 0.012;
     uint code = instanceMeta.Load(address+12u);
-    if ((code>>28u) == 10u && (instanceMeta.Load(address+92u) & 131072u) &&
+    if ((code>>29u) == 5u && (instanceMeta.Load(address+92u) & 131072u) &&
         !(instanceMeta.Load(address+96u) & 16384u) && !(instanceMeta.Load(address+4u) & 0x60000000u))
     {
         float thickness = float(code & 65535u)*1e-6;
         float ior = float((code>>16u)&4095u)*0.001;
         if (thickness > 0.0 && ior >= 1.0 && ior <= 4.0)
-            return float3(thickness,ior,thickness/reference);
+            return float4(thickness,ior,thickness/reference,float((code>>28u)&1u));
     }
-    return float3(reference,1.5,1.0);
+    return float4(reference,1.5,1.0,0.0);
 }
 
 float3 GlassExitOffset(float3 dir, float3 normal, float2 optics)
@@ -2154,13 +2155,34 @@ struct VehiclePane
     float t;
     float3 normal;
     float weight;
+    float3 diffuse; // premultiplied surface reflectance
     float4 motion;
 };
+
+float3 PanePigment(uint address, uint primitiveId, float2 bary, float3 colour)
+{
+    uint colorBase = instanceMeta.Load(address+20u);
+    uint surfaceFlags = instanceMeta.Load(address+96u);
+    if (colorBase && !(surfaceFlags & (4u | 128u)))
+    {
+        uint3 c = surfaceUvs.Load3(colorBase*4u + primitiveId*12u);
+        colour *= UnpackRgba8(c.x).rgb*(1.0-bary.x-bary.y) +
+                  UnpackRgba8(c.y).rgb*bary.x + UnpackRgba8(c.z).rgb*bary.y;
+    }
+    if (surfaceFlags & 64u) colour *= UnpackRgba8(instanceMeta.Load(address+104u)).rgb;
+    return saturate(colour);
+}
+
+float3 PaneDiffuseLight(float3 diffuse, float paneT, float sourceT, float sourceTransmission)
+{
+    float visibility = sourceT > 0.0 && sourceT < paneT ? sourceTransmission : 1.0;
+    return diffuse*ambientColor*ambientScale*visibility;
+}
 
 // Gather transmission to the endpoint and an optional nearer emitter in
 // one traversal. A far pane can arrive before any of the near candidates.
 float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane,
-    bool captureAll, float sourceLimit, out float3 sourceTint)
+    bool captureAll, float sourceLimit, out float3 sourceTint, bool captureDiffuse = false)
 {
     pane = (VehiclePane)0;
     sourceTint = 1.0;
@@ -2170,7 +2192,7 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
-    bool capture = captureAll || captureVehicle;
+    bool capture = captureAll || captureVehicle || captureDiffuse;
     bool complete = false, sourceComplete = sourceLimit <= 0.0;
     while (q.Proceed())
     {
@@ -2204,21 +2226,33 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
             if (dot(reflect(ray.Direction,smoothN),normal) > 0.0) normal = smoothN;
         }
         float cosine = saturate(-dot(ray.Direction,normal));
-        float3 optics = PaneOptics(address,(instanceMeta.Load(address+4u) & 0x04000000u) != 0u);
+        float4 optics = PaneOptics(address,(instanceMeta.Load(address+4u) & 0x04000000u) != 0u);
         float cosInside = sqrt(max(0.01,1.0 - (1.0-cosine*cosine)/(optics.y*optics.y)));
         float r = (optics.y-1.0)/(optics.y+1.0);
         float fresnel = optics.y == 1.0 ? 0.0 : lerp(r*r,1.0,pow(1.0-cosine,5.0));
-        float3 tint = pow(0.55 + 0.45*saturate(texel.rgb), optics.z/cosInside);
+        // A pigmented sheet reflects at the front interface even over
+        // clear parts of the print. Split the remaining energy between
+        // diffuse pigment and the clear two-interface path.
+        bool pigmented = optics.w > 0.0;
+        float sheetReflection = 2.0*fresnel/(1.0+fresnel);
+        float3 attenuation;
+        if (pigmented)
+            attenuation = (1.0-coverage)*(1.0-sheetReflection);
+        else
+        {
+            float3 tint = pow(0.55 + 0.45*saturate(texel.rgb), optics.z/cosInside);
+            attenuation = lerp(1.0, tint*(1.0-sheetReflection), coverage);
+        }
         // The transmission already pays for both interfaces. Return the
         // reflected share of the nearest pane to the camera or paint ray.
-        if (eligiblePane && (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
+        if ((eligiblePane || captureDiffuse) && (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
         {
             pane.instanceId = q.CandidateInstanceID();
             pane.t = q.CandidateTriangleRayT();
             pane.normal = normal;
             pane.motion = 0;
             uint2 stamp = instanceMeta.Load2(address + 80u);
-            if (stamp.x == frame && (stamp.y & 1u))
+            if (eligiblePane && stamp.x == frame && (stamp.y & 1u))
             {
                 float3 world = ray.Origin + pane.t * ray.Direction;
                 float3 objectPoint = mul(q.CandidateWorldToObject3x4(), float4(world,1));
@@ -2228,9 +2262,12 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
                     dot(asfloat(instanceMeta.Load4(address+48u)),local), dot(asfloat(instanceMeta.Load4(address+64u)),local));
                 if (length(prev-world) < 8.0) pane.motion = float4(prev-world,1);
             }
-            pane.weight = coverage * (2.0 * fresnel / (1.0 + fresnel));
+            pane.weight = eligiblePane ? (pigmented ? lerp(sheetReflection,fresnel,coverage) : coverage*sheetReflection) : 0.0;
+            pane.diffuse = 0.0;
+            if (pigmented)
+                pane.diffuse = PanePigment(address,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+                    texel.rgb) * (coverage*(1.0-fresnel));
         }
-        float3 attenuation = lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
         if (!complete)
         {
             through *= attenuation;
@@ -2273,14 +2310,16 @@ float3 BetweenEmitters(RayDesc ray, float nearT, float farT, uint mask)
     return PaneTransmission(ray,ray.TMax,mask);
 }
 
-float3 PanePair(RayDesc ray, float reach, float source, float transmission, uint mask, out float3 sourceTint)
+float3 PanePair(RayDesc ray, float reach, float source, float transmission, uint mask, out float3 sourceTint,
+    out float3 surfaceLight)
 {
     // Opaque coverage hides the background. The emission pass already
     // filtered the intervals between visible sources.
     if (transmission == 0.0 && source > 0.0) reach = min(reach,source);
-    VehiclePane unused;
+    VehiclePane pane;
     bool separate = source > 0.0 && source < reach;
-    float3 through = TracePaneLayers(ray,reach,mask,false,unused,false,separate ? source : 0.0,sourceTint);
+    float3 through = TracePaneLayers(ray,reach,mask,false,pane,false,separate ? source : 0.0,sourceTint,true);
+    surfaceLight = PaneDiffuseLight(pane.diffuse,pane.t,source,transmission);
     if (!separate) sourceTint = through;
     return through;
 }
@@ -4168,11 +4207,11 @@ float3 VisibleEmission(float3 base, float4 emission, uint tag, float screenWeigh
 float3 CompositeThroughPanes(RayDesc ray, float reach, uint mask, float3 background,
     float4 emission, float source, uint tag, float screenWeight)
 {
-    float3 sourceTint;
-    float3 through = PanePair(ray,reach,source,emission.a,mask,sourceTint);
+    float3 sourceTint, surfaceLight;
+    float3 through = PanePair(ray,reach,source,emission.a,mask,sourceTint,surfaceLight);
     // Remove any screen-space duplicate before applying glass attenuation.
     float3 emitted = VisibleEmission(background,emission,tag,screenWeight);
-    return background*emission.a*through + emitted*sourceTint;
+    return background*emission.a*through + emitted*sourceTint + surfaceLight;
 }
 
 static const uint FlagFog = 1u << 29;
@@ -5529,8 +5568,9 @@ void FinishReflection(ReflectionJob job)
             if (emissionDistance > 0.0 && emission.a > 0.001) reach = backgroundDistance;
             bool separate = emissionDistance > 0.0 && emissionDistance < reach;
             float3 through = TracePaneLayers(ray,reach,
-                8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint);
+                8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint,true);
             foregroundEmission *= separate ? sourceTint : through;
+            foregroundEmission += PaneDiffuseLight(pane.diffuse,pane.t,emissionDistance,emission.a);
             sharp = sharp*through + max(0.0,foregroundEmission);
             if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
             {
@@ -6346,9 +6386,9 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     uint tag;
     const uint glassMask = 8u | StorefrontMask;
     const float4 emission = ReflectionEmission(ray, distanceToSurface, t, tag, EmitterCoverOwner(hit),glassMask);
-    float3 sourceTint;
-    const float3 through = PanePair(ray,distanceToSurface,t,emission.a,glassMask,sourceTint);
-    colour *= through * emission.a;
+    float3 sourceTint, surfaceLight;
+    const float3 through = PanePair(ray,distanceToSurface,t,emission.a,glassMask,sourceTint,surfaceLight);
+    colour = colour*through*emission.a + surfaceLight;
     if (t >= 0.0) colour += emission.rgb * sourceTint;
     if (water) colour = cameraGlass * lerp(underwater, colour, fresnel);
     litComposite[id.xy] = float4(all(isfinite(colour)) ? clamp(colour, 0.0, 65504.0) : 0.0, 1.0);

@@ -145,6 +145,7 @@ namespace
         uint64_t dynamicMeshId = 0;
         bool deform = false;
         bool playerHead = false;
+        bool lensGlass = false;
         uint32_t contact = 0;
         float waterZ = 0;
         uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
@@ -175,7 +176,7 @@ namespace
         {
             return signTrack == other.signTrack && owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
-                playerHead == other.playerHead && surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
+                playerHead == other.playerHead && lensGlass == other.lensGlass && surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
                 detailedTexture == other.detailedTexture && closeTexture == other.closeTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
@@ -2143,7 +2144,8 @@ namespace
         mesh.emitterCover = EffectNamed(shader,"gta_vehicle_lights",true);
         if (mesh.surface & S::Interior || EffectNamed(shader,"gta_vehicle_badges",true) ||
             EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
-            mesh.emitterCover || EffectNamed(shader,"gta_vehicle_nosplash",true))
+            mesh.emitterCover || EffectNamed(shader,"gta_vehicle_nosplash",true) ||
+            EffectNamed(shader,"gta_vehicle_vehglass",true))
         {
             const auto hashes = Read<uintptr_t>(shader+0x34), params = Read<uintptr_t>(shader+0x14);
             const auto count = Read<uint8_t>(shader+0x1c);
@@ -2264,7 +2266,9 @@ namespace
              EffectNamed(source.shader,"gta_vehicle_paint3",true) || EffectNamed(source.shader,"gta_vehicle_mesh",true));
         if (secondUV) mesh->surface |= Protocol::SurfaceFlags::SecondUV;
         if (source.damageWeights) mesh->surface |= Protocol::SurfaceFlags::DamageWeights;
-        if (secondUV || source.damageWeights || ((source.emissive || source.decal) && source.hasColor))
+        // The glass VS passes vertex RGB but replaces the channel index in A with one.
+        if (secondUV || source.damageWeights || (source.hasColor &&
+            (source.emissive || source.decal || EffectNamed(source.shader,"gta_vehicle_vehglass",true))))
             mesh->colors.resize(source.vertexCount);
         std::vector<uint16_t> boneMap;
         if (source.hasSkinning)
@@ -6140,7 +6144,8 @@ namespace
                 if (movingParts.any())
                     carBones = std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats));
             }
-            for (const auto& mesh : resolveModelMeshes(candidate))
+            const auto& modelMeshes = resolveModelMeshes(candidate);
+            for (const auto& mesh : modelMeshes)
             {
                 if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
                     (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
@@ -6155,6 +6160,13 @@ namespace
                 instance.owner = candidate.entity;
                 instance.surfaceOverride = candidate.surface;
                 instance.colorRgb8 = isCar ? vehiclePaint.Resolve(*mesh) : 0u;
+                // The outer lens and the controlled bulbs share a diffuse
+                // atlas. Ordinary windshields use the same glass effect.
+                if (isCar && (mesh->materialFlags & Protocol::InstanceFlags::ThinGlass) && mesh->grcTexture)
+                    instance.lensGlass = std::ranges::any_of(modelMeshes, [&](const auto& other) {
+                        return (other->materialFlags & Protocol::InstanceFlags::VehicleLamp) &&
+                            other->grcTexture == mesh->grcTexture;
+                    });
                 instance.contact = contact;
                 instance.waterZ = waterZ;
                 if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
@@ -7651,7 +7663,7 @@ namespace
                 }
                 if (!mesh.storefront && !mesh.uvs.empty())
                 {
-                    const bool lens = (mesh.materialFlags & Protocol::InstanceFlags::VehicleLamp) != 0;
+                    const bool lens = instance.lensGlass || (mesh.materialFlags & Protocol::InstanceFlags::VehicleLamp) != 0;
                     const bool detailed = lens || instance.detailedTexture || (mesh.cutout && !mesh.decal);
                     diffuseSlot = PublishTexture(instance.overrideTexture, detailed, serial, now, decodeBudget, texBytes, lens, instance.closeTexture);
                     if (!diffuseSlot && diffuse != instance.overrideTexture)
@@ -7790,7 +7802,8 @@ namespace
                 if (out.Flags & Protocol::InstanceFlags::CarPaint)
                     Protocol::SetCoating(out,paintFinish,mesh.paintCoverage);
                 if (out.Flags & Protocol::InstanceFlags::ThinGlass)
-                    Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f);
+                    Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f,
+                        instance.lensGlass && diffuseSlot);
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
         if (sweepCaches)
