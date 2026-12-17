@@ -1381,6 +1381,16 @@ float3 ShadingNormal(uint offset, uint face, float2 bary, float3x4 transform,
     return geometric;
 }
 
+float3 VertexTint(uint c, bool packedUV)
+{
+    return packedUV ? float3((c>>20u)&15u,(c>>24u)&15u,c>>28u)/15.0 : UnpackRgba8(c).rgb;
+}
+
+float2 OverlayUV(uint c, bool packedUV)
+{
+    return packedUV ? (float2(c&1023u,(c>>10u)&1023u)-512.0)/256.0 : UnpackHalf2(c);
+}
+
 float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
 {
     // A decal floating a few cm above a road spans much more ray distance at
@@ -1737,15 +1747,20 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         else if (surface.x & 64u)
             tex *= UnpackRgba8(surface.z).rgb;
+        float2 uv1 = uv;
+        bool vertexTint = (stamp.w & 2u) != 0u;
+        bool secondUV = (surface.x & 4u) != 0u;
+        if (material.y && (vertexTint || (isVehicle && surface.y && secondUV)))
+        {
+            const uint3 aux = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
+            const float a = 1.0-bary.x-bary.y;
+            if (vertexTint)
+                tex *= VertexTint(aux.x,secondUV)*a + VertexTint(aux.y,secondUV)*bary.x + VertexTint(aux.z,secondUV)*bary.y;
+            if (secondUV)
+                uv1 = OverlayUV(aux.x,vertexTint)*a + OverlayUV(aux.y,vertexTint)*bary.x + OverlayUV(aux.z,vertexTint)*bary.y;
+        }
         if (isVehicle && surface.y)
         {
-            float2 uv1 = uv;
-            if ((surface.x & 4u) && material.y)
-            {
-                const uint3 aux = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
-                uv1 = UnpackHalf2(aux.x) * (1.0 - bary.x - bary.y) +
-                    UnpackHalf2(aux.y) * bary.x + UnpackHalf2(aux.z) * bary.y;
-            }
             if (surface.y >> 16u)
             {
                 float4 livery = SampleTextureRGBA(surface.y >> 16u, uv1);

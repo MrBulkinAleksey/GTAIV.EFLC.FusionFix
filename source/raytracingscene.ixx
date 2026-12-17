@@ -125,6 +125,7 @@ namespace
         bool decal = false;
         bool emitterCover = false;
         bool reflector = false;
+        bool vertexTint = false;
         bool storefront = false;
         bool emissive = false;
         bool emissiveNight = false;
@@ -2266,10 +2267,12 @@ namespace
         const bool secondUV = source.uv1Type && source.uvType && !source.emissive && !source.decal &&
             (EffectNamed(source.shader,"gta_vehicle_paint1",true) || EffectNamed(source.shader,"gta_vehicle_paint2",true) ||
              EffectNamed(source.shader,"gta_vehicle_paint3",true) || EffectNamed(source.shader,"gta_vehicle_mesh",true));
+        mesh->vertexTint = source.hasColor && !source.emissive && !source.decal &&
+            (EffectNamed(source.shader,"gta_vehicle_mesh",true) || EffectNamed(source.shader,"gta_vehicle_badges",true));
         if (secondUV) mesh->surface |= Protocol::SurfaceFlags::SecondUV;
         if (source.damageWeights) mesh->surface |= Protocol::SurfaceFlags::DamageWeights;
         // The glass VS passes vertex RGB but replaces the channel index in A with one.
-        if (secondUV || source.damageWeights || (source.hasColor &&
+        if (secondUV || mesh->vertexTint || source.damageWeights || (source.hasColor &&
             (source.emissive || source.decal || EffectNamed(source.shader,"gta_vehicle_vehglass",true))))
             mesh->colors.resize(source.vertexCount);
         std::vector<uint16_t> boneMap;
@@ -2418,7 +2421,29 @@ namespace
                 if (hasNormals && !normalsFailed.load(std::memory_order_relaxed) &&
                     !ReadVertexNormal(source, vAddr, mesh->normals[i]))
                     normalsFailed.store(true, std::memory_order_relaxed);
-                if (secondUV)
+                if (secondUV && mesh->vertexTint)
+                {
+                    // The native mesh shader multiplies s0 by vertex RGB.
+                    // Keep the independent dirt coordinates in the same word.
+                    const uint32_t c = Read<uint32_t>(vAddr + source.colorOffset);
+                    const uint32_t r = source.rgbaColor ? c & 255u : (c>>16)&255u;
+                    const uint32_t b = source.rgbaColor ? (c>>16)&255u : c & 255u;
+                    const auto channel = [](uint32_t x) { return (x+8u)/17u; };
+                    const auto coord = [&](unsigned axis) {
+                        float x;
+                        if (source.uv1Type == 2)
+                        {
+                            const auto h = Read<uint16_t>(vAddr + source.uv1Offset + axis*2);
+                            x = std::bit_cast<float>((uint32_t(h & 0x8000u)<<16) |
+                                ((uint32_t(h & 0x7fffu)<<13) + (112u<<23)));
+                        }
+                        else x = Read<float>(vAddr + source.uv1Offset + axis*4);
+                        return std::isfinite(x) ? uint32_t(std::clamp(x*256.f+512.5f,0.f,1023.f)) : 512u;
+                    };
+                    mesh->colors[i] = coord(0) | (coord(1)<<10) | (channel(r)<<20) |
+                        (channel((c>>8)&255u)<<24) | (channel(b)<<28);
+                }
+                else if (secondUV)
                 {
                     if (source.uv1Type == 2) mesh->colors[i] = Read<uint32_t>(vAddr + source.uv1Offset);
                     else
@@ -2791,6 +2816,7 @@ namespace
                         ObservedBlend(modelId, geometry, shader) : 0u;
                     const bool alphaDraw = additiveBlend == ObservedAlpha;
                     if (alphaDraw) additiveBlend = 0;
+                    const bool badge = EffectNamed(shader,"gta_vehicle_badges",true);
                     const bool overlay = (bucket == 2 || alphaDraw) && (LayerPreset(shader) || AlphaPreset(shader));
                     if (strong && !additiveBlend) additiveBlend = Protocol::Additive;
                     const bool vehicleLamp = EffectNamed(shader, "gta_vehicle_lightsemissive", true);
@@ -2805,13 +2831,13 @@ namespace
                     const bool pedPropForward = selection == DrawableMeshes::PedProp && forward;
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
-                    if (forward && !storefront && !opaqueFragment && !emissive && !overlay && !pedPropForward &&
+                    if (forward && !badge && !storefront && !opaqueFragment && !emissive && !overlay && !pedPropForward &&
                         !(MaterialFamily(shader, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
                     {
                         ++skipped;
                         continue;
                     }
-                    result.push_back({ geometry, shader, bucket == 2 || bucket == 3 || pedPropForward || (emissive && !reflectiveFixture),
+                    result.push_back({ geometry, shader, badge || bucket == 2 || bucket == 3 || pedPropForward || (emissive && !reflectiveFixture),
                         (bucket == 2 || overlay) && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal, bone });
                 }
             }
@@ -7811,6 +7837,7 @@ namespace
                 if (hidePlayerHead && instance.playerHead) out.SetCameraVisible(false);
                 if (mesh.emitterCover) out.SetEmitterCover(true);
                 if (mesh.reflector) out.SetPlanarReflector(true);
+                if (mesh.vertexTint) out.SetVertexTint(true);
                 out.DiffuseTextureSlot = diffuseSlot;
                 // Transition coverage and seed own the upper sixteen bits.
                 out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?

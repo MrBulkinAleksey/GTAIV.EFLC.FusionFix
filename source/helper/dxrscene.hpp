@@ -3335,6 +3335,7 @@ namespace DxrScene
                 static_assert(coverBit == Protocol::InstanceFlags::ArticulatedPart);
                 meta.extraFlags = instance.Flags & ~(0xffu | coverBit);
                 if (instance.EmitterCover()) meta.extraFlags |= coverBit;
+                if (instance.VertexTint() && bottom.colors) meta.extraFlags |= 2u;
                 meta.blockerInfo = i >= shared->DynamicCount && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;
                 if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&

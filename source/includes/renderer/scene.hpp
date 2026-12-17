@@ -304,6 +304,15 @@ namespace RenderScene
             AlbedoRgb8 = enabled ? (AlbedoRgb8 | bit) : (AlbedoRgb8 & ~bit);
         }
         constexpr bool PlanarReflector() const { return (AlbedoRgb8 & (1u << 26)) != 0; }
+
+        // HasColors modulates base colour. With SecondUV, retain the two
+        // overlay coordinates as signed fixed point and tint as RGB444.
+        constexpr void SetVertexTint(bool enabled)
+        {
+            constexpr uint32_t bit = 1u << 27;
+            AlbedoRgb8 = enabled ? (AlbedoRgb8 | bit) : (AlbedoRgb8 & ~bit);
+        }
+        constexpr bool VertexTint() const { return (AlbedoRgb8 & (1u << 27)) != 0; }
     };
 
     // Texture-driven finishes retain both material maps. Zero keeps the
