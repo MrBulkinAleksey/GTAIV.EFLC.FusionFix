@@ -327,7 +327,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 32768 | Two glass displacements and reflected tint | Look through both side windows from the bonnet and rotate the camera. |
 | 65536 | Sun focusing by nearby curved vehicle glass | In bright sunlight check the ground behind a windshield. Flat panes should retain ordinary transmission. |
 | 131072 | Material-specific wet response | Compare masonry, cloth, paint and metal during rain and drying. |
-| 262144 | Stable dynamic and static slots | Wait for a full scene packet. Compare `DXR scene slots`, metadata uploads and scene CPU time while driving. |
+| 262144 | Stable dynamic and static slots | Compare `DXR scene slots`, metadata uploads and scene CPU time while driving. |
 | 524288 | Full-packet TLAS updates and the relative compaction threshold | Compare `DXR TLAS decisions`, rebuilds, updates, build and trace time with traffic at the instance cap. |
 | 1048576 | One-frame surface lighting reuse | Enable adaptive GI and ray counters in the normal view. Compare `lighting skips`, diffuse traversal and surface shading while panning past sunlit walls and moving shadows. |
 | 2097152 | Variance-guided GI | Enable adaptive GI and inspect `DXR adaptive GI per frame`. Check convergence on a wall and near moving shadows. |
@@ -341,7 +341,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 536870912 | Paint, glass and sky refinements | Compare SSR and DXR from the hood facing sunlit traffic. Watch the windscreen, roof highlights and cloud tile boundaries. |
 | 1073741824 | Directional volume refinements | With volume light boost enabled, check shafts under a bridge and a post crossing one headlamp. |
 
-The shadow grid stores 32768 additional triangle hints in a 128 KiB ring. Each hint must pass a current opaque triangle intersection. Prepared receivers use 24 bytes per half-resolution cell, about 11.9 MiB at 1080p. Allocation failure keeps the original decode path. Measure with the switch both ways on bandwidth-limited GPUs. The pose filter compares all matrices referenced by nonzero vertex weights. Car deformation still uses the full palette.
+The shadow grid stores 32768 additional triangle hints in a 128 KiB ring. Each hint must pass a current opaque triangle intersection. Prepared receivers use 24 bytes per half-resolution cell, about 11.9 MiB at 1080p. Allocation failure keeps the original decode path. Measure with the switch both ways on bandwidth-limited GPUs. The adapter checks poses at each scene submission up to 32 m, every two source frames out to 55 m and every four beyond. Objects behind the camera past 32 m also use a four-frame period so that reflected animations and shadows can advance. A missed phase is serviced at the next available submission. Check a walking figure behind the camera in a window reflection. The pose filter compares all matrices referenced by nonzero vertex weights. Car deformation still uses the full palette.
 
 The cloud reflection map grows from 512 × 512 to 768 × 768 with a smaller allocation fallback. After a full refresh it updates one 256 × 256 tile per continuous frame. A cycle takes nine frames at the larger size. Check fast weather changes and camera cuts separately. The SSR composite filters premultiplied colour and transmittance together using surface gloss.
 

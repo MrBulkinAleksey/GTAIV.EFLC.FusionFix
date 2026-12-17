@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "helper/dxrbuildplan.hpp"
+#include "renderer/acceleration.hpp"
 
 namespace
 {
@@ -105,4 +106,43 @@ TEST(scene_top_plan_keeps_descriptors_on_in_place_pose_refits)
     const Plan reorder(true,0u,0u);
     CHECK(reorder.gather == (Plan::Panes | Plan::Emitters | Plan::Shadows | Plan::World));
     CHECK(reorder.build == reorder.gather);
+}
+
+TEST(scene_build_options_preserve_other_quality_bits)
+{
+    RenderScene::FrameData frame{};
+    frame.Fx.Paint.DisabledQuality = 0x80000001u;
+    RenderScene::AccelerationOptions options{};
+    options.compactWorld = false;
+    options.weightedPoses = false;
+    options.Apply(frame);
+    auto decoded = RenderScene::AccelerationOptions::Read(frame);
+    CHECK(!decoded.compactWorld && !decoded.weightedPoses);
+    CHECK(decoded.stableSlots && decoded.stableTop);
+    RenderScene::AccelerationOptions{}.Apply(frame);
+    CHECK(frame.Fx.Paint.DisabledQuality == 0x80000001u);
+}
+
+TEST(scene_pose_schedule_catches_missed_phases_and_rear_motion)
+{
+    constexpr RenderScene::PoseCadence cadence{32.f,55.f,0.12f,2,4,4};
+    RenderScene::FrameData frame{};
+    frame.WorldToClip[3][1] = 1;
+    float transform[3][4]{};
+    transform[1][3] = -40;
+    frame.FrameIndex = 5;
+    CHECK(RenderScene::PoseCadence{}.Due(frame,transform,0,4));
+    CHECK(!cadence.Due(frame,transform,0,4));
+    CHECK(cadence.Due(frame,transform,0,1));
+    CHECK(cadence.Due(frame,transform,0,3)); // No packet on scheduled frame 4.
+    transform[1][3] = 32;
+    CHECK(cadence.Due(frame,transform,0,4));
+    transform[1][3] = 40;
+    CHECK(!cadence.Due(frame,transform,0,4));
+    CHECK(cadence.Due(frame,transform,1,4));
+    transform[1][3] = 60;
+    frame.FrameIndex = 1;
+    CHECK(cadence.Due(frame,transform,0,UINT32_MAX));
+    frame.Flags = RenderScene::ReflectionFlags::ResetCache;
+    CHECK(cadence.Due(frame,transform,0,0));
 }

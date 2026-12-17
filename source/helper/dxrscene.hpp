@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 #include "renderer/writer.hpp"
+#include "renderer/acceleration.hpp"
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
 #include "dxr_instance_index.hpp"
@@ -2688,6 +2689,7 @@ namespace DxrScene
             // thread while the driver is still creating the initial DXR PSOs.
             const auto disabled = shared->Frame.Fx.DisabledOptimizations |
                 (warmingUp ? Protocol::PerfDisable::GpuGather : 0u);
+            const auto options = Protocol::AccelerationOptions::Read(shared->Frame);
             const bool sparse = !(disabled & Protocol::PerfDisable::SparseUploads);
             if (!sparse) BeginPacket();
             // Read only CPU mirrors until the upload packet is actually needed.
@@ -2770,7 +2772,7 @@ namespace DxrScene
                     { return shared->Instances[i].Id == id; }) != InstanceIndex::Missing;
             };
             // Every pointer retained by the plan must survive the eviction loop.
-            poses.Prepare(!(shared->Frame.Fx.Paint.DisabledQuality & 134217728u),
+            poses.Prepare(options.weightedPoses,
                 [&](uint64_t id) { return !scanInstances || inUse(id); });
             const auto totalDynUploadBytes = poses.uploadBytes;
             const auto totalDynScratchBytes = poses.scratchBytes;
@@ -2915,12 +2917,13 @@ namespace DxrScene
                 previousDescs.size() == placedInstances && !residentMeta.empty();
             // Compaction can move a BLAS without changing its mesh ID. A
             // texture delta can invalidate coverage without changing a slot.
-            const bool motion = shared->MotionOnly && !evicted && !staticDiffuseChanged && !newBottoms &&
+            const bool sameOrdering = options.stableSlots == !slotOrder.empty();
+            const bool motion = shared->MotionOnly && sameOrdering && !evicted && !staticDiffuseChanged && !newBottoms &&
                 shared->DynamicCount <= shared->InstanceCount && comparable && previousDynamicCount == shared->DynamicCount;
             const auto dynamic = shared->DynamicCount;
             const auto total = shared->InstanceCount;
             const auto* fixed = shared->Instances + dynamic;
-            const bool ordered = !(shared->Frame.Fx.Paint.DisabledQuality & 262144u);
+            const bool ordered = options.stableSlots;
             bool reuseStatic = motion;
             bool geometryChanged = false;
             if (!motion)
@@ -3317,8 +3320,7 @@ namespace DxrScene
             // descriptor list and unchanged BLAS leave every TLAS valid.
             const auto nextMode = (disabled & (Protocol::PerfDisable::Subsets |
                 Protocol::PerfDisable::GpuGather | Protocol::PerfDisable::ShadowTop | Protocol::PerfDisable::ReuseSubsets)) |
-                ((shared->Frame.Fx.Paint.DisabledQuality & 1024u) ? FullWorld : 0u) |
-                ((shared->Frame.Fx.Paint.DisabledQuality & 524288u) ? 0u : StableTop);
+                (options.compactWorld ? 0u : FullWorld) | (options.stableTop ? StableTop : 0u);
             const bool dirty = !comparable || (!sparse && !motion) || count != placedInstances || changed ||
                 !updatedBottoms.empty() || nextMode != subsetMode;
             membershipChanged |= count != placedInstances || nextMode != subsetMode ||
