@@ -1,6 +1,7 @@
 // Both primary-ray and raster visibility resolve to a common surface.
 // Raster cutouts can continue through the same TLAS as the camera rays.
 Texture2D<uint4> rasterVisibility : register(t21);
+struct EffectCorner { float3 offset; uint uv; };
 struct SceneBillboard
 {
     float3 position; float radius;
@@ -8,6 +9,9 @@ struct SceneBillboard
     float2 size; float2 uvMin;
     float2 uvMax;
     uint textureSlot; uint flags;
+    EffectCorner corners[3];
+    uint3 colors;
+    float rotation;
 };
 StructuredBuffer<SceneBillboard> sceneBillboards : register(t22);
 Texture2D<float4> hudOverlayTex : register(t23);
@@ -1124,40 +1128,76 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
     if (!tileCount) return;
     float3 glow = 0.0;
     float3 blended = 0.0;
-    float transmission = 1.0;
+    float3 transmission = 1.0;
     for (uint ti=0u; ti<tileCount; ++ti)
     {
         SceneBillboard b = sceneBillboards[tileBillboards[ti]];
         float3 offset = b.position - ray.Origin;
         float t = dot(offset, ray.Direction);
-        if (t <= ray.TMin || t >= reach) continue;
+        if (t+b.radius <= ray.TMin || t-b.radius > reach+0.01) continue;
         float3 delta = offset - ray.Direction * t;
-        float r2 = max(0.001, b.radius * b.radius);
-        if (dot(delta, delta) >= r2) continue;
-        float3 front = EyePosition() - b.position;
-        float frontLen2 = dot(front, front);
-        if (frontLen2 < 1e-4) continue;
-        front *= rsqrt(frontLen2);
-        float denom = dot(front, ray.Direction);
-        if (abs(denom) < 1e-4) continue;
-        t = dot(front, offset) / denom;
-        if (t <= ray.TMin || t >= reach) continue;
-        float3 right = normalize(cross(abs(front.z) < 0.99 ? float3(0,0,1) : float3(0,1,0), front));
-        float3 up = cross(front, right);
-        float3 v = ray.Direction * t - offset;
-        float2 halfExt = all(b.size > 0.0) ? b.size : b.radius.xx;
-        float2 coord = float2(dot(v, right), dot(v, up)) / halfExt;
-        if (any(abs(coord) > 1.0)) continue;
-        float4 texel = float4(1.0, 1.0, 1.0, saturate(1.0 - dot(coord, coord)));
-        if (b.textureSlot)
+        if (dot(delta,delta) > b.radius*b.radius) continue;
+        float2 uv;
+        float4 tint = float4(b.color,abs(b.opacity));
+        float4 texel = 1.0;
+        if (b.flags & 8u)
         {
-            float2 uv = lerp(b.uvMin, b.uvMax, coord * 0.5 + 0.5);
-            texel = SampleTextureRGBA(b.textureSlot, uv);
+            float3 a = b.corners[0].offset;
+            float3 e1 = b.corners[1].offset-a;
+            float3 e2 = b.corners[2].offset-a;
+            float3 h = cross(ray.Direction,e2);
+            float det = dot(e1,h);
+            if (abs(det) < 1e-8) continue;
+            float3 origin = -offset-a;
+            float3 q = cross(origin,e1);
+            float2 bc = float2(dot(origin,h),dot(ray.Direction,q))/det;
+            float3 bary = float3(1.0-bc.x-bc.y,bc);
+            if (any(bary < 0.0)) continue;
+            t = dot(e2,q)/det;
+            if (t <= ray.TMin || t > reach+0.01) continue;
+            uv = UnpackHalf2(b.corners[0].uv)*bary.x + UnpackHalf2(b.corners[1].uv)*bary.y +
+                UnpackHalf2(b.corners[2].uv)*bary.z;
+            tint *= UnpackRgba8(b.colors.x)*bary.x + UnpackRgba8(b.colors.y)*bary.y + UnpackRgba8(b.colors.z)*bary.z;
         }
-        float alpha = saturate(texel.a * abs(b.opacity));
+        else
+        {
+            float3 front = EyePosition() - b.position;
+            float frontLen2 = dot(front, front);
+            if (frontLen2 < 1e-4) continue;
+            front *= rsqrt(frontLen2);
+            float denom = dot(front, ray.Direction);
+            if (abs(denom) < 1e-4) continue;
+            t = dot(front, offset) / denom;
+            if (t <= ray.TMin || t >= reach) continue;
+            float3 right = normalize(cross(abs(front.z) < 0.99 ? float3(0,0,1) : float3(0,1,0), front));
+            float3 up = cross(front, right);
+            float3 v = ray.Direction * t - offset;
+            float2 halfExt = all(b.size > 0.0) ? b.size : b.radius.xx;
+            float2 axis = float2(dot(v,right),dot(v,up));
+            float sn, cs;
+            sincos(b.rotation,sn,cs);
+            float2 coord = float2(cs*axis.x+sn*axis.y,cs*axis.y-sn*axis.x)/halfExt;
+            if (any(abs(coord) > 1.0)) continue;
+            texel.a = saturate(1.0-dot(coord,coord));
+            uv = lerp(b.uvMin,b.uvMax,coord*0.5+0.5);
+        }
+        if (b.textureSlot) texel = SampleTextureRGBA(b.textureSlot,uv);
+        float alpha = saturate(texel.a*tint.a);
+        uint test = (b.flags >> 8u) & 7u;
+        if (test)
+        {
+            uint refValue = b.flags >> 24u;
+            uint value = (uint)round(alpha*255.0);
+            if (!(test & (value < refValue ? 1u : value == refValue ? 2u : 4u))) continue;
+        }
+        if (b.flags & 16u)
+        {
+            transmission *= saturate(tint.rgb*texel.rgb);
+            continue;
+        }
         if (alpha <= 0.002) continue;
         if (b.flags & 1u) alpha *= saturate((reach - t) / max(0.05, b.radius * 0.6));
-        float3 rgb = b.color * texel.rgb;
+        float3 rgb = tint.rgb * texel.rgb;
         if (b.opacity < 0.0)
         {
             if (b.flags & 2u)
@@ -1169,7 +1209,9 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
                 if (cOff)
                 {
                     uint base = cOff - 1u;
-                    uint words = sharedLightGrid[ClusterHeaders + base / 10u];
+                    // The legacy grid writes all eight words and has no header.
+                    uint header = (disabledOptimizations & 4096u) ? 255u : sharedLightGrid[ClusterHeaders + base / 10u];
+                    uint words = header & 255u;
                     float3 localLit = 0.0;
                     uint litCount = 0u;
                     while (words && litCount < 6u)
@@ -1181,7 +1223,11 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
                         {
                             uint bit = firstbitlow(mask);
                             mask &= mask - 1u;
-                            LocalLight l = lights[w * 32u + bit];
+                            uint index = w*32u+bit;
+                            if (index >= lightCount) continue;
+                            if (header & DenseCluster) index = lightOrder[index >> 2u][index & 3u];
+                            if (index >= lightCount) continue;
+                            LocalLight l = lights[index];
                             float3 toL = l.position - b.position;
                             float d2 = dot(toL, toL);
                             float rx = d2 * l.inverseRadius * l.inverseRadius;
@@ -1189,7 +1235,7 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
                             float att = RangeAttenuation(l, 1.0 - rx);
                             float3 lDir = toL * rsqrt(max(d2, 1e-4));
                             float hg = 0.55 + 0.45 * pow(saturate(dot(-ray.Direction, lDir)), 2.0);
-                            if (l.outerCos > 0.0)
+                            if (l.flags & LightFlagSpot)
                             {
                                 float cone = saturate((dot(-lDir, l.direction) - l.outerCos) / max(0.01, l.innerCos - l.outerCos));
                                 att *= cone;

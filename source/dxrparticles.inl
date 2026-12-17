@@ -90,7 +90,7 @@ void ObserveBufferedSprites(IDirect3DDevice9* device, INT base, UINT first, UINT
                 static thread_local std::vector<uint8_t> batch;
                 batch.assign(s->data+start,s->data+start+vertices*stride);
                 lock.unlock();
-                ObserveSprites(device,0,vertices,triangles,nullptr,D3DFMT_UNKNOWN,batch.data(),stride);
+                ObserveSprites(device,D3DPT_TRIANGLELIST,0,vertices,triangles,nullptr,D3DFMT_UNKNOWN,batch.data(),stride);
             }
         }
         else

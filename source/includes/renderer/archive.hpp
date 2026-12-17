@@ -15,7 +15,7 @@ namespace RenderScene::Archive
     struct Header
     {
         uint32_t magic = 0x43534646u; // FFSC
-        uint32_t format = 5, protocol = Version, frameBytes = sizeof(FrameData);
+        uint32_t format = 6, protocol = Version, frameBytes = sizeof(FrameData);
         uint32_t instanceBytes = sizeof(Instance), count = 0;
     };
     struct Record
@@ -238,11 +238,12 @@ namespace RenderScene::Archive
                 (((h.format == 1 || h.format == 2) && h.protocol == 42) ||
                  (h.format == 3 && h.protocol == 43) ||
                  (h.format == 4 && (h.protocol == 44 || h.protocol == 45)) ||
+                 (h.format == 5 && h.protocol == 46) ||
                  (h.format == expected.format && h.protocol == Version)) &&
                 h.frameBytes == (h.format < 5 ? LegacyFrameBytes : sizeof(FrameData)) &&
                 h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
-            Require(h.format == expected.format || upgrade, "legacy scene archive requires an adapter");
+            Require(h.format >= 5 || upgrade, "legacy scene archive requires an adapter");
             frameBytes = h.frameBytes;
             count = h.count;
             protocol = h.protocol;
@@ -260,7 +261,9 @@ namespace RenderScene::Archive
                 "scene stream does not start with a full packet");
             FrameExtras extra{};
             if (hasExtras) Read(&extra,sizeof(extra));
+            constexpr size_t oldStride = offsetof(Billboard, Corners);
             const auto length = Size(r,hasExtras ? &extra : nullptr) - (sizeof(FrameData)-frameBytes)
+                - (protocol < 47 ? extra.billboards*(sizeof(Billboard)-oldStride) : 0)
                 + (hasWater + hasDetail)*sizeof(WaterGrid);
             const size_t prefix = sizeof(r) + (hasExtras ? sizeof(extra) : 0);
             bytes += length;
@@ -312,7 +315,13 @@ namespace RenderScene::Archive
                 ++p.Serial;
             }
             p.BillboardCount = extra.billboards;
-            take(p.Billboards,extra.billboards*sizeof(Billboard));
+            if (protocol >= 47)
+                take(p.Billboards,extra.billboards*sizeof(Billboard));
+            else for (uint32_t i=0; i<extra.billboards; ++i)
+            {
+                p.Billboards[i] = {};
+                take(&p.Billboards[i],oldStride);
+            }
             for (uint32_t i=0; i<extra.billboards; ++i)
                 Require(p.Billboards[i].TextureSlot <= MaxTextureSlots,"invalid billboard texture slot");
             if (!r.index || extra.horizonSerial)

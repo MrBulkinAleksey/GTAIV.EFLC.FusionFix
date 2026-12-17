@@ -4350,13 +4350,10 @@ namespace
 
     struct CapturedSprite
     {
-        Protocol::Sprite sprite;
         uint32_t frame;
-        float width,height;
-        float uvMin[2], uvMax[2];
+        Protocol::Billboard effect{};
         uintptr_t d3dTex;
         uint32_t texW, texH;
-        bool isDecal, inEffectLayer;
         std::shared_ptr<IDirect3DBaseTexture9> textureRef;
     };
     struct PendingBillboardTex
@@ -4374,11 +4371,11 @@ namespace
     }
 
     // Consume a CPU copy only. Never read a mapped device buffer here.
-    void ObserveSprites(IDirect3DDevice9* device, UINT first, UINT vertices, UINT triangles,
+    void ObserveSprites(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT first, UINT vertices, UINT triangles,
         const void* indices, D3DFORMAT format, const void* data, UINT stride)
     {
         if (RenderSkip::decalTarget || !reflectionsEnabled.load(std::memory_order_relaxed) || !data || stride < 28 || stride > 256 ||
-            triangles < 2 || triangles > 65536 || (triangles&1) || spriteDraws.size() >= Protocol::MaxBillboards ||
+            !triangles || triangles > 65536 || spriteDraws.size() >= Protocol::MaxBillboards ||
             (indices && format != D3DFMT_INDEX16 && format != D3DFMT_INDEX32)) return;
         auto* real = RageDirect3DDevice9::RealDevice(device);
         IDirect3DVertexShader9* vs = nullptr;
@@ -4391,8 +4388,28 @@ namespace
         if (FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) ||
             (dst != D3DBLEND_ONE && dst != D3DBLEND_INVSRCALPHA && dst != D3DBLEND_SRCCOLOR && dst != D3DBLEND_ZERO) ||
             FAILED(real->GetVertexShaderConstantF(0,world[0],4))) return;
-        // Also admit alpha-blended / multiplicative dynamic decal quads (skidmarks, bullet holes, blood, blast marks).
-        if (!isSprite && dst == D3DBLEND_ONE) return;
+        namespace B = Protocol::BillboardFlags;
+        DWORD blend = 0, src = 0;
+        if (isSprite && ((triangles & 1u) || (type != D3DPT_TRIANGLELIST && triangles != 2))) return;
+        if (!isSprite && (dst == D3DBLEND_ONE || FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend))
+            return;
+        uint32_t flags = (RenderSkip::effectTarget ? B::Covered : 0u) |
+            (isSprite ? B::SoftDepth | B::Lit : B::Triangle | B::Lit);
+        if (!isSprite)
+        {
+            if (FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src))) return;
+            if ((dst == D3DBLEND_SRCCOLOR && src == D3DBLEND_ZERO) || (dst == D3DBLEND_ZERO && src == D3DBLEND_DESTCOLOR))
+                flags = (flags & ~B::Lit) | B::Multiply;
+            else if (dst != D3DBLEND_INVSRCALPHA) return;
+        }
+        DWORD enabled = 0, ref = 0, func = 0;
+        if (SUCCEEDED(real->GetRenderState(D3DRS_ALPHATESTENABLE,&enabled)) && enabled &&
+            SUCCEEDED(real->GetRenderState(D3DRS_ALPHAREF,&ref)) && SUCCEEDED(real->GetRenderState(D3DRS_ALPHAFUNC,&func)))
+        {
+            if (func == D3DCMP_NEVER) return;
+            if (func >= D3DCMP_LESS && func < D3DCMP_ALWAYS)
+                flags |= ((func-1u) << B::TestShift) | ((ref&255u) << B::ReferenceShift);
+        }
         IDirect3DVertexDeclaration9* decl = nullptr;
         if (FAILED(real->GetVertexDeclaration(&decl)) || !decl) return;
         D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH+1]{};
@@ -4410,8 +4427,7 @@ namespace
             if (e.Usage == D3DDECLUSAGE_COLOR && e.Type == D3DDECLTYPE_D3DCOLOR) color = e.Offset;
             if (e.Usage == D3DDECLUSAGE_TEXCOORD && (e.Type == D3DDECLTYPE_FLOAT2 || e.Type == D3DDECLTYPE_FLOAT4)) texcoord = e.Offset;
         }
-        const bool worldQuadDecal = !isSprite && pos <= stride-12 && color <= stride-4 && texcoord <= stride-8;
-        if (!worldQuadDecal && (pos > stride-12 || size > stride-8 || color > stride-4)) return;
+        if (pos > stride-12 || color > stride-4 || (isSprite ? size > stride-12 : texcoord > stride-8)) return;
         uintptr_t boundD3D = 0;
         uint32_t boundW = 0, boundH = 0;
         std::shared_ptr<IDirect3DBaseTexture9> textureRef;
@@ -4436,89 +4452,117 @@ namespace
             else baseTex->Release();
         }
         const auto frame = FrameHistory::Frame();
-        for (UINT i = 0; i < triangles*3 && i < 3072 && spriteDraws.size() < Protocol::MaxBillboards; i += 6)
-        {
-            UINT index = !indices && vertices==triangles*2 ? (i/6)*4 : i;
+        // A strip or fan uses N+2 entries. Only the buffered particle mirror
+        // supplies a compact sequence of four vertices per two list triangles.
+        const bool compact = type == D3DPT_TRIANGLELIST && !indices && vertices == triangles*2;
+        const auto vertex = [&](UINT tri, UINT k, uintptr_t& address) {
+            UINT i = tri*3+k;
+            if (type == D3DPT_TRIANGLESTRIP) i = tri+k;
+            else if (type == D3DPT_TRIANGLEFAN) i = k ? tri+k : 0u;
+            else if (compact) i = (tri/2)*4+(tri&1)+k;
             if (indices)
             {
                 const UINT bytes = format == D3DFMT_INDEX16 ? 2 : 4;
-                index = 0;
-                if (!Copy(&index,uintptr_t(indices)+i*bytes,bytes)) break;
+                const uint64_t ptr = uint64_t(uintptr_t(indices))+i*bytes;
+                i = 0;
+                if (ptr > UINTPTR_MAX-bytes || !Copy(&i,uintptr_t(ptr),bytes)) return false;
             }
-            if (index < first || index-first >= vertices) continue;
-            const auto address = uint64_t(uintptr_t(data)) + uint64_t(index)*stride;
-            if (address > UINTPTR_MAX-stride) continue;
-            float p[3], corner[2];
-            uint32_t argb = 0;
-            if (worldQuadDecal)
-            {
-                float loP[3] = { 1e9f, 1e9f, 1e9f }, hiP[3] = { -1e9f, -1e9f, -1e9f };
-                const UINT vertsPerQuad = (!indices && vertices == triangles*2) ? 4u : 6u;
-                bool okQuad = Copy(&argb, uintptr_t(address) + color, 4) && (argb >> 24);
-                for (UINT v = 0; okQuad && v < vertsPerQuad; ++v)
-                {
-                    UINT vi = (!indices && vertices == triangles*2) ? (i/6)*4 + v : i + v;
-                    if (indices)
-                    {
-                        const UINT bytes = format == D3DFMT_INDEX16 ? 2 : 4;
-                        vi = 0;
-                        if (!Copy(&vi, uintptr_t(indices) + (i + v)*bytes, bytes)) { okQuad = false; break; }
-                    }
-                    if (vi < first || vi - first >= vertices) { okQuad = false; break; }
-                    float vp[3];
-                    if (!Copy(vp, uintptr_t(data) + size_t(vi)*stride + pos, sizeof(vp))) { okQuad = false; break; }
-                    for (int k = 0; k < 3; ++k) { loP[k] = (std::min)(loP[k], vp[k]); hiP[k] = (std::max)(hiP[k], vp[k]); }
-                }
-                if (!okQuad) continue;
-                for (int k = 0; k < 3; ++k) p[k] = 0.5f * (loP[k] + hiP[k]);
-                corner[0] = 0.5f * (hiP[0] - loP[0]);
-                corner[1] = 0.5f * (std::max)(hiP[1] - loP[1], hiP[2] - loP[2]);
-                if (corner[0] < 0.006f && corner[1] < 0.006f) continue;
-            }
-            else if (!Copy(p,uintptr_t(address)+pos,sizeof(p)) || !Copy(corner,uintptr_t(address)+size,sizeof(corner)) ||
-                !Copy(&argb,uintptr_t(address)+color,4) || !(argb >> 24)) continue;
-            float uvMin[2] = { 0.0f, 0.0f }, uvMax[2] = { 1.0f, 1.0f };
-            if (texcoord <= stride-8)
-            {
-                float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
-                const UINT vertsPerQuad = (!indices && vertices == triangles*2) ? 4u : 6u;
-                bool anyUv = false;
-                for (UINT v = 0; v < vertsPerQuad; ++v)
-                {
-                    UINT vi = (!indices && vertices == triangles*2) ? (i/6)*4 + v : i + v;
-                    if (indices)
-                    {
-                        const UINT bytes = format == D3DFMT_INDEX16 ? 2 : 4;
-                        vi = 0;
-                        if (!Copy(&vi, uintptr_t(indices) + (i + v)*bytes, bytes)) break;
-                    }
-                    if (vi < first || vi - first >= vertices) continue;
-                    float uv[2];
-                    if (Copy(uv, uintptr_t(data) + size_t(vi)*stride + texcoord, sizeof(uv)) &&
-                        std::isfinite(uv[0]) && std::isfinite(uv[1]) && std::abs(uv[0]) <= 8.f && std::abs(uv[1]) <= 8.f)
-                    {
-                        lo[0] = (std::min)(lo[0], uv[0]); lo[1] = (std::min)(lo[1], uv[1]);
-                        hi[0] = (std::max)(hi[0], uv[0]); hi[1] = (std::max)(hi[1], uv[1]);
-                        anyUv = true;
-                    }
-                }
-                if (anyUv && hi[0] > lo[0] + 1e-4f && hi[1] > lo[1] + 1e-4f)
-                {
-                    uvMin[0] = lo[0]; uvMin[1] = lo[1];
-                    uvMax[0] = hi[0]; uvMax[1] = hi[1];
-                }
-            }
-            Protocol::Sprite s{};
-            s.Radius = std::sqrt(corner[0]*corner[0] + corner[1]*corner[1]);
-            if (!(s.Radius > 0.006f && s.Radius < 5.f)) continue;
+            if (i < first || i-first >= vertices) return false;
+            const auto ptr = uint64_t(uintptr_t(data))+uint64_t(i)*stride;
+            if (ptr > UINTPTR_MAX-stride) return false;
+            address = uintptr_t(ptr);
+            return true;
+        };
+        const auto position = [&](uintptr_t address, float* out) {
+            float p[3];
+            if (!Copy(p,address+pos,sizeof(p))) return false;
             for (int k = 0; k < 3; ++k)
             {
-                s.Position[k] = world[3][k] + p[0]*world[0][k] + p[1]*world[1][k] + p[2]*world[2][k];
-                s.Color[k] = float((argb >> (16-8*k)) & 255u)/255.f;
+                out[k] = world[3][k]+p[0]*world[0][k]+p[1]*world[1][k]+p[2]*world[2][k];
+                if (!(std::abs(out[k]) < 20000.f)) return false;
             }
-            if (!std::ranges::all_of(s.Position,[](float v){ return std::abs(v) < 20000.f; })) continue;
-            s.Opacity = (dst == D3DBLEND_ONE ? 1.f : -1.f)*float(argb >> 24)/255.f;
-            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1]),{uvMin[0],uvMin[1]},{uvMax[0],uvMax[1]},boundD3D,boundW,boundH,worldQuadDecal,RenderSkip::effectTarget != nullptr,textureRef});
+            return true;
+        };
+        const auto readUV = [&](uintptr_t address, float* uv) {
+            return texcoord <= stride-8 && Copy(uv,address+texcoord,8) &&
+                std::abs(uv[0]) <= 8.f && std::abs(uv[1]) <= 8.f;
+        };
+        for (UINT tri = 0; tri < triangles && tri < 1024 && spriteDraws.size() < Protocol::MaxBillboards; tri += isSprite ? 2 : 1)
+        {
+            CapturedSprite draw{};
+            auto& b = draw.effect;
+            b.Flags = flags;
+            if (!isSprite)
+            {
+                bool valid = true;
+                for (UINT j = 0; j < 3; ++j)
+                {
+                    uintptr_t addr;
+                    float uv[2];
+                    uint32_t argb;
+                    auto& v = b.Corners[j];
+                    if (!vertex(tri,j,addr) || !position(addr,v.Offset) || !readUV(addr,uv) || !Copy(&argb,addr+color,4))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    v.UV = PackHalf2(uv[0],uv[1]);
+                    b.Colors[j] = (argb & 0xff00ff00u) | ((argb >> 16) & 255u) | ((argb & 255u) << 16);
+                    for (int k = 0; k < 3; ++k) b.Position[k] += v.Offset[k]/3.f;
+                }
+                if (!valid) continue;
+                float r2 = 0.f;
+                for (auto& v : b.Corners)
+                {
+                    float d2 = 0.f;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        v.Offset[k] -= b.Position[k];
+                        d2 += v.Offset[k]*v.Offset[k];
+                    }
+                    r2 = (std::max)(r2,d2);
+                }
+                b.Radius = std::sqrt(r2);
+                b.Opacity = -1.f;
+                std::fill_n(b.Color,3,1.f);
+            }
+            else
+            {
+                uintptr_t addr;
+                float corner[3];
+                uint32_t argb;
+                if (!vertex(tri,0,addr) || !position(addr,b.Position) || !Copy(corner,addr+size,sizeof(corner)) ||
+                    !std::isfinite(corner[2]) || !Copy(&argb,addr+color,4) || !(argb >> 24)) continue;
+                b.Rotation = corner[2];
+                b.Radius = std::sqrt(corner[0]*corner[0]+corner[1]*corner[1]);
+                for (int k = 0; k < 3; ++k) b.Color[k] = float((argb >> (16-8*k)) & 255u)/255.f;
+                b.Opacity = (dst == D3DBLEND_ONE ? 1.f : -1.f)*float(argb >> 24)/255.f;
+                for (int k = 0; k < 2; ++k)
+                {
+                    b.Size[k] = std::abs(corner[k]) > 0.001f ? std::abs(corner[k]) : b.Radius;
+                    b.UvMin[k] = 9.f;
+                    b.UvMax[k] = -9.f;
+                }
+                for (UINT v = 0; v < 6; ++v)
+                {
+                    float uv[2];
+                    if (!vertex(tri+v/3,v%3,addr) || !readUV(addr,uv)) continue;
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        b.UvMin[k] = (std::min)(b.UvMin[k],uv[k]);
+                        b.UvMax[k] = (std::max)(b.UvMax[k],uv[k]);
+                    }
+                }
+                for (int k = 0; k < 2; ++k)
+                    if (b.UvMax[k] <= b.UvMin[k]+1e-4f) { b.UvMin[k] = 0.f; b.UvMax[k] = 1.f; }
+            }
+            if (!(b.Radius > 0.006f && b.Radius < 5.f)) continue;
+            draw.frame = frame;
+            draw.d3dTex = boundD3D;
+            draw.texW = boundW;
+            draw.texH = boundH;
+            draw.textureRef = textureRef;
+            spriteDraws.push_back(std::move(draw));
         }
     }
 
@@ -4552,25 +4596,18 @@ namespace
             const auto weight=[&](const auto& s) {
                 return std::abs(s.Opacity)*s.Radius*s.Radius/(1.f+distance2(s.Position,out.EyePosition));
             };
-            return weight(a.sprite)<weight(b.sprite);
+            return weight(a.effect)<weight(b.effect);
         });
         uint32_t billboardCount = 0;
         for (auto it = spriteDraws.rbegin(); it != spriteDraws.rend(); ++it)
         {
-            const auto& s = it->sprite;
+            const auto& s = it->effect;
             if (distance2(s.Position,out.EyePosition) > 85.f*85.f) continue;
             if (link.shared && billboardCount < Protocol::MaxBillboards)
             {
                 const uint32_t idx = billboardCount++;
                 auto& b = link.shared->Billboards[idx];
-                std::copy_n(s.Position,3,b.Position);
-                b.Radius = s.Radius;
-                std::copy_n(s.Color,3,b.Color);
-                b.Opacity = s.Opacity;
-                b.Size[0] = it->width > 0.001f ? it->width : s.Radius;
-                b.Size[1] = it->height > 0.001f ? it->height : s.Radius;
-                b.UvMin[0] = it->uvMin[0]; b.UvMin[1] = it->uvMin[1];
-                b.UvMax[0] = it->uvMax[0]; b.UvMax[1] = it->uvMax[1];
+                b = s;
                 uint32_t texSlot = 0u;
                 if (it->d3dTex && it->texW >= 8 && it->texH >= 8)
                 {
@@ -4585,18 +4622,20 @@ namespace
                         link.moreToSend = true;
                 }
                 b.TextureSlot = texSlot;
-                b.Flags = (it->isDecal ? 2u : 3u) | (it->inEffectLayer ? 4u : 0u);
                 pendingBillboardTex[idx] = { it->d3dTex, it->texW, it->texH };
             }
-            if (fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
+            if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
             for (uint32_t j = 0; j < fx.Particles; ++j)
                 duplicate |= distance2(s.Position,fx.Particle[j].Position) < 0.01f*s.Radius*s.Radius;
             if (!duplicate)
             {
-                fx.ParticleShape[fx.Particles][0]=it->width;
-                fx.ParticleShape[fx.Particles][1]=it->height;
-                fx.Particle[fx.Particles++]=s;
+                std::copy_n(s.Size,2,fx.ParticleShape[fx.Particles]);
+                auto& particle = fx.Particle[fx.Particles++];
+                std::copy_n(s.Position,3,particle.Position);
+                std::copy_n(s.Color,3,particle.Color);
+                particle.Radius = s.Radius;
+                particle.Opacity = s.Opacity;
             }
         }
         if (link.shared) link.shared->BillboardCount = billboardCount;

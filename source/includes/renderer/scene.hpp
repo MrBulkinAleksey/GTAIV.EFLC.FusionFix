@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 46;
+    constexpr uint32_t Version = 47;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -425,15 +425,30 @@ namespace RenderScene
         uint32_t ColorRgb8;
         uint32_t PackedNormal; // signed 10:10:10 normal (X, Y, Z in [-511..511])
     };
+    namespace BillboardFlags
+    {
+        constexpr uint32_t SoftDepth = 1u, Lit = 2u, Covered = 4u, Triangle = 8u, Multiply = 16u;
+        // Alpha acceptance mask in bits 8..10 (less, equal, greater), reference byte in bits 24..31.
+        // Zero mask disables comparison. Producers should discard never-passing draws.
+        constexpr uint32_t TestShift = 8u, ReferenceShift = 24u;
+    }
+    struct EffectCorner
+    {
+        float Offset[3]; // relative to the bounding sphere centre in world units
+        uint32_t UV;     // two binary16 components
+    };
     struct Billboard
     {
         float Position[3], Radius;
         float Color[3], Opacity; // negative = alpha-blended, positive = additive
         float Size[2], UvMin[2];
         float UvMax[2];
-        uint32_t TextureSlot, Flags; // 1 soft depth, 2 scene-lit alpha, 4 covered by optional effect layer
+        uint32_t TextureSlot, Flags;
+        EffectCorner Corners[3];
+        uint32_t Colors[3]; // RGBA8, least significant byte first
+        float Rotation;     // radians for a camera-facing quad
     };
-    static_assert(sizeof(Billboard) == 64);
+    static_assert(sizeof(Billboard) == 128 && offsetof(Billboard, Corners) == 64);
     namespace RasterDisable
     {
         constexpr uint32_t HiZ = 1u, Reservoirs = 2u, Spatial = 4u, Adaptive = 8u;

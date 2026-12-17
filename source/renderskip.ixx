@@ -90,7 +90,7 @@ export namespace RenderSkip
     void (*pTextureWritten)(IDirect3DBaseTexture9*) = nullptr;
     void (*pBufferedSpriteObserver)(IDirect3DDevice9*, INT, UINT, UINT, UINT) = nullptr;
     // User-memory draws only. The pointers expire when the original draw returns.
-    void (*pSpriteObserver)(IDirect3DDevice9*, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT) = nullptr;
+    void (*pSpriteObserver)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT) = nullptr;
     // A ticker spans a batch. A vehicle or signal lens is armed by the draw observer for one draw.
     IDirect3DSurface9* (*pReflectionHistory)(bool lens) = nullptr;
     IDirect3DSurface9* (*pVehicleGlassHistory)(IDirect3DDevice9*) = nullptr;
@@ -1248,18 +1248,18 @@ namespace RenderSkip
             if (depth > 0 && stack[depth - 1].kind == None && pSpriteObserver)
             {
                 if (type == D3DPT_TRIANGLELIST && count <= 65536)
-                    pSpriteObserver(device, 0, count * 3, count, nullptr, D3DFMT_UNKNOWN, data, stride);
-                else if ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count == 2)
-                    pSpriteObserver(device, 0, 4, 2, nullptr, D3DFMT_UNKNOWN, data, stride);
+                    pSpriteObserver(device,type, 0, count * 3, count, nullptr, D3DFMT_UNKNOWN, data, stride);
+                else if ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count <= 65536)
+                    pSpriteObserver(device,type, 0, count + 2, count, nullptr, D3DFMT_UNKNOWN, data, stride);
             }
             return D3D_OK;
         }
         if (pDrawObserver)
             pDrawObserver(device, type, count);
         if (pSpriteObserver && type == D3DPT_TRIANGLELIST && count <= 65536)
-            pSpriteObserver(device,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
-        if (pSpriteObserver && (type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)
-            pSpriteObserver(device,0,4,2,nullptr,D3DFMT_UNKNOWN,data,stride);
+            pSpriteObserver(device,type,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
+        if (pSpriteObserver && (type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count<=65536)
+            pSpriteObserver(device,type,0,count+2,count,nullptr,D3DFMT_UNKNOWN,data,stride);
         if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
         return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
@@ -1270,14 +1270,14 @@ namespace RenderSkip
         if (DropDraw())
         {
             if (depth > 0 && stack[depth - 1].kind == None && pSpriteObserver &&
-                (type == D3DPT_TRIANGLELIST || ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count == 2)) && indices)
-                pSpriteObserver(device, minIndex, vertices, count, indices, format, data, stride);
+                (type == D3DPT_TRIANGLELIST || ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count <= 65536)) && indices)
+                pSpriteObserver(device,type, minIndex, vertices, count, indices, format, data, stride);
             return D3D_OK;
         }
         if (pDrawObserver)
             pDrawObserver(device, type, count);
-        if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)) && indices)
-            pSpriteObserver(device,minIndex,vertices,count,indices,format,data,stride);
+        if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count<=65536)) && indices)
+            pSpriteObserver(device,type,minIndex,vertices,count,indices,format,data,stride);
         if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
         return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }

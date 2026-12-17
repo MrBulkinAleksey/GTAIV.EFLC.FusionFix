@@ -1,6 +1,6 @@
 # RenderScene with GTA IV
 
-The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 5 with scene protocol 46. The bundled replay command also accepts format 4 with protocol 44 or 45, format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 6 with scene protocol 47. The bundled replay command also accepts format 5 with protocol 46, format 4 with protocol 44 or 45, format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
 
 ## Start without game assets
 
@@ -166,7 +166,9 @@ A host can optionally supply camera layers on `Targets`. Provide `layerDepth` (R
 
 Match the camera projection, jitter and viewport. Use single-sample 2D textures in non-pixel shader resource state and keep them alive through GPU completion. Leave the pointers null to render entirely from the scene. The optional `SurfaceFlags::FlakeFinish` material uses object-space grain, gloss from alpha and a reflectance channel selected by `ReflectanceShift`. Use `GlossInAlpha` without flakes for other specular maps with this channel layout. LOD transition coverage owns the upper sixteen surface bits during fades.
 
-Optional inputs in protocol 46 are part of each frame, including frames that reuse geometry.
+Protocol 47 adds world-space effect triangles and rotated sprites to the per-frame billboard stream. Use a bounding sphere and `BillboardFlags::Triangle` with three centre-relative offsets, binary16 UV pairs and RGBA8 colours. The alpha comparison mask selects less, equal and greater outcomes against the reference byte. A zero mask disables the test. `Multiply` filters the underlying colour. Quads accept a rotation in radians. Format 6 stores these fields, and the reader zero-extends the previous 64-byte records. The `effects` line in `--scene-info` reports what reached each frame.
+
+Optional inputs introduced in protocol 46 are part of each frame, including frames that reuse geometry.
 
 - `FrameData::Materials.Normals` describes up to four normal swizzles. A one-based index starting at `SurfaceFlags::NormalLayoutShift` selects a rule. The shader takes X from `XBelow` when the sample dotted with `Mask` is at most `Threshold`, otherwise from `XAbove`. Set both indices equal for a fixed swizzle. Zero selects RG. Screen normals default to RGB UNORM. A positive `ChannelScale` enables fractional refinement from alpha.
 - The upper seven surface bits encode an optional tangent slope scale. Code zero uses the default. For codes 1–127 the scale is `(code - 1) / 32`. `WeightedSpecular` uses the RGB bytes of `Instance::Tint` as UNORM weights for the specular sample and the alpha byte as a square-root encoded gloss exponent. The shader multiplies the decoded exponent by texture alpha before converting to roughness. Leave the tint flag clear when using this encoding. Explicit PBR maps take priority.
