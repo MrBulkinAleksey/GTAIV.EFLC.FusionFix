@@ -1189,7 +1189,8 @@ namespace DxrReflections
                         cb.giMode |= 524288u;
                     if (hudOverlay)
                         cb.giMode |= 1048576u;
-                    if (frame->Fx.Debug >= 21u && raster.cloudVolume && raster.skyCloudLut && raster.renderClouds &&
+                    if (frame->Fx.Debug >= 21u && !(options & Protocol::RasterExperiment::NoClouds) &&
+                        raster.cloudVolume && raster.skyCloudLut && raster.renderClouds &&
                         raster.cloudBaseVol && raster.cloudDetailVol && raster.skyCloudLutTex &&
                         raster.skyTransmittanceLut && raster.cloudsHistory[0])
                         cb.giMode |= 2097152u;
@@ -1198,7 +1199,8 @@ namespace DxrReflections
                     if (singleStep && !(cb.giMode & 256u) &&
                         (options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect)
                         cb.giMode |= 32768u;
-                    if (frame->Fx.Debug >= 21u && (cb.giMode & 8u) && (cb.giMode & 32768u) &&
+                    if (frame->Fx.Debug >= 21u && !(options & Protocol::RasterExperiment::NoNrd) &&
+                        (cb.giMode & 8u) && (cb.giMode & 32768u) &&
                         nrd.Ready() && raster.prepareNrd && raster.resolveNrd && !raster.nrdPipeFailed)
                         cb.giMode |= 8388608u;
                     if (independent) cb.giMode |= 64u;
