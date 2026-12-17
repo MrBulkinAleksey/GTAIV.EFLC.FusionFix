@@ -2933,6 +2933,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     {
         float t;
         uint tag;
+        float3 mirrorLight;
+        if (solid && !water && PlanarReflection(p,ray.Direction,reach,mirrorLight)) colour = mirrorLight;
         float4 emission = ReflectionEmission(ray,reach,t,tag,EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
         paneWeight *= paneWeight;

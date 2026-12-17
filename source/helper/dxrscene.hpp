@@ -3139,7 +3139,8 @@ namespace DxrScene
                 }
                 desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
                     (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
-                if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
+                if (instance.PlanarReflector()) desc.InstanceMask = 0x40;
+                else if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
                 storefronts += storefront;
                 if (storefront)
                 {

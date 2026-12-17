@@ -141,6 +141,7 @@ cbuffer NeeGuides : register(b1)
     float4 cutoutReference;
     float4 spriteSpheres[8];
     uint4 spriteGroups[4]; // two 64-bit masks per register
+    uint4 reflectorTiles[18]; // two rows of 64 tiles per register
 };
 
 cbuffer Constants : register(b0)
@@ -5177,6 +5178,44 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
                     0.002, false, confidence, 1.0, true);
 }
 
+// Exact polygon coverage in a short segment around the visible receiver.
+// The inset is excluded from all world masks, including its own bounce.
+bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 radiance)
+{
+    radiance = 0.0;
+    uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
+    if (!(reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u)))) return false;
+    RayDesc probe;
+    probe.Origin = EyePosition();
+    probe.Direction = direction;
+    probe.TMin = max(nearClip,reach-0.045);
+    probe.TMax = reach+0.006;
+    if (probe.TMin >= probe.TMax) return false;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(scene,RAY_FLAG_NONE,0x40u,probe);
+    while (q.Proceed()) {}
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    float3 normal = normalize(mul((float3x3)q.CommittedObjectToWorld3x4(),float3(0,0,1)));
+    if (dot(normal,direction) >= 0.0) return false;
+    RayDesc ray;
+    ray.Origin = probe.Origin + direction*q.CommittedRayT() + normal*0.003;
+    ray.Direction = reflect(direction,normal);
+    ray.TMin = 0.004;
+    ray.TMax = max(1.0,maxRayDistance);
+    HitInfo hit;
+    bool found = TraceMaterial(ray,RAY_FLAG_NONE,false,hit);
+    float distanceHit = found ? hit.t : ray.TMax;
+    float3 background;
+    if (found) background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,false,false,true);
+    else background = SkyRadiance(ray.Direction);
+    float source;
+    uint tag;
+    uint mask = 8u | StorefrontMask;
+    float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask);
+    radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
+    return all(isfinite(radiance));
+}
+
 struct ReflectionJob
 {
     uint2 pixel;
@@ -8905,6 +8944,18 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (flags & FlagFog) fog = FogAt(id.xy, valid ? length(relativePos) : 96.0);
     float4 spray = WaterSpray(id.xy,relativePos,valid);
     const float depth = dot(worldToClip[3].xyz, relativePos);
+    float3 mirrorLight;
+    if (valid && depth > 0.01 && PlanarReflection(id.xy,relativePos/max(0.01,length(relativePos)),length(relativePos),mirrorLight))
+    {
+        RayDesc camera;
+        camera.Origin = EyePosition();
+        camera.Direction = normalize(relativePos);
+        camera.TMin = nearClip;
+        camera.TMax = length(relativePos);
+        mirrorLight *= PaneTransmission(camera,camera.TMax,8u | StorefrontMask);
+        litComposite[id.xy] = float4(lerp(mirrorLight*fog.a+fog.rgb,spray.rgb,spray.a),source.a);
+        return;
+    }
     if (!valid || !surface || depth <= 0.01 || depth > 100.0)
     {
         litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);

@@ -38,6 +38,7 @@ module;
 #include <unordered_set>
 #include <vector>
 #include "FusionLog.hpp"
+#include "carmirrorstable.hxx"
 #include "nightshadows/ShadowAllocationCE.hpp"
 #include "nightshadows/ShadowFloatingPointState.hpp"
 
@@ -123,6 +124,7 @@ namespace
         bool cutout = false;
         bool decal = false;
         bool emitterCover = false;
+        bool reflector = false;
         bool storefront = false;
         bool emissive = false;
         bool emissiveNight = false;
@@ -5241,6 +5243,108 @@ namespace
         published.store(std::move(empty));
     }
 
+    struct MirrorInset
+    {
+        const CarMirrorGlass* glass;
+        std::shared_ptr<const Mesh> mesh;
+        uint8_t bone;
+    };
+
+    // Match the fitted planes against the loaded drawable once per model.
+    // Replacements without a matching glass patch keep their own material.
+    void AddMirrors(const Candidate& car, uintptr_t modelInfo, const std::vector<std::shared_ptr<const Mesh>>& meshes,
+        const std::vector<SkinMatrix>* bones, Snapshot& scene, Stats& stats)
+    {
+        if (!modelInfo || meshes.empty() || car.distanceSquared > CloseTextureRadiusSquared) return;
+        struct Layout { uint64_t signature = 0; std::vector<MirrorInset> insets; };
+        static std::unordered_map<uint32_t,Layout> layouts;
+        const auto hash = Read<uint32_t>(modelInfo+0x3c);
+        auto& layout = layouts[hash];
+        uint64_t signature = 1;
+        for (const auto& m : meshes) signature = signature*16777619u ^ m->id;
+        if (signature != layout.signature)
+        {
+            layout.signature = signature;
+            layout.insets.clear();
+            for (const auto& glass : CarMirrorTable)
+            {
+                if (glass.model != hash || glass.corners < 3 || glass.corners > 8) continue;
+                unsigned matches = 0;
+                float closest = 1.f;
+                uint8_t bone = 255;
+                for (const auto& m : meshes)
+                {
+                    if (m->emissive || (m->materialFlags & Protocol::InstanceFlags::ThinGlass)) continue;
+                    for (size_t i=0; i<m->positions.size(); ++i)
+                    {
+                        const auto& p = m->positions[i];
+                        float x = p[0]-glass.centre[0], y = p[1]-glass.centre[1], z = p[2]-glass.centre[2];
+                        const auto project = [&](const float* a) { return x*a[0]+y*a[1]+z*a[2]; };
+                        float d = std::abs(project(glass.normal));
+                        if (d > 0.008f) continue;
+                        const auto inside = [&](const float* a) {
+                            return std::abs(project(a)) <= 1.12f*(a[0]*a[0]+a[1]*a[1]+a[2]*a[2]);
+                        };
+                        if (!inside(glass.right) || !inside(glass.up)) continue;
+                        ++matches;
+                        if (d >= closest || i >= m->skin.size()) continue;
+                        closest = d;
+                        const auto& v = m->skin[i];
+                        const auto strongest = std::max_element(v.weights,v.weights+4);
+                        bone = v.bones[strongest-v.weights];
+                    }
+                }
+                if (matches < 3) continue;
+                auto mesh = std::make_shared<Mesh>();
+                mesh->id = ++nextMeshId;
+                mesh->reflector = true;
+                for (uint32_t i=0; i<glass.corners; ++i)
+                {
+                    mesh->positions.push_back({glass.outline[i][0],glass.outline[i][1],0.f});
+                    if (i >= 2) mesh->indices.insert(mesh->indices.end(),{0u,i-1u,i});
+                }
+                layout.insets.push_back({&glass,std::move(mesh),bone});
+            }
+        }
+        for (const auto& inset : layout.insets)
+        {
+            if (scene.instances.size() >= Protocol::MaxInstances) break;
+            const auto& glass = *inset.glass;
+            const auto* pose = bones && inset.bone < bones->size() ? &(*bones)[inset.bone] : nullptr;
+            Instance item{};
+            item.mesh = inset.mesh;
+            item.modelIndex = car.model;
+            item.flags = car.flags;
+            item.owner = car.entity;
+            const float* axes[] = {glass.right,glass.up,glass.normal,glass.centre};
+            for (int c=0; c<4; ++c)
+            {
+                float v[3]{};
+                for (int k=0; k<3; ++k)
+                {
+                    v[k] = axes[c][k];
+                    if (pose)
+                        v[k] = axes[c][0]*pose->m[0][k] + axes[c][1]*pose->m[1][k] +
+                            axes[c][2]*pose->m[2][k] + (c == 3 ? pose->m[3][k] : 0.f);
+                }
+                for (int r=0; r<3; ++r)
+                {
+                    const auto& a = car.placement.rows[r];
+                    item.objectToWorld[r][c] = a[0]*v[0]+a[1]*v[1]+a[2]*v[2]+(c == 3 ? a[3] : 0.f);
+                }
+            }
+            float length2 = 0.f;
+            for (auto& row : item.objectToWorld)
+            {
+                row[3] += 0.002f*row[2];
+                length2 += row[2]*row[2];
+            }
+            if (!(length2 > 0.5f)) continue;
+            stats.triangles += item.mesh->indices.size()/3;
+            scene.instances.push_back(std::move(item));
+        }
+    }
+
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
         static const CpuScopes::Id collectId("DXR.Collect");
@@ -6196,6 +6300,7 @@ namespace
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
             {
+                AddMirrors(candidate,models[candidate.model].info,modelMeshes,carBones.get(),*snapshot,stats);
                 AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info,
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
             }
@@ -7205,7 +7310,7 @@ namespace
             }
             const auto& b = old.instances[j];
             if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
-                a.signTrack != b.signTrack || a.deform != b.deform || a.playerHead != b.playerHead ||
+                a.signTrack != b.signTrack || a.deform != b.deform || a.playerHead != b.playerHead || a.lensGlass != b.lensGlass ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.closeTexture != b.closeTexture ||
                 a.surfaceOverride != b.surfaceOverride || a.colorRgb8 != b.colorRgb8)
                 return false;
@@ -7705,6 +7810,7 @@ namespace
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 if (hidePlayerHead && instance.playerHead) out.SetCameraVisible(false);
                 if (mesh.emitterCover) out.SetEmitterCover(true);
+                if (mesh.reflector) out.SetPlanarReflector(true);
                 out.DiffuseTextureSlot = diffuseSlot;
                 // Transition coverage and seed own the upper sixteen bits.
                 out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?

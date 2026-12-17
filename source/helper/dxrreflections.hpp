@@ -1332,6 +1332,11 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SceneExtrasOffset, &extras, sizeof(extras));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + MaterialsOffset,
                     &frame->Materials, sizeof(frame->Materials));
+                ReflectorTiles mirrorTiles{};
+                if (lighting || (sceneView && rasterView && frame->Fx.Debug >= 21u))
+                    ProjectReflectors(scene,cb,mirrorTiles);
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + ReflectorOffset,
+                    mirrorTiles.data(),sizeof(mirrorTiles));
                 if (SpriteGroups::Enabled(frame->Fx))
                 {
                     const auto groups = SpriteGroups::Build(frame->Fx);
@@ -2154,10 +2159,49 @@ namespace DxrReflections
         static_assert(MaterialsOffset - NeeOffset == 38016);
         static_assert(Protocol::MaxEmissionBands == 16 && Protocol::MaxNormalLayouts == 4);
         static constexpr UINT64 SpriteGroupsOffset = MaterialsOffset + sizeof(Protocol::MaterialInputs);
-        // Use the existing alignment gap before b2 without moving any other data.
-        static constexpr UINT64 EffectsOffset = (SpriteGroupsOffset + 255) & ~UINT64(255);
+        static constexpr UINT64 ReflectorOffset = SpriteGroupsOffset + sizeof(SpriteGroups);
+        using ReflectorTiles = std::array<uint32_t,72>; // 64 x 36 bits
+        static constexpr UINT64 EffectsOffset = (ReflectorOffset + sizeof(ReflectorTiles) + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
-        static_assert(SpriteGroupsOffset + sizeof(SpriteGroups) == EffectsOffset);
+        static_assert(ReflectorOffset - NeeOffset == 38912);
+
+        static void ProjectReflectors(const DxrScene::Scene& scene, const Constants& cb, ReflectorTiles& tiles)
+        {
+            for (const auto& inst : scene.MovingInstances())
+            {
+                if (!inst.PlanarReflector() || !inst.CameraVisible()) continue;
+                float facing = 0.f;
+                for (int k=0; k<3; ++k)
+                    facing += (cb.eyePosition[k]-inst.Transform[k][3])*inst.Transform[k][2];
+                if (!(facing > 0.f)) continue;
+                float x0=64, x1=-1, y0=36, y1=-1;
+                bool clipped = false;
+                for (int i=0; i<4; ++i)
+                {
+                    float p[3];
+                    for (int k=0; k<3; ++k)
+                    {
+                        const auto& m = inst.Transform[k];
+                        p[k] = m[3] + ((i&1) ? m[0] : -m[0]) + ((i&2) ? m[1] : -m[1]);
+                    }
+                    const auto project = [&](int row) {
+                        const auto& r = cb.worldToClip[row];
+                        return r[0]*p[0]+r[1]*p[1]+r[2]*p[2]+r[3];
+                    };
+                    const float w = project(3);
+                    if (!(w > 0.001f)) { clipped = true; continue; }
+                    const float x = 32.f*(1.f+project(0)/w);
+                    const float y = 18.f*(1.f-project(1)/w);
+                    x0=std::min(x0,x); x1=std::max(x1,x);
+                    y0=std::min(y0,y); y1=std::max(y1,y);
+                }
+                if (x1 < x0 || y1 < y0) continue;
+                if (clipped) { tiles.fill(~0u); return; }
+                for (int y=int(std::max(0.f,y0-0.1f)); y<=int(std::min(35.f,y1+0.1f)); ++y)
+                    for (int x=int(std::max(0.f,x0-0.1f)); x<=int(std::min(63.f,x1+0.1f)); ++x)
+                        tiles[2*y+x/32] |= 1u << (x&31);
+            }
+        }
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);

@@ -295,6 +295,15 @@ namespace RenderScene
             AlbedoRgb8 = enabled ? (AlbedoRgb8 | cover) : (AlbedoRgb8 & ~cover);
         }
         constexpr bool EmitterCover() const { return (AlbedoRgb8 & (1u << 25)) != 0; }
+
+        // A moving planar inset lies in local XY within [-1,1], facing +Z.
+        // Its backing supplies camera depth and ordinary scene occlusion.
+        constexpr void SetPlanarReflector(bool enabled)
+        {
+            constexpr uint32_t bit = 1u << 26;
+            AlbedoRgb8 = enabled ? (AlbedoRgb8 | bit) : (AlbedoRgb8 & ~bit);
+        }
+        constexpr bool PlanarReflector() const { return (AlbedoRgb8 & (1u << 26)) != 0; }
     };
 
     // Texture-driven finishes retain both material maps. Zero keeps the
