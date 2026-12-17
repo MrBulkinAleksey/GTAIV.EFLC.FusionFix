@@ -87,6 +87,14 @@ void RasterCount(uint kind)
     if (WaveIsFirstLane()) InterlockedAdd(rasterCounts[kind],n);
 }
 
+// MaxInstances is 32768. Zero means no reusable face. Large meshes
+// keep normal shading rather than aliasing a truncated primitive ID.
+uint RasterFace(SurfaceHit surface)
+{
+    return surface.instanceId < 32768u && surface.primitiveId < 131071u ?
+        ((surface.primitiveId+1u)<<15u) | surface.instanceId : 0u;
+}
+
 bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
 {
     face = 0u;
@@ -104,6 +112,7 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
         SurfaceHit behind;
         float3x4 transform;
         if (!IntersectMaterial(ray,RAY_FLAG_NONE,false,false,behind,transform)) return false;
+        face = RasterFace(behind);
         return EvaluateSurface(ray,false,behind,transform,hit);
     }
     float3x4 m = InstanceTransform(id);
@@ -120,14 +129,6 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
     // unmodified visibility hit can reuse the original raster identity.
     if (id < 32768u && packed.y < 131071u) face = ((packed.y+1u)<<15u) | id;
     return ResolveMaterial(ray,false,hit,id,packed.y,bary,m,local);
-}
-
-// MaxInstances is 32768. Zero means no reusable face. Large meshes
-// keep normal shading rather than aliasing a truncated primitive ID.
-uint RasterFace(SurfaceHit surface)
-{
-    return surface.instanceId < 32768u && surface.primitiveId < 131071u ?
-        ((surface.primitiveId+1u)<<15u) | surface.instanceId : 0u;
 }
 
 void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurface s)
@@ -1299,7 +1300,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     hit = (HitInfo)0;
     light = 0.0;
     uint face = RasterFace(surface);
-    if (!face) return false;
+    if (!face || surface.moving || any(surface.shift != 0.0)) return false;
     float3 relative = (ray.Origin-EyePosition())+surface.t*ray.Direction;
     float4 clip = mul(worldToClip,float4(relative,0.0));
     if (!(clip.w > nearClip)) return false;
@@ -1314,6 +1315,10 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     float3 n = UnpackOctUint(s.geometry.y);
     float3 towardEye = -relative/max(distanceToEye,1e-5);
     if (dot(n,-ray.Direction) < 0.15 || dot(n,towardEye) < 0.15) return false;
+    HitInfo candidate = RasterMaterial(s);
+    if (!SurfaceIsStaticMatte(candidate) || candidate.frontFace != surface.front ||
+        candidate.flakes || candidate.coatCode || candidate.customPbr ||
+        (candidate.family & (1u|2048u|16384u))) return false;
     float4 primary = litComposite[pixel];
     if (primary.a == 0.0) return false; // ticker or a surface without a continuation
     // SIGMA applies this term after the bounce passes. Cache users need
@@ -1326,7 +1331,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
 
     // Approximate view-independent reflected radiance only on matte surfaces.
     // Restore the ambient fraction replaced by sampled GI in the camera pass.
-    hit = RasterMaterial(s);
+    hit = candidate;
     hit.t = surface.t;
     float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
     float3 ambient = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*n.z));
@@ -1349,12 +1354,16 @@ uint CellTag(int3 cell, uint normalTag)
         (uint(cell.z & 127) << 23u) | 0x80000000u;
 }
 
-bool LoadIrradiance(uint key, uint tag, out float3 value)
+bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
 {
     uint4 old = worldBounce[((frame^1u)&1u)*WorldSlots + (key & (WorldSlots-1u))];
     value = float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u));
-    uint age = frame-old.w;
-    return age > 0u && age <= 7u && old.x == key && (old.z>>16u) == (Hash(tag)>>16u) && all(isfinite(value));
+    // The write stamp arbitrates concurrent writers. Keep the actual age
+    // of the lighting sample separately across buffer promotions.
+    uint elapsed = frame-old.w;
+    age = elapsed + (old.z>>29u);
+    return elapsed > 0u && elapsed <= 7u && age <= 7u && old.x == key &&
+        ((old.z ^ Hash(tag)) & 0x1fff0000u) == 0u && all(isfinite(value));
 }
 
 // Trace one weighted local shadow for a matte endpoint. A bright occluded
@@ -1413,13 +1422,14 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
     float3 weight = h.albedo*(1.0-f0)*(1.0-h.metallic);
     bool eligible = (giMode & 1024u) && !glossy && SurfaceIsStaticMatte(h) &&
-        !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr && !(h.family & 2048u) &&
+        !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr && !(h.family & (1u|2048u|16384u)) &&
         dot(h.worldNormal,view) >= 0.25 && all(weight >= 0.04);
     bool matte = fastDiffuse && !more && !glossy && SurfaceIsStaticMatte(h) &&
         !(h.family & (2048u|1u|512u)) && !h.customPbr && !areaCount;
     // Cache misses and uncached hits share one copy of both lighting paths.
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
+    uint age = 0u;
     uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
     float3 sky = 0.0, irr = 0.0;
     if (!more && (eligible || matte)) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
@@ -1432,20 +1442,22 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         tag = CellTag(cell,normalTag);
         // Continuations have direct illumination only. Feeding a terminal
         // estimate into one would count the indirect contribution twice.
-        lightingKey = ScreenSlot(at,more ? 0x9e3779b9u : 0u);
+        uint material = Hash(h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family);
+        lightingKey = ScreenSlot(at,material ^ (more ? 0x9e3779b9u : 0u));
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
-        if (giMode & 4u) valid = LoadIrradiance(key,tag,irr);
+        if (giMode & 4u) valid = LoadIrradiance(key,tag,irr,age);
         if (valid) RasterCount(0u);
     }
     // Refresh a fixed quarter of the cells. Promotion alone would freeze the EMA.
-    [branch] if (!valid || ((key+frame)&3u) == 0u)
+    [branch] if (!valid || age >= 4u || ((key+frame)&3u) == 0u)
     {
         [branch] if (matte) light = MatteEndpoint(h,at,weight,sky);
         else light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse);
         if (!eligible) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
-        irr = valid ? lerp(irr,fresh,0.25) : fresh;
+        irr = valid ? lerp(irr,fresh,age >= 4u ? 0.5 : 0.25) : fresh;
+        age = 0u;
         if (giMode & 4u)
         {
             float3 delta = frac(at*4.0)-0.5;
@@ -1457,10 +1469,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
                 int3 other = cell;
                 other[axis] += delta[axis] < 0.0 ? -1 : 1;
                 float3 adjacent;
+                uint adjacentAge;
                 if (LoadIrradiance(RadianceKey(other,lightingKey,h.worldNormal,h.frontFace),
-                    CellTag(other,normalTag),adjacent))
+                    CellTag(other,normalTag),adjacent,adjacentAge))
                 {
-                    float w = abs(delta[axis])*0.5;
+                    float w = abs(delta[axis])*(0.5-0.0625*float(adjacentAge));
                     acc += w*clamp(adjacent,irr*0.5,irr*1.5+0.02);
                     total += w;
                 }
@@ -1472,7 +1485,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     uint prior;
     InterlockedExchange(worldBounce[current].w,frame,prior);
     if (prior != frame)
-        worldBounce[current].xyz = uint3(key,RasterHalf(irr.rg),(Hash(tag)&0xffff0000u)|f32tof16(irr.b));
+        worldBounce[current].xyz = uint3(key,RasterHalf(irr.rg),(age<<29u)|(Hash(tag)&0x1fff0000u)|f32tof16(irr.b));
     return irr*weight+sky;
 }
 
@@ -1613,15 +1626,19 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
             InterlockedMax(thirdArgs[1],size.y);
         }
     }
-    // Partition live lanes by lobe and vertical hemisphere. A wave has at
-    // most 128 lanes, so the four independent byte counts cannot carry.
-    uint bucket = (glossy ? 2u : 0u) | (ray.Direction.z >= 0.0 ? 1u : 0u);
+    // Stable per-wave partition by lobe, material and hemisphere. At most
+    // 128 active lanes fit in one byte per bin without carrying.
+    bool smoothMaterial = h.metallic > 0.5 || h.roughness < 0.3 || h.coatCode != 0u;
+    uint bucket = (smoothMaterial ? 2u : 0u) | (ray.Direction.z >= 0.0 ? 1u : 0u);
     uint unit = 1u << (8u*bucket);
-    uint counts = WaveActiveSum(unit);
-    uint prefix = WavePrefixSum(unit);
-    uint earlier = counts & (unit-1u);
+    uint2 bins = glossy ? uint2(0,unit) : uint2(unit,0);
+    uint2 counts = WaveActiveSum(bins);
+    uint2 prefix = WavePrefixSum(bins);
+    uint earlier = (glossy ? counts.y : counts.x) & (unit-1u);
     uint base = (earlier&255u)+((earlier>>8u)&255u)+((earlier>>16u)&255u);
-    offset = WaveReadLaneFirst(offset)+base+((prefix>>(8u*bucket))&255u);
+    if (glossy) base += (counts.x&255u)+((counts.x>>8u)&255u)+((counts.x>>16u)&255u)+(counts.x>>24u);
+    uint rank = ((glossy ? prefix.y : prefix.x)>>(8u*bucket))&255u;
+    offset = WaveReadLaneFirst(offset)+base+rank;
     if (k == 1u) continuations[offset] = job;
     else rasterEndpoints[offset] = job;
 }
@@ -2373,7 +2390,8 @@ void FinishRasterBounce(uint2 p, uint steps)
 {
     RasterCount(15u);
     uint index = p.y*renderSize.x+p.x;
-    HitInfo hit = RasterMaterial(rasterSurfaces[index]);
+    RasterSurface s = rasterSurfaces[index];
+    HitInfo hit = RasterMaterial(s);
     RayDesc ray = CameraSegment(p);
     bool reuse = (giMode & 3u) && RasterRepresentative(p);
     if (reuse)
@@ -2390,7 +2408,6 @@ void FinishRasterBounce(uint2 p, uint steps)
     float3 bounce = RasterTransport(ray,hit,index,p,reuse,steps,firstDistance);
     float3 clean = all(isfinite(bounce)) ? bounce : 0.0;
 #if defined(DXR_COMPACT_KIND)
-    RasterSurface s = rasterSurfaces[index];
     float2 motion = resolvedMotion[p]*float2(renderSize);
     bool samePixel = (giMode & 128u) && dot(motion,motion) < 0.01;
 #if DXR_COMPACT_KIND == 0
@@ -2485,11 +2502,6 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
             active = true;
             uint index = p.y*renderSize.x+p.x;
             HitInfo h = RasterMaterial(rasterSurfaces[index]);
-            RayDesc ray = CameraSegment(p);
-            packed = index | (steps<<30u);
-            uint seed = Hash(index ^ (frame*0x85ebca6bu));
-            float3 weight = 1.0;
-            SampleRasterRay(h,h.worldNormal,index,0u,seed,weight,ray,glossy);
             // Keep both lobes at full rate on sharp and coated surfaces.
             if (!h.coatCode && !h.flakes && h.roughness >= 0.35 && (giMode & 8388608u) && ((p.x ^ p.y ^ frame) & 1u) &&
                 !((giMode & 3u) && RasterRepresentative(p)))
@@ -2500,6 +2512,11 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
             }
             else
             {
+                RayDesc ray = CameraSegment(p);
+                packed = index | (steps<<30u);
+                uint seed = Hash(index ^ (frame*0x85ebca6bu));
+                float3 weight = 1.0;
+                SampleRasterRay(h,h.worldNormal,index,0u,seed,weight,ray,glossy);
                 float3 d = ray.Direction;
                 uint oct = (d.x >= 0.0 ? 1u : 0u) | (d.y >= 0.0 ? 2u : 0u) | (d.z >= 0.0 ? 4u : 0u);
                 bin = (glossy ? 16u : 0u) | ((h.metallic > 0.5 || h.roughness < 0.3) ? 8u : 0u) | oct;
