@@ -40,6 +40,11 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
     guide.roughness = SpecularRoughness(h);
     guide.diffuse = saturate(h.albedo)*(1.0-h.metallic);
     guide.specular = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
+    if (h.family & 2048u)
+    {
+        float film = CoatFresnel(h,1.0);
+        guide.specular = film + guide.specular*(1.0-film)*(1.0-film);
+    }
     bool valid = stable && !h.emissionChanged && !h.ticker && (!h.dynamic || h.motion.w > 0.0);
     if (valid && prev.w > nearClip)
     {

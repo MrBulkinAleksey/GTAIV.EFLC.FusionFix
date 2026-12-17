@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "renderer/materials.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
@@ -50,6 +51,21 @@ TEST(closed_medium_requires_a_dedicated_boundary_and_preserves_visibility)
     CHECK(!RS::ClosedMedium(item));
     item.Flags |= RS::InstanceFlags::ThinTransmissive;
     CHECK(!RS::SetClosedMedium(item,1.5f,0u));
+}
+
+TEST(scene_material_override_preserves_closed_optics_on_shared_mesh)
+{
+    auto packet = std::make_unique<RS::Packet>();
+    packet->InstanceCount = 2;
+    auto& boundary = packet->Instances[0];
+    boundary.Id = packet->Instances[1].Id = 42;
+    boundary.Flags = RS::InstanceFlags::ThinGlass;
+    CHECK(RS::SetClosedMedium(boundary,1.52f,10u));
+    RS::MaterialLibrary overrides;
+    CHECK(overrides.SetSurface(42,0.2f,0.f,0.04f));
+    overrides.Apply(*packet);
+    CHECK(RS::ClosedMedium(boundary));
+    CHECK(packet->Instances[1].Surface & RS::SurfaceFlags::Pbr);
 }
 
 TEST(pane_pigment_preserves_optics_and_excludes_other_materials)

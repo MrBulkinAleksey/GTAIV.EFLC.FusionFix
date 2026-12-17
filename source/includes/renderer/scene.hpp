@@ -271,7 +271,7 @@ namespace RenderScene
         uint32_t MaterialSlots; // normal/specular slots, or emission band and flags (low) and draw index (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
-        uint32_t Reserved; // emissive multiplier as float bits, packed PBR, coating or thin sheet optics
+        uint32_t Reserved; // emissive multiplier as float bits, packed PBR, coating or optical properties
         uint32_t Contact; // WaterContact kind and optional footprint, one source per Owner
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots

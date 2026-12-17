@@ -5244,9 +5244,11 @@ float3 PaneSky(float3 dir)
 float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
 {
     RayDesc bounce;
-    bounce.Origin = incident.Origin + pane.t * incident.Direction + 0.012 * pane.normal;
+    float3 pos = incident.Origin + pane.t * incident.Direction;
+    float bias = OriginBias(pos,pane.t);
+    bounce.Origin = pos + bias*pane.normal;
     bounce.Direction = reflect(incident.Direction, pane.normal);
-    bounce.TMin = 0.02;
+    bounce.TMin = 0.5*bias;
     bounce.TMax = min(incident.TMax, 40.0);
     HitInfo hit;
     bool solid = TraceMaterial(bounce, RAY_FLAG_NONE, true, hit);
@@ -5298,6 +5300,13 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
         float4 c = asfloat(instanceMeta.Load4(address+64u));
         oldCentre = float3(a.w,b.w,c.w);
         oldNormal = normalize(float3(a.z,b.z,c.z));
+    }
+    else if (!owner)
+    {
+        // Static placements have no transform history. Their current plane
+        // is valid in both frames, even when the camera moves.
+        tracked = true;
+        owner = Hash(q.CommittedInstanceID()+1u);
     }
     float bias = OriginBias(contact,reach);
     ray.Origin = contact + normal*bias;

@@ -60,7 +60,7 @@ namespace RenderScene
                 for (uint32_t i=0; i<p.InstanceCount; ++i)
                 {
                     auto& instance = p.Instances[i];
-                    if (instance.Flags & InstanceFlags::Emissive) continue;
+                    if ((instance.Flags & InstanceFlags::Emissive) || ClosedMedium(instance)) continue;
                     if (auto match = surfaces.find(instance.Id); match != surfaces.end())
                     {
                         instance.Surface |= SurfaceFlags::Pbr;

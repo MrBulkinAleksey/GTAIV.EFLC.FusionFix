@@ -163,17 +163,21 @@ float2 RasterRoughMetal(RasterSurface s)
 uint2 PackPane(float3 transmission, VehiclePane pane)
 {
     float2 n = saturate(PackOctNormal(pane.normal)*0.5+0.5);
+    // A translated or rotating sheet has no static virtual image. Keep the
+    // mixed pane velocity until the previous plane is known.
+    bool moving = pane.motion.w > 0.0 ? dot(pane.motion.xyz,pane.motion.xyz)>1e-8 :
+        instanceMeta.Load(pane.instanceId*MetaStride+160u) != 0u;
     if (any(pane.diffuse > 0.0))
     {
         uint3 t = uint3(round(saturate(transmission)*63.0));
         uint3 d = uint3(round(sqrt(saturate(pane.diffuse))*63.0));
         uint2 oct = uint2(round(n*4095.0));
         return uint2(t.x | (t.y<<6u) | (t.z<<12u) | (oct.x<<18u),
-                     1u | (d.x<<1u) | (d.y<<7u) | (d.z<<13u) | (oct.y<<19u));
+                     1u | (d.x<<1u) | (d.y<<7u) | (d.z<<13u) | (oct.y<<19u) | (moving ? 0x80000000u : 0u));
     }
     uint3 rgb = uint3(round(saturate(transmission)*1023.0));
     uint2 oct = uint2(round(n*65535.0));
-    return uint2(rgb.x | (rgb.y<<10u) | (rgb.z<<20u), (oct.x & ~1u) | (oct.y<<16u));
+    return uint2(rgb.x | (rgb.y<<10u) | (rgb.z<<20u), (oct.x & ~3u) | (oct.y<<16u) | (moving ? 2u : 0u));
 }
 
 void UnpackPane(uint2 packed, out float3 transmission, out float3 diffuse, out float3 normal)
@@ -190,7 +194,7 @@ void UnpackPane(uint2 packed, out float3 transmission, out float3 diffuse, out f
     {
         transmission = float3(x&1023u,(x>>10u)&1023u,(x>>20u)&1023u)/1023.0;
         diffuse = 0.0;
-        normal = UnpackOctUint(y);
+        normal = UnpackOctUint((y & ~3u) | 2u);
     }
 }
 
@@ -3014,6 +3018,9 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         float3 n = 0.0;
         if (paneDist > 0.0)
         {
+            // Foreground transmission and reflection share a pixel. Only
+            // let a dominant sheet replace the mixed motion calculated earlier.
+            imageGuide = (LayerGuide)0;
             float3 transmission, pigment;
             UnpackPane(s.panes,transmission,pigment,n);
             colour = colour*transmission + PaneDiffuseLight(pigment,paneDist,t,emission.a);
@@ -3052,7 +3059,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 radiance = radiance*gEmit.a*backgroundTint + surfaceLight;
                 if (gt >= 0.0) radiance += gEmit.rgb * sourceTint;
                 LayerGuide reflected;
-                if (found)
+                bool movingPane = (s.panes.y & ((s.panes.y & 1u) ? 0x80000000u : 2u)) != 0u;
+                if (found && !movingPane)
                 {
                     radiance = ResolveSpecularLayer(p,0xb6e035u,other,
                         glassRay.Origin+other.paneOffset+other.t*glassRay.Direction,panePos,n,panePos,n,
