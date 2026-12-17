@@ -971,7 +971,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
 float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false, bool skipLampSpheres = false)
 {
     dynamicEmission = 0u;
-    if (lightCount == 0u)
+    if (skipLampSpheres || lightCount == 0u || lampIndices[0].x == 0xffffffffu)
         return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false, vehicleOwner, false, mainReflection);
 
     const float2 start = (ray.Origin.xy - gridOrigin.xy) / 24.0;
@@ -1002,7 +1002,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
     float nearest = solidDistance;
     float3 glow = 0.0;
     [loop]
-    while (!skipLampSpheres && any(mask != 0u))
+    while (any(mask != 0u))
     {
         const uint word = mask.x != 0u ? 0u : 1u;
         const uint bit = firstbitlow(mask[word]) + word * 32u;
@@ -1896,19 +1896,26 @@ struct VehiclePane
     float4 motion;
 };
 
-float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane, bool captureAll = false)
+// Gather transmission to the endpoint and an optional nearer emitter in
+// one traversal. A far pane can arrive before any of the near candidates.
+float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane,
+    bool captureAll, float sourceLimit, out float3 sourceTint)
 {
     pane = (VehiclePane)0;
+    sourceTint = 1.0;
     ray.TMax = min(ray.TMax, limit);
     if (ray.TMax <= ray.TMin) return 1.0;
     if (mask == 8u && EmptySegment(ray,0u)) return 1.0;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
-    uint layers = 0;
+    uint layers = 0u, sourceLayers = 0u;
+    bool complete = false, sourceComplete = sourceLimit <= 0.0;
     while (q.Proceed())
     {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        bool beforeSource = !sourceComplete && q.CandidateTriangleRayT() <= sourceLimit;
+        if (complete && !beforeSource) continue;
         uint address = q.CandidateInstanceID() * MetaStride;
         uint slot = instanceMeta.Load(address + 8u);
         float4 texel = float4(0.7,0.83,0.88,0.22);
@@ -1957,16 +1964,41 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
             float interfaceMask = captureAll ? smoothstep(0.005, 0.08, coverage) : coverage;
             pane.weight = interfaceMask * (2.0 * fresnel / (1.0 + fresnel));
         }
-        through *= lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
-        if (++layers >= 6u || RadiancePeak(through) < 0.01) break;
+        float3 attenuation = lerp(1.0, tint * ((1.0-fresnel)/(1.0+fresnel)), coverage);
+        if (!complete)
+        {
+            through *= attenuation;
+            complete = ++layers >= 6u || RadiancePeak(through) < 0.01;
+        }
+        if (beforeSource)
+        {
+            sourceTint *= attenuation;
+            sourceComplete = ++sourceLayers >= 6u || RadiancePeak(sourceTint) < 0.01;
+        }
+        if (complete && sourceComplete) break;
     }
     return through;
+}
+
+float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane, bool captureAll = false)
+{
+    float3 unused;
+    return TracePaneLayers(ray,limit,mask,captureVehicle,pane,captureAll,0.0,unused);
 }
 
 float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
 {
     VehiclePane unused;
     return TracePanes(ray, limit, mask, false, unused);
+}
+
+float3 PanePair(RayDesc ray, float reach, float source, uint mask, out float3 sourceTint)
+{
+    VehiclePane unused;
+    bool separate = source > 0.0 && source < reach;
+    float3 through = TracePaneLayers(ray,reach,mask,false,unused,false,separate ? source : 0.0,sourceTint);
+    if (!separate) sourceTint = through;
+    return through;
 }
 
 // Estimate the change in beam area across a curved windshield. Flat
@@ -3805,14 +3837,24 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 
 // The shared scene colour can already contain the forward lens draw.
 // Only the part rebuilt off screen needs the full additive contribution.
-float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWeight)
+float3 VisibleEmission(float3 base, float4 emission, uint tag, float screenWeight)
 {
     const float3 background = base * emission.a;
     const uint replay = tag == SirenTag ? 4u : tag >= FirstBandTag && tag < FirstLampTag ? 2u :
                         tag >= FirstControlTag && tag < FirstBandTag ? 1u : 0u;
     if ((tickerInfo.w & replay) && (flags & FlagHasGlassSceneColor) && screenWeight > 0.0)
-        return background + emission.rgb - min(background, emission.rgb * screenWeight);
-    return background + emission.rgb;
+        return emission.rgb - min(background, emission.rgb * screenWeight);
+    return emission.rgb;
+}
+
+float3 CompositeThroughPanes(RayDesc ray, float reach, uint mask, float3 background,
+    float4 emission, float source, uint tag, float screenWeight)
+{
+    float3 sourceTint;
+    float3 through = PanePair(ray,reach,source,mask,sourceTint);
+    // Remove any screen-space duplicate before applying glass attenuation.
+    float3 emitted = VisibleEmission(background,emission,tag,screenWeight);
+    return background*emission.a*through + emitted*sourceTint;
 }
 
 static const uint FlagFog = 1u << 29;
@@ -4387,7 +4429,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
     if (!debugView)
-        light = CompositeEmission(light, emission, dynamicEmission, confidence) * PaneTransmission(reflected, emissionDistance > 0 ? emissionDistance : solid ? hit.t : reflected.TMax);
+        light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,8u,
+            light,emission,emissionDistance,dynamicEmission,confidence);
     if (!solid && emissionDistance < 0.0) return 0.0;
     float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);
     light = light * air.a + air.rgb;
@@ -5132,7 +5175,7 @@ void FinishReflection(ReflectionJob job)
             reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
         }
         float3 sharp = solid && hit.ticker ? radiance : 0.0;
-        float3 foregroundFlash = 0.0;
+        float3 foregroundEmission = 0.0;
         if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
         {
             if (hitDist < 0.0)
@@ -5145,22 +5188,19 @@ void FinishReflection(ReflectionJob job)
                 hitDist = emissionDistance;
                 if (!dynamicEmission) reflectionMotion[id.xy] = 0.0;
             }
-            const float3 combined = CompositeEmission(radiance, emission, dynamicEmission, confidence);
-            sharp = sharp * emission.a + max(0.0, combined - radiance * emission.a);
-            if (dynamicEmission == SirenTag && emissionDistance < hitDist)
-            {
-                // Glass behind a flash still tints the background. Only
-                // trace up to the flash for the added radiance.
-                radiance *= emission.a;
-                foregroundFlash = (combined - radiance) * PaneTransmission(ray, emissionDistance);
-            }
-            else radiance = combined;
+            foregroundEmission = VisibleEmission(radiance,emission,dynamicEmission,confidence);
+            radiance *= emission.a;
+            sharp *= emission.a;
         }
         if ((hitDist > 0.0 || paint) && (!debugView || debugView == 6u))
         {
             VehiclePane pane;
-            float3 through = TracePanes(ray, hitDist > 0.0 ? hitDist : min(ray.TMax, 5.0), 8u, paint, pane);
-            sharp *= through;
+            float3 sourceTint;
+            bool separate = emissionDistance > 0.0 && emissionDistance < hitDist;
+            float3 through = TracePaneLayers(ray,hitDist > 0.0 ? hitDist : min(ray.TMax,5.0),
+                8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint);
+            foregroundEmission *= separate ? sourceTint : through;
+            sharp = sharp*through + max(0.0,foregroundEmission);
             if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
             {
                 if (hitDist < 0.0) radiance = PaneSky(ray.Direction);
@@ -5176,7 +5216,7 @@ void FinishReflection(ReflectionJob job)
                 movingHit = true;
             }
             else radiance *= through;
-            radiance += foregroundFlash;
+            radiance += foregroundEmission;
         }
         float4 air = ReflectedAir(ray, hitDist);
         radiance = radiance * air.a + air.rgb;
@@ -5974,14 +6014,10 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     uint tag;
     const float4 emission = ReflectionEmission(ray, distanceToSurface, t, tag, hit.vehicleOwner);
     const uint glassMask = 8u | StorefrontMask;
-    const float3 through = PaneTransmission(ray, distanceToSurface, glassMask);
+    float3 sourceTint;
+    const float3 through = PanePair(ray,distanceToSurface,t,glassMask,sourceTint);
     colour *= through * emission.a;
-    if (t >= 0.0)
-    {
-        float3 transmission = through;
-        if (t < distanceToSurface) transmission = PaneTransmission(ray, t, glassMask);
-        colour += emission.rgb * transmission;
-    }
+    if (t >= 0.0) colour += emission.rgb * sourceTint;
     if (water) colour = cameraGlass * lerp(underwater, colour, fresnel);
     litComposite[id.xy] = float4(all(isfinite(colour)) ? clamp(colour, 0.0, 65504.0) : 0.0, 1.0);
 }
@@ -7864,8 +7900,9 @@ RayDesc WaterBedRay(float3 pos, float3 view, float3 n)
 
 // Keep one material query and one lighting evaluation in the water path.
 // The standalone transmission pass always selects the bed branch.
-float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out float travel)
+float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out float travel, out uint owner)
 {
+    owner = 0u;
     travel = ray.TMax;
     float3 light = ambientColor * ambientScale;
     const float nl = saturate(dot(n,sunDirection));
@@ -7883,6 +7920,7 @@ float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out floa
         return SkyRadiance(ray.Direction);
     }
     travel = hit.t;
+    owner = hit.vehicleOwner;
     float3 hitPos = ray.Origin+ray.Direction*travel;
     float3 radiance = RebuiltLight(hit,hitPos,-ray.Direction,false,false,!bedRay);
     if (!bedRay) return radiance;
@@ -7904,7 +7942,8 @@ float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out floa
 float3 SceneWaterTransmission(float3 pos, float3 view, float3 n)
 {
     float travel;
-    return WaterRayRadiance(WaterBedRay(pos,view,n),pos,n,true,travel);
+    uint owner;
+    return WaterRayRadiance(WaterBedRay(pos,view,n),pos,n,true,travel,owner);
 }
 
 float3 WaterRelative(uint2 pixel, float depth)
@@ -8163,8 +8202,8 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             {
                 kind |= 2u;
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
-                const float3 glass = PaneTransmission(ray,t > 0.0 ? t : solid ? hit.t : ray.TMax);
-                const float3 reflected = LimitRadiance(CompositeEmission(radiance, emission, dynamicEmission, confidence) * glass, 6.0);
+                const float3 reflected = LimitRadiance(CompositeThroughPanes(ray,solid ? hit.t : ray.TMax,8u,
+                    radiance,emission,t,dynamicEmission,confidence),6.0);
                 float4 air = ReflectedAir(ray, t > 0.0 ? t : hit.t);
                 delta += (reflected * air.a + air.rgb - base) * (fresnel * fill * waterIntensity);
             }

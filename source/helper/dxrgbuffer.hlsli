@@ -1681,15 +1681,28 @@ float3 WaterInterface(float3 pos, float3 incoming, float3 normal)
             ray.TMax = maxRayDistance;
         }
         float travel;
-        float3 radiance = WaterRayRadiance(ray,pos,normal,bedRay,travel);
+        uint owner;
+        float3 radiance = WaterRayRadiance(ray,pos,normal,bedRay,travel,owner);
+        // Only the air segment can see above-water emitters. This is the
+        // reflected ray from above and the refracted ray from below.
+        if (transmission == exiting)
+        {
+            float source;
+            uint tag;
+            float4 emission = ReflectionEmission(ray,travel,source,tag,owner);
+            radiance = CompositeThroughPanes(ray,travel,8u | StorefrontMask,radiance,emission,source,tag,0.0);
+        }
         if (transmission)
         {
             float fresnel = 0.0204+0.9796*pow(1.0-saturate(-dot(incoming,normal)),5.0);
             return lerp(radiance,reflectedLight,fresnel);
         }
-        reflectedLight = radiance * PaneTransmission(ray,travel,8u|StorefrontMask);
+        reflectedLight = radiance;
         if (exiting)
+        {
+            reflectedLight *= PaneTransmission(ray,travel,8u|StorefrontMask);
             reflectedLight = lerp(float3(0.012,0.055,0.065),reflectedLight,exp(-travel*WaterExtinction));
+        }
     }
     return reflectedLight;
 }
@@ -1759,10 +1772,14 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         float distanceHit;
         uint animated;
         float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner);
-        float3 through = (h.roughness > 0.35 && reach > 20.0) ? 1.0 : PaneTransmission(ray,reach,8u | StorefrontMask);
-        float3 emitted = 0.0;
-        if (distanceHit >= 0.0)
-            emitted = emission.rgb * ((h.roughness > 0.35 && distanceHit > 20.0) ? 1.0 : PaneTransmission(ray,distanceHit,8u | StorefrontMask));
+        float3 through = 1.0, sourceTint = 1.0;
+        if (h.roughness > 0.35 && reach > 20.0)
+        {
+            if (distanceHit >= 0.0 && distanceHit <= 20.0)
+                sourceTint = PaneTransmission(ray,distanceHit,8u | StorefrontMask);
+        }
+        else through = PanePair(ray,reach,distanceHit,8u | StorefrontMask,sourceTint);
+        float3 emitted = distanceHit >= 0.0 ? emission.rgb * sourceTint : 0.0;
         sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
         throughput *= through*emission.a*air.a;
     }
@@ -2698,8 +2715,11 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 float gt;
                 uint gtag;
                 float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,other.vehicleOwner);
-                radiance = radiance * gEmit.a + (gt >= 0.0 ? gEmit.rgb : 0.0);
-                colour += paneWeight*radiance*PaneTransmission(glassRay,glassReach,8u | StorefrontMask);
+                float3 sourceTint;
+                float3 backgroundTint = PanePair(glassRay,glassReach,gt,8u | StorefrontMask,sourceTint);
+                radiance *= gEmit.a * backgroundTint;
+                if (gt >= 0.0) radiance += gEmit.rgb * sourceTint;
+                colour += paneWeight * radiance;
             }
         }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);

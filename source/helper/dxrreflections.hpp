@@ -1144,6 +1144,8 @@ namespace DxrReflections
                     std::nth_element(lamps, lamps + 64, lamps + lampCount);
                     lampCount = 64;
                 }
+                // Empty aperture list even when the frame has other local lights.
+                if (!lampCount) cb.lampIndices[0] = UINT32_MAX;
                 for (uint32_t j = 0; j < lampCount; ++j)
                 {
                     cb.lampIndices[j] = lamps[j].second;
