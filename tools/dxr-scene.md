@@ -171,6 +171,8 @@ DXR places each rigid child in the root drawable's bind pose. On Complete Editio
 
 For a placement check, use an intact `BM_NYtraflite6d` (model 1951). Child 4 belongs to bone 4 on the overhead arm, about 5.74 m above the base. Child 5 belongs to bone 5 on the pole, about 2.56 m above the base. The mask indices are reversed. On `NYlamp6c` (model 1920), children 9 through 14 use bones 5 through 10. Compare the transformed geometry with the raster image. These indices are examples for inspection only.
 
+Compare modes 0 and 22 at the standalone `cj_telgrphpole_4` (model 1158) near `(-1472.25, 414.63, 18.77)`. Its detailed drawable has six meshes. Check that the post and hardware occlude wires behind them, the leaves retain cutouts and the lamp lights up at dusk without illuminating the whole post. Repeat on a breakable streetlight while crossing the 25 m close-object boundary.
+
 ## Vehicle lights
 
 Run `python3 tools/dxr_editor.py view lenses` to isolate native vehicle lens emission in traced DXR samples before filtering and glass attenuation. SSR appears blue. Black DXR pixels include reconstructed samples and rays with no lens contribution. Use `inspect X Y` on the vehicle itself to read the gain and the channels referenced by its source vertices. Use `view off` to restore the normal view.

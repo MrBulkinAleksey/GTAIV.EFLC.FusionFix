@@ -2842,10 +2842,13 @@ namespace
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
                     const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
                     const bool storefront = selection != DrawableMeshes::World && bucket == 1 && EffectNamed(shader, "gta_glass_reflect");
-                    // This fragment material is drawn opaque into the G-buffer (depth write, no alpha test), despite
-                    // belonging to bucket 4. Street-light fragments use it for the pole and its fixture.
+                    // Standalone poles and fragment fixtures write opaque depth before their bucket 4
+                    // glow pass. Only the explicit alpha preset needs the usual forward handling.
                     const bool reflectiveFixture = bucket == 4 && EffectNamed(shader, "gta_normal_spec_reflect_emissive", true);
-                    const bool opaqueFragment = includeOpaqueFragment && reflectiveFixture;
+                    const bool opaqueFixture = reflectiveFixture &&
+                        (selection == DrawableMeshes::WorldAndStorefronts || selection == DrawableMeshes::PedProp) &&
+                        !EffectNamed(shader, "gta_normal_spec_reflect_emissive_alpha");
+                    const bool keepFixture = opaqueFixture || (includeOpaqueFragment && reflectiveFixture);
                     const bool nightEmission = EffectNamed(shader, "gta_emissivenight", true) ||
                         EffectNamed(shader, "gta_glass_emissivenight", true) ||
                         EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
@@ -2878,10 +2881,11 @@ namespace
                     // Keep vehicle lens meshes in the opaque world TLAS as well as the emissive
                     // TLAS so unlit headlight/taillight reflectors still render their lens textures.
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture && !vehicleLamp;
-                    const bool pedPropForward = (selection == DrawableMeshes::PedProp || selection == DrawableMeshes::Ped) && forward;
+                    const bool pedPropForward = (selection == DrawableMeshes::PedProp || selection == DrawableMeshes::Ped) &&
+                        forward && !opaqueFixture;
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
-                    if (forward && !badge && !storefront && !opaqueFragment && !emissive && !overlay && !pedPropForward &&
+                    if (forward && !badge && !storefront && !keepFixture && !emissive && !overlay && !pedPropForward &&
                         !(MaterialFamily(shader, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
                     {
                         ++skipped;
