@@ -25,6 +25,7 @@ module;
 #include <ticker_capture.hpp>
 #include <skin_binding.hpp>
 #include <renderer/writer.hpp>
+#include <renderer/residency.hpp>
 #include <renderer/acceleration.hpp>
 #include <renderer/emission.hpp>
 #include <renderer/sprites.hpp>
@@ -157,6 +158,8 @@ namespace
     {
         std::shared_ptr<const Mesh> mesh;
         std::shared_ptr<const std::vector<SkinMatrix>> palette;
+        uint64_t placementSet = 0;
+        bool incomplete = false;
         uint64_t dynamicMeshId = 0;
         bool deform = false;
         bool playerHead = false;
@@ -190,7 +193,8 @@ namespace
 
         bool operator==(const Instance& other) const
         {
-            return signTrack == other.signTrack && owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
+            return placementSet == other.placementSet && incomplete == other.incomplete &&
+                signTrack == other.signTrack && owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
                 playerHead == other.playerHead && lensGlass == other.lensGlass && reflectorOptics == other.reflectorOptics &&
                 surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
@@ -271,6 +275,17 @@ namespace
         uint64_t lastBuild = 0;
         float centre[3]{};
     } farHorizonData;
+
+    // CPU-only transformed vertices of the last packed horizon. Entries
+    // retain no streamed pointers. A new mesh ID or transform dirties one part.
+    struct HorizonPart
+    {
+        uint64_t meshId = 0;
+        float rows[3][4]{};
+        std::vector<Protocol::FarVertex> vertices;
+    };
+    using HorizonSector = std::unordered_map<uintptr_t,std::vector<HorizonPart>>;
+    std::unordered_map<uint64_t,HorizonSector> horizonSectors;
 
     uint32_t PackFarNormal10(float nx, float ny, float nz)
     {
@@ -466,6 +481,7 @@ namespace
         std::unordered_set<uintptr_t> replacements;
         std::unordered_map<uintptr_t, uint64_t> visibleUntil;
         float centre[3]{};
+        Vector eye{};
         float radius = 0.0f;
         uint64_t lastRefresh = 0;
         uint32_t buildings = 0;
@@ -624,6 +640,8 @@ namespace
         uint32_t auditSerial = 0, auditSubmitted = 0;
         uint32_t paintFinish = 0;
         bool hidePlayerHead = false;
+        RenderScene::PlacementSets placements;
+        std::array<uint64_t,Protocol::MaxTextureSlots+1> recycled{};
         bool moreToSend = false;
         bool reported = false;
         bool tried = false;
@@ -640,6 +658,8 @@ namespace
             windowSlots.clear();
             signSamples.clear();
             fullGeneration = 1;
+            placements = {};
+            recycled.fill(0);
             refresh.clear();
             refreshEffects = false;
             TargetReads::Reset();
@@ -1219,6 +1239,7 @@ namespace
             if (recycle != tier.slots.end())
             {
                 index = recycle->second.index;
+                link.recycled[index] = link.fullGeneration+1;
                 link.textureBytes -= recycle->second.bytes;
                 TextureWrites::Forget(recycle->first.d3d);
                 tier.age.erase(recycle->second.age);
@@ -2910,6 +2931,7 @@ namespace
         uint32_t buildingsReplacedByLod = 0;
         uint32_t pedMeshDeferred = 0, poseDeferred = 0, invalidPoses = 0, attachmentCount = 0;
         std::array<uint32_t, 6> meshes{};
+        std::bitset<ModelCount> incompleteModels;
     };
 
     uintptr_t DictionaryEntry(uintptr_t store, int32_t index)
@@ -3462,6 +3484,7 @@ namespace
                         status = MeshStatus::Invalid;
                 }
             }
+            if (status == MeshStatus::Budget && model < ModelCount) stats.incompleteModels.set(model);
             ++stats.meshes[size_t(status)];
         }
         return meshes;
@@ -3824,6 +3847,24 @@ namespace
     }
 
     uintptr_t SceneCEBase();
+
+    // CDrawSLODPedDC (CE 0x8dd8b0 -> 0xab7ff0) resolves one rigid
+    // drawable from a shared dictionary. Both globals may be unloaded.
+    std::vector<PedMesh> ReadDistantPed(uint64_t now, Stats& stats)
+    {
+        const auto base = SceneCEBase();
+        if (!base || !pDwdStoreGlobal) return {};
+        const auto info = Read<uintptr_t>(base+0x110e0d8);
+        const auto hash = Read<uint32_t>(base+0x110e1bc);
+        if (!info || !hash) return {};
+        const auto drawable = LookupInDictionary(LookupDwd(Read<int32_t>(info+0x78)),hash);
+        if (!drawable) return {};
+        std::vector<PedMesh> result;
+        for (auto& m : ReadMeshes(drawable,UINT16_MAX,now,stats,false,DrawableMeshes::Ped))
+            if (!m->decal && !m->emissive && !m->storefront)
+                result.push_back({std::move(m),0});
+        return result;
+    }
 
     struct PedPose
     {
@@ -5364,6 +5405,14 @@ namespace
         lastPosePriority.clear();
         nextPosePriority.clear();
         staticCache = {};
+        horizonSectors.clear();
+        {
+            std::lock_guard lock(farHorizonMutex);
+            farHorizonData.vertices.clear();
+            farHorizonData.indices.clear();
+            farHorizonData.lastBuild = 0;
+            ++farHorizonData.serial;
+        }
         cacheUsage = {};
         {
             std::lock_guard lock(lightMutex);
@@ -5592,6 +5641,24 @@ namespace
             camera = priorityCamera;
             if (camera.adaptive) casters = priorityCasters;
         }
+        // Extrapolate the last two camera samples by 0.8 seconds. Ignore
+        // teleports and clamp the extra working set on fast vehicles.
+        float predicted[] = {centre[0],centre[1],centre[2]};
+        std::vector<Candidate> prefetch;
+        bool movingView = false;
+        if (refreshStatic && staticCache.valid && camera.frustum.count && now > staticCache.lastRefresh)
+        {
+            const Vector delta = camera.eye-staticCache.eye;
+            const float length = std::sqrt(Dot(delta,delta));
+            if (length > 1.f && length < 64.f)
+            {
+                const auto scale = (std::min)(64.f/length,800.f/float(now-staticCache.lastRefresh));
+                predicted[0] += delta.x*scale;
+                predicted[1] += delta.y*scale;
+                predicted[2] += delta.z*scale;
+                movingView = true;
+            }
+        }
         // Bridge the gap to the native distant traffic fade. Only the
         // independent camera needs the additional visible pool vehicles.
         const auto ce = camera.independent ? SceneCEBase() : 0;
@@ -5694,6 +5761,9 @@ namespace
             if (camera.independent && (flags & Protocol::InstanceFlags::Vehicle) && distanceSquared > limitSquared &&
                 camera.frustum.count && bounds.Intersects(camera.frustum))
                 limitSquared = vehicleRadius*vehicleRadius;
+            if (camera.independent && (flags & Protocol::InstanceFlags::Ped) && entity != playerPed &&
+                distanceSquared > nonBuildingRadiusSquared && !requiresPose && bounds.Intersects(camera.frustum))
+                limitSquared = (std::min)(radiusSquared,240.f*240.f);
             const float farLimit = std::clamp(currentFrame.FarClip > 100.f ? currentFrame.FarClip : 2500.f, 500.f, 4500.f);
             if (independentView && movingRoot)
                 limitSquared = farLimit * farLimit;
@@ -5708,6 +5778,14 @@ namespace
                     if (sx * sx + sy * sy + sz * sz > 225.f && !Read<uintptr_t>(entity + 0x4c))
                         farCandidates.push_back({ placement, entity, 0, index, flags, distanceSquared, bounds, 0.f, 0, false, -1 });
                 }
+            }
+            if (movingView && independentView && collection == Collection::Static && !movingRoot &&
+                (flags & Protocol::InstanceFlags::Building) && distanceSquared > limitSquared &&
+                distanceSquared < (radius+64.f)*(radius+64.f) && bounds.Intersects(camera.frustum))
+            {
+                const float future = bounds.DistanceSquared(predicted);
+                if (future < limitSquared)
+                    prefetch.push_back({placement,entity,0,index,flags,distanceSquared,bounds,future,0,false,animatedHandle});
             }
             if (distanceSquared <= limitSquared)
             {
@@ -5970,7 +6048,9 @@ namespace
                 if (visible)
                     staticCache.visibleUntil[candidate.entity] = now + visibilityGraceMs;
                 const float weight = visible ? 0.5f : staticCache.visibleUntil.contains(candidate.entity) ? 0.7f : 1.0f;
-                candidate.priorityDistanceSquared = (std::max)(nearDistanceSquared, candidate.distanceSquared * weight);
+                const float ahead = movingView && visible ? candidate.bounds.DistanceSquared(predicted) : candidate.distanceSquared;
+                candidate.priorityDistanceSquared = (std::max)(nearDistanceSquared,
+                    (std::min)(candidate.distanceSquared,ahead)*weight);
             }
             // Small, distant dummy props only. Buildings, parent LOD groups, dynamic
             // casters and recently visible props stay eligible for secondary rays.
@@ -6134,6 +6214,14 @@ namespace
                     auto& instance = instances.emplace_back();
                     instance.modelIndex = candidate.model;
                     instance.mesh = mesh;
+                    // Parent and children form one visibility transaction, including
+                    // both halves of a native cross-fade.
+                    if (!mesh->storefront && !mesh->buildingBone && (candidate.parent || root != lodGroups.end()))
+                    {
+                        const auto family = candidate.parent ? candidate.parent : candidate.entity;
+                        instance.placementSet = uint64_t(family) | (1ull << 63);
+                        instance.incomplete = stats.incompleteModels.test(candidate.model);
+                    }
                     if (!mesh->storefront && !mesh->decal)
                     {
                         if (blending && (mesh->emissiveOnly || staticLodParents.contains(candidate.entity)))
@@ -6161,6 +6249,7 @@ namespace
             staticCache.centre[0] = centre[0];
             staticCache.centre[1] = centre[1];
             staticCache.centre[2] = centre[2];
+            staticCache.eye = camera.eye;
             staticCache.radius = radius;
             staticCache.lastRefresh = now;
             staticCache.buildings = stats.buildings;
@@ -6179,8 +6268,19 @@ namespace
                 if (!farHorizonData.serial || now - farHorizonData.lastBuild >= 2500 ||
                     fdx * fdx + fdy * fdy + fdz * fdz > 60.0f * 60.0f)
                 {
-                    std::sort(farCandidates.begin(), farCandidates.end(),
-                        [](const Candidate& a, const Candidate& b) { return a.distanceSquared < b.distanceSquared; });
+                    const auto sectorKey = [](const Candidate& c) {
+                        const auto x = int32_t(std::floor(c.placement.rows[0][3]/128.f));
+                        const auto y = int32_t(std::floor(c.placement.rows[1][3]/128.f));
+                        return (uint64_t(uint32_t(x))<<32) | uint32_t(y);
+                    };
+                    for (auto& c : farCandidates)
+                        c.priorityDistanceSquared = c.bounds.DistanceSquared(predicted) *
+                            (c.bounds.Intersects(camera.frustum) ? 0.55f : 1.f);
+                    std::sort(farCandidates.begin(), farCandidates.end(), [](const Candidate& a, const Candidate& b) {
+                        return a.priorityDistanceSquared == b.priorityDistanceSquared ? a.entity < b.entity :
+                            a.priorityDistanceSquared < b.priorityDistanceSquared;
+                    });
+                    decltype(horizonSectors) nextSectors;
                     std::vector<Protocol::FarVertex> fv;
                     std::vector<uint32_t> fi;
                     fv.reserve(32768);
@@ -6198,6 +6298,28 @@ namespace
                                 fi.size() + mesh->indices.size() > Protocol::MaxFarIndices)
                                 continue;
                             const uint32_t baseV = static_cast<uint32_t>(fv.size());
+                            const auto key = sectorKey(fc);
+                            auto& parts = nextSectors[key][fc.entity];
+                            auto& part = parts.emplace_back();
+                            const auto sector = horizonSectors.find(key);
+                            if (sector != horizonSectors.end())
+                            {
+                                const auto prior = sector->second.find(fc.entity);
+                                if (prior != sector->second.end() && parts.size() <= prior->second.size())
+                                {
+                                    auto& prev = prior->second[parts.size()-1];
+                                    if (prev.meshId == mesh->id && prev.vertices.size() == mesh->positions.size() &&
+                                        !std::memcmp(prev.rows,fc.placement.rows,sizeof(prev.rows)))
+                                    {
+                                        part = std::move(prev);
+                                        fv.insert(fv.end(),part.vertices.begin(),part.vertices.end());
+                                        for (auto idx : mesh->indices) fi.push_back(baseV+idx);
+                                        continue;
+                                    }
+                                }
+                            }
+                            part.meshId = mesh->id;
+                            std::memcpy(part.rows,fc.placement.rows,sizeof(part.rows));
                             const uint32_t tint = mesh->albedoRgb8 ? mesh->albedoRgb8 : 0x008A8E92u;
                             const auto& m = fc.placement.rows;
                             const bool hasN = mesh->normals.size() == mesh->positions.size();
@@ -6231,18 +6353,24 @@ namespace
                                 v.PackedNormal = PackFarNormal10(nx, ny, nz);
                                 fv.push_back(v);
                             }
+                            part.vertices.assign(fv.begin()+baseV,fv.end());
                             for (uint32_t idx : mesh->indices)
                                 fi.push_back(baseV + idx);
                         }
                     }
+                    horizonSectors.swap(nextSectors);
                     std::lock_guard lock(farHorizonMutex);
-                    farHorizonData.vertices = std::move(fv);
-                    farHorizonData.indices = std::move(fi);
+                    if (fi != farHorizonData.indices || fv.size() != farHorizonData.vertices.size() ||
+                        (!fv.empty() && std::memcmp(fv.data(),farHorizonData.vertices.data(),fv.size()*sizeof(fv[0]))))
+                    {
+                        farHorizonData.vertices = std::move(fv);
+                        farHorizonData.indices = std::move(fi);
+                        ++farHorizonData.serial;
+                    }
                     farHorizonData.centre[0] = centre[0];
                     farHorizonData.centre[1] = centre[1];
                     farHorizonData.centre[2] = centre[2];
                     farHorizonData.lastBuild = now;
-                    ++farHorizonData.serial;
                 }
             }
         }
@@ -6281,14 +6409,22 @@ namespace
             size_t(Protocol::MaxInstances)));
         std::vector<Instance> storefronts;
         std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
+        std::optional<std::vector<PedMesh>> distantPed;
         std::unordered_set<uintptr_t> lodParents;
         for (const auto& candidate : candidates)
         {
             if (candidate.flags & Protocol::InstanceFlags::Ped)
             {
-                const uintptr_t modelInfo = models[candidate.model].info;
-                byPed.emplace(candidate.entity, ReadPedMeshes(candidate.entity, candidate.entity == playerPed,
-                    candidate.model, modelInfo, now, stats));
+                auto& parts = byPed[candidate.entity];
+                if (candidate.distanceSquared <= nonBuildingRadiusSquared)
+                    parts = ReadPedMeshes(candidate.entity,candidate.entity == playerPed,
+                        candidate.model,models[candidate.model].info,now,stats);
+                if (parts.empty() && camera.independent && candidate.distanceSquared > 60.f*60.f &&
+                    !candidate.requiresPose && candidate.entity != playerPed && !SeatedVehicle(candidate.entity))
+                {
+                    if (!distantPed) distantPed = ReadDistantPed(now,stats);
+                    parts = *distantPed;
+                }
                 continue;
             }
             const auto& meshes = resolveModelMeshes(candidate);
@@ -6350,6 +6486,20 @@ namespace
                     }
                 }
             }
+            const auto groupStart = snapshot->instances.size();
+            const auto markGroup = [&](bool incomplete)
+            {
+                auto* pool = isCar ? CVehicle::GetCheckedVehiclePool() : CPed::GetPedPool();
+                const auto handle = pool ? uint32_t(pool->GetIndex(reinterpret_cast<void*>(candidate.entity))) : uint32_t(candidate.entity);
+                const uint64_t key = (uint64_t(candidate.flags & 12u)<<48) | (uint64_t(candidate.model)<<32) | handle;
+                for (auto k=groupStart; k<snapshot->instances.size(); ++k)
+                {
+                    auto& part = snapshot->instances[k];
+                    part.placementSet = key;
+                    part.incomplete = incomplete || stats.incompleteModels.test(candidate.model) ||
+                        snapshot->instances.size() == Protocol::MaxInstances;
+                }
+            };
             if (isCar)
                 ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers, vehiclePaint);
             if (isPed)
@@ -6426,6 +6576,7 @@ namespace
                 }
                 if (skinThisPed)
                     AddPedProps(candidate, models[candidate.model].info, pedPose, posed, *snapshot, stats, now, contact, waterZ);
+                markGroup(!skinThisPed && std::ranges::any_of(pedMeshes, [](const auto& pm) { return !pm.mesh->skin.empty(); }));
                 continue;
             }
             BoneMask movingParts;
@@ -6495,6 +6646,7 @@ namespace
                     driverCar == candidate.entity,*snapshot,stats);
                 AddVehicleWheels(body.flats, vehiclePaint, candidate.entity, candidate.model, models[candidate.model].info,
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
+                markGroup(!hasWorldGeometry(modelMeshes));
             }
         }
         if (independentView)
@@ -6506,6 +6658,17 @@ namespace
             };
             farWater.Update(centre,snapshot->water,now,4.f,64,sample);
             nearWater.Update(centre,snapshot->nearWater,now,1.f,64,sample);
+        }
+        // Warm streamed CPU meshes after the visible scene has had first
+        // claim on the copy budget. Never request game streaming or force LODs.
+        if (!prefetch.empty())
+        {
+            const size_t count = (std::min)(size_t(24),prefetch.size());
+            std::partial_sort(prefetch.begin(),prefetch.begin()+count,prefetch.end(),
+                [](const Candidate& a, const Candidate& b){ return a.priorityDistanceSquared < b.priorityDistanceSquared; });
+            const auto start = stats.copied.total;
+            for (size_t j=0; j<count && stats.copied.total-start < (256u<<10); ++j)
+                resolveModelMeshes(prefetch[j]);
         }
         // Keep only moving parts in the dynamic prefix. Consecutive materials
         // of a rigid submodel share one pose and reuse their existing BLAS.
@@ -7554,7 +7717,8 @@ namespace
                 remapped[i] = link.dynamicSlots[j];
             }
             const auto& b = old.instances[j];
-            if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
+            if (a.placementSet != b.placementSet || a.incomplete != b.incomplete ||
+                a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
                 a.signTrack != b.signTrack || a.deform != b.deform || a.playerHead != b.playerHead || a.lensGlass != b.lensGlass ||
                 a.reflectorOptics != b.reflectorOptics ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.closeTexture != b.closeTexture ||
@@ -7897,11 +8061,47 @@ namespace
             std::array<uint32_t,D3DDECLTYPE_UNUSED> fallbackTypes{};
         } counts;
         link.moreToSend = false;
+        using Budget = RenderScene::UploadBudget;
+        using Sets = RenderScene::PlacementSets;
+        using Reason = Sets::Reason;
+        const auto lane = [](const Instance& inst) {
+            return (inst.flags & Protocol::InstanceFlags::Ped) ? Budget::Actor :
+                (inst.flags & Protocol::InstanceFlags::Vehicle) ? Budget::Rigid : Budget::World;
+        };
+        const float pressure = std::clamp(shared.Frame.EffectPressure,0.f,1.f);
+        Budget uploads{};
+        uploads.Begin(uint32_t(link.newMeshLimit*(1.f-pressure*0.75f)));
+        link.placements.Begin(nextGeneration);
+        // Decide readiness from the last acknowledged packet, before updating
+        // admission. Sharing a newly sent mesh must not bypass the barrier.
+        std::unordered_set<uint64_t> incoming;
+        if (snapshot)
+        {
+            for (size_t i=0; i<snapshot->Size(); ++i)
+            {
+                const auto& inst = snapshot->At(i);
+                const auto id = inst.dynamicMeshId ? inst.dynamicMeshId : inst.mesh->id;
+                const auto known = link.meshCosts.find(id);
+                const bool ready = known != link.meshCosts.end() && known->second.admitted == link.fullGeneration;
+                if (!ready && incoming.insert(id).second) ++uploads.remaining[lane(inst)];
+                if (inst.placementSet)
+                {
+                    auto& set = link.placements.Expect(inst.placementSet);
+                    if (inst.incomplete) set.Reject(Reason::Source);
+                    else if (!ready) set.Reject(Reason::Awaiting);
+                }
+            }
+            if (snapshot->world && snapshot->worldCount < snapshot->world->size())
+                for (auto k=snapshot->worldCount; k<snapshot->world->size(); ++k)
+                    link.placements.Clip((*snapshot->world)[k].placementSet);
+        }
         size_t remainingPoses = snapshot ? snapshot->poseBytes : 0;
         if (snapshot)
             for (size_t index = 0; index < snapshot->Size(); ++index)
             {
                 const auto& instance = snapshot->At(index);
+                auto* group = link.placements.Find(instance.placementSet);
+                const auto reject = [&](Reason reason) { if (group) group->Reject(reason); };
                 const auto& mesh = *instance.mesh;
                 const bool isDynamic = instance.dynamicMeshId && instance.palette && !instance.palette->empty() &&
                     (instance.deform || mesh.skin.size() == mesh.positions.size());
@@ -7929,6 +8129,7 @@ namespace
                     }
                     if (requiredBytes > freeBytes)
                     {
+                        reject(Reason::Capacity);
                         ++skippedByBudget;
                         continue;
                     }
@@ -7958,15 +8159,15 @@ namespace
                     const size_t payload = sizeof(record) + size_t(Protocol::GeometryPayload(record));
                     if (payload > Protocol::GeometryCapacity)
                     {
+                        reject(Reason::Invalid);
                         ++counts.oversized;
                         continue;
                     }
-                    const float pressure = std::clamp(shared.Frame.EffectPressure, 0.f, 1.f);
-                    const auto meshLimit = uint32_t(link.newMeshLimit * (1.f - pressure * 0.75f));
                     const auto byteLimit = size_t(Protocol::GeometryCapacity * (1.f - pressure * 0.75f));
-                    if (newMeshes >= meshLimit || (newMeshes && bytes + payload > byteLimit) ||
-                        payload + remainingPoses > Protocol::GeometryCapacity - bytes)
+                    if ((newMeshes && bytes + payload > byteLimit) ||
+                        payload + remainingPoses > Protocol::GeometryCapacity - bytes || !uploads.Admit(lane(instance),1))
                     {
+                        reject(Reason::Upload);
                         ++counts.deferred;
                         link.moreToSend = true;
                         continue;
@@ -7982,6 +8183,7 @@ namespace
                     }
                     if (!RenderScene::AppendGeometry(shared,bytes,record,source))
                     {
+                        reject(Reason::Invalid);
                         ++counts.invalid;
                         continue;
                     }
@@ -7999,6 +8201,7 @@ namespace
                     source.palette = RenderScene::Raw(*instance.palette);
                     if (!RenderScene::AppendGeometry(shared,bytes,record,source))
                     {
+                        reject(Reason::Pose);
                         ++counts.poseDeferred;
                         // Never pair an old pose with the new transform. Leave this mesh out until it fits.
                         link.moreToSend = true;
@@ -8040,8 +8243,10 @@ namespace
                         known->second.admitted = nextGeneration;
                     }
                 }
+                if (group) group->slots.push_back(instances);
                 if (index < link.dynamicSlots.size()) link.dynamicSlots[index] = instances;
-                auto& out = shared.Instances[instances++];
+                auto& destination = shared.Instances[instances++];
+                Protocol::Instance out{};
                 out.Id = meshId;
                 out.Contact = instance.part ? 0u : instance.contact;
                 out.WaterZ = instance.waterZ;
@@ -8190,7 +8395,32 @@ namespace
                     Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f,
                         instance.lensGlass && diffuseSlot);
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
+                // Membership can change for a single actor while most of the
+                // acknowledged world remains byte-identical.
+                if (std::memcmp(&destination,&out,sizeof(out))) destination = out;
             }
+        // Old geometry stays pinned until the entire replacement is resident.
+        // No game pointers are retained by the fallback.
+        const auto retained = link.placements.Commit(shared.Instances,instances,uint32_t(Protocol::MaxInstances),
+            [&](const Protocol::Instance& old) {
+                const auto it = link.meshCosts.find(old.Id);
+                return it != link.meshCosts.end() && it->second.admitted >= link.fullGeneration;
+            },
+            [&](Protocol::Instance& old, const Sets::Set& set) {
+                auto& cost = link.meshCosts.at(old.Id);
+                cost.admitted = nextGeneration;
+                cost.lastSeen = now;
+                RenderScene::RefreshPlacement(old,set,shared.Instances,link.recycled);
+            },
+            [&](uint64_t id, const Sets::Set& set, bool kept) {
+                if (audit)
+                    FusionLog::Write("RayTracing","Coverage","serial %u set %llx ready slots %zu/%u reason %s retained %u\n",
+                        serial,id,set.slots.size(),set.expected,Sets::Name(set.reason),unsigned(kept));
+            });
+        if (retained.pending) link.moreToSend = true;
+        if (audit)
+            FusionLog::Write("RayTracing","Coverage","serial %u sets waiting %u retained %u pinned meshes %u\n",
+                serial,retained.pending,retained.kept,retained.pinned);
         if (sweepCaches)
             std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
         PublishSigns(shared, snapshot.get());

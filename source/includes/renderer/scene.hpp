@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 48;
+    constexpr uint32_t Version = 49;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -294,6 +294,11 @@ namespace RenderScene
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
         uint32_t Tint; // RGB tint or weighted specular RGB, power = (A/255)^2 * 2048
         uint32_t Damage; // damage texture slot and one-based palette row
+
+        // Reserved contact code for a residency request without a visible
+        // placement. It pins the mesh for eviction and pose scheduling only.
+        constexpr void SetResidencyOnly() { Contact = 255u; }
+        constexpr bool ResidencyOnly() const { return Contact == 255u; }
 
         // Primary visibility is per placement. The same geometry remains
         // available to shadows, reflections and indirect lighting.
@@ -619,6 +624,9 @@ namespace RenderScene
         // Alpha acceptance mask in bits 8..10 (less, equal, greater), reference byte in bits 24..31.
         // Zero mask disables comparison. Producers should discard never-passing draws.
         constexpr uint32_t TestShift = 8u, ReferenceShift = 24u;
+        // MeshFace stores a local triangle. MeshInstance stores a rigid basis in
+        // Corners[].Offset and the first face and count (1..64) in Colors[0..1].
+        constexpr uint32_t MeshFace = 1u << 12, MeshInstance = 1u << 13;
         constexpr uint32_t Atmospheric = 1u << 11; // attenuate additive radiance over the camera path
     }
     struct EffectCorner

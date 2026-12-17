@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "renderer/materials.hpp"
+#include "renderer/residency.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
@@ -403,4 +404,81 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
         CHECK(gains[0] == 1.f && gains[1] == (i == 1 ? 0.f : 1.f));
         CHECK(gains[15] == 6.f);
     }
+}
+
+TEST(scene_admission_reserves_busy_lanes_and_lends_idle_capacity)
+{
+    RS::UploadBudget b{};
+    b.Begin(8);
+    b.remaining = {12,3,0};
+    CHECK(b.Admit(b.Actor,6));
+    CHECK(!b.Admit(b.Actor,1));
+    CHECK(b.Admit(b.Rigid,2));
+    CHECK(!b.Admit(b.World,1));
+}
+
+TEST(scene_complete_sets_wait_for_residency_and_drop_removed_owners)
+{
+    RS::PlacementSets sets;
+    using Reason = RS::PlacementSets::Reason;
+    RS::Instance items[6]{};
+    uint32_t count = 2;
+    const auto commit = [&]() {
+        return sets.Commit(items,count,6,[](const auto&){ return true; },
+            [](auto&,const auto&){},[](uint64_t,const auto&,bool){});
+    };
+    sets.Begin(1);
+    items[0].Id = 11;
+    items[1].Id = 12;
+    sets.Expect(5).slots.push_back(0);
+    sets.Expect(5).slots.push_back(1);
+    CHECK(commit().pending == 0);
+    sets.Begin(2);
+    items[0].Id = 13;
+    count = 1;
+    sets.Expect(5).slots.push_back(0);
+    sets.Expect(5).Reject(Reason::Upload);
+    auto r = commit();
+    CHECK(r.pending == 1 && r.pinned == 1 && r.kept == 1);
+    CHECK(count == 3 && items[0].ResidencyOnly());
+    CHECK(items[1].Id == 11 && items[2].Id == 12 && !items[1].ResidencyOnly());
+    sets.Begin(3);
+    items[0].Contact = 0;
+    count = 1;
+    sets.Expect(5).slots.push_back(0);
+    sets.Find(5)->Reject(Reason::Awaiting);
+    CHECK(commit().kept == 1);
+    sets.Begin(4);
+    count = 0;
+    CHECK(commit().pending == 0);
+    sets.Begin(5);
+    sets.Expect(5).Reject(Reason::Source);
+    CHECK(commit().kept == 0 && count == 0);
+}
+
+TEST(scene_effect_instances_remap_shared_faces_after_depth_sort_and_texture_filter)
+{
+    namespace B = RS::BillboardFlags;
+    auto packet = std::make_unique<RS::Packet>();
+    packet->Frame.WorldToClip[3][0] = 1.f;
+    packet->BillboardCount = 5;
+    auto* b = packet->Billboards;
+    b[0].Flags = B::RequireTexture;
+    b[0].Radius = 1;
+    b[1].Flags = B::MeshFace;
+    b[1].Corners[0].UV = 42;
+    for (unsigned i=2; i<5; ++i)
+    {
+        b[i].Flags = B::MeshInstance;
+        b[i].Radius = 1.f;
+        b[i].Colors[0] = b[i].Colors[1] = 1;
+        b[i].Position[0] = float(6-i);
+    }
+    b[2].Colors[1] = 2; // range includes a non-face
+    std::vector<RS::Billboard> upload(RS::MaxBillboards);
+    CHECK(RS::CopyCameraEffects(upload.data(),*packet,[](uint32_t){return false;}) == 4);
+    CHECK(upload[0].Position[0] == 2 && upload[1].Position[0] == 3);
+    CHECK(upload[0].Colors[0] == 3 && upload[1].Colors[0] == 3);
+    CHECK(upload[2].Flags == B::MeshFace);
+    CHECK(upload[3].Corners[0].UV == 42);
 }

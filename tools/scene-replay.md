@@ -1,6 +1,6 @@
 # RenderScene with GTA IV
 
-The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 7 with scene protocol 48. The bundled replay command also accepts format 6 with protocol 47, format 5 with protocol 46, format 4 with protocol 44 or 45, format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 7 with scene protocol 49. The bundled replay command also accepts format 7 with protocol 48, format 6 with protocol 47, format 5 with protocol 46, format 4 with protocol 44 or 45, format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
 
 ## Start without game assets
 
@@ -258,3 +258,9 @@ Give all controlled emitter parts sharing one row a stable nonzero `Owner` for h
 The host owns synchronization and presentation. Keep the packet alive through rendering and feedback. Submit the recorded list even for a pending pipeline, then retry after the frame slot is safe. Call `ConfirmSubmission` after successful submission and `InvalidateHistory` when discarding a frame. Drain the queue before `Release`. The live GTA IV transport lives in `source/helper/gtaivscene.hpp` and `source/includes/raytracing_scene_protocol.hpp`. See [the in-game camera switch](dxr-scene.md#independent-dx12-camera-in-gta-iv).
 
 GTA IV still supplies extraction, entity classification, streaming priorities and game-specific effects. The current shader ABI includes optional vehicle paint, signals, animated signs and damage fields. Leave these extensions zero for a basic scene. Other games and alternative graphics backends have not been verified.
+
+### Placement changes and small mesh instances
+
+Protocol 49 reserves contact code 255 for Instance::SetResidencyOnly(). A full packet can pin meshes across several uploads before exposing all placements in a set. Use PlacementSets in renderer/residency.hpp with a generation-aware identity. Submit the new membership after the helper acknowledges every mesh. Motion-only packets require unchanged membership.
+
+For camera effects, write local triangles with BillboardFlags::MeshFace, then place the shared range with BillboardFlags::MeshInstance. Colors[0] and Colors[1] are the first record and face count (1–64). Corners[].Offset holds three orthonormal local axes in world space. Position and Radius must bound every transformed vertex. The helper remaps references after texture filtering and depth sorting. The closest nontransparent face supplies the sample. This path provides camera visibility only.

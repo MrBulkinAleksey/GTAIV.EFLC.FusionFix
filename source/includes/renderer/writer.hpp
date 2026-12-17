@@ -255,11 +255,18 @@ namespace RenderScene
         bool Effect(const Billboard& effect)
         {
             if (packet.BillboardCount >= MaxBillboards || effect.TextureSlot > MaxTextureSlots ||
-                !(effect.Radius > 0.f) || !std::isfinite(effect.Radius) || !std::isfinite(effect.Opacity) ||
+                (!(effect.Flags & BillboardFlags::MeshFace) && !(effect.Radius > 0.f)) || !std::isfinite(effect.Radius) || !std::isfinite(effect.Opacity) ||
                 !std::isfinite(effect.Rotation)) return false;
             for (float v : effect.Position) if (!std::isfinite(v)) return false;
             for (float v : effect.Color) if (!std::isfinite(v)) return false;
-            if (effect.Flags & BillboardFlags::Triangle)
+            if (effect.Flags & BillboardFlags::MeshInstance)
+            {
+                const auto start = effect.Colors[0], n = effect.Colors[1];
+                if (!n || n > 64 || n > packet.BillboardCount || start > packet.BillboardCount-n) return false;
+                for (uint32_t j=0; j<n; ++j)
+                    if (!(packet.Billboards[start+j].Flags & BillboardFlags::MeshFace)) return false;
+            }
+            if (effect.Flags & (BillboardFlags::Triangle | BillboardFlags::MeshFace | BillboardFlags::MeshInstance))
             {
                 for (const auto& corner : effect.Corners)
                 {

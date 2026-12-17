@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 48). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 49). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 See [RenderScene recording and offline replay](scene-replay.md) for recording a GTA IV sequence, opening it without the game and comparing material overrides.
 
@@ -448,3 +448,11 @@ Check the logged mask first. Allow at least one full 300-frame window after warm
 Look across the hood at a sloping windscreen with a bright façade reflected in the glass. Pan slowly up and down and watch for horizontal steps that stick to screen rows. Repeat with DXR adaptive sampling under load, then with SSR alone. Compare the pane against the roof pillars and check that the rear window heater lines stay attached to the glass.
 
 For SSR, compare the windshield contour on the hood at both SSR quality levels in still frames and motion. Check the glass against an opaque pillar, another car and empty sky. Debug view 3 shows forward glass hits in yellow. Camera cuts should drop invalid replay history.
+
+## Streaming checks for protocol 49
+
+Run a drive across several blocks in view 22 and turn around at a busy junction. Keep a vehicle and a pedestrian in view during a rapid camera turn and during a building LOD change. In the debug scene log, match Coverage serials with the helper. A set awaiting BLAS acknowledgement pins its new meshes without drawing them. A retained set draws the complete previous geometry. Initial load can leave a whole object absent until its first complete set is ready. Check for persistent source, capacity, upload, pose or invalid reasons. Compare pinned counts before interpreting the difference between submitted and placed instances.
+
+On Complete Edition, follow an unseated pedestrian beyond 100 m while its pool entry exists. The independent camera can use the native shared SLOD drawable up to 240 m. A driver must not become a standing passenger. At 250–325 m follow the transition to distant traffic, including night lights. Distant traffic shares local faces within a batch. It competes for the 2048 effect records with nearby particles and up to 384 reserved visible glows.
+
+The adapter anticipates camera travel by up to 64 m and warms up to 24 candidates after visible geometry. Check horizon sectors during a continuous drive and a teleport. The packed horizon serial should remain stable when its geometry is identical.

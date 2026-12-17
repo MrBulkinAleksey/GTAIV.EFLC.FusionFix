@@ -313,6 +313,7 @@ namespace DxrScene
             for (auto& row : heights) std::fill_n(row,32,-65504.f);
             for (const auto& inst : lastTransforms)
             {
+                if (inst.ResidencyOnly()) continue;
                 auto it = bottoms.find(inst.Id);
                 if (it == bottoms.end()) continue;
                 QueryBox box{};
@@ -364,6 +365,7 @@ namespace DxrScene
         {
             for (const auto& inst : lastTransforms)
             {
+                if (inst.ResidencyOnly()) continue;
                 const float x = inst.Transform[0][3], y = inst.Transform[1][3];
                 const float u = (x - origin[0]) / 24.f, v = (y - origin[1]) / 24.f;
                 if (!(u > -1 && v > -1 && u < 17 && v < 17)) continue;
@@ -3136,6 +3138,7 @@ namespace DxrScene
             {
                 const uint32_t i = slotOrder.empty() ? slotNumber : slotOrder[slotNumber];
                 const auto& instance = shared->Instances[i];
+                if (instance.ResidencyOnly()) continue;
                 const auto found = bottoms.find(instance.Id);
                 if (found == bottoms.end())
                     continue;

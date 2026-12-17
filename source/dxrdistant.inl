@@ -288,55 +288,54 @@ namespace DistantTraffic
         select(traffic,[](uint32_t i) -> const float* {
             const auto& car = traffic.cars[i];
             return car.tint[3] > 0.f ? car.position : nullptr;
-        },160);
+        },bodyLimit > used ? bodyLimit-used : 0u);
+        // Share one local triangle range across every instance in a native draw.
+        // Entries are relative to this packet, including any earlier particles.
+        uint32_t ranges[16]{};
+        float bounds[16]{};
+        namespace B = Protocol::BillboardFlags;
         for (const auto& entry : order)
         {
-            const auto& draw = traffic.draws[traffic.batch[entry.second]];
+            if (used >= bodyLimit) break;
+            const auto batch = traffic.batch[entry.second];
+            const auto& draw = traffic.draws[batch];
             const auto& shape = *draw.shape;
-            if (used+shape.faces > bodyLimit) continue;
             const auto& r = traffic.cars[entry.second];
             if (!ValidAxes(r) || !std::ranges::all_of(r.tint,[](float x){ return std::isfinite(x); })) continue;
-            const float fade = std::clamp(r.tint[3],0.f,1.f);
-            if (fade <= 0.f) continue;
-            ++counters.emitted;
-            Protocol::Billboard b{};
-            namespace B = Protocol::BillboardFlags;
-            b.Flags = B::Triangle | B::RequireTexture | (draw.emissive ? B::Atmospheric : B::Lit | B::SurfaceLighting);
-            b.Opacity = draw.emissive ? fade : -fade;
-            std::fill_n(b.Colors,3,UINT32_MAX);
-            for (int k=0; k<3; ++k) b.Color[k] = std::clamp(r.tint[k],0.f,1.f);
-            for (UINT f=0; f<shape.faces; ++f)
+            if (!ranges[batch])
             {
-                float center[3]{};
-                for (int j=0; j<3; ++j)
+                if (shape.faces >= bodyLimit-used) continue;
+                ranges[batch] = used+1;
+                float r2 = 0.f;
+                for (uint32_t f=0; f<shape.faces; ++f)
                 {
-                    const auto& src = shape.corners[f][j];
-                    auto& dest = b.Corners[j];
-                    dest.UV = src.UV;
-                    for (int k=0; k<3; ++k)
+                    Protocol::Billboard face{};
+                    face.Flags = B::MeshFace;
+                    std::copy_n(shape.corners[f],3,face.Corners);
+                    for (const auto& corner : face.Corners)
                     {
-                        const float x = src.Offset[0]*r.axis[0][k]+src.Offset[1]*r.axis[1][k]+src.Offset[2]*r.axis[2][k];
-                        dest.Offset[k] = x;
-                        center[k] += x/3.f;
+                        const auto& v = corner.Offset;
+                        r2 = (std::max)(r2,v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
                     }
+                    link.shared->Billboards[used] = face;
+                    pendingBillboardTex[used++] = {};
                 }
-                // Tile depth sorting uses the sphere centre. Keep distinct
-                // depths for the front and back faces of the same model.
-                for (int k=0; k<3; ++k) b.Position[k] = r.position[k]+center[k];
-                float bound = 0.f;
-                for (auto& corner : b.Corners)
-                {
-                    float r2 = 0.f;
-                    for (int k=0; k<3; ++k)
-                    {
-                        corner.Offset[k] -= center[k];
-                        r2 += corner.Offset[k]*corner.Offset[k];
-                    }
-                    bound = (std::max)(bound,r2);
-                }
-                b.Radius = std::sqrt(bound);
-                emit(b,draw.binding);
+                bounds[batch] = 1.08f*std::sqrt(r2);
             }
+            Protocol::Billboard b{};
+            b.Flags = B::MeshInstance | B::RequireTexture | (draw.emissive ? B::Atmospheric : B::Lit | B::SurfaceLighting);
+            b.Opacity = (draw.emissive ? 1.f : -1.f)*std::clamp(r.tint[3],0.f,1.f);
+            b.Colors[0] = ranges[batch]-1;
+            b.Colors[1] = shape.faces;
+            b.Radius = bounds[batch];
+            std::copy_n(r.position,3,b.Position);
+            for (int k=0; k<3; ++k)
+            {
+                b.Color[k] = std::clamp(r.tint[k],0.f,1.f);
+                std::copy_n(r.axis[k],3,b.Corners[k].Offset);
+            }
+            emit(b,draw.binding);
+            ++counters.emitted;
         }
         for (uint32_t j=0; j<traffic.batches; ++j)
         {

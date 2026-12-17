@@ -1250,6 +1250,7 @@ float BillboardCone(uint2 first, uint side, out RayDesc axis)
 bool BillboardVisible(uint id, RayDesc axis, float slope)
 {
     SceneBillboard b = sceneBillboards[id];
+    if (b.flags & 4096u) return false; // shared triangle storage
     if ((giMode & RasterEffectLayer) && (b.flags & 4u)) return false;
     if ((b.flags & 32u) && !b.textureSlot) return false;
     float3 off = b.position-axis.Origin;
@@ -1343,7 +1344,40 @@ void RenderBillboards(RayDesc ray, float reach, uint2 wordsLeft, uint2 pixel, in
         float4 tint = float4(b.color,abs(b.opacity));
         float4 texel = 1.0;
         float3 surfaceNormal = 0.0;
-        if (b.flags & 8u)
+        if (b.flags & 8192u)
+        {
+            // Trace the small shared mesh only after rejecting the instance sphere.
+            float3x3 basis = float3x3(b.corners[0].offset,b.corners[1].offset,b.corners[2].offset);
+            float3 origin = mul(basis,-offset);
+            float3 dir = mul(basis,ray.Direction);
+            float nearest = reach+0.01;
+            bool found = false;
+            [loop] for (uint f=0; f<b.colors.y; ++f)
+            {
+                SceneBillboard face = sceneBillboards[b.colors.x+f];
+                float3 a = face.corners[0].offset;
+                float3 e1 = face.corners[1].offset-a;
+                float3 e2 = face.corners[2].offset-a;
+                float3 h = cross(dir,e2);
+                float det = dot(e1,h);
+                if (abs(det)<1e-8) continue;
+                float3 q = cross(origin-a,e1);
+                float2 bc = float2(dot(origin-a,h),dot(dir,q))/det;
+                float distance = dot(e2,q)/det;
+                if (any(bc<0.0) || bc.x+bc.y>1.0 || distance<=ray.TMin || distance>=nearest) continue;
+                float2 coords = UnpackHalf2(face.corners[0].uv)*(1.0-bc.x-bc.y) +
+                    UnpackHalf2(face.corners[1].uv)*bc.x + UnpackHalf2(face.corners[2].uv)*bc.y;
+                float4 sampleValue = b.textureSlot ? SampleTextureRGBA(b.textureSlot,coords) : 1.0;
+                if (sampleValue.a<=0.002) continue;
+                texel = sampleValue;
+                surfaceNormal = normalize(mul(cross(e1,e2),basis))*sign(det);
+                found = true;
+                nearest = distance;
+            }
+            if (!found) continue;
+            t = nearest;
+        }
+        else if (b.flags & 8u)
         {
             float3 a = b.corners[0].offset;
             float3 e1 = b.corners[1].offset-a;
@@ -1385,7 +1419,7 @@ void RenderBillboards(RayDesc ray, float reach, uint2 wordsLeft, uint2 pixel, in
             texel.a = saturate(1.0-dot(coord,coord));
             uv = lerp(b.uvMin,b.uvMax,coord*0.5+0.5);
         }
-        if (b.textureSlot) texel = SampleTextureRGBA(b.textureSlot,uv);
+        if (b.textureSlot && !(b.flags & 8192u)) texel = SampleTextureRGBA(b.textureSlot,uv);
         float alpha = saturate(texel.a*tint.a);
         uint test = (b.flags >> 8u) & 7u;
         if (test)
