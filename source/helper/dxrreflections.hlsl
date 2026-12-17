@@ -625,6 +625,13 @@ float4 SurfaceDetail(uint id, float2 uv, float distanceToEye, float4 gradients)
     float major = length(axis), minor = length(gradients.zw);
     float lod = clamp(log2(max(1.0,1024.0*max(minor,0.5*major))),0.0,4.0);
     uint level = uint(lod);
+    // Nearly isotropic footprints need only one bilinear sample per mip.
+    [branch] if (major-minor < max(0.25/1024.0,0.12*minor))
+    {
+        float4 centre = DetailLevel(id,uv,level);
+        if (level == 4u || lod == 0.0) return centre;
+        return lerp(centre,DetailLevel(id,uv,level+1u),frac(lod));
+    }
     float2 delta = axis * (0.25*saturate((major-minor)*1024.0));
     float4 a = DetailLevel(id,uv-delta,level) + DetailLevel(id,uv+delta,level);
     if (level == 4u || lod == 0.0) return 0.5*a;

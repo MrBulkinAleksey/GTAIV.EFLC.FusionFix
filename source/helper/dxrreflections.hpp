@@ -2186,11 +2186,12 @@ namespace DxrReflections
                     for (int k=0; k<3; ++k)
                     {
                         const auto& m = inst.Transform[k];
-                        p[k] = m[3] + ((i&1) ? m[0] : -m[0]) + ((i&2) ? m[1] : -m[1]);
+                        p[k] = (m[3]-frame.EyePosition[k]) + ((i&1) ? m[0] : -m[0]) + ((i&2) ? m[1] : -m[1]);
                     }
                     const auto project = [&](int row) {
+                        // Project relative directions as in RelativeWorldAt.
                         const auto& r = frame.WorldToClip[row];
-                        return r[0]*p[0]+r[1]*p[1]+r[2]*p[2]+r[3];
+                        return r[0]*p[0]+r[1]*p[1]+r[2]*p[2];
                     };
                     corners[i] = {project(0),project(1),project(3)};
                 }
