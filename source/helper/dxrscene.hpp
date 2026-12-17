@@ -3336,6 +3336,7 @@ namespace DxrScene
                 meta.extraFlags = instance.Flags & ~(0xffu | coverBit);
                 if (instance.EmitterCover()) meta.extraFlags |= coverBit;
                 if (instance.VertexTint() && bottom.colors) meta.extraFlags |= 2u;
+                if (instance.CameraAlbedo()) meta.extraFlags |= 4u;
                 meta.blockerInfo = i >= shared->DynamicCount && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;
                 if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&

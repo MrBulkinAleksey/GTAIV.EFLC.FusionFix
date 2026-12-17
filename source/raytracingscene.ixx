@@ -6923,14 +6923,18 @@ namespace
             if (!real) return;
             if (!damageOwners.empty()) CaptureDamage(real,frame,primitives);
             if (!RenderSkip::pCameraTarget || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions)) return;
-            if (IsPlateDraw(real,primitives))
+            DWORD blend=0, src=0, dst=0;
+            if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend))) return;
+            if (!blend)
             {
-                RenderSkip::decalTarget = RenderSkip::pCameraTarget(real,false);
+                if (IsPlateDraw(real,primitives))
+                {
+                    RenderSkip::decalTarget = RenderSkip::pCameraTarget(real,false);
+                    RenderSkip::cameraAlbedo = RenderSkip::decalTarget != nullptr;
+                }
                 return;
             }
-            DWORD blend=0, src=0, dst=0;
-            if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend ||
-                FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
+            if (FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
                 FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) || dst != D3DBLEND_INVSRCALPHA) return;
             IDirect3DPixelShader9* shader = nullptr;
             if (FAILED(real->GetPixelShader(&shader)) || !shader) return;
@@ -7900,6 +7904,7 @@ namespace
                 if (mesh.emitterCover) out.SetEmitterCover(true);
                 if (mesh.reflector) out.SetPlanarReflector(true);
                 if (mesh.vertexTint) out.SetVertexTint(true);
+                if (mesh.plateLetters) out.SetCameraAlbedo(true);
                 out.DiffuseTextureSlot = diffuseSlot;
                 // Transition coverage and seed own the upper sixteen bits.
                 out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?

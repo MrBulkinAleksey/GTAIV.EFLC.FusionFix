@@ -455,14 +455,17 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         [branch] if (!water && !layerHit && (giMode & RasterDecalLayer))
         {
             float4 mark = gbufferDiffuse[p];
-            if (mark.a > 0.0)
+            // Zero-coverage RGB is a native material override. Only
+            // opted-in receivers can consume it, before packing the hit.
+            bool nativeColour = (hit.family & 4u) && any(mark.rgb > 0.0);
+            if (mark.a > 0.0 || nativeColour)
             {
                 bool layerValid;
                 float3 receiver = RelativeWorldAt(int2(p),layerValid);
                 float separation = abs(length(receiver)-hit.t)*max(0.25,abs(dot(hit.worldNormal,ray.Direction)));
                 if (layerValid && separation <= clamp(0.002*hit.t,0.035,0.15))
                 {
-                    hit.albedo = hit.albedo*(1.0-mark.a)+mark.rgb;
+                    hit.albedo = nativeColour ? mark.rgb : hit.albedo*(1.0-mark.a)+mark.rgb;
                     // A resolved gloss map carries the changing wet surface
                     // of a projected layer, including its partially dry edge.
                     float roughness = max(hit.roughness,0.55);

@@ -200,6 +200,10 @@ For an animated dot display, assign `DisplayStyle(rows, red, green, blue, projec
 
 Call `instance.SetCameraVisible(false)` after setting the RGB tint to omit a solid placement from camera rays and the indexed visibility pass. It still casts shadows and appears in reflections and indirect lighting. Other placements of the same mesh keep their own visibility. Bit 24 in `AlbedoRgb8` stores the exclusion, so zero-initialized instances are visible. Submit the updated instance on view changes, including when its transform is stationary.
 
+Use `instance.SetPlanarReflector(true)` for a moving mirror inset. Supply a triangle mesh in local XY within [-1,1], with transform columns for its half-width, half-height, unit front normal and centre. A separate solid backing supplies visible depth. Place the inset a few millimetres in front of it. The renderer projects bounds for the dynamic prefix of the packet, intersects the visible polygon and traces one reflected scene ray. The inset itself casts no shadow.
+
+Call `instance.SetVertexTint(true)` to multiply diffuse textures by interpolated vertex RGB from `HasColors`. With `SurfaceFlags::SecondUV`, store U and V in bits 0–9 and 10–19 as round(256 × coordinate + 512) clamped to 0–1023. Store the RGB components as four bits each starting at bits 20, 24 and 28. Without secondary coordinates, use the standard RGBA8 stream.
+
 Call `instance.SetEmitterCover(true)` on a rigid housing that should reveal a controlled emitter recessed by up to 16 cm. Assign both instances the same nonzero owner. The cover flag uses bit 25 of `AlbedoRgb8`. Other solid surfaces occlude controlled emitters with a 1 mm tolerance for coincident geometry.
 
 Use `SetPaneOptics(instance, thicknessMetres, indexOfRefraction)` on a `ThinGlass` instance before placement. The optional override stores 1 to 65535 micrometres and an index from 1 through 4 at 0.001 precision. It returns false for invalid ranges, overlays, emitters and surfaces already using the PBR override word. The reference tint thickness is 5 mm for dynamic rigid sheets and 12 mm otherwise. The default index is 1.5.
@@ -223,7 +227,7 @@ The DX12 entry point is `RenderScene::DX12::Renderer<Slots>` in `source/helper/r
 A host can optionally supply camera layers on `Targets`. Provide `layerDepth` (R32F standard device depth, sky at 1) with any of the following inputs.
 
 - `background` carries RGBA16F HDR sky colour.
-- `decalLayer` carries BGRA8 UNORM premultiplied diffuse colour and coverage. Optional `decalGloss` supplies the resolved gloss in the green channel of BGRA8 UNORM.
+- `decalLayer` carries BGRA8 UNORM premultiplied diffuse colour and coverage. Instances with `SetCameraAlbedo(true)` also accept nonzero RGB at zero coverage as opaque albedo at matching depth. Clear the layer to transparent black before writing these materials, then draw projected decals. Optional `decalGloss` supplies the resolved gloss in the green channel of BGRA8 UNORM.
 - `effectLayer` contains premultiplied RGBA16F HDR colour and coverage of transparent draws already tested against host depth. Set bit 2 of `Billboard::Flags` on corresponding fallback sprites to avoid drawing them twice. Archives retain these billboards and omit the screen layer.
 - `coverageLayer` carries BGRA8 UNORM cutouts for primary visibility. Pack square-root RGB as RGB565 with red in the high five bits, then store the low byte in R and the high byte in G. Reserve code zero for uncovered pixels. Store the octahedral world normal remapped to [0,1] in BA. Optional `layerMotion` supplies previous UV minus current UV as RG16F.
 

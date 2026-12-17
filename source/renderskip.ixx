@@ -101,6 +101,7 @@ export namespace RenderSkip
     bool bSkipRage3D = false;
     IDirect3DSurface9* (*pCameraTarget)(IDirect3DDevice9*, bool effects) = nullptr;
     thread_local IDirect3DSurface9* decalTarget = nullptr;
+    thread_local bool cameraAlbedo = false;
     thread_local IDirect3DSurface9* effectTarget = nullptr;
     uint32_t decalReplays = 0, effectReplays = 0;
     bool effectReplayFailed = false;
@@ -1076,13 +1077,15 @@ namespace RenderSkip
     // Isolate RT0 and accumulate premultiplied colour and coverage. None of
     // the other G-buffer attachments may receive this extra draw.
     template<class Draw>
-    void ReplayLayer(IDirect3DDevice9* device, IDirect3DSurface9* layer, Draw draw, uint32_t& replays)
+    void ReplayLayer(IDirect3DDevice9* device, IDirect3DSurface9* layer, Draw draw, uint32_t& replays, bool rgbOnly)
     {
         constexpr D3DRENDERSTATETYPE states[] = {
             D3DRS_COLORWRITEENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA,
             D3DRS_DESTBLENDALPHA, D3DRS_BLENDOPALPHA, D3DRS_STENCILWRITEMASK, D3DRS_ZWRITEENABLE
         };
-        constexpr DWORD values[] = { 15,TRUE,D3DBLEND_ONE,D3DBLEND_INVSRCALPHA,D3DBLENDOP_ADD,0,FALSE };
+        // An early opaque draw may be covered by geometry drawn later.
+        // Leave coverage clear so only the tagged receiver consumes its RGB.
+        const DWORD values[] = { rgbOnly ? 7u : 15u,TRUE,D3DBLEND_ONE,D3DBLEND_INVSRCALPHA,D3DBLENDOP_ADD,0,FALSE };
         DWORD saved[std::size(states)]{};
         for (size_t i=0; i<std::size(states); ++i)
             if (FAILED(device->GetRenderState(states[i],&saved[i]))) return;
@@ -1124,7 +1127,9 @@ namespace RenderSkip
             auto* layer = effects ? effectTarget : decalTarget;
             decalTarget = effectTarget = nullptr;
             const auto before = effectReplays;
-            ReplayLayer(device,layer,draw,effects ? effectReplays : decalReplays);
+            const bool rgbOnly = cameraAlbedo && !effects;
+            cameraAlbedo = false;
+            ReplayLayer(device,layer,draw,effects ? effectReplays : decalReplays,rgbOnly);
             if (effects && before == effectReplays) effectReplayFailed = true;
             return;
         }

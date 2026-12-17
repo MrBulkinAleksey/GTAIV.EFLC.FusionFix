@@ -313,6 +313,15 @@ namespace RenderScene
             AlbedoRgb8 = enabled ? (AlbedoRgb8 | bit) : (AlbedoRgb8 & ~bit);
         }
         constexpr bool VertexTint() const { return (AlbedoRgb8 & (1u << 27)) != 0; }
+
+        // Accept opaque RGB from the optional camera albedo layer. Its
+        // alpha channel remains reserved for projected decal coverage.
+        constexpr void SetCameraAlbedo(bool enabled)
+        {
+            constexpr uint32_t bit = 1u << 28;
+            AlbedoRgb8 = enabled ? (AlbedoRgb8 | bit) : (AlbedoRgb8 & ~bit);
+        }
+        constexpr bool CameraAlbedo() const { return (AlbedoRgb8 & (1u << 28)) != 0; }
     };
 
     // Texture-driven finishes retain both material maps. Zero keeps the

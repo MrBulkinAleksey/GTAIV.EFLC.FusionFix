@@ -21,12 +21,15 @@ TEST(scene_instance_visibility_and_colour_options_are_independent)
     item.SetEmitterCover(true);
     item.SetVertexTint(true);
     item.SetPlanarReflector(true);
-    CHECK(!item.CameraVisible() && item.EmitterCover() && item.PlanarReflector() && item.VertexTint());
+    item.SetCameraAlbedo(true);
+    CHECK(item.CameraAlbedo() && !item.CameraVisible() && item.EmitterCover() && item.PlanarReflector() && item.VertexTint());
     item.SetPlanarReflector(false);
     item.SetEmitterCover(false);
     CHECK(!item.CameraVisible() && !item.EmitterCover() && !item.PlanarReflector() && item.VertexTint());
     item.SetCameraVisible(true);
     item.SetVertexTint(false);
+    CHECK(item.CameraAlbedo());
+    item.SetCameraAlbedo(false);
     CHECK(item.AlbedoRgb8 == 0x007fa5bcu);
 }
 
