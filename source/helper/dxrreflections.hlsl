@@ -489,7 +489,7 @@ float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
     // A legacy linear pool has only level zero. Expand the four taps over
     // the cone footprint without reading beyond the slot's base image.
     const int2 extent = int2(info.yz);
-    const int stepSize = 1 << uint(clamp(floor(lod),0.0,10.0));
+    const int stepSize = int(1u << uint(clamp(floor(lod),0.0,10.0)));
     const float2 texel = frac(uv) * float2(extent) - 0.5;
     const int2 corner = int2(floor(texel));
     const float2 weight = stepSize == 1 ? frac(texel) : float2(0.5,0.5);
