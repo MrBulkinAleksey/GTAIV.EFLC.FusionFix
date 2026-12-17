@@ -467,7 +467,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             {
                 r.visibilityFailed = true;
                 log("DX12 raster visibility unavailable, using ray primary: %s",ex.what());
-                if (!cameraRays) throw;
+                if (!cameraRays && mode < 21u) throw;
             }
         }
         void* data = nullptr;

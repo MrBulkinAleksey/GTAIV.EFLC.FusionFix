@@ -49,7 +49,7 @@ $shaders = @(
     @("ps_6_0", "RasterPS",            "-O3",                          "DxrRasterPSShader",           "dxr_RasterPS.h",            "dxrraster.hlsl"),
     @("vs_6_0", "FarHorizonVS",        "-O3",                          "DxrFarHorizonVSShader",       "dxr_FarHorizonVS.h",        "dxrraster.hlsl"),
     @("ps_6_0", "FarHorizonPS",        "-O3",                          "DxrFarHorizonPSShader",       "dxr_FarHorizonPS.h",        "dxrraster.hlsl"),
-    @("cs_6_5", "ResolveVisibility",   "-O3 -enable-16bit-types -D DXR_RASTER=1", "DxrResolveVisibilityShader", "dxr_ResolveVisibility.h", "dxrreflections.hlsl"),
+    @("cs_6_5", "ResolveVisibility",   "-O3 -D DXR_RASTER=1",          "DxrResolveVisibilityShader",  "dxr_ResolveVisibility.h",   "dxrreflections.hlsl"),
     @("cs_6_5", "ShadeRaster",         "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrShadeRasterShader",        "dxr_ShadeRaster.h",         "dxrreflections.hlsl"),
     @("cs_6_5", "TraceRasterBounce",   "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrTraceRasterBounceShader",  "dxr_TraceRasterBounce.h",   "dxrreflections.hlsl"),
     @("cs_6_5", "ClassifyRasterBounce","-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_SINGLE_BOUNCE=1", "DxrClassifyRasterBounceShader", "dxr_ClassifyRasterBounce.h", "dxrreflections.hlsl"),
@@ -59,13 +59,13 @@ $shaders = @(
     @("cs_6_5", "FilterRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrFilterRasterShader",       "dxr_FilterRaster.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "FilterRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_FILTER_WIDE=1",  "DxrFilterRasterWideShader",  "dxr_FilterRasterWide.h",  "dxrreflections.hlsl"),
     @("cs_6_5", "FilterRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_FILTER_FINAL=1", "DxrFilterRasterFinalShader", "dxr_FilterRasterFinal.h", "dxrreflections.hlsl"),
-    @("cs_6_5", "PostFxRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1", "DxrPostFxExtractShader", "dxr_PostFxExtract.h", "dxrreflections.hlsl"),
-    @("cs_6_5", "PostFxRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_POSTFX_COMBINE=1", "DxrPostFxCombineShader", "dxr_PostFxCombine.h", "dxrreflections.hlsl"),
-    @("cs_6_5", "BuildCloudVolume",    "-O3 -enable-16bit-types -D DXR_RASTER=1", "DxrCloudVolumeShader", "dxr_CloudVolume.h", "dxrreflections.hlsl"),
-    @("cs_6_5", "UpdateSkyCloudLut",   "-O3 -enable-16bit-types -D DXR_RASTER=1", "DxrSkyCloudLutShader", "dxr_SkyCloudLut.h", "dxrreflections.hlsl"),
-    @("cs_6_5", "RenderClouds",        "-O3 -enable-16bit-types -D DXR_RASTER=1", "DxrRenderCloudsShader", "dxr_RenderClouds.h", "dxrreflections.hlsl"),
-    @("cs_6_5", "PrepareNrd",          "-O3 -enable-16bit-types -D DXR_RASTER=1", "DxrPrepareNrdShader", "dxr_PrepareNrd.h", "dxrreflections.hlsl"),
-    @("cs_6_5", "ResolveNrd",          "-O3 -enable-16bit-types -D DXR_RASTER=1", "DxrResolveNrdShader", "dxr_ResolveNrd.h", "dxrreflections.hlsl")
+    @("cs_6_5", "PostFxRaster",        "-O3 -D DXR_RASTER=1",          "DxrPostFxExtractShader",      "dxr_PostFxExtract.h",       "dxrreflections.hlsl"),
+    @("cs_6_5", "PostFxRaster",        "-O3 -D DXR_RASTER=1 -D DXR_POSTFX_COMBINE=1", "DxrPostFxCombineShader", "dxr_PostFxCombine.h", "dxrreflections.hlsl"),
+    @("cs_6_5", "BuildCloudVolume",    "-O3 -D DXR_RASTER=1",          "DxrCloudVolumeShader",        "dxr_CloudVolume.h",         "dxrreflections.hlsl"),
+    @("cs_6_5", "UpdateSkyCloudLut",   "-O3 -D DXR_RASTER=1",          "DxrSkyCloudLutShader",        "dxr_SkyCloudLut.h",         "dxrreflections.hlsl"),
+    @("cs_6_5", "RenderClouds",        "-O3 -D DXR_RASTER=1",          "DxrRenderCloudsShader",       "dxr_RenderClouds.h",        "dxrreflections.hlsl"),
+    @("cs_6_5", "PrepareNrd",          "-O3 -D DXR_RASTER=1",          "DxrPrepareNrdShader",         "dxr_PrepareNrd.h",          "dxrreflections.hlsl"),
+    @("cs_6_5", "ResolveNrd",          "-O3 -D DXR_RASTER=1",          "DxrResolveNrdShader",         "dxr_ResolveNrd.h",          "dxrreflections.hlsl")
 )
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
