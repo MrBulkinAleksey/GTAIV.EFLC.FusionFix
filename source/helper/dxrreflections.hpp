@@ -12,6 +12,7 @@
 #include "dxrscene.hpp"
 #include "dxrpipelines.hpp"
 #include "dxrlighthistory.hpp"
+#include "dxrspritegroups.hpp"
 #include "dxrneecache.hpp"
 #include "dxrripples.hpp"
 
@@ -1307,6 +1308,12 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SceneExtrasOffset, &extras, sizeof(extras));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + MaterialsOffset,
                     &frame->Materials, sizeof(frame->Materials));
+                if (SpriteGroups::Enabled(frame->Fx))
+                {
+                    const auto groups = SpriteGroups::Build(frame->Fx);
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SpriteGroupsOffset,
+                        &groups,sizeof(groups));
+                }
                 if (cameraRays)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + WaterOffset,
                         &scene.WaterMap(), sizeof(Protocol::WaterGrid));
@@ -2129,7 +2136,11 @@ namespace DxrReflections
         static constexpr UINT64 MaterialsOffset = GeometryOffset + 1024;
         static_assert(MaterialsOffset - NeeOffset == 38016);
         static_assert(Protocol::MaxEmissionBands == 16 && Protocol::MaxNormalLayouts == 4);
-        static constexpr UINT64 EffectsOffset = (MaterialsOffset + sizeof(Protocol::MaterialInputs) + 255) & ~UINT64(255);
+        static constexpr UINT64 SpriteGroupsOffset = MaterialsOffset + sizeof(Protocol::MaterialInputs);
+        // Use the existing alignment gap before b2 without moving any other data.
+        static constexpr UINT64 EffectsOffset = (SpriteGroupsOffset + 255) & ~UINT64(255);
+        static_assert(SpriteGroupsOffset - NeeOffset == 38720);
+        static_assert(SpriteGroupsOffset + sizeof(SpriteGroups) == EffectsOffset);
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);

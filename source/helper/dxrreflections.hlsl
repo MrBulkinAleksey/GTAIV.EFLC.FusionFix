@@ -139,6 +139,8 @@ cbuffer NeeGuides : register(b1)
     uint coverageFamily;
     float cutoutDefault, strandMinified, cutoutJitter;
     float4 cutoutReference;
+    float4 spriteSpheres[8];
+    uint4 spriteGroups[4]; // two 64-bit masks per register
 };
 
 cbuffer Constants : register(b0)
@@ -1149,14 +1151,56 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
     InsertSprite(stack,t,color*alpha,blended ? alpha : 0.0,flash);
 }
 
+// Test the finite ray segment against up to eight spatial groups. Each
+// group includes the complete footprint and the pulled-forward hit position.
+uint2 LocalSpriteCandidates(RayDesc ray, float limit)
+{
+    if (limit <= ray.TMin) return 0u;
+    float norm2 = dot(ray.Direction,ray.Direction);
+    if (spriteSpheres[0].w < 0.0 || !(norm2 >= 0.99 && norm2 <= 1.01))
+        return 0xffffffffu;
+    float invNorm2 = rcp(norm2);
+    uint2 mask = 0u;
+    [loop] for (uint i=0u; i<(particleCount+7u)/8u; ++i)
+    {
+        float4 sphere = spriteSpheres[i];
+        float3 delta = sphere.xyz-ray.Origin;
+        float t = clamp(dot(delta,ray.Direction)*invNorm2,ray.TMin,limit);
+        float3 residual = delta-ray.Direction*t;
+        // Allow for projection and cancellation along long grazing rays.
+        float radius = sphere.w+0.002+1e-5*(sphere.w+t);
+        if (dot(residual,residual) > radius*radius) continue;
+        uint4 pair = spriteGroups[i >> 1u];
+        mask |= (i & 1u) ? pair.zw : pair.xy;
+    }
+    return mask;
+}
+
 SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker)
 {
     SpriteStack stack = (SpriteStack)0;
     stack.first.t = stack.second.t = stack.tailDepth = NoSprite;
     stack.transmission = 1.0;
     if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return stack;
-    [loop] for (uint j=0u; j<particleCount; ++j)
-        SpriteGlow(particles[j],ray,solidDistance,blocker,particleShape[j].xyz,stack);
+    uint localCount = min(particleCount,64u);
+    bool grouped = particleCount > 8u && particleCount <= 64u && !(disabledOptimizations & 1u);
+    uint2 candidates = 0u;
+    [branch] if (grouped)
+    {
+        candidates = LocalSpriteCandidates(ray,min(solidDistance,blocker));
+        localCount = min(localCount,countbits(candidates.x)+countbits(candidates.y));
+    }
+    [loop] for (uint j=0u; j<localCount; ++j)
+    {
+        uint idx = j;
+        if (grouped)
+        {
+            uint word = candidates.x ? 0u : 1u;
+            idx = word*32u+firstbitlow(candidates[word]);
+            candidates[word] &= candidates[word]-1u;
+        }
+        SpriteGlow(particles[idx],ray,solidDistance,blocker,particleShape[idx].xyz,stack);
+    }
 
     // Distant proxies extend misses beyond the resident geometry.
     float2 offset = ray.Origin.xy - EyePosition().xy;

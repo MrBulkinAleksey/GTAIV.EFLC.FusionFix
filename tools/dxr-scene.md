@@ -373,7 +373,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
-| 1 | Empty glass and emitter segment rejection | Empty segments and trace time |
+| 1 | Empty glass and emitter segment rejection and spatial grouping of local reflection sprites | Empty segments, trace time and composite time with more than eight sprites |
 | 2 | Compact glass and emitter TLAS | Subset counts, TLAS build and trace time |
 | 4 | Separate diffuse hit pass | Surface time including traversal, with diffuse GI and reservoirs active |
 | 8 | Sun, primary local light (including the reservoir sample), storefront and cross-frame secondary blocker reuse | Compare DXR sun segments, verified opaque blockers, traversals and surface time in daylight with local lights off to isolate sun reuse |
