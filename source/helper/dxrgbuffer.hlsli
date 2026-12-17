@@ -131,8 +131,8 @@ void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurfac
     uint2 oct = uint2(round(saturate(PackOctNormal(hit.worldNormal)*0.5+0.5)*65535.0));
     s.geometry = uint4(asuint(hit.t),oct.x | (oct.y << 16u),RasterHalf(hit.albedo.rg),
         RasterHalf(float2(hit.albedo.b,hit.specular)));
-    // Family bits 1..7 are unused in the resolved G-buffer.
-    uint bits = (hit.family & 0xffff01u) | (hit.coatCode<<1u) | (moving ? 1u<<24 : 0u) | (hit.ticker ? 1u<<25 : 0u) |
+    // Reuse family bits 1..5 for coat roughness and 6..7 for the flake response.
+    uint bits = (hit.family & 0xffff01u) | (hit.coatCode<<1u) | (hit.flakes<<6u) | (moving ? 1u<<24 : 0u) | (hit.ticker ? 1u<<25 : 0u) |
         (hit.customPbr ? 1u<<26 : 0u) | (hit.foliage ? 1u<<27 : 0u) | (water ? 1u<<28 : 0u) |
         (hit.frontFace ? 1u<<29 : 0u) | (hit.staticBuilding ? 1u<<30 : 0u);
     s.material.xy = uint2(RasterHalf(float2(hit.roughness,hit.metallic)),bits);
@@ -430,6 +430,7 @@ HitInfo RasterMaterial(RasterSurface s)
     uint bits = s.material.y;
     h.family = bits & 0xffff01u;
     h.coatCode = (bits>>1u)&31u;
+    h.flakes = (bits>>6u)&3u;
     h.dynamic = (bits & (1u<<24)) != 0u;
     h.ticker = (bits & (1u<<25)) != 0u;
     h.customPbr = (bits & (1u<<26)) != 0u;
@@ -1679,7 +1680,7 @@ float2 HistorySurface(RasterSurface s, float historyLength)
 {
     uint2 oct = uint2(round(float2(s.geometry.y & 65535u,s.geometry.y >> 16u) * (31.0 / 65535.0)));
     float2 rm = UnpackHalf2(s.material.x);
-    uint family = Hash(s.material.y & 0x2fffffffu) & 7u;
+    uint family = Hash(s.material.y & 0x2fffff3fu) & 7u;
     return float2(oct.x | (oct.y << 5u) | (uint(rm.y >= 0.5) << 10u),
         uint(round(saturate(rm.x)*7.0)) | (family << 3u) | (uint(clamp(historyLength,1.0,32.0)-1.0) << 6u));
 }

@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 44;
+    constexpr uint32_t Version = 45;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -42,7 +42,8 @@ namespace RenderScene
     constexpr uint32_t RasterEpoch = 0x80000000u;
     constexpr size_t MaxInstances = 32768;
     constexpr size_t GeometryCapacity = 6u << 20;
-    constexpr size_t TextureCapacity = 4u << 20;
+    // A 2048-square BC3 chain needs 5.34 MiB before the record header.
+    constexpr size_t TextureCapacity = 8u << 20;
     constexpr uint32_t MaxNewMeshes = 192;
     constexpr uint32_t BlasAlignment = 64u << 10;
     constexpr uint32_t MinBlasBudgetMiB = 64;
@@ -245,6 +246,10 @@ namespace RenderScene
         // MaterialSlots carries linear tangent normal (low) and roughness G / metallic B (high).
         // Optional HasColors stream carries packed octahedral object-space normals.
         constexpr uint32_t PbrMaps = 1u << 15;
+        // Available outside LOD transitions. The specular texture carries
+        // linear gloss in A and reflectance in a selected RGB channel.
+        constexpr uint32_t FlakeFinish = 1u << 16;
+        constexpr uint32_t ReflectanceShift = 17; // 0/1 R, 2 G, 3 B
         constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 

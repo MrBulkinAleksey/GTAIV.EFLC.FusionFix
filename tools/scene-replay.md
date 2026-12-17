@@ -1,6 +1,6 @@
 # RenderScene with GTA IV
 
-The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 4 with scene protocol 44. The reader also accepts format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 4 with scene protocol 45. The reader also accepts format 4 with protocol 44, format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
 
 ## Start without game assets
 

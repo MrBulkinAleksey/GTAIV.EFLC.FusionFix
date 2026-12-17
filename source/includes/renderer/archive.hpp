@@ -225,7 +225,7 @@ namespace RenderScene::Archive
             Require(h.magic == expected.magic &&
                 (((h.format == 1 || h.format == 2) && h.protocol == 42) ||
                  (h.format == 3 && h.protocol == 43) ||
-                 (h.format == expected.format && h.protocol == Version)) &&
+                 (h.format == expected.format && (h.protocol == 44 || h.protocol == Version))) &&
                 h.frameBytes == sizeof(FrameData) && h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
             count = h.count;

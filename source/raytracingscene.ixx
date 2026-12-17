@@ -964,7 +964,7 @@ namespace
             if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM) return false;
             if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format)) return false;
             const UINT totalLevels = d3dTex->GetLevelCount();
-            const UINT maxMips = (std::min)(totalLevels, 6u);
+            const UINT maxMips = (std::min)(totalLevels, 12u);
             size_t written = 0;
             uint32_t copiedMips = 0;
             uint32_t mw = width, mh = height;
@@ -976,15 +976,19 @@ namespace
                 if (written + mipBytes > maxBytes)
                     break;
                 D3DLOCKED_RECT lr{};
-                if (FAILED(d3dTex->LockRect(lvl, &lr, nullptr, D3DLOCK_READONLY)) || !lr.pBits || lr.Pitch < int(rowBytes))
+                if (FAILED(d3dTex->LockRect(lvl, &lr, nullptr, D3DLOCK_READONLY))) break;
+                if (!lr.pBits || lr.Pitch < int(rowBytes))
+                {
+                    d3dTex->UnlockRect(lvl);
                     break;
+                }
                 const auto* src = static_cast<const uint8_t*>(lr.pBits);
                 for (uint32_t r = 0; r < rows; ++r)
                     std::memcpy(dst + written + size_t(r) * rowBytes, src + size_t(r) * lr.Pitch, rowBytes);
                 d3dTex->UnlockRect(lvl);
                 written += mipBytes;
                 ++copiedMips;
-                if (mw <= 4u && mh <= 4u) break;
+                if (mw == 1u && mh == 1u) break;
                 mw = mw > 1u ? (mw >> 1u) : 1u;
                 mh = mh > 1u ? (mh >> 1u) : 1u;
             }
@@ -1051,6 +1055,7 @@ namespace
         bool reuse = false;
         uint32_t regular = 20; // frame-paced streaming budget to prevent CreateCommittedResource hitches
         uint32_t close = 12;
+        bool largeDecoded = false;
     };
 
     uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, Protocol::TextureTier level,
@@ -1122,6 +1127,15 @@ namespace
             const size_t avail = Protocol::TextureCapacity - bytes - sizeof(Protocol::TextureRecord);
             uint32_t copiedMips = 0;
             size_t copiedBytes = 0;
+            // Defer a promotion instead of caching a truncated mip chain or
+            // permanently decimating a large texture to the linear pool size.
+            const uint32_t levels = std::bit_width((std::max)(width,height));
+            const Protocol::TextureRecord chain{ 1u,width,height,bcFlag | (levels << Protocol::TextureFlags::MipShift) };
+            if (Protocol::TexturePayloadBytes(chain) > avail)
+            {
+                link.moreToSend = true;
+                return 0;
+            }
             if (TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, payload, avail, copiedMips, copiedBytes))
             {
                 const uint32_t cost = (std::min)(2u, (std::max)(1u, static_cast<uint32_t>(copiedBytes >> 18)));
@@ -1156,12 +1170,16 @@ namespace
         constexpr uint32_t unit = 64 * 64 * 4;
         const uint32_t decodeCost = static_cast<uint32_t>((pixelBytes + unit - 1) / unit);
         auto& remaining = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
-        if (decodeCost > remaining || needed > Protocol::TextureCapacity - bytes)
+        // A 512-square RGBA map costs 64 units, more than even the burst
+        // allowance. Admit one oversized close map per packet.
+        const bool large = level == Protocol::TextureTier::Close && decodeCost > remaining && !budget.largeDecoded;
+        if ((!large && decodeCost > remaining) || needed > Protocol::TextureCapacity - bytes)
         {
             link.moreToSend = true;
             return 0;
         }
-        remaining -= decodeCost;
+        budget.largeDecoded |= large;
+        remaining -= (std::min)(remaining,decodeCost);
 
         auto* dst = link.shared->TextureData + bytes;
         auto* rgba = dst + sizeof(Protocol::TextureRecord);
@@ -1916,6 +1934,7 @@ namespace
             mesh.surface |= S::Dry | S::Interior;
         if (mesh.materialFlags & I::CarPaint)
         {
+            mesh.surface |= S::FlakeFinish | (AtlasSpecChannel(shader) << S::ReflectanceShift);
             const auto hashes = Read<uintptr_t>(shader + 0x34);
             const auto count = Read<uint8_t>(shader + 0x1c);
             for (unsigned j = 0; hashes && j < count && j < 32; ++j)
@@ -7078,7 +7097,7 @@ namespace
                     const uint32_t profile = (mesh.pbr >> 24) & 7u;
                     const bool atlasDetail = (mesh.surface & Protocol::SurfaceFlags::Pbr) && profile >= 1u && profile <= 4u;
                     const bool tangents = hasUvs && allowNormals && !mesh.storefront && !mesh.emissive &&
-                        (mesh.normalTexture || atlasDetail);
+                        (mesh.normalTexture || atlasDetail || (mesh.surface & Protocol::SurfaceFlags::FlakeFinish));
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
                         (hasColors ? Protocol::GeometryFlags::HasColors : 0u) |
                         (hasNormals ? Protocol::GeometryFlags::HasNormals : 0u) |
@@ -7254,7 +7273,7 @@ namespace
                     if ((mesh.surface & Protocol::SurfaceFlags::Livery) && mesh.liveryTexture)
                         out.Layers = PublishTexture(mesh.liveryTexture,instance.detailedTexture,serial,now,decodeBudget,texBytes,false,instance.closeTexture) << 16;
                     if ((out.Flags >> 24) && mesh.dirtTexture && !(mesh.surface & Protocol::SurfaceFlags::Interior))
-                        out.Layers |= PublishTexture(mesh.dirtTexture,false,serial,now,decodeBudget,texBytes);
+                        out.Layers |= PublishTexture(mesh.dirtTexture,instance.detailedTexture,serial,now,decodeBudget,texBytes,false,instance.closeTexture);
                 }
                 if (mesh.window && diffuseSlot && index >= snapshot->instances.size())
                     link.windowSlots[mesh.id] = diffuseSlot;

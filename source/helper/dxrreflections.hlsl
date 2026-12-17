@@ -447,6 +447,7 @@ struct HitInfo
     bool customPbr;
     float roughness;
     uint coatCode;
+    uint flakes;
     bool frontFace;
     bool dynamic;
     bool ticker;
@@ -1187,6 +1188,40 @@ float MaterialLod(uint slot, float footprint)
     return log2(max(1.0,footprint*sqrt(float(extent.x)*float(extent.y))));
 }
 
+// A conical footprint projects to an ellipse at grazing angles. Its area
+// matches MaterialLod, with the longer axis projected into the UV basis.
+float4 SampleFinishMap(uint slot, float2 uv, float lod, float4 gradients)
+{
+    if (any(gradients != 0.0))
+    {
+        uint flagsTex = texturePool.Load((slot-1u)*16u+12u);
+        if (flagsTex & 65536u)
+        {
+            uint idx = (flagsTex >> 17u) & 8191u;
+            float4 value = bindlessTextures[NonUniformResourceIndex(idx)].SampleGrad(
+                anisoSampler,uv,gradients.xy,gradients.zw);
+            if (flagsTex & 1u) value.rgb = DecodeSrgb(value.rgb);
+            return value;
+        }
+    }
+    return SampleTextureRGBALod(slot,uv,lod);
+}
+
+// Resolve flakes in object space so the grain travels with a moving part.
+// Fade toward the mean before a pixel footprint spans a whole cell.
+float FinishGrain(float3 local, float footprint)
+{
+    float3 cell = local*230.0;
+    uint3 id = asuint(int3(floor(cell)));
+    uint h = Hash(id.x ^ Hash(id.y ^ Hash(id.z)));
+    float3 center = 0.24+0.52*float3(h&255u,(h>>8u)&255u,(h>>16u)&255u)/255.0;
+    float3 d = frac(cell)-center;
+    float r = length(d);
+    float filterWidth = clamp(footprint*115.0,0.045,0.26);
+    float fleck = 1.0-smoothstep(0.25-filterWidth,0.25+filterWidth,r);
+    return (fleck*(0.6+0.8*float(h>>24u)/255.0)-0.07)*(1.0-smoothstep(0.25,1.0,footprint*230.0));
+}
+
 bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instanceId,
     uint primitiveId, float2 bary, float3x4 objectToWorld, float3 objectPosition, float coneWidth = 0.0)
 {
@@ -1213,6 +1248,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         geometricNormal,normalOffset ? 0.0 : -1.0);
     float normalVariance = 0.0;
     float2 roughMetal = 1.0;
+    const bool flakeFinish = (surface.x & (65536u|1024u|16384u)) == 65536u;
+    float grain = 0.0;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     info.vehicleOwner = isVehicle ? surface.w : 0u;
     info.specular = 0.04;
@@ -1233,6 +1270,23 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             float worldScale = sqrt(max(1e-6,areaScale));
             float incidence = max(0.15,abs(dot(geometricNormal,ray.Direction)));
             footprint = max(coneWidth,info.t*PixelCone())*density/(worldScale*sqrt(incidence));
+        }
+        float4 gradients = 0.0;
+        [branch] if (!coarse && flakeFinish && (giMode & 64u) && info.t < 14.0)
+        {
+            float incidence = max(0.15,abs(dot(geometricNormal,ray.Direction)));
+            float pixelSize = max(coneWidth,info.t*PixelCone())*rsqrt(incidence);
+            grain = FinishGrain(objectPosition,pixelSize);
+            if (material.z && footprint > 0.0)
+            {
+                uint2 axes = surfaceUvs.Load2(material.z*4u+primitiveId*8u);
+                float3 t = mul((float3x3)objectToWorld,UnpackOctUint(axes.x));
+                float3 b = mul((float3x3)objectToWorld,UnpackOctUint(axes.y));
+                float2 major = float2(dot(ray.Direction,t),dot(ray.Direction,b));
+                float len2 = dot(major,major);
+                major = len2 > 1e-8 ? major*rsqrt(len2) : float2(1,0);
+                gradients = float4(major*rsqrt(incidence),float2(-major.y,major.x)*sqrt(incidence))*footprint;
+            }
         }
         float coarseLod = footprint > 0.0 ? max(1.0,MaterialLod(diffuseSlot,footprint)) :
             clamp(log2(max(info.t,1.0)*0.25),2.0,6.0);
@@ -1298,15 +1352,19 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             roughMetal = SampleTextureRGBALod(specSlot,uv,MaterialLod(specSlot,footprint)).gb;
         else if (!coarse && specSlot)
         {
-            const float3 spec = SampleTextureRGBALod(specSlot,uv,MaterialLod(specSlot,footprint)).rgb;
+            const float4 mapValue = SampleFinishMap(specSlot,uv,MaterialLod(specSlot,footprint),gradients);
+            const float3 spec = mapValue.rgb;
             const uint channel = (meta.w >> 27u) & 3u;
             if (profile && channel)
             {
                 const float intensity = channel == 1u ? spec.r : channel == 2u ? spec.g : spec.b;
                 specVariation = (0.5 - intensity) * 0.5;
             }
-            info.specular = lerp(0.015, 0.15, spec.r);
-            info.roughness = lerp(0.75, 0.18, spec.g);
+            uint component = (surface.x>>17u)&3u;
+            float reflectance = flakeFinish ? (component==3u ? spec.b : component==2u ? spec.g : spec.r) : spec.r;
+            info.specular = lerp(0.015, 0.15, reflectance);
+            info.roughness = flakeFinish ? pow(2.0/(2.0+190.0*mapValue.a),0.25) :
+                lerp(0.75, 0.18, spec.g);
         }
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {
@@ -1347,7 +1405,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         float lod = coarse ? coarseLod : (footprint > 0.0 ? MaterialLod(diffuseSlot,footprint) :
             (info.t > 45.0 ? clamp(log2(info.t*0.022),0.0,1.5) : 0.0));
-        float3 tex = SampleTextureRGBALod(diffuseSlot, uv, lod).rgb;
+        float3 tex = SampleFinishMap(diffuseSlot,uv,lod,gradients).rgb;
 #ifdef DXR_RASTER
         // Soft distance pre-filtering on far primary surfaces reduces texture
         // aliasing/moire without hardware mipmaps in the RGBA8 texture pool.
@@ -1561,6 +1619,15 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         float mud = (float(stamp.w >> 24u)/255.0) * dirtMask;
         info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
         info.roughness = lerp(info.roughness, 0.34-0.14*damp, mud);
+    }
+    if (flakeFinish && !coarse && (giMode & 64u))
+    {
+        // Keep the clear coat smooth. The grains vary the base pigment and
+        // reflected energy, without perturbing the mirror direction.
+        grain *= 1.0-saturate(damp);
+        info.albedo = saturate(info.albedo*(1.0+0.22*grain)+0.018*grain);
+        info.specular = saturate(info.specular*(1.0+0.7*grain));
+        info.flakes = 1u+uint(round(saturate(grain)*2.0));
     }
     info.roughness = sqrt(saturate(info.roughness*info.roughness+normalVariance));
     if ((stamp.y & 1u) && stamp.x == frame)
@@ -2019,7 +2086,7 @@ float3 SkinSubsurface(float3 normal, float3 viewDir, float3 lightDir, float3 lig
 }
 
 // World-space micro-facet glints on roads (asphalt aggregate / wet sparkle) and metallic car paint.
-float MicroGlint(float3 worldPos, float3 normal, float3 viewDir, float3 lightDir, uint family)
+float MicroGlint(float3 worldPos, float3 normal, float3 viewDir, float3 lightDir, uint family, uint flakes)
 {
     const bool isRoad = (family & 8388608u) != 0u;
     const bool isPaint = (family & 2048u) != 0u;
@@ -2029,6 +2096,12 @@ float MicroGlint(float3 worldPos, float3 normal, float3 viewDir, float3 lightDir
     if (fade <= 0.001) return 0.0;
     const float nl = dot(normal, lightDir);
     if (nl <= 0.05) return 0.0;
+    if (flakes)
+    {
+        float3 hv = lightDir+viewDir;
+        float nh = saturate(dot(normal,hv)*rsqrt(max(dot(hv,hv),1e-6)));
+        return float(flakes-1u)*nl*(0.035+0.32*pow(nh,36.0));
+    }
     const float freq = isPaint ? 85.0 : 28.0;
     const int3 cell = int3(floor(worldPos * freq));
     const uint h = Hash(asuint(cell.x) ^ Hash(asuint(cell.y) ^ Hash(asuint(cell.z) + 0x9e3779b9u)));
@@ -2885,7 +2958,7 @@ void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 r
         float transmission = CoatTransmission(n,view,l,hit.family);
         diffuse += base*transmission;
         highlight += rad*(transmission*(GgxHighlight(n,view,l,f0,roughness)+
-            MicroGlint(pos,n,view,l,hit.family))+ClearcoatLobe(hit,view,l));
+            MicroGlint(pos,n,view,l,hit.family,hit.flakes))+ClearcoatLobe(hit,view,l));
         return;
     }
     diffuse += base;
@@ -2903,7 +2976,7 @@ void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 r
         return;
     }
     highlight += rad*GgxHighlight(n,view,l,f0,roughness);
-    if (hit.family & 8388608u) highlight += rad*MicroGlint(pos,n,view,l,hit.family);
+    if (hit.family & 8388608u) highlight += rad*MicroGlint(pos,n,view,l,hit.family,hit.flakes);
 }
 
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false)
@@ -3000,7 +3073,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             {
                 float3 base = albedo*saturate(nl*paintCurve.x+paintCurve.y) +
                     PaintSunHighlight(normal,viewDir,hitRoughness,hit.specular) +
-                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family);
+                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes);
                 float3 pSun = sunLight * (base*CoatTransmission(normal,viewDir,sunDirection,hit.family) +
                     ClearcoatLobe(hit,viewDir,sunDirection));
                 if (nrdSigmaSun) gDeferredSunLight = pSun;
@@ -3013,7 +3086,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 if (hit.family & 1u)
                     sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
                 float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) +
-                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family)) +
+                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes)) +
                     ClearcoatLobe(hit,viewDir,sunDirection));
                 if (nrdSigmaSun)
                     gDeferredSunLight = sDiff * (1.0 - f0) * (1.0 - hit.metallic) + sSpec;

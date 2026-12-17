@@ -220,7 +220,9 @@ RemoveBake estimates a local illumination factor from four neighbouring diffuse 
 
 Vehicle wheels use the fragment child matching each wheel bone. A model may share one drawable between corners or provide separate front and rear meshes. If no wheel geometry is available, a cylinder keeps contact and shadow coverage. Use the mesh and albedo views to check the wheel parts.
 
-DXR targets diffuse and livery textures up to 512×512 within 14 metres, 256×256 within 30 metres and 128×128 farther away. Normal and gloss maps can reach 256×256 nearby. A smaller source stays at its original size. The helper allocates 284 MiB of texture data at the default BLAS budget. Lower budgets scale the slot counts down. Uploads reserve up to 1 MiB per packet for close textures in addition to the regular 512 KiB. Smaller slots down to 64×64 can supply a material while higher tiers fill up.
+The adapter keeps native BC1–3 mip chains up to 2048×2048 in the close and detailed tiers and 1024×1024 elsewhere. The 8 MiB packet can carry a full 2048×2048 BC3 chain. Linear RGBA fallbacks are capped at 512, 256, 128 and 64 pixels per side. One oversized close decode may exceed the normal per-packet work allowance. A smaller source stays at its original size.
+
+Outside LOD transitions, SurfaceFlags::FlakeFinish selects a coated pigment with object-space grain, a specular intensity channel selected by ReflectanceShift and linear gloss in alpha. Authored PBR overrides take precedence. Check a moving glossy panel close up and from a grazing angle. Grain should travel with the panel and fade before it becomes subpixel.
 
 ### Shared surface atlas
 
