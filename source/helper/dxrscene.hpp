@@ -3402,6 +3402,7 @@ namespace DxrScene
                 if (coating) meta.extraFlags |= 1u;
                 const bool maskedFinish = instance.MaskedFinish();
                 if (maskedFinish) meta.extraFlags |= 16u;
+                meta.extraFlags |= instance.SpecularWeightExponent() << 5;
                 meta.meshSlot = (coating || maskedFinish || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (8u | TopPlan::MediumMask | TopPlan::ReflectorMask))) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
                 if ((instance.Owner || motion) && i < shared->DynamicCount && consecutive)

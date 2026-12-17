@@ -133,6 +133,7 @@ namespace
         bool decal = false;
         bool emitterCover = false;
         bool maskedFinish = false;
+        uint8_t specularWeightExponent = 0;
         bool reflector = false;
         bool printedSheet = false;
         bool vertexTint = false;
@@ -2125,13 +2126,17 @@ namespace
         // Tinted parts reserve the colour word. Keep their one-channel selection.
         const auto channel = f.Channel();
         if (channel) mesh.surface |= S::GlossInAlpha | (channel << S::ReflectanceShift);
-        if ((mesh.surface & S::Tint) || f.power < 0.f || f.power > 2048.f || f.gain < 0.f || f.gain > 1.f) return;
+        if ((mesh.surface & S::Tint) || f.power < 0.f || f.power > 2048.f || f.gain < 0.f) return;
+        // A gain above one is common on pavement. Retain the gloss
+        // exponent even when the channel weights need a larger range.
+        const auto weights = Protocol::SpecularWeights::Pack(f.mask[0]*f.gain,f.mask[1]*f.gain,f.mask[2]*f.gain);
         mesh.surface |= S::WeightedSpecular | S::GlossInAlpha;
-        mesh.maskedFinish = EffectNamed(shader,"gta_spec",true) || EffectNamed(shader,"gta_normal_spec",true) ||
-            EffectNamed(shader,"gta_normal_spec_reflect",true) || EffectNamed(shader,"gta_normal_spec_cubemap_reflect",true);
-        mesh.tint = uint32_t(std::sqrt(f.power / 2048.f)*255.f + 0.5f) << 24;
-        for (unsigned i=0; i<3; ++i)
-            mesh.tint |= uint32_t(f.mask[i]*f.gain*255.f + 0.5f) << (8*i);
+        mesh.specularWeightExponent = uint8_t(weights.exponent);
+        mesh.tint = weights.rgb | (uint32_t(std::sqrt(f.power / 2048.f)*255.f + 0.5f) << 24);
+        // A strong mask on a broad highlight does not indicate polished glass.
+        mesh.maskedFinish = f.power >= 64.f && (EffectNamed(shader,"gta_spec",true) ||
+            EffectNamed(shader,"gta_normal_spec",true) || EffectNamed(shader,"gta_normal_spec_reflect",true) ||
+            EffectNamed(shader,"gta_normal_spec_cubemap_reflect",true));
     }
 
     void SurfaceProperties(uintptr_t shader, Mesh& mesh)
@@ -8024,6 +8029,7 @@ namespace
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 if (hidePlayerHead && instance.playerHead) out.SetCameraVisible(false);
+                out.SetSpecularWeightExponent(mesh.specularWeightExponent);
                 if (mesh.emitterCover) out.SetEmitterCover(true);
                 if (mesh.reflector) out.SetPlanarReflector(true);
                 if (mesh.vertexTint) out.SetVertexTint(true);

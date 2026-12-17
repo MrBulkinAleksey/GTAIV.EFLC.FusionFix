@@ -262,6 +262,23 @@ namespace RenderScene
         }
     }
 
+    // Shared RGB exponent for specular masks whose weights exceed one.
+    // Code zero retains the original UNORM8 encoding.
+    struct SpecularWeights
+    {
+        uint32_t rgb, exponent;
+
+        static constexpr SpecularWeights Pack(float r, float g, float b)
+        {
+            uint32_t e = 0;
+            while (e < 3 && (r > float(1u<<e) || g > float(1u<<e) || b > float(1u<<e))) ++e;
+            const auto code = [scale=float(1u<<e)](float v) {
+                return !(v > 0.f) ? 0u : v >= scale ? 255u : uint32_t(v*(255.f/scale)+0.5f);
+            };
+            return {code(r) | (code(g)<<8) | (code(b)<<16),e};
+        }
+    };
+
     struct Instance
     {
         uint64_t Id;
@@ -322,6 +339,16 @@ namespace RenderScene
             AlbedoRgb8 = enabled ? (AlbedoRgb8 | bit) : (AlbedoRgb8 & ~bit);
         }
         constexpr bool CameraAlbedo() const { return (AlbedoRgb8 & (1u << 28)) != 0; }
+
+        constexpr void SetSpecularWeightExponent(uint32_t exponent)
+        {
+            AlbedoRgb8 = (AlbedoRgb8 & 0x3fffffffu) | ((exponent & 3u)<<30);
+        }
+        constexpr uint32_t SpecularWeightExponent() const
+        {
+            return (Surface & (SurfaceFlags::WeightedSpecular | SurfaceFlags::LodTransition)) &&
+                !(Surface & (SurfaceFlags::Tint | SurfaceFlags::PbrMaps)) ? AlbedoRgb8 >> 30 : 0u;
+        }
 
         // Optional polished regions of an opaque, mixed material. Tint
         // selects the reflectance channel(s) and carries the gloss power.

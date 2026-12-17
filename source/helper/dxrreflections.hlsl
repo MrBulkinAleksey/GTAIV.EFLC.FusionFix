@@ -1744,10 +1744,11 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             // The instance tag retains the authored channel weights even
             // when transition coverage occupies the surface flags.
             bool maskedFinish = (stamp.w & 16u) != 0u;
-            if (maskedFinish || (surface.x & (16777216u | 1024u | 64u)) == 16777216u)
+            uint weightExponent = (stamp.w >> 5u) & 3u;
+            if (maskedFinish || weightExponent != 0u || (surface.x & (16777216u | 1024u | 64u)) == 16777216u)
             {
                 float4 weights = UnpackRgba8(surface.z);
-                reflectance = saturate(dot(spec,weights.rgb));
+                reflectance = saturate(dot(spec,weights.rgb)*float(1u << weightExponent));
                 float power = weights.a * weights.a * 2048.0 * saturate(mapValue.a);
                 info.roughness = sqrt(rsqrt(1.0 + 0.5 * power));
             }
@@ -1908,7 +1909,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     // materials, where meta.w holds a multiplier instead of the mesh hash.
     info.meshKey = meta.x;
     info.triangleKey = triIndex;
-    info.family = (stamp.w & 0x00ffffeeu) | ((surface.x & 16u) ? 1u : 0u);
+    info.family = (stamp.w & 0x00ffff8eu) | ((surface.x & 16u) ? 1u : 0u);
     info.foliage = (stamp.w & (1024u | 65536u)) != 0u;
     if (info.foliage)
     {

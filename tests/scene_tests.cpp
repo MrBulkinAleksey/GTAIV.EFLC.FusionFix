@@ -42,6 +42,38 @@ TEST(scene_instance_visibility_and_colour_options_are_independent)
     CHECK(item.AlbedoRgb8 == 0x007fa5bcu);
 }
 
+TEST(scene_specular_weights_keep_gloss_and_scale_only_the_rgb_mask)
+{
+    const auto normal = RS::SpecularWeights::Pack(1.f,0.f,0.5f);
+    CHECK(normal.exponent == 0 && normal.rgb == 0x8000ffu);
+    const auto weights = RS::SpecularWeights::Pack(0.f,1.2f,0.f);
+    CHECK(weights.exponent == 1 && weights.rgb == 0x009900u);
+    const auto mixed = RS::SpecularWeights::Pack(0.5f,2.25f,1.f);
+    CHECK(mixed.exponent == 2 && mixed.rgb == 0x408f20u);
+    const auto limit = RS::SpecularWeights::Pack(0.f,0.f,12.f);
+    CHECK(limit.exponent == 3 && limit.rgb == 0xff0000u);
+
+    RS::Instance item{};
+    item.AlbedoRgb8 = 0x123456u;
+    item.MaterialSlots = 1u << 16;
+    item.Surface = RS::SurfaceFlags::WeightedSpecular | RS::SurfaceFlags::GlossInAlpha;
+    item.Tint = (33u << 24) | weights.rgb;
+    item.SetCameraVisible(false);
+    item.SetSpecularWeightExponent(weights.exponent);
+    CHECK(item.SpecularWeightExponent() == 1 && item.Tint == 0x21009900u);
+    CHECK(!item.CameraVisible() && (item.AlbedoRgb8 & 0xffffffu) == 0x123456u);
+    CHECK(item.SetMaskedFinish(0.5f,0.85f,0.5f,0.32f));
+    item.Surface = RS::SurfaceFlags::LodTransition | 0x42800000u;
+    CHECK(item.MaskedFinish() && item.SpecularWeightExponent() == 1);
+    item.Surface |= RS::SurfaceFlags::Tint;
+    CHECK(item.SpecularWeightExponent() == 0);
+    item.Surface = RS::SurfaceFlags::PbrMaps | RS::SurfaceFlags::WeightedSpecular;
+    CHECK(item.SpecularWeightExponent() == 0);
+    item.Surface = RS::SurfaceFlags::WeightedSpecular;
+    item.SetSpecularWeightExponent(0);
+    CHECK(item.MaskedFinish() && item.SpecularWeightExponent() == 0);
+}
+
 TEST(scene_masked_finish_keeps_atlas_weights_across_lod_transitions)
 {
     RS::Instance item{};
