@@ -805,7 +805,7 @@ namespace DxrReflections
                         return;
                     }
                     if (!froxels) froxels = CreateUavTexture(160, 90, DXGI_FORMAT_R16G16B16A16_FLOAT, 33);
-                    if (lighting && !fogCells && !fogCacheFailed && !frame->LegacyFog)
+                    if (!fogCells && !fogCacheFailed && !frame->LegacyFog)
                     {
                         try
                         {
@@ -888,7 +888,7 @@ namespace DxrReflections
                 cb.eyePosition[3] = frame->FogDensity;
                 cb.gridOrigin[2] = frame->CloudCover;
                 cb.gridOrigin[3] = frame->ScreenGIIntensity;
-                if (!frame->LegacyFog && fogCells && std::isfinite(frame->FogLightDensity))
+                if (!frame->LegacyFog && std::isfinite(frame->FogLightDensity))
                     cb.fogLightDensity = std::clamp(frame->FogLightDensity, 0.f, 0.02f);
                 if (frame->FogDensity <= 0.0f && cb.fogLightDensity <= 0.0f) cb.flags &= ~F::Fog;
                 if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
@@ -1077,7 +1077,7 @@ namespace DxrReflections
                 FogGuides fog{};
                 fog.instances = scene.PlacedInstances();
                 fog.enabled = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
-                fog.cache = lighting && (cb.flags & F::Fog) && !frame->LegacyFog && fogCells;
+                fog.cache = (cb.flags & F::Fog) && !frame->LegacyFog && fogCells;
                 if (fog.cache)
                 {
                     fog.cloud = frame->FogCloud;
@@ -1091,11 +1091,22 @@ namespace DxrReflections
                         fog.cloud.InvStep[0] = -1.f;
                     }
                 }
-                if (fog.cache && (cb.flags & F::HistoryValid) && lastFogSlices > 0.f)
+                // Independent cameras have their own history. They never
+                // inherit the combined pass's reflection history bit.
+                const bool rasterConsecutive = sceneView && rasterView && !resetCache && (frame->Flags & F::HistoryValid) &&
+                    raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
+                    raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
+                if (fog.cache && (rasterConsecutive || (cb.flags & F::HistoryValid)) && lastFogSlices > 0.f)
                 {
                     std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
                     fog.previousSlices = lastFogSlices;
                 }
+                const auto finishFog = [&]
+                {
+                    if (fog.cache) fogCells.Swap(oldFogCells);
+                    lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
+                    std::memcpy(waterEye, cb.eyePosition, sizeof(waterEye));
+                };
                 const bool worldCache = cameraRays && raster.worldCache &&
                     (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache);
                 const bool hashLighting = worldCache || rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
@@ -1215,16 +1226,14 @@ namespace DxrReflections
                 const bool directHistory = cameraRays && raster.directHistory[0] &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::Reservoirs);
                 const bool trackLights = useReservoirs || fog.cache || directHistory;
-                if (!trackLights || (!directHistory && !(cb.flags & F::HistoryValid))) lightHistory.Reset();
+                if (!trackLights || (!directHistory && !fog.previousSlices && !(cb.flags & F::HistoryValid))) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
                 cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
                 const uint32_t cloudEpoch = cb.cacheEpoch ^ (quantize(frame->CloudCover)*0x9e3779b9u);
                 if (rasterView && sceneView)
                 {
                     const auto options = scene.RasterDisabled();
-                    const bool consecutive = !resetCache && (frame->Flags & F::HistoryValid) &&
-                        raster.lastMode == frame->Fx.Debug && raster.lastDisabled == options &&
-                        raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
+                    const bool consecutive = rasterConsecutive;
                     cb.giMode = consecutive ? 4u : 0u;
                     if (rasterGi && !giFailed && giReservoirs && raster.guide)
                         cb.giMode |= consecutive ? 2u : 1u;
@@ -1890,6 +1899,7 @@ namespace DxrReflections
                     lastGi = false;
                     lastWater = 0;
                     sceneEpoch = frame->SceneEpoch;
+                    finishFog();
                     drawnView = frame->Fx.Debug;
                     return glass != nullptr;
                 }
@@ -2085,15 +2095,13 @@ namespace DxrReflections
                 }
                 probeReady = lighting && (cb.flags & F::Probes);
                 if (probeReady) probes.Swap(nextProbes);
-                if (fog.cache) fogCells.Swap(oldFogCells);
-                lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
+                finishFog();
                 previousGlass = traceGlass;
                 wroteMotion = reflections;
                 parity ^= 1u;
                 hasHistory = true;
                 lastGi = cb.giMode != 0;
                 lastWater = cb.waterFlags;
-                std::memcpy(waterEye, cb.eyePosition, sizeof(waterEye));
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
                 lastLightingEpoch = cb.cacheEpoch;
