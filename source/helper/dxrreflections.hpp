@@ -1234,10 +1234,7 @@ namespace DxrReflections
                         raster.skyTransmittanceLut && raster.cloudsHistory[0])
                         cb.giMode |= 2097152u;
                     const bool multiple = frame->Fx.Debug == 22u && (mixedLengths || !(cb.giMode & 16u));
-                    raster.needWave = multiple;
-                    if ((options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect &&
-                        !(options & Protocol::RasterExperiment::ForceQueue) && frame->Fx.Debug >= 21u &&
-                        (!multiple || (raster.waveReady && !(options & Protocol::RasterDisable::BounceQueue))))
+                    if (multiple ? raster.useWave : raster.useCompact)
                     {
                         cb.giMode = (cb.giMode & ~256u) | 32768u;
                         if (multiple) cb.giMode |= RasterWavefront;

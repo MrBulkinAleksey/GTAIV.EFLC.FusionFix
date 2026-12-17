@@ -1250,26 +1250,30 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         dot(h.worldNormal,view) >= 0.25 && all(weight >= 0.04);
     bool matte = fastDiffuse && !more && !glossy && SurfaceIsStaticMatte(h) &&
         !(h.family & (2048u|1u|512u)) && !h.customPbr && !areaCount;
-    [branch] if (matte && !eligible) return MatteEndpoint(h,at,weight,SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0));
-    [branch] if (!eligible) return RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse);
-
-    int3 cell = int3(floor(at*4.0));
-    uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*15.0));
-    uint normalTag = oct.x | (oct.y<<4u) | (h.frontFace ? 256u : 0u);
-    uint tag = CellTag(cell,normalTag);
-    uint lightingKey = ScreenSlot(at,0u);
-    uint key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
-    uint current = (frame&1u)*WorldSlots + (key & (WorldSlots-1u));
-    float3 sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
-    float3 irr = 0.0;
+    // Cache misses and uncached hits share one copy of both lighting paths.
+    // Keep the lookup and all writes restricted to eligible receivers.
+    int3 cell = 0;
+    uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
+    float3 sky = 0.0, irr = 0.0;
+    if (eligible || matte) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
     bool valid = false;
-    if (giMode & 4u) valid = LoadIrradiance(key,tag,irr);
-    if (valid) RasterCount(0u);
+    [branch] if (eligible)
+    {
+        cell = int3(floor(at*4.0));
+        uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*15.0));
+        normalTag = oct.x | (oct.y<<4u) | (h.frontFace ? 256u : 0u);
+        tag = CellTag(cell,normalTag);
+        lightingKey = ScreenSlot(at,0u);
+        key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
+        if (giMode & 4u) valid = LoadIrradiance(key,tag,irr);
+        if (valid) RasterCount(0u);
+    }
     // Refresh a fixed quarter of the cells. Promotion alone would freeze the EMA.
     [branch] if (!valid || ((key+frame)&3u) == 0u)
     {
         [branch] if (matte) light = MatteEndpoint(h,at,weight,sky);
         else light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse);
+        if (!eligible) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
         irr = valid ? lerp(irr,fresh,0.25) : fresh;
@@ -1295,6 +1299,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             irr = acc/total;
         }
     }
+    uint current = (frame&1u)*WorldSlots + (key & (WorldSlots-1u));
     uint prior;
     InterlockedCompareExchange(worldBounce[current].w,0u,tag,prior);
     if (!prior) worldBounce[current].xyz = uint3(key,RasterHalf(irr.rg),f32tof16(irr.b));

@@ -28,9 +28,9 @@ struct RasterState
     uint32_t cloudEpoch = 0;
     uint32_t geometryKeys[256]{}, movingKeys[256]{}, lightKeys[256]{};
     UINT geometryChanges = 0, motionChanges = 0, lightChanges = 0, resets = 0;
-    bool needWave = false;
     float cloudEye[3]{};
     bool compactReady = false, compactFailed = false;
+    bool useCompact = false, useWave = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
@@ -327,9 +327,11 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
     {
         if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader) ||
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
-        if (mode >= 21u && (!Pipeline(r.bounce,log,"TraceRasterBounce",DxrTraceRasterBounceShader) ||
-                            !Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
+        if (mode >= 21u && (!Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
+        const auto options = scene.RasterDisabled();
+        const bool compact = mode >= 21u && indirect && (options & Protocol::RasterExperiment::CompactedBounce) &&
+            !(options & Protocol::RasterExperiment::ForceQueue);
         r.nrdReady = false;
         if (mode >= 21u && !r.filterFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial))
         {
@@ -348,9 +350,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             }
             // Allocate for the shared target capacity. FSR changes its active
             // rectangle without draining the GPU or replacing these targets.
-            if (r.filter && indirect && !r.compactFailed && !r.nrdPipeFailed &&
-                !(scene.RasterDisabled() & Protocol::RasterExperiment::NoNrd) &&
-                (scene.RasterDisabled() & Protocol::RasterExperiment::CompactedBounce) &&
+            if (r.filter && compact && !r.compactFailed && !r.nrdPipeFailed &&
+                !(options & Protocol::RasterExperiment::NoNrd) &&
                 nrd.Initialize(device, texWidth, texHeight, log))
             {
                 try
@@ -471,8 +472,9 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 world cache unavailable, using direct evaluation: %s",ex.what());
             }
         }
-        if (indirect && (scene.RasterDisabled() & Protocol::RasterExperiment::CompactedBounce) &&
-            !r.compactReady && !r.compactFailed)
+        // Wait for the selected shaders before compiling a fallback. An existing
+        // unified pipeline can still render during a live switch to compact queues.
+        if (compact && !r.compactReady && !r.compactFailed)
         {
             try
             {
@@ -494,11 +496,15 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             catch (const std::exception& ex)
             {
                 r.compactFailed = true;
-                log("DX12 compacted bounce unavailable, keeping unified pass: %s",ex.what());
+                log("DX12 compacted bounce unavailable, using unified pass: %s",ex.what());
             }
         }
-        const bool allowPaths = !(scene.RasterDisabled() & (Protocol::RasterExperiment::ForceQueue | Protocol::RasterDisable::BounceQueue));
-        if (cameraRays && mode == 22u && r.needWave && allowPaths && r.compactReady && !r.waveReady && !r.waveFailed)
+        if (compact && !r.compactReady && !r.compactFailed && !r.bounce) return false;
+        r.useCompact = compact && r.compactReady;
+        // PT can switch to multiple segments on any frame. Prepare that route
+        // up front so the first frame never depends on last frame's pressure.
+        const bool wave = r.useCompact && cameraRays && mode == 22u && !(options & Protocol::RasterDisable::BounceQueue);
+        if (wave && !r.waveReady && !r.waveFailed)
         {
             try
             {
@@ -519,9 +525,14 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             catch (const std::exception& ex)
             {
                 r.waveFailed = true;
-                log("DX12 wavefront unavailable, keeping unified PT: %s",ex.what());
+                log("DX12 wavefront unavailable, using unified PT: %s",ex.what());
             }
         }
+        if (wave && !r.waveReady && !r.waveFailed && !r.bounce) return false;
+        r.useWave = wave && r.waveReady;
+        if (mode >= 21u && (!r.useCompact || (mode == 22u && !r.useWave)) &&
+            !Pipeline(r.bounce,log,"TraceRasterBounce",DxrTraceRasterBounceShader)) return false;
+
         if (cameraRays && !r.directHistory[0] && !r.directFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Reservoirs))
         {
             try
