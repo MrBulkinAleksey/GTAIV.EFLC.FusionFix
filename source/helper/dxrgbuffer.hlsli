@@ -1374,8 +1374,6 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
     float3 origin = at+n*0.05;
     float3 irradiance = ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*n.z));
     float nl = saturate(dot(n,sunDirection));
-    if (nl*sunIntensity > 0.0 && !SecondaryShadow(origin,sunDirection,min(maxRayDistance,120.0),0u,false))
-        irradiance += sunColor*sunIntensity*nl*CloudShadowAt(at);
     float3 selected = 0.0, source = 0.0;
     float totalPower = 0.0;
     uint rng = Hash(frame ^ asuint(at.x) ^ Hash(asuint(at.y) ^ asuint(at.z)));
@@ -1404,12 +1402,19 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
             source = delta;
         }
     }
-    if (totalPower > 0.0)
+    // Share the visibility and pane traversal code for both light types.
+    [loop] for (uint kind=0u; kind<2u; ++kind)
     {
+        if (kind ? totalPower <= 0.0 : nl*sunIntensity <= 0.0) continue;
         float3 delta = source-n*0.05;
         float reach = length(delta);
-        if (!SecondaryShadow(origin,delta/max(reach,1e-5),ShadowReach(reach,0.35),1u,false))
-            irradiance += selected*totalPower;
+        float3 dir = kind ? delta/max(reach,1e-5) : sunDirection;
+        float limit = kind ? ShadowReach(reach,0.35) : min(maxRayDistance,120.0);
+        if (SecondaryShadow(origin,dir,limit,kind,false)) continue;
+        float3 incoming = kind ? selected*totalPower : sunColor*sunIntensity*nl*CloudShadowAt(at);
+        if (kind || !(qualityFlags & 2u))
+            incoming *= LightTransmission(origin,dir,0.04,kind ? limit : min(8.0,limit));
+        irradiance += incoming;
     }
     if (h.t < 36.0) irradiance += 0.22*CachedBounce(at,n);
     return weight*irradiance+sky;
@@ -1451,6 +1456,21 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Refresh a fixed quarter of the cells. Promotion alone would freeze the EMA.
     [branch] if (!valid || age >= 4u || ((key+frame)&3u) == 0u)
     {
+        // Reuse the full emitter sampler only where a terminal diffuse
+        // hit has a local guide. Cache hits need neither table lookup.
+        [branch] if (matte && (flags & FlagEmissive) && (flags & FlagHasEmissive))
+        {
+            float2 xy = at.xy-gridOrigin.xy;
+            int2 nearCell = int2(floor((xy-64.0)/8.0));
+            int2 farCell = int2(floor(xy/24.0));
+            if (all(nearCell >= 0) && all(nearCell < 32))
+                matte = !any(neeCells[nearCell.y*32+nearCell.x]);
+            if (all(farCell >= 0) && all(farCell < 16))
+            {
+                uint i = uint(farCell.y*16+farCell.x);
+                if (signMasks[i>>2u][i&3u]) matte = false;
+            }
+        }
         [branch] if (matte) light = MatteEndpoint(h,at,weight,sky);
         else light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse);
         if (!eligible) return light;

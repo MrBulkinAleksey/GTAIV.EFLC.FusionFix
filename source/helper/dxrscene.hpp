@@ -416,6 +416,8 @@ namespace DxrScene
             {
                 for (const auto& box : boxes)
                 {
+                    // Track presence even for boxes entirely outside the grid.
+                    grid.uncertain |= 256u << box.kind;
                     if (!box.valid)
                     {
                         grid.uncertain |= 1u << box.kind;

@@ -783,6 +783,12 @@ bool EmptySegment(RayDesc ray, uint kind)
 {
     CountEvent(36u + 2u * kind);
     if (uncertainBounds & (1u << kind)) return false;
+    // No geometry of this kind anywhere, including beyond the grid.
+    if (!(uncertainBounds & (256u << kind)))
+    {
+        CountEvent(37u + 2u * kind);
+        return true;
+    }
     float3 a = (ray.Origin - visibilityOrigin) * float3(0.0625,0.0625,0.25);
     float3 axis = ray.Direction * float3(0.0625,0.0625,0.25);
     float3 b = a + axis * ray.TMax;
@@ -2654,10 +2660,12 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
 {
     if (limit <= minT) return false;
     // Probes may run before the direct queue has populated sharedLightGrid.
-    if (probePass) return TraceShadowAny(origin,dir,limit);
+    bool unusedBuilding;
+    uint unusedKey;
 #ifdef DXR_DIRECT_TRACE
-    return TraceShadowAny(origin,dir,limit);
+    return QueryBlocker(origin,dir,limit,unusedBuilding,unusedKey,minT);
 #else
+    if (probePass) return QueryBlocker(origin,dir,limit,unusedBuilding,unusedKey,minT);
     uint offset = ClusterOffset(origin);
     uint slot = offset+7u+kind;
     uint key;
@@ -3267,7 +3275,7 @@ float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist, float minT)
 float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool primary, bool probePass, float minT = 0.04)
 {
     if (!primary || probePass)
-        return SecondaryShadow(origin, sunDir, maxDist, 0u, probePass) ? 0.0 : 1.0;
+        return SecondaryShadow(origin, sunDir, maxDist, 0u, probePass, minT) ? 0.0 : 1.0;
     float3 up = abs(sunDir.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0);
     float3 t = normalize(cross(up, sunDir));
     float3 b = cross(sunDir, t);
@@ -3332,6 +3340,16 @@ void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 r
 float ShadowReach(float distanceToSource, float gap)
 {
     return distanceToSource-min(gap,0.12*distanceToSource);
+}
+
+float3 LightTransmission(float3 origin, float3 direction, float minT, float limit)
+{
+    RayDesc segment;
+    segment.Origin = origin;
+    segment.Direction = direction;
+    segment.TMin = minT;
+    segment.TMax = limit;
+    return PaneTransmission(segment,limit,(giMode & 64u) ? (8u | StorefrontMask) : 8u);
 }
 
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false)
@@ -3416,18 +3434,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         {
             float3 sunLight = sunColor * sunIntensity * sunVis * CloudShadowAt(worldPos);
 #ifndef DXR_COMPACT_TRACE
-            // Vehicle glass lives outside the opaque shadow TLAS. A seat can
-            // receive sunlight through a second window facing the sun.
-            if (!diffuseBounce && !(qualityFlags & 2u) && hit.vehicleOwner && !nativePaint &&
-                (reflection || primary) && hit.t < 24.0)
-            {
-                RayDesc glassRay;
-                glassRay.Origin = worldPos + normal * 0.025;
-                glassRay.Direction = sunDirection;
-                glassRay.TMin = 0.015;
-                glassRay.TMax = min(8.0,maxRayDistance);
-                sunLight *= PaneTransmission(glassRay,glassRay.TMax);
-            }
+            // Independent receivers can sit behind either type of sheet.
+            // Limit the sun query to nearby panes around the receiver.
+            bool localPanes = (giMode & 64u) && !probePass && hit.t < 24.0;
+            if (!(qualityFlags & 2u) && (localPanes ||
+                (!diffuseBounce && hit.vehicleOwner && !nativePaint && (reflection || primary) && hit.t < 24.0)))
+                sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance));
 #endif
             // The game adds the sun after the shadow test, outside the
             // generic local-light rolloff and metallic diffuse attenuation.
@@ -3666,15 +3678,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             else
 #endif
             if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin)) continue;
-            if (!diffuseBounce && hit.t < 20.0 && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5) && sampleDist > 0.4)
-            {
-                RayDesc segment;
-                segment.Origin = shadowOrigin;
-                segment.Direction = shadowDir;
-                segment.TMin = shadowMin;
-                segment.TMax = limit;
-                rad *= PaneTransmission(segment,limit,(giMode & 64u) ? (8u | StorefrontMask) : 8u);
-            }
+            bool throughPane = (giMode & 64u) && rank == 0u;
+            if (hit.t < 20.0 && sampleDist > 0.4 && (throughPane ||
+                (!diffuseBounce && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5))))
+                rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit);
         }
         const float3 lDir = toLight / max(dist, 1e-4);
         float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
@@ -3724,7 +3731,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             gSelectedLamp = chosen | (count<<8u) | (f32tof16(min(65504.0,reservoirTotal/chosenScore))<<16u);
     }
 #endif
-    if (!diffuseBounce && (flags & FlagEmissive) && (flags & FlagHasEmissive))
+    if ((!diffuseBounce || !directOnly) && (flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
         float unused, scale;
         diffuse += albedo * SampleEmitter(worldPos+normal*0.04,normal,0.0,state,unused,false,
