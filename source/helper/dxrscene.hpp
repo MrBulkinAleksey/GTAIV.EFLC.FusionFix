@@ -896,7 +896,7 @@ namespace DxrScene
             // Persistent 32 MiB upload ring buffer (eliminates per-texture CreateCommittedResource/Map/Unmap).
             try
             {
-                auto ring = Buffer(TexRingHalfBytes * 2ull, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                auto ring = Buffer(TexRingHalfBytes * 3ull, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexRingUpload");
                 D3D12_RANGE noRead{ 0, 0 };
                 void* p = nullptr;
                 if (SUCCEEDED(ring->Map(0, &noRead, &p)) && p)
@@ -1036,9 +1036,9 @@ namespace DxrScene
                     {
                         p.index = nextPacket + 1;
                         Check(device->CreateCommandAllocator(listType, IID_PPV_ARGS(&p.allocator)), "scene packet allocator");
-                        p.instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                        p.metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                        p.billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        p.instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrInstancesUpload");
+                        p.metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrMetaUpload");
+                        p.billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrBillboardUpload");
                     }
                     catch (const std::exception&)
                     {
@@ -1184,7 +1184,7 @@ namespace DxrScene
                 throw std::runtime_error(message);
         }
 
-        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state, bool allowUav = true)
+        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state, bool allowUav = true, const wchar_t* debugName = nullptr)
         {
             const D3D12_HEAP_PROPERTIES heap{ upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
@@ -1199,7 +1199,7 @@ namespace DxrScene
             desc.Flags = (!upload && allowUav) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
             ComPtr<ID3D12Resource> result;
             Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result)), "could not create scene buffer");
-            result->SetName(upload ? L"DxrSceneUpload" : L"DxrSceneBuf");
+            result->SetName(debugName ? debugName : (upload ? L"DxrSceneUpload" : L"DxrSceneBuf"));
             return result;
         }
 
@@ -1264,10 +1264,10 @@ namespace DxrScene
                     subsetScratch.Reset();
                 }
             }
-            instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-            metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrInstancesUpload");
+            metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrMetaUpload");
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-            billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrBillboardUpload");
             billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::MaxBlasBudgetMiB);
             // All 8192 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
@@ -1303,7 +1303,7 @@ namespace DxrScene
         void UploadAtlas()
         {
             if (atlasUploaded) return;
-            auto upload = Buffer(SurfaceAtlas::Bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            auto upload = Buffer(SurfaceAtlas::Bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrAtlasUpload");
             // Generate in cached memory. The mip builder reads previous levels.
             std::vector<uint32_t> pixels(SurfaceAtlas::Bytes / 4);
             for (unsigned i = 0; i < SurfaceAtlas::Count; ++i)
@@ -1326,7 +1326,7 @@ namespace DxrScene
                 return;
 
             EnsureTextureUploadInfra();
-            const uint32_t ringSlot = packetIndex & 1u;
+            const uint32_t ringSlot = packetIndex % 3u;
             uint64_t ringCursor = 0;
             // Upload directly on the scene Direct command list (using the persistent 64 MiB upload ring)
             // to avoid cross-queue SDMA/COPY-queue hangs on Windows AMD RDNA3 drivers.
@@ -1348,7 +1348,7 @@ namespace DxrScene
                         return true;
                     }
                 }
-                fallbackOwner = Buffer(bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                fallbackOwner = Buffer(bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexFallbackUpload");
                 const D3D12_RANGE noR{ 0, 0 };
                 void* p = nullptr;
                 if (FAILED(fallbackOwner->Map(0, &noR, &p)) || !p) return false;
@@ -1360,7 +1360,7 @@ namespace DxrScene
 
             // One 8x8, two-bit opacity map per slot. Each cell covers the full
             // bilinear footprint, including wrap, so mixed cells always fall back.
-            auto upload = Buffer(shared->TextureBytes + TextureHeaderBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+            auto upload = Buffer(shared->TextureBytes + TextureHeaderBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexHeaderUpload");
             void* mapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(upload->Map(0, &noRead, &mapped), "could not map texture upload");
@@ -1797,7 +1797,7 @@ namespace DxrScene
                 ++known;
             }
             if (!known) return {};
-            auto upload=Buffer(count*4,true,D3D12_RESOURCE_STATE_GENERIC_READ);
+            auto upload=Buffer(count*4,true,D3D12_RESOURCE_STATE_GENERIC_READ,true,L"DxrOpacityUpload");
             void* ptr=nullptr;
             const D3D12_RANGE empty{0,0};
             Check(upload->Map(0,&empty,&ptr),"could not map opacity indices");
@@ -1987,7 +1987,7 @@ namespace DxrScene
             const uint8_t* palette = nullptr;
             const UINT64 paletteOffset = (bindBytes + 15) & ~UINT64(15);
             auto upload = Buffer(dynamic ? paletteOffset + mesh.Reserved * 48 : vertexBytes + indexBytes,
-                true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrBlasUpload");
             void* mapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(upload->Map(0, &noRead, &mapped), "could not map geometry upload");
@@ -2282,8 +2282,10 @@ namespace DxrScene
             {
                 if (!normalPatchUpload || bytes > normalPatchCapacity)
                 {
+                    if (normalPatchUpload)
+                        staging.push_back(std::move(normalPatchUpload));
                     normalPatchCapacity = (bytes + 65535) & ~uint64_t(65535);
-                    normalPatchUpload = Buffer(normalPatchCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    normalPatchUpload = Buffer(normalPatchCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrNormalPatchUpload");
                 }
                 const D3D12_RANGE noRead{ 0, 0 };
                 Check(normalPatchUpload->Map(0, &noRead, &mapped), "could not map scene attributes");
@@ -2671,7 +2673,7 @@ namespace DxrScene
                     if (dynamicUpload)
                         staging.push_back(std::move(dynamicUpload));
                     dynamicUploadCapacity = ((std::max)(totalDynUploadBytes, (std::max)(dynamicUploadCapacity * 2, uint64_t(4ull << 20))) + 65535) & ~uint64_t(65535);
-                    dynamicUpload = Buffer(dynamicUploadCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    dynamicUpload = Buffer(dynamicUploadCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrDynPoseUpload");
                 }
                 if (!dynamicScratch || totalDynScratchBytes > dynamicScratchCapacity)
                 {
@@ -3217,8 +3219,8 @@ namespace DxrScene
                 {
                     const uint64_t vbBytes = uint64_t(vc) * sizeof(Protocol::FarVertex);
                     const uint64_t ibBytes = uint64_t(ic) * sizeof(uint32_t);
-                    auto vbUp = Buffer(vbBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
-                    auto ibUp = Buffer(ibBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    auto vbUp = Buffer(vbBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrFarHorizonUpload");
+                    auto ibUp = Buffer(ibBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrFarHorizonUpload");
                     auto vbGpu = Buffer(vbBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
                     auto ibGpu = Buffer(ibBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
                     void* pV = nullptr;
