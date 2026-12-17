@@ -157,6 +157,7 @@ namespace
         bool deform = false;
         bool playerHead = false;
         bool lensGlass = false;
+        uint32_t reflectorOptics = 0;
         uint32_t contact = 0;
         float waterZ = 0;
         uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
@@ -187,7 +188,8 @@ namespace
         {
             return signTrack == other.signTrack && owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
-                playerHead == other.playerHead && lensGlass == other.lensGlass && surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
+                playerHead == other.playerHead && lensGlass == other.lensGlass && reflectorOptics == other.reflectorOptics &&
+                surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
                 detailedTexture == other.detailedTexture && closeTexture == other.closeTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
@@ -5339,6 +5341,8 @@ namespace
             // physical glass while column 2 steers the outgoing ray.
             float aimed[3], centre[3];
             CarMirrors::Aim(glass, camera ? eye : nullptr, aimed);
+            if (camera)
+                item.reflectorOptics = RenderScene::PackReflectorOptics(CarMirrors::ViewScale(), CarMirrors::RimClearance());
             for (int j = 0; j < 3; ++j) centre[j] = glass.centre[j] + 0.002f * glass.normal[j];
             const float* axes[] = {glass.right,glass.up,aimed,centre};
             for (int c=0; c<4; ++c)
@@ -7374,6 +7378,7 @@ namespace
             const auto& b = old.instances[j];
             if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
                 a.signTrack != b.signTrack || a.deform != b.deform || a.playerHead != b.playerHead || a.lensGlass != b.lensGlass ||
+                a.reflectorOptics != b.reflectorOptics ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.closeTexture != b.closeTexture ||
                 a.surfaceOverride != b.surfaceOverride || a.colorRgb8 != b.colorRgb8)
                 return false;
@@ -7984,6 +7989,7 @@ namespace
                     }
                 }
                 out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : mesh.pbr;
+                if (mesh.reflector) out.Reserved = instance.reflectorOptics;
                 if (out.Flags & Protocol::InstanceFlags::CarPaint)
                     Protocol::SetCoating(out,paintFinish,mesh.paintCoverage);
                 if (out.Flags & Protocol::InstanceFlags::ThinGlass)

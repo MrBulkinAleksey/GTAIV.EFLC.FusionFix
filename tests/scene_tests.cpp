@@ -13,6 +13,14 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_reflector_optics_keep_flat_defaults_and_pack_clearance)
+{
+    CHECK(RS::PackReflectorOptics(1.f,0.f) == 0xd1000400u);
+    CHECK(RS::PackReflectorOptics(1.5f,0.025f) == 0xd1190600u);
+    CHECK(!RS::PackReflectorOptics(0.f,0.f));
+    CHECK(!RS::PackReflectorOptics(1.f,0.256f));
+}
+
 TEST(scene_instance_visibility_and_colour_options_are_independent)
 {
     RS::Instance item{};

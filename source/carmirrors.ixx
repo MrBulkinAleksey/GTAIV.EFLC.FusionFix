@@ -332,6 +332,9 @@ namespace CarMirrors
             for (auto& x : v) x /= length;
     }
 
+    export float ViewScale() { return zoomOut; }
+    export float RimClearance() { return ClipAhead; }
+
     // The plane's normal in the car's space: halfway between the way to the eye and the way to what the mirror shows.
     export void Aim(const CarMirrorGlass& glass, const float* eye, float (&out)[3])
     {

@@ -353,6 +353,17 @@ namespace RenderScene
         return true;
     }
 
+    // Optional Reserved word for a planar inset. Column 2 carries the
+    // optical axis independently of the XY outline. Zero keeps a flat
+    // reflection with only the usual ray origin bias.
+    constexpr uint32_t PackReflectorOptics(float viewScale, float clearanceMetres)
+    {
+        if (!(viewScale >= 1.f && viewScale <= 4.f &&
+            clearanceMetres >= 0.f && clearanceMetres <= 0.255f)) return 0;
+        return 0xd1000000u | (uint32_t(clearanceMetres*1000.f+0.5f)<<16) |
+            uint32_t(viewScale*1024.f+0.5f);
+    }
+
     // Dedicated non-emissive sheets can use the override word without
     // displacing normal or specular texture slots. Dimensions are metric.
     // Pigmented sheets use texture alpha as diffuse surface coverage.

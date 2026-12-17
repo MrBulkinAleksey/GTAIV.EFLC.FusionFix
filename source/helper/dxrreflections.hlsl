@@ -5332,7 +5332,10 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
         float4 a = asfloat(instanceMeta.Load4(address+32u));
         float4 b = asfloat(instanceMeta.Load4(address+48u));
         float4 c = asfloat(instanceMeta.Load4(address+64u));
-        oldCentre = float3(a.w,b.w,c.w);
+        // The optical axis can differ from the physical plane normal.
+        // Reproject the same point on the moving outline in that case.
+        float2 xy = mul(q.CommittedWorldToObject3x4(),float4(contact,1.0)).xy;
+        oldCentre = float3(a.w,b.w,c.w) + xy.x*float3(a.x,b.x,c.x) + xy.y*float3(a.y,b.y,c.y);
         oldNormal = normalize(float3(a.z,b.z,c.z));
     }
     else if (!owner)
@@ -5346,6 +5349,23 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
     ray.Origin = contact + normal*bias;
     ray.Direction = reflect(direction,normal);
     ray.TMin = 0.5*bias;
+    uint optics = instanceMeta.Load(address+12u);
+    if ((optics >> 24u) == 0xd1u)
+    {
+        // Expand the field about the inset centre without changing coverage.
+        float scale = clamp(float(optics & 65535u) / 1024.0,1.0,4.0);
+        float3 centre = mul(q.CommittedObjectToWorld3x4(),float4(0,0,0,1));
+        float3 widened = direction*q.CommittedRayT() + (scale-1.0)*(contact-centre);
+        if (scale > 1.0 && dot(widened,normal) < -1e-5)
+        {
+            ray.Direction = reflect(normalize(widened),normal);
+            // Use the effective local normal for the virtual image history.
+            float3 adjusted = normalize(ray.Direction-direction);
+            oldNormal = normalize(oldNormal + (adjusted-normal));
+            normal = adjusted;
+        }
+        ray.TMin = max(ray.TMin,float((optics>>16u)&255u)*0.001);
+    }
     ray.TMax = max(1.0,maxRayDistance);
     return true;
 }
