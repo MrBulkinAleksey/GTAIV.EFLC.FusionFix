@@ -124,17 +124,39 @@ jobs:
     - name: Configure build
       shell: bash
       run: |
-        mkdir -p build
-        sha256sum build/*.vcxproj build/*.vcxproj.filters 2>/dev/null > build/.proj-hashes || true
-        ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
-        if [ -f build/.cache-sha ] && [ -s build/.proj-hashes ]; then
-          while read -r hash file; do
-            if [ -f "$file" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$hash" ]; then
-              touch -c -t 200001010000 "$file"
+        need_premake=1
+        if [ -f build/.cache-sha ] && [ -f build/GTAIV.EFLC.FusionFix.slnx ]; then
+          old=$(cat build/.cache-sha)
+          if git cat-file -e "$old^{commit}" 2>/dev/null; then
+            if ! git diff --name-only "$old" HEAD | grep -qx 'premake5.lua' &&
+               ! git diff --diff-filter=ADR --name-only "$old" HEAD | grep -q '^source/'; then
+              need_premake=0
             fi
-          done < build/.proj-hashes
+          fi
         fi
-        rm -f build/.proj-hashes
+        if [ "$need_premake" -eq 1 ]; then
+          ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
+        else
+          echo "Skipping premake5: project files unchanged since $old"
+          ver="${{ steps.versioning.outputs.version }}"
+          IFS=. read -r v1 v2 v3 v4 <<< "${ver//[^0-9.]/}"
+          major=$(( ${v1:-0} > 255 ? 255 : ${v1:-0} ))
+          minor=$(( ${v2:-0} > 255 ? 255 : ${v2:-0} ))
+          build=$(( ${v3:-0} > 65535 ? 65535 : ${v3:-0} ))
+          rev=$(( ${v4:-0} > 65535 ? 65535 : ${v4:-0} ))
+          githash=$(git rev-parse --short HEAD)
+          printf '%s\n' \
+            "#pragma once" \
+            "#define rsc_FileVersion_MAJOR $major" \
+            "#define rsc_FileVersion_MINOR $minor" \
+            "#define rsc_FileVersion_BUILD $build" \
+            "#define rsc_FileVersion_REVISION $rev" \
+            "#define rsc_FileVersion \"$major.$minor.$build\"" \
+            "#define rsc_ProductVersion \"$major.$minor.$build.$rev-$githash\"" \
+            "#define rsc_GitSHA1 \"$githash\"" \
+            "#define rsc_GitSHA1W L\"$githash\"" \
+            > build/version_generated.h
+        fi
 
     - name: Build Win32 plugin
       run: |
@@ -201,17 +223,39 @@ jobs:
     - name: Configure build
       shell: bash
       run: |
-        mkdir -p build
-        sha256sum build/*.vcxproj build/*.vcxproj.filters 2>/dev/null > build/.proj-hashes || true
-        ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
-        if [ -f build/.cache-sha ] && [ -s build/.proj-hashes ]; then
-          while read -r hash file; do
-            if [ -f "$file" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$hash" ]; then
-              touch -c -t 200001010000 "$file"
+        need_premake=1
+        if [ -f build/.cache-sha ] && [ -f build/GTAIV.EFLC.FusionFix.Helper.slnx ]; then
+          old=$(cat build/.cache-sha)
+          if git cat-file -e "$old^{commit}" 2>/dev/null; then
+            if ! git diff --name-only "$old" HEAD | grep -qx 'premake5.lua' &&
+               ! git diff --diff-filter=ADR --name-only "$old" HEAD | grep -q '^source/'; then
+              need_premake=0
             fi
-          done < build/.proj-hashes
+          fi
         fi
-        rm -f build/.proj-hashes
+        if [ "$need_premake" -eq 1 ]; then
+          ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
+        else
+          echo "Skipping premake5: project files unchanged since $old"
+          ver="${{ steps.versioning.outputs.version }}"
+          IFS=. read -r v1 v2 v3 v4 <<< "${ver//[^0-9.]/}"
+          major=$(( ${v1:-0} > 255 ? 255 : ${v1:-0} ))
+          minor=$(( ${v2:-0} > 255 ? 255 : ${v2:-0} ))
+          build=$(( ${v3:-0} > 65535 ? 65535 : ${v3:-0} ))
+          rev=$(( ${v4:-0} > 65535 ? 65535 : ${v4:-0} ))
+          githash=$(git rev-parse --short HEAD)
+          printf '%s\n' \
+            "#pragma once" \
+            "#define rsc_FileVersion_MAJOR $major" \
+            "#define rsc_FileVersion_MINOR $minor" \
+            "#define rsc_FileVersion_BUILD $build" \
+            "#define rsc_FileVersion_REVISION $rev" \
+            "#define rsc_FileVersion \"$major.$minor.$build\"" \
+            "#define rsc_ProductVersion \"$major.$minor.$build.$rev-$githash\"" \
+            "#define rsc_GitSHA1 \"$githash\"" \
+            "#define rsc_GitSHA1W L\"$githash\"" \
+            > build/version_generated.h
+        fi
 
     - name: Build x64 DX12 helper
       run: |
