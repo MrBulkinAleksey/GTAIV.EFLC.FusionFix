@@ -23,6 +23,7 @@ module;
 #include <raytracing_scene_protocol.hpp>
 #include <renderer/writer.hpp>
 #include <renderer/acceleration.hpp>
+#include <renderer/emission.hpp>
 #include <renderer/water.hpp>
 #include <dxr_instance_index.hpp>
 #include <surface_atlas.hpp>
@@ -7647,12 +7648,8 @@ namespace
                     // One dimmerSet belongs to the whole vehicle, including split lens meshes.
                     auto it = std::ranges::find(lampOwners, instance.owner, &LampOwner::entity);
                     const auto row = size_t(it - lampOwners.begin());
-                    if (row < std::size(shared.Frame.Fx.Dimmers))
-                    {
-                        if (it == lampOwners.end())
-                            lampOwners.push_back({instance.owner, uint32_t(instances-1), instance.modelIndex});
-                        out.Flags |= uint32_t(row + 1) << 24;
-                    }
+                    if (RenderScene::EmissionControl::Bind(out,uint32_t(row+1)) && it == lampOwners.end())
+                        lampOwners.push_back({instance.owner, uint32_t(instances-1), instance.modelIndex});
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;

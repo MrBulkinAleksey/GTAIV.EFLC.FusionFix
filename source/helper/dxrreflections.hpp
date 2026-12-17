@@ -1422,7 +1422,8 @@ namespace DxrReflections
                     changes.reuseBlockers = blockersValid && (cb.flags & F::HistoryValid);
                 }
                 if (reflections && scene.HasEmissive())
-                    MapLenses(scene.MovingInstances(), frame->Fx, (cb.flags & F::HistoryValid) != 0, changes.lenses);
+                    DxrScene::MapEmissionControls(scene.ControlledEmitters(),frame->Fx,
+                        (cb.flags & F::HistoryValid) != 0,previousLenses,changes.lenses);
                 else
                     previousLenses = {};
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HistoryOffset, &changes, sizeof(changes));
@@ -2134,10 +2135,9 @@ namespace DxrReflections
         using TrafficHeights = float[32][32];
         static constexpr UINT64 TrafficOffset = TickerOffset + sizeof(TickerCells);
         static constexpr UINT64 HistoryOffset = TrafficOffset + sizeof(TrafficHeights);
-        using LensMap = uint32_t[64];
         struct EmissionHistory
         {
-            LensMap lenses;
+            DxrScene::EmissionMap lenses;
             uint32_t lamps[64];
             uint32_t signs[16];
             uint32_t night, blockerCount, reuseBlockers, gridState;
@@ -2201,53 +2201,9 @@ namespace DxrReflections
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
         ComPtr<ID3D12Resource> constantBuffer, neeTriangleBuffer;
-        // Match the actual reflection frames. Game updates can be skipped and
-        // the compact dimmer table can be reordered on every scene upload.
-        struct LensRow
-        {
-            uint32_t owner = 0;
-            uint64_t materials = 0;
-            bool fallback = false;
-            float values[16]{};
-        };
-        std::array<LensRow, 64> previousLenses{};
-        std::array<LensRow, 64> lensRows[FrameSlots]{};
+        DxrScene::EmissionRows previousLenses{};
+        DxrScene::EmissionRows lensRows[FrameSlots]{};
         uint32_t lensSample = 0;
-
-        void MapLenses(const std::vector<Protocol::Instance>& instances, const Protocol::Effects& fx,
-            bool valid, LensMap& mapping)
-        {
-            std::array<LensRow, 64> current{};
-            for (const auto& inst : instances)
-            {
-                const uint32_t index = (inst.Flags >> 24) - 1u;
-                if (!(inst.Flags & Protocol::InstanceFlags::VehicleLamp) || index >= current.size()) continue;
-                auto& row = current[index];
-                row.owner = inst.Owner;
-                row.materials = (row.materials ^ inst.Id) * 1099511628211ull;
-                row.materials = (row.materials ^ inst.Reserved) * 1099511628211ull;
-                row.fallback |= inst.Reserved == 0xbf800000u; // -1.f
-            }
-            for (size_t i = 0; i < current.size(); ++i)
-            {
-                auto& row = current[i];
-                if (!row.owner) continue;
-                std::memcpy(row.values, fx.Dimmers[i], sizeof(row.values));
-                if (!valid) continue;
-                for (uint32_t j = 0; j < previousLenses.size(); ++j)
-                {
-                    const auto& old = previousLenses[j];
-                    if (old.owner != row.owner || old.materials != row.materials) continue;
-                    if (row.fallback && old.values[15] != row.values[15]) break;
-                    uint32_t changed = 0;
-                    for (unsigned c = 0; c < 15; ++c)
-                        if (row.values[c] != old.values[c]) changed |= 1u << c;
-                    mapping[i] = ((j + 1u) << 16) | changed;
-                    break;
-                }
-            }
-            previousLenses = current;
-        }
 
         std::array<Protocol::Light, 64> previousLamps{};
         uint32_t previousLampCount = 0;

@@ -24,6 +24,7 @@
 #include "renderer/acceleration.hpp"
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
+#include "dxremissionhistory.hpp"
 #include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
 
@@ -297,6 +298,7 @@ namespace DxrScene
             return true;
         }
 
+        const EmissionControls& ControlledEmitters() const { return emissionControls; }
         const std::vector<Protocol::Instance>& MovingInstances() const { return lastTransforms; }
 
         void StaticKeys(const float* origin, uint32_t (&keys)[256]) const
@@ -573,6 +575,7 @@ namespace DxrScene
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
         PosePlan<Bottom> poses;
+        EmissionControls emissionControls;
         struct MeshUpload
         {
             Protocol::Geometry mesh;
@@ -2628,6 +2631,7 @@ namespace DxrScene
             buildTick = refits = 0;
             pressure = false;
             lastTransforms.clear();
+            emissionControls.Begin(false);
             footprints.clear();
             gridCached = false;
             residentMeta.clear();
@@ -3021,6 +3025,7 @@ namespace DxrScene
             else movingGlass = false;
             if (sceneEpoch & Protocol::RasterEpoch) rasterIds.resize(total);
             else rasterIds.clear();
+            emissionControls.Begin(reuseStatic);
             const auto writeCount = reuseStatic ? dynamic : total;
             for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
             {
@@ -3137,6 +3142,8 @@ namespace DxrScene
                 if (found->second.dynamic) found->second.instanceMasks |= desc.InstanceMask;
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
+                if ((desc.InstanceMask & 4u) && texSlot && (instance.Flags & Protocol::MaterialTraits::ControlledEmitter))
+                    emissionControls.Add(instance,coverage[texSlot-1].version,i < dynamic);
                 InstanceMeta meta{};
                 const auto& bottom = found->second;
                 if (desc.InstanceMask & 12u)
@@ -3183,7 +3190,8 @@ namespace DxrScene
                 // The static tail survives motion packets. Exclude banded emitters and moving lights.
                 const auto band = instance.MaterialSlots & Protocol::EmissionBandMask;
                 if (!motion && i >= shared->DynamicCount && !bottom.dynamic && emissive && texSlot && !storefront &&
-                    !(instance.Flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) &&
+                    !(instance.Flags & (Protocol::MaterialTraits::DynamicRigid | Protocol::MaterialTraits::DynamicSkinned |
+                        Protocol::MaterialTraits::ControlledEmitter)) &&
                     !(emissiveOnly && band && band <= Protocol::MaxEmissionBands))
                 {
                     SignBounds box{};

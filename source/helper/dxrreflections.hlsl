@@ -75,7 +75,7 @@ cbuffer SceneEffects : register(b2)
     uint4 swellSlopes[1152];
     uint4 tickerCells[256]; // three 32-bit run masks per light-grid cell
     float4 trafficHeights[256];
-    uint4 lensHistory[16]; // previous 1-based vehicle row in high half, changed channels in low half
+    uint4 lensHistory[16]; // previous 1-based control row in high half, changed channels in low half
     uint4 lampHistory[16]; // previous one-based aperture index, zero on a change
     uint4 signChanges[4];
     uint nightChanged, blockerCount, reuseBlockers, gridState;
@@ -725,7 +725,7 @@ float3 LimitRadiance(float3 c, float limit)
     return peak > limit ? c * (limit / peak) : c;
 }
 
-float3 VehicleLampVertex(uint rgba, uint base)
+float3 ControlledVertex(uint rgba, uint base)
 {
     const uint channel = rgba >> 24u;
     if (channel >= 15u) return 0.0;
@@ -754,7 +754,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
 
 // Tags fit exactly in half precision. Zero is static, one is ambiguous.
 // Record dark lenses too, before any rejection on brightness or phase.
-static const uint FirstVehicleTag = 2u;
+static const uint FirstControlTag = 2u;
 static const uint SirenTag = 2047u; // exact in FP16, never reuse the previous flash
 static const uint FirstBandTag = 1025u;
 static const uint FirstLampTag = FirstBandTag + 16u * 32u; // band, revision and on/off state
@@ -797,7 +797,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
     animatedHit = 0u;
     firstDistance = -1.0;
     if ((flags & FlagHasEmissive) == 0u) return float4(0.0, 0.0, 0.0, 1.0);
-    // Only the struck car's own recessed lenses may sit behind its housing.
+    // A recessed emitter must belong to the same rigid assembly as the hit.
     ray.TMax = min(ray.TMax, solidDistance + (vehicleOwner ? 0.16 : 0.03));
     if (ray.TMax <= ray.TMin) return float4(0.0, 0.0, 0.0, 1.0);
     if (EmptySegment(ray,1u)) return float4(0,0,0,1);
@@ -820,9 +820,9 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
         const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
-        const bool vehicleLamp = (family & 8192u) != 0u;
+        const bool controlledEmitter = (family & 8192u) != 0u;
         const uint lensRow = (family >> 24u) - 1u;
-        const bool inspect = mainReflection && vehicleLamp && lensRow < 64u && debugView == 7u && (flags & FlagProfile);
+        const bool inspect = mainReflection && controlledEmitter && lensRow < 64u && debugView == 7u && (flags & FlagProfile);
         const uint report = LENS_START + lensRow * LENS_WORDS;
         uint channelMask = 0u;
         if (inspect)
@@ -840,7 +840,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         if ((!solidBand && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
             continue;
         if (t > solidDistance + 0.03 &&
-            (!vehicleLamp || !vehicleOwner ||
+            (!controlledEmitter || !(materialFlags & 4u) || !vehicleOwner ||
              instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != vehicleOwner)) continue;
         if (inspect) InterlockedOr(workList[report + 1u], channelMask);
         float strength = asfloat(meta.w);
@@ -849,7 +849,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
         const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
         uint base = 0u;
-        if (vehicleLamp)
+        if (controlledEmitter)
         {
             const uint table = family >> 24u;
             if (table == 0u || table > 64u) continue;
@@ -860,19 +860,19 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
         float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
-        if (vehicleLamp)
+        if (controlledEmitter)
         {
-            // The native VS applies the dimmer before interpolation. Alpha
-            // indexes a channel per vertex and never attenuates the lens.
+            // Apply channel gain per vertex before interpolation. Vertex
+            // alpha carries the channel index and does not attenuate emission.
             const uint channel = color.x >> 24u;
             const bool singleChannel = channel < 15u && all((color.yz >> 24u) == channel);
-            animatedHit = MergeEmissionTag(animatedHit, singleChannel ? FirstVehicleTag + base * 4u + channel : 1u);
+            animatedHit = MergeEmissionTag(animatedHit, singleChannel ? FirstControlTag + base * 4u + channel : 1u);
             if (singleChannel)
                 vertex.rgb *= dimmers[base + (channel >> 2u)][channel & 3u];
             else
-                vertex.rgb = VehicleLampVertex(color.x, base) * weights.x +
-                             VehicleLampVertex(color.y, base) * weights.y +
-                             VehicleLampVertex(color.z, base) * weights.z;
+                vertex.rgb = ControlledVertex(color.x, base) * weights.x +
+                             ControlledVertex(color.y, base) * weights.y +
+                             ControlledVertex(color.z, base) * weights.z;
             // Black additive layers cannot obscure anything. Retain the
             // texture alpha of non-additive layers even when unlit.
             if (additive && !any(vertex.rgb > 0.0)) continue;
@@ -880,7 +880,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
-        if (!vehicleLamp && !solidBand)
+        if (!controlledEmitter && !solidBand)
         {
             bool animated;
             coord = EmissionUV(offsets.w, coord, strength, animated);
@@ -910,9 +910,8 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         float4 texel;
         if (solidBand) texel = float4(bandColour, 1.0);
         else texel = SampleTextureRGBA(meta.z, coord);
-        // The native lens VS writes one to output alpha after using
-        // input alpha as the channel ID. The PS preserves texture coverage.
-        const float alpha = vehicleLamp ? texel.a : unscaled ? 1.0 : texel.a * vertex.a;
+        // Controlled emitters use texture coverage exclusively.
+        const float alpha = controlledEmitter ? texel.a : unscaled ? 1.0 : texel.a * vertex.a;
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
         if (inspect) InterlockedOr(workList[report + 3u], channelMask);
@@ -936,7 +935,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
                 emitted = LimitRadiance(emitted, 3.0) * (0.5 / (1.0 + 0.05 * t*t));
         }
         // Preserve occlusion and layer order when isolating native lenses.
-        if (!lighting && debugView == 7u && !vehicleLamp) emitted = 0.0;
+        if (!lighting && debugView == 7u && !controlledEmitter) emitted = 0.0;
         layers[insert] = float4(emitted, additive ? 1.0 : 1.0 - saturate(alpha));
         count = min(count + 1u, 4u);
     }
@@ -3810,7 +3809,7 @@ float3 CompositeEmission(float3 base, float4 emission, uint tag, float screenWei
 {
     const float3 background = base * emission.a;
     const uint replay = tag == SirenTag ? 4u : tag >= FirstBandTag && tag < FirstLampTag ? 2u :
-                        tag >= FirstVehicleTag && tag < FirstBandTag ? 1u : 0u;
+                        tag >= FirstControlTag && tag < FirstBandTag ? 1u : 0u;
     if ((tickerInfo.w & replay) && (flags & FlagHasGlassSceneColor) && screenWeight > 0.0)
         return background + emission.rgb - min(background, emission.rgb * screenWeight);
     return background + emission.rgb;
@@ -5108,9 +5107,9 @@ void FinishReflection(ReflectionJob job)
         }
         float emissionDistance;
         const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner, true);
-        if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstBandTag)
+        if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
-            const uint key = dynamicEmission - FirstVehicleTag;
+            const uint key = dynamicEmission - FirstControlTag;
             const float peak = RadiancePeak(emission.rgb);
             // Keep the brightest isolated sample and its render pixel together.
             // Quantize only the diagnostic value, in 1/8 stops from 2^-16.
@@ -5128,7 +5127,7 @@ void FinishReflection(ReflectionJob job)
             // w = 0 keeps this out of the rigid displacement path.
             // Preserve only measured lens radiance above the scene ceiling.
             // Overlapping channels on the same housing have an ambiguous tag.
-            const bool lens = dynamicEmission == SirenTag || (dynamicEmission >= FirstVehicleTag && dynamicEmission < FirstLampTag) ||
+            const bool lens = dynamicEmission == SirenTag || (dynamicEmission >= FirstControlTag && dynamicEmission < FirstLampTag) ||
                 (dynamicEmission == 1u && hit.vehicleOwner != 0u);
             reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
         }
@@ -5482,7 +5481,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (transientHit)
         {
             geometry.w = TransientEmission;
-            if (!debugView && objectMotion.w == 0.0 && objectMotion.x >= FirstVehicleTag && guide.z > 0.0)
+            if (!debugView && objectMotion.w == 0.0 && objectMotion.x >= FirstControlTag && guide.z > 0.0)
             {
                 const uint tag = uint(objectMotion.x);
                 geometry.w = -1.0 - float(tag);
@@ -5499,13 +5498,13 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     expectedTag = geometry.w; // band, revision and visibility must all match
                 else
                 {
-                    const uint index = tag - FirstVehicleTag;
+                    const uint index = tag - FirstControlTag;
                     const uint row = index >> 4u;
                     const uint channel = index & 15u;
                     const uint mapping = lensHistory[row >> 2u][row & 3u];
                     const uint oldRow = mapping >> 16u;
                     if (oldRow != 0u && (mapping & (1u << channel)) == 0u)
-                        expectedTag = -1.0 - float(FirstVehicleTag + (oldRow - 1u) * 16u + channel);
+                        expectedTag = -1.0 - float(FirstControlTag + (oldRow - 1u) * 16u + channel);
                 }
             }
         }

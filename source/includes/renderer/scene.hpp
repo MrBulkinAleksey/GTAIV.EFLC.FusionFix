@@ -191,7 +191,7 @@ namespace RenderScene
         constexpr uint32_t Plastic = 1u << 21;
         constexpr uint32_t Layer = 1u << 22;
         constexpr uint32_t Road = 1u << 23;
-        // Upper byte indexes the vehicle dimmer table (one based).
+        // Controlled emitters use a one-based control row in the upper byte.
 
         constexpr uint32_t WindowPane = 1u << 9; // already sampled by the dedicated glass area lights
     }
