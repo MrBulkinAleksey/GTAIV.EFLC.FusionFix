@@ -1847,23 +1847,12 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     ray.Direction = dir;
     ray.TMin = 0.04;
     ray.TMax = maxDist;
-    // Distant shadow origins use pure hardware FORCE_OPAQUE traversal on RDNA3 RT cores.
+    // Keep one traversal for both flags. Independent cameras always test
+    // cutouts, including for distant shadow origins.
     float3 toEye = origin - EyePosition();
-    if (!(giMode & 64u) && dot(toEye, toEye) > 35.0 * 35.0)
-    {
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> fastQ;
-        fastQ.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
-        fastQ.Proceed();
-        if (fastQ.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-        uint instanceId = fastQ.CommittedInstanceID();
-        uint info = instanceMeta.Load(instanceId * MetaStride + 88u);
-        building = (info & 1u) != 0u;
-        if (info >> 1u) key = 1u + 4u*instanceId + (fastQ.CommittedPrimitiveIndex() & 3u);
-        return true;
-    }
-    // Independent cameras retain cutout coverage at all distances.
+    uint extraFlags = (!(giMode & 64u) && dot(toEye,toEye) > 35.0*35.0) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
-    masked.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
+    masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
     while (masked.Proceed())
     {
         if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
@@ -2859,16 +2848,18 @@ float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool prim
     float angle = frac(ign + float(frame & 63u) * 0.61803398875) * 6.2831853;
     float s0, c0;
     sincos(angle, s0, c0);
-    float3 d0 = normalize(sunDir + (t * c0 + b * s0) * (radius * 0.72));
-    float3 d1 = normalize(sunDir - (t * c0 + b * s0) * (radius * 0.72));
-    float v0 = SunBlocked(origin,d0,maxDist) ? 0.0 : 1.0;
-    float v1 = SunBlocked(origin,d1,maxDist) ? 0.0 : 1.0;
-    if (v0 == v1) return v0;
-    float3 d2 = normalize(sunDir + (-t * s0 + b * c0) * (radius * 0.42));
-    float3 d3 = normalize(sunDir - (-t * s0 + b * c0) * (radius * 0.95));
-    float v2 = SunBlocked(origin,d2,maxDist) ? 0.0 : 1.0;
-    float v3 = SunBlocked(origin,d3,maxDist) ? 0.0 : 1.0;
-    return 0.25 * (v0 + v1 + v2 + v3);
+    // Keep one inline query in the shader. Test the opposite pair first,
+    // preserving the blocker hint and the original penumbra tap order.
+    float visible = 0.0;
+    [loop] for (uint tap = 0u; tap < 4u; ++tap)
+    {
+        float3 axis = tap < 2u ? t*c0+b*s0 : -t*s0+b*c0;
+        float offset = tap < 2u ? (tap == 0u ? 0.72 : -0.72) : (tap == 2u ? 0.42 : -0.95);
+        float3 direction = normalize(sunDir+axis*(radius*offset));
+        visible += SunBlocked(origin,direction,maxDist) ? 0.0 : 1.0;
+        if (tap == 1u && visible != 1.0) return 0.5*visible;
+    }
+    return 0.25*visible;
 }
 
 // All sampled local lights use the same material response, regardless of
@@ -3022,20 +3013,26 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 }
             }
         }
-        else if ((hit.family & 1u) && nl <= 0.0 && nl > -0.35 &&
-                 !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0), 0u, probePass))
+        else
         {
-            diffuse += SkinSubsurface(normal, viewDir, sunDirection, sunColor * sunIntensity, albedo);
-        }
-        else if (hit.foliage && nl < 0.0 &&
-                 !SecondaryShadow(worldPos - normal * 0.04, sunDirection, min(maxRayDistance, 120.0),0u,probePass))
-        {
-            // Thin cutout leaves transmit tinted backlight with view-dependent forward scattering.
-            float fwd = pow(saturate(dot(-viewDir, sunDirection)), 3.0);
-            float3 leafTint = sqrt(saturate(albedo))*albedo;
-            float thickness = rcp(max(0.18,-nl));
-            float3 transmission = leafTint*exp(-thickness*float3(0.38,0.19,0.48));
-            diffuse += transmission * sunColor * sunIntensity * CloudShadowAt(worldPos) * ((-nl)*0.45+fwd*0.55);
+            bool skin = (hit.family & 1u) && nl <= 0.0 && nl > -0.35;
+            [branch] if (skin || (hit.foliage && nl < 0.0))
+            {
+                if (!SecondaryShadow(worldPos-normal*0.04,sunDirection,min(maxRayDistance,120.0),0u,probePass))
+                {
+                    if (skin)
+                        diffuse += SkinSubsurface(normal,viewDir,sunDirection,sunColor*sunIntensity,albedo);
+                    else
+                    {
+                        // Thin cutout leaves transmit tinted backlight with view-dependent forward scattering.
+                        float fwd = pow(saturate(dot(-viewDir,sunDirection)),3.0);
+                        float3 leafTint = sqrt(saturate(albedo))*albedo;
+                        float thickness = rcp(max(0.18,-nl));
+                        float3 transmission = leafTint*exp(-thickness*float3(0.38,0.19,0.48));
+                        diffuse += transmission*sunColor*sunIntensity*CloudShadowAt(worldPos)*((-nl)*0.45+fwd*0.55);
+                    }
+                }
+            }
         }
     }
 
@@ -3043,9 +3040,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     // Keep the four brightest local lights for shadow-tested direct lighting
     // (covers paired headlights + nearby streetlights/neons without light leaks)
     // and stream remaining lights into a visibility-tested RIS reservoir.
-    uint best[4] = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu };
-    float bestScore[4] = { 0.0, 0.0, 0.0, 0.0 };
-    float bestAtten[4] = { 0.0, 0.0, 0.0, 0.0 };
+    uint4 best = 0xffffffffu;
+    float4 bestScore = 0.0;
+    float4 bestAtten = 0.0;
     uint state = (primary && !directOnly) ? 0x9e3779b9u :
         primary ? Hash(asuint(floor(worldPos.x * 8.0)) ^ Hash(asuint(floor(worldPos.y * 8.0))) ^ asuint(floor(worldPos.z * 8.0))) :
         Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
@@ -3075,7 +3072,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         {
             float2 side = float2(-light.direction.y,light.direction.x);
             side *= light.halfSpacing*rsqrt(max(1e-6,dot(side,side)));
-            [unroll] for (int aperture=0;aperture<2;++aperture)
+            [loop] for (int aperture=0;aperture<2;++aperture)
             {
                 float3 d = toLight+float3(aperture ? side : -side,0.0);
                 float d2 = dot(d,d);
@@ -3083,7 +3080,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 if (d2 <= 0.04 || fall <= 0.0) continue;
                 float3 l = d*rsqrt(d2);
                 float power = DirectAttenuation(light,normal,l,RangeAttenuation(light,fall));
-                if (power <= 0.0 || SecondaryShadow(worldPos+normal*0.05,l,max(0.0,sqrt(d2)-0.14),1u,false)) continue;
+                if (power <= 0.0) continue;
+                if (SecondaryShadow(worldPos+normal*0.05,l,max(0.0,sqrt(d2)-0.14),1u,false)) continue;
                 float3 rad = 0.5*power*light.color;
                 ShadeLocalMaterial(hit,worldPos,viewDir,l,rad,f0,hitRoughness,diffuse,highlight);
             }
@@ -3138,16 +3136,23 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             const uint oldIdx = best[3];
             const float oldScore = bestScore[3];
             const float oldAtten = bestAtten[3];
-            uint slot = 3u;
+            // Constant component writes avoid a dynamically indexed local array.
+            // A tie keeps the earlier light ahead of the new arrival.
             [unroll] for (uint k = 3u; k > 0u; --k)
             {
-                if (score > bestScore[k - 1u])
+                if (score > bestScore[k-1u])
                 {
-                    best[k] = best[k - 1u]; bestScore[k] = bestScore[k - 1u]; bestAtten[k] = bestAtten[k - 1u];
-                    slot = k - 1u;
+                    best[k] = best[k-1u]; bestScore[k] = bestScore[k-1u]; bestAtten[k] = bestAtten[k-1u];
+                }
+                else if (score > bestScore[k])
+                {
+                    best[k] = idx; bestScore[k] = score; bestAtten[k] = aVal;
                 }
             }
-            best[slot] = idx; bestScore[slot] = score; bestAtten[slot] = aVal;
+            if (score > bestScore.x)
+            {
+                best.x = idx; bestScore.x = score; bestAtten.x = aVal;
+            }
             idx = oldIdx; score = oldScore; aVal = oldAtten;
         }
         if (idx != 0xffffffffu && score > 0.0)
@@ -3174,10 +3179,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #ifndef DXR_COMPACT_TRACE
     // Use the same shadow radius across ranks to avoid visibility changes
     // under subpixel jitter. Secondary rays test the dominant source.
-    [unroll]
+    // Ranks are sorted. Share one shadow and pane traversal across them.
+    [loop]
     for (uint rank = 0; rank < 4; ++rank)
     {
-        if (best[rank] == 0xffffffffu || bestScore[rank] <= 0.002) continue;
+        if (bestScore[rank] <= 0.002) break;
         const LocalLight light = lights[best[rank]];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
@@ -3235,7 +3241,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         // Each candidate represents M previous tail estimates. Re-evaluate the
         // selected lamp at this receiver and exclude the exact top four.
         uint count = 1u;
-        [unroll] for (uint j=0;j<4u;++j)
+        [loop] for (uint j=0;j<4u;++j)
         {
             uint packed = gLightCandidates[j];
             uint m = min((packed>>8u)&255u,j ? 2u : 6u);

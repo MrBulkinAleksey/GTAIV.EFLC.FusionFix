@@ -269,6 +269,8 @@ def compare(directory):
             if mode:
                 tag = f"DX12 bounce mode {mode} disable {128 | options} "
                 telemetry = lines[window + 1:]
+                result["passes"] = next((x for x in telemetry if "DX12 passes ms:" in x), None)
+                result["first_segment"] = next((x for x in telemetry if "DX12 first segment ms:" in x), None)
                 result["bounce"] = next((x for x in telemetry if tag in x), None)
             result["last_gpu_block"] = latest
             result["warmup"] = block

@@ -1,7 +1,8 @@
 // Private members of Pass. Draw packet uploads and telemetry follow the
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
 static constexpr UINT RasterSurfaceStride = 11u * sizeof(uint32_t);
-static constexpr UINT RasterReadbackStride = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t) + 8u;
+static constexpr UINT RasterCountsOffset = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
+static constexpr UINT RasterReadbackStride = RasterCountsOffset + 16u;
 struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
@@ -21,15 +22,23 @@ struct RasterState
     ComPtr<ID3D12Resource> diffuseAlbedo, specularAlbedo, normalRoughness;
     bool exportGuides = false;
     ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs[3];
-    ComPtr<ID3D12PipelineState> classifyBounce, diffuseBounce, glossyBounce;
-    ComPtr<ID3D12PipelineState> waveDiffuse, waveGlossy, waveSecond, waveThird, binBillboards;
+    ComPtr<ID3D12PipelineState> shadeWater;
+    ComPtr<ID3D12Resource> waterJobs, waterArgs;
+    ComPtr<ID3D12PipelineState> classifyBounce, glossyBounce;
+    ComPtr<ID3D12PipelineState> waveGlossy, waveSecond, waveThird, binBillboards;
+    struct DiffuseVariant
+    {
+        ComPtr<ID3D12PipelineState> first, wave;
+        bool compactReady = false, waveReady = false;
+    } diffuse[2];
+    bool fastDiffuse = false, fastDiffuseFailed = false;
     ComPtr<ID3D12Resource> pathStates, continuations, directHistory[2], billboardMasks;
-    bool waveReady = false, waveFailed = false, binFailed = false, directFailed = false;
+    bool waveFailed = false, binFailed = false, directFailed = false;
     uint32_t cloudEpoch = 0;
     uint32_t geometryKeys[256]{}, movingKeys[256]{}, lightKeys[256]{};
     UINT geometryChanges = 0, motionChanges = 0, lightChanges = 0, resets = 0;
     float cloudEye[3]{};
-    bool compactReady = false, compactFailed = false;
+    bool compactFailed = false;
     bool useCompact = false, useWave = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
@@ -50,7 +59,7 @@ struct RasterState
     struct SecondaryTotals
     {
         uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
-        uint64_t waveFrames, second, third, directFrames, lutFrames;
+        uint64_t waveFrames, second, third, directFrames, lutFrames, waterJobs;
     } secondary{};
     double elapsed[RasterTicks-1]{}, budgetSum = 0;
     std::array<double,ComputeTicks-1> computeMs{};
@@ -264,11 +273,13 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary.compactFrames += (sample.giMode & 32768u) != 0;
         r.secondary.directFrames += (sample.giMode & RasterDirectHistory) != 0;
         r.secondary.lutFrames += (sample.giMode & 2097152u) && ((sample.giMode & RasterResetSky) || !(sample.frame & 3u));
+        const auto* counts = counters + RasterCountsOffset/sizeof(UINT);
+        r.secondary.waterJobs += counts[2];
         if (sample.giMode & RasterWavefront)
         {
             ++r.secondary.waveFrames;
-            r.secondary.second += counters[16+2*(RasterTicks+ComputeTicks)];
-            r.secondary.third += counters[17+2*(RasterTicks+ComputeTicks)];
+            r.secondary.second += counts[0];
+            r.secondary.third += counts[1];
         }
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
@@ -279,11 +290,15 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (++r.measurements < 60) return;
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
-    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
+    const double first = r.elapsed[9]+r.elapsed[10];
+    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, water %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
         mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2]+r.elapsed[3]+r.elapsed[4]+r.elapsed[5]+r.elapsed[6],
-        r.elapsed[7],r.elapsed[8]+r.elapsed[9]+r.elapsed[10]+r.elapsed[11],r.elapsed[12]+r.elapsed[14],r.elapsed[13],total,r.pressure);
-    log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, accumulate %.3f, final/post %.3f",
-        r.elapsed[2],r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],r.elapsed[8],r.elapsed[9],r.elapsed[10],r.elapsed[11],r.elapsed[12],r.elapsed[14]);
+        r.elapsed[7],r.elapsed[8]+first+r.elapsed[11]+r.elapsed[12],r.elapsed[13],r.elapsed[14]+r.elapsed[16],r.elapsed[15],total,r.pressure);
+    log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, water %.3f, accumulate %.3f, final/post %.3f",
+        r.elapsed[2],r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],r.elapsed[8],first,r.elapsed[11],r.elapsed[12],r.elapsed[13],r.elapsed[14],r.elapsed[16]);
+    if (sample.cameraRays)
+        log("DX12 first segment ms: diffuse/unified %.3f, glossy %.3f, primary and secondary water jobs %.0f/frame",
+            r.elapsed[9],r.elapsed[10],double(r.secondary.waterJobs)/r.measurements);
     if (r.computeFrames)
     {
         for (auto& ms : r.computeMs) ms /= r.computeFrames;
@@ -319,7 +334,34 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     r.budgetSum = 0;
 }
 
-bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, bool rasterPrimary, LogFunction log)
+// The ordinary diffuse shaders also support FastDiffuse at runtime.
+// If the driver rejects a specialization, keep the compact dispatch path.
+bool PrepareRasterDiffuse(bool wave, LogFunction log)
+{
+    auto& r = raster;
+    auto& selected = wave ? r.diffuse[r.fastDiffuse].wave : r.diffuse[r.fastDiffuse].first;
+    if (selected) return true;
+    if (r.fastDiffuse && !r.fastDiffuseFailed)
+    {
+        try
+        {
+            return wave ? Pipeline(selected,log,"FastWaveDiffuse",DxrFastWaveDiffuseShader) :
+                          Pipeline(selected,log,"FastDiffuseRasterBounce",DxrFastDiffuseRasterBounceShader);
+        }
+        catch (const std::exception& ex)
+        {
+            r.fastDiffuseFailed = true;
+            log("DX12 fast diffuse specialization unavailable, using runtime selection: %s",ex.what());
+        }
+    }
+    auto& generic = wave ? r.diffuse[0].wave : r.diffuse[0].first;
+    const bool ready = wave ? Pipeline(generic,log,"WaveDiffuse",DxrWaveDiffuseShader) :
+                              Pipeline(generic,log,"DiffuseRasterBounce",DxrDiffuseRasterBounceShader);
+    if (ready && r.fastDiffuse) selected = generic;
+    return ready;
+}
+
+bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, bool rasterPrimary, bool hasWater, LogFunction log)
 {
     auto& r = raster;
     if (r.failed) return false;
@@ -329,6 +371,18 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
         if (mode >= 21u && (!Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
+        if (mode >= 21u && hasWater)
+        {
+            if (!Pipeline(r.shadeWater,log,"ShadeRasterWater",DxrShadeRasterWaterShader)) return false;
+            // Each pixel contributes at most one water job. Only independent
+            // cameras can hit water on secondary paths. A terminal hit reuses
+            // its wavefront slot, so never replace a buffer still in flight.
+            const uint64_t pixels = uint64_t(texWidth)*texHeight;
+            if (pixels > UINT_MAX/RasterSurfaceStride) throw std::runtime_error("oversized water queue");
+            if (!r.waterJobs) r.waterJobs = MakeBuffer(UINT(pixels*4));
+            if (!r.waterArgs) r.waterArgs = MakeBuffer(sizeof(D3D12_DISPATCH_ARGUMENTS));
+            if (cameraRays && !r.pathStates) r.pathStates = MakeBuffer(UINT(pixels*24));
+        }
         const auto options = scene.RasterDisabled();
         const bool compact = mode >= 21u && indirect && (options & Protocol::RasterExperiment::CompactedBounce) &&
             !(options & Protocol::RasterExperiment::ForceQueue);
@@ -472,14 +526,17 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 world cache unavailable, using direct evaluation: %s",ex.what());
             }
         }
+        // Retain both variants when the host changes the light transport mask.
+        r.fastDiffuse = cameraRays && (options & Protocol::RasterExperiment::FastDiffuse);
+        auto& diffuse = r.diffuse[r.fastDiffuse];
         // Wait for the selected shaders before compiling a fallback. An existing
         // unified pipeline can still render during a live switch to compact queues.
-        if (compact && !r.compactReady && !r.compactFailed)
+        if (compact && !diffuse.compactReady && !r.compactFailed)
         {
             try
             {
                 if (Pipeline(r.classifyBounce,log,"ClassifyRasterBounce",DxrClassifyRasterBounceShader) &&
-                    Pipeline(r.diffuseBounce,log,"DiffuseRasterBounce",DxrDiffuseRasterBounceShader) &&
+                    PrepareRasterDiffuse(false,log) &&
                     Pipeline(r.glossyBounce,log,"GlossyRasterBounce",DxrGlossyRasterBounceShader))
                 {
                     if (!r.endpoints)
@@ -489,7 +546,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                         r.endpoints = MakeBuffer(UINT(bytes));
                     }
                     for (auto& args : r.dispatchArgs) if (!args) args = MakeBuffer(24);
-                    r.compactReady = true;
+                    diffuse.compactReady = true;
                     log("DX12 compacted diffuse/glossy bounce ready");
                 }
             }
@@ -499,26 +556,25 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 compacted bounce unavailable, using unified pass: %s",ex.what());
             }
         }
-        if (compact && !r.compactReady && !r.compactFailed && !r.bounce) return false;
-        r.useCompact = compact && r.compactReady;
+        if (compact && !diffuse.compactReady && !r.compactFailed && !r.bounce) return false;
+        r.useCompact = compact && diffuse.compactReady;
         // PT can switch to multiple segments on any frame. Prepare that route
         // up front so the first frame never depends on last frame's pressure.
         const bool wave = r.useCompact && cameraRays && mode == 22u && !(options & Protocol::RasterDisable::BounceQueue);
-        if (wave && !r.waveReady && !r.waveFailed)
+        if (wave && !diffuse.waveReady && !r.waveFailed)
         {
             try
             {
-                if (Pipeline(r.waveDiffuse,log,"WaveDiffuse",DxrWaveDiffuseShader) &&
+                if (PrepareRasterDiffuse(true,log) &&
                     Pipeline(r.waveGlossy,log,"WaveGlossy",DxrWaveGlossyShader) &&
                     Pipeline(r.waveSecond,log,"WaveSecond",DxrWaveSecondShader) &&
                     Pipeline(r.waveThird,log,"WaveThird",DxrWaveThirdShader))
                 {
                     const uint64_t pixels = uint64_t(texWidth)*texHeight;
                     if (pixels > (1ull<<24) || pixels*28 > 384ull*1024*1024) throw std::runtime_error("path buffers above 384 MiB");
-                    auto paths = MakeBuffer(UINT(pixels*24));
-                    r.continuations = MakeBuffer(UINT(pixels*4));
-                    r.pathStates = std::move(paths);
-                    r.waveReady = true;
+                    if (!r.pathStates) r.pathStates = MakeBuffer(UINT(pixels*24));
+                    if (!r.continuations) r.continuations = MakeBuffer(UINT(pixels*4));
+                    diffuse.waveReady = true;
                     log("DX12 wavefront PT ready, %.1f MiB",double(pixels)*28/1048576);
                 }
             }
@@ -528,8 +584,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 wavefront unavailable, using unified PT: %s",ex.what());
             }
         }
-        if (wave && !r.waveReady && !r.waveFailed && !r.bounce) return false;
-        r.useWave = wave && r.waveReady;
+        if (wave && !diffuse.waveReady && !r.waveFailed && !r.bounce) return false;
+        r.useWave = wave && diffuse.waveReady;
         if (mode >= 21u && (!r.useCompact || (mode == 22u && !r.useWave)) &&
             !Pipeline(r.bounce,log,"TraceRasterBounce",DxrTraceRasterBounceShader)) return false;
 

@@ -22,6 +22,11 @@ RWStructuredBuffer<uint> rasterCounts : register(u37);
 RWStructuredBuffer<uint> firstArgs : register(u69);
 RWStructuredBuffer<uint> secondArgs : register(u70);
 RWStructuredBuffer<uint> thirdArgs : register(u71);
+RWStructuredBuffer<uint> waterJobs : register(u72);
+RWStructuredBuffer<uint> waterArgs : register(u73);
+static const uint WaterJobCount = 34u;
+static const uint PrimaryWaterJob = 1u << 30;
+static const uint SpecularWaterJob = 1u << 31;
 RWStructuredBuffer<uint4> worldBounce : register(u42);
 static const uint WorldSlots = 1048576u;
 RWTexture2D<float4> rasterHistoryA : register(u38);
@@ -213,6 +218,16 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         rasterCounts[23u] = 0u;
         rasterCounts[29u] = 0u;
         rasterCounts[33u] = 0u;
+    }
+    if (parity >= 21u && p.x == 0u && p.y == 0u)
+    {
+        rasterCounts[WaterJobCount] = 0u;
+        if (waterFlags)
+        {
+            waterArgs[0] = 0u;
+            waterArgs[1] = 1u;
+            waterArgs[2] = 1u;
+        }
     }
     if ((giMode & 524288u) && p.x == 0u && p.y == 0u)
     {
@@ -1448,8 +1463,45 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
     else rasterEndpoints[offset] = job;
 }
 
-// Keep both paths in one loop so the driver sees a single copy of the
-// inlined material and lighting code in primary and bounce shaders.
+// A primary water pixel has no bounce. A secondary water hit ends the
+// path, so the combined queue has at most one entry per render pixel.
+void QueueWater(uint job)
+{
+    uint lanes = WaveActiveCountBits(true);
+    uint offset = 0u;
+    if (WaveIsFirstLane())
+    {
+        InterlockedAdd(rasterCounts[WaterJobCount],lanes,offset);
+        uint2 size = DispatchSize(offset+lanes);
+        InterlockedMax(waterArgs[0],size.x);
+        InterlockedMax(waterArgs[1],size.y);
+    }
+    waterJobs[WaveReadLaneFirst(offset)+WavePrefixCountBits(true)] = job;
+}
+
+float BounceLimit()
+{
+    return max(6.0,RadiancePeak(skyHorizonColor)*2.5);
+}
+
+// A terminal hit can overwrite its own continuation slot. The history
+// carries the limited air/emission contribution and first hit distance.
+// Retain the scale to apply the radiance limit only after adding water.
+void QueueWaterEndpoint(uint2 p, bool specular, RayDesc ray, float3 weight, float3 sum)
+{
+    if (!all(isfinite(weight)) || !all(isfinite(sum)) || !any(weight > 0.0)) return;
+    uint index = p.y*renderSize.x+p.x;
+    PathState state;
+    state.origin = ray.Origin + ray.Direction*ray.TMax;
+    uint2 oct = uint2(round(saturate(PackOctNormal(ray.Direction)*0.5+0.5)*65535.0));
+    state.direction = oct.x | (oct.y<<16u);
+    float scale = max(1.0,RadiancePeak(sum)/BounceLimit());
+    state.weightCone = uint2(RasterHalf(min(weight.rg,65504.0)),RasterHalf(min(float2(weight.b,scale),65504.0)));
+    pathStates[index] = state;
+    QueueWater(index | (specular ? SpecularWaterJob : 0u));
+}
+
+// Share the material query and lighting code for both water paths.
 float3 WaterInterface(float3 pos, float3 incoming, float3 normal)
 {
     bool exiting = normal.z < 0.0;
@@ -1484,7 +1536,7 @@ float3 WaterInterface(float3 pos, float3 incoming, float3 normal)
     return reflectedLight;
 }
 
-bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, float spread, inout float width,
+bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, float spread, inout float width,
     bool reuse, uint2 p, float3 relative, float3 n, inout uint seed, inout float3 throughput,
     inout float3 sum, out HitInfo h, out float reach)
 {
@@ -1512,22 +1564,20 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, float spread, in
         [branch] if (found && !cached)
             found = EvaluateSurface(ray,!glossy || k>0u,endpoint,transform,h,width);
     }
+#ifdef DXR_FAST_DIFFUSE
+    // Only the compact diffuse first segment is specialized. Later segments
+    // can change lobes and always use the runtime material path.
+    const bool fastDiffuse = true;
+#else
     bool fastDiffuse = !glossy && ((giMode & 8192u) != 0u);
+#endif
     [branch] if (found && !cached)
         light = RasterEndpointLight(h,ray.Origin + h.t*ray.Direction,-ray.Direction,glossy,k+1u < steps,fastDiffuse);
-    if (!found && water)
+    if (!found)
     {
-        float3 pos = ray.Origin+ray.Direction*waterDistance;
-        float2 wake, ripple;
-        float3 wn = SurfaceWaveNormal(0.0,pos,wake,ripple);
-        float side = ray.Direction.z > 0.0 ? -1.0 : 1.0;
-        wn *= side;
-        if (dot(wn,ray.Direction) >= 0.0 || reflect(ray.Direction,wn).z*side <= 0.0)
-            wn = float3(0,0,side);
-        light = WaterInterface(pos,ray.Direction,wn);
+        light = 0.0;
+        if (!water && ray.Direction.z > 0.0) light = SkyRadiance(ray.Direction);
     }
-    else if (!found && ray.Direction.z > 0.0)
-        light = SkyRadiance(ray.Direction);
     reach = found ? h.t : ray.TMax;
     // Only one thread per 2x2 cell owns a reservoir. Reconnect static
     // diffuse paths before adding the current segment's glass and air.
@@ -1543,9 +1593,6 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, float spread, in
         float ext = exp(-min(reach, 96.0) * (0.0025 + wetness * 0.004));
         float3 airRgb = ambientColor * ambientScale * ((1.0 - ext) * 0.45);
         sum += throughput*(light*ext+airRgb);
-        if (!found || h.ticker) return false;
-        // Early worldBounce exit on 2+ bounce distant diffuse hits (already has temporal multi-bounce).
-        if (k >= 1u && h.t > 12.0) return false;
         throughput *= ext;
     }
     else
@@ -1559,9 +1606,15 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, float spread, in
         if (distanceHit >= 0.0)
             emitted = emission.rgb * ((h.roughness > 0.35 && distanceHit > 20.0) ? 1.0 : PaneTransmission(ray,distanceHit,8u | StorefrontMask));
         sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
-        if (!found || h.ticker) return false;
         throughput *= through*emission.a*air.a;
     }
+    if (!found)
+    {
+        if (water) QueueWaterEndpoint(p,specular,ray,throughput,sum);
+        return false;
+    }
+    // Distant diffuse endpoints already include temporal multi-bounce light.
+    if (h.ticker || (fastDiffuse && k >= 1u && h.t > 12.0)) return false;
     // Russian Roulette termination on 2+ bounce paths in multi-bounce PT (mode 22).
     if (k >= 1u && k + 1u < steps)
     {
@@ -1590,7 +1643,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         bool glossy;
         if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy)) break;
         float reach, spread = ConeSpread(h,glossy);
-        bool more = TraceSegment(ray,k,steps,glossy,spread,width,reuse,p,camera.Direction*firstHit.t,n,
+        bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & 32768u),spread,width,reuse,p,camera.Direction*firstHit.t,n,
             seed,throughput,sum,h,reach);
         if (!k) firstDistance = min(reach,65472.0);
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
@@ -1617,7 +1670,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,seed);
 #endif
     }
-    return LimitRadiance(max(0.0,sum),max(6.0,RadiancePeak(skyHorizonColor)*2.5));
+    return LimitRadiance(max(0.0,sum),BounceLimit());
 }
 
 // Reuse the two half-float moment channels left after luminance statistics
@@ -1932,14 +1985,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float4 farH = farHorizonTex[p];
         colour = (farH.a > 0.5 && all(isfinite(farH.rgb))) ? farH.rgb : PrimarySkyRadiance(ray.Direction, p);
     }
-    if (water)
-    {
-        float3 pos = ray.Origin+ray.Direction*hit.t;
-        float3 waterLight = WaterInterface(pos,ray.Direction,hit.worldNormal);
-        float foam = saturate((hit.roughness-0.045)/0.335);
-        colour = waterLight*(1.0-foam) +
-            hit.albedo*(ambientColor*ambientScale+sunColor*sunIntensity*saturate(sunDirection.z));
-    }
+    else if (parity >= 21u) QueueWater(index | PrimaryWaterJob);
     // Alpha is private to the lighting passes until the final composite.
     if ((giMode & 8388608u) && !traceBounce) nrdInPenumbra[p] = 65504.0;
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,(traceBounce || parity == 15u) ? 1.0 : 0.0);
@@ -1976,6 +2022,58 @@ void StoreSpecSignal(uint2 p, float4 value)
 {
     if (frame & 1u) rasterSpecHistoryB[p] = value;
     else rasterSpecHistoryA[p] = value;
+}
+
+// Resolve after all continuations and before temporal accumulation. Primary
+// water already has alpha zero, excluding it from bounce classification.
+[numthreads(64,1,1)]
+void ShadeRasterWater(uint3 tid : SV_DispatchThreadID)
+{
+    uint job = tid.x + tid.y*DispatchRow*64u;
+    if (job >= rasterCounts[WaterJobCount]) return;
+    uint record = waterJobs[job];
+    uint index = record & 0x3fffffffu;
+    uint2 p = uint2(index%renderSize.x,index/renderSize.x);
+    bool primary = (record & PrimaryWaterJob) != 0u;
+    bool specular = (record & SpecularWaterJob) != 0u;
+    float3 pos, incoming, normal, weight, base;
+    float distanceHit = 0.0;
+    if (primary)
+    {
+        HitInfo hit = RasterMaterial(rasterSurfaces[index]);
+        RayDesc camera = CameraSegment(p);
+        incoming = camera.Direction;
+        pos = camera.Origin+incoming*hit.t;
+        normal = hit.worldNormal;
+        weight = 1.0-saturate((hit.roughness-0.045)/0.335);
+        base = hit.albedo*(ambientColor*ambientScale+sunColor*sunIntensity*saturate(sunDirection.z));
+    }
+    else
+    {
+        PathState state = pathStates[index];
+        pos = state.origin;
+        incoming = UnpackOctUint(state.direction);
+        float2 wake, ripple;
+        float side = incoming.z > 0.0 ? -1.0 : 1.0;
+        normal = SurfaceWaveNormal(0.0,pos,wake,ripple)*side;
+        if (dot(normal,incoming) >= 0.0 || reflect(incoming,normal).z*side <= 0.0)
+            normal = float3(0,0,side);
+        float4 factors = float4(UnpackHalf2(state.weightCone.x),UnpackHalf2(state.weightCone.y));
+        float4 signal = specular ? CurrentSpecSignal(p) : CurrentSignal(p);
+        weight = factors.xyz;
+        base = signal.rgb*factors.w;
+        distanceHit = signal.w;
+    }
+    float3 colour = base+weight*WaterInterface(pos,incoming,normal);
+    if (!all(isfinite(colour))) colour = 0.0;
+    if (primary)
+        litComposite[p] = float4(clamp(colour,0.0,65504.0),0.0);
+    else
+    {
+        float4 result = float4(LimitRadiance(max(0.0,colour),BounceLimit()),distanceHit);
+        if (specular) StoreSpecSignal(p,result);
+        else StoreSignal(p,result);
+    }
 }
 
 float4 PreviousSpecSignal(uint2 p, RasterSurface s, bool samePixel = false, float2 endpointMotion = 0.0)
@@ -2326,10 +2424,10 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     HitInfo hit;
     float4 signal = specular ? CurrentSpecSignal(p) : CurrentSignal(p);
     float3 sum = signal.rgb;
-    bool more = TraceSegment(ray,k,steps,glossy,spread,width,false,p,
+    bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,false,p,
         0.0,0.0,seed,throughput,sum,hit,reach);
     if (!all(isfinite(sum))) return;
-    signal.rgb = LimitRadiance(max(0.0,sum),max(6.0,RadiancePeak(skyHorizonColor)*2.5));
+    signal.rgb = LimitRadiance(max(0.0,sum),BounceLimit());
     if (specular) StoreSpecSignal(p,signal);
     else StoreSignal(p,signal);
     if (k == 1u && more) QueueSegment(index,2u,steps,specular,hit,ray,throughput,width,seed);
