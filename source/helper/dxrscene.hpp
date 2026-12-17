@@ -3151,7 +3151,10 @@ namespace DxrScene
                     if (determinant < 0.0f)
                         desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
                 }
-                if (instance.Surface & Protocol::SurfaceFlags::LodTransition)
+                // A producer can reuse an opaque BLAS for a thin sheet. The
+                // mixed world query must see the sheet as a candidate, never
+                // commit it as the solid surface behind the refracted ray.
+                if ((desc.InstanceMask & 8u) || (instance.Surface & Protocol::SurfaceFlags::LodTransition))
                     desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 #ifdef FF_DXR_OMM
                 const auto omm=found->second.opacitySlot;
