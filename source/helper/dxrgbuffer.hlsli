@@ -127,13 +127,17 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
     if (abs(det) < 1e-10) return false;
     float3 offset = (ray.Origin-float3(m[0].w,m[1].w,m[2].w)) + t*ray.Direction;
     float3 local = (offset.x*cross(b,c)+offset.y*cross(c,a)+offset.z*cross(a,b))/det;
-    hit.t = t;
-    hit.dynamic = (packed.x & 0x20000u) != 0u;
-    hit.frontFace = (packed.x & 0x80000000u) != 0u;
-    // A cutout retrace above can resolve a different triangle. Only the
-    // unmodified visibility hit can reuse the original raster identity.
-    if (id < 32768u && packed.y < 131071u) face = ((packed.y+1u)<<15u) | id;
-    return ResolveMaterial(ray,false,hit,id,packed.y,bary,m,local);
+    SurfaceHit visible = (SurfaceHit)0;
+    visible.instanceId = id;
+    visible.primitiveId = packed.y;
+    visible.bary = bary;
+    visible.local = local;
+    visible.t = t;
+    visible.moving = (packed.x & 0x20000u) != 0u;
+    visible.front = (packed.x & 0x80000000u) != 0u;
+    if (giMode & 64u) PreferFacingSide(ray,m,visible);
+    face = RasterFace(visible);
+    return EvaluateSurface(ray,false,visible,m,hit);
 }
 
 void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurface s)

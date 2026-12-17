@@ -2146,6 +2146,44 @@ struct SurfaceHit
     bool front, moving;
 };
 
+// Some thin surfaces have two coincident triangles with different materials
+// and opposite winding. Hardware is free to return either one at equal depth.
+// Only revisit the depth of a static back face. A lone back face stays visible.
+void PreferFacingSide(RayDesc ray, float3x4 transform, inout SurfaceHit hit)
+{
+    uint address = hit.instanceId*MetaStride;
+    if (!(instanceMeta.Load(address+88u) & 1u)) return;
+    uint tri = instanceMeta.Load(address)+hit.primitiveId;
+    float3 localNormal = UnpackOctUint(surfaceNormals.Load(tri*4u));
+    if (dot(TransformSurfaceNormal(transform,localNormal),ray.Direction) <= 0.0) return;
+
+    float tolerance = max(0.0001,hit.t*3e-6);
+    ray.TMin = max(ray.TMin,hit.t-tolerance);
+    ray.TMax = min(ray.TMax,hit.t+tolerance);
+    float3 weights = float3(1.0-hit.bary.x-hit.bary.y,hit.bary);
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pair;
+    pair.TraceRayInline(scene,RAY_FLAG_NONE,CameraMask,ray);
+    while (pair.Proceed())
+    {
+        if (pair.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint other = pair.CandidateInstanceID()*MetaStride;
+        if (!(instanceMeta.Load(other+88u) & 1u)) continue;
+        uint face = instanceMeta.Load(other)+pair.CandidatePrimitiveIndex();
+        if (face == tri || dot(localNormal,UnpackOctUint(surfaceNormals.Load(face*4u))) > -0.99999) continue;
+        float3x4 m = pair.CandidateObjectToWorld3x4();
+        if (any(m[0] != transform[0]) || any(m[1] != transform[1]) || any(m[2] != transform[2])) continue;
+        // The same corners in reverse cyclic order must interpolate the same point.
+        float2 b = pair.CandidateTriangleBarycentrics();
+        if (!all(abs(b-weights.zy)<0.002) && !all(abs(b-weights.xz)<0.002) && !all(abs(b-weights.yx)<0.002)) continue;
+        if (!KeepLod(instanceMeta.Load(other+96u),ray.Direction)) continue;
+        hit.instanceId = pair.CandidateInstanceID();
+        hit.primitiveId = pair.CandidatePrimitiveIndex();
+        hit.bary = b;
+        hit.front = pair.CandidateTriangleFrontFace();
+        return;
+    }
+}
+
 bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     out SurfaceHit surfaceHit, out float3x4 transform, uint solidMask = WorldMask)
 {
@@ -2249,6 +2287,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     surfaceHit.bary = query.CommittedTriangleBarycentrics();
     surfaceHit.local = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
     transform = query.CommittedObjectToWorld3x4();
+    if (solidMask == CameraMask && (giMode & 64u)) PreferFacingSide(ray,transform,surfaceHit);
     return true;
 }
 
@@ -2932,15 +2971,18 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
 #endif
 }
 
-// A fill inside a moving shell must not illuminate surfaces through its
-// floor. Test against the current pose, leaving a small gap at the emitter.
+// Moving shells need clearance from the deformed body. Static fixtures
+// must see blockers only millimetres away from the receiver.
 bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass)
 {
     if (!(giMode & 64u) || !(light.flags & LightFlagOccludeFill)) return false;
-    float3 origin = pos+n*0.012;
+    bool moving = (light.flags & LightFlagVehicle) != 0u;
+    float bias = moving ? 0.012 : OriginBias(pos,0.0);
+    float3 origin = pos+n*bias;
     float3 delta = light.position-origin;
     float d = length(delta);
-    return SecondaryShadow(origin,delta/max(d,1e-4),max(0.0,d-0.09),1u,probePass);
+    float gap = moving ? 0.09 : min(0.09,0.12*d);
+    return SecondaryShadow(origin,delta/max(d,1e-4),d-gap,1u,probePass,moving ? 0.04 : bias*0.5);
 }
 
 struct LightIterator

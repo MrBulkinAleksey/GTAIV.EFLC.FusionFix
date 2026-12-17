@@ -4171,7 +4171,14 @@ namespace
             entry.InnerCos = std::clamp(light->mInnerConeAngle, entry.OuterCos, 1.0f);
         }
         if (light->mFlags & rage::LF_FILLER)
+        {
             entry.Flags |= Protocol::LightFlags::Fill;
+            // Room fixtures often supply all the direct light on nearby walls.
+            // Keep their diffuse lobe while allowing geometry to cast shadows.
+            constexpr auto roomMask = rage::LF_INTERIOR | rage::LF_EXTERIOR | rage::LF_VEHICLE | rage::LF_TRAFFIC;
+            if ((light->mFlags & roomMask) == rage::LF_INTERIOR)
+                entry.Flags |= Protocol::LightFlags::OccludeFill;
+        }
         else if ((light->mFlags & rage::LF_SHAFT) && std::isfinite(light->mVolumeScale) &&
             std::isfinite(light->mVolumeIntensity))
             entry.Flags |= Protocol::LightFlags::Volume(light->mVolumeScale,light->mVolumeIntensity);
