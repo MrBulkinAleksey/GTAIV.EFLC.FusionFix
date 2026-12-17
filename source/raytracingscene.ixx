@@ -113,6 +113,7 @@ namespace
         uint32_t albedoRgb8 = 0x00787878u;
         uint32_t pbr = 0;
         uintptr_t normalTexture = 0, specTexture = 0;
+        uintptr_t plateLetters = 0;
         uintptr_t paintShader = 0; // identity only, matched against the current vehicle effect
         uint32_t paintParameter = 0;
         float paintCoverage = 1.f;
@@ -1449,6 +1450,18 @@ namespace
             const auto hash = hashes ? Read<uint32_t>(hashes + size_t(i) * 4) : 0u;
             switch (hash)
             {
+            // The extended plate has two sets of maps. Never use the
+            // glyph atlas itself as the plate's background or normal.
+            case 0xdfc38e69u:
+                mesh.grcTexture = resolved;
+                mesh.diffuseParameter = params + i * sizeof(uintptr_t);
+                continue;
+            case 0xf09feb7fu:
+                if (EffectNamed(shader,"gta_vehicle_licenseplate_ext",true)) mesh.plateLetters = resolved;
+                continue;
+            case 0x8c5addc7u: mesh.normalTexture = resolved; continue;
+            case 0x7ff4975cu: mesh.specTexture = resolved; continue;
+            case 0x6c0cc8a8u: continue; // glyph normal
             case 0x7e9a27feu: mesh.dirtTexture = resolved; continue; // DirtSampler
             case 0x05645204u: mesh.liveryTexture = resolved; continue; // TextureSampler2
             case 0xf6543dd6u: mesh.damageTexture = resolved; continue; // damageTextureSampler
@@ -2043,7 +2056,9 @@ namespace
             float* scalar = nullptr;
             switch (Read<uint32_t>(hashes + j*4))
             {
+            case 0x7ff4975cu: // extended plate specular
             case 0x608799c6u: f.specSampler = true; continue; // SpecSampler
+            case 0x8c5addc7u: // extended plate normal
             case 0x46b7c64fu: f.bumpSampler = true; continue; // BumpSampler
             case 0xff11711du: // specMapIntMask
                 f.hasMask = Copy(f.mask,Read<uintptr_t>(params + j*4),sizeof(f.mask)) &&
@@ -2074,7 +2089,7 @@ namespace
             "gta_decal_normal_only", "gta_glass", "gta_glass_normal_spec_reflect", "gta_trees_extended",
             "gta_ped", "gta_ped_reflect", "gta_hair_sorted_alpha", "gta_hair_sorted_alpha_exp",
             "gta_vehicle_badges", "gta_vehicle_basic", "gta_vehicle_disc", "gta_vehicle_generic",
-            "gta_vehicle_interior", "gta_vehicle_mesh", "gta_vehicle_shuts", "gta_vehicle_tire"
+            "gta_vehicle_interior", "gta_vehicle_licenseplate_ext", "gta_vehicle_mesh", "gta_vehicle_shuts", "gta_vehicle_tire"
         };
         return std::ranges::any_of(names,[&](const char* name){ return !_stricmp(name,effect); });
     }
@@ -2145,7 +2160,7 @@ namespace
         if (EffectNamed(shader,"gta_terrain",false))
             mesh.surface |= S::Livery;
         mesh.emitterCover = EffectNamed(shader,"gta_vehicle_lights",true);
-        if (mesh.surface & S::Interior || EffectNamed(shader,"gta_vehicle_badges",true) ||
+        if (mesh.surface & S::Interior || mesh.plateLetters || EffectNamed(shader,"gta_vehicle_badges",true) ||
             EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
             mesh.emitterCover || EffectNamed(shader,"gta_vehicle_nosplash",true) ||
             EffectNamed(shader,"gta_vehicle_vehglass",true))
@@ -2264,11 +2279,13 @@ namespace
         if (source.captureNormals) mesh->normals.resize(source.vertexCount);
         if (source.uvType)
             mesh->uvs.resize(source.vertexCount);
+        const bool texturedTrim = source.uvType && !source.emissive && !source.decal &&
+            (EffectNamed(source.shader,"gta_vehicle_mesh",true) || EffectNamed(source.shader,"gta_vehicle_licenseplate_ext",true));
         const bool secondUV = source.uv1Type && source.uvType && !source.emissive && !source.decal &&
             (EffectNamed(source.shader,"gta_vehicle_paint1",true) || EffectNamed(source.shader,"gta_vehicle_paint2",true) ||
-             EffectNamed(source.shader,"gta_vehicle_paint3",true) || EffectNamed(source.shader,"gta_vehicle_mesh",true));
+             EffectNamed(source.shader,"gta_vehicle_paint3",true) || texturedTrim);
         mesh->vertexTint = source.hasColor && !source.emissive && !source.decal &&
-            (EffectNamed(source.shader,"gta_vehicle_mesh",true) || EffectNamed(source.shader,"gta_vehicle_badges",true));
+            (texturedTrim || EffectNamed(source.shader,"gta_vehicle_badges",true));
         if (secondUV) mesh->surface |= Protocol::SurfaceFlags::SecondUV;
         if (source.damageWeights) mesh->surface |= Protocol::SurfaceFlags::DamageWeights;
         // The glass VS passes vertex RGB but replaces the channel index in A with one.
@@ -6605,6 +6622,42 @@ namespace
     std::array<bool,4096> damageTriangleBuckets{};
     std::vector<DamageDraw> damageDraws;
 
+    struct PlateMaterial
+    {
+        uint32_t triangles;
+        uint16_t model;
+        uintptr_t base, letters;
+        bool operator==(const PlateMaterial&) const = default;
+    };
+    std::vector<PlateMaterial> plateMaterials;
+    std::array<bool,256> plateBuckets{};
+
+    // The plate and grille can use the same VS and PS numbers. Match
+    // both active samplers before replaying the native per-car character
+    // constants and layout into the independent camera's albedo layer.
+    bool IsPlateDraw(IDirect3DDevice9* real, UINT primitives)
+    {
+        if (!plateBuckets[primitives & 255u]) return false;
+        uint16_t model = 0;
+        const float* place = nullptr;
+        if (!EntityClass::CurrentModel(model,place)) return false;
+        const auto candidate = [&](const PlateMaterial& p) {
+            return p.model == model && p.triangles == primitives;
+        };
+        if (!std::ranges::any_of(plateMaterials,candidate)) return false;
+        const auto sampler = [&](DWORD slot) -> uintptr_t {
+            IDirect3DBaseTexture9* texture = nullptr;
+            if (FAILED(real->GetTexture(slot,&texture)) || !texture) return 0;
+            const auto key = reinterpret_cast<uintptr_t>(texture);
+            texture->Release();
+            return key;
+        };
+        const auto base = sampler(0), letters = sampler(5);
+        return base && letters && std::ranges::any_of(plateMaterials,[&](const PlateMaterial& p) {
+            return candidate(p) && p.base == base && p.letters == letters;
+        });
+    }
+
     void CaptureDamage(IDirect3DDevice9* real, uint32_t frame, UINT primitives)
     {
         if (!real || !damageTriangleBuckets[primitives & 4095u] || damageDraws.size() >= 256) return;
@@ -6870,6 +6923,11 @@ namespace
             if (!real) return;
             if (!damageOwners.empty()) CaptureDamage(real,frame,primitives);
             if (!RenderSkip::pCameraTarget || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions)) return;
+            if (IsPlateDraw(real,primitives))
+            {
+                RenderSkip::decalTarget = RenderSkip::pCameraTarget(real,false);
+                return;
+            }
             DWORD blend=0, src=0, dst=0;
             if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend ||
                 FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
@@ -7465,6 +7523,8 @@ namespace
             link.ResetTransfers();
             spriteDraws.clear();
             damageOwners.clear();
+            plateMaterials.clear();
+            plateBuckets.fill(false);
             damageDraws.clear();
             lampDraws.clear();
             lampOwners.clear();
@@ -7617,6 +7677,8 @@ namespace
         lampOwners.clear();
         damageOwners.clear();
         damageTriangleBuckets.fill(false);
+        plateMaterials.clear();
+        plateBuckets.fill(false);
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
@@ -7865,6 +7927,16 @@ namespace
                 }
                 if ((out.Flags & Protocol::InstanceFlags::Vehicle) && !mesh.emissive && diffuseSlot)
                 {
+                    if (mesh.plateLetters && mesh.grcTexture)
+                    {
+                        const PlateMaterial plate{uint32_t(mesh.indices.size()/3),instance.modelIndex,
+                            Read<uintptr_t>(mesh.grcTexture+0x18),Read<uintptr_t>(mesh.plateLetters+0x18)};
+                        if (plate.base && plate.letters && std::ranges::find(plateMaterials,plate) == plateMaterials.end())
+                        {
+                            plateMaterials.push_back(plate);
+                            plateBuckets[plate.triangles & 255u] = true;
+                        }
+                    }
                     if ((mesh.surface & Protocol::SurfaceFlags::Livery) && mesh.liveryTexture)
                         out.Layers = PublishTexture(mesh.liveryTexture,instance.detailedTexture,serial,now,decodeBudget,texBytes,false,instance.closeTexture) << 16;
                     if ((out.Flags >> 24) && mesh.dirtTexture && !(mesh.surface & Protocol::SurfaceFlags::Interior))
