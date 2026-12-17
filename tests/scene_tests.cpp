@@ -42,6 +42,33 @@ TEST(scene_instance_visibility_and_colour_options_are_independent)
     CHECK(item.AlbedoRgb8 == 0x007fa5bcu);
 }
 
+TEST(scene_masked_finish_keeps_atlas_weights_across_lod_transitions)
+{
+    RS::Instance item{};
+    item.AlbedoRgb8 = 0x123456u;
+    item.Surface = RS::SurfaceFlags::WeightedSpecular | RS::SurfaceFlags::GlossInAlpha;
+    item.Tint = 0x3800ff00u;
+    CHECK(!item.SetMaskedFinish(0.5f,0.85f,0.5f,0.32f));
+    item.MaterialSlots = (23u << 16) | 7u;
+    CHECK(!item.SetMaskedFinish(0.5f,0.501f,0.5f,0.32f));
+    CHECK(!item.MaskedFinish() && !item.Reserved);
+    CHECK(item.SetMaskedFinish(0.5f,0.85f,0.5f,0.32f));
+    CHECK(item.MaskedFinish() && item.Reserved == 0x5280d980u);
+    CHECK(item.Tint == 0x3800ff00u && (item.AlbedoRgb8 & 0xffffffu) == 0x123456u);
+    item.Surface = RS::SurfaceFlags::LodTransition | 0x42800000u;
+    CHECK(item.MaskedFinish());
+    item.Surface |= RS::SurfaceFlags::Pbr;
+    CHECK(!item.MaskedFinish());
+    item.Surface = RS::SurfaceFlags::WeightedSpecular | RS::SurfaceFlags::Tint;
+    CHECK(!item.MaskedFinish());
+    item.Surface = RS::SurfaceFlags::WeightedSpecular;
+    item.Flags = RS::InstanceFlags::Clearcoat;
+    CHECK(!item.MaskedFinish());
+    item.Flags = 0;
+    item.Reserved = 0xffffffffu;
+    CHECK(!item.MaskedFinish());
+}
+
 TEST(closed_medium_requires_a_dedicated_boundary_and_preserves_visibility)
 {
     RS::Instance item{};

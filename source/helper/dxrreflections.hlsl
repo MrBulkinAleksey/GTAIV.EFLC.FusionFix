@@ -1615,6 +1615,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     info.worldNormal = ShadingNormal(baseNormal,primitiveId,bary,objectToWorld,ray.Direction,
         geometricNormal,normalOffset ? 0.0 : -1.0);
     float normalVariance = 0.0;
+    float polished = 0.0;
     float2 roughMetal = 1.0;
     const bool flakeFinish = (surface.x & (65536u|1024u)) == 65536u && !pbrMaps;
     const uint normalLayout = ((surface.x & 1024u) || pbrMaps) ? 0u : (surface.x >> 20u) & 7u;
@@ -1740,7 +1741,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             }
             uint component = (surface.x>>17u)&3u;
             float reflectance = glossInAlpha ? (component==3u ? spec.b : component==2u ? spec.g : spec.r) : spec.r;
-            if ((surface.x & (16777216u | 1024u | 64u)) == 16777216u)
+            // The instance tag retains the authored channel weights even
+            // when transition coverage occupies the surface flags.
+            bool maskedFinish = (stamp.w & 16u) != 0u;
+            if (maskedFinish || (surface.x & (16777216u | 1024u | 64u)) == 16777216u)
             {
                 float4 weights = UnpackRgba8(surface.z);
                 reflectance = saturate(dot(spec,weights.rgb));
@@ -1751,6 +1755,13 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
                 info.roughness = flakeFinish ? pow(2.0/(2.0+190.0*mapValue.a),0.25) :
                     lerp(0.75, 0.18, glossInAlpha ? mapValue.a : spec.g);
             info.specular = lerp(0.015, 0.15, reflectance);
+            if (maskedFinish)
+            {
+                float4 finish = UnpackRgba8(meta.w);
+                polished = smoothstep(finish.x,finish.y,reflectance)*saturate(mapValue.a);
+                info.specular = lerp(info.specular,reflectance*finish.z,polished);
+                info.roughness *= lerp(1.0,finish.w,polished);
+            }
         }
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {
@@ -1897,7 +1908,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     // materials, where meta.w holds a multiplier instead of the mesh hash.
     info.meshKey = meta.x;
     info.triangleKey = triIndex;
-    info.family = (stamp.w & 0x00fffffeu) | ((surface.x & 16u) ? 1u : 0u);
+    info.family = (stamp.w & 0x00ffffeeu) | ((surface.x & 16u) ? 1u : 0u);
     info.foliage = (stamp.w & (1024u | 65536u)) != 0u;
     if (info.foliage)
     {
@@ -1953,7 +1964,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.specular = max(info.specular, 0.24);
         info.roughness = clamp(info.roughness, 0.19, 0.56);
     }
-    if (stamp.w & (524288u | 1048576u)) info.roughness = max(info.roughness, 0.67);
+    // Keep the porous substrate rough outside the polished mask.
+    if (stamp.w & (524288u | 1048576u)) info.roughness = max(info.roughness, 0.67*(1.0-polished));
     if (stamp.w & 2097152u) info.specular = clamp(info.specular,0.035,0.06);
     if (stamp.w & 8388608u)
     {
@@ -2064,7 +2076,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         const float3 delta = previous - world;
         if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
     }
-    info.slot = ((surface.x & 16384u) || (stamp.w & 1u)) ? Hash(meta.x ^ meta.w) : meta.w;
+    info.slot = ((surface.x & 16384u) || (stamp.w & 17u)) ? Hash(meta.x ^ meta.w) : meta.w;
     info.dynamic = info.dynamic || info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
 }

@@ -267,11 +267,11 @@ namespace RenderScene
         uint64_t Id;
         float Transform[3][4];
         uint32_t Flags;
-        uint32_t AlbedoRgb8; // low 24 bits BBGGRR tint, 0 = default neutral. Upper bits hold visibility settings.
+        uint32_t AlbedoRgb8; // low 24 bits BBGGRR tint, 0 = default neutral. Upper bits hold per-instance options.
         uint32_t MaterialSlots; // normal/specular slots, or emission band and flags (low) and draw index (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
-        uint32_t Reserved; // emissive multiplier as float bits, packed PBR, coating or optical properties
+        uint32_t Reserved; // emissive multiplier as float bits, packed PBR, coating, masked finish or optical properties
         uint32_t Contact; // WaterContact kind and optional footprint, one source per Owner
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
@@ -322,6 +322,36 @@ namespace RenderScene
             AlbedoRgb8 = enabled ? (AlbedoRgb8 | bit) : (AlbedoRgb8 & ~bit);
         }
         constexpr bool CameraAlbedo() const { return (AlbedoRgb8 & (1u << 28)) != 0; }
+
+        // Optional polished regions of an opaque, mixed material. Tint
+        // selects the reflectance channel(s) and carries the gloss power.
+        // Reserved holds the mask interval, peak F0 and roughness scale.
+        constexpr bool CanMaskFinish() const
+        {
+            constexpr auto incompatible = InstanceFlags::Emissive | InstanceFlags::EmissiveOnly |
+                InstanceFlags::ThinGlass | InstanceFlags::ThinTransmissive | InstanceFlags::Clearcoat |
+                InstanceFlags::Layer | InstanceFlags::WindowPane;
+            return (MaterialSlots >> 16) && (Tint & 0x00ffffffu) && (Tint >> 24) &&
+                (Surface & (SurfaceFlags::WeightedSpecular | SurfaceFlags::LodTransition)) &&
+                !(Flags & incompatible) && !PlanarReflector() &&
+                !(Surface & (SurfaceFlags::Tint | SurfaceFlags::Pbr | SurfaceFlags::PbrMaps));
+        }
+        constexpr bool MaskedFinish() const
+        {
+            return (AlbedoRgb8 & (1u << 29)) && CanMaskFinish() &&
+                (Reserved & 255u) < ((Reserved >> 8) & 255u) &&
+                ((Reserved >> 16) & 255u) && (Reserved >> 24);
+        }
+        constexpr bool SetMaskedFinish(float low, float high, float peakF0, float roughnessScale)
+        {
+            if (!CanMaskFinish() || !(low >= 0.f && high <= 1.f && low < high &&
+                peakF0 > 0.f && peakF0 <= 1.f && roughnessScale > 0.f && roughnessScale <= 1.f)) return false;
+            const auto code = [](float x) { return uint32_t(x*255.f+0.5f); };
+            if (code(low) >= code(high) || !code(peakF0) || !code(roughnessScale)) return false;
+            Reserved = code(low) | (code(high)<<8) | (code(peakF0)<<16) | (code(roughnessScale)<<24);
+            AlbedoRgb8 |= 1u << 29;
+            return true;
+        }
     };
 
     // Texture-driven finishes retain both material maps. Zero keeps the

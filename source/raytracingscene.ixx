@@ -132,6 +132,7 @@ namespace
         bool cutout = false;
         bool decal = false;
         bool emitterCover = false;
+        bool maskedFinish = false;
         bool reflector = false;
         bool printedSheet = false;
         bool vertexTint = false;
@@ -2126,6 +2127,8 @@ namespace
         if (channel) mesh.surface |= S::GlossInAlpha | (channel << S::ReflectanceShift);
         if ((mesh.surface & S::Tint) || f.power < 0.f || f.power > 2048.f || f.gain < 0.f || f.gain > 1.f) return;
         mesh.surface |= S::WeightedSpecular | S::GlossInAlpha;
+        mesh.maskedFinish = EffectNamed(shader,"gta_spec",true) || EffectNamed(shader,"gta_normal_spec",true) ||
+            EffectNamed(shader,"gta_normal_spec_reflect",true) || EffectNamed(shader,"gta_normal_spec_cubemap_reflect",true);
         mesh.tint = uint32_t(std::sqrt(f.power / 2048.f)*255.f + 0.5f) << 24;
         for (unsigned i=0; i<3; ++i)
             mesh.tint |= uint32_t(f.mask[i]*f.gain*255.f + 0.5f) << (8*i);
@@ -8097,6 +8100,13 @@ namespace
                     }
                 }
                 out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : mesh.pbr;
+                // The deferred facade shaders write half the weighted
+                // intensity to G-buffer 2 R. Keep dull areas unchanged.
+                if (mesh.maskedFinish && (out.Flags & Protocol::InstanceFlags::Building) &&
+                    !mesh.decal && !mesh.reflector && !family &&
+                    !(out.Flags & (Protocol::InstanceFlags::Metal | Protocol::InstanceFlags::Fabric |
+                        Protocol::InstanceFlags::Road | Protocol::InstanceFlags::Plastic)))
+                    out.SetMaskedFinish(0.50f,0.85f,0.50f,0.32f);
                 if (mesh.reflector) out.Reserved = instance.reflectorOptics;
                 if (out.Flags & Protocol::InstanceFlags::CarPaint)
                     Protocol::SetCoating(out,paintFinish,mesh.paintCoverage);

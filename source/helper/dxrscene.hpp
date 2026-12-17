@@ -3396,11 +3396,13 @@ namespace DxrScene
                     meta.blockerInfo |= (meta.uvOffset + bottom.blockerOffset) << 1;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
-                // Bit zero of the extra flags is free. Tag a coating explicitly
-                // so a legacy mesh hash can never decode as material parameters.
+                // Tag packed finishes explicitly so a legacy mesh hash
+                // can never decode as material parameters.
                 const bool coating = Protocol::CanSetCoating(instance) && (instance.Reserved & 63u);
                 if (coating) meta.extraFlags |= 1u;
-                meta.meshSlot = (coating || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (8u | TopPlan::MediumMask | TopPlan::ReflectorMask))) ?
+                const bool maskedFinish = instance.MaskedFinish();
+                if (maskedFinish) meta.extraFlags |= 16u;
+                meta.meshSlot = (coating || maskedFinish || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (8u | TopPlan::MediumMask | TopPlan::ReflectorMask))) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
                 if ((instance.Owner || motion) && i < shared->DynamicCount && consecutive)
                 {
