@@ -2192,9 +2192,9 @@ namespace DxrReflections
 
         static void ProjectReflectors(const DxrScene::Scene& scene, const Protocol::FrameData& frame, ReflectorTiles& tiles)
         {
-            for (const auto& inst : scene.MovingInstances())
+            for (const auto& group : scene.Reflectors())
+            for (const auto& inst : group)
             {
-                if (!inst.PlanarReflector() || !inst.CameraVisible()) continue;
                 float facing = 0.f;
                 for (int k=0; k<3; ++k)
                     facing += (frame.EyePosition[k]-inst.Transform[k][3])*inst.Transform[k][2];

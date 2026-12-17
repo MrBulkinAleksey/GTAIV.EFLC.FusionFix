@@ -470,10 +470,9 @@ namespace DxrScene
         const std::vector<EmitterTriangle>& EmitterTriangles() const { return emitters; }
         uint64_t EmitterRevision() const { return emitterRevision; }
         const Protocol::EmissiveDraw* Emission() const { return shared->Emission; }
-        bool HasMedia() const
-        {
-            return std::any_of(subsetBlocks.begin(),subsetBlocks.end(),[](const auto& b){ return b.media != 0; });
-        }
+        struct Reflector { float Transform[3][4]; };
+        const auto& Reflectors() const { return reflectors; }
+        bool HasMedia() const { return media[0] || media[1]; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
@@ -722,10 +721,9 @@ namespace DxrScene
         // per GPU group while the main list is being updated.
         struct SubsetBlock
         {
-            int panes = 0, emitters = 0, shadows = 0, world = 0, media = 0;
+            int panes = 0, emitters = 0, shadows = 0, world = 0;
             void Adjust(UINT mask, int delta)
             {
-                if (mask & TopPlan::MediumMask) media += delta;
                 if (mask & 4u) emitters += delta;
                 else if (mask & 10u) panes += delta;
                 if (mask & 1u) shadows += delta;
@@ -1218,6 +1216,9 @@ namespace DxrScene
         bool pressure = false;
         using TransformKey = std::pair<uint64_t, uint32_t>;
         std::vector<Protocol::Instance> lastTransforms;
+        // Keep static optical placements across pose-only updates.
+        std::array<std::vector<Reflector>,2> reflectors;
+        std::array<bool,2> media{};
         InstanceIndex transformIndex, meshIndex, orderIndex;
         // Publication order follows distance and budget. Keep a separate
         // physical order for TLAS descriptors and the metadata they index.
@@ -2729,6 +2730,8 @@ namespace DxrScene
             buildTick = refits = 0;
             pressure = false;
             lastTransforms.clear();
+            for (auto& group : reflectors) group.clear();
+            media.fill(false);
             emissionControls.Begin(false);
             footprints.clear();
             gridCached = false;
@@ -3113,8 +3116,12 @@ namespace DxrScene
             uint32_t placed = 0;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
+            reflectors[1].clear();
+            media[1] = false;
             if (!reuseStatic)
             {
+                reflectors[0].clear();
+                media[0] = false;
                 staticStorefronts = staticEmissives = 0;
                 staticDiffuse.reset();
                 footprints.clear();
@@ -3167,8 +3174,20 @@ namespace DxrScene
                 }
                 desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
                     (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
-                if (instance.PlanarReflector()) desc.InstanceMask = instance.CameraVisible() ? TopPlan::ReflectorMask : 0u;
-                else if (Protocol::ClosedMedium(instance)) desc.InstanceMask = instance.CameraVisible() ? TopPlan::MediumMask : 0u;
+                if (instance.PlanarReflector())
+                {
+                    desc.InstanceMask = instance.CameraVisible() ? TopPlan::ReflectorMask : 0u;
+                    if (desc.InstanceMask)
+                    {
+                        auto& pane = reflectors[i < dynamic].emplace_back();
+                        std::memcpy(pane.Transform,desc.Transform,sizeof(pane.Transform));
+                    }
+                }
+                else if (Protocol::ClosedMedium(instance))
+                {
+                    desc.InstanceMask = instance.CameraVisible() ? TopPlan::MediumMask : 0u;
+                    if (desc.InstanceMask) media[i < dynamic] = true;
+                }
                 else if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
                 storefronts += storefront;
                 if (storefront)
