@@ -1,6 +1,7 @@
 #include "check.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/transmissionstudy.hpp"
+#include "helper/dxrspritegroups.hpp"
 #include "helper/effectorder.hpp"
 #include <cmath>
 #include <memory>
@@ -108,7 +109,7 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
     }
     std::rewind(file.get());
     RS::Archive::Reader reader(file.get());
-    CHECK(reader.Count() == 3);
+    CHECK(reader.Count() == 5);
     auto packet = std::make_unique<RS::Packet>();
     for (uint32_t i=0; i<reader.Count(); ++i)
     {
@@ -172,11 +173,26 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
         for (unsigned j=4; j<9; ++j)
             CHECK(RS::EmissionControl::Row(items[j]) == 1);
         const auto& fx = packet->Frame.Fx;
-        CHECK(fx.Particles == (i == 1 ? 6u : 4u) && !fx.Distant);
+        const bool dense = i >= 3;
+        CHECK(fx.Particles == (dense ? 64u : i == 1 ? 6u : 4u) && !fx.Distant);
+        CHECK(DxrReflections::SpriteGroups::Enabled(fx) == (i == 4));
         for (unsigned side=0; side<2; ++side)
         {
-            const auto& nearGlow = fx.Particle[2*side+(i == 2 ? 1 : 0)];
-            const auto& farGlow = fx.Particle[2*side+(i == 2 ? 0 : 1)];
+            const unsigned copies = dense ? 31u : 1u;
+            const unsigned base = (copies+1)*side;
+            const unsigned rear = base+(i < 2 ? 1 : 0);
+            const auto& nearGlow = fx.Particle[base+(i < 2 ? 0 : copies)];
+            const auto& farGlow = fx.Particle[rear];
+            float energy = 0;
+            for (unsigned j=0; j<copies; ++j)
+            {
+                const auto& glow = fx.Particle[rear+j];
+                CHECK(glow.Radius == farGlow.Radius);
+                for (unsigned k=0; k<3; ++k)
+                    CHECK(glow.Position[k] == farGlow.Position[k] && glow.Color[k] == 4.f);
+                energy += glow.Opacity*glow.Color[0];
+            }
+            CHECK(std::abs(energy-4.f) < 1e-5f && nearGlow.Opacity == 0.5f);
             const float nearDepth = eye-nearGlow.Position[1], farDepth = eye-farGlow.Position[1];
             CHECK(nearDepth < farDepth);
             CHECK(nearGlow.Position[1] > items[2+side].Transform[1][3]);

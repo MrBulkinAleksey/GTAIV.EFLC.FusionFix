@@ -32,21 +32,25 @@ Start-Process -FilePath $helper -ArgumentList "--scene-info effects.ffscene effe
 Start-Process -FilePath $helper -ArgumentList "--scene-replay effects.ffscene effects.bmp 21 17 4" -Wait
 ```
 
-**Transmission** shows three white panels behind the camera reflected in a clear pane. Each outer panel has a smaller white inset at half opacity. On the left a blue filter separates the inset and the panel. On the right the filter sits beyond both sources. Compare views 21 and 22 with **History** set to 2. Only frame 1 uploads the four meshes, three textures and nine static instances.
+**Transmission** uses five frames to show three white panels behind the camera reflected in a clear pane. Each outer panel has a smaller white inset at half opacity. On the left a blue filter separates the inset and the panel. On the right the filter sits beyond both sources. Compare views 21 and 22 with **History** set to 2. Only frame 1 uploads the four meshes, three textures and nine static instances.
 
 | Frame | Left | Centre | Right |
 | --- | --- | --- | --- |
-| 1 and 3 | Blue panel with a lighter blue inset | White | Uniform white |
+| 1, 3, 4 and 5 | Blue panel with a lighter blue inset | White | Uniform white |
 | 2 | Blue panel with a darker blue inset | Dark with an orange dot | White with a grey inset |
 
 A white inset on the left indicates missing attenuation between the two sources. A blue cast on the right indicates that a filter behind both sources affected their light. On frame 2 the insets stop emitting and retain their texture coverage. The dark centre panel should hide a green flash behind it and leave an orange glow visible in front.
 
-Below each outer panel two white sprites overlap. The left pair should have a pale blue centre and a bluer halo. The right pair should stay neutral. Frames 1 and 3 submit the same sprites in opposite depth order. Compare those frames with **History** set to 0 to isolate ordering from temporal filtering.
+Below each outer panel two white glows overlap. The left pair should have a pale blue centre and a bluer halo. The right pair should stay neutral. Frames 1 and 3 submit the same sprites in opposite depth order. Compare those frames with **History** set to 0 to isolate ordering from temporal filtering.
+
+Frames 4 and 5 replace each rear glow with 31 coincident sprites at 1/31 opacity. Each frame has 64 local sprites with the same combined brightness as the four sprites on frame 3. Frame 4 disables empty segment rejection and sprite grouping with performance bit 1. Frame 5 enables both. The report should show zero groups on frame 4 and eight groups on frame 5. Compare the glows with **History** set to 0 and the same view and exposure. Small differences in stochastic lighting can occur between frames.
 
 ```powershell
 Start-Process -FilePath $helper -ArgumentList "--scene-demo transmission transmission.ffscene" -Wait
 Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffscene off.bmp 21 2 1" -Wait
 Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffscene on.bmp 22 3 2" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffscene direct.bmp 21 4 0" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffscene grouped.bmp 21 5 0" -Wait
 ```
 
 ## Import a static glTF scene

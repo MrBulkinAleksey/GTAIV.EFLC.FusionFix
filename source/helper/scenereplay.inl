@@ -52,6 +52,12 @@ namespace SceneReplay
             reportWater("water",packet.WaterMap);
             reportWater("near water",packet.NearWaterMap);
             const auto& f = packet.Frame;
+            const auto groups = DxrReflections::SpriteGroups::Build(f.Fx);
+            unsigned activeGroups = 0;
+            for (const auto& words : groups.masks)
+                activeGroups += (words[0] | words[1]) != 0;
+            std::fprintf(file.get(),"reflection sprites %u local %u distant %u groups\n",
+                f.Fx.Particles,f.Fx.Distant,activeGroups);
             std::fprintf(file.get(),"eye %.4f %.4f %.4f sun %.4f %.4f %.4f intensity %.4f ambient %.4f fog %.6f\n",
                 f.EyePosition[0],f.EyePosition[1],f.EyePosition[2],f.SunDirection[0],f.SunDirection[1],
                 f.SunDirection[2],f.SunIntensity,f.AmbientScale,f.FogDensity);

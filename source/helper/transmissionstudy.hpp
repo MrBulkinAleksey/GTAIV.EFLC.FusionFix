@@ -13,7 +13,7 @@ namespace TransmissionStudy
     namespace RS = RenderScene;
     namespace Control = RS::EmissionControl;
     using RS::Archive::Require;
-    constexpr uint32_t Frames = 3, Width = 1280, Height = 720;
+    constexpr uint32_t Frames = 5, Width = 1280, Height = 720;
 
     inline void Upload(RS::Writer& writer)
     {
@@ -88,17 +88,21 @@ namespace TransmissionStudy
     {
         namespace S = RS::ReflectionSprites;
         S::Clear(frame);
-        // Coincident in projection, separated in depth. Reverse submission
-        // order on frame 3 without changing either pair's appearance.
+        // Frames 4 and 5 split each rear glow into 31 coincident additive
+        // samples. Compare the same 64 inputs with and without grouping.
+        frame.Fx.DisabledOptimizations = index == 3 ? RS::PerfDisable::EmptySegments : 0u;
+        const unsigned copies = index >= 3 ? 31u : 1u;
         for (float side : {-1.f,1.f})
         {
             for (unsigned j=0; j<2; ++j)
             {
-                const bool front = (j == 0) != (index == 2);
+                const bool front = (j == 0) != (index >= 2);
                 const float d = front ? 10.5f : 12.f;
                 const RS::Sprite source{{side*0.2f*d,5.f-d,1.5f-0.15f*d},
-                    (front ? 0.016f : 0.035f)*d,{4,4,4},front ? 0.5f : 1.f};
-                Require(S::Add(frame,source),"paired sprite upload failed");
+                    (front ? 0.016f : 0.035f)*d,{4,4,4},front ? 0.5f : 1.f/float(copies)};
+                const unsigned count = front ? 1u : copies;
+                for (unsigned n=0; n<count; ++n)
+                    Require(S::Add(frame,source),"paired sprite upload failed");
             }
         }
         if (index == 1)
