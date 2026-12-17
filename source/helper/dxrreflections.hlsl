@@ -663,7 +663,7 @@ float3 VehicleLampVertex(uint rgba, uint base)
 // needs material maps, geometric normals or previous transforms after the hit.
 bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
 {
-    RayQuery<RAY_FLAG_NONE> q;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
     while (q.Proceed())
     {
@@ -728,7 +728,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
     ray.TMax = min(ray.TMax, solidDistance + (vehicleOwner ? 0.16 : 0.03));
     if (ray.TMax <= ray.TMin) return float4(0.0, 0.0, 0.0, 1.0);
     if (EmptySegment(ray,1u)) return float4(0,0,0,1);
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountEvent(8);
     query.TraceRayInline(emitterScene, RAY_FLAG_NONE, EmissiveMask, ray);
     // Ray-query candidates arrive in traversal order. Keep the four closest layers and composite them front to back
@@ -1126,7 +1126,7 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
     float after = clamp(0.012 / cosTheta, 0.012, 0.12);
     ray.TMin = max(ray.TMin, depth - before);
     ray.TMax = min(ray.TMax, depth + after);
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 16u, ray);
     float4 overlay = 0;
     while (q.Proceed())
@@ -1213,14 +1213,18 @@ float4 SampleFinishMap(uint slot, float2 uv, float lod, float4 gradients)
 // Fade toward the mean before a pixel footprint spans a whole cell.
 float FinishGrain(float3 local, float footprint)
 {
-    float3 cell = local*230.0;
+    // Rotate away from the principal modelling planes so a flat panel
+    // cannot lie entirely on a cell boundary.
+    float3 cell = (local-((local.x+local.y+local.z)*(2.0/3.0)))*230.0;
     uint3 id = asuint(int3(floor(cell)));
     uint h = Hash(id.x ^ Hash(id.y ^ Hash(id.z)));
     float3 center = 0.24+0.52*float3(h&255u,(h>>8u)&255u,(h>>16u)&255u)/255.0;
     float3 d = frac(cell)-center;
     float r = length(d);
     float filterWidth = clamp(footprint*115.0,0.045,0.26);
-    float fleck = 1.0-smoothstep(0.25-filterWidth,0.25+filterWidth,r);
+    float3 edge = min(frac(cell),1.0-frac(cell));
+    float fleck = (1.0-smoothstep(0.25-filterWidth,0.25+filterWidth,r)) *
+        smoothstep(0.0,filterWidth,min(edge.x,min(edge.y,edge.z)));
     return (fleck*(0.6+0.8*float(h>>24u)/255.0)-0.07)*(1.0-smoothstep(0.25,1.0,footprint*230.0));
 }
 
@@ -1250,7 +1254,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         geometricNormal,normalOffset ? 0.0 : -1.0);
     float normalVariance = 0.0;
     float2 roughMetal = 1.0;
-    const bool flakeFinish = (surface.x & (65536u|1024u|16384u)) == 65536u;
+    const bool flakeFinish = (surface.x & (65536u|1024u)) == 65536u && !pbrMaps;
     float grain = 0.0;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     info.vehicleOwner = isVehicle ? surface.w : 0u;
@@ -1332,7 +1336,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             const float3 tangent = mul(rotation, UnpackOctUint(axes.x));
             const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
             float normalLod = MaterialLod(normalSlot,footprint);
-            const float2 xy = SampleTextureRGBALod(normalSlot,uv,normalLod).rg * 2.0 - 1.0;
+            const float2 xy = SampleFinishMap(normalSlot,uv,normalLod,gradients).rg * 2.0 - 1.0;
             if (normalLod > 0.0)
             {
                 // Approximate slope variance lost to minification from two adjacent footprints.
@@ -1661,7 +1665,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
 {
     surfaceHit = (SurfaceHit)0;
     transform = (float3x4)0;
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 #ifdef DXR_COMPACT_TRACE
     bend = false;
 #endif
@@ -1802,7 +1806,7 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
     ray.TMax = min(ray.TMax, limit);
     if (ray.TMax <= ray.TMin) return 1.0;
     if (mask == 8u && EmptySegment(ray,0u)) return 1.0;
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
     uint layers = 0;
@@ -1931,7 +1935,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     // cutouts, including for distant shadow origins.
     float3 toEye = origin - EyePosition();
     uint extraFlags = (!(giMode & 64u) && dot(toEye,toEye) > 35.0*35.0) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> masked;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> masked;
     masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
     while (masked.Proceed())
     {
@@ -2897,7 +2901,7 @@ float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist)
     ray.Direction = dir;
     ray.TMin = 0.015;
     ray.TMax = min(maxDist,upper);
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
     while (query.Proceed())
     {
@@ -3122,9 +3126,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 
 #ifndef DXR_COMPACT_TRACE
-    // Keep the four brightest local lights for shadow-tested direct lighting
-    // (covers paired headlights + nearby streetlights/neons without light leaks)
-    // and stream remaining lights into a visibility-tested RIS reservoir.
+    // Reserve two exact lights when spatiotemporal resampling is available,
+    // four otherwise. Stream displaced ranks into the same fresh reservoir.
     uint4 best = 0xffffffffu;
     float4 bestScore = 0.0;
     float4 bestAtten = 0.0;
@@ -3132,6 +3135,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         primary ? Hash(asuint(floor(worldPos.x * 8.0)) ^ Hash(asuint(floor(worldPos.y * 8.0))) ^ asuint(floor(worldPos.z * 8.0))) :
         Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
     bool reuseDirect = (giMode & RasterDirectHistory) && primary;
+    // Dynamic receivers do not read lamp history. Keep their stable ranks.
+    uint lastRank = reuseDirect && (giMode & 4u) && !hit.dynamic && hitRoughness >= 0.35 ? 1u : 3u;
     if (reuseDirect) state = Hash(state ^ frame ^ asuint(worldPos.x) ^ Hash(asuint(worldPos.y)));
     float reservoirTotal = 0.0;
     float chosenScore = 0.0;
@@ -3216,15 +3221,16 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         float score = RadiancePeak(light.color) * atten;
         uint idx = i;
         float aVal = atten;
-        if (score > bestScore[3])
+        if (score > bestScore[lastRank])
         {
-            const uint oldIdx = best[3];
-            const float oldScore = bestScore[3];
-            const float oldAtten = bestAtten[3];
+            const uint oldIdx = best[lastRank];
+            const float oldScore = bestScore[lastRank];
+            const float oldAtten = bestAtten[lastRank];
             // Constant component writes avoid a dynamically indexed local array.
             // A tie keeps the earlier light ahead of the new arrival.
             [unroll] for (uint k = 3u; k > 0u; --k)
             {
+                if (k > lastRank) continue;
                 if (score > bestScore[k-1u])
                 {
                     best[k] = best[k-1u]; bestScore[k] = bestScore[k-1u]; bestAtten[k] = bestAtten[k-1u];
@@ -3324,7 +3330,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     {
         const float freshTotal = reservoirTotal;
         // Each candidate represents M previous tail estimates. Re-evaluate the
-        // selected lamp at this receiver and exclude the exact top four.
+        // selected lamp at this receiver and exclude its exact lights.
         uint count = 1u;
         [loop] for (uint j=0;j<4u;++j)
         {
@@ -4233,7 +4239,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     if (viewRay.TMax <= viewRay.TMin || viewRay.TMax + 0.1 < nearest) return 0.0;
     CountEvent(3);
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> receiver;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> receiver;
     receiver.TraceRayInline(paneScene, RAY_FLAG_NONE, StorefrontMask, viewRay);
     receiver.Proceed();
     if (receiver.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 0.0;
@@ -7375,7 +7381,7 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
     else if (!live) return;
     uint2 at = cell * uint2(4,2);
-    RayQuery<RAY_FLAG_NONE> q;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene,RAY_FLAG_NONE,WorldMask,ray);
     while (q.Proceed())
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&

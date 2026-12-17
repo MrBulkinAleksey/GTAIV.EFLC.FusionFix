@@ -245,7 +245,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     }
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
-    const bool adaptive = sample.budget > 0 && mode == 22u &&
+    const bool adaptive = !sample.cameraRays && sample.budget > 0 && mode == 22u &&
         !(sample.options & Protocol::RasterDisable::Adaptive);
     if (adaptive)
     {
@@ -295,7 +295,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2]+r.elapsed[3]+r.elapsed[4]+r.elapsed[5]+r.elapsed[6],
         r.elapsed[7],r.elapsed[8]+first+r.elapsed[11]+r.elapsed[12],r.elapsed[13],r.elapsed[14]+r.elapsed[16],r.elapsed[15],total,r.pressure);
     log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, water %.3f, accumulate %.3f, final/post %.3f",
-        r.elapsed[2],r.elapsed[3],r.elapsed[4],r.elapsed[5],r.elapsed[6],r.elapsed[8],first,r.elapsed[11],r.elapsed[12],r.elapsed[13],r.elapsed[14],r.elapsed[16]);
+        r.elapsed[4],r.elapsed[2],r.elapsed[5],r.elapsed[6],r.elapsed[3],r.elapsed[8],first,r.elapsed[11],r.elapsed[12],r.elapsed[13],r.elapsed[14],r.elapsed[16]);
     if (sample.cameraRays)
         log("DX12 first segment ms: diffuse/unified %.3f, glossy %.3f, primary and secondary water jobs %.0f/frame",
             r.elapsed[9],r.elapsed[10],double(r.secondary.waterJobs)/r.measurements);
@@ -558,8 +558,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         }
         if (compact && !diffuse.compactReady && !r.compactFailed && !r.bounce) return false;
         r.useCompact = compact && diffuse.compactReady;
-        // PT can switch to multiple segments on any frame. Prepare that route
-        // up front so the first frame never depends on last frame's pressure.
+        // Independent PT uses the continuation queues from the first frame.
         const bool wave = r.useCompact && cameraRays && mode == 22u && !(options & Protocol::RasterDisable::BounceQueue);
         if (wave && !diffuse.waveReady && !r.waveFailed)
         {

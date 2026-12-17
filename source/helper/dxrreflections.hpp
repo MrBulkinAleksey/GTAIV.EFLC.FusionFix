@@ -886,7 +886,7 @@ namespace DxrReflections
                     lastEnvironment = cb.environment[3] > 0.f;
                 }
                 const float sharedPressure = frame->EffectPressure;
-                const bool pathBudget = rasterView && sceneView && frame->Fx.Debug == 22u && requested > 0 &&
+                const bool pathBudget = !cameraRays && rasterView && sceneView && frame->Fx.Debug == 22u && requested > 0 &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) &&
                     raster.windowMode == frame->Fx.Debug && raster.window.options == scene.RasterDisabled() &&
                     raster.window.perf == disabled && raster.window.epoch == frame->SceneEpoch &&
@@ -1209,7 +1209,7 @@ namespace DxrReflections
                     if (!(options & Protocol::RasterDisable::StaticHistory)) cb.giMode |= 128u;
                     // PrepareBounce can produce mixed lengths only in adaptive PT
                     // below the saturation point of its pressure smoothstep.
-                    const bool mixedLengths = frame->Fx.Debug == 22u && (cb.giMode & 16u) && cb.budgetPressure < 0.95f;
+                    const bool mixedLengths = !cameraRays && frame->Fx.Debug == 22u && (cb.giMode & 16u) && cb.budgetPressure < 0.95f;
                     if (!(options & Protocol::RasterDisable::BounceQueue) &&
                         (mixedLengths || (options & Protocol::RasterExperiment::ForceQueue))) cb.giMode |= 256u;
                     if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
@@ -1238,7 +1238,7 @@ namespace DxrReflections
                         raster.cloudBaseVol && raster.cloudDetailVol && raster.skyCloudLutTex &&
                         raster.skyTransmittanceLut && raster.cloudsHistory[0])
                         cb.giMode |= 2097152u;
-                    const bool multiple = frame->Fx.Debug == 22u && (mixedLengths || !(cb.giMode & 16u));
+                    const bool multiple = frame->Fx.Debug == 22u && (cameraRays || mixedLengths || !(cb.giMode & 16u));
                     if (multiple ? raster.useWave : raster.useCompact)
                     {
                         cb.giMode = (cb.giMode & ~256u) | 32768u;
@@ -1555,15 +1555,15 @@ namespace DxrReflections
                     InvalidateHistory();
                     if (rasterView)
                     {
-                        // Overlap async compute (BuildLightGrid + UpdateProbes + UpdateSkyCloudLut + IntegrateFog)
-                        // with direct-queue visibility rasterization & primary ray resolve.
+                        // Overlap the grid, probes, sky LUT and fog with visibility,
+                        // primary materials, camera clouds and billboard binning.
                         // Only runs asynchronously once cloudVolumeBuilt is true and skyCloudLutTex
                         // is already in UNORDERED_ACCESS from the end of the previous frame.
                         const bool refreshLut = (cb.giMode & RasterResetSky) || !(cb.frame & 3u);
                         const bool asyncCloudLut = (cb.giMode & 2097152u) && refreshLut && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
                         const bool needGrid = changes.gridState && !skipLightGridDispatch;
                         // CloudShadowAt samples the base volume in IntegrateFog. The
-                        // initial UAV -> SRV transition is recorded after the join.
+                        // initial UAV -> SRV transition stays on the synchronous path.
                         const bool buildVolume = (cb.giMode & 2097152u) && !raster.cloudVolumeBuilt;
                         const bool probePass = cameraRays && (cb.flags & F::Probes);
                         auto dispatchProbes = [&](ID3D12GraphicsCommandList* target)
@@ -1600,8 +1600,6 @@ namespace DxrReflections
                         TransitionLighting(cmd,raster.motion.Get(),true);
                         UavBarrier(cmd,nullptr);
                         rasterStamp(2);
-                        if (overlapped) joinAsync();
-                        rasterStamp(3);
                         if (cb.giMode & 2097152u)
                         {
                             if (!raster.cloudVolumeBuilt)
@@ -1623,8 +1621,8 @@ namespace DxrReflections
                                 cmd->SetPipelineState(raster.skyCloudLut.Get());
                                 cmd->Dispatch(32, 16, 1);
                             }
-                            TransitionLighting(cmd, raster.skyCloudLutTex.Get(), true);
-                            raster.skyCloudLutSrv = true;
+                            // Camera clouds sample the immutable base/detail volumes
+                            // and transmittance, independent of the reflection LUT.
                             if (refreshLut)
                             {
                                 raster.cloudEpoch = cloudEpoch;
@@ -1635,21 +1633,28 @@ namespace DxrReflections
                             cmd->Dispatch((halfW + 7u) / 8u, (halfH + 7u) / 8u, 1);
                             UavBarrier(cmd, raster.cloudsHistory[cb.frame & 1u].Get());
                         }
-                        rasterStamp(4);
-                        if (cb.flags & F::Fog)
-                        {
-                            if (!overlapped) integrate(cmd);
-                            TransitionLighting(cmd,froxels.Get(),true);
-                        }
-                        rasterStamp(5);
-                        if (!overlapped && probePass) dispatchProbes(cmd);
-                        rasterStamp(6);
+                        rasterStamp(3);
                         if (cb.giMode & RasterParticleBins)
                         {
                             cmd->SetPipelineState(raster.binBillboards.Get());
                             cmd->Dispatch((width+63)/64,(height+63)/64,1);
                             UavBarrier(cmd,raster.billboardMasks.Get());
                         }
+                        rasterStamp(4);
+                        if (overlapped) joinAsync();
+                        if (cb.giMode & 2097152u)
+                        {
+                            TransitionLighting(cmd,raster.skyCloudLutTex.Get(),true);
+                            raster.skyCloudLutSrv = true;
+                        }
+                        rasterStamp(5);
+                        if (cb.flags & F::Fog)
+                        {
+                            if (!overlapped) integrate(cmd);
+                            TransitionLighting(cmd,froxels.Get(),true);
+                        }
+                        rasterStamp(6);
+                        if (!overlapped && probePass) dispatchProbes(cmd);
                         rasterStamp(7);
                         if (cb.giMode & 8388608u)
                             nrd.TransitionExternal(cmd, nrd.inPenumbra, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

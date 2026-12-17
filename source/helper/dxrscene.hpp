@@ -1473,12 +1473,12 @@ namespace DxrScene
 
             // One 8x8, two-bit opacity map per slot. Each cell covers the full
             // bilinear footprint, including wrap, so mixed cells always fall back.
-            auto upload = Buffer(shared->TextureBytes + TextureHeaderBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexHeaderUpload");
+            auto upload = Buffer(2 * TextureHeaderBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexHeaderUpload");
             void* mapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
             Check(upload->Map(0, &noRead, &mapped), "could not map texture upload");
             auto* dst = static_cast<uint8_t*>(mapped);
-            std::memcpy(dst, shared->TextureData, shared->TextureBytes);
+            // Pixel payloads go straight to their texture footprints. Only stage slot metadata here.
 
             size_t offset = 0;
             bool transitioned = false;
@@ -1666,16 +1666,16 @@ namespace DxrScene
                             std::memcpy(coverage[index].words, opacity, sizeof(opacity));
                             ++coverage[index].version;
                             const uint64_t mapOffset = uint64_t(index) * 16;
-                            std::memcpy(dst + shared->TextureBytes + mapOffset, opacity, sizeof(opacity));
+                            std::memcpy(dst + TextureHeaderBytes + mapOffset, opacity, sizeof(opacity));
                             const uint32_t header[4] = { 0u, record.Width, record.Height, record.Flags | (1u << 16u) | (bindlessIdx << 17u) };
-                            std::memcpy(dst + offset, header, sizeof(header));
+                            std::memcpy(dst + mapOffset, header, sizeof(header));
                             if (!transitioned)
                             {
                                 Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                                 transitioned = true;
                             }
-                            list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes + mapOffset, upload.Get(), shared->TextureBytes + mapOffset, sizeof(opacity));
-                            list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), offset, sizeof(header));
+                            list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes + mapOffset, upload.Get(), TextureHeaderBytes + mapOffset, sizeof(opacity));
+                            list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), mapOffset, sizeof(header));
                         }
                     }
                     offset = pixelsOffset + static_cast<size_t>(payloadBytes);
@@ -1785,17 +1785,17 @@ namespace DxrScene
                             std::memcpy(coverage[index].words,opacity,sizeof(opacity));
                             ++coverage[index].version;
                             const uint64_t mapOffset = uint64_t(index)*16;
-                            std::memcpy(dst+shared->TextureBytes+mapOffset,opacity,sizeof(opacity));
+                            std::memcpy(dst+TextureHeaderBytes+mapOffset,opacity,sizeof(opacity));
                             const uint32_t header[4] = { 0u, record.Width, record.Height, record.Flags | (1u << 16u) | (bindlessIdx << 17u) };
-                            std::memcpy(dst + offset, header, sizeof(header));
+                            std::memcpy(dst + mapOffset, header, sizeof(header));
                             if (!transitioned)
                             {
                                 Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                                 transitioned = true;
                             }
                             list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes+mapOffset,upload.Get(),
-                                shared->TextureBytes+mapOffset,sizeof(opacity));
-                            list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), offset, sizeof(header));
+                                TextureHeaderBytes+mapOffset,sizeof(opacity));
+                            list->CopyBufferRegion(texturePool.Get(), uint64_t(index) * sizeof(header), upload.Get(), mapOffset, sizeof(header));
                         }
                     }
                 }

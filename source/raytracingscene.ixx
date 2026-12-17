@@ -7262,7 +7262,9 @@ namespace
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
                 out.DiffuseTextureSlot = diffuseSlot;
-                out.Surface = mesh.surface | instance.surfaceOverride;
+                // Transition coverage and seed own the upper sixteen bits.
+                out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?
+                    (mesh.surface & 0xffffu) | instance.surfaceOverride : mesh.surface | instance.surfaceOverride;
                 const auto family=(out.Surface>>Protocol::SurfaceFlags::FamilyShift)&7u;
                 if (family && family<=5 && !mesh.storefront && !mesh.decal && !mesh.emissive)
                 {
