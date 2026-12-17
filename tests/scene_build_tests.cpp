@@ -1,0 +1,81 @@
+#include "check.hpp"
+#include "helper/dxrbuildplan.hpp"
+
+namespace
+{
+    struct Mesh : DxrScene::PoseState
+    {
+        uint64_t updateScratchBytes = 257;
+        Mesh()
+        {
+            bindPaletteBytes = 3*48;
+            pose.resize(bindPaletteBytes);
+            weightedBones[0] = 1u << 1;
+        }
+    };
+    constexpr auto Update = RenderScene::GeometryFlags::Dynamic | RenderScene::GeometryFlags::VertexUpdate;
+    constexpr RenderScene::Geometry A{1,3,3,Update,3}, B{2,3,3,Update,3};
+    constexpr auto KeepAll = [](uint64_t) { return true; };
+}
+
+TEST(scene_pose_batch_filters_before_sizing_gpu_buffers)
+{
+    Mesh a, b;
+    auto unused = b.pose;
+    unused[2*48] = 1;
+    DxrScene::PosePlan<Mesh> plan;
+    plan.Begin();
+    plan.Queue(a,A,a.pose.data());
+    plan.Queue(b,B,unused.data());
+    plan.Prepare(true,KeepAll);
+    CHECK(plan.unchanged == 1 && plan.unweighted == 1);
+    CHECK(plan.jobs.empty() && !plan.uploadBytes && !plan.scratchBytes);
+
+    plan.Begin();
+    plan.Queue(b,B,unused.data());
+    plan.Queue(a,A,unused.data());
+    plan.Prepare(false,KeepAll);
+    CHECK(plan.jobs.size() == 2 && plan.uploadBytes == 2*3*48);
+    CHECK(plan.scratchBytes == 512+257);
+}
+
+TEST(scene_pose_batch_uses_final_write_and_drops_evicted_meshes)
+{
+    Mesh a, b;
+    auto changed = a.pose;
+    changed[48] = 1;
+    DxrScene::PosePlan<Mesh> plan;
+    plan.Begin();
+    plan.Queue(a,A,changed.data());
+    plan.Queue(b,B,changed.data());
+    plan.Queue(a,A,a.pose.data());
+    plan.Prepare(true,[](uint64_t id) { return id == A.Id; });
+    CHECK(plan.replaced == 1 && plan.unchanged == 1 && plan.jobs.empty());
+
+    plan.Begin();
+    plan.Queue(a,A,a.pose.data());
+    plan.Queue(b,B,b.pose.data());
+    plan.Queue(b,B,changed.data());
+    plan.Prepare(true,KeepAll);
+    CHECK(plan.replaced == 1 && plan.jobs.size() == 1);
+    if (!plan.jobs.empty())
+        CHECK(plan.jobs[0].target == &b && plan.jobs[0].palette == changed.data());
+    CHECK(plan.uploadBytes == 3*48 && plan.scratchBytes == 257);
+}
+
+TEST(scene_deformation_updates_do_not_use_the_bone_mask)
+{
+    Mesh a;
+    a.deform = true;
+    a.pose.resize(8*48);
+    auto changed = a.pose;
+    changed[7*48] = 1;
+    auto g = A;
+    g.Reserved = 8;
+    g.Flags |= RenderScene::GeometryFlags::Deform;
+    DxrScene::PosePlan<Mesh> plan;
+    plan.Begin();
+    plan.Queue(a,g,changed.data());
+    plan.Prepare(true,KeepAll);
+    CHECK(plan.jobs.size() == 1 && plan.uploadBytes == 8*48);
+}

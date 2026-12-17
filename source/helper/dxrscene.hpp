@@ -22,6 +22,7 @@
 #include <vector>
 #include "renderer/writer.hpp"
 #include "effectorder.hpp"
+#include "dxrbuildplan.hpp"
 #include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
 
@@ -484,7 +485,7 @@ namespace DxrScene
         std::vector<EmitterInput> emitterInputs;
         unsigned emitterRebuilds = 0, emitterHits = 0;
         bool movingGlass = false;
-        struct Bottom
+        struct Bottom : PoseState
         {
             float bounds[2][3]{};
             ComPtr<ID3D12Resource> result;
@@ -507,22 +508,6 @@ namespace DxrScene
             uint32_t Words() const { return NormalWords() + uint32_t(uvs.size()); }
             uint32_t triangleOffset = 0, blockerOffset = 0, rasterOffset = 0;
             bool dynamic = false;
-            bool deform = false;
-            std::vector<uint8_t> pose; // exact GPU skin input for the resident BLAS
-            std::array<uint64_t,3> weightedBones{};
-            size_t bindPaletteBytes = 0;
-            bool SameWeightedPose(const uint8_t* palette, size_t bytes) const
-            {
-                if (deform || pose.size() != bytes || bindPaletteBytes != bytes) return false;
-                for (size_t word = 0; word < weightedBones.size(); ++word)
-                    for (auto mask = weightedBones[word]; mask; mask &= mask-1)
-                    {
-                        const size_t offset = (64*word + std::countr_zero(mask))*48;
-                        if (offset >= bytes || std::memcmp(pose.data()+offset, palette+offset, 48)) return false;
-                    }
-                return true;
-            }
-
             bool LocalBounds(float (&out)[2][3]) const
             {
                 std::memcpy(out, bounds, sizeof(bounds));
@@ -586,6 +571,15 @@ namespace DxrScene
         uint32_t rejectedMeshes = 0;
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
+        PosePlan<Bottom> poses;
+        struct MeshUpload
+        {
+            Protocol::Geometry mesh;
+            const uint8_t* data;
+            const uint8_t* palette = nullptr;
+        };
+        std::vector<MeshUpload> meshUploads;
+        std::vector<Bottom*> updatedBottoms;
         std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
         struct Coverage { uint32_t words[4]{}, version=0; };
         std::vector<Coverage> coverage=std::vector<Coverage>(Protocol::MaxTextureSlots);
@@ -1052,7 +1046,7 @@ namespace DxrScene
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
         uint64_t gpuHz = 0, blasTicks = 0, tlasTicks = 0, waitTicks = 0;
-        unsigned reusedPoses = 0, updatedPoses = 0, unweightedChanges = 0;
+        unsigned reusedPoses = 0, updatedPoses = 0, unweightedChanges = 0, mergedPoses = 0, skippedPoseMaps = 0;
         unsigned gpuSamples = 0, skipped = 0, rebuilt = 0, updated = 0;
         float drift = 0;
 
@@ -1944,8 +1938,10 @@ namespace DxrScene
         }
 #endif
 
-        bool BuildBottom(const Protocol::Geometry& mesh, const uint8_t* data, uint32_t& requiredBytes)
+        bool BuildBottom(const MeshUpload& input, uint32_t& requiredBytes)
         {
+            const auto& mesh = input.mesh;
+            const auto* data = input.data;
             constexpr UINT PositionSize = 3 * sizeof(float);
             const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
             const auto indexBytes = uint64_t(mesh.Indices) * sizeof(uint32_t);
@@ -2132,6 +2128,7 @@ namespace DxrScene
             }
 
             const uint8_t* palette = nullptr;
+            const uint8_t* bindWeights = nullptr;
             const UINT64 paletteOffset = (bindBytes + 15) & ~UINT64(15);
             auto upload = Buffer(dynamic ? paletteOffset + mesh.Reserved * 48 : vertexBytes + indexBytes,
                 true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrBlasUpload");
@@ -2148,7 +2145,8 @@ namespace DxrScene
                 std::memcpy(dst + indexBytes + vertexBytes, weights, uint64_t(mesh.Vertices)*8);
                 if (posedNormals) std::memcpy(dst + bindAttributes, bindNormals, vertexNormalBytes);
                 if (posedTangents) std::memcpy(dst + bindAttributes + vertexNormalBytes, vertUvs, uint64_t(mesh.Vertices)*4);
-                palette = weights + uint64_t(mesh.Vertices)*8;
+                bindWeights = weights;
+                palette = input.palette ? input.palette : weights + uint64_t(mesh.Vertices)*8;
                 std::memcpy(dst + paletteOffset, palette, mesh.Reserved * 48);
             }
             else std::memcpy(dst, data, vertexBytes + indexBytes);
@@ -2238,7 +2236,7 @@ namespace DxrScene
                 // Same four byte weights and indices as dxrskin.hlsl. A
                 // clothing mesh often uses only a few bones of a shared rig.
                 entry.bindPaletteBytes = mesh.Reserved * 48;
-                auto weights = palette - uint64_t(mesh.Vertices)*8;
+                auto weights = bindWeights;
                 for (uint32_t v = 0; v < mesh.Vertices; ++v, weights += 8)
                     for (unsigned j = 0; j < 4; ++j)
                     {
@@ -2536,9 +2534,9 @@ namespace DxrScene
             emitterRebuilds = emitterHits = 0;
             metaBytes = metaCopies = instanceBytes = 0;
             if (updatedPoses || reusedPoses || unweightedChanges)
-                log("DXR dynamic BLAS: %u refits, %u unchanged poses reused, %u unused bone changes skipped",
-                    updatedPoses, reusedPoses, unweightedChanges);
-            updatedPoses = reusedPoses = unweightedChanges = 0;
+                log("DXR dynamic BLAS: %u refits, %u unchanged poses reused, %u unused bone changes skipped, %u merged, %u upload maps avoided",
+                    updatedPoses, reusedPoses, unweightedChanges, mergedPoses, skippedPoseMaps);
+            updatedPoses = reusedPoses = unweightedChanges = mergedPoses = skippedPoseMaps = 0;
             if (skippedStaging || skippedTransitions)
                 log("DXR pose copies: %.2f MiB staging ranges omitted, %llu transitions avoided",
                     skippedStaging/mib, skippedTransitions);
@@ -2682,10 +2680,11 @@ namespace DxrScene
             const bool sparse = !(disabled & Protocol::PerfDisable::SparseUploads);
             if (!sparse) BeginPacket();
             // Read only CPU mirrors until the upload packet is actually needed.
-            // Pre-scan GeometryData to size persistent dynamic buffers and check whether new meshes arrived.
-            bool hasNewMeshes = false;
-            uint64_t totalDynUploadBytes = 0;
-            uint64_t totalDynScratchBytes = 0;
+            // Decode once, before the allocator wait. Packet storage stays valid
+            // until the host receives the acknowledgement for this build.
+            poses.Begin();
+            meshUploads.clear();
+            updatedBottoms.clear();
             {
                 size_t scan = 0;
                 while (scan < shared->GeometryBytes)
@@ -2702,22 +2701,33 @@ namespace DxrScene
                         (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
                         !mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
                         throw std::runtime_error("invalid scene mesh counts");
-                    if (isVertexUpdate)
+                    const auto* payload = shared->GeometryData + scan + sizeof(mesh);
+                    if (!isVertexUpdate)
+                        meshUploads.push_back({mesh,payload});
+                    else if (auto it = bottoms.find(mesh.Id); it != bottoms.end())
                     {
-                        if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
-                            it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
-                        {
-                            totalDynUploadBytes = totalDynUploadBytes + mesh.Reserved * 48;
-                            totalDynScratchBytes = ((totalDynScratchBytes + 255) & ~uint64_t(255)) + it->second.updateScratchBytes;
-                        }
+                        auto& b = it->second;
+                        if (b.dynamic && b.vertices == mesh.Vertices && b.vertexBuffer && b.indexBuffer)
+                            poses.Queue(b,mesh,payload);
                     }
                     else
                     {
-                        hasNewMeshes = true;
+                        // Fold a same-packet pose into the initial skin dispatch.
+                        // Never refit a newly built BLAS with unreserved scratch.
+                        for (auto& upload : meshUploads)
+                        {
+                            const auto& bind = upload.mesh;
+                            if (bind.Id != mesh.Id) continue;
+                            if ((bind.Flags & Protocol::GeometryFlags::Dynamic) && bind.Vertices == mesh.Vertices &&
+                                bind.Reserved == mesh.Reserved && !((bind.Flags ^ mesh.Flags) & Protocol::GeometryFlags::Deform))
+                                upload.palette = payload;
+                            break;
+                        }
                     }
                     scan += bytes;
                 }
             }
+            const bool hasNewMeshes = !meshUploads.empty();
 
             // Only scan all instances for BLAS eviction on membership changes or periodically.
             std::optional<std::unordered_set<uint64_t>> used;
@@ -2748,6 +2758,15 @@ namespace DxrScene
                 return meshIndex.Find(InstanceIndex::Hash(id, 0), false, [&](size_t i)
                     { return shared->Instances[i].Id == id; }) != InstanceIndex::Missing;
             };
+            // Every pointer retained by the plan must survive the eviction loop.
+            poses.Prepare(!(shared->Frame.Fx.Paint.DisabledQuality & 134217728u),
+                [&](uint64_t id) { return !scanInstances || inUse(id); });
+            const auto totalDynUploadBytes = poses.uploadBytes;
+            const auto totalDynScratchBytes = poses.scratchBytes;
+            reusedPoses += poses.unchanged;
+            unweightedChanges += poses.unweighted;
+            mergedPoses += poses.replaced;
+            if (poses.jobs.empty() && (poses.unchanged || poses.unweighted)) ++skippedPoseMaps;
             // Overlap packet validation and membership lookup with the previous
             // GPU submission. Wait before touching staging or command allocators.
             if (sparse) BeginPacket();
@@ -2836,65 +2855,37 @@ namespace DxrScene
                 dynMapped = static_cast<uint8_t*>(mapped);
             }
 
-            size_t offset = 0;
             uint32_t newBottoms = 0;
-            std::vector<Bottom*> updatedBottoms, added;
+            std::vector<Bottom*> added;
             shared->MeshResultCount = 0;
             rejectedMeshes = 0;
-            while (offset < shared->GeometryBytes)
+            for (const auto& job : poses.jobs)
             {
-                Protocol::Geometry mesh;
-                const auto* data = shared->GeometryData + offset;
-                std::memcpy(&mesh, data, sizeof(mesh));
-                const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
-                const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
-                if (isVertexUpdate)
+                auto& bottom = *job.target;
+                UpdateBottom(bottom,job.palette,job.bones,job.deform,dynMapped,dynUploadCursor,dynScratchCursor);
+                bottom.pose.assign(job.palette,job.palette + job.bones * 48u);
+                bottom.deform = job.deform;
+                updatedBottoms.push_back(&bottom);
+                ++updatedPoses;
+            }
+            for (const auto& upload : meshUploads)
+            {
+                const auto& mesh = upload.mesh;
+                if (!inUse(mesh.Id)) continue;
+                if (shared->MeshResultCount == Protocol::MaxNewMeshes)
+                    throw std::runtime_error("too many new scene meshes");
+                uint32_t requiredBytes;
+                bool resident = true;
+                if (auto present = bottoms.find(mesh.Id); present != bottoms.end())
+                    requiredBytes = static_cast<uint32_t>(present->second.bytes);
+                else
                 {
-                    if (dynMapped)
-                    {
-                        if (auto it = bottoms.find(mesh.Id); it != bottoms.end() && it->second.dynamic &&
-                            it->second.vertices == mesh.Vertices && it->second.vertexBuffer && it->second.indexBuffer)
-                        {
-                            auto& bottom = it->second;
-                            const bool deform = (mesh.Flags & Protocol::GeometryFlags::Deform) != 0;
-                            const auto* palette = data + sizeof(mesh);
-                            const size_t size = mesh.Reserved * 48;
-                            // Instance transforms still flow through the TLAS independently.
-                            if (bottom.deform == deform && bottom.pose.size() == size &&
-                                std::memcmp(bottom.pose.data(), palette, size) == 0)
-                                ++reusedPoses;
-                            else if (!deform && !(shared->Frame.Fx.Paint.DisabledQuality & 134217728u) &&
-                                bottom.SameWeightedPose(palette,size))
-                                ++unweightedChanges;
-                            else
-                            {
-                                UpdateBottom(bottom, palette, mesh.Reserved, deform, dynMapped, dynUploadCursor, dynScratchCursor);
-                                bottom.pose.assign(palette, palette + size);
-                                bottom.deform = deform;
-                                updatedBottoms.push_back(&bottom);
-                                ++updatedPoses;
-                            }
-                        }
-                    }
+                    resident = BuildBottom(upload,requiredBytes);
+                    if (resident) added.push_back(&bottoms.at(mesh.Id));
+                    newBottoms += resident;
+                    rejectedMeshes += !resident;
                 }
-                else if (inUse(mesh.Id))
-                {
-                    if (shared->MeshResultCount == Protocol::MaxNewMeshes)
-                        throw std::runtime_error("too many new scene meshes");
-                    uint32_t requiredBytes;
-                    bool resident = true;
-                    if (auto present = bottoms.find(mesh.Id); present != bottoms.end())
-                        requiredBytes = static_cast<uint32_t>(present->second.bytes);
-                    else
-                    {
-                        resident = BuildBottom(mesh, data + sizeof(mesh), requiredBytes);
-                        if (resident) added.push_back(&bottoms.at(mesh.Id));
-                        newBottoms += resident;
-                        rejectedMeshes += !resident;
-                    }
-                    shared->MeshResults[shared->MeshResultCount++] = { mesh.Id, requiredBytes, resident ? 1u : 0u };
-                }
-                offset += bytes;
+                shared->MeshResults[shared->MeshResultCount++] = { mesh.Id, requiredBytes, resident ? 1u : 0u };
             }
             residentBytes -= retiredBytes;
             residentStorefrontBytes -= retiredStorefrontBytes;

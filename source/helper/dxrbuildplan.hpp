@@ -1,0 +1,96 @@
+#pragma once
+
+#include "renderer/scene.hpp"
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+// CPU decisions shared by the live and offline DXR scene builders.
+namespace DxrScene
+{
+    struct PoseState
+    {
+        bool deform = false;
+        std::vector<uint8_t> pose; // Exact GPU input for the resident BLAS.
+        std::array<uint64_t,3> weightedBones{};
+        size_t bindPaletteBytes = 0;
+        size_t pendingPose = 0;
+
+        bool SameWeightedPose(const uint8_t* palette, size_t bytes) const
+        {
+            if (deform || pose.size() != bytes || bindPaletteBytes != bytes) return false;
+            for (size_t word = 0; word < weightedBones.size(); ++word)
+                for (auto mask = weightedBones[word]; mask; mask &= mask-1)
+                {
+                    const size_t offset = (64*word + std::countr_zero(mask))*48;
+                    if (offset >= bytes || std::memcmp(pose.data()+offset, palette+offset, 48)) return false;
+                }
+            return true;
+        }
+    };
+
+    // Palette records have packet lifetime. Resolve repeated writes before
+    // comparing with the resident pose or reserving any GPU staging memory.
+    template<class Mesh>
+    struct PosePlan
+    {
+        struct Job
+        {
+            Mesh* target;
+            uint64_t id;
+            const uint8_t* palette;
+            uint32_t bones;
+            bool deform;
+        };
+        std::vector<Job> jobs;
+        uint64_t uploadBytes = 0, scratchBytes = 0;
+        uint32_t unchanged = 0, unweighted = 0, replaced = 0;
+
+        void Begin()
+        {
+            jobs.clear();
+            uploadBytes = scratchBytes = 0;
+            unchanged = unweighted = replaced = 0;
+        }
+
+        void Queue(Mesh& mesh, const RenderScene::Geometry& g, const uint8_t* palette)
+        {
+            const Job job{&mesh,g.Id,palette,g.Reserved,(g.Flags & RenderScene::GeometryFlags::Deform) != 0};
+            // A cached index from an earlier packet is only a hint.
+            if (mesh.pendingPose < jobs.size() && jobs[mesh.pendingPose].target == &mesh)
+            {
+                jobs[mesh.pendingPose] = job;
+                ++replaced;
+                return;
+            }
+            mesh.pendingPose = jobs.size();
+            jobs.push_back(job);
+        }
+
+        template<class Keep>
+        void Prepare(bool weighted, Keep keep)
+        {
+            size_t count = 0;
+            for (const auto& job : jobs)
+            {
+                if (!keep(job.id)) continue;
+                const auto& mesh = *job.target;
+                const auto size = job.bones * 48u;
+                if (mesh.deform == job.deform && mesh.pose.size() == size &&
+                    !std::memcmp(mesh.pose.data(),job.palette,size))
+                    ++unchanged;
+                else if (weighted && !job.deform && mesh.SameWeightedPose(job.palette,size))
+                    ++unweighted;
+                else
+                {
+                    jobs[count++] = job;
+                    uploadBytes += size;
+                    scratchBytes = ((scratchBytes + 255) & ~uint64_t(255)) + mesh.updateScratchBytes;
+                }
+            }
+            jobs.resize(count);
+        }
+    };
+}

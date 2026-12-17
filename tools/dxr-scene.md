@@ -336,7 +336,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 16777216 | Plain opaque material path | Compare dry roads and masonry in coarse reflections and diffuse hits. Wet surfaces and custom materials retain their own paths. |
 | 33554432 | Shared GI receiver data | Compare the combined surface time, including traversal. Inspect `DXR prepared receivers` for the allocation size. |
 | 67108864 | Additional light cluster culling | Sweep a spotlight across a corner and check for abrupt light boundaries. Compare the surface time on a busy night street. |
-| 134217728 | Adaptive pose priorities and weighted bone matching | Compare `DXR dynamic BLAS` in crowds, especially moving actors reflected in shop windows. |
+| 134217728 | Adaptive pose priorities and weighted bone matching | Compare `DXR dynamic BLAS` in crowds, especially moving actors reflected in shop windows. The log counts repeated palette records merged before dispatch and packets where unchanged poses avoided mapping the upload buffer. |
 | 268435456 | Off-screen indirect return and contact AO | Enable GI, probes and AO. Check colour near a bright wall and contact under wheels. |
 | 536870912 | Paint, glass and sky refinements | Compare SSR and DXR from the hood facing sunlit traffic. Watch the windscreen, roof highlights and cloud tile boundaries. |
 | 1073741824 | Directional volume refinements | With volume light boost enabled, check shafts under a bridge and a post crossing one headlamp. |
