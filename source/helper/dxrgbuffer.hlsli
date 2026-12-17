@@ -503,7 +503,8 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     {
         VehiclePane pane;
         float3 tint = TracePanes(ray,(solid || water) ? hit.t : ray.TMax,8u | StorefrontMask,true,pane,true);
-        s.panes = uint2(0x3fffffffu,0u);
+        // No interface needs this word on a clear camera segment.
+        s.panes = uint2(0x3fffffffu,solid && !water ? hit.faceOct : 0u);
         if (pane.t > 0.0)
         {
             s.panes = PackPane(tint,pane);
@@ -565,6 +566,7 @@ HitInfo RasterMaterial(RasterSurface s)
     HitInfo h = (HitInfo)0;
     h.t = asfloat(s.geometry.x);
     h.worldNormal = UnpackOctUint(s.geometry.y);
+    if (RasterPaneDistance(s) == 0.0) h.faceOct = s.panes.y;
     float2 bs = UnpackHalf2(s.geometry.w);
     h.albedo = float3(UnpackHalf2(s.geometry.z),bs.x);
     h.specular = bs.y;
@@ -1472,7 +1474,9 @@ bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
 float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
 {
     float3 n = h.worldNormal;
-    float3 origin = at+n*0.05;
+    float bias = OriginBias(at,h.t);
+    float3 lift = RayFace(h)*bias;
+    float3 origin = at+lift;
     float3 irradiance = ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*n.z));
     float nl = saturate(dot(n,sunDirection));
     float3 selected = 0.0, source = 0.0;
@@ -1507,15 +1511,15 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
     [loop] for (uint kind=0u; kind<2u; ++kind)
     {
         if (kind ? totalPower <= 0.0 : nl*sunIntensity <= 0.0) continue;
-        float3 delta = source-n*0.05;
+        float3 delta = source-lift;
         float reach = length(delta);
         float3 dir = kind ? delta/max(reach,1e-5) : sunDirection;
         float limit = kind ? ShadowReach(reach,0.35) : min(maxRayDistance,120.0);
-        if (SecondaryShadow(origin,dir,limit,kind,false)) continue;
+        if (SecondaryShadow(origin,dir,limit,kind,false,bias*0.5)) continue;
         float3 incoming = kind ? selected*totalPower : sunColor*sunIntensity*nl*CloudShadowAt(at);
         if (kind || !(qualityFlags & 2u))
-            incoming *= LightTransmission(origin,dir,0.04,kind ? limit : min(8.0,limit));
-        irradiance += incoming;
+            incoming *= LightTransmission(origin,dir,bias*0.5,kind ? limit : min(8.0,limit));
+        irradiance += incoming*TerminatorWeight(h,dir);
     }
     if (probeHistory && !(qualityFlags & 1u) && h.t < 36.0)
         irradiance += 0.22*(1.0-h.metallic)*CachedBounce(at,n);
@@ -1716,8 +1720,11 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
         throughput *= diffuse*(diffuseScale/(separate ? 1.0 : 1.0-chance));
     }
     if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) return false;
-    ray.Origin = origin+n*0.025;
-    ray.TMin = 0.025;
+    float3 face = RayFace(h);
+    if (dot(face,ray.Direction) <= 0.0) return false;
+    float bias = OriginBias(origin,h.t);
+    ray.Origin = origin+face*bias;
+    ray.TMin = 0.5*bias;
     ray.TMax = min(maxRayDistance,glossy ? 64.0 : lerp(18.0, 13.0, saturate(budgetPressure)));
     return true;
 }
@@ -2810,7 +2817,7 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     RayDesc ray;
     ray.Origin = state.origin;
     ray.Direction = UnpackOctUint(state.direction);
-    ray.TMin = 0.025;
+    ray.TMin = OriginBias(state.origin,0.0)*0.5;
     ray.TMax = min(maxRayDistance,glossy ? 64.0 : lerp(18.0,13.0,saturate(budgetPressure)));
     float4 packed = float4(UnpackHalf2(state.weightCone.x),UnpackHalf2(state.weightCone.y));
     float3 throughput = packed.xyz;
