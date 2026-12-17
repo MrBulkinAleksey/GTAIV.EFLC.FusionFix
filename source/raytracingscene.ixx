@@ -22,6 +22,7 @@ module;
 #include <thread>
 #include <raytracing_scene_protocol.hpp>
 #include <vehicle_lamps.hpp>
+#include <skin_binding.hpp>
 #include <renderer/writer.hpp>
 #include <renderer/acceleration.hpp>
 #include <renderer/emission.hpp>
@@ -87,7 +88,7 @@ namespace
     struct SkinMatrix { float m[4][3]{}; };
     static_assert(sizeof(SkinVertex) == 8 && sizeof(SkinMatrix) == 48);
 
-    using BoneMask = std::bitset<192>;
+    using BoneMask = std::bitset<SceneSkin::MaxBones>;
 
     struct SignMaterial
     {
@@ -111,6 +112,10 @@ namespace
         std::vector<SkinVertex> skin; // empty if unskinned
         uint8_t buildingBone = 0;
         BoneMask influences; // live skeleton indices after the geometry palette lookup
+        bool FitsSkeleton(size_t count) const
+        {
+            return skin.size() == positions.size() && influences.any() && (influences >> count).none();
+        }
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
         uint32_t pbr = 0;
@@ -1723,7 +1728,8 @@ namespace
         uintptr_t boneMap;
         uint8_t uvType; // 0: none, 1: float2, 2: float16_2
         bool hasColor;
-        bool vehicleLamp, rgbaColor, packedIndices;
+        bool vehicleLamp, rgbaColor, packedIndices, packedWeights;
+        uint32_t boneMapHash;
         bool hasSkinning;
         bool cutout;
         bool decal;
@@ -1752,7 +1758,7 @@ namespace
     {
         size_t operator()(const MeshSource& m) const
         {
-            return (m.geometry >> 4) ^ (m.shader * 2654435761u) ^ (m.vertices * 16777619u) ^ m.indices ^ m.morphHash;
+            return (m.geometry >> 4) ^ (m.shader * 2654435761u) ^ (m.vertices * 16777619u) ^ m.indices ^ m.morphHash ^ m.boneMapHash;
         }
     };
 
@@ -1828,11 +1834,12 @@ namespace
                 (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4N) && element.Offset + 4u <= mesh.stride)
             {
                 hasWeights = true;
+                mesh.packedWeights = element.Type == D3DDECLTYPE_D3DCOLOR;
                 mesh.weightOffset = element.Offset;
             }
             else if (element.Usage == D3DDECLUSAGE_BLENDINDICES && !element.UsageIndex &&
                 (element.Type == D3DDECLTYPE_D3DCOLOR || element.Type == D3DDECLTYPE_UBYTE4 ||
-                 (mesh.vehicleLamp && element.Type == D3DDECLTYPE_UBYTE4N)) && element.Offset + 4u <= mesh.stride)
+                 element.Type == D3DDECLTYPE_UBYTE4N) && element.Offset + 4u <= mesh.stride)
             {
                 hasIndices = true;
                 mesh.packedIndices = element.Type == D3DDECLTYPE_D3DCOLOR;
@@ -2262,7 +2269,8 @@ namespace
         return true;
     }
 
-    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut, const std::vector<std::array<float,3>>& morph)
+    std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut, const std::vector<std::array<float,3>>& morph,
+        std::span<const uint16_t> boneMap)
     {
         std::vector<uint16_t> indices(source.indexCount);
         if (!Copy(indices.data(), source.indices, indices.size() * sizeof(uint16_t)))
@@ -2289,17 +2297,7 @@ namespace
         if (secondUV || mesh->vertexTint || source.damageWeights || (source.hasColor &&
             (source.emissive || source.decal || EffectNamed(source.shader,"gta_vehicle_vehglass",true))))
             mesh->colors.resize(source.vertexCount);
-        std::vector<uint16_t> boneMap;
-        if (source.hasSkinning)
-        {
-            mesh->skin.resize(source.vertexCount);
-            if (source.boneMap > 0x10000 && source.boneMapCount > 0 && source.boneMapCount <= 192)
-            {
-                boneMap.resize(source.boneMapCount);
-                if (!Copy(boneMap.data(), source.boneMap, boneMap.size() * sizeof(uint16_t)))
-                    boneMap.clear();
-            }
-        }
+        if (source.hasSkinning) mesh->skin.resize(source.vertexCount);
         const size_t last = size_t(source.vertexCount) * source.stride;
         if (last > UINTPTR_MAX - source.vertices)
             return {};
@@ -2401,10 +2399,8 @@ namespace
         std::atomic<bool> vertexFailed{ false };
         std::atomic<bool> normalsFailed{ false };
         const bool hasNormals = !mesh->normals.empty();
-        std::mutex infMutex;
         auto processVertexRange = [&](size_t beg, size_t end)
         {
-            BoneMask localInf{};
             for (size_t i = beg; i < end; ++i)
             {
                 if (vertexFailed.load(std::memory_order_relaxed)) return;
@@ -2489,12 +2485,8 @@ namespace
                     uint8_t bw[4]{ 255 }, bi[4]{};
                     if ((source.weightOffset == UINT16_MAX || Copy(bw, vAddr + source.weightOffset, 4)) && Copy(bi, vAddr + source.indexOffset, 4))
                     {
-                        if (source.vehicleLamp)
-                        {
-                            if (source.packedIndices) bi[0] = bi[2];
-                            bw[0] = 255;
-                            bw[1] = bw[2] = bw[3] = 0;
-                        }
+                        SceneSkin::Decode(bw, bi, source.packedWeights, source.packedIndices,
+                            source.vehicleLamp || source.weightOffset == UINT16_MAX);
                         if (source.damageWeights)
                         {
                             int a = 0, b = 1;
@@ -2505,21 +2497,11 @@ namespace
                             mesh->colors[i] = bi[a] | (uint32_t(bi[b]) << 8) | (uint32_t(bw[a]) << 16) | (uint32_t(bw[b]) << 24);
                         }
                         auto& sv = mesh->skin[i];
-                        for (int j = 0; j < 4; ++j)
-                        {
-                            sv.weights[j] = bw[j];
-                            const uint16_t mapped = (!boneMap.empty() && bi[j] < boneMap.size()) ? boneMap[bi[j]] : bi[j];
-                            sv.bones[j] = static_cast<uint8_t>(mapped < 255 ? mapped : 0);
-                            if (bw[j] && sv.bones[j] < localInf.size())
-                                localInf[sv.bones[j]] = true;
-                        }
+                        if (SceneSkin::Resolve(sv.bones, bw, bi, boneMap))
+                            std::copy_n(bw, 4, sv.weights);
                     }
+                    else vertexFailed.store(true, std::memory_order_relaxed);
                 }
-            }
-            if (source.hasSkinning && localInf.any())
-            {
-                std::lock_guard lock(infMutex);
-                mesh->influences |= localInf;
             }
         };
         if (mesh->positions.size() >= 512)
@@ -2528,6 +2510,21 @@ namespace
             processVertexRange(0, mesh->positions.size());
         if (vertexFailed.load(std::memory_order_relaxed))
             return {};
+        // Shared vertex buffers include vertices outside this draw. Validate
+        // only referenced lanes, without mixing bind and posed coordinates.
+        if (source.hasSkinning)
+            for (auto index : indices)
+            {
+                const auto& sv = mesh->skin[index];
+                if (!(sv.weights[0] | sv.weights[1] | sv.weights[2] | sv.weights[3]))
+                {
+                    mesh->skin.clear();
+                    mesh->influences.reset();
+                    break;
+                }
+                for (int j = 0; j < 4; ++j)
+                    if (sv.weights[j]) mesh->influences[sv.bones[j]] = true;
+            }
         if (normalsFailed.load(std::memory_order_relaxed))
             mesh->normals.clear();
         if (source.groundOnly)
@@ -3329,6 +3326,23 @@ namespace
             auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
             if (status == MeshStatus::Ready)
             {
+                // Streaming can reuse a map address with different contents.
+                // Cache and decode the same snapshot, including on a cache hit.
+                uint16_t remap[SceneSkin::MaxBones];
+                std::span<const uint16_t> boneMap;
+                if (source.hasSkinning && source.boneMapCount)
+                {
+                    if (source.boneMap <= 0x10000 || source.boneMapCount > SceneSkin::MaxBones ||
+                        !Copy(remap, source.boneMap, source.boneMapCount * sizeof(uint16_t)))
+                        source.hasSkinning = false; // rigid until the palette is readable
+                    else
+                    {
+                        boneMap = { remap, source.boneMapCount };
+                        uint32_t hash = 2166136261u;
+                        for (auto bone : boneMap) hash = (hash ^ bone) * 16777619u;
+                        source.boneMapHash = hash;
+                    }
+                }
                 if (source.storefront)
                     source.uvType = 0;
                 source.damageWeights = source.hasSkinning && source.uvType && !source.emissive && !source.decal &&
@@ -3378,7 +3392,7 @@ namespace
                 {
                     stats.bytes += source.Bytes();
                     bool groundFilteredOut = false;
-                    if (auto mesh = CopyMesh(source, groundFilteredOut, morph))
+                    if (auto mesh = CopyMesh(source, groundFilteredOut, morph, boneMap))
                     {
                         cache.emplace(source, CachedMesh{ mesh, now });
                         cachedBytes += source.Bytes();
@@ -3922,6 +3936,14 @@ namespace
                         for (const char* pane : {"windscreen","windscreen_r","window_lf","window_rf","window_lr","window_rr"})
                             if (std::strcmp(bone,pane)==0) shattered[b] = true;
                 }
+            }
+            // The component table also contains uninitialised slots. Follow
+            // the root for those bones. Broken panes are collapsed separately.
+            if (!SceneSkin::UsableBone(wm, root, vehicle))
+            {
+                if (!b) return false;
+                out[b] = out.front();
+                continue;
             }
             auto& dst = out[b].m;
             for (int r = 0; r < 3; ++r)
@@ -6199,8 +6221,8 @@ namespace
                 const auto bones = skinThisPed ? std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats)) : nullptr;
                 for (const auto& pm : pedMeshes)
                 {
-                    if ((candidate.requiresPose || car) && (!bones || bones->empty() || pm.mesh->skin.empty() ||
-                        pm.mesh->skin.size() != pm.mesh->positions.size())) continue;
+                    const bool skinnedInstance = bones && pm.mesh->FitsSkeleton(bones->size());
+                    if ((candidate.requiresPose || car) && !skinnedInstance) continue;
                     if (snapshot->instances.size() == Protocol::MaxInstances)
                         break;
                     auto& instance = snapshot->instances.emplace_back();
@@ -6215,20 +6237,15 @@ namespace
                     instance.colorRgb8 = 0;
                     instance.detailedTexture = true;
                     instance.closeTexture = candidate.distanceSquared <= CloseTextureRadiusSquared;
-                    bool skinnedInstance = false;
-                    if (skinThisPed && !pm.mesh->skin.empty())
+                    if (skinnedInstance)
                     {
-                        if (pm.mesh->skin.size() == pm.mesh->positions.size() && !bones->empty())
-                        {
-                            const DynamicMeshKey key{ candidate.entity, pm.mesh->id };
-                            auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
-                            if (inserted)
-                                it->second.id = ++nextMeshId;
-                            it->second.lastUsed = now;
-                            instance.dynamicMeshId = it->second.id;
-                            instance.palette = bones;
-                            skinnedInstance = true;
-                        }
+                        const DynamicMeshKey key{ candidate.entity, pm.mesh->id };
+                        auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
+                        if (inserted)
+                            it->second.id = ++nextMeshId;
+                        it->second.lastUsed = now;
+                        instance.dynamicMeshId = it->second.id;
+                        instance.palette = bones;
                     }
                     const auto& transform = skinnedInstance ? posed : candidate.placement;
                     std::memcpy(instance.objectToWorld, transform.rows, sizeof(instance.objectToWorld));
@@ -6275,7 +6292,7 @@ namespace
                 instance.waterZ = waterZ;
                 if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
                     instance.flags |= body.dirt << 24;
-                const bool articulated = carBones && (mesh->influences & movingParts).any();
+                const bool articulated = carBones && (mesh->influences & movingParts).any() && mesh->FitsSkeleton(carBones->size());
                 const bool dented = !articulated && body.damage && (mesh->materialFlags & Protocol::InstanceFlags::CarPaint);
                 if (articulated || dented)
                 {
