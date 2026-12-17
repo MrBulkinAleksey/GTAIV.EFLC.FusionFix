@@ -701,9 +701,10 @@ float SampleTextureAlpha(uint slot, float2 uv)
 
 // Emissive materials reserve the upper half of materialSlots for the draw index.
 // Missing or ambiguous draws keep their original UVs and material multiplier.
-float2 EmissionUV(uint slots, float2 uv, inout float strength, out bool animated)
+float2 EmissionUV(uint slots, float2 uv, inout float strength, out bool animated, out float uvArea)
 {
     animated = false;
+    uvArea = 1.0;
     const uint draw = slots >> 16;
     if (draw == 0u || draw > 512u) return uv;
     const float4 v = emissionRows[2u * draw - 1u];
@@ -712,6 +713,8 @@ float2 EmissionUV(uint slots, float2 uv, inout float strength, out bool animated
     if (v.w == 0.0) return uv;
     const float4 u = emissionRows[2u * draw - 2u];
     strength = u.w;
+    // Translation scrolls an image without changing its footprint.
+    uvArea = abs(u.x*v.y - u.y*v.x);
     return float2(dot(u.xyz, float3(uv, 1.0)), dot(v.xyz, float3(uv, 1.0)));
 }
 
@@ -749,7 +752,8 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     {
         bool animated;
         float unused = 0.0;
-        uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + 28u), uv, unused, animated);
+        float unusedArea;
+        uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + 28u), uv, unused, animated, unusedArea);
     }
     uint family = instanceMeta.Load(instanceId * MetaStride + 92u);
     // A base-level opacity cell cannot classify filtered strand coverage.
@@ -880,6 +884,23 @@ bool EmptySegment(RayDesc ray, uint kind)
 
 float3 BetweenEmitters(RayDesc ray, float nearT, float farT, uint mask);
 
+float3 TransformSurfaceNormal(float3x4 transform, float3 local);
+
+// Each transparent layer can have its own UV tiling and animation. The
+// transformed unit normal has the triangle's world/object area ratio as
+// its length. Project that area onto the plane perpendicular to the ray.
+float EmissionLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
+    float3 direction, float distanceToLayer, float uvArea)
+{
+    if (uvBase <= tri || uvArea <= 0.0) return 0.0;
+    float density = asfloat(surfaceUvs.Load((uvBase-1u-tri)*4u));
+    float3 local = UnpackOctUint(surfaceNormals.Load((normalBase+tri)*4u));
+    float3 areaNormal = TransformSurfaceNormal(transform,local);
+    float projected = max(abs(dot(areaNormal,direction)),0.15*length(areaNormal));
+    float footprint = distanceToLayer*PixelCone()*density*sqrt(uvArea/max(1e-6,projected));
+    return MaterialLod(slot,footprint);
+}
+
 struct EmissionHits
 {
     float depths[4];
@@ -975,10 +996,11 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         }
         const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
         float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
+        float uvArea = 1.0;
         if (!controlledEmitter && !solidBand)
         {
             bool animated;
-            coord = EmissionUV(offsets.w, coord, strength, animated);
+            coord = EmissionUV(offsets.w, coord, strength, animated, uvArea);
             if (animated) animatedHit = 1u;
         }
         if (materialFlags & 128u)
@@ -999,12 +1021,18 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             if (!enabled) continue;
             bandColour = band.solidColour;
         }
-        // Filter colour and coverage at the same UV so narrow strokes do not
-        // disappear between point-sampled alpha texels. ONE/ONE ignores alpha.
+        // Sample colour and coverage at the same mip before compositing.
+        // Leave discrete bands and individually controlled apertures intact.
         const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
         float4 texel;
         if (solidBand) texel = float4(bandColour, 1.0);
-        else texel = SampleTextureRGBA(meta.z, coord);
+        else
+        {
+            float lod = 0.0;
+            if (!controlledEmitter && !banded)
+                lod = EmissionLod(meta.z,meta.x,offsets.x,tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
+            texel = SampleTextureRGBALod(meta.z,coord,lod);
+        }
         // Controlled emitters use texture coverage exclusively.
         const float alpha = controlledEmitter ? texel.a : unscaled ? 1.0 : texel.a * vertex.a;
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
@@ -1662,6 +1690,19 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
                 gradients = float4(major*rsqrt(incidence),float2(-major.y,major.x)*sqrt(incidence))*footprint;
             }
         }
+        const bool emissive = ((meta.y >> 24) & 32u) != 0u;
+        const uint normalSlot = emissive ? 0u : material.w & 65535u;
+        const uint specSlot = emissive ? 0u : material.w >> 16;
+        if (emissive)
+        {
+            bool animated;
+            float unused = 0.0;
+            float uvArea;
+            uv = EmissionUV(material.w, uv, unused, animated, uvArea);
+            footprint *= sqrt(uvArea);
+            info.emissionChanged = animated || (nightChanged != 0u && ((meta.y >> 24) & 128u) != 0u);
+            info.dynamic = info.dynamic || info.emissionChanged;
+        }
         float coarseLod = footprint > 0.0 ? max(1.0,MaterialLod(diffuseSlot,footprint)) :
             clamp(log2(max(info.t,1.0)*0.25),2.0,6.0);
         // Dry opaque world hits with no auxiliary maps only need albedo.
@@ -1685,17 +1726,6 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.roughness = (family & 524288u) ? 0.67 : (family & 8388608u) ? 0.58 : 0.45;
             info.slot = meta.w;
             return true;
-        }
-        const bool emissive = ((meta.y >> 24) & 32u) != 0u;
-        const uint normalSlot = emissive ? 0u : material.w & 65535u;
-        const uint specSlot = emissive ? 0u : material.w >> 16;
-        if (emissive)
-        {
-            bool animated;
-            float unused = 0.0;
-            uv = EmissionUV(material.w, uv, unused, animated);
-            info.emissionChanged = animated || (nightChanged != 0u && ((meta.y >> 24) & 128u) != 0u);
-            info.dynamic = info.dynamic || info.emissionChanged;
         }
         if (!coarse && normalSlot && material.z)
         {

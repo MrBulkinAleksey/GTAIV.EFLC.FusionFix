@@ -161,6 +161,8 @@ The packed G-buffer uses 44 bytes per pixel. Common targets including motion, de
 
 In the normal view at night, use the Burger Shot corner near (-198, 275, 14) during rain. Compare the neon in a puddle, on the surrounding wet film and on the car. Tilt the camera down until only the reflection remains. Check the cycling neon on model 17242 and the video wall on 17236. With `RayTracingSceneLog` enabled, the Signs log reports how many placements used their own animation tracks outside a captured draw. Changes in animation alone should leave the geometry revision intact.
 
+For layered video walls, look up from (-234, 442, 14) towards (-229, 460, 32). Compare the green bottle and the yellow phone panel on model 17234 in modes 0 and 22. In the native draw, both use a shared 128 × 128 overlay tiled at roughly 128 texels per metre. The bottle artwork uses about 18 texels per metre. As the camera pulls back, the fine grid should fade before the lettering loses detail. Check for moving dark bands during slow pans and verify that the grid remains visible up close.
+
 For scrolling LEDs, face the boards near (-269, 421, 39), then turn away while keeping a reflective surface in view. Check the ticker run and dot counts in the material inspector. Visible boards get first use of the column budget. Offscreen boards must still be submitted by the game and within the DXR scene radius.
 
 ## Intact fragment props
