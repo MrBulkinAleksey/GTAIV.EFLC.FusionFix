@@ -26,6 +26,7 @@ import postfxresources;
 class VehiclePaint
 {
     static inline float fClearcoat = 1.0f;          // the clearcoat's reflectance, 0 off
+    static inline float fTracedClearcoatScale = 1.5f; // independent of the original deferred pass
     static inline float fClearcoatSmoothness = 0.75f; // the lowest gloss of clean paint: Phong power 512 times this
     static inline float fBakedHighlightCut = 0.2f;  // share of the baked sun highlight taken out
     static inline float fColorRichness = 1.25f;     // saturation, 1 as the game
@@ -46,6 +47,7 @@ class VehiclePaint
     static void ReadIni(CIniReader& iniReader)
     {
         fClearcoat = std::clamp(iniReader.ReadFloat("TEXTURES", "VehiclePaintClearcoat", 1.0f), 0.0f, 2.0f);
+        fTracedClearcoatScale = std::clamp(iniReader.ReadFloat("TEXTURES", "VehiclePaintTracedClearcoatScale", 1.5f), 0.f, 2.f);
         fClearcoatSmoothness = std::clamp(iniReader.ReadFloat("TEXTURES", "VehiclePaintClearcoatSmoothness", 0.75f), 0.0f, 1.0f);
         fBakedHighlightCut = std::clamp(iniReader.ReadFloat("TEXTURES", "VehiclePaintBakedHighlightCut", 0.2f), 0.0f, 1.0f);
         fColorRichness = std::clamp(iniReader.ReadFloat("TEXTURES", "VehiclePaintColorRichness", 1.25f), 0.5f, 2.0f);
@@ -98,7 +100,8 @@ public:
     {
         if (!PaintEnabled()) return RenderScene::PackCoating(0.f,1.f,1.f,0.f,0.f,0.f);
         // Match the screen G-buffer gloss convention and the edge tint in c186.
-        return RenderScene::PackCoating(fClearcoat,1.f-std::sqrt(fClearcoatSmoothness),fColorRichness,
+        const float strength = (std::min)(2.f, fClearcoat * fTracedClearcoatScale);
+        return RenderScene::PackCoating(strength,1.f-std::sqrt(fClearcoatSmoothness),fColorRichness,
             0.08f*fPearl,0.04f*fPearl,0.12f*fPearl);
     }
 

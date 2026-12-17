@@ -133,6 +133,7 @@ namespace
         bool decal = false;
         bool emitterCover = false;
         bool reflector = false;
+        bool printedSheet = false;
         bool vertexTint = false;
         bool storefront = false;
         bool emissive = false;
@@ -2166,7 +2167,8 @@ namespace
         if (EffectNamed(shader,"gta_terrain",false))
             mesh.surface |= S::Livery;
         mesh.emitterCover = EffectNamed(shader,"gta_vehicle_lights",true);
-        if (mesh.surface & S::Interior || mesh.plateLetters || EffectNamed(shader,"gta_vehicle_badges",true) ||
+        const bool wheel = EffectNamed(shader,"gta_vehicle_tire",true);
+        if (wheel || mesh.surface & S::Interior || mesh.plateLetters || EffectNamed(shader,"gta_vehicle_badges",true) ||
             EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
             mesh.emitterCover || EffectNamed(shader,"gta_vehicle_nosplash",true) ||
             EffectNamed(shader,"gta_vehicle_vehglass",true))
@@ -2176,11 +2178,21 @@ namespace
             for (unsigned j = 0; hashes && params && j < count && j < 32; ++j)
             {
                 if (Read<uint32_t>(hashes+j*4) != 0x185f047cu) continue; // matDiffuseColor
+                if (wheel)
+                {
+                    // The tyre and rim can share a preset with distinct
+                    // palette bindings, including on the same wheel.
+                    mesh.paintShader = shader;
+                    mesh.paintParameter = j + 1;
+                    mesh.surface |= S::Tint;
+                    mesh.tint = 0xffffffu;
+                }
                 float rgb[3]{};
                 if (Copy(rgb,Read<uintptr_t>(params+j*4),sizeof(rgb)) &&
                     std::ranges::all_of(rgb,[](float c){ return c >= 0 && c <= 1.f; }))
                 {
                     mesh.surface |= S::Tint;
+                    mesh.tint = 0;
                     for (int k = 0; k < 3; ++k) mesh.tint |= uint32_t(rgb[k]*255.f+0.5f) << (8*k);
                 }
                 break;
@@ -2599,6 +2611,10 @@ namespace
         }
         mesh->cutout = source.cutout;
         mesh->materialFlags = MaterialFamily(source.shader, mesh->grcTexture, source.cutout);
+        // Freestanding alpha artwork uses coverage, not glass absorption.
+        // Projected overlays still use the receiver's decal path.
+        mesh->printedSheet = !source.decal && !source.emissive && source.uvType &&
+            (mesh->materialFlags & Protocol::InstanceFlags::ThinGlass) && AlphaPreset(source.shader);
         if (!source.emissive && !source.storefront && source.shader) SurfaceProperties(source.shader,*mesh);
         if (source.decal && !source.emissive && source.uvType && source.shader &&
             (LayerPreset(source.shader) || AlphaPreset(source.shader)))
@@ -3254,6 +3270,7 @@ namespace
                     if (b.shader == mesh.paintShader && b.parameter == mesh.paintParameter &&
                         b.channel < std::size(colors) && colors[b.channel])
                         return colors[b.channel];
+            if (mesh.paintShader && (mesh.surface & Protocol::SurfaceFlags::Tint)) return mesh.tint;
             return colors[0];
         }
     };
@@ -3494,7 +3511,7 @@ namespace
         }
     }
 
-    void AddVehicleWheels(uint32_t flats, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
+    void AddVehicleWheels(uint32_t flats, const VehiclePaint& paint, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
         Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models)
     {
         VehiclePose pose{};
@@ -3572,6 +3589,7 @@ namespace
                 inst.owner = vehicle;
                 inst.part = wb.boneIndex + 1u;
                 inst.mesh = wheelMesh;
+                if (wheelMesh->paintShader) inst.colorRgb8 = paint.Resolve(*wheelMesh);
                 inst.detailedTexture = distanceSquared <= DetailedTextureRadiusSquared;
                 inst.closeTexture = distanceSquared <= CloseTextureRadiusSquared;
                 inst.flags = Protocol::InstanceFlags::Vehicle;
@@ -6323,7 +6341,7 @@ namespace
             {
                 AddMirrors(candidate,models[candidate.model].info,modelMeshes,carBones.get(),
                     driverCar == candidate.entity,*snapshot,stats);
-                AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info,
+                AddVehicleWheels(body.flats, vehiclePaint, candidate.entity, candidate.model, models[candidate.model].info,
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
             }
         }
@@ -7897,7 +7915,8 @@ namespace
                     out.Flags=(out.Flags & ~(I::Metal|I::Masonry|I::Fabric|I::Plastic|I::Road)) | families[family];
                 }
                 Protocol::SetTintProperties(out);
-                out.Tint = mesh.tint;
+                out.Tint = mesh.paintShader && (mesh.surface & Protocol::SurfaceFlags::Tint) ?
+                    instance.colorRgb8 : mesh.tint;
                 out.Layers = out.Damage = 0;
                 if ((out.Flags & Protocol::InstanceFlags::Ped) && diffuseSlot && mesh.damageTexture &&
                     (mesh.surface & Protocol::SurfaceFlags::DamageWeights) && damageOwners.size() < 64)
@@ -7992,7 +8011,9 @@ namespace
                 if (mesh.reflector) out.Reserved = instance.reflectorOptics;
                 if (out.Flags & Protocol::InstanceFlags::CarPaint)
                     Protocol::SetCoating(out,paintFinish,mesh.paintCoverage);
-                if (out.Flags & Protocol::InstanceFlags::ThinGlass)
+                if (mesh.printedSheet && diffuseSlot)
+                    Protocol::SetPaneOptics(out,0.0001f,1.f,true);
+                else if (out.Flags & Protocol::InstanceFlags::ThinGlass)
                     Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f,
                         instance.lensGlass && diffuseSlot);
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
