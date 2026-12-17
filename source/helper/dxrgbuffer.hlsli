@@ -3056,6 +3056,55 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
         litComposite[p] = float4(min(litComposite[p].rgb+filtered+filteredSpec,65504.0),1.0);
 }
 
+// Coverage already splits the camera path between pigment and background.
+// Light the pigment at its own depth. A source inside a thin shell lights
+// the reverse face, so offset the visibility ray towards the source.
+float3 SheetDirectLight(float3 pos, float3 n, float travel)
+{
+    float bias = OriginBias(pos,travel);
+    float3 irradiance = 0.0;
+    float sunCos = dot(n,sunDirection);
+    if (sunIntensity > 0.0 && abs(sunCos) > 0.0)
+    {
+        float3 origin = pos + n*(sunCos > 0.0 ? bias : -bias);
+        float limit = min(maxRayDistance,120.0);
+        if (!SecondaryShadow(origin,sunDirection,limit,0u,false,bias*0.5))
+        {
+            float3 sun = sunColor*sunIntensity*abs(sunCos)*CloudShadowAt(pos);
+            if (!(qualityFlags & 2u))
+                sun *= LightTransmission(origin,sunDirection,bias*0.5,min(8.0,limit));
+            irradiance += sun;
+        }
+    }
+    LightIterator it = BeginSurfaceLights(pos,true);
+    uint id;
+    [loop] while (NextLight(it,id))
+    {
+        LocalLight lamp = lights[id];
+        float3 delta = lamp.position-pos;
+        float d2 = dot(delta,delta);
+        float range = 1.0-d2*lamp.inverseRadius*lamp.inverseRadius;
+        if (range <= 0.0 || d2 <= bias*bias) continue;
+        float3 dir = delta*rsqrt(d2);
+        float3 side = dot(n,dir) >= 0.0 ? n : -n;
+        if (lamp.flags & LightFlagFill)
+        {
+            irradiance += lamp.color*VisibleFill(lamp,range,dot(side,dir),pos,side,false);
+            continue;
+        }
+        float power = DirectAttenuation(lamp,side,dir,RangeAttenuation(lamp,range));
+        if (power <= 0.0) continue;
+        float3 origin = pos+side*bias;
+        delta = lamp.position-origin;
+        float dist = length(delta);
+        dir = delta/max(dist,1e-6);
+        float limit = ShadowReach(dist,0.09);
+        if (!SecondaryShadow(origin,dir,limit,1u,false,bias*0.5))
+            irradiance += lamp.color*power*LightTransmission(origin,dir,bias*0.5,limit);
+    }
+    return irradiance;
+}
+
 [numthreads(8,8,1)]
 void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
@@ -3133,8 +3182,13 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             imageGuide = (LayerGuide)0;
             float3 transmission, pigment;
             UnpackPane(s.panes,transmission,pigment,n);
-            colour = colour*transmission + PaneDiffuseLight(pigment,paneDist,t,emission.a);
-            if (t > 0.0 && t < paneDist) paneWeight *= emission.a;
+            float visibility = t > 0.0 && t < paneDist ? emission.a : 1.0;
+            float3 irradiance = ambientColor*ambientScale;
+            // Only index-matched pigment has coverage and zero interface reflection.
+            [branch] if (paneWeight == 0.0 && visibility > 0.0 && any(pigment > 0.0))
+                irradiance += SheetDirectLight(ray.Origin+paneDist*ray.Direction,n,paneDist);
+            colour = colour*transmission + pigment*visibility*irradiance;
+            paneWeight *= visibility;
         }
         if (paneWeight > 0.002 && paneDist > 0.0)
         {

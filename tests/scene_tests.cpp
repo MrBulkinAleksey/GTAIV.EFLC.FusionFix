@@ -145,6 +145,9 @@ TEST(pane_pigment_preserves_optics_and_excludes_other_materials)
     CHECK(RS::SetPaneOptics(sheet,0.005f,1.5f,true));
     CHECK((sheet.Reserved >> 28) == 11u);
     CHECK((sheet.Reserved ^ clear) == (1u << 28));
+    // An index-matched sheet carries diffuse coverage without a glass interface.
+    CHECK(RS::SetPaneOptics(sheet,0.0001f,1.f,true));
+    CHECK(sheet.Reserved == 0xb3e80064u);
     CHECK(RS::SetPaneOptics(sheet,0.005f,1.5f));
     CHECK(sheet.Reserved == clear);
     sheet.Flags |= RS::InstanceFlags::Emissive;

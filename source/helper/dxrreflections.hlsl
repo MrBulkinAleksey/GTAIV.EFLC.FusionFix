@@ -2177,6 +2177,10 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
         {
             float paneT = query.CandidateTriangleRayT();
             if (paneT >= (layered ? secondPane : nearestPane)) continue;
+            bool rigid = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
+            float2 optics = PaneOptics(address,rigid).xy;
+            // A diffuse sheet cannot bend the ray or consume a refraction slot.
+            if (optics.y == 1.0) continue;
             uint slot = instanceMeta.Load(address+8u);
             float coverage = 1.0;
             if (slot)
@@ -2190,8 +2194,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
             const float3 normal = TriangleNormal(tri,query.CandidateObjectToWorld3x4(),ray.Direction);
             // Parallel-sided pane. The exiting ray is parallel to the incident
             // ray and displaced by its refracted path through the glass.
-            bool rigid = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
-            float3 offset = GlassExitOffset(ray.Direction,normal,PaneOptics(address,rigid).xy) *
+            float3 offset = GlassExitOffset(ray.Direction,normal,optics) *
                 smoothstep(0.02,0.28,coverage);
             // Candidates arrive in traversal order. Retain the nearest two
             // distinct sheets without counting a laminated back face twice.
