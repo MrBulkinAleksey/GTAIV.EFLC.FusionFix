@@ -781,7 +781,9 @@ bool EmptySegment(RayDesc ray, uint kind)
     CountEvent(36u + 2u * kind);
     if (uncertainBounds & (1u << kind)) return false;
     float3 a = (ray.Origin - visibilityOrigin) * float3(0.0625,0.0625,0.25);
-    float3 b = a + ray.Direction * ray.TMax * float3(0.0625,0.0625,0.25);
+    float3 axis = ray.Direction * float3(0.0625,0.0625,0.25);
+    float3 b = a + axis * ray.TMax;
+    a += axis * ray.TMin;
     if (any(min(a,b) < 0.0) || any(max(a,b) >= float3(16,16,32))) return false;
     uint3 lo = uint3(min(a,b)), hi = uint3(max(a,b));
     if (any(hi.xy - lo.xy > 1u)) return false;
@@ -951,6 +953,8 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
     return hits;
 }
 
+float3 PaneTransmission(RayDesc ray, float limit, uint mask);
+
 // Direct lighting uses mesh sources alone. Guided rays need one blocker
 // test for the sorted stack and no sprite or aperture state.
 float4 TraceLightingEmission(RayDesc ray, float solidDistance, out float firstDistance, bool guided)
@@ -969,12 +973,19 @@ float4 TraceLightingEmission(RayDesc ray, float solidDistance, out float firstDi
         if (hits.depths[0] > visibleEnd) return float4(0,0,0,1);
     }
     firstDistance = hits.depths[0];
-    float4 result = hits.layers[0];
-    [unroll]
-    for (uint i=1u; i<4u; ++i)
+    float4 result = float4(0,0,0,1);
+    float3 transmission = 1.0;
+    [loop]
+    for (uint i=0u; i<hits.count && result.a > 0.0; ++i)
     {
-        if (i >= hits.count || result.a == 0.0 || hits.depths[i] > visibleEnd) break;
-        result.rgb += result.a * hits.layers[i].rgb;
+        float t = hits.depths[i];
+        if (t > visibleEnd) break;
+        if (guided && t > ray.TMin)
+        {
+            transmission *= PaneTransmission(ray,t,8u | StorefrontMask);
+            ray.TMin = asfloat(asuint(t)+1u);
+        }
+        result.rgb += result.a * transmission * hits.layers[i].rgb;
         result.a *= hits.layers[i].a;
     }
     return result;
@@ -1226,15 +1237,16 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker)
 }
 
 float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint vehicleOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false)
+    uint vehicleOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false,
+    bool diffuseOnly = false)
 {
     dynamicEmission = 0u;
     firstDistance = -1.0;
     float4 aperture = 0.0;
-    if (!skipLampSpheres) aperture = TraceAperture(ray,solidDistance,dynamicEmission);
+    if (!skipLampSpheres && !diffuseOnly) aperture = TraceAperture(ray,solidDistance,dynamicEmission);
     bool lamp = aperture.w > 0.0;
     uint animated;
-    EmissionHits hits = GatherEmission(ray,lamp ? aperture.w : solidDistance,animated,false,
+    EmissionHits hits = GatherEmission(ray,lamp ? aperture.w : solidDistance,animated,diffuseOnly,
         lamp ? 0u : vehicleOwner,mainReflection);
     if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission,animated);
     if (debugView == 7u)
@@ -1248,7 +1260,11 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     float blocker = aperture.w > 0.0 ? aperture.w : NoSprite;
     [unroll] for (uint i=0u; i<4u; ++i)
         if (i < hits.count && hits.layers[i].a == 0.0) blocker = min(blocker,hits.depths[i]);
-    SpriteStack sprites = GatherSprites(ray,solidDistance,blocker);
+    // Mesh radiance participates in diffuse transport. Billboard glows and
+    // analytic light proxies represent a visible source only on glossy rays.
+    SpriteStack sprites = (SpriteStack)0;
+    sprites.first.t = NoSprite;
+    if (!diffuseOnly) sprites = GatherSprites(ray,solidDistance,blocker);
     if (sprites.tag) dynamicEmission = sprites.tag;
     if (!sprites.tag)
     {
@@ -2061,7 +2077,7 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
     sourceTint = 1.0;
     ray.TMax = min(ray.TMax, limit);
     if (ray.TMax <= ray.TMin) return 1.0;
-    if (mask == 8u && EmptySegment(ray,0u)) return 1.0;
+    if (!(mask & ~(8u | StorefrontMask)) && EmptySegment(ray,0u)) return 1.0;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
@@ -2142,10 +2158,15 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
     return TracePaneLayers(ray,limit,mask,captureVehicle,pane,captureAll,0.0,unused);
 }
 
-float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
+float3 PaneTransmission(RayDesc ray, float limit, uint mask)
 {
     VehiclePane unused;
     return TracePanes(ray, limit, mask, false, unused);
+}
+
+float3 PaneTransmission(RayDesc ray, float limit)
+{
+    return PaneTransmission(ray,limit,8u);
 }
 
 // The caller filters the common path to the nearest source. Start at the

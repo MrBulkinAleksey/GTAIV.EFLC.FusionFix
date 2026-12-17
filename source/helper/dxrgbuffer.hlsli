@@ -1758,31 +1758,30 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         light = ResampleGi(p>>1u,p,relative,ray.Origin,n,ray,h,light,seed,fraction);
         if (fraction > 0.0) RasterCount(12u);
     }
+    // Keep analytic fog on the fast path. Attenuate the endpoint and any
+    // continuation by all intervening panes and emissive surface coverage.
+    float4 air;
     if (fastDiffuse)
     {
-        // Analytic 1-step exponential fog for diffuse bounce (avoids full fogCells march + shadows).
-        float ext = exp(-min(reach, 96.0) * (0.0025 + surfaceWetness.w * 0.004));
-        float3 airRgb = ambientColor * ambientScale * ((1.0 - ext) * 0.45);
-        sum += throughput*(light*ext+airRgb);
-        throughput *= ext;
+        float ext = exp(-min(reach,96.0)*(0.0025+surfaceWetness.w*0.004));
+        air = float4(ambientColor*ambientScale*((1.0-ext)*0.45),ext);
     }
-    else
+    else air = ReflectedAir(ray,reach);
+    float distanceHit;
+    uint animated;
+    const uint glassMask = 8u | StorefrontMask;
+    float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner,glassMask,false,false,fastDiffuse);
+    float3 through = 1.0, sourceTint = 1.0;
+    if (!fastDiffuse && h.roughness > 0.35 && reach > 20.0)
     {
-        float4 air = ReflectedAir(ray,reach);
-        float distanceHit;
-        uint animated;
-        float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner,8u | StorefrontMask);
-        float3 through = 1.0, sourceTint = 1.0;
-        if (h.roughness > 0.35 && reach > 20.0)
-        {
-            if (distanceHit >= 0.0 && distanceHit <= 20.0)
-                sourceTint = PaneTransmission(ray,distanceHit,8u | StorefrontMask);
-        }
-        else through = PanePair(ray,reach,distanceHit,emission.a,8u | StorefrontMask,sourceTint);
-        float3 emitted = distanceHit >= 0.0 ? emission.rgb * sourceTint : 0.0;
-        sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
-        throughput *= through*emission.a*air.a;
+        if (distanceHit >= 0.0 && distanceHit <= 20.0)
+            sourceTint = PaneTransmission(ray,distanceHit,glassMask);
     }
+    else through = PanePair(ray,reach,distanceHit,emission.a,glassMask,sourceTint);
+    float3 emitted = distanceHit >= 0.0 ? emission.rgb * sourceTint : 0.0;
+    sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
+    throughput *= through*emission.a*air.a;
+    if (emission.a == 0.0) return false;
     if (!found)
     {
         if (water) QueueWaterEndpoint(p,specular,ray,throughput,sum);

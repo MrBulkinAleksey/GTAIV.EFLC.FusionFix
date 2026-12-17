@@ -3146,10 +3146,11 @@ namespace DxrScene
                     emissionControls.Add(instance,coverage[texSlot-1].version,i < dynamic);
                 InstanceMeta meta{};
                 const auto& bottom = found->second;
-                if (desc.InstanceMask & 12u)
+                // Both pane masks share one conservative visibility grid.
+                if (desc.InstanceMask & 14u)
                 {
                     QueryBox box{};
-                    box.kind = (desc.InstanceMask & 8u) ? 0u : 1u;
+                    box.kind = (desc.InstanceMask & 10u) ? 0u : 1u;
                     float local[2][3];
                     box.valid = bottom.LocalBounds(local);
                     for (int a = 0; a < 3; ++a)
