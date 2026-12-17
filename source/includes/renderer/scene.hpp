@@ -678,7 +678,7 @@ namespace RenderScene
         uint32_t FrameSerial;
         uint32_t SkippedByBudget;
         uint32_t DynamicCount; // prefix before the immutable world instances
-        uint32_t MotionOnly;   // same instance order, materials and textures
+        uint32_t MotionOnly;   // stable membership and bindings, may update poses and texture contents
         MeshResult MeshResults[MaxNewMeshes];
         FrameData Frame;
         EmissiveDraw Emission[MaxEmissiveDraws];

@@ -544,6 +544,7 @@ namespace
             size_t bytes;
             std::list<TextureKey>::iterator age;
             uint32_t signature;
+            uint32_t dimensions, format;
             bool fullRes = false;
             bool dirty = false;
         };
@@ -577,6 +578,10 @@ namespace
         static constexpr size_t LookupCount = 4096;
         std::array<TextureLookup, LookupCount> textureLookups{};
         uint64_t lookupHits = 0, lookupRequests = 0;
+        uint64_t textureDeltas = 0, deltaBytes = 0;
+        struct Refresh { TextureKey key; Protocol::TextureTier level; };
+        std::vector<Refresh> refresh;
+        bool refreshEffects = false;
         std::array<TextureTier, Protocol::TextureTierCount> textures;
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
         size_t textureBytes = 0;
@@ -601,6 +606,8 @@ namespace
             windowSlots.clear();
             signSamples.clear();
             fullGeneration = 1;
+            refresh.clear();
+            refreshEffects = false;
             TextureWrites::Reset();
             for (auto& tier : textures) tier = {};
             failedTextures.clear();
@@ -1046,21 +1053,19 @@ namespace
         return hash;
     }
 
-    bool ConsumeTextureWrites(uint64_t now)
+    void ConsumeTextureWrites(uint64_t now)
     {
         static std::unordered_set<uintptr_t> changed;
-        if (!TextureWrites::Drain(now,changed)) return false;
-        bool active = false;
+        if (!TextureWrites::Drain(now,changed)) return;
         for (auto& tier : link.textures)
             for (auto& [key,slot] : tier.slots)
-                if (changed.contains(key.d3d))
-                {
-                    slot.dirty = true;
-                    const auto failed = link.failedTextures.find(key);
-                    active |= slot.lastUsedSerial == tier.lastFull &&
-                        (failed == link.failedTextures.end() || failed->second <= now);
-                }
-        return active;
+            {
+                if (!changed.contains(key.d3d)) continue;
+                if (!key.texture) link.refreshEffects = true;
+                else if (!slot.dirty && slot.lastUsedSerial == tier.lastFull)
+                    link.refresh.push_back({key,RenderScene::TierForSlot(slot.index)});
+                slot.dirty = true;
+            }
     }
 
     bool TextureChanged(Connection::TextureTier& tier)
@@ -1092,7 +1097,7 @@ namespace
     };
 
     uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, Protocol::TextureTier level,
-        uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes)
+        uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool refreshOnly = false)
     {
         auto& tier = link.textures[uint32_t(level)];
         const uint32_t maxSlots = Protocol::TextureSlots(blasBudgetMiB.load(std::memory_order_relaxed), level);
@@ -1102,15 +1107,17 @@ namespace
         if (const auto found = tier.slots.find(key); found != tier.slots.end())
         {
             auto& slot = found->second;
-            if (slot.lastUsedSerial != serial)
+            if (!refreshOnly)
             {
+                if (slot.lastUsedSerial == serial) return slot.index;
                 slot.lastUsedSerial = serial;
                 tier.age.splice(tier.age.end(), tier.age, slot.age);
+                if (!slot.dirty && Signature(key) == slot.signature) return slot.index;
             }
-            else return slot.index;
-            if (!slot.dirty && Signature(key) == slot.signature) return slot.index;
+            else if (!slot.dirty) return slot.index;
             recycle = found;
         }
+        else if (refreshOnly) return 0;
         else if (tier.slots.size() == maxSlots)
         {
             recycle = tier.slots.find(tier.age.front());
@@ -1141,6 +1148,40 @@ namespace
             format = SafeGetD3DFormat(reinterpret_cast<IDirect3DTexture9*>(key.d3d));
         if (!format) return previousSlot;
 
+        // A refresh never removes a slot or changes full-packet membership.
+        // In particular, keep the age iterator and write observer alive.
+        const auto commit = [&](size_t size, bool fullRes) {
+            const uint32_t dimensions = width | (height << 16);
+            if (updating)
+            {
+                auto& slot = recycle->second;
+                if (!slot.dirty) link.shared->Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
+                link.textureBytes -= slot.bytes;
+                link.textureBytes += size;
+                slot.bytes = size;
+                slot.signature = Signature(key);
+                slot.dimensions = dimensions;
+                slot.format = format;
+                slot.fullRes = fullRes;
+                slot.dirty = false;
+                return slot.index;
+            }
+            uint32_t index = Protocol::TextureBase(level) + static_cast<uint32_t>(tier.slots.size()) + 1u;
+            if (recycle != tier.slots.end())
+            {
+                index = recycle->second.index;
+                link.textureBytes -= recycle->second.bytes;
+                TextureWrites::Forget(recycle->first.d3d);
+                tier.age.erase(recycle->second.age);
+                tier.slots.erase(recycle);
+            }
+            const auto age = tier.age.insert(tier.age.end(),key);
+            tier.slots.emplace(key,Connection::TextureSlot{index,serial,size,age,Signature(key),dimensions,format,fullRes});
+            TextureWrites::Watch(key.d3d);
+            link.textureBytes += size;
+            return index;
+        };
+
         // Native compressed BC1/BC2/BC3 bindless fast-path for all 4 tiers (up to 2048px Close/Detailed, 1024px Standard/Fallback).
         const uint32_t maxBcDim = (level == Protocol::TextureTier::Close || level == Protocol::TextureTier::Detailed) ? 2048u : 1024u;
         const bool canBindlessBc = !key.lens && key.d3d &&
@@ -1152,7 +1193,7 @@ namespace
             auto& bcBudget = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
             if (!bcBudget)
             {
-                link.moreToSend = true;
+                if (!refreshOnly) link.moreToSend = true;
                 return previousSlot;
             }
             const uint32_t bcFlag = format == FmtDxt1 ? Protocol::TextureFlags::Bc1 :
@@ -1168,7 +1209,7 @@ namespace
             const Protocol::TextureRecord chain{ 1u,width,height,bcFlag | (levels << Protocol::TextureFlags::MipShift) };
             if (Protocol::TexturePayloadBytes(chain) > avail)
             {
-                link.moreToSend = true;
+                if (!refreshOnly) link.moreToSend = true;
                 return previousSlot;
             }
             if (TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, payload, avail, copiedMips, copiedBytes))
@@ -1177,26 +1218,13 @@ namespace
                 if (cost <= bcBudget)
                 {
                     bcBudget -= cost;
-                    uint32_t slot = Protocol::TextureBase(level) + static_cast<uint32_t>(tier.slots.size()) + 1u;
-                    if (recycle != tier.slots.end())
-                    {
-                        slot = recycle->second.index;
-                        link.textureBytes -= recycle->second.bytes;
-                        if (updating && !recycle->second.dirty) link.shared->Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
-                        if (!updating) TextureWrites::Forget(recycle->first.d3d);
-                        tier.age.erase(recycle->second.age);
-                        tier.slots.erase(recycle);
-                    }
-                    const auto age = tier.age.insert(tier.age.end(), key);
-                    tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, copiedBytes, age, Signature(key), true });
-                    if (!updating) TextureWrites::Watch(key.d3d);
-                    link.textureBytes += copiedBytes;
+                    const auto slot = commit(copiedBytes,true);
                     const Protocol::TextureRecord record{ slot, width, height, bcFlag | (copiedMips << Protocol::TextureFlags::MipShift) };
                     std::memcpy(dst, &record, sizeof(record));
                     bytes += sizeof(Protocol::TextureRecord) + copiedBytes;
                     return slot;
                 }
-                link.moreToSend = true;
+                if (!refreshOnly) link.moreToSend = true;
                 return previousSlot;
             }
         }
@@ -1212,7 +1240,7 @@ namespace
         const bool large = level == Protocol::TextureTier::Close && decodeCost > remaining && !budget.largeDecoded;
         if ((!large && decodeCost > remaining) || needed > Protocol::TextureCapacity - bytes)
         {
-            link.moreToSend = true;
+            if (!refreshOnly) link.moreToSend = true;
             return previousSlot;
         }
         budget.largeDecoded |= large;
@@ -1243,21 +1271,7 @@ namespace
             return previousSlot;
         }
 
-        uint32_t slot = Protocol::TextureBase(level) + static_cast<uint32_t>(tier.slots.size()) + 1u;
-        if (recycle != tier.slots.end())
-        {
-            slot = recycle->second.index;
-            link.textureBytes -= recycle->second.bytes;
-            if (updating && !recycle->second.dirty) link.shared->Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
-            if (!updating) TextureWrites::Forget(recycle->first.d3d);
-            tier.age.erase(recycle->second.age);
-            tier.slots.erase(recycle);
-        }
-        const auto age = tier.age.insert(tier.age.end(), key);
-        tier.slots.emplace(key, Connection::TextureSlot{ slot, serial, pixelBytes, age, Signature(key) });
-        if (!updating) TextureWrites::Watch(key.d3d);
-        link.textureBytes += pixelBytes;
-
+        const auto slot = commit(pixelBytes,false);
         // The game's G-buffer albedo is used directly by deferred_lighting, so no sRGB decode here.
         const Protocol::TextureRecord record{ slot, outW, outH, 0u };
         std::memcpy(dst, &record, sizeof(record));
@@ -4416,8 +4430,62 @@ namespace
         const TextureKey key{0,binding.d3d,0,false};
         const auto found = slots.find(key);
         if (found != slots.end()) link.shared->Billboards[idx].TextureSlot = found->second.index;
-        if (streaming && (found == slots.end() || found->second.dirty) && !link.failedTextures.contains(key))
-            link.moreToSend = true;
+        if (streaming && !link.failedTextures.contains(key))
+        {
+            if (found == slots.end()) link.moreToSend = true;
+            else if (found->second.dirty) link.refreshEffects = true;
+        }
+    }
+
+    // Texture-only packets share the stable-membership path with pose refits.
+    // Revalidate world bindings before reading them. Effect pointers are usable
+    // only while this frame holds the corresponding COM references.
+    uint32_t RefreshTextures(Protocol::Shared& shared, uint64_t now)
+    {
+        if (link.refresh.empty() && !link.refreshEffects) return 0;
+        TextureDecodeBudget budget;
+        size_t bytes = 0;
+        std::erase_if(link.refresh,[&](const Connection::Refresh& work) {
+            const auto& key = work.key;
+            auto& tier = link.textures[uint32_t(work.level)];
+            const auto it = tier.slots.find(key);
+            if (it == tier.slots.end() || !it->second.dirty || it->second.lastUsedSerial != tier.lastFull) return true;
+            const auto& slot = it->second;
+            const auto header = Read<TextureHeader>(key.texture+0x18);
+            if (!header.Valid() || header.d3d != key.d3d || Read<uintptr_t>(key.texture+0x48) != key.pixels ||
+                (uint32_t(header.width) | (uint32_t(header.height)<<16)) != slot.dimensions || header.format != slot.format)
+            {
+                link.moreToSend = true;
+                return true;
+            }
+            PublishTextureTier(key,header.width,header.height,work.level,tier.lastFull,now,budget,bytes,true);
+            return !slot.dirty || link.failedTextures.contains(key);
+        });
+        if (link.refreshEffects)
+        {
+            link.refreshEffects = false;
+            constexpr auto level = Protocol::TextureTier::Standard;
+            auto& tier = link.textures[uint32_t(level)];
+            std::bitset<Protocol::MaxTextureSlots> visited;
+            for (uint32_t i=0; i<shared.BillboardCount; ++i)
+            {
+                const auto& binding = pendingBillboardTex[i];
+                const uint32_t index = shared.Billboards[i].TextureSlot;
+                if (!binding.d3d || !index || index > visited.size() || visited[index-1]) continue;
+                visited.set(index-1);
+                const TextureKey key{0,binding.d3d,0,false};
+                const auto it = tier.slots.find(key);
+                if (it == tier.slots.end() || it->second.index != index || !it->second.dirty) continue;
+                PublishTextureTier(key,binding.width,binding.height,level,tier.lastFull,now,budget,bytes,true);
+            }
+        }
+        if (bytes)
+        {
+            ++link.textureDeltas;
+            link.deltaBytes += bytes;
+            reportedTextureBytes.store(link.textureBytes,std::memory_order_relaxed);
+        }
+        return uint32_t(bytes);
     }
 
     // Consume a CPU copy only. Never read a mapped device buffer here.
@@ -7115,9 +7183,7 @@ namespace
             if (!RenderScene::AppendGeometry(shared,written,record,source)) return false;
         }
         shared.GeometryBytes = static_cast<uint32_t>(written);
-        shared.TextureBytes = 0;
         shared.MotionOnly = 1;
-        ++shared.Serial;
         ++link.fastPackets;
         return true;
     }
@@ -7264,10 +7330,13 @@ namespace
                 FusionLog::Write("RayTracing", "Transfers", "texture slots reused in packet %llu/%llu\n",
                     link.lookupHits, link.lookupRequests);
             link.lookupHits = link.lookupRequests = 0;
+            if (debugSceneLog && link.textureDeltas)
+                FusionLog::Write("RayTracing","Transfers","texture deltas %llu, %llu KiB\n",link.textureDeltas,link.deltaBytes/1024);
+            link.textureDeltas = link.deltaBytes = 0;
             link.fastPackets = link.fullPackets = link.remapAttempts = link.remapSuccesses = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
         }
-        if (ConsumeTextureWrites(now)) link.moreToSend = true;
+        ConsumeTextureWrites(now);
         if (!link.moreToSend && std::ranges::any_of(link.textures, TextureChanged))
             link.moreToSend = true;
         // A sampler swap needs a new texture assignment. Ordinary UV animation keeps
@@ -7299,22 +7368,39 @@ namespace
         }
         const bool sameGeometry = snapshot == link.sent || (snapshot && link.sent && snapshot->geometrySerial &&
             snapshot->geometrySerial == link.sent->geometrySerial);
+        // Never overwrite an unconsumed mesh or texture upload with a delta.
+        if (!sceneChanged && link.sent && shared.Serial != shared.SeenSerial)
+        {
+            PublishSigns(shared,link.sent.get());
+            return;
+        }
         if (!sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
             !link.moreToSend && !costsChanged && !retryTexture)
         {
+            if (const auto bytes = RefreshTextures(shared,now))
+            {
+                shared.GeometryBytes = 0;
+                shared.TextureBytes = bytes;
+                shared.MotionOnly = 1;
+                ++shared.Serial;
+            }
             PublishSigns(shared, snapshot.get());
             link.sent = std::move(snapshot);
             return;
         }
 
         if (snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
-            !sweepCaches && (shared.Serial - shared.SeenSerial <= 1u) && PublishMotion(shared, *snapshot))
+            !sweepCaches && PublishMotion(shared, *snapshot))
         {
+            shared.TextureBytes = RefreshTextures(shared,now);
+            ++shared.Serial;
             PublishSigns(shared, snapshot.get());
             link.sent = std::move(snapshot);
             return;
         }
         ++link.fullPackets;
+        link.refresh.clear();
+        link.refreshEffects = false;
         lampOwners.clear();
         damageOwners.clear();
         damageTriangleBuckets.fill(false);

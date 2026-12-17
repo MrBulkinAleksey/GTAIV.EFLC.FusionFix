@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <cmath>
 #include <climits>
 #include <map>
@@ -454,6 +455,10 @@ namespace DxrScene
         mutable VisibilityGrid staticGrid{};
         struct Footprint { float lo[2], hi[2]; uint32_t key; };
         std::vector<Footprint> footprints;
+        // Only diffuse bindings participate in the static coverage map,
+        // opacity micromaps and resident metadata's missing-texture fallback.
+        std::bitset<Protocol::MaxTextureSlots> staticDiffuse;
+        bool staticDiffuseChanged = false;
         mutable bool gridCached = false;
         mutable float gridXY[2]{};
         mutable uint32_t geometryCells[256]{};
@@ -1495,6 +1500,7 @@ namespace DxrScene
                 const uint64_t payloadBytes = Protocol::TexturePayloadBytes(record);
                 if (payloadBytes > shared->TextureBytes - pixelsOffset)
                     break;
+                staticDiffuseChanged |= staticDiffuse[index];
                 constexpr uint32_t closeSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Close);
                 constexpr uint32_t detailedSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Detailed);
                 constexpr uint32_t standardSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Standard);
@@ -2789,6 +2795,7 @@ namespace DxrScene
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
             Barrier(nullptr);
             UploadAtlas();
+            staticDiffuseChanged = false;
             UploadTextures();
             opacitySlots.clear();
             if (hardwareOpacity && hasNewMeshes)
@@ -2902,8 +2909,10 @@ namespace DxrScene
             // Only reuse a static tail when the dynamic prefix has the same length.
             const bool comparable = placedInstances == shared->InstanceCount &&
                 previousDescs.size() == placedInstances && !residentMeta.empty();
-            const bool motion = shared->MotionOnly && !(hardwareOpacity && shared->TextureBytes) && !residentMeta.empty() && !newBottoms && shared->DynamicCount <= shared->InstanceCount &&
-                comparable && previousDynamicCount == shared->DynamicCount;
+            // Compaction can move a BLAS without changing its mesh ID. A
+            // texture delta can invalidate coverage without changing a slot.
+            const bool motion = shared->MotionOnly && !evicted && !staticDiffuseChanged && !newBottoms &&
+                shared->DynamicCount <= shared->InstanceCount && comparable && previousDynamicCount == shared->DynamicCount;
             const auto dynamic = shared->DynamicCount;
             const auto total = shared->InstanceCount;
             const auto* fixed = shared->Instances + dynamic;
@@ -2920,7 +2929,7 @@ namespace DxrScene
                     (total > dynamic && std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)) != 0);
                 const bool sameTail = ordered && oldSize == total && previousDynamicCount == dynamic &&
                     total > dynamic && !geometryChanged;
-                reuseStatic = sameTail && comparable && !newBottoms && !shared->TextureBytes && !evicted &&
+                reuseStatic = sameTail && comparable && !newBottoms && !staticDiffuseChanged && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
                     std::all_of(shared->Instances,shared->Instances+dynamic,
                         [&](const auto& inst) { return bottoms.contains(inst.Id); });
@@ -2997,6 +3006,7 @@ namespace DxrScene
             if (!reuseStatic)
             {
                 staticStorefronts = staticEmissives = 0;
+                staticDiffuse.reset();
                 footprints.clear();
                 gridCached = false;
             }
@@ -3028,7 +3038,10 @@ namespace DxrScene
                     for (auto word : std::bit_cast<std::array<uint32_t,sizeof(instance)/4>>(instance))
                         box.key = (box.key ^ word)*16777619u;
                     if (instance.DiffuseTextureSlot && instance.DiffuseTextureSlot <= coverage.size())
+                    {
+                        staticDiffuse.set(instance.DiffuseTextureSlot-1);
                         box.key ^= coverage[instance.DiffuseTextureSlot-1].version * 0x85ebca6bu;
+                    }
                     for (int a=0; a<2; ++a)
                     {
                         const auto& m = desc.Transform[a];

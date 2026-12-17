@@ -72,6 +72,8 @@ namespace SceneReplay
             }
             std::fprintf(file.get(),"instances with wake dimensions %u\n",footprints);
             if (!r.changed) continue;
+            if (r.motionOnly && r.textures)
+                std::fprintf(file.get(),"texture delta bytes %u pose bytes %u\n",r.textures,r.geometry);
             for (size_t pos=0; pos<packet.TextureBytes;)
             {
                 RS::TextureRecord t;

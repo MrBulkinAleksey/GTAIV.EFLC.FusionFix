@@ -179,9 +179,25 @@ namespace RenderScene
             return f;
         }
 
+        // Retain the acknowledged scene and all its slot assignments. A delta
+        // may carry texture bytes and pose refits together. Refresh the camera,
+        // lights and transient effects before publishing the next frame.
+        FrameData* BeginUpdate(uint32_t index)
+        {
+            if (packet.Signature != Magic || !packet.FrameSerial || packet.Serial != packet.SeenSerial ||
+                packet.Result != Status::Ready || packet.InstanceCount > MaxInstances ||
+                packet.DynamicCount > packet.InstanceCount) return nullptr;
+            packet.MotionOnly = 1;
+            packet.GeometryBytes = packet.TextureBytes = packet.BillboardCount = meshes = 0;
+            packet.Frame.FrameIndex = index;
+            packet.Frame.LightCount = 0;
+            return &packet.Frame;
+        }
+
         bool Mesh(const Geometry& mesh, MeshView src)
         {
             const bool upload = !(mesh.Flags & GeometryFlags::VertexUpdate);
+            if (packet.MotionOnly && upload) return false;
             size_t cursor = packet.GeometryBytes;
             if ((upload && meshes >= MaxNewMeshes) || !AppendGeometry(packet,cursor,mesh,src)) return false;
             packet.GeometryBytes = uint32_t(cursor);
@@ -193,7 +209,7 @@ namespace RenderScene
 
         bool Place(const Instance& item, bool moving)
         {
-            if (packet.InstanceCount >= MaxInstances || (moving && packet.InstanceCount != packet.DynamicCount))
+            if (packet.MotionOnly || packet.InstanceCount >= MaxInstances || (moving && packet.InstanceCount != packet.DynamicCount))
                 return false;
             packet.Instances[packet.InstanceCount++] = item;
             if (moving) ++packet.DynamicCount;
