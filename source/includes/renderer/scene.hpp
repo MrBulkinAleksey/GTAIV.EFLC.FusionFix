@@ -276,6 +276,7 @@ namespace RenderScene
         constexpr uint32_t Vehicle = 1u << 2;
         constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
         constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
+        constexpr uint32_t FixedSource = 1u << 9; // small phased light, deterministic direct visibility
         constexpr uint32_t DxrContact = 1u << 8; // native contact disabled for this light
         constexpr uint32_t OutdoorFill = 1u << 7; // drawn exterior point fill without a pane
         constexpr uint32_t Cinematic = 1u << 6;

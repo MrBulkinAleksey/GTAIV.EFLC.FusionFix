@@ -183,6 +183,7 @@ static const uint LightFlagVehicle = 4u;
 // Geometry history W stores distance, -1 for sky, -2 for mixed emission or -(tag+1).
 static const float TransientEmission = -2.0;
 static const uint LightFlagEmergency = 16u;
+static const uint LightFlagFixedSource = 512u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
@@ -2365,6 +2366,17 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
 #endif
 }
 
+// A fill inside a moving shell must not illuminate surfaces through its
+// floor. Test against the current pose, leaving a small gap at the emitter.
+bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass)
+{
+    if (!(giMode & 64u) || !(light.flags & LightFlagVehicle)) return false;
+    float3 origin = pos+n*0.012;
+    float3 delta = light.position-origin;
+    float d = length(delta);
+    return SecondaryShadow(origin,delta/max(d,1e-4),max(0.0,d-0.09),1u,probePass);
+}
+
 struct LightIterator
 {
     uint cluster;
@@ -3201,7 +3213,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (light.flags & LightFlagFill)
         {
             const float wrap = saturate(dot(normal, dir) * 0.5 + 0.5);
-            diffuse += albedo * light.color * (attenDist * wrap * wrap * 0.5);
+            if (wrap > 0.0 && !OccludedFill(light,worldPos,normal,probePass))
+                diffuse += albedo * light.color * (attenDist * wrap * wrap * 0.5);
             continue;
         }
 
@@ -3211,8 +3224,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         // Driver fallback. Keep direct lighting without the extra local shadow and sign rays.
         diffuse += albedo * light.color * atten;
 #else
-        // A brief flash must not depend on which weaker lights the reservoir picked.
-        if (light.flags & LightFlagEmergency)
+        // Small phased sources can sit next to their own housing. Test the
+        // centre every frame so neither rank changes nor area jitter blink them.
+        if ((light.flags & LightFlagEmergency) || ((giMode & 64u) && (light.flags & LightFlagFixedSource)))
         {
             const float dist = sqrt(distSq);
             if (!SecondaryShadow(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35),1u,probePass))
@@ -3344,7 +3358,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             uint id = CurrentLightIndex(packed & 255u);
             if (id >= lightCount || id == best[0] || id == best[1] || id == best[2] || id == best[3]) continue;
             LocalLight l = lights[id];
-            if ((l.flags & (LightFlagFill | LightFlagEmergency)) || (l.halfSpacing > 0.0 && (l.flags & LightFlagSpot))) continue;
+            if ((l.flags & (LightFlagFill | LightFlagEmergency)) ||
+                ((giMode & 64u) && (l.flags & LightFlagFixedSource)) || (l.halfSpacing > 0.0 && (l.flags & LightFlagSpot))) continue;
             float3 delta = l.position-worldPos;
             float d2 = dot(delta,delta);
             float range = 1.0-d2*l.inverseRadius*l.inverseRadius;

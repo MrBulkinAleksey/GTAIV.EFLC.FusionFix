@@ -3865,6 +3865,9 @@ namespace
         }
         if (light->mFlags & rage::LF_FILLER)
             entry.Flags |= Protocol::LightFlags::Fill;
+        // Fire and explosion lights also carry LF_TRAFFIC, together with LF_MAP.
+        if ((light->mFlags & (rage::LF_TRAFFIC | rage::LF_MAP | rage::LF_VEHICLE)) == rage::LF_TRAFFIC)
+            entry.Flags |= Protocol::LightFlags::FixedSource;
         if (light->mFlags & rage::LF_VEHICLE)
         {
             entry.Flags |= Protocol::LightFlags::Vehicle;
@@ -4845,7 +4848,15 @@ namespace
         ranked.reserve(lights.size());
         for (size_t i = 0; i < lights.size(); ++i)
         {
-            const float s = (lights[i].Flags & Protocol::LightFlags::DxrContact) ? FLT_MAX : score(lights[i]);
+            const auto& light = lights[i];
+            float s = score(light);
+            if (light.Flags & Protocol::LightFlags::DxrContact) s = FLT_MAX;
+            else if ((light.Flags & Protocol::LightFlags::FixedSource) && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
+            {
+                const Vector delta = eye-Vector{light.Position[0],light.Position[1],light.Position[2]};
+                const float d2 = Dot(delta,delta);
+                if (d2 < 40.f*40.f) s = 1.e6f/(1.f+d2);
+            }
             ranked.emplace_back(std::isfinite(s) ? -s : 0.0f, i);
         }
         std::partial_sort(ranked.begin(), ranked.begin() + Protocol::MaxLights, ranked.end());

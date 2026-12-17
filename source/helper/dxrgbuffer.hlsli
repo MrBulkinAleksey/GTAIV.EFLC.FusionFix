@@ -1311,7 +1311,8 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
         float3 dir = delta*rsqrt(d2);
         if (l.flags & LightFlagFill)
         {
-            irradiance += l.color*PointFillAttenuation(falloff,dot(n,dir));
+            float fill = PointFillAttenuation(falloff,dot(n,dir));
+            if (fill > 0.0 && !OccludedFill(l,at,n,false)) irradiance += l.color*fill;
             continue;
         }
         float3 value = l.color*DirectAttenuation(l,n,dir,RangeAttenuation(l,falloff));
