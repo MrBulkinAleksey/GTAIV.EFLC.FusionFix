@@ -2438,6 +2438,10 @@ public:
                     ? float(CClock::GetHours()) + float(CClock::GetMinutes()) / 60.0f
                     : 12.0f;
                 const float rainNow = CWeather::Rain ? std::clamp(*CWeather::Rain, 0.0f, 1.0f) : 0.0f;
+                // Ground wetness follows evaporation after precipitation stops.
+                // Match WetGround's full-rain reference for airborne effects.
+                rtInput.Fx.Rain[3] = CWeather::Rain && std::isfinite(rainNow) ?
+                    std::clamp(rainNow / 0.7f,0.f,1.f) : std::clamp(rtInput.Wetness,0.f,1.f);
                 auto weatherProps = [](CWeather::eWeatherType w, float& cloud, float& fog) {
                     switch (w)
                     {

@@ -6751,13 +6751,16 @@ namespace
         const auto time = out.WaterTimeMs;
         static uint32_t lastTime = 0;
         static float retained[3]{};
-        const float rain = std::clamp(out.Wetness, 0.f, 1.f);
+        const float ground = std::clamp(out.Wetness, 0.f, 1.f);
+        const float rain = currentFrame.Fx.Rain[3];
         const float dt = float(time - lastTime) * 0.001f;
         const float drySeconds[] = {85.f, 38.f, 60.f};
         for (int i = 0; i < 3; ++i)
         {
-            if (!lastTime || dt > 5.f || !(out.Flags & Protocol::ReflectionFlags::HistoryValid)) retained[i] = rain;
-            retained[i] = (std::max)(rain, retained[i] - dt / drySeconds[i]);
+            const float target = i ? rain : ground;
+            if (!lastTime || dt > 5.f || !(out.Flags & Protocol::ReflectionFlags::HistoryValid))
+                retained[i] = i ? (std::max)(ground,rain) : ground;
+            retained[i] = (std::max)(target, retained[i] - dt / drySeconds[i]);
             out.Fx.Rain[i] = retained[i];
         }
         out.Fx.Rain[3] = rain;

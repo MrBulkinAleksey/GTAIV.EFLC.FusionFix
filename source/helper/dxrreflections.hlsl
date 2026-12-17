@@ -54,7 +54,7 @@ struct SceneSprite
 };
 cbuffer SceneEffects : register(b2)
 {
-    float4 surfaceWetness;
+    float4 surfaceWetness; // surface films XYZ, active precipitation W
     uint debugView, areaCount, distantCount, particleCount;
     float4 dimmers[256];
     AreaEmitter areaLights[8];
@@ -517,6 +517,7 @@ struct HitInfo
     bool ticker;
     bool emissionChanged;
     bool staticBuilding;
+    bool dry;
     bool foliage;
     bool textured;
     uint diffuseSlot;
@@ -1305,6 +1306,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint address = instanceId * MetaStride;
     const uint4 stamp = instanceMeta.Load4(address + 80u);
     const uint4 surface = instanceMeta.Load4(address + 96u);
+    info.dry = (surface.x & 1u) != 0u;
     const uint profile = (surface.x & 16384u) ? ((meta.w >> 24u) & 7u) : 0u;
     float4 detail = 0.0;
     float dirtMask = -1.0;
@@ -1659,14 +1661,18 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const bool cloth = ((meta.y >> 24) & 8u) || (stamp.w & 1048576u);
     float damp = isVehicle ? surfaceWetness.y : cloth ? surfaceWetness.z : surfaceWetness.x;
     damp *= smoothstep(isVehicle || cloth ? -0.5 : 0.35, 0.95, info.worldNormal.z);
-    if ((stamp.w & (512u | 16384u)) || (surface.x & 1u)) damp = 0.0;
+    if ((stamp.w & (512u | 16384u)) || info.dry) damp = 0.0;
     if (surface.x & 16u) damp *= 0.5;
 #ifndef DXR_COMPACT_TRACE
     // Limit extra roof queries to wet, nearby hits.
     if (damp > 0.01 && info.t < (coarse ? 8.0 : 28.0))
     {
         float3 origin = ray.Origin + ray.Direction * info.t + info.worldNormal * 0.04;
-        if (TraceShadowAny(origin,float3(0,0,1),24.0)) damp = 0.0;
+        if (TraceShadowAny(origin,float3(0,0,1),24.0))
+        {
+            info.dry = true;
+            damp = 0.0;
+        }
         else if (!(qualityFlags & 32u) && !cloth && !coarse)
         {
             // Keep paint variations attached to the car. Recesses in the
@@ -2929,7 +2935,7 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
 float CloudShadowAt(float3 worldPos)
 {
     if (!(giMode & 2097152u) || interiorFactor > 0.5 || sunDirection.z < 0.05) return 1.0;
-    float rawCover = max(gridOrigin.z, wetness * 0.88);
+    float rawCover = max(gridOrigin.z, surfaceWetness.w * 0.88);
     if (rawCover <= 0.16) return 1.0;
     float cover = clamp(rawCover, 0.16, 0.95);
     float t = max(0.0, (1050.0 - worldPos.z) / max(sunDirection.z, 0.12));
@@ -8128,7 +8134,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
         ray.TMax = maxRayDistance * (1.0 - budgetPressure * 0.45);
         if (ray.Direction.z > 0.0)
         {
-            const float rough = 0.015 + 0.09 * saturate(length(g.xy) + wetness * 0.35);
+            const float rough = 0.015 + 0.09 * saturate(length(g.xy) + surfaceWetness.w * 0.35);
             if (flags & FlagRoughRays)
                 ray.Direction = normalize(ray.Direction + LightDisk(ray.Direction,state) * min(rough,ray.Direction.z));
             HitInfo hit;

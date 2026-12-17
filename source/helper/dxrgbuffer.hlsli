@@ -132,7 +132,8 @@ void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurfac
     s.geometry = uint4(asuint(hit.t),oct.x | (oct.y << 16u),RasterHalf(hit.albedo.rg),
         RasterHalf(float2(hit.albedo.b,hit.specular)));
     // Reuse family bits 1..5 for coat roughness and 6..7 for the flake response.
-    uint bits = (hit.family & 0xffff01u) | (hit.coatCode<<1u) | (hit.flakes<<6u) | (moving ? 1u<<24 : 0u) | (hit.ticker ? 1u<<25 : 0u) |
+    // Ticker already has bit 25. Preserve rain exclusion in its former duplicate.
+    uint bits = (hit.family & 0xfffe01u) | (hit.dry ? 256u : 0u) | (hit.coatCode<<1u) | (hit.flakes<<6u) | (moving ? 1u<<24 : 0u) | (hit.ticker ? 1u<<25 : 0u) |
         (hit.customPbr ? 1u<<26 : 0u) | (hit.foliage ? 1u<<27 : 0u) | (water ? 1u<<28 : 0u) |
         (hit.frontFace ? 1u<<29 : 0u) | (hit.staticBuilding ? 1u<<30 : 0u);
     s.material.xy = uint2(RasterHalf(float2(hit.roughness,hit.metallic)),bits);
@@ -372,11 +373,12 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         hit.dynamic = true;
     }
     // Keep sheltered surfaces under bridges, roofs and tunnels dry when raining.
-    if ((giMode & 64u) && solid && !water && wetness > 0.1 && hit.worldNormal.z > 0.65 && !hit.dynamic && hit.roughness < 0.38)
+    if ((giMode & 64u) && solid && !water && !hit.dry && wetness > 0.1 && hit.worldNormal.z > 0.65 && !hit.dynamic && hit.roughness < 0.38)
     {
         float3 wp = ray.Origin + hit.t * ray.Direction + hit.worldNormal * 0.12;
         if (interiorFactor > 0.5 || TraceShadowAny(wp, float3(0, 0, 1), 45.0))
         {
+            hit.dry = true;
             hit.roughness = max(hit.roughness, 0.58);
             hit.specular = min(hit.specular, 0.045);
         }
@@ -487,7 +489,8 @@ HitInfo RasterMaterial(RasterSurface s)
     h.roughness = rm.x;
     h.metallic = rm.y;
     uint bits = s.material.y;
-    h.family = bits & 0xffff01u;
+    h.dry = (bits & 256u) != 0u;
+    h.family = (bits & 0xfffe01u) | ((bits & (1u<<25)) ? 256u : 0u);
     h.coatCode = (bits>>1u)&31u;
     h.flakes = (bits>>6u)&3u;
     h.dynamic = (bits & (1u<<24)) != 0u;
@@ -750,7 +753,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
 {
     float up = saturate(dir.z);
     float daylight = saturate(1.0-nightEmission);
-    float storm = saturate(wetness*0.75 + max(0.0,gridOrigin.z-0.65)*1.4);
+    float storm = saturate(surfaceWetness.w*0.75 + max(0.0,gridOrigin.z-0.65)*1.4);
     float3 zenith = max(skyZenithColor, lerp(float3(0.015,0.025,0.05), float3(0.14,0.36,0.82), daylight));
     float3 horizon = max(skyHorizonColor, lerp(float3(0.03,0.04,0.065), float3(0.42,0.56,0.78), daylight));
     float3 sky = lerp(horizon,zenith,pow(up,0.52));
@@ -813,7 +816,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     // 3D curved-shell volumetric cumulus raymarcher (adaptive empty-space stepping + dual-lobe HG).
     if ((giMode & 2097152u) && up > 0.015)
     {
-        float cover = clamp(max(gridOrigin.z, wetness * 0.88), 0.40, 0.95);
+        float cover = clamp(max(gridOrigin.z, surfaceWetness.w * 0.88), 0.40, 0.95);
         float stratus = smoothstep(0.55, 0.92, cover);
         float baseH = 850.0;
         float thick = lerp(1200.0, 800.0, stratus);
@@ -895,7 +898,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
                 sky = lerp(sky, cloudRgb, cloudAlpha);
             }
         }
-        if (wetness > 0.7 && gridOrigin.z > 0.85)
+        if (surfaceWetness.w > 0.7 && gridOrigin.z > 0.85)
         {
             float cycle = floor(waterTime * 0.14);
             float phase = frac(waterTime * 0.14);
@@ -1028,7 +1031,7 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
 float3 RainStreaks(RayDesc ray, float reach)
 {
     if (interiorFactor > 0.5) return 0.0;
-    float rainStrength = smoothstep(0.35,0.85,wetness) * (1.0 - interiorFactor);
+    float rainStrength = smoothstep(0.35,0.85,surfaceWetness.w) * (1.0 - interiorFactor);
     if (rainStrength <= 0.0 || abs(ray.Direction.z) > 0.92) return 0.0;
     float horiz = max(length(ray.Direction.xy),1e-3);
     float angle = atan2(ray.Direction.y,ray.Direction.x);
@@ -1677,7 +1680,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     if (fastDiffuse)
     {
         // Analytic 1-step exponential fog for diffuse bounce (avoids full fogCells march + shadows).
-        float ext = exp(-min(reach, 96.0) * (0.0025 + wetness * 0.004));
+        float ext = exp(-min(reach, 96.0) * (0.0025 + surfaceWetness.w * 0.004));
         float3 airRgb = ambientColor * ambientScale * ((1.0 - ext) * 0.45);
         sum += throughput*(light*ext+airRgb);
         throughput *= ext;
@@ -1936,7 +1939,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         if (parity >= 21u)
         {
             float puddleMask = 0.0;
-            if (wetness > 0.05 && hit.worldNormal.z > 0.90 && hit.staticBuilding && !hit.foliage && hit.metallic < 0.25 && interiorFactor < 0.35)
+            if (!hit.dry && wetness > 0.05 && hit.worldNormal.z > 0.90 && hit.staticBuilding && !hit.foliage && hit.metallic < 0.25 && interiorFactor < 0.35)
             {
                 float2 wp = pos.xy * 0.19;
                 float n1 = sin(wp.x * 1.7 + cos(wp.y * 1.3)) * 0.5 + 0.5;
@@ -1950,7 +1953,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                     hit.roughness = lerp(hit.roughness, 0.035, puddleMask);
                     hit.specular = max(hit.specular, lerp(hit.specular, 0.045, puddleMask));
                     float3 flatN = float3(0.0, 0.0, 1.0);
-                    if (wetness > 0.25 && hit.t < 28.0)
+                    if (surfaceWetness.w > 0.25 && hit.t < 28.0)
                     {
                         float2 cell = floor(pos.xy * 1.8);
                         float2 loc = frac(pos.xy * 1.8) - 0.5;
@@ -1958,7 +1961,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                         float tR = frac(float(frame) * 0.022 + hCell);
                         float dR = length(loc);
                         float ring = sin((dR - tR * 0.48) * 42.0) * exp(-abs(dR - tR * 0.48) * 18.0) * (1.0 - tR);
-                        float2 rGrad = (loc / max(dR, 0.01)) * ring * (0.045 * saturate(wetness) * (1.0 - smoothstep(14.0, 28.0, hit.t)));
+                        float2 rGrad = (loc / max(dR, 0.01)) * ring * (0.045 * saturate(surfaceWetness.w) * (1.0 - smoothstep(14.0, 28.0, hit.t)));
                         flatN = normalize(float3(rGrad.x, rGrad.y, 1.0));
                     }
                     hit.worldNormal = normalize(lerp(hit.worldNormal, flatN, puddleMask * 0.92));
@@ -2691,7 +2694,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             if (all(isfinite(fx))) colour = colour*(1.0-saturate(fx.a))+max(0.0,fx.rgb);
         }
         float eyeWater = ((giMode & 64u) && waterFlags) ? LocalWater(EyePosition().xy) : -65504.0;
-        if ((giMode & 64u) && wetness > 0.35 && !water && EyePosition().z >= eyeWater)
+        if ((giMode & 64u) && surfaceWetness.w > 0.35 && !water && EyePosition().z >= eyeWater)
             colour += RainStreaks(ray,reach);
         // Underwater absorption and animated seabed caustics when camera is submerged.
         if ((giMode & 64u) && EyePosition().z < eyeWater-0.05)
@@ -3103,7 +3106,7 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         base = lerp(base, postFxTileRgb[hq.y][hq.x], saturate((bloomLuma - 0.9) * 0.35));
     }
     // Screen-space rain droplets on camera lens when outdoors in rain.
-    if (wetness > 0.35 && interiorFactor < 0.5 && EyePosition().z > 0.0)
+    if (surfaceWetness.w > 0.35 && interiorFactor < 0.5 && EyePosition().z > 0.0)
     {
         float2 uv = (float2(p) + 0.5) / float2(renderSize);
         float2 cell = uv * float2(18.0, 10.0);
@@ -3116,7 +3119,7 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         {
             float2 refractOff = d * (18.0 * (1.0 - r2 / 0.045));
             int2 rq = clamp(c + int2(round(refractOff)), int2(0, 0), int2(11, 11));
-            float dropAlpha = smoothstep(0.045, 0.012, r2) * smoothstep(0.35, 0.85, wetness) * (1.0 - interiorFactor);
+            float dropAlpha = smoothstep(0.045, 0.012, r2) * smoothstep(0.35, 0.85, surfaceWetness.w) * (1.0 - interiorFactor);
             base = lerp(base, postFxTileRgb[rq.y][rq.x] * 1.06, dropAlpha * 0.75);
         }
     }
