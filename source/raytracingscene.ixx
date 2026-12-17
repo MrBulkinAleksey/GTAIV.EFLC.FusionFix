@@ -5857,10 +5857,21 @@ namespace
                     {
                         waterZ = z;
                         const float threshold = body.boat ? 2.2f : object ? 0.5f : 1.05f;
-                        contact = body.heli ? 4u : h > threshold ? 7u : body.boat ? 3u : object ? 6u : isCar ? 5u : 1u;
-                        if (isPed && contact != 7u)
+                        namespace W = Protocol::WaterContact;
+                        contact = body.heli ? W::Downwash : h > threshold ? W::Airborne : body.boat ? W::Hull :
+                            object ? W::Solid : isCar ? W::Submerged : W::Wade;
+                        if (contact == W::Hull)
+                        {
+                            const auto& box = models[candidate.model].box;
+                            const float halfWidth = (box[1][0]-box[0][0])*0.5f;
+                            const float aft = -box[0][1], bow = box[1][1];
+                            if (halfWidth > 0.1f && halfWidth < 10.f && aft > 0.f && aft < 25.f && bow > 0.f && bow < 25.f)
+                                contact = W::HullShape(uint32_t((std::min)(255.f,halfWidth*100.f+0.5f)),
+                                    uint32_t(aft*10.f+0.5f),uint32_t(bow*10.f+0.5f));
+                        }
+                        if (isPed && contact != W::Airborne)
                             if (auto* pool = CPed::GetPedPool(); pool && Natives::IsCharSwimming(pool->GetIndex(reinterpret_cast<void*>(candidate.entity))))
-                                contact = 2u;
+                                contact = W::Swim;
                     }
                 }
             }
@@ -7060,7 +7071,7 @@ namespace
             auto& out = shared.Instances[link.dynamicSlots[i]];
             if (std::memcmp(out.Transform, inst.objectToWorld, sizeof(out.Transform)))
                 std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
-            out.Contact = inst.contact;
+            out.Contact = inst.part ? 0u : inst.contact;
             out.WaterZ = inst.waterZ;
             if (!inst.dynamicMeshId) continue;
             if (ShouldSkipDynamicRefit(shared.Frame, inst.objectToWorld, inst.dynamicMeshId)) continue;
@@ -7494,7 +7505,7 @@ namespace
                 if (index < link.dynamicSlots.size()) link.dynamicSlots[index] = instances;
                 auto& out = shared.Instances[instances++];
                 out.Id = meshId;
-                out.Contact = instance.contact;
+                out.Contact = instance.part ? 0u : instance.contact;
                 out.WaterZ = instance.waterZ;
                 out.Owner = uint32_t(instance.owner) ^ (instance.part * 2654435761u);
                 out.Flags = instance.flags | (instance.part ? Protocol::InstanceFlags::VehiclePart : 0u) |

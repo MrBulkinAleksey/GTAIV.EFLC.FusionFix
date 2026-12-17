@@ -34,6 +34,7 @@ namespace DxrReflections
         {
             float x, y, nx, ny, speed, strength;
             uint32_t born;
+            float width;
         };
         Trail trails[256]{};
         unsigned nextTrail = 0;
@@ -228,7 +229,7 @@ namespace DxrReflections
                         if (!sample.strength) continue;
                         const float age = float(time-sample.born)*0.001f;
                         if (age >= 6.f) { sample.strength = 0.f; continue; }
-                        const float width = 1.2f + age*sample.speed;
+                        const float width = sample.width + age*sample.speed;
                         const float fade = 1.f-age/6.f;
                         const float amplitude = sample.strength*fade*fade;
                         for (float side : {-1.f,1.f})
@@ -243,9 +244,10 @@ namespace DxrReflections
                 std::erase_if(previous, [&](const auto& pair) { return time - pair.second.time > 350u; });
                 for (const auto& inst : scene.MovingInstances())
                 {
-                    namespace I = RenderScene::InstanceFlags;
-                    if (!inst.Owner || !inst.Contact || !(inst.Flags & (I::Ped | I::Vehicle | I::Object)) || (inst.Flags & I::VehiclePart)) continue;
-                    Source p{inst.Transform[0][3], inst.Transform[1][3], inst.WaterZ, time, inst.Transform[2][3]-inst.WaterZ, inst.Contact};
+                    namespace W = RenderScene::WaterContact;
+                    const auto kind = inst.Contact & W::KindMask;
+                    if (!inst.Owner || !kind || kind > W::Airborne || (inst.Flags & RenderScene::InstanceFlags::VehiclePart)) continue;
+                    Source p{inst.Transform[0][3], inst.Transform[1][3], inst.WaterZ, time, inst.Transform[2][3]-inst.WaterZ, kind};
                     const float x = p.x - eye[0], y = p.y - eye[1];
                     if (!(x*x + y*y < 96*96 && std::isfinite(p.z))) continue;
                     auto [it, inserted] = previous.try_emplace(inst.Owner, p);
@@ -254,18 +256,17 @@ namespace DxrReflections
                     it->second = p;
                     const float dx = p.x - old.x, dy = p.y - old.y;
                     const float speed = std::sqrt(dx*dx + dy*dy) * 1000.f / float(time - old.time);
-                    const auto kind = inst.Contact;
                     if (!(speed < 50.f) || std::abs(p.z - old.z) > 2.f) continue;
-                    if (kind == 7u) continue;
+                    if (kind == W::Airborne) continue;
                     const float fall = (old.height - p.height)*1000.f / float(time-old.time);
-                    if (old.kind == 7u && kind != 4u && fall > 1.2f && fall < 45.f)
+                    if (old.kind == W::Airborne && kind != W::Downwash && fall > 1.2f && fall < 45.f)
                     {
                         const float impact = std::clamp(fall * 0.012f,0.025f,0.12f);
                         field->Push(p.x,p.y,impact,impact*8.f);
                         swell->Push(p.x,p.y,impact*0.55f);
                         waves.push_back({p,impact});
                     }
-                    if (kind == 4u)
+                    if (kind == W::Downwash)
                     {
                         const float intensity = std::clamp(1.f-(inst.Transform[2][3]-inst.WaterZ)/23.f,0.f,1.f);
                         for (int j = 0; j < 12; ++j)
@@ -277,16 +278,33 @@ namespace DxrReflections
                         }
                         continue;
                     }
-                    const bool ped = kind == 1 || kind == 2;
-                    if (speed < 0.3f && kind != 2u) continue;
-                    const float strength = ped ? -0.035f * std::clamp(speed/2.f,0.25f,1.f) :
+                    const bool swimmer = kind == W::Wade || kind == W::Swim;
+                    if (speed < 0.3f && kind != W::Swim) continue;
+                    const float strength = swimmer ? -0.035f * std::clamp(speed/2.f,0.25f,1.f) :
                         0.075f * (std::min)(1.f, speed / 6.f);
-                    if (kind == 3 && speed > 0.3f)
+                    if (kind == W::Hull && speed > 0.3f)
                     {
                         const float inv = 1.f/std::sqrt(dx*dx+dy*dy);
+                        const float ux = dx*inv, uy = dy*inv;
+                        float ax = ux, ay = uy, aft = 1.6f, width = 1.f;
+                        const float fx = inst.Transform[0][1], fy = inst.Transform[1][1];
+                        const float len = std::sqrt(fx*fx+fy*fy);
+                        const bool shaped = (inst.Contact >> 8) && len > 0.01f && std::isfinite(len);
+                        if (shaped)
+                        {
+                            // Use the trailing end even in reverse. Existing trail
+                            // samples keep their own heading and half width.
+                            const bool reverse = ux*fx+uy*fy < 0.f;
+                            const float direction = reverse ? -1.f : 1.f;
+                            ax = direction*fx/len;
+                            ay = direction*fy/len;
+                            aft = float((inst.Contact >> (reverse ? 24 : 16)) & 255u)*0.1f;
+                            width = (std::max)(0.25f,float((inst.Contact >> 8) & 255u)*0.01f);
+                        }
+                        const float sternX = p.x-ax*aft, sternY = p.y-ay*aft;
                         if (extended && speed > 2.f)
-                            trails[nextTrail++ % 256u] = {p.x-dx*inv*1.6f,p.y-dy*inv*1.6f,
-                                -dy*inv,dx*inv,(std::min)(4.8f,0.354f*speed),strength,time};
+                            trails[nextTrail++ % 256u] = {sternX,sternY,-ay,ax,
+                                (std::min)(4.8f,0.354f*speed),strength,time,width+0.2f};
                         // Deposit along the swept track so fast hulls leave a
                         // continuous pair of waves instead of isolated dots.
                         const int steps = std::clamp(int(std::ceil(1.f/(inv*Cell))),1,8);
@@ -295,21 +313,18 @@ namespace DxrReflections
                             for (int j = 0; j < steps; ++j)
                             {
                                 const float t = float(j)/steps;
-                                const float ux = dx*inv, uy = dy*inv;
-                                const float sternX = p.x-dx*t-ux*1.6f;
-                                const float sternY = p.y-dy*t-uy*1.6f;
-                                const float spread = 1.f+0.65f*t;
-                                field->Push(sternX-side*uy*spread,sternY+side*ux*spread,
-                                    strength/steps,8.f*strength);
-                                if (side > 0.f)
-                                    field->Push(sternX,sternY,-strength/steps,5.f*strength);
+                                const float tx = sternX-dx*t, ty = sternY-dy*t;
+                                const float spread = width+0.65f*t;
+                                field->Push(tx-side*ay*spread,ty+side*ax*spread,strength/steps,8.f*strength);
+                                if (side > 0.f) field->Push(tx,ty,-strength/steps,5.f*strength);
                             }
-                            swell->Push(p.x-(dx*3.f+side*dy*2.f)*inv,
-                                p.y-(dy*3.f-side*dx*2.f)*inv,strength*0.8f);
+                            swell->Push(sternX-ux*1.4f-side*ay*(width+1.f),
+                                sternY-uy*1.4f+side*ax*(width+1.f),strength*0.8f);
                         }
+                        if (shaped) { p.x = sternX; p.y = sternY; }
                     }
                     else field->Push(p.x,p.y,strength*0.62f);
-                    waves.push_back({p, strength, kind == 3 ? std::atan2(dy,dx) : 0.f, kind == 3});
+                    waves.push_back({p, strength, kind == W::Hull ? std::atan2(dy,dx) : 0.f, kind == W::Hull});
                 }
             }
             auto advance = [time](Field& layer, Grid& output) {

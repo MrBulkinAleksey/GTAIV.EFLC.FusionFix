@@ -168,6 +168,8 @@ Match the camera projection, jitter and viewport. Use single-sample 2D textures 
 
 Protocol 47 adds world-space effect triangles and rotated sprites to the per-frame billboard stream. Use a bounding sphere and `BillboardFlags::Triangle` with three centre-relative offsets, binary16 UV pairs and RGBA8 colours. The alpha comparison mask selects less, equal and greater outcomes against the reference byte. A zero mask disables the test. `Multiply` filters the underlying colour. Quads accept a rotation in radians. Format 6 stores these fields, and the reader zero-extends the previous 64-byte records. The `effects` line in `--scene-info` reports what reached each frame.
 
+Use `WaterContact::HullShape` for a moving hull with a known half width in centimetres and aft and forward lengths in decimetres. The forward axis is column 1 of the object transform. Set `WaterZ` and a stable nonzero `Owner`. One source per owner deposits a wake. A plain `Hull` uses the previous velocity-based estimate.
+
 Optional inputs introduced in protocol 46 are part of each frame, including frames that reuse geometry.
 
 - `FrameData::Materials.Normals` describes up to four normal swizzles. A one-based index starting at `SurfaceFlags::NormalLayoutShift` selects a rule. The shader takes X from `XBelow` when the sample dotted with `Mask` is at most `Threshold`, otherwise from `XAbove`. Set both indices equal for a fixed swizzle. Zero selects RG. Screen normals default to RGB UNORM. A positive `ChannelScale` enables fractional refinement from alpha.

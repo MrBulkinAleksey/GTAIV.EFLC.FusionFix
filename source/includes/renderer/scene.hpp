@@ -267,6 +267,18 @@ namespace RenderScene
         constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 
+    namespace WaterContact
+    {
+        constexpr uint32_t KindMask = 255u;
+        constexpr uint32_t Wade = 1u, Swim = 2u, Hull = 3u, Downwash = 4u, Submerged = 5u, Solid = 6u, Airborne = 7u;
+        // Projected half width and distances along the local forward axis.
+        // Zero extra bytes retain the point-source wake used by older archives.
+        constexpr uint32_t HullShape(uint32_t halfWidthCm, uint32_t aftDm, uint32_t forwardDm)
+        {
+            return Hull | ((halfWidthCm & 255u) << 8) | ((aftDm & 255u) << 16) | ((forwardDm & 255u) << 24);
+        }
+    }
+
     struct Instance
     {
         uint64_t Id;
@@ -277,7 +289,7 @@ namespace RenderScene
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
         uint32_t Reserved; // emissive multiplier as float bits, or packed PBR override on non-emissive surfaces
-        uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
+        uint32_t Contact; // WaterContact kind and optional footprint, one source per Owner
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
         uint32_t Tint; // RGB tint or weighted specular RGB, power = (A/255)^2 * 2048

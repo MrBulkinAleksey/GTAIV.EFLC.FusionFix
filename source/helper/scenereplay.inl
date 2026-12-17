@@ -63,6 +63,13 @@ namespace SceneReplay
             }
             std::fprintf(file.get(),"bands %u volume profiles %u occluded fills %u ground %.3f precipitation %.3f\n",
                 f.EmissionBandCount,volumes,shadowedFills,f.Fx.Rain[0],f.Fx.Rain[3]);
+            unsigned footprints = 0;
+            for (uint32_t j=0; j<packet.DynamicCount; ++j)
+            {
+                const auto contact = packet.Instances[j].Contact;
+                footprints += (contact & RS::WaterContact::KindMask) == RS::WaterContact::Hull && (contact >> 8);
+            }
+            std::fprintf(file.get(),"instances with wake dimensions %u\n",footprints);
             if (!r.changed) continue;
             for (size_t pos=0; pos<packet.TextureBytes;)
             {
