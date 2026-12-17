@@ -195,6 +195,13 @@ namespace
 
     using SignUV = std::array<float, 6>;
 
+    struct VehicleLamps
+    {
+        uint32_t ownerKey = 0;
+        uint32_t valid = 0;
+        Vector positions[8]{}; // front pair, rear pair, four indicators
+    };
+
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
@@ -207,6 +214,7 @@ namespace
         }
         std::vector<Instance> instances;
         std::vector<VehicleDimmers> dimmers;
+        std::vector<VehicleLamps> lamps;
         std::vector<SignUV> signUV;
         uint64_t geometrySerial = 0;
         uint32_t sceneEpoch = 0;
@@ -3864,12 +3872,8 @@ namespace
             {
                 if (SceneCEBase())
                     entry.Pad[0] = float(VehicleBeamHistoryKey(uint32_t(light->mCastShadows)));
-                // GTA IV places vehicle headlight origins inside the front bumper/grille
-                // with low non-physical intensity; export them just ahead of the bumper
-                // at physical brightness so the universal renderer stays game-agnostic.
-                entry.Position[0] += entry.Direction[0] * 0.95f;
-                entry.Position[1] += entry.Direction[1] * 0.95f;
-                entry.Position[2] += entry.Direction[2] * 0.95f + 0.10f;
+                // The native projection already starts at the car. Preserve
+                // its position when the corresponding lamp bones are unavailable.
                 entry.Color[0] *= 2.4f;
                 entry.Color[1] *= 2.4f;
                 entry.Color[2] *= 2.4f;
@@ -4614,7 +4618,93 @@ namespace
         return true;
     }
 
-    void FillLights(Protocol::FrameData& out)
+    // CE component slots 50..57. Place each live lamp in the same chassis
+    // transform as the geometry, even when skeleton updates lag the entity.
+    void CollectVehicleLamps(const Candidate& car, uintptr_t model, Snapshot& scene)
+    {
+        if (!model || car.distanceSquared > 65.f*65.f || !SceneCEBase()) return;
+        auto components = Read<uintptr_t>(model+0xCC);
+        auto frag = Read<uintptr_t>(car.entity+0xDC4);
+        auto cache = frag ? Read<uintptr_t>(frag+0x64) : 0;
+        auto skel = cache ? Read<uintptr_t>(cache+0x160) : 0;
+        if (!skel || !components) return;
+        auto world = Read<uintptr_t>(skel+0x14);
+        auto count = Read<uint32_t>(skel+0x10);
+        int32_t bones[8]{};
+        float root[4][4]{};
+        if (!world || !count || count > 192 || !Copy(root,world,sizeof(root)) ||
+            !Copy(bones,components+50*sizeof(int32_t),sizeof(bones))) return;
+        VehicleLamps lamps{};
+        lamps.ownerKey = VehicleBeamHistoryKey(uint32_t(car.entity));
+        for (unsigned i=0; i<8; ++i)
+        {
+            Vector pos;
+            if (bones[i] <= 0 || uint32_t(bones[i]) >= count ||
+                !Copy(&pos,world+size_t(bones[i])*0x40+0x30,sizeof(pos)) || !(Dot(pos,pos)>0.f)) continue;
+            const Vector delta = pos-Vector{root[3][0],root[3][1],root[3][2]};
+            if (!(Dot(delta,delta)<144.f)) continue;
+            float local[3]{}, placed[3]{};
+            for (int j=0; j<3; ++j) local[j] = Dot(delta,{root[j][0],root[j][1],root[j][2]});
+            for (int j=0; j<3; ++j)
+            {
+                const auto& r = car.placement.rows[j];
+                placed[j] = r[0]*local[0]+r[1]*local[1]+r[2]*local[2]+r[3];
+            }
+            lamps.positions[i] = {placed[0],placed[1],placed[2]};
+            lamps.valid |= 1u<<i;
+        }
+        if (lamps.valid) scene.lamps.push_back(lamps);
+    }
+
+    void BindVehicleLamps(Protocol::Light& light, const Snapshot& scene)
+    {
+        namespace F = Protocol::LightFlags;
+        if (!(light.Flags & F::Vehicle) || (light.Flags & F::Emergency)) return;
+        const bool amber = light.HalfSpacing == 0.f && light.Color[0] > light.Color[1]*1.15f && light.Color[1] > light.Color[0]*0.15f &&
+            light.Color[1] > light.Color[2]*1.8f;
+        const uint32_t key = (light.Flags & F::Spot) && !(light.Flags & F::Fill) ? uint32_t(light.Pad[0]) : 0u;
+        if (!amber && !key) return;
+        const uint32_t channel = key ? (key-1u)&7u : 0u;
+        const bool split = channel >= 2u;
+        if (split) light.HalfSpacing = 0.f;
+        const Vector origin{light.Position[0],light.Position[1],light.Position[2]};
+        float best = key ? 1.5f*1.5f : 0.75f*0.75f;
+        auto tryLamp = [&](Vector at, float spacing)
+        {
+            const Vector delta = at-origin;
+            const float distance = Dot(delta,delta);
+            if (!(distance < best)) return;
+            best = distance;
+            light.Position[0] = at.x;
+            light.Position[1] = at.y;
+            light.Position[2] = at.z;
+            light.HalfSpacing = spacing;
+        };
+        for (const auto& car : scene.lamps)
+        {
+            if (key && (!car.ownerKey || (key-1u)/8u != (car.ownerKey-1u)/8u)) continue;
+            if (amber)
+            {
+                for (unsigned j=4; j<8; ++j)
+                    if (car.valid & (1u<<j)) tryLamp(car.positions[j],0.f);
+                continue;
+            }
+            const unsigned first = IsBrakeProjection(light) || channel >= 4u ? 2u : 0u;
+            const Vector a = car.positions[first], b = car.positions[first+1];
+            if (light.HalfSpacing > 0.f && ((car.valid>>first)&3u)==3u)
+            {
+                float half = std::sqrt(Dot(a-b,a-b))*0.5f;
+                if (half >= 0.15f && half <= 1.6f) tryLamp((a+b)*0.5f,half);
+            }
+            else
+            {
+                if (car.valid & (1u<<first)) tryLamp(a,0.f);
+                if (car.valid & (2u<<first)) tryLamp(b,0.f);
+            }
+        }
+    }
+
+    void FillLights(Protocol::FrameData& out, const Snapshot* snapshot)
     {
         // The CopyLight callbacks left the main view with an empty list. Use the actual drawn lights,
         // then add independent exterior sources (including vehicles behind the camera).
@@ -4686,6 +4776,8 @@ namespace
                     light.HalfSpacing = 0.0f;
                     ++emergency;
                 }
+        if (snapshot && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
+            for (auto& light : lights) BindVehicleLamps(light,*snapshot);
         FillSprites(out, submitted);
         out.PostFxGrade[3] = screenFadeAlpha.load(std::memory_order_relaxed);
         out.PostFxScreen[3] = damageVignette.load(std::memory_order_relaxed);
@@ -5569,7 +5661,11 @@ namespace
                     }
                 }
             }
-            if (isCar) ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers, vehiclePaint);
+            if (isCar)
+            {
+                ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers, vehiclePaint);
+                if (independentView) CollectVehicleLamps(candidate,models[candidate.model].info,*snapshot);
+            }
             if (isPed)
             {
                 const auto& pedMeshes = byPed.at(candidate.entity);
@@ -6576,7 +6672,7 @@ namespace
         CaptureTickerRun(regs.esp, capture);
     }
 
-    void FillFrameData(Protocol::FrameData& out)
+    void FillFrameData(Protocol::FrameData& out, const Snapshot* snapshot)
     {
         out = currentFrame;
         out.NightEmission = NightEmission();
@@ -6640,7 +6736,7 @@ namespace
                 nextEmissionLog = now + 10000;
             }
         }
-        FillLights(out);
+        FillLights(out,snapshot);
         // Retain off-screen casters of visible lights across the next collection.
         std::lock_guard lock(priorityCameraMutex);
         priorityCasters.clear();
@@ -6896,7 +6992,7 @@ namespace
         }
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
-        FillFrameData(shared.Frame);
+        FillFrameData(shared.Frame,snapshot.get());
         shared.WaterMap = snapshot ? snapshot->water : RenderScene::WaterGrid{};
         shared.NearWaterMap = snapshot ? snapshot->nearWater : RenderScene::WaterGrid{};
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
