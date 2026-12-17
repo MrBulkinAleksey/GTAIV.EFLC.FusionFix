@@ -43,6 +43,15 @@ namespace SceneReplay
             std::fprintf(file.get(),"eye %.4f %.4f %.4f sun %.4f %.4f %.4f intensity %.4f ambient %.4f fog %.6f\n",
                 f.EyePosition[0],f.EyePosition[1],f.EyePosition[2],f.SunDirection[0],f.SunDirection[1],
                 f.SunDirection[2],f.SunIntensity,f.AmbientScale,f.FogDensity);
+            uint32_t volumes = 0, shadowedFills = 0;
+            for (uint32_t j=0; j<f.LightCount; ++j)
+            {
+                const auto flags = f.Lights[j].Flags;
+                volumes += RS::LightFlags::VolumeGain(flags) > 0.f;
+                shadowedFills += (flags & RS::LightFlags::OccludeFill) != 0;
+            }
+            std::fprintf(file.get(),"bands %u volume profiles %u occluded fills %u ground %.3f precipitation %.3f\n",
+                f.EmissionBandCount,volumes,shadowedFills,f.Fx.Rain[0],f.Fx.Rain[3]);
             if (!r.changed) continue;
             for (size_t pos=0; pos<packet.TextureBytes;)
             {
@@ -56,13 +65,27 @@ namespace SceneReplay
                         static_cast<unsigned long long>(hash),t.Width,t.Height,t.Slot,(t.Flags & 1) ? "sRGB" : "linear");
                 pos += size;
             }
+            uint32_t weighted = 0, scaled = 0, swizzled = 0;
             for (uint32_t j=0; j<packet.InstanceCount; ++j)
             {
                 const auto& item = packet.Instances[j];
+                namespace S = RS::SurfaceFlags;
+                if (!(item.Flags & RS::InstanceFlags::Emissive) &&
+                    !(item.Surface & (S::LodTransition | S::PbrMaps)))
+                {
+                    weighted += (item.MaterialSlots >> 16u) && (item.Surface & S::WeightedSpecular);
+                    if (item.MaterialSlots & 65535u)
+                    {
+                        scaled += (item.Surface >> S::NormalScaleShift) != 0u;
+                        swizzled += ((item.Surface >> S::NormalLayoutShift) & 7u) != 0u;
+                    }
+                }
                 if (meshes.insert(item.Id).second)
                     std::fprintf(file.get(),"mesh %016llx slot %u flags %08x\n",
                         static_cast<unsigned long long>(item.Id),item.DiffuseTextureSlot,item.Flags);
             }
+            std::fprintf(file.get(),"bound weighted specular %u scaled normals %u normal layouts %u\n",
+                weighted,scaled,swizzled);
         }
         // The first appearance of a mesh can precede its texture uploads.
         meshes.clear();

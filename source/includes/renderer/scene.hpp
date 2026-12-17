@@ -587,7 +587,7 @@ namespace RenderScene
         uint32_t LightCount;
         uint32_t BlasBudgetMiB;   // fixed for the session, includes persistent buffers for dynamic BLAS
         uint32_t SceneEpoch;     // changes when the game discards all collected scene data
-        float NightEmission;     // gDayNightEffects.w from a recent draw, or a time-of-day fallback
+        float NightEmission;     // emission multiplier for night materials
         float GlassRoughness;
         float TargetMs;          // reflection and lighting passes per rendered frame
         float ScreenGIRayLength;
@@ -606,7 +606,7 @@ namespace RenderScene
         FogCloudTile FogCloud;
         uint32_t LegacyFog;
         float FogLightDensity; // formerly reserved, zero preserves the original light response
-        float InteriorFactor;  // 0 = outdoor, 1 = enclosed interior (MLO)
+        float InteriorFactor;  // 0 = outdoor, 1 = enclosed interior
         float DofFocus;        // 0 = auto far DoF, >0 = cinematic focus distance in meters
         float DofStrength;     // 0..1 cinematic DoF strength
         float PostFxGrade[4];  // desaturation, contrast (0->1.0), bloomScale (0->0.14), fadeAlpha

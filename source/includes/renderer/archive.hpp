@@ -204,6 +204,12 @@ namespace RenderScene::Archive
         }
     }
 
+    // Formats 1..4 store exactly the frame prefix through PostFxScreen.
+    // Pin it here so a future ABI change cannot silently shift archive reads.
+    constexpr size_t LegacyFrameBytes = 41988;
+    static_assert(offsetof(FrameData, Materials) == LegacyFrameBytes);
+    static_assert(offsetof(FrameData, EmissionBandCount) == 376);
+
     // The host translates producer-specific fields in old frame prefixes.
     // Only the leading instances in the new record need conversion.
     using LegacyUpgrade = void (*)(Packet&, uint32_t updatedInstances);
@@ -233,7 +239,7 @@ namespace RenderScene::Archive
                  (h.format == 3 && h.protocol == 43) ||
                  (h.format == 4 && (h.protocol == 44 || h.protocol == 45)) ||
                  (h.format == expected.format && h.protocol == Version)) &&
-                h.frameBytes == (h.format < 5 ? offsetof(FrameData, Materials) : sizeof(FrameData)) &&
+                h.frameBytes == (h.format < 5 ? LegacyFrameBytes : sizeof(FrameData)) &&
                 h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
             Require(h.format == expected.format || upgrade, "legacy scene archive requires an adapter");
