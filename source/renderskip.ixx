@@ -86,6 +86,8 @@ export namespace RenderSkip
     bool ShouldCaptureWater();
     // Render thread: called before each device draw that is not dropped (carmirrors.ixx's frame capture); set once at init
     void (*pDrawObserver)(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives) = nullptr;
+    bool (*pWatchTextureWrites)() = nullptr;
+    void (*pTextureWritten)(IDirect3DBaseTexture9*) = nullptr;
     void (*pBufferedSpriteObserver)(IDirect3DDevice9*, INT, UINT, UINT, UINT) = nullptr;
     // User-memory draws only. The pointers expire when the original draw returns.
     void (*pSpriteObserver)(IDirect3DDevice9*, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT) = nullptr;
@@ -980,7 +982,15 @@ namespace RenderSkip
             if (pass.environment && pass.drop == Drop::Nothing && nDraws - pass.firstDraw > 2)
                 pBeforeEnvironmentUnlock(pass.target->mD3DTexture, environmentLock == nLocks ? environmentInverse : nullptr);
         }
+        IDirect3DTexture9* written = nullptr;
+        if (pTextureWritten && index == 0 && depth > 0)
+        {
+            const auto& pass = stack[depth-1];
+            if (pass.target && pass.drop == Drop::Nothing && nDraws != pass.firstDraw)
+                written = pass.target->mD3DTexture;
+        }
         pfnUnlock(factory, index, resolveFlags, unused);
+        if (written) pTextureWritten(written); // opaque identity only
         if (index != 0 || depth == 0)
             return;
         if (Tracing())
@@ -1319,6 +1329,35 @@ namespace RenderSkip
         return RealSetScissorRect(device, rect);
     }
 
+    void SurfaceWritten(IDirect3DSurface9* target)
+    {
+        if (!pTextureWritten || !target || !pWatchTextureWrites || !pWatchTextureWrites()) return;
+        IDirect3DTexture9* texture = nullptr;
+        if (SUCCEEDED(target->GetContainer(__uuidof(IDirect3DTexture9),reinterpret_cast<void**>(&texture))) && texture)
+        {
+            pTextureWritten(texture);
+            texture->Release();
+        }
+    }
+
+    HRESULT(__stdcall* RealUpdateSurface)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const POINT*) = nullptr;
+    HRESULT(__stdcall* RealUpdateTexture)(IDirect3DDevice9*, IDirect3DBaseTexture9*, IDirect3DBaseTexture9*) = nullptr;
+
+    HRESULT __stdcall UpdateSurface(IDirect3DDevice9* device, IDirect3DSurface9* from, const RECT* area,
+        IDirect3DSurface9* to, const POINT* origin)
+    {
+        const auto hr = RealUpdateSurface(device, from, area, to, origin);
+        if (SUCCEEDED(hr)) SurfaceWritten(to);
+        return hr;
+    }
+
+    HRESULT __stdcall UpdateTexture(IDirect3DDevice9* device, IDirect3DBaseTexture9* from, IDirect3DBaseTexture9* to)
+    {
+        const auto hr = RealUpdateTexture(device, from, to);
+        if (SUCCEEDED(hr) && pTextureWritten) pTextureWritten(to);
+        return hr;
+    }
+
     HRESULT __stdcall StretchRect(IDirect3DDevice9* device, IDirect3DSurface9* source, const RECT* sourceRect, IDirect3DSurface9* target, const RECT* targetRect,
         D3DTEXTUREFILTERTYPE filter)
     {
@@ -1331,12 +1370,18 @@ namespace RenderSkip
                 target->GetDesc(&to);
             TraceEvent(std::format("stretch {}x{} -> {}x{}{}", from.Width, from.Height, to.Width, to.Height, drop == Drop::Everything ? " (left out)" : ""));
         }
-        return drop == Drop::Everything ? D3D_OK : RealStretchRect(device, source, sourceRect, target, targetRect, filter);
+        if (drop == Drop::Everything) return D3D_OK;
+        const auto hr = RealStretchRect(device, source, sourceRect, target, targetRect, filter);
+        if (SUCCEEDED(hr)) SurfaceWritten(target);
+        return hr;
     }
 
     HRESULT __stdcall ColorFill(IDirect3DDevice9* device, IDirect3DSurface9* surface, const RECT* rect, D3DCOLOR colour)
     {
-        return drop == Drop::Everything ? D3D_OK : RealColorFill(device, surface, rect, colour);
+        if (drop == Drop::Everything) return D3D_OK;
+        const auto hr = RealColorFill(device, surface, rect, colour);
+        if (SUCCEEDED(hr)) SurfaceWritten(surface);
+        return hr;
     }
 
     HRESULT __stdcall SetViewport(IDirect3DDevice9* device, const D3DVIEWPORT9* viewport)
@@ -1367,6 +1412,8 @@ namespace RenderSkip
         PatchVTable(vft, 16, pfnUnlock, reinterpret_cast<UnlockFn>(&UnlockTarget));
         bLockHooked = true;
         auto vtable = *reinterpret_cast<void***>(device);
+        PatchVTable(vtable, 30, RealUpdateSurface, &UpdateSurface);
+        PatchVTable(vtable, 31, RealUpdateTexture, &UpdateTexture);
         PatchVTable(vtable, 34, RealStretchRect, &StretchRect);
         PatchVTable(vtable, 35, RealColorFill, &ColorFill);
         PatchVTable(vtable, 43, RealClear, &Clear);
