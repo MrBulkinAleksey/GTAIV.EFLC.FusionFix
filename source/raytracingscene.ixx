@@ -4885,8 +4885,19 @@ namespace
                 out.FrameIndex, renderedFrame, matchedFrames, unmatchedFrames);
             nextLightLog = GetTickCount64() + 3000;
         }
+        // At the budget boundary a small camera movement can swap two
+        // almost equal lights every frame. Remember only selection keys.
+        // Never carry an old colour, pose or a missing light into a frame.
+        static std::array<uint64_t,Protocol::MaxLights> selected{};
+        static uint32_t previousFrame = 0, previousEpoch = 0;
+        static bool previousOverflow = false;
+        const bool continuous = previousOverflow && previousFrame+1u == out.FrameIndex && previousEpoch == link.sceneEpoch &&
+            (out.Flags & Protocol::ReflectionFlags::HistoryValid);
+        previousEpoch = link.sceneEpoch;
+        previousFrame = out.FrameIndex;
         if (lights.size() <= Protocol::MaxLights)
         {
+            previousOverflow = false;
             std::copy(lights.begin(), lights.end(), out.Lights);
             return;
         }
@@ -4896,6 +4907,26 @@ namespace
             std::lock_guard cameraLock(priorityCameraMutex);
             glass = priorityReflections;
         }
+        const auto camera = MakePriorityCamera(out);
+        auto identity = [](const Protocol::Light& l) -> uint64_t
+        {
+            namespace F = Protocol::LightFlags;
+            if (l.Flags & F::Emergency) return 0;
+            uint64_t key = 1u | ((l.Flags & (F::Spot | F::Vehicle | F::FixedSource | F::Cinematic | F::Fill)) << 1u);
+            const auto mix = [&](float x) { key = (key ^ std::bit_cast<uint32_t>(x)) * 1099511628211ull; };
+            if (l.Flags & (F::Vehicle | F::Cinematic))
+            {
+                if (!l.Pad[0]) return 0;
+                mix(l.Pad[0]);
+            }
+            else
+            {
+                for (float v : l.Position) mix(v);
+                if (l.Flags & F::Spot) for (float v : l.Direction) mix(v);
+                mix(l.InverseRadius);
+            }
+            return key;
+        };
         auto score = [&](const Protocol::Light& l)
         {
             const float x = eye.x - l.Position[0], y = eye.y - l.Position[1], z = eye.z - l.Position[2];
@@ -4910,6 +4941,7 @@ namespace
             const float r = 1.0f / (std::max)(l.InverseRadius, 0.001f);
             const auto& p = l.Position;
             const WorldBox bounds{ {p[0]-r, p[1]-r, p[2]-r}, {p[0]+r, p[1]+r, p[2]+r} };
+            if (bounds.Intersects(camera.frustum)) weight *= 1.25f;
             if (std::ranges::any_of(glass, [&](const auto& plane) { return bounds.Intersects(plane); }))
                 weight *= 1.6f;
             return weight * std::sqrt((std::max)(power, 0.0f)) / (1.0f + d2 * l.InverseRadius * l.InverseRadius);
@@ -4921,6 +4953,11 @@ namespace
         {
             const auto& light = lights[i];
             float s = score(light);
+            if (continuous)
+            {
+                const auto key = identity(light);
+                if (key && std::binary_search(selected.begin(),selected.end(),key)) s *= 1.15f;
+            }
             if (light.Flags & Protocol::LightFlags::DxrContact) s = FLT_MAX;
             else if ((light.Flags & Protocol::LightFlags::FixedSource) && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
             {
@@ -4932,7 +4969,12 @@ namespace
         }
         std::partial_sort(ranked.begin(), ranked.begin() + Protocol::MaxLights, ranked.end());
         for (size_t i = 0; i < Protocol::MaxLights; ++i)
+        {
             out.Lights[i] = lights[ranked[i].second];
+            selected[i] = identity(out.Lights[i]);
+        }
+        std::sort(selected.begin(),selected.end());
+        previousOverflow = true;
     }
 
     void ResetCollectedScene()
