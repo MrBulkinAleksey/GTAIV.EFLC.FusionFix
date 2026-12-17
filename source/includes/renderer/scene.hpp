@@ -250,6 +250,8 @@ namespace RenderScene
         // linear gloss in A and reflectance in a selected RGB channel.
         constexpr uint32_t FlakeFinish = 1u << 16;
         constexpr uint32_t ReflectanceShift = 17; // 0/1 R, 2 G, 3 B
+        constexpr uint32_t GlossInAlpha = 1u << 19; // use ReflectanceShift for the intensity channel
+        constexpr uint32_t PackedNormalX = 1u << 20; // X in A when R+A <= 1, otherwise R
         constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 

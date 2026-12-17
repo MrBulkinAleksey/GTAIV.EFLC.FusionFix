@@ -630,6 +630,9 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
             lod = MaterialLod(diffuseSlot,rayT*PixelCone()*density);
         }
         float coverage = SampleTextureRGBALod(diffuseSlot,uv,lod).a;
+        // A moving strand has no stable history behind it. Keep the filtered
+        // coverage test fixed across frames and across adjacent triangles.
+        if (family & 16384u) return coverage >= lerp(0.32,0.24,saturate(lod*0.5));
         if (((flags & FlagHistoryValid) || (giMode & 4u)) && !(family & 32768u))
         {
             uint2 texel = uint2(frac(uv) * 256.0);
@@ -1260,6 +1263,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     float normalVariance = 0.0;
     float2 roughMetal = 1.0;
     const bool flakeFinish = (surface.x & (65536u|1024u)) == 65536u && !pbrMaps;
+    const bool packedNormalX = (surface.x & (1048576u|1024u)) == 1048576u && !pbrMaps;
+    const bool glossInAlpha = flakeFinish || (surface.x & (524288u|1024u)) == 524288u;
     float grain = 0.0;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     info.vehicleOwner = isVehicle ? surface.w : 0u;
@@ -1341,11 +1346,13 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             const float3 tangent = mul(rotation, UnpackOctUint(axes.x));
             const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
             float normalLod = MaterialLod(normalSlot,footprint);
-            const float2 xy = SampleFinishMap(normalSlot,uv,normalLod,gradients).rg * 2.0 - 1.0;
+            float4 bump = SampleFinishMap(normalSlot,uv,normalLod,gradients);
+            float2 xy = (packedNormalX && bump.r+bump.a <= 1.0 ? bump.ag : bump.rg)*2.0-1.0;
             if (normalLod > 0.0)
             {
                 // Approximate slope variance lost to minification from two adjacent footprints.
-                float2 fine = SampleTextureRGBALod(normalSlot,uv,max(0.0,normalLod-1.0)).rg*2.0-1.0;
+                float4 detailBump = SampleTextureRGBALod(normalSlot,uv,max(0.0,normalLod-1.0));
+                float2 fine = (packedNormalX && detailBump.r+detailBump.a <= 1.0 ? detailBump.ag : detailBump.rg)*2.0-1.0;
                 normalVariance = min(0.12,0.5*dot(xy-fine,xy-fine));
             }
             const float3 n = info.worldNormal;
@@ -1372,10 +1379,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
                 specVariation = (0.5 - intensity) * 0.5;
             }
             uint component = (surface.x>>17u)&3u;
-            float reflectance = flakeFinish ? (component==3u ? spec.b : component==2u ? spec.g : spec.r) : spec.r;
+            float reflectance = glossInAlpha ? (component==3u ? spec.b : component==2u ? spec.g : spec.r) : spec.r;
             info.specular = lerp(0.015, 0.15, reflectance);
             info.roughness = flakeFinish ? pow(2.0/(2.0+190.0*mapValue.a),0.25) :
-                lerp(0.75, 0.18, spec.g);
+                lerp(0.75, 0.18, glossInAlpha ? mapValue.a : spec.g);
         }
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {
@@ -1518,6 +1525,12 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         info.specular = min(info.specular, 0.035);
         info.roughness = max(info.roughness, 0.62);
+    }
+    else if (stamp.w & 16384u)
+    {
+        // Thin cards expose subpixel changes in the normal and specular maps.
+        info.specular = min(info.specular,0.045);
+        info.roughness = max(info.roughness,0.48);
     }
     else if (stamp.w & 2048u)
     {
@@ -1925,7 +1938,7 @@ float3 InspectHit(HitInfo hit, float3 shaded)
     return shaded;
 }
 
-bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, out uint key)
+bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, out uint key, float minT = 0.04)
 {
     key = 0u;
     building = false;
@@ -1934,7 +1947,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
-    ray.TMin = 0.04;
+    ray.TMin = minT;
     ray.TMax = maxDist;
     // Keep one traversal for both flags. Independent cameras always test
     // cutouts, including for distant shadow origins.
@@ -2336,7 +2349,7 @@ uint ClusterOffset(float3 pos)
 
 bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
 
-bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass)
+bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = 0.04)
 {
     // Probes may run before the direct queue has populated sharedLightGrid.
     if (probePass) return TraceShadowAny(origin,dir,limit);
@@ -2360,7 +2373,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
     }
     // Keep a single inline ray query for both grid hits and misses.
     bool building;
-    bool blocked = QueryBlocker(origin,dir,limit,building,key);
+    bool blocked = QueryBlocker(origin,dir,limit,building,key,minT);
     if (offset && key) InterlockedExchange(sharedLightGrid[slot],key,offset);
     return blocked;
 #endif
@@ -2887,21 +2900,21 @@ static float3 gDeferredSunLight = 0.0;
 bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
     bool checkEnd, float3 endOrigin, out bool coversSpan, out float distanceHit);
 
-bool SunBlocked(float3 origin, float3 dir, float limit)
+bool SunBlocked(float3 origin, float3 dir, float limit, float minT)
 {
 #ifdef DXR_RASTER
     if (giMode & RasterDirectHistory)
     {
         if (OccludesSegment(gSunBlocker,origin,dir,limit)) return true;
         bool building;
-        return QueryBlocker(origin,dir,limit,building,gSunBlocker);
+        return QueryBlocker(origin,dir,limit,building,gSunBlocker,minT);
     }
 #endif
-    return SecondaryShadow(origin,dir,limit,0u,false);
+    return SecondaryShadow(origin,dir,limit,0u,false,minT);
 }
 
 // 1-ray distance-to-occluder query for NRD SIGMA_SHADOW (handles opaque + cutout alpha).
-float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist)
+float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist, float minT)
 {
     // SIGMA needs the nearest blocker. A verified face bounds traversal,
     // leaving nearer dynamic objects and alpha cutouts in the query.
@@ -2915,7 +2928,7 @@ float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist)
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
-    ray.TMin = 0.015;
+    ray.TMin = minT;
     ray.TMax = min(maxDist,upper);
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
@@ -2937,7 +2950,7 @@ float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist)
 // Physically-based soft RT sun visibility with contact-hardening penumbra.
 // Uses a 2-tap opposite early-out so ~88% of pixels (fully lit/occluded) trace 2 rays
 // and only penumbra edges trace all 4 rotated Vogel-disk samples.
-float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool primary, bool probePass)
+float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool primary, bool probePass, float minT = 0.04)
 {
     if (!primary || probePass)
         return SecondaryShadow(origin, sunDir, maxDist, 0u, probePass) ? 0.0 : 1.0;
@@ -2961,7 +2974,7 @@ float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool prim
         float3 axis = tap < 2u ? t*c0+b*s0 : -t*s0+b*c0;
         float offset = tap < 2u ? (tap == 0u ? 0.72 : -0.72) : (tap == 2u ? 0.42 : -0.95);
         float3 direction = normalize(sunDir+axis*(radius*offset));
-        visible += SunBlocked(origin,direction,maxDist) ? 0.0 : 1.0;
+        visible += SunBlocked(origin,direction,maxDist,minT) ? 0.0 : 1.0;
         if (tap == 1u && visible != 1.0) return 0.5*visible;
     }
     return 0.25*visible;
@@ -3006,6 +3019,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float3 albedo = hit.albedo;
     const float3 f0 = lerp(hit.specular.xxx, saturate(albedo), hit.metallic);
     const float hitRoughness = hit.roughness;
+    // Centimetre-scale world biases skip noses, brows and hair cards.
+    const bool fine = primary && (giMode & 64u) && hit.t < 8.0 && (hit.family & (1u | 16384u));
+    const float shadowOffset = fine ? 0.003 : 0.05;
+    const float shadowMin = fine ? 0.002 : 0.04;
 
     // Ambient hemisphere matching GTA IV's deferred_lighting (c37 gLightAmbient0)
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
@@ -3044,12 +3061,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float nl = dot(normal, sunDirection);
         // Limit the lateral displacement of the shadow origin on curved
         // close bodywork. Advance the remaining bias along the sun ray.
-        float3 sunOrigin = worldPos + normal * 0.06;
+        float3 sunOrigin = worldPos + normal * (fine ? shadowOffset : 0.06);
         if (!(qualityFlags & 536870912u) && nativePaint && hit.t < 18.0)
             sunOrigin = worldPos + normal * 0.022 + sunDirection * 0.035;
         const bool nrdSigmaSun = primary && !probePass && !reflection && ((giMode & 8388608u) != 0u);
         float sunVis = 0.0;
-        if (nl > 0.0)
+        // Keep the skin wrap on the same side of the surface as the
+        // diffuse lobe. A second test behind the face leaves a hard seam.
+        if (nl > 0.0 || (fine && (hit.family & 1u) && nl > -0.35))
         {
             if (nrdSigmaSun)
             {
@@ -3065,11 +3084,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float s0, c0;
                 sincos(ang, s0, c0);
                 float3 jitterDir = normalize(sunDirection + (tAxis * c0 + bAxis * s0) * rDisk);
-                gDeferredSunHitDist = TraceSunOccluderDist(sunOrigin, jitterDir, min(maxRayDistance, 120.0));
+                gDeferredSunHitDist = TraceSunOccluderDist(sunOrigin, jitterDir, min(maxRayDistance, 120.0), fine ? shadowMin : 0.015);
                 sunVis = 1.0; // NRD SIGMA_SHADOW applies denoised shadow in ResolveNrd
             }
             else
-                sunVis = SunShadowVisibility(sunOrigin, sunDirection, min(maxRayDistance, 120.0), primary && hit.t < 90.0, probePass);
+                sunVis = SunShadowVisibility(sunOrigin, sunDirection, min(maxRayDistance, 120.0), primary && hit.t < 90.0, probePass, shadowMin);
         }
         if (sunVis > 0.0)
         {
@@ -3103,7 +3122,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             else
             {
                 float baseEnergy = CoatTransmission(normal,viewDir,sunDirection,hit.family);
-                float3 sDiff = albedo * sunLight * (nl*baseEnergy);
+                float3 sDiff = albedo * sunLight * (max(nl,0.0)*baseEnergy);
                 if (hit.family & 1u)
                     sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
                 float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) +
@@ -3120,7 +3139,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         }
         else
         {
-            bool skin = (hit.family & 1u) && nl <= 0.0 && nl > -0.35;
+            bool skin = !fine && (hit.family & 1u) && nl <= 0.0 && nl > -0.35;
             [branch] if (skin || (hit.foliage && nl < 0.0))
             {
                 if (!SecondaryShadow(worldPos-normal*0.04,sunDirection,min(maxRayDistance,120.0),0u,probePass))
@@ -3187,7 +3206,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float3 l = d*rsqrt(d2);
                 float power = DirectAttenuation(light,normal,l,RangeAttenuation(light,fall));
                 if (power <= 0.0) continue;
-                if (SecondaryShadow(worldPos+normal*0.05,l,max(0.0,sqrt(d2)-0.14),1u,false)) continue;
+                if (SecondaryShadow(worldPos+normal*shadowOffset,l,max(0.0,sqrt(d2)-0.14),1u,false,shadowMin)) continue;
                 float3 rad = 0.5*power*light.color;
                 ShadeLocalMaterial(hit,worldPos,viewDir,l,rad,f0,hitRoughness,diffuse,highlight);
             }
@@ -3229,7 +3248,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if ((light.flags & LightFlagEmergency) || ((giMode & 64u) && (light.flags & LightFlagFixedSource)))
         {
             const float dist = sqrt(distSq);
-            if (!SecondaryShadow(worldPos + normal * 0.05, dir, max(0.0, dist - 0.35),1u,probePass))
+            if (!SecondaryShadow(worldPos + normal*shadowOffset, dir, max(0.0, dist - 0.35),1u,probePass,shadowMin))
             {
                 const float3 rad = light.color * atten;
                 ShadeLocalMaterial(hit,worldPos,viewDir,dir,rad,f0,hitRoughness,diffuse,highlight);
@@ -3316,7 +3335,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             }
             const float3 toSample = samplePos - worldPos;
             const float sampleDist = length(toSample);
-            float3 shadowOrigin = worldPos + normal*0.05;
+            float3 shadowOrigin = worldPos + normal*shadowOffset;
             float3 shadowDir = toSample / max(sampleDist,1e-4);
             float limit = max(0.0,sampleDist-0.35);
 #ifdef DXR_RASTER
@@ -3324,11 +3343,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             {
                 if (OccludesSegment(gLampBlocker,shadowOrigin,shadowDir,limit)) continue;
                 bool building;
-                if (QueryBlocker(shadowOrigin,shadowDir,limit,building,gLampBlocker)) continue;
+                if (QueryBlocker(shadowOrigin,shadowDir,limit,building,gLampBlocker,shadowMin)) continue;
             }
             else
 #endif
-            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass)) continue;
+            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin)) continue;
             if (!diffuseBounce && hit.t < 20.0 && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5) && sampleDist > 0.4)
             {
                 RayDesc segment;
@@ -3397,7 +3416,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const LocalLight light = lights[chosen];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
-        if (diffuseBounce || (!reuseDirect && hit.t >= 35.0) || !SecondaryShadow(worldPos + normal * 0.05, toLight / max(dist, 1e-4), max(0.0, dist - 0.35), 1u, probePass))
+        if (diffuseBounce || (!reuseDirect && hit.t >= 35.0) || !SecondaryShadow(worldPos + normal*shadowOffset, toLight / max(dist, 1e-4), max(0.0, dist - 0.35), 1u, probePass,shadowMin))
         {
             const float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
             ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);

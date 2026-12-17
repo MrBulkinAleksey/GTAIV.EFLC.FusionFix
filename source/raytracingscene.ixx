@@ -1955,7 +1955,8 @@ namespace
         }
         if (EffectNamed(shader,"gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
         if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
-            mesh.surface |= S::Skin | S::Opaque;
+            mesh.surface |= S::Skin | S::Opaque | S::PackedNormalX | S::GlossInAlpha |
+                (AtlasSpecChannel(shader) << S::ReflectanceShift);
         if (EffectNamed(shader,"gta_wire",true)) mesh.surface |= S::Dry;
         if (EffectNamed(shader,"gta_mirror",true))
         {

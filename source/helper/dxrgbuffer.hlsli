@@ -2030,8 +2030,17 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 (gLampBlocker <= 65535u ? gLampBlocker : 0u) | (gSunBlocker <= 65535u ? gSunBlocker<<16u : 0u)));
             if (giMode & 8388608u)
             {
-                filterScratch[p] = float4(all(isfinite(gDeferredSunLight)) ? clamp(gDeferredSunLight, 0.0, 65504.0) : 0.0,
-                    gDeferredSunHitDist >= 65504.0 ? 1.0 : 0.0);
+                // Static bounce reuse reads raw sun visibility from alpha.
+                // Moving skin cannot enter that cache, so retain its local
+                // irradiance here for the post-SIGMA diffusion step instead.
+                float aux = gDeferredSunHitDist >= 65504.0 ? 1.0 : 0.0;
+                if ((giMode & 64u) && hit.dynamic && (hit.family & 1u))
+                {
+                    float3 weights = float3(0.2126,0.7152,0.0722);
+                    aux = dot(colour,weights)/max(0.06,dot(hit.albedo,weights));
+                    aux = isfinite(aux) ? clamp(aux,0.0,65504.0) : 0.0;
+                }
+                filterScratch[p] = float4(all(isfinite(gDeferredSunLight)) ? clamp(gDeferredSunLight,0.0,65504.0) : 0.0,aux);
                 float tanSun = lerp(0.0095, 0.036, saturate(gridOrigin.z));
                 float pen = gDeferredSunHitDist >= 65504.0 ? 65504.0 : min(gDeferredSunHitDist * tanSun * 0.5, 32768.0);
                 nrdInPenumbra[p] = pen;
@@ -3337,6 +3346,49 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     nrdInSpec[p] = float4(specRad, lengths.y);
 }
 
+// Scatter a small fraction of direct light over nearby skin. Read only
+// completed lighting buffers, since ResolveNrd writes litComposite in place.
+bool MovingSkin(RasterSurface s)
+{
+    const uint mask = 1u | (1u<<24u) | (1u<<25u) | (1u<<31u);
+    return (s.material.y & mask) == (1u | (1u<<24u));
+}
+
+float3 DiffuseSkinLight(uint2 p, RasterSurface s, float3 base, float3 sunlight, float3 localLight)
+{
+    float distanceHit = asfloat(s.geometry.x);
+    float pixelWidth = distanceHit*PixelCone();
+    float fade = 1.0-smoothstep(0.003,0.007,pixelWidth);
+    if (fade <= 0.0) return localLight+sunlight;
+    float3 n = UnpackOctUint(s.geometry.y);
+    float3 estimate = sunlight/max(0.06,base)+filterScratch[p].a;
+    float3 sum = 0.0;
+    float total = 0.0;
+    int radius = int(clamp(round(0.003/max(pixelWidth,1e-5)),1.0,4.0));
+    const int2 taps[8] = {int2(1,0),int2(-1,0),int2(0,1),int2(0,-1),
+                          int2(1,1),int2(-1,1),int2(1,-1),int2(-1,-1)};
+    [loop] for (uint i=0u; i<8u; ++i)
+    {
+        int2 q = int2(p)+taps[i]*(i<4u ? 1 : radius);
+        if (any(q<0) || any(q>=int2(renderSize))) continue;
+        RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        if (!MovingSkin(other)) continue;
+        float dz = abs(distanceHit-asfloat(other.geometry.x));
+        if (dz >= 0.012) continue;
+        float alignment = dot(n,UnpackOctUint(other.geometry.y));
+        float w = smoothstep(0.55,0.94,alignment)*(1.0-smoothstep(0.003,0.012,dz));
+        float3 pigment = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
+        float4 light = filterScratch[uint2(q)];
+        float vis = saturate(nrdOutShadow[uint2(q)]);
+        float3 sampleLight = light.rgb*(vis*vis)/max(0.06,pigment)+light.a;
+        if (!all(isfinite(sampleLight))) continue;
+        sum += w*(sampleLight-estimate);
+        total += w;
+    }
+    float3 delta = base*sum*(fade/(1.0+total));
+    return max(0.0,localLight+sunlight+delta*float3(0.58,0.38,0.26));
+}
+
 // Bridge pass 2: remodulate NRD RELAX denoised diffuse + add specular onto litComposite.
 [numthreads(8,8,1)]
 void ResolveNrd(uint3 tid : SV_DispatchThreadID)
@@ -3364,5 +3416,8 @@ void ResolveNrd(uint3 tid : SV_DispatchThreadID)
     float3 sunAdd = filterScratch[p].rgb * (sunS * sunS);
     if (!all(isfinite(sunAdd))) sunAdd = 0.0;
     float3 direct = litComposite[p].rgb;
-    litComposite[p] = float4(min(direct + sunAdd + indirect, 65504.0), 1.0);
+    [branch] if ((giMode & 64u) && MovingSkin(s))
+        direct = DiffuseSkinLight(p,s,base,sunAdd,direct);
+    else direct += sunAdd;
+    litComposite[p] = float4(min(direct + indirect, 65504.0), 1.0);
 }
