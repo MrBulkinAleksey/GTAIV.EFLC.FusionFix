@@ -244,6 +244,7 @@ static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
 static const uint MetaStride = 168u;
 static const uint WorldMask = 0x01u;
+static const uint CameraMask = 0x20u; // DxrScene::CameraMask
 static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
 
@@ -2003,7 +2004,7 @@ struct SurfaceHit
 };
 
 bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
-    out SurfaceHit surfaceHit, out float3x4 transform)
+    out SurfaceHit surfaceHit, out float3x4 transform, uint solidMask = WorldMask)
 {
     surfaceHit = (SurfaceHit)0;
     transform = (float3x4)0;
@@ -2024,7 +2025,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     bool layered = !(qualityFlags & 32768u) && budgetPressure < 0.35;
     bool secondMoving = false;
     bool movingPane = false;
-    query.TraceRayInline(scene, rayFlags, WorldMask | (panes ? 8u : 0u), ray);
+    query.TraceRayInline(scene, rayFlags, solidMask | (panes ? 8u : 0u), ray);
     while (query.Proceed())
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
@@ -2087,7 +2088,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
         surfaceHit.moving = movingPane;
         ray.Origin += shift;
         ray.TMin = nearestPane + 0.001;
-        query.TraceRayInline(scene, rayFlags, WorldMask, ray);
+        query.TraceRayInline(scene, rayFlags, solidMask, ray);
         while (query.Proceed())
             if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
@@ -2124,11 +2125,12 @@ bool EvaluateSurface(RayDesc ray, bool coarse, SurfaceHit surfaceHit, float3x4 t
         transform,surfaceHit.local,coneWidth);
 }
 
-bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false)
+bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false,
+    uint solidMask = WorldMask)
 {
     SurfaceHit surfaceHit;
     float3x4 transform;
-    if (IntersectMaterial(ray,rayFlags,coarse,bend,surfaceHit,transform))
+    if (IntersectMaterial(ray,rayFlags,coarse,bend,surfaceHit,transform,solidMask))
         return EvaluateSurface(ray,coarse,surfaceHit,transform,info);
     info = (HitInfo)0;
     info.t = -1.0;
@@ -6295,7 +6297,7 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     // Test only for foreground geometry. The refracted ray samples the bed.
     if (covered) ray.TMax = waterT;
     HitInfo hit;
-    bool solid = TraceMaterial(ray, RAY_FLAG_NONE, false, hit);
+    bool solid = TraceMaterial(ray, RAY_FLAG_NONE, false, hit, false, CameraMask);
     const bool water = covered && !solid;
     if (debugView >= 9u)
     {

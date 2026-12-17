@@ -703,6 +703,18 @@ namespace FirstPerson
     }
 }
 
+// The scene adapter submits these same components to secondary rays
+// even while the main camera omits them from the draw list.
+export bool FirstPersonHidesHead() noexcept
+{
+    return FirstPerson::HeadHidden();
+}
+
+export bool FirstPersonHeadComponent(int32_t component) noexcept
+{
+    return FirstPerson::IsHeadComponent(component);
+}
+
 // Whether the eye is in the player's seat this frame (first person in a vehicle), for the car glass's tint.
 export bool FirstPersonInVehicle() noexcept
 {

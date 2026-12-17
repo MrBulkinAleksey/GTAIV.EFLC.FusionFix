@@ -59,6 +59,7 @@ import coronas;
 import vtablepatch;
 import procedural;
 import vehiclepaint;
+import firstperson;
 
 namespace
 {
@@ -142,6 +143,7 @@ namespace
         std::shared_ptr<const std::vector<SkinMatrix>> palette;
         uint64_t dynamicMeshId = 0;
         bool deform = false;
+        bool playerHead = false;
         uint32_t contact = 0;
         float waterZ = 0;
         uintptr_t overrideTexture = 0; // per-instance grcTexturePC* (e.g. CCustomShaderEffectPed component diffuse)
@@ -172,7 +174,7 @@ namespace
         {
             return signTrack == other.signTrack && owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
                 contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
-                surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
+                playerHead == other.playerHead && surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
                 detailedTexture == other.detailedTexture && closeTexture == other.closeTexture &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
@@ -225,6 +227,7 @@ namespace
         uint64_t geometrySerial = 0;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
+        bool hidePlayerHead = false;
         RayTracingSceneProtocol::WaterGrid water{}, nearWater{};
     };
 
@@ -378,6 +381,7 @@ namespace
         std::shared_ptr<const Snapshot> snapshot;
         std::vector<rage::CLightSource> lights;
         EmergencyLights flashes{};
+        bool hidePlayerHead = false;
         uint32_t signals = 0;
     };
     std::array<SceneSubmission, 4> pendingScenes;
@@ -598,6 +602,7 @@ namespace
         uint64_t nextCacheSweep = 0, nextAudit = 0;
         uint32_t auditSerial = 0, auditSubmitted = 0;
         uint32_t paintFinish = 0;
+        bool hidePlayerHead = false;
         bool moreToSend = false;
         bool reported = false;
         bool tried = false;
@@ -3611,6 +3616,7 @@ namespace
     {
         std::shared_ptr<const Mesh> mesh;
         uintptr_t diffuseTexture = 0; // resolved grcTexturePC* from CCustomShaderEffectPed +0x318[comp]
+        bool playerHead = false;
     };
 
     std::vector<PedMesh> ReadPedMeshes(uintptr_t ped, bool isPlayer, uint16_t model, uintptr_t modelInfo,
@@ -3635,8 +3641,9 @@ namespace
                     const auto compTex = cse > 0x10000
                         ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
                     auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    const bool head = FirstPersonHeadComponent(c);
                     for (auto& m : part)
-                        meshes.push_back({ std::move(m), compTex });
+                        meshes.push_back({ std::move(m), compTex, head });
                 }
             }
         }
@@ -3663,8 +3670,9 @@ namespace
                     const auto compTex = cse > 0x10000
                         ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
                     auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    const bool head = isPlayer && FirstPersonHeadComponent(c);
                     for (auto& m : part)
-                        meshes.push_back({ std::move(m), compTex });
+                        meshes.push_back({ std::move(m), compTex, head });
                 }
             }
         }
@@ -4218,6 +4226,7 @@ namespace
             auto& slot = pendingScenes[serial % pendingScenes.size()];
             slot.serial = serial;
             slot.snapshot = published.load();
+            slot.hidePlayerHead = FirstPersonHidesHead();
             slot.signals = SignalRows();
             slot.flashes.count = CopyEmergencyLightPositions(slot.flashes.positions, std::size(slot.flashes.positions));
             slot.lights.resize(address > 0x10000 && count <= 4096 ? count : 0);
@@ -5945,6 +5954,7 @@ namespace
         }
 
         auto snapshot = std::make_shared<Snapshot>();
+        snapshot->hidePlayerHead = FirstPersonHidesHead();
         snapshot->sceneEpoch = sceneEpoch;
         snapshot->signUV.resize(staticCache.signTracks.size());
         for (size_t j = 0; j < staticCache.signTracks.size(); ++j)
@@ -6077,6 +6087,7 @@ namespace
                     instance.owner = candidate.entity;
                     instance.modelIndex = candidate.model;
                     instance.mesh = pm.mesh;
+                    instance.playerHead = pm.playerHead;
                     instance.contact = contact;
                     instance.waterZ = waterZ;
                     instance.overrideTexture = pm.diffuseTexture;
@@ -6266,10 +6277,11 @@ namespace
         const bool geometryChanged = !previous || previous->sceneEpoch != snapshot->sceneEpoch ||
             previous->includeBuildings != snapshot->includeBuildings || previous->world != snapshot->world ||
             previous->worldCount != snapshot->worldCount || previous->instances != snapshot->instances;
-        if (geometryChanged || previous->dimmers != snapshot->dimmers || previous->signUV != snapshot->signUV)
+        if (geometryChanged || previous->hidePlayerHead != snapshot->hidePlayerHead ||
+            previous->dimmers != snapshot->dimmers || previous->signUV != snapshot->signUV)
         {
-            // A switch changes frame constants only. Retain the geometry revision
-            // even across multiple channel updates between two render frames.
+            // Visibility is checked against the submitted view in Publish.
+            // Retain the geometry revision across changes to frame state.
             static uint64_t nextGeometrySerial = 0;
             snapshot->geometrySerial = geometryChanged ? ++nextGeometrySerial : previous->geometrySerial;
             published.store(std::move(snapshot));
@@ -7169,7 +7181,7 @@ namespace
             }
             const auto& b = old.instances[j];
             if (a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
-                a.signTrack != b.signTrack || a.deform != b.deform ||
+                a.signTrack != b.signTrack || a.deform != b.deform || a.playerHead != b.playerHead ||
                 a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.closeTexture != b.closeTexture ||
                 a.surfaceOverride != b.surfaceOverride || a.colorRgb8 != b.colorRgb8)
                 return false;
@@ -7415,10 +7427,12 @@ namespace
             PublishSigns(shared,link.sent.get());
             return;
         }
-        // A menu or INI change must replace material data even on a stationary frame.
+        // Use the camera state from this draw list. A view switch must update
+        // instance visibility even if all transforms and poses are unchanged.
+        const bool hidePlayerHead = matched ? renderedScene.hidePlayerHead : (snapshot && snapshot->hidePlayerHead);
         const uint32_t paintFinish = VehiclePaintFinish();
-        const bool sameFinish = paintFinish == link.paintFinish;
-        if (sameFinish && !sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
+        const bool sameProperties = paintFinish == link.paintFinish && hidePlayerHead == link.hidePlayerHead;
+        if (sameProperties && !sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
             !link.moreToSend && !costsChanged && !retryTexture)
         {
             if (const auto bytes = RefreshTextures(shared,now))
@@ -7433,7 +7447,7 @@ namespace
             return;
         }
 
-        if (sameFinish && snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
+        if (sameProperties && snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
             !sweepCaches && PublishMotion(shared, *snapshot))
         {
             shared.TextureBytes = RefreshTextures(shared,now);
@@ -7665,6 +7679,7 @@ namespace
                         lampOwners.push_back({instance.owner, uint32_t(instances-1), instance.modelIndex});
                 }
                 out.AlbedoRgb8 = instance.colorRgb8 ? instance.colorRgb8 : mesh.albedoRgb8;
+                if (hidePlayerHead && instance.playerHead) out.SetCameraVisible(false);
                 out.DiffuseTextureSlot = diffuseSlot;
                 // Transition coverage and seed own the upper sixteen bits.
                 out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?
@@ -7813,6 +7828,7 @@ namespace
         }
         shared.Serial = serial;
         link.paintFinish = paintFinish;
+        link.hidePlayerHead = hidePlayerHead;
         link.sent = std::move(snapshot);
         link.fullGeneration = nextGeneration;
         reportedTextureCount.store(textureCount, std::memory_order_relaxed);

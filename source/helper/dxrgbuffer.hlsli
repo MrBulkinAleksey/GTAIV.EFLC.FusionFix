@@ -111,7 +111,7 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
         RasterCount(7u);
         SurfaceHit behind;
         float3x4 transform;
-        if (!IntersectMaterial(ray,RAY_FLAG_NONE,false,false,behind,transform)) return false;
+        if (!IntersectMaterial(ray,RAY_FLAG_NONE,false,false,behind,transform,CameraMask)) return false;
         face = RasterFace(behind);
         return EvaluateSurface(ray,false,behind,transform,hit);
     }
@@ -276,7 +276,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     {
         SurfaceHit primary;
         float3x4 transform;
-        solid = IntersectMaterial(ray,RAY_FLAG_NONE,false,false,primary,transform);
+        solid = IntersectMaterial(ray,RAY_FLAG_NONE,false,false,primary,transform,CameraMask);
         hit = (HitInfo)0;
         if (solid)
         {
@@ -343,7 +343,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         {
             SurfaceHit probe;
             float3x4 transform;
-            bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,false,probe,transform);
+            bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,false,probe,transform,CameraMask);
             bool confirmed = found && abs(probe.t-reference) <= tolerance;
             InterlockedAdd(rasterCounts[12],1u + (confirmed ? 65536u : 0u));
             if (confirmed)

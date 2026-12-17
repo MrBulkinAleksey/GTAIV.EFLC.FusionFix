@@ -267,7 +267,7 @@ namespace RenderScene
         uint64_t Id;
         float Transform[3][4];
         uint32_t Flags;
-        uint32_t AlbedoRgb8; // 0x00BBGGRR average vertex colour tint, 0 = default neutral
+        uint32_t AlbedoRgb8; // low 24 bits BBGGRR tint, 0 = default neutral. Bit 24 hides solid geometry from the camera.
         uint32_t MaterialSlots; // normal/specular slots, or emission band and flags (low) and draw index (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
@@ -277,6 +277,15 @@ namespace RenderScene
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
         uint32_t Tint; // RGB tint or weighted specular RGB, power = (A/255)^2 * 2048
         uint32_t Damage; // damage texture slot and one-based palette row
+
+        // Primary visibility is per placement. The same geometry remains
+        // available to shadows, reflections and indirect lighting.
+        constexpr void SetCameraVisible(bool visible)
+        {
+            constexpr uint32_t hidden = 1u << 24;
+            AlbedoRgb8 = visible ? (AlbedoRgb8 & ~hidden) : (AlbedoRgb8 | hidden);
+        }
+        constexpr bool CameraVisible() const { return !(AlbedoRgb8 & (1u << 24)); }
     };
 
     // Texture-driven finishes retain both material maps. Zero keeps the

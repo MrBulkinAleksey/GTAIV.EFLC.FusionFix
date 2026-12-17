@@ -35,6 +35,9 @@ namespace DxrScene
 {
     namespace Protocol = RenderScene;
     using Microsoft::WRL::ComPtr;
+    // Additional membership on ordinary world instances, shared by
+    // primary ray queries and the indexed visibility pass.
+    constexpr uint32_t CameraMask = 0x20u;
     using LogFunction = void (*)(const char*, ...);
 
     struct InstanceMeta
@@ -232,7 +235,7 @@ namespace DxrScene
             uint32_t count = 0;
             for (uint32_t i = 0; i < placedInstances; ++i)
             {
-                if (!(previousDescs[i].InstanceMask & 1u)) continue;
+                if (!(previousDescs[i].InstanceMask & CameraMask)) continue;
                 const auto it = bottoms.find(rasterIds[i].id);
                 if (it == bottoms.end()) continue;
                 const auto& mesh = it->second;
@@ -3136,6 +3139,7 @@ namespace DxrScene
                 }
                 desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
                     (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
+                if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
                 storefronts += storefront;
                 if (storefront)
                 {
