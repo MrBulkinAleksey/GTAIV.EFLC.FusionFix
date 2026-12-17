@@ -2578,6 +2578,11 @@ public:
                     SUCCEEDED(rtTargets.CoverageLayer->GetLevelDesc(0,&diffuse)) &&
                     diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
                     frame.RtCoverageLayer = rtTargets.CoverageLayer;
+                if (frame.RtIndependentCamera && rtTargets.EffectLayer &&
+                    SUCCEEDED(rtTargets.EffectLayer->GetLevelDesc(0,&glassScene)) &&
+                    glassScene.Width == frame.Width && glassScene.Height == frame.Height &&
+                    glassScene.Format == D3DFMT_A16B16G16R16F)
+                    frame.RtEffectLayer = rtTargets.EffectLayer;
                 PublishedRT = true;
             }
 

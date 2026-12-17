@@ -1089,6 +1089,7 @@ float BillboardCone(uint2 first, uint side, out RayDesc axis)
 bool BillboardVisible(uint id, RayDesc axis, float slope)
 {
     SceneBillboard b = sceneBillboards[id];
+    if ((giMode & RasterEffectLayer) && (b.flags & 4u)) return false;
     float3 off = b.position-axis.Origin;
     float t = dot(off,axis.Direction);
     if (t+b.radius <= axis.TMin) return false;
@@ -1141,7 +1142,7 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
         float3 right = normalize(cross(abs(front.z) < 0.99 ? float3(0,0,1) : float3(0,1,0), front));
         float3 up = cross(front, right);
         float3 v = ray.Direction * t - offset;
-        float2 halfExt = max(b.size, b.radius.xx);
+        float2 halfExt = all(b.size > 0.0) ? b.size : b.radius.xx;
         float2 coord = float2(dot(v, right), dot(v, up)) / halfExt;
         if (any(abs(coord) > 1.0)) continue;
         float4 texel = float4(1.0, 1.0, 1.0, saturate(1.0 - dot(coord, coord)));
@@ -2675,6 +2676,11 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         }
         if ((giMode & 64u) && tileBCount)
             RenderBillboards(ray,reach,tileBCount,colour);
+        [branch] if (giMode & RasterEffectLayer)
+        {
+            float4 fx = glassSceneColor[p];
+            if (all(isfinite(fx))) colour = colour*(1.0-saturate(fx.a))+max(0.0,fx.rgb);
+        }
         float eyeWater = ((giMode & 64u) && waterFlags) ? LocalWater(EyePosition().xy) : -65504.0;
         if ((giMode & 64u) && wetness > 0.35 && !water && EyePosition().z >= eyeWater)
             colour += RainStreaks(ray,reach);

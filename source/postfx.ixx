@@ -754,33 +754,43 @@ private:
             });
             FusionFix::onBeforePresent() += []() { ExtractHudOverlay(); };
         }
-        RenderSkip::pDecalTarget = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
+        RenderSkip::pCameraTarget = [](IDirect3DDevice9* real, bool effects) -> IDirect3DSurface9*
         {
             auto& R = PostFxResources;
+            auto& stamp = effects ? R.effectLayerFrame : R.decalFrame;
+            auto& layer = effects ? R.effectLayerSurf : R.decalSurf;
+            auto& texture = effects ? R.effectLayerTex : R.decalTex;
+            const auto format = effects ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
             const auto frame = FrameHistory::Frame();
-            if (R.decalFrame == frame) return R.decalSurf;
+            if (stamp == frame) return layer;
             IDirect3DSurface9* surface = nullptr;
             if (FAILED(real->GetRenderTarget(0,&surface)) || !surface) return nullptr;
             D3DSURFACE_DESC d{}, old{};
             HRESULT hr = surface->GetDesc(&d);
             surface->Release();
             if (FAILED(hr) || d.MultiSampleType != D3DMULTISAMPLE_NONE) return nullptr;
-            if (!R.decalSurf || FAILED(R.decalSurf->GetDesc(&old)) || old.Width != d.Width || old.Height != d.Height)
+            if (effects && d.Format != format) return nullptr;
+            if (!layer || FAILED(layer->GetDesc(&old)) || old.Width != d.Width || old.Height != d.Height)
             {
-                SAFE_RELEASE(R.decalSurf);
-                SAFE_RELEASE(R.decalTex);
+                SAFE_RELEASE(layer);
+                SAFE_RELEASE(texture);
                 if (FAILED(real->CreateTexture(d.Width,d.Height,1,D3DUSAGE_RENDERTARGET,
-                    D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&R.decalTex,nullptr))) return nullptr;
-                if (FAILED(R.decalTex->GetSurfaceLevel(0,&R.decalSurf)))
+                    format,D3DPOOL_DEFAULT,&texture,nullptr))) return nullptr;
+                if (FAILED(texture->GetSurfaceLevel(0,&layer)))
                 {
-                    SAFE_RELEASE(R.decalTex);
+                    SAFE_RELEASE(texture);
                     return nullptr;
                 }
             }
-            if (FAILED(real->ColorFill(R.decalSurf,nullptr,0))) return nullptr;
-            RenderSkip::decalReplays = 0;
-            R.decalFrame = frame;
-            return R.decalSurf;
+            if (FAILED(real->ColorFill(layer,nullptr,0))) return nullptr;
+            if (effects)
+            {
+                RenderSkip::effectReplays = 0;
+                RenderSkip::effectReplayFailed = false;
+            }
+            else RenderSkip::decalReplays = 0;
+            stamp = frame;
+            return layer;
         };
         RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
         {
@@ -866,6 +876,9 @@ private:
                 out.CoverageLayer = GpuGrass::CameraCoverage();
                 if (R.decalFrame == FrameHistory::Frame()) out.DecalLayer = R.decalTex;
                 else RenderSkip::decalReplays = 0;
+                if (R.effectLayerFrame == FrameHistory::Frame() && RenderSkip::effectReplays && !RenderSkip::effectReplayFailed)
+                    out.EffectLayer = R.effectLayerTex;
+                else RenderSkip::effectReplays = 0;
                 out.HudOverlay = (R.bRayTracingHudOverlay && R.bHudOverlayValid && R.HudOverlayTex) ? R.HudOverlayTex : nullptr;
                 // High preserves the configured scene and sampling density. Scale the live
                 // inputs only, so changing presets never overwrites the user's ini tuning.

@@ -4253,7 +4253,7 @@ namespace
         float uvMin[2], uvMax[2];
         uintptr_t d3dTex;
         uint32_t texW, texH;
-        bool isDecal;
+        bool isDecal, inEffectLayer;
     };
     struct PendingBillboardTex
     {
@@ -4411,7 +4411,7 @@ namespace
             }
             if (!std::ranges::all_of(s.Position,[](float v){ return std::abs(v) < 20000.f; })) continue;
             s.Opacity = (dst == D3DBLEND_ONE ? 1.f : -1.f)*float(argb >> 24)/255.f;
-            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1]),{uvMin[0],uvMin[1]},{uvMax[0],uvMax[1]},boundD3D,boundW,boundH,worldQuadDecal});
+            spriteDraws.push_back({s,frame,std::abs(corner[0]),std::abs(corner[1]),{uvMin[0],uvMin[1]},{uvMax[0],uvMax[1]},boundD3D,boundW,boundH,worldQuadDecal,RenderSkip::effectTarget != nullptr});
         }
     }
 
@@ -4475,7 +4475,7 @@ namespace
                         link.moreToSend = true;
                 }
                 b.TextureSlot = texSlot;
-                b.Flags = it->isDecal ? 2u : 3u;
+                b.Flags = (it->isDecal ? 2u : 3u) | (it->inEffectLayer ? 4u : 0u);
                 pendingBillboardTex[idx] = { it->d3dTex, it->texW, it->texH };
             }
             if (fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
@@ -6340,7 +6340,7 @@ namespace
             auto* real = RageDirect3DDevice9::RealDevice(device);
             if (!real) return;
             if (!damageOwners.empty()) CaptureDamage(real,frame,primitives);
-            if (!RenderSkip::pDecalTarget || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions)) return;
+            if (!RenderSkip::pCameraTarget || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions)) return;
             DWORD blend=0, src=0, dst=0;
             if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend ||
                 FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
@@ -6352,7 +6352,7 @@ namespace
             // Deferred projectors use gta_projtex_steep PS4 and gta_projtex PS4.
             // They draw clipped triangles, not particle quads.
             if (psId == 494u || psId == 505u)
-                RenderSkip::decalTarget = RenderSkip::pDecalTarget(real);
+                RenderSkip::decalTarget = RenderSkip::pCameraTarget(real,false);
             return;
         }
         if (!target) return;
@@ -6373,6 +6373,33 @@ namespace
         if (!real || FAILED(real->GetPixelShader(&ps)) || !ps)
             return;
         const auto number = DrawCapture::ShaderNumber(ps, true);
+        // Preserve the original rotation, projection and depth test for narrow
+        // particle textures, unlit flashes and non-quad mesh effects.
+        if (dxr && mainPass && !signal && !RenderSkip::bSkipRage3D && RenderSkip::pCameraTarget &&
+            (number == 0x219 || number == 0x21A || number == 0x21B || number == 0x21D || number == 0x226) &&
+            Protocol::IndependentCamera(debugView.load(),currentRasterOptions))
+        {
+            ps->Release();
+            DWORD enabled=0, src=0, dst=0, write=0, op=0;
+            if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&enabled)) || !enabled ||
+                FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
+                FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) || dst != D3DBLEND_INVSRCALPHA ||
+                FAILED(real->GetRenderState(D3DRS_BLENDOP,&op)) || op != D3DBLENDOP_ADD ||
+                FAILED(real->GetRenderState(D3DRS_ZWRITEENABLE,&write)) || write) return;
+            if (number == 0x219 || number == 0x21A)
+            {
+                IDirect3DBaseTexture9* tex = nullptr;
+                if (FAILED(real->GetTexture(0,&tex)) || !tex) return;
+                D3DSURFACE_DESC d{};
+                const bool strip = tex->GetType() == D3DRTYPE_TEXTURE &&
+                    SUCCEEDED(static_cast<IDirect3DTexture9*>(tex)->GetLevelDesc(0,&d)) &&
+                    (d.Width >= 4u*d.Height || d.Height >= 4u*d.Width);
+                tex->Release();
+                if (!strip) return;
+            }
+            RenderSkip::effectTarget = RenderSkip::pCameraTarget(real,true);
+            return;
+        }
         if (history && !signal && RenderSkip::pVehicleGlassHistory && DrawCapture::VehicleGlassShader(ps))
         {
             ps->Release();
@@ -7732,7 +7759,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays);
+        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {} effect replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays, RenderSkip::effectReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -7868,11 +7895,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         std::format("siren quads {} transition meshes {} cinematic lights {} ",sirenCount,fades,cinematic) +
         std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {} effect replays {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays, RenderSkip::effectReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.

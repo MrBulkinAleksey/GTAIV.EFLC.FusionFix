@@ -82,6 +82,7 @@ export namespace Upscaler
         bool HasBackground = false;
         IDirect3DTexture9* DecalLayer = nullptr;
         IDirect3DTexture9* CoverageLayer = nullptr;
+        IDirect3DTexture9* EffectLayer = nullptr;
         float EnvironmentView[8]{};
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
@@ -2089,6 +2090,7 @@ export namespace Upscaler
         bool RtBackground = false;
         IDirect3DTexture9* RtDecalLayer = nullptr;
         IDirect3DTexture9* RtCoverageLayer = nullptr;
+        IDirect3DTexture9* RtEffectLayer = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
         bool RtChangesColor = false;
@@ -2381,6 +2383,8 @@ export namespace Upscaler
                 inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] = frame.RtDecalLayer;
                 inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
             }
+            if (frame.RtEffectLayer && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtEffectLayer;
             if (frame.RtCoverageLayer)
                 inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtCoverageLayer;
         }
@@ -2413,6 +2417,7 @@ export namespace Upscaler
             if (frame.RtBackground) shared.CameraLayers |= Protocol::CameraLayer::Sky;
             if (inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)]) shared.CameraLayers |= Protocol::CameraLayer::Decals;
             if (inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)]) shared.CameraLayers |= Protocol::CameraLayer::Gloss;
+            if (inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)]) shared.CameraLayers |= Protocol::CameraLayer::Effects;
             if (frame.RtCoverageLayer) shared.CameraLayers |= Protocol::CameraLayer::Cutouts;
         }
         shared.HasRtHudOverlay = inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] != nullptr;

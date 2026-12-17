@@ -161,6 +161,7 @@ A host can optionally supply camera layers on `Targets`. Provide `layerDepth` (R
 
 - `background` carries RGBA16F HDR sky colour.
 - `decalLayer` carries BGRA8 UNORM premultiplied diffuse colour and coverage. Optional `decalGloss` supplies the resolved gloss in the green channel of BGRA8 UNORM.
+- `effectLayer` contains premultiplied RGBA16F HDR colour and coverage of transparent draws already tested against host depth. Set bit 2 of `Billboard::Flags` on corresponding fallback sprites to avoid drawing them twice. Archives retain these billboards and omit the screen layer.
 - `coverageLayer` carries BGRA8 UNORM cutouts for primary visibility. Pack square-root RGB as RGB565 with red in the high five bits, then store the low byte in R and the high byte in G. Reserve code zero for uncovered pixels. Store the octahedral world normal remapped to [0,1] in BA. Optional `layerMotion` supplies previous UV minus current UV as RG16F.
 
 Match the camera projection, jitter and viewport. Use single-sample 2D textures in non-pixel shader resource state and keep them alive through GPU completion. Leave the pointers null to render entirely from the scene. The optional `SurfaceFlags::FlakeFinish` material uses object-space grain, gloss from alpha and a reflectance channel selected by `ReflectanceShift`. LOD transition coverage owns these bits during fades.

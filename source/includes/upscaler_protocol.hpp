@@ -141,6 +141,7 @@ namespace UpscalerProtocol
         constexpr uint32_t Decals = 2u;   // RtDiffuse
         constexpr uint32_t Cutouts = 4u;  // RtNormal
         constexpr uint32_t Gloss = 8u;    // RtSpecular, with Decals
+        constexpr uint32_t Effects = 16u; // RtGlassSceneColor
     }
 
     namespace ConfigureFlags

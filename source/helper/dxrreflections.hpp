@@ -247,6 +247,7 @@ namespace DxrReflections
     constexpr uint32_t RasterDecalLayer = 1u << 29;
     constexpr uint32_t RasterCoverageLayer = 1u << 30;
     constexpr uint32_t RasterLayerMotion = 1u << 11;
+    constexpr uint32_t RasterEffectLayer = 1u << 12;
     constexpr uint32_t RasterDecalGloss = 1u << 31;
 
     template <UINT FrameSlots>
@@ -956,7 +957,7 @@ namespace DxrReflections
                     cb.flags |= ReuseGlass;
                 if (!ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
-                if (!glassColor)
+                if (!glassColor || cameraRays)
                     cb.flags &= ~Protocol::ReflectionFlags::HasGlassSceneColor;
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 cb.storefrontRange = Protocol::StorefrontRange;
@@ -1278,6 +1279,7 @@ namespace DxrReflections
                         cb.giMode |= RasterDecalLayer;
                         if (specular) cb.giMode |= RasterDecalGloss;
                     }
+                    if (cameraRays && glassColor && depth) cb.giMode |= RasterEffectLayer;
                     if (cameraRays && normal && depth)
                     {
                         cb.giMode |= RasterCoverageLayer;

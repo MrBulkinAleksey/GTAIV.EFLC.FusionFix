@@ -28,7 +28,7 @@ namespace RenderScene::DX12
         // HDR background, standard device Z and premultiplied diffuse decals.
         ID3D12Resource *background{}, *layerDepth{}, *decalLayer{};
         // Optional resolved gloss (G), packed primary cutouts and UV motion.
-        ID3D12Resource *decalGloss{}, *coverageLayer{}, *layerMotion{};
+        ID3D12Resource *decalGloss{}, *coverageLayer{}, *layerMotion{}, *effectLayer{};
     };
 
     struct Result
@@ -127,6 +127,7 @@ namespace RenderScene::DX12
                 if ((targets.layerDepth && (!layer(targets.layerDepth,DXGI_FORMAT_R32_FLOAT) ||
                         !layer(targets.background,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
                         !layer(targets.decalLayer,DXGI_FORMAT_B8G8R8A8_UNORM) ||
+                        !layer(targets.effectLayer,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
                         !layer(targets.decalGloss,DXGI_FORMAT_B8G8R8A8_UNORM) ||
                         !layer(targets.coverageLayer,DXGI_FORMAT_B8G8R8A8_UNORM) ||
                         !layer(targets.layerMotion,DXGI_FORMAT_R16G16_FLOAT))) ||
@@ -150,7 +151,8 @@ namespace RenderScene::DX12
             result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,
                 cameraOnly && targets.layerDepth ? targets.background : s.color,cameraOnly ? targets.layerDepth : s.depth,
                 cameraOnly && targets.layerDepth ? targets.coverageLayer : s.normal,
-                cameraOnly && targets.layerDepth ? targets.decalGloss : s.specular,s.ssr,output,targets.glass,s.glassColor,
+                cameraOnly && targets.layerDepth ? targets.decalGloss : s.specular,s.ssr,output,targets.glass,
+                cameraOnly && targets.layerDepth ? targets.effectLayer : s.glassColor,
                 cameraOnly && targets.layerDepth ? targets.decalLayer : s.diffuse,s.material,s.water,s.environment,s.environmentView,
                 cameraOnly && targets.layerDepth ? targets.layerMotion : s.motion,s.reactive,
                 targets.width,targets.height,targets.hdr,result.color,log,independent);

@@ -337,6 +337,9 @@ public:
     IDirect3DTexture9* decalTex = nullptr;
     IDirect3DSurface9* decalSurf = nullptr;
     uint32_t decalFrame = 0;
+    IDirect3DTexture9* effectLayerTex = nullptr;
+    IDirect3DSurface9* effectLayerSurf = nullptr;
+    uint32_t effectLayerFrame = 0;
     IDirect3DTexture9* HudOverlayTex = nullptr;
     IDirect3DPixelShader9* HudExtract_PS = nullptr;
     uint32_t HudOverlayW = 0, HudOverlayH = 0;
@@ -396,6 +399,9 @@ public:
         SAFE_RELEASE(decalSurf);
         SAFE_RELEASE(decalTex);
         decalFrame = 0;
+        SAFE_RELEASE(effectLayerSurf);
+        SAFE_RELEASE(effectLayerTex);
+        effectLayerFrame = 0;
         SAFE_RELEASE(HudOverlayTex);
         HudOverlayW = HudOverlayH = 0;
         bHudBeforeCaptured = false;

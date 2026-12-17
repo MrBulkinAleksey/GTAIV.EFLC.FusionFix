@@ -399,7 +399,7 @@ namespace RenderScene
         float Color[3], Opacity; // negative = alpha-blended, positive = additive
         float Size[2], UvMin[2];
         float UvMax[2];
-        uint32_t TextureSlot, Flags; // bit 0: soft depth fade, bit 1: scene-lit alpha
+        uint32_t TextureSlot, Flags; // 1 soft depth, 2 scene-lit alpha, 4 covered by optional effect layer
     };
     static_assert(sizeof(Billboard) == 64);
     namespace RasterDisable

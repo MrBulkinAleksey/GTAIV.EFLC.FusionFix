@@ -93,9 +93,11 @@ export namespace RenderSkip
     IDirect3DSurface9* (*pReflectionHistory)(bool lens) = nullptr;
     IDirect3DSurface9* (*pVehicleGlassHistory)(IDirect3DDevice9*) = nullptr;
     bool bSkipRage3D = false;
-    IDirect3DSurface9* (*pDecalTarget)(IDirect3DDevice9*) = nullptr;
+    IDirect3DSurface9* (*pCameraTarget)(IDirect3DDevice9*, bool effects) = nullptr;
     thread_local IDirect3DSurface9* decalTarget = nullptr;
-    uint32_t decalReplays = 0;
+    thread_local IDirect3DSurface9* effectTarget = nullptr;
+    uint32_t decalReplays = 0, effectReplays = 0;
+    bool effectReplayFailed = false;
     thread_local IDirect3DSurface9* glassHistory = nullptr;
     thread_local IDirect3DSurface9* lensHistory = nullptr;
     uint32_t glassReplays = 0, lensReplays = 0, signalReplays = 0, sirenReplays = 0;
@@ -1052,10 +1054,10 @@ namespace RenderSkip
     }
 
     // Keep the original depth test, projection, parallax and vertex alpha.
-    // Isolate RT0 and accumulate premultiplied albedo and coverage. None of
+    // Isolate RT0 and accumulate premultiplied colour and coverage. None of
     // the other G-buffer attachments may receive this extra draw.
     template<class Draw>
-    void ReplayDecal(IDirect3DDevice9* device, IDirect3DSurface9* layer, Draw draw)
+    void ReplayLayer(IDirect3DDevice9* device, IDirect3DSurface9* layer, Draw draw, uint32_t& replays)
     {
         constexpr D3DRENDERSTATETYPE states[] = {
             D3DRS_COLORWRITEENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA,
@@ -1082,7 +1084,7 @@ namespace RenderSkip
             ready = SUCCEEDED(RealSetViewport(device,&vp)) && SUCCEEDED(RealSetScissorRect(device,&rect));
             for (size_t i=0; ready && i<std::size(states); ++i)
                 ready = SUCCEEDED(device->SetRenderState(states[i],values[i]));
-            if (ready && SUCCEEDED(draw())) ++decalReplays;
+            if (ready && SUCCEEDED(draw())) ++replays;
             for (size_t i=0; i<std::size(states); ++i) device->SetRenderState(states[i],saved[i]);
             device->SetRenderTarget(0,rt[0]);
             RealSetViewport(device,&vp);
@@ -1097,11 +1099,14 @@ namespace RenderSkip
     template<class Draw>
     void ReplayReflectionDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, Draw draw)
     {
-        if (decalTarget)
+        if (decalTarget || effectTarget)
         {
-            auto* layer = decalTarget;
-            decalTarget = nullptr;
-            ReplayDecal(device,layer,draw);
+            const bool effects = effectTarget != nullptr;
+            auto* layer = effects ? effectTarget : decalTarget;
+            decalTarget = effectTarget = nullptr;
+            const auto before = effectReplays;
+            ReplayLayer(device,layer,draw,effects ? effectReplays : decalReplays);
+            if (effects && before == effectReplays) effectReplayFailed = true;
             return;
         }
         const bool glass = glassHistory != nullptr;
@@ -1198,7 +1203,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,0,start,count*3,count);
-        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitive(device, type, start, count); });
+        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitive(device, type, start, count); });
         return FinishDraw(RealDrawPrimitive(device, type, start, count));
     }
 
@@ -1222,7 +1227,7 @@ namespace RenderSkip
             environmentLock = nLocks;
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,base,minIndex,vertices,count);
-        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
+        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
         return FinishDraw(RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count));
     }
 
@@ -1245,7 +1250,7 @@ namespace RenderSkip
             pSpriteObserver(device,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
         if (pSpriteObserver && (type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)
             pSpriteObserver(device,0,4,2,nullptr,D3DFMT_UNKNOWN,data,stride);
-        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
+        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
         return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
 
@@ -1263,7 +1268,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)) && indices)
             pSpriteObserver(device,minIndex,vertices,count,indices,format,data,stride);
-        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
+        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
         return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }
 

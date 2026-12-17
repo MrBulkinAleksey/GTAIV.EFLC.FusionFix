@@ -2466,7 +2466,8 @@ namespace
                 const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
                     renderer.HasStorefronts();
                 auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
-                auto glassColor = !independent && rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor)
+                auto glassColor = (independent ? (shared.CameraLayers & Protocol::CameraLayer::Effects) != 0 :
+                    rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor))
                     ? device.Texture(T::RtGlassSceneColor) : nullptr;
                 if (glass)
                     device.Transition(cmd, true, { T::RtGlassReflection });
@@ -2509,6 +2510,7 @@ namespace
                     targets.layerDepth = device.Texture(T::Depth);
                     if (shared.CameraLayers & Protocol::CameraLayer::Sky) targets.background = device.Texture(T::Color);
                     targets.decalLayer = diffuse;
+                    targets.effectLayer = glassColor;
                     if (diffuse && (shared.CameraLayers & Protocol::CameraLayer::Gloss))
                     {
                         targets.decalGloss = device.Texture(T::RtSpecular);
