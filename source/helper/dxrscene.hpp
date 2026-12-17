@@ -231,38 +231,26 @@ namespace DxrScene
             float low[3], high[3];
         };
         static_assert(sizeof(RasterPacket) == 56);
-        uint32_t RasterPackets(RasterPacket* out, bool staticOnly) const
+        // A fenced upload slot can lag by several packets. Keep its CPU
+        // mirror separate from the write-combined upload heap.
+        uint32_t RasterPackets(RasterPacket* out, bool staticOnly, std::vector<RasterPacket>& prior) const
         {
-            if (!(sceneEpoch & Protocol::RasterEpoch) || rasterIds.size() < placedInstances) return 0;
+            if (!(sceneEpoch & Protocol::RasterEpoch) || rasterPackets.size() < placedInstances) return 0;
             uint32_t count = 0;
-            for (uint32_t i = 0; i < placedInstances; ++i)
+            for (uint32_t i=0; i<placedInstances; ++i)
             {
-                if (!(previousDescs[i].InstanceMask & CameraMask)) continue;
-                const auto it = bottoms.find(rasterIds[i].id);
-                if (it == bottoms.end()) continue;
-                const auto& mesh = it->second;
-                const bool moving = mesh.dynamic || rasterIds[i].moving;
-                if (staticOnly && moving) continue;
-                RasterPacket p{};
-                p.instance = i;
-                p.count = mesh.indices;
-                // Posed vertices can escape the bind bounds.
-                p.flags = (mesh.dynamic ? 1u : 0u) | (moving ? 2u : 0u) |
-                    (mesh.cutout || (residentMeta[i].surface & Protocol::SurfaceFlags::LodTransition) ? 4u : 0u);
-                if (mesh.dynamic)
+                const auto& p = rasterPackets[i];
+                if (!p.count || (staticOnly && (p.flags & 2u))) continue;
+                // Mixing raster visibility with missing streams would open
+                // holes in the camera. Use the complete TLAS for this frame.
+                if (!p.vertices || !p.indices) return 0;
+                if (count >= prior.size() || std::memcmp(&prior[count],&p,sizeof(p)))
                 {
-                    p.vertices = mesh.vertexBuffer->GetGPUVirtualAddress();
-                    p.indices = mesh.indexBuffer->GetGPUVirtualAddress();
+                    if (count == prior.size()) prior.push_back(p);
+                    else prior[count] = p;
+                    std::memcpy(out+count,&p,sizeof(p));
                 }
-                else
-                {
-                    if (!mesh.rasterOffset) continue;
-                    p.vertices = normalBuffer->GetGPUVirtualAddress() + 4ull*(mesh.triangleOffset + mesh.rasterOffset);
-                    p.indices = p.vertices + 12ull*mesh.vertices;
-                }
-                std::memcpy(p.low,mesh.bounds[0],sizeof(p.low));
-                std::memcpy(p.high,mesh.bounds[1],sizeof(p.high));
-                out[count++] = p;
+                ++count;
             }
             return count;
         }
@@ -1299,8 +1287,7 @@ namespace DxrScene
         }
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
-        struct RasterInstance { uint64_t id; bool moving; };
-        std::vector<RasterInstance> rasterIds;
+        std::vector<RasterPacket> rasterPackets;
         uint32_t lastMotionFrame = 0;
 
         static void Check(HRESULT hr, const char* message)
@@ -3135,8 +3122,8 @@ namespace DxrScene
                 gridCached = false;
             }
             else movingGlass = false;
-            if (sceneEpoch & Protocol::RasterEpoch) rasterIds.resize(total);
-            else rasterIds.clear();
+            if (sceneEpoch & Protocol::RasterEpoch) rasterPackets.resize(total);
+            else rasterPackets.clear();
             emissionControls.Begin(reuseStatic);
             const auto writeCount = reuseStatic ? dynamic : total;
             for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
@@ -3446,7 +3433,30 @@ namespace DxrScene
                     else
                         ranges[rangeCount-1].end = placed+1;
                 }
-                if (!rasterIds.empty()) rasterIds[placed] = {instance.Id, i < dynamic};
+                if (!rasterPackets.empty())
+                {
+                    auto& p = rasterPackets[placed];
+                    p = {};
+                    if (desc.InstanceMask & CameraMask)
+                    {
+                        p.instance = placed;
+                        p.count = bottom.indices;
+                        p.flags = (bottom.dynamic ? 1u : 0u) | (bottom.dynamic || i < dynamic ? 2u : 0u) |
+                            (bottom.cutout || (meta.surface & Protocol::SurfaceFlags::LodTransition) ? 4u : 0u);
+                        if (bottom.dynamic)
+                        {
+                            p.vertices = bottom.vertexBuffer->GetGPUVirtualAddress();
+                            p.indices = bottom.indexBuffer->GetGPUVirtualAddress();
+                        }
+                        else if (bottom.rasterOffset)
+                        {
+                            p.vertices = normalBuffer->GetGPUVirtualAddress() + 4ull*(bottom.triangleOffset + bottom.rasterOffset);
+                            p.indices = p.vertices + 12ull*bottom.vertices;
+                        }
+                        std::memcpy(p.low,bottom.bounds[0],sizeof(p.low));
+                        std::memcpy(p.high,bottom.bounds[1],sizeof(p.high));
+                    }
+                }
                 ++placed;
             }
             if (!reuseStatic)

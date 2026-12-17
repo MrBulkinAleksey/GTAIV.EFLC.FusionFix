@@ -457,6 +457,19 @@ TEST(scene_complete_sets_wait_for_residency_and_drop_removed_owners)
     CHECK(commit().kept == 0 && count == 0);
 }
 
+TEST(scene_raster_visibility_keeps_geometry_for_both_independent_cameras)
+{
+    const auto rays = RS::CameraProfile::Standalone;
+    for (unsigned mode : {21u,22u})
+    {
+        CHECK(!RS::NeedsRasterGeometry(mode,rays,false));
+        CHECK(RS::NeedsRasterGeometry(mode,rays | RS::RasterExperiment::RasterPrimary,false));
+        CHECK(RS::NeedsRasterGeometry(mode,rays,true));
+        CHECK(RS::NeedsRasterGeometry(mode,0,false));
+    }
+    CHECK(!RS::NeedsRasterGeometry(0,rays | RS::RasterExperiment::RasterPrimary,false));
+}
+
 TEST(scene_horizon_updates_only_changed_ranges)
 {
     const std::vector<uint32_t> previous{1,2,3,4};

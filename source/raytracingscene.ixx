@@ -7862,9 +7862,7 @@ namespace
         // vertices. Ray cameras can keep the live game's resident BLAS.
         const auto view = currentFrame.Fx.Debug;
         shared.RecordFrames = view >= Protocol::RasterView ? recordFrames.load() : 0u;
-        const bool raster = view >= Protocol::RasterView &&
-            (shared.RecordFrames || !Protocol::IndependentCamera(view,currentRasterOptions) ||
-             (view == 21u && (currentRasterOptions & Protocol::RasterExperiment::RasterPrimary)));
+        const bool raster = Protocol::NeedsRasterGeometry(view,currentRasterOptions,shared.RecordFrames != 0);
         // A recording needs a fresh resource stream, including unchanged textures.
         constexpr uint32_t captureEpoch = 0x40000000u;
         const uint32_t epoch = (snapshot ? snapshot->sceneEpoch : 0) |
@@ -8569,7 +8567,9 @@ namespace
                     recordFrames = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingRecordFrames", 0), 0, 600));
                     const bool independent = reader.ReadInteger("DEBUG", "RayTracingIndependentCamera", 0) != 0 ||
                         reader.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
-                    disabledRaster = (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & Protocol::RasterDisable::UserMask) |
+                    const bool hardware = independent && reader.ReadInteger("DEBUG","RayTracingHardwarePrimary",1) != 0;
+                    disabledRaster = (hardware ? Protocol::RasterExperiment::RasterPrimary : 0u) |
+                        (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & Protocol::RasterDisable::UserMask) |
                         ((uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterExperiments",
                             Protocol::CameraProfile::Standard >> Protocol::RasterExperiment::Shift)) <<
                             Protocol::RasterExperiment::Shift) & Protocol::RasterExperiment::Mask) |

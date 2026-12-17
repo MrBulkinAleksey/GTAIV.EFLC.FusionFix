@@ -5,6 +5,7 @@ static constexpr UINT RasterCountsOffset = 64u + (RasterTicks+ComputeTicks) * si
 static constexpr UINT RasterReadbackStride = RasterCountsOffset + 16u;
 struct RasterState
 {
+    std::vector<DxrScene::Scene::RasterPacket> uploadedPackets[FrameSlots];
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
     ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, accumulate, composite, filter, filterWide, filterFinal;
@@ -180,6 +181,7 @@ void CreateRasterTargets()
     r.readback = MakeBuffer(RasterReadbackStride*FrameSlots,true);
     D3D12_HEAP_PROPERTIES memory{};
     auto d = r.readback->GetDesc();
+    for (auto& packets : r.uploadedPackets) packets.clear();
     d.Width = PacketStride*FrameSlots;
     memory.Type = D3D12_HEAP_TYPE_UPLOAD;
     Check(device->CreateCommittedResource(&memory,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -709,12 +711,13 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             }
             r.pending[slot] = false;
         }
+        if (!cameraRays || rasterPrimary) r.uploadedPackets[slot].reserve(scene.PlacedInstances());
         D3D12_RANGE none{};
         Check(r.upload->Map(0,&none,&data),"raster packet map");
         auto* bytes = static_cast<uint8_t*>(data)+PacketStride*slot;
         std::memset(bytes,0,64);
         const bool useRasterPackets = (!cameraRays || rasterPrimary) && !r.visibilityFailed && r.visibility && r.draws;
-        r.count = useRasterPackets ? scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15) : 0u;
+        r.count = useRasterPackets ? scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15,r.uploadedPackets[slot]) : 0u;
         // Particles follow the camera frame, even when the mesh serial is unchanged.
         r.billboardCount = cameraRays ? scene.CopyBillboards(bytes+BillboardOffset) : 0u;
         std::memcpy(bytes+32,&r.count,4);

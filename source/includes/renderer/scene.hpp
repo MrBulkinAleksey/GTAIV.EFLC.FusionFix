@@ -686,6 +686,12 @@ namespace RenderScene
         return (view == 21u || view == 22u) && (options & RasterDisable::ScreenInputs);
     }
 
+    constexpr bool NeedsRasterGeometry(uint32_t view, uint32_t options, bool recording)
+    {
+        return view >= RasterView && (recording || !IndependentCamera(view,options) ||
+            (options & RasterExperiment::RasterPrimary));
+    }
+
     namespace PerfDisable
     {
         constexpr uint32_t EmptySegments = 1u;
