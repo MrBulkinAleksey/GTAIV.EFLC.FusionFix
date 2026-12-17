@@ -780,10 +780,15 @@ namespace CBuilding
         return pool && pool->m_nStorageSize == 0x110 ? pool : nullptr;
     }
 
+    export CPool<void*>* GetBuildingPool()
+    {
+        return CheckedPool(pBuildingsPool, 0x50, 200000);
+    }
+
     export template <typename Visit>
     bool ForEachBuilding(Visit&& visit)
     {
-        return ForEachInPool(CheckedPool(pBuildingsPool, 0x50, 200000), visit);
+        return ForEachInPool(GetBuildingPool(), visit);
     }
 }
 

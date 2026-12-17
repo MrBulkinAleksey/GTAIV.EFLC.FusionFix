@@ -459,6 +459,7 @@ namespace
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
         std::vector<BuildingPart> movingParts;
+        std::vector<int32_t> movingRoots; // generation-checked handles in the ordinary building pool
         std::vector<SignTrack> signTracks;
         std::shared_ptr<const std::vector<Instance>> filtered;
         std::shared_ptr<const WindowList> windows;
@@ -1563,6 +1564,7 @@ namespace
         uintptr_t info = 0;
         float box[2][4]{};
         uint32_t timeMask = 0;
+        bool movingRoot = false;
         bool timed = false;
         bool valid = false;
     };
@@ -5612,8 +5614,10 @@ namespace
             float maxBox[3];
         };
         std::vector<VehicleBounds> vehicleBounds;
+        auto* buildingPool = CBuilding::GetBuildingPool();
         auto* animatedPool = SceneCEBase() ? CBuilding::AnimatedPool() : nullptr;
-        auto visit = [&](uintptr_t entity, uint32_t flags, std::vector<Candidate>& outCandidates, int32_t animatedHandle = -1)
+        enum class Collection { Dynamic, Static, MovingRoot };
+        auto visit = [&](uintptr_t entity, uint32_t flags, Collection collection = Collection::Dynamic, int32_t animatedHandle = -1)
         {
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
@@ -5625,6 +5629,8 @@ namespace
                 model = {};
                 model.info = EntityClass::ModelInfo(index);
                 model.valid = model.info && Copy(model.box, model.info + 0x20, sizeof(model.box));
+                // Ambient 747s are ordinary CBuildings whose entire root moves in flight.
+                model.movingRoot = model.valid && Read<uint32_t>(model.info + 0x3c) == 0xE63C5DAFu;
                 // CTimeModelInfo: vtable type returns 3 and GetTimeInfo returns this+0x60. CE 0x9DEB61 tests its
                 // first word against 1 << the game hour (for example 0x01f0007f for city windows at night).
                 const auto vtable = Read<uintptr_t>(model.info);
@@ -5635,6 +5641,15 @@ namespace
                     model.timed = Copy(&model.timeMask, model.info + 0x60, sizeof(model.timeMask));
                 for (int axis = 0; model.valid && axis < 3; ++axis)
                     model.valid = std::isfinite(model.box[0][axis]) && std::isfinite(model.box[1][axis]) && model.box[0][axis] <= model.box[1][axis];
+            }
+            const bool movingRoot = collection == Collection::MovingRoot;
+            if (movingRoot && !model.movingRoot) return;
+            if (collection == Collection::Static && (flags & Protocol::InstanceFlags::Building) && animatedHandle < 0 && model.movingRoot)
+            {
+                // Remember even distant roots. A cached world-space copy in either the
+                // static TLAS or the horizon would survive at an obsolete position.
+                if (buildingPool) staticCache.movingRoots.push_back(buildingPool->GetIndex(reinterpret_cast<void*>(entity)));
+                return;
             }
             Placement placement;
             if (model.timed && CClock::ms_nGameClockHours)
@@ -5680,7 +5695,9 @@ namespace
                 camera.frustum.count && bounds.Intersects(camera.frustum))
                 limitSquared = vehicleRadius*vehicleRadius;
             const float farLimit = std::clamp(currentFrame.FarClip > 100.f ? currentFrame.FarClip : 2500.f, 500.f, 4500.f);
-            if (independentView && (flags & Protocol::InstanceFlags::Building) &&
+            if (independentView && movingRoot)
+                limitSquared = farLimit * farLimit;
+            else if (independentView && (flags & Protocol::InstanceFlags::Building) &&
                 distanceSquared > 320.f * 320.f && distanceSquared <= farLimit * farLimit)
             {
                 if (!SceneCEBase() || Read<uint8_t>(entity + 0x63) > 0)
@@ -5696,7 +5713,7 @@ namespace
             {
                 // Skip faded-out MLO interior LOD shells (e.g., SS_hospLOD) and hidden entities whose
                 // native alpha at CEntity+0x63 is 0 so they never block open interior doorways.
-                if (SceneCEBase() && distanceSquared < 150.f * 150.f &&
+                if (SceneCEBase() && (movingRoot || distanceSquared < 150.f * 150.f) &&
                     (flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) &&
                     Read<uint8_t>(entity + 0x63) == 0)
                     return;
@@ -5718,6 +5735,7 @@ namespace
                         if (r.dry) surface|=Protocol::SurfaceFlags::Dry;
                         if (r.removeBake) surface|=Protocol::SurfaceFlags::RemoveBake;
                     }
+                auto& outCandidates = collection == Collection::Static ? staticCandidates : candidates;
                 outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds, 0.f, surface, requiresPose, animatedHandle });
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
@@ -5741,10 +5759,10 @@ namespace
         {
             if (const auto dummy = Read<uintptr_t>(entity + 0x27C); dummy > 0x10000)
                 activeDummyObjects.insert(dummy);
-            visit(entity, Protocol::InstanceFlags::Object, candidates);
+            visit(entity, Protocol::InstanceFlags::Object);
         });
-        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle, candidates); });
-        CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped, candidates); });
+        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
+        CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped); });
         if (camera.water) CollectWaterBlasts(now,centre);
         const auto reflections = ReflectedPriorityFrusta(camera);
         {
@@ -5928,16 +5946,17 @@ namespace
         {
             static const CpuScopes::Id staticId("DXR.Collect.Static");
             const CpuScopes::Scope staticScope(staticId);
-            buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, staticCandidates); });
+            staticCache.movingRoots.clear();
+            buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, Collection::Static); });
             // Include both HD and LOD entries before grouping parents. The
             // shell is often the entire building, even for one spinning sign.
             if (animatedPool)
                 for (int32_t i = 0; i < animatedPool->m_nSize; ++i)
                     if (auto* slot = animatedPool->GetSlot(i))
                         visit(reinterpret_cast<uintptr_t>(slot), Protocol::InstanceFlags::Building,
-                            staticCandidates, animatedPool->GetIndex(slot));
+                            Collection::Static, animatedPool->GetIndex(slot));
             const uint32_t objBeforeDummy = stats.objects;
-            dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, staticCandidates); });
+            dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, Collection::Static); });
             constexpr float nearDistanceSquared = 45.0f * 45.0f;
             constexpr uint64_t visibilityGraceMs = 2000;
             std::erase_if(staticCache.visibleUntil, [now](const auto& entry) { return entry.second <= now; });
@@ -6233,6 +6252,18 @@ namespace
             stats.objects += staticCache.dummyObjects;
             stats.lodParents = staticCache.lodParents;
             stats.buildingsReplacedByLod = staticCache.buildingsReplacedByLod;
+        }
+
+        // Submit each root once in the dynamic prefix. The owner identifies its
+        // previous transform, while all placements still share the model's BLAS.
+        if (buildingPool)
+        {
+            for (const int32_t handle : staticCache.movingRoots)
+            {
+                if (handle < 0 || (handle >> 8) >= buildingPool->m_nSize) continue;
+                if (auto* slot = buildingPool->GetAt(handle))
+                    visit(reinterpret_cast<uintptr_t>(slot), Protocol::InstanceFlags::Building, Collection::MovingRoot);
+            }
         }
 
         auto snapshot = std::make_shared<Snapshot>();

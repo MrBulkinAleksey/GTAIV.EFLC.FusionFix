@@ -165,6 +165,12 @@ For layered video walls, look up from (-234, 442, 14) towards (-229, 460, 32). C
 
 For scrolling LEDs, face the boards near (-269, 421, 39), then turn away while keeping a reflective surface in view. Check the ticker run and dot counts in the material inspector. Visible boards get first use of the column budget. Offscreen boards must still be submitted by the game and within the DXR scene radius.
 
+## Moving aircraft
+
+On Complete Edition, watch a low pass over Alderney near `(-1508, 324, 17)` in views 0 and 22. Locate the moving building with model hash `0xE63C5DAF` (model 2247) and follow one entity through the 320–600 m overlap between the horizon and the local scene. Check that the wings and nose move continuously against the sky, including with a stationary camera. Follow the aircraft beyond 600 m while still inside the far clip.
+
+In a scene capture, each visible aircraft should have one current transform per owner across its rigid meshes in the dynamic prefix. Check that the static tail and horizon contain no copy of that aircraft. When the pool slot is freed, its previous handle must stop producing instances.
+
 ## Intact fragment props
 
 DXR places each rigid child in the root drawable's bind pose. On Complete Edition, the child at `fragType+0xD4[i]` stores its drawable at `+0x90` and its skeleton index in the word at `+0x0E`. The game reads that word at `0x8DE966` and `0x8DE565` for the matrix and bone tables. The byte at `+0x0C` selects a bit at `0x5F8B3E`. Coinciding values can hide a binding error.
