@@ -240,6 +240,7 @@ namespace
             return i < instances.size() ? instances[i] : (*world)[i - instances.size()];
         }
         std::vector<Instance> instances;
+        std::vector<std::pair<uint64_t,std::array<float,3>>> missingOwners;
         std::vector<VehicleDimmers> dimmers;
         std::vector<VehicleLamps> lamps;
         std::vector<SignUV> signUV;
@@ -6283,80 +6284,98 @@ namespace
                     decltype(horizonSectors) nextSectors;
                     std::vector<Protocol::FarVertex> fv;
                     std::vector<uint32_t> fi;
-                    fv.reserve(32768);
-                    fi.reserve(65536);
+                    // Select by visibility and distance, then pack the selected
+                    // geometry in stable sector order to preserve buffer offsets.
+                    struct Selected
+                    {
+                        uint64_t key;
+                        const Candidate* candidate;
+                        std::shared_ptr<const Mesh> mesh;
+                    };
+                    std::vector<Selected> selected;
+                    size_t vertices = 0, indices = 0;
                     for (const auto& fc : farCandidates)
                     {
-                        if (fv.size() >= Protocol::MaxFarVertices - 128 || fi.size() >= Protocol::MaxFarIndices - 384)
+                        if (vertices >= Protocol::MaxFarVertices - 128 || indices >= Protocol::MaxFarIndices - 384)
                             break;
-                        const auto& meshes = resolveModelMeshes(fc);
-                        for (const auto& mesh : meshes)
+                        for (const auto& mesh : resolveModelMeshes(fc))
                         {
                             if (!mesh || mesh->decal || mesh->storefront || mesh->positions.empty() || mesh->indices.empty())
                                 continue;
-                            if (fv.size() + mesh->positions.size() > Protocol::MaxFarVertices ||
-                                fi.size() + mesh->indices.size() > Protocol::MaxFarIndices)
+                            if (vertices + mesh->positions.size() > Protocol::MaxFarVertices ||
+                                indices + mesh->indices.size() > Protocol::MaxFarIndices)
                                 continue;
-                            const uint32_t baseV = static_cast<uint32_t>(fv.size());
-                            const auto key = sectorKey(fc);
-                            auto& parts = nextSectors[key][fc.entity];
-                            auto& part = parts.emplace_back();
-                            const auto sector = horizonSectors.find(key);
-                            if (sector != horizonSectors.end())
-                            {
-                                const auto prior = sector->second.find(fc.entity);
-                                if (prior != sector->second.end() && parts.size() <= prior->second.size())
-                                {
-                                    auto& prev = prior->second[parts.size()-1];
-                                    if (prev.meshId == mesh->id && prev.vertices.size() == mesh->positions.size() &&
-                                        !std::memcmp(prev.rows,fc.placement.rows,sizeof(prev.rows)))
-                                    {
-                                        part = std::move(prev);
-                                        fv.insert(fv.end(),part.vertices.begin(),part.vertices.end());
-                                        for (auto idx : mesh->indices) fi.push_back(baseV+idx);
-                                        continue;
-                                    }
-                                }
-                            }
-                            part.meshId = mesh->id;
-                            std::memcpy(part.rows,fc.placement.rows,sizeof(part.rows));
-                            const uint32_t tint = mesh->albedoRgb8 ? mesh->albedoRgb8 : 0x008A8E92u;
-                            const auto& m = fc.placement.rows;
-                            const bool hasN = mesh->normals.size() == mesh->positions.size();
-                            for (size_t vi = 0; vi < mesh->positions.size(); ++vi)
-                            {
-                                const auto& lp = mesh->positions[vi];
-                                Protocol::FarVertex v{};
-                                v.X = lp[0] * m[0][0] + lp[1] * m[0][1] + lp[2] * m[0][2] + m[0][3];
-                                v.Y = lp[0] * m[1][0] + lp[1] * m[1][1] + lp[2] * m[1][2] + m[1][3];
-                                v.Z = lp[0] * m[2][0] + lp[1] * m[2][1] + lp[2] * m[2][2] + m[2][3];
-                                v.ColorRgb8 = tint;
-                                float nx = 0.0f, ny = 0.0f, nz = 1.0f;
-                                if (hasN)
-                                {
-                                    const uint32_t pn = mesh->normals[vi];
-                                    const float ox = float(int16_t(pn & 0xFFFFu)) * (1.0f / 32767.0f);
-                                    const float oy = float(int16_t(pn >> 16u)) * (1.0f / 32767.0f);
-                                    float oz = 1.0f - std::abs(ox) - std::abs(oy);
-                                    float lnx = ox, lny = oy;
-                                    if (oz < 0.0f)
-                                    {
-                                        lnx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
-                                        lny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
-                                    }
-                                    nx = lnx * m[0][0] + lny * m[0][1] + oz * m[0][2];
-                                    ny = lnx * m[1][0] + lny * m[1][1] + oz * m[1][2];
-                                    nz = lnx * m[2][0] + lny * m[2][1] + oz * m[2][2];
-                                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-                                    if (len > 1e-4f) { nx /= len; ny /= len; nz /= len; }
-                                }
-                                v.PackedNormal = PackFarNormal10(nx, ny, nz);
-                                fv.push_back(v);
-                            }
-                            part.vertices.assign(fv.begin()+baseV,fv.end());
-                            for (uint32_t idx : mesh->indices)
-                                fi.push_back(baseV + idx);
+                            selected.push_back({sectorKey(fc),&fc,mesh});
+                            vertices += mesh->positions.size();
+                            indices += mesh->indices.size();
                         }
+                    }
+                    std::stable_sort(selected.begin(),selected.end(),[](const Selected& a,const Selected& b) {
+                        return a.key == b.key ? a.candidate->entity < b.candidate->entity : a.key < b.key;
+                    });
+                    fv.reserve(vertices);
+                    fi.reserve(indices);
+                    for (const auto& [key,candidate,mesh] : selected)
+                    {
+                        const auto& fc = *candidate;
+                        const uint32_t baseV = static_cast<uint32_t>(fv.size());
+                        auto& parts = nextSectors[key][fc.entity];
+                        auto& part = parts.emplace_back();
+                        const auto sector = horizonSectors.find(key);
+                        if (sector != horizonSectors.end())
+                        {
+                            const auto prior = sector->second.find(fc.entity);
+                            if (prior != sector->second.end() && parts.size() <= prior->second.size())
+                            {
+                                auto& prev = prior->second[parts.size()-1];
+                                if (prev.meshId == mesh->id && prev.vertices.size() == mesh->positions.size() &&
+                                    !std::memcmp(prev.rows,fc.placement.rows,sizeof(prev.rows)))
+                                {
+                                    part = std::move(prev);
+                                    fv.insert(fv.end(),part.vertices.begin(),part.vertices.end());
+                                    for (auto idx : mesh->indices) fi.push_back(baseV+idx);
+                                    continue;
+                                }
+                            }
+                        }
+                        part.meshId = mesh->id;
+                        std::memcpy(part.rows,fc.placement.rows,sizeof(part.rows));
+                        const uint32_t tint = mesh->albedoRgb8 ? mesh->albedoRgb8 : 0x008A8E92u;
+                        const auto& m = fc.placement.rows;
+                        const bool hasN = mesh->normals.size() == mesh->positions.size();
+                        for (size_t vi = 0; vi < mesh->positions.size(); ++vi)
+                        {
+                            const auto& lp = mesh->positions[vi];
+                            Protocol::FarVertex v{};
+                            v.X = lp[0] * m[0][0] + lp[1] * m[0][1] + lp[2] * m[0][2] + m[0][3];
+                            v.Y = lp[0] * m[1][0] + lp[1] * m[1][1] + lp[2] * m[1][2] + m[1][3];
+                            v.Z = lp[0] * m[2][0] + lp[1] * m[2][1] + lp[2] * m[2][2] + m[2][3];
+                            v.ColorRgb8 = tint;
+                            float nx = 0.0f, ny = 0.0f, nz = 1.0f;
+                            if (hasN)
+                            {
+                                const uint32_t pn = mesh->normals[vi];
+                                const float ox = float(int16_t(pn & 0xFFFFu)) * (1.0f / 32767.0f);
+                                const float oy = float(int16_t(pn >> 16u)) * (1.0f / 32767.0f);
+                                float oz = 1.0f - std::abs(ox) - std::abs(oy);
+                                float lnx = ox, lny = oy;
+                                if (oz < 0.0f)
+                                {
+                                    lnx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+                                    lny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+                                }
+                                nx = lnx * m[0][0] + lny * m[0][1] + oz * m[0][2];
+                                ny = lnx * m[1][0] + lny * m[1][1] + oz * m[1][2];
+                                nz = lnx * m[2][0] + lny * m[2][1] + oz * m[2][2];
+                                const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                                if (len > 1e-4f) { nx /= len; ny /= len; nz /= len; }
+                            }
+                            v.PackedNormal = PackFarNormal10(nx, ny, nz);
+                            fv.push_back(v);
+                        }
+                        part.vertices.assign(fv.begin()+baseV,fv.end());
+                        for (uint32_t idx : mesh->indices)
+                            fi.push_back(baseV + idx);
                     }
                     horizonSectors.swap(nextSectors);
                     std::lock_guard lock(farHorizonMutex);
@@ -6491,7 +6510,11 @@ namespace
             {
                 auto* pool = isCar ? CVehicle::GetCheckedVehiclePool() : CPed::GetPedPool();
                 const auto handle = pool ? uint32_t(pool->GetIndex(reinterpret_cast<void*>(candidate.entity))) : uint32_t(candidate.entity);
-                const uint64_t key = (uint64_t(candidate.flags & 12u)<<48) | (uint64_t(candidate.model)<<32) | handle;
+                const auto kind = isCar ? Protocol::InstanceFlags::Vehicle : Protocol::InstanceFlags::Ped;
+                const uint64_t key = (uint64_t(kind)<<48) | (uint64_t(candidate.model)<<32) | handle;
+                if (groupStart == snapshot->instances.size() && !candidate.requiresPose &&
+                    (isCar || !SeatedVehicle(candidate.entity)))
+                    snapshot->missingOwners.push_back({key,{xyz[0],xyz[1],xyz[2]}});
                 for (auto k=groupStart; k<snapshot->instances.size(); ++k)
                 {
                     auto& part = snapshot->instances[k];
@@ -6767,7 +6790,8 @@ namespace
         const auto previous = published.load();
         const bool geometryChanged = !previous || previous->sceneEpoch != snapshot->sceneEpoch ||
             previous->includeBuildings != snapshot->includeBuildings || previous->world != snapshot->world ||
-            previous->worldCount != snapshot->worldCount || previous->instances != snapshot->instances;
+            previous->worldCount != snapshot->worldCount || previous->missingOwners != snapshot->missingOwners ||
+            previous->instances != snapshot->instances;
         if (geometryChanged || previous->hidePlayerHead != snapshot->hidePlayerHead ||
             previous->dimmers != snapshot->dimmers || previous->signUV != snapshot->signUV)
         {
@@ -7648,7 +7672,7 @@ namespace
     bool PublishMotion(Protocol::Shared& shared, const Snapshot& next)
     {
         const auto& old = *link.sent;
-        if (next.world != old.world || next.instances.size() != old.instances.size() ||
+        if (next.missingOwners != old.missingOwners || next.world != old.world || next.instances.size() != old.instances.size() ||
             next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings)
             return false;
         // Preserve admission priority on full packets, but match surviving slots independently of distance.
@@ -7754,6 +7778,7 @@ namespace
             if (link.dynamicSlots[i] == UINT32_MAX) continue;
             const auto& inst = next.instances[i];
             auto& out = shared.Instances[link.dynamicSlots[i]];
+            if (out.ResidencyOnly()) continue;
             if (std::memcmp(out.Transform, inst.objectToWorld, sizeof(out.Transform)))
                 std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
             out.Contact = inst.part ? 0u : inst.contact;
@@ -8091,6 +8116,8 @@ namespace
                     else if (!ready) set.Reject(Reason::Awaiting);
                 }
             }
+            for (const auto& [key,origin] : snapshot->missingOwners)
+                link.placements.Missing(key,origin,shared.Frame.FrameIndex);
             if (snapshot->world && snapshot->worldCount < snapshot->world->size())
                 for (auto k=snapshot->worldCount; k<snapshot->world->size(); ++k)
                     link.placements.Clip((*snapshot->world)[k].placementSet);
@@ -8101,7 +8128,13 @@ namespace
             {
                 const auto& instance = snapshot->At(index);
                 auto* group = link.placements.Find(instance.placementSet);
-                const auto reject = [&](Reason reason) { if (group) group->Reject(reason); };
+                const auto reject = [&](Reason reason) {
+                    if (group) group->Reject(reason);
+                    if (audit)
+                        FusionLog::Write("RayTracing","Coverage","serial %u instance %zu set %llx owner %08x model %u mesh %llx reason %s\n",
+                            serial,index,instance.placementSet,uint32_t(instance.owner),unsigned(instance.modelIndex),
+                            instance.dynamicMeshId ? instance.dynamicMeshId : instance.mesh->id,Sets::Name(reason));
+                };
                 const auto& mesh = *instance.mesh;
                 const bool isDynamic = instance.dynamicMeshId && instance.palette && !instance.palette->empty() &&
                     (instance.deform || mesh.skin.size() == mesh.positions.size());
@@ -8401,6 +8434,7 @@ namespace
             }
         // Old geometry stays pinned until the entire replacement is resident.
         // No game pointers are retained by the fallback.
+        const uint32_t firstRetained = instances;
         const auto retained = link.placements.Commit(shared.Instances,instances,uint32_t(Protocol::MaxInstances),
             [&](const Protocol::Instance& old) {
                 const auto it = link.meshCosts.find(old.Id);
@@ -8417,7 +8451,9 @@ namespace
                     FusionLog::Write("RayTracing","Coverage","serial %u set %llx ready slots %zu/%u reason %s retained %u\n",
                         serial,id,set.slots.size(),set.expected,Sets::Name(set.reason),unsigned(kept));
             });
-        if (retained.pending) link.moreToSend = true;
+        // Upload and pose deferrals already requested another full packet.
+        // Clipping and invalid sources alone need new input to make progress.
+        if (retained.awaiting || retained.kept) link.moreToSend = true;
         if (audit)
             FusionLog::Write("RayTracing","Coverage","serial %u sets waiting %u retained %u pinned meshes %u\n",
                 serial,retained.pending,retained.kept,retained.pinned);
@@ -8447,6 +8483,17 @@ namespace
         shared.MotionOnly = 0;
         shared.DynamicCount = static_cast<uint32_t>(std::ranges::count_if(link.dynamicSlots,
             [](uint32_t slot) { return slot != UINT32_MAX; }));
+        if (instances > firstRetained)
+        {
+            // Keep moving fallbacks out of the static cache. All indexed actor
+            // slots precede the insertion point and remain stable.
+            auto* start = shared.Instances + firstRetained;
+            auto* end = std::partition(start,shared.Instances+instances,[](const Protocol::Instance& item) {
+                return (item.Flags & (Protocol::InstanceFlags::Ped | Protocol::InstanceFlags::Vehicle)) != 0;
+            });
+            std::rotate(shared.Instances+shared.DynamicCount,start,end);
+            shared.DynamicCount += uint32_t(end-start);
+        }
         shared.SkippedByBudget = skippedByBudget;
         const uint32_t bbCount = (std::min)(shared.BillboardCount, Protocol::MaxBillboards);
         for (uint32_t bi = 0; bi < bbCount; ++bi)

@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 #include "renderer/writer.hpp"
+#include "renderer/residency.hpp"
 #include "renderer/acceleration.hpp"
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
@@ -853,6 +854,8 @@ namespace DxrScene
         }
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
         ComPtr<ID3D12Resource> farHorizonVB, farHorizonIB;
+        std::vector<Protocol::FarVertex> horizonVertices;
+        std::vector<uint32_t> horizonIndices;
         uint32_t farHorizonSerial = 0, farHorizonIndexCount = 0;
         // Static BLAS post-build compaction: shrinks static BVH VRAM ~45% and improves L2 cache hit rate.
         static constexpr uint32_t MaxCompactsPerFrame = 64;
@@ -2707,6 +2710,8 @@ namespace DxrScene
             textureSlabs.clear();
             farHorizonVB.Reset();
             farHorizonIB.Reset();
+            horizonVertices.clear();
+            horizonIndices.clear();
             farHorizonSerial = 0;
             farHorizonIndexCount = 0;
             pendingCompacts.clear();
@@ -3551,33 +3556,37 @@ namespace DxrScene
                 const uint32_t ic = (std::min)(shared->FarIndexCount, static_cast<uint32_t>(Protocol::MaxFarIndices));
                 if (vc > 0 && ic >= 3)
                 {
-                    const uint64_t vbBytes = uint64_t(vc) * sizeof(Protocol::FarVertex);
-                    const uint64_t ibBytes = uint64_t(ic) * sizeof(uint32_t);
-                    auto vbUp = Buffer(vbBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrFarHorizonUpload");
-                    auto ibUp = Buffer(ibBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrFarHorizonUpload");
-                    auto vbGpu = Buffer(vbBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
-                    auto ibGpu = Buffer(ibBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
-                    void* pV = nullptr;
-                    void* pI = nullptr;
-                    const D3D12_RANGE noR{ 0, 0 };
-                    Check(vbUp->Map(0, &noR, &pV), "could not map far vertices");
-                    std::memcpy(pV, shared->FarVertices, vbBytes);
-                    vbUp->Unmap(0, nullptr);
-                    Check(ibUp->Map(0, &noR, &pI), "could not map far indices");
-                    std::memcpy(pI, shared->FarIndices, ibBytes);
-                    ibUp->Unmap(0, nullptr);
-                    list->CopyBufferRegion(vbGpu.Get(), 0, vbUp.Get(), 0, vbBytes);
-                    list->CopyBufferRegion(ibGpu.Get(), 0, ibUp.Get(), 0, ibBytes);
-                    Transition(vbGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    Transition(ibGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    if (farHorizonVB) RetireResource(std::move(farHorizonVB));
-                    if (farHorizonIB) RetireResource(std::move(farHorizonIB));
-                    staging.push_back(std::move(vbUp));
-                    staging.push_back(std::move(ibUp));
-                    farHorizonVB = std::move(vbGpu);
-                    farHorizonIB = std::move(ibGpu);
+                    // Draws and updates are ordered on the direct queue. Keep
+                    // stable GPU addresses and stage only the changed range.
+                    const auto patch = [&]<class T>(ComPtr<ID3D12Resource>& gpu, std::vector<T>& prior,
+                        const T* data, size_t count, size_t capacity)
+                    {
+                        const auto range = Protocol::ChangedRange(prior,data,count);
+                        if (range.begin != range.end)
+                        {
+                            const auto bytes = (range.end-range.begin)*sizeof(T);
+                            auto upload = Buffer(bytes,true,D3D12_RESOURCE_STATE_GENERIC_READ,true,L"DxrFarHorizonUpload");
+                            void* mapped = nullptr;
+                            const D3D12_RANGE noRead{0,0};
+                            Check(upload->Map(0,&noRead,&mapped),"could not map far horizon");
+                            std::memcpy(mapped,data+range.begin,bytes);
+                            upload->Unmap(0,nullptr);
+                            constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            constexpr auto write = D3D12_RESOURCE_STATE_COPY_DEST;
+                            if (!gpu) gpu = Buffer(capacity*sizeof(T),false,write,false);
+                            else Transition(gpu.Get(),read,write);
+                            list->CopyBufferRegion(gpu.Get(),range.begin*sizeof(T),upload.Get(),0,bytes);
+                            Transition(gpu.Get(),write,read);
+                            staging.push_back(std::move(upload));
+                            horizonUploaded = true;
+                        }
+                        prior.resize(count);
+                        if (range.begin != range.end)
+                            std::copy(data+range.begin,data+range.end,prior.begin()+range.begin);
+                    };
+                    patch(farHorizonVB,horizonVertices,shared->FarVertices,vc,Protocol::MaxFarVertices);
+                    patch(farHorizonIB,horizonIndices,shared->FarIndices,ic,Protocol::MaxFarIndices);
                     farHorizonIndexCount = ic;
-                    horizonUploaded = true;
                 }
                 else
                     farHorizonIndexCount = 0;

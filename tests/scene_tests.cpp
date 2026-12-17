@@ -447,13 +447,56 @@ TEST(scene_complete_sets_wait_for_residency_and_drop_removed_owners)
     count = 1;
     sets.Expect(5).slots.push_back(0);
     sets.Find(5)->Reject(Reason::Awaiting);
-    CHECK(commit().kept == 1);
+    const auto waiting = commit();
+    CHECK(waiting.kept == 1 && waiting.awaiting == 1);
     sets.Begin(4);
     count = 0;
     CHECK(commit().pending == 0);
     sets.Begin(5);
     sets.Expect(5).Reject(Reason::Source);
     CHECK(commit().kept == 0 && count == 0);
+}
+
+TEST(scene_horizon_updates_only_changed_ranges)
+{
+    const std::vector<uint32_t> previous{1,2,3,4};
+    const uint32_t data[]{1,2,7,4,5};
+    auto range = RS::ChangedRange(previous,data,4);
+    CHECK(range.begin == 2 && range.end == 3);
+    range = RS::ChangedRange(previous,data,2);
+    CHECK(range.begin == 2 && range.end == 2);
+    range = RS::ChangedRange(previous,data,5);
+    CHECK(range.begin == 2 && range.end == 5);
+    range = RS::ChangedRange({},data,5);
+    CHECK(range.begin == 0 && range.end == 5);
+}
+
+TEST(scene_missing_owner_keeps_offsets_until_grace_expires)
+{
+    RS::PlacementSets sets;
+    RS::Instance items[4]{};
+    uint32_t count = 2;
+    std::array<uint64_t,RS::MaxTextureSlots+1> recycled{};
+    const auto commit = [&]() {
+        return sets.Commit(items,count,4,[](const auto&){ return true; },
+            [&](auto& item,const auto& set){ RS::RefreshPlacement(item,set,items,recycled); },
+            [](uint64_t,const auto&,bool){});
+    };
+    sets.Begin(1);
+    items[0].Transform[0][3] = 10;
+    items[1].Transform[0][3] = 12;
+    sets.Expect(9).slots.push_back(0);
+    sets.Expect(9).slots.push_back(1);
+    CHECK(commit().pending == 0);
+    sets.Begin(2);
+    count = 0;
+    sets.Missing(9,{14.f,0.f,0.f},17);
+    CHECK(commit().kept == 1 && count == 2);
+    CHECK(items[0].Transform[0][3] == 14 && items[1].Transform[0][3] == 16);
+    sets.Begin(3);
+    count = 0;
+    sets.Missing(9,{20.f,0.f,0.f},47);
+    CHECK(commit().kept == 0 && !count);
 }
 
 TEST(scene_effect_instances_remap_shared_faces_after_depth_sort_and_texture_filter)

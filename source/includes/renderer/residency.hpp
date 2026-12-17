@@ -10,6 +10,21 @@
 
 namespace RenderScene
 {
+    // Half-open range to copy into a persistent GPU buffer. A shorter
+    // draw only changes the count when its entire prefix is unchanged.
+    struct BufferRange { size_t begin, end; };
+
+    template<class T>
+    BufferRange ChangedRange(const std::vector<T>& prior, const T* data, size_t count)
+    {
+        const auto common = (std::min)(prior.size(),count);
+        size_t first = 0, end = count;
+        while (first < common && !std::memcmp(&prior[first],data+first,sizeof(T))) ++first;
+        if (count <= prior.size())
+            while (end > first && !std::memcmp(&prior[end-1],data+end-1,sizeof(T))) --end;
+        return {first,end};
+    }
+
     // Weighted lanes reserve work for later producers only while they have
     // demand. Unused capacity is available to the remaining lanes.
     struct UploadBudget
@@ -49,12 +64,15 @@ namespace RenderScene
             Reason reason = Reason::Ready;
             std::vector<uint32_t> slots;
             std::vector<Instance> previous;
+            std::array<float,3> origin{};
+            uint32_t firstMissing = 0;
+            bool relocating = false;
             void Reject(Reason why)
             {
                 if (reason == Reason::Ready || reason == Reason::Awaiting) reason = why;
             }
         };
-        struct Result { uint32_t pending = 0, kept = 0, pinned = 0; };
+        struct Result { uint32_t pending = 0, kept = 0, pinned = 0, awaiting = 0; };
         void Begin(uint64_t generation) { current = generation; }
         static const char* Name(Reason why)
         {
@@ -80,9 +98,24 @@ namespace RenderScene
                 set.reason = Reason::Ready;
                 set.expected = 0;
                 set.frame = current;
+                set.relocating = false;
             }
             ++set.expected;
             return set;
+        }
+
+        // An explicitly reported live owner can temporarily lose every draw.
+        // Do not infer this from an absent key, which means removal.
+        void Missing(uint64_t id, const std::array<float,3>& origin, uint32_t frame)
+        {
+            auto it = sets.find(id);
+            if (it == sets.end() || it->second.previous.empty()) return;
+            auto& set = Expect(id);
+            if (!set.firstMissing) set.firstMissing = frame;
+            if (frame-set.firstMissing >= 30) set.previous.clear();
+            set.origin = origin;
+            set.relocating = true;
+            set.Reject(Reason::Source);
         }
 
         template<class CanKeep, class Retain, class Report>
@@ -104,12 +137,14 @@ namespace RenderScene
                     set.previous.resize(set.slots.size());
                     for (size_t j=0; j<set.slots.size(); ++j)
                         set.previous[j] = items[set.slots[j]];
+                    set.firstMissing = 0;
                     set.committed = current;
                 }
                 else
                 {
                     ++result.pending;
-                    bool keep = !set.previous.empty() && set.previous.size() <= limit-count &&
+                    if (set.reason == Reason::Awaiting) ++result.awaiting;
+                    const bool keep = !set.previous.empty() && count <= limit && set.previous.size() <= limit-count &&
                         std::all_of(set.previous.begin(),set.previous.end(),canKeep);
                     for (const auto i : set.slots)
                     {
@@ -143,7 +178,15 @@ namespace RenderScene
     inline void RefreshPlacement(Instance& old, const PlacementSets::Set& set, const Instance* items,
         const std::array<uint64_t,MaxTextureSlots+1>& recycled)
     {
-        if (old.Owner)
+        if (set.relocating && !set.previous.empty())
+        {
+            // Keep the relative offsets of attachments and wheels. A meshless
+            // owner has no new bone palette to reorient its last complete pose.
+            const auto& base = set.previous.front();
+            for (int k=0; k<3; ++k)
+                old.Transform[k][3] += set.origin[k]-base.Transform[k][3];
+        }
+        else if (old.Owner)
         {
             const Instance* root = nullptr;
             for (auto i : set.slots)
