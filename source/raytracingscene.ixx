@@ -7743,6 +7743,8 @@ namespace
                     }
                 }
                 out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : mesh.pbr;
+                if (out.Flags & Protocol::InstanceFlags::ThinGlass)
+                    Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f);
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
             }
         if (sweepCaches)

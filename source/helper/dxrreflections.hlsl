@@ -1921,6 +1921,29 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     return true;
 }
 
+// Metres, IOR and absorption relative to a reference sheet. Old scene
+// packets have no tagged override, so keep their original response.
+float3 PaneOptics(uint address, bool rigid)
+{
+    float reference = rigid ? 0.005 : 0.012;
+    uint code = instanceMeta.Load(address+12u);
+    if ((code>>28u) == 10u && (instanceMeta.Load(address+92u) & 131072u) &&
+        !(instanceMeta.Load(address+96u) & 16384u) && !(instanceMeta.Load(address+4u) & 0x60000000u))
+    {
+        float thickness = float(code & 65535u)*1e-6;
+        float ior = float((code>>16u)&4095u)*0.001;
+        if (thickness > 0.0 && ior >= 1.0 && ior <= 4.0)
+            return float3(thickness,ior,thickness/reference);
+    }
+    return float3(reference,1.5,1.0);
+}
+
+float3 GlassExitOffset(float3 dir, float3 normal, float2 optics)
+{
+    float3 inside = refract(dir,normal,rcp(optics.y));
+    return (inside-dir*dot(inside,dir)) * (optics.x/max(0.1,-dot(normal,inside)));
+}
+
 struct SurfaceHit
 {
     uint instanceId, primitiveId;
@@ -1940,8 +1963,14 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
 #ifdef DXR_COMPACT_TRACE
     bend = false;
 #endif
-    const bool panes = bend && !coarse && !debugView && budgetPressure < 0.5;
     float nearestPane = min(24.0,ray.TMax);
+    bool panes = bend && !coarse && !debugView && budgetPressure < 0.5 && nearestPane > ray.TMin;
+    [branch] if (panes)
+    {
+        RayDesc segment = ray;
+        segment.TMax = nearestPane;
+        panes = !EmptySegment(segment,0u);
+    }
     float secondPane = nearestPane;
     float3 shift = 0.0, secondShift = 0.0;
     bool layered = !(qualityFlags & 32768u) && budgetPressure < 0.35;
@@ -1969,11 +1998,9 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
             const float3 normal = TriangleNormal(tri,query.CandidateObjectToWorld3x4(),ray.Direction);
             // Parallel-sided pane. The exiting ray is parallel to the incident
             // ray and displaced by its refracted path through the glass.
-            const float3 inside = refract(ray.Direction,normal,1.0/1.5);
-            bool vehicle = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
-            const float thickness = vehicle ? 0.005 : 0.012;
-            float3 offset = (inside - ray.Direction * dot(inside,ray.Direction)) *
-                (thickness * smoothstep(0.02,0.28,coverage) / max(0.65,-dot(normal,inside)));
+            bool rigid = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
+            float3 offset = GlassExitOffset(ray.Direction,normal,PaneOptics(address,rigid).xy) *
+                smoothstep(0.02,0.28,coverage);
             // Candidates arrive in traversal order. Retain the nearest two
             // distinct sheets without counting a laminated back face twice.
             if (paneT < nearestPane)
@@ -1986,13 +2013,13 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
                 }
                 nearestPane = paneT;
                 shift = offset;
-                movingPane = vehicle;
+                movingPane = rigid;
             }
             else if (paneT-nearestPane > 0.02)
             {
                 secondPane = paneT;
                 secondShift = offset;
-                secondMoving = vehicle;
+                secondMoving = rigid;
             }
             continue;
         }
@@ -2084,13 +2111,15 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
-    uint layers = 0u, sourceLayers = 0u;
+    bool capture = captureAll || captureVehicle;
     bool complete = false, sourceComplete = sourceLimit <= 0.0;
     while (q.Proceed())
     {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         bool beforeSource = !sourceComplete && q.CandidateTriangleRayT() <= sourceLimit;
-        if (complete && !beforeSource) continue;
+        // Traversal order is arbitrary. Even an extinguished path can
+        // still encounter a nearer reflective sheet.
+        if (complete && !beforeSource && (!capture || (pane.t > 0.0 && q.CandidateTriangleRayT() >= pane.t))) continue;
         uint address = q.CandidateInstanceID() * MetaStride;
         uint slot = instanceMeta.Load(address + 8u);
         float4 texel = float4(0.7,0.83,0.88,0.22);
@@ -2116,9 +2145,11 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
             if (dot(reflect(ray.Direction,smoothN),normal) > 0.0) normal = smoothN;
         }
         float cosine = saturate(-dot(ray.Direction,normal));
-        float cosInside = sqrt(1.0 - (1.0-cosine*cosine) / 2.25);
-        float fresnel = 0.04 + 0.96 * pow(1.0-cosine,5.0);
-        float3 tint = pow(0.55 + 0.45*saturate(texel.rgb), 1.0/cosInside);
+        float3 optics = PaneOptics(address,(instanceMeta.Load(address+4u) & 0x04000000u) != 0u);
+        float cosInside = sqrt(max(0.01,1.0 - (1.0-cosine*cosine)/(optics.y*optics.y)));
+        float r = (optics.y-1.0)/(optics.y+1.0);
+        float fresnel = optics.y == 1.0 ? 0.0 : lerp(r*r,1.0,pow(1.0-cosine,5.0));
+        float3 tint = pow(0.55 + 0.45*saturate(texel.rgb), optics.z/cosInside);
         // The transmission already pays for both interfaces. Return the
         // reflected share of the nearest pane to the camera or paint ray.
         if (eligiblePane && (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
@@ -2143,14 +2174,14 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
         if (!complete)
         {
             through *= attenuation;
-            complete = ++layers >= 6u || RadiancePeak(through) < 0.01;
+            complete = RadiancePeak(through) < 0.001;
         }
         if (beforeSource)
         {
             sourceTint *= attenuation;
-            sourceComplete = ++sourceLayers >= 6u || RadiancePeak(sourceTint) < 0.01;
+            sourceComplete = RadiancePeak(sourceTint) < 0.001;
         }
-        if (complete && sourceComplete) break;
+        if (complete && sourceComplete && !capture) break;
     }
     return through;
 }
@@ -2196,12 +2227,6 @@ float3 PanePair(RayDesc ray, float reach, float source, float transmission, uint
 
 // Estimate the change in beam area across a curved windshield. Flat
 // panes have constant lateral displacement and exactly unit gain.
-float3 GlassExitOffset(float3 dir, float3 normal)
-{
-    float3 inside = refract(dir,normal,1.0/1.5);
-    return (inside-dir*dot(inside,dir)) * (0.005/max(0.65,-dot(normal,inside)));
-}
-
 float3 SunThroughGlass(RayDesc ray)
 {
     bool focus = !(qualityFlags & 65536u) && budgetPressure < 0.35;
@@ -2211,7 +2236,8 @@ float3 SunThroughGlass(RayDesc ray)
     float3 d = ray.Direction;
     float3 u = normalize(cross(abs(d.z)<0.95 ? float3(0,0,1) : float3(0,1,0),d));
     float3 v = cross(d,u);
-    float3 shift = GlassExitOffset(d,center.normal);
+    float2 optics = PaneOptics(center.instanceId*MetaStride,true).xy;
+    float3 shift = GlassExitOffset(d,center.normal,optics);
     float3 basis[2] = {u,v};
     float3 dx = u, dy = v;
     [loop] for (uint j=0u; j<2u; ++j)
@@ -2223,7 +2249,7 @@ float3 SunThroughGlass(RayDesc ray)
         TracePanes(side,side.TMax,8u,true,other);
         if (!other.t || other.instanceId != center.instanceId || abs(other.t-center.t)>0.12 ||
             dot(center.normal,other.normal)<0.85) return transmission;
-        float3 change = (GlassExitOffset(d,other.normal)-shift)/0.045;
+        float3 change = (GlassExitOffset(d,other.normal,optics)-shift)/0.045;
         if (j == 0u) dx += change;
         else dy += change;
     }

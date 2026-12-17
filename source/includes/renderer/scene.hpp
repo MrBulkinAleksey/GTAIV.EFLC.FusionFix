@@ -288,13 +288,27 @@ namespace RenderScene
         uint32_t MaterialSlots; // normal/specular slots, or emission band and flags (low) and draw index (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
-        uint32_t Reserved; // emissive multiplier as float bits, or packed PBR override on non-emissive surfaces
+        uint32_t Reserved; // emissive multiplier as float bits, packed PBR override or thin sheet optics
         uint32_t Contact; // WaterContact kind and optional footprint, one source per Owner
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
         uint32_t Tint; // RGB tint or weighted specular RGB, power = (A/255)^2 * 2048
         uint32_t Damage; // damage texture slot and one-based palette row
     };
+
+    // Dedicated non-emissive sheets can use the override word without
+    // displacing normal or specular texture slots. Dimensions are metric.
+    constexpr bool SetPaneOptics(Instance& item, float thicknessMetres, float indexOfRefraction)
+    {
+        if (!(item.Flags & InstanceFlags::ThinGlass) ||
+            (item.Flags & (InstanceFlags::Emissive | InstanceFlags::EmissiveOnly | InstanceFlags::Layer)) ||
+            (item.Surface & SurfaceFlags::Pbr) ||
+            !(thicknessMetres >= 0.000001f && thicknessMetres <= 0.065535f &&
+              indexOfRefraction >= 1.f && indexOfRefraction <= 4.f)) return false;
+        item.Reserved = 0xa0000000u | (uint32_t(indexOfRefraction*1000.f+0.5f)<<16) |
+            uint32_t(thicknessMetres*1000000.f+0.5f);
+        return true;
+    }
 
     namespace LightFlags
     {

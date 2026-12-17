@@ -1742,7 +1742,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     {
         SurfaceHit endpoint;
         float3x4 transform;
-        found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,false,endpoint,transform);
+        found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,glossy && k == 0u,endpoint,transform);
         if (found) width += spread*endpoint.t;
         if ((giMode & 64u) && (parity == 21u || parity == 22u))
         {
@@ -1765,7 +1765,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     bool fastDiffuse = !glossy && ((giMode & 8192u) != 0u);
 #endif
     [branch] if (found && !cached)
-        light = RasterEndpointLight(h,ray.Origin + h.t*ray.Direction,-ray.Direction,glossy,k+1u < steps,fastDiffuse);
+        light = RasterEndpointLight(h,ray.Origin + h.paneOffset + h.t*ray.Direction,-ray.Direction,glossy,k+1u < steps,fastDiffuse);
     if (!found)
     {
         light = 0.0;
@@ -1793,13 +1793,8 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     uint animated;
     const uint glassMask = 8u | StorefrontMask;
     float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,h.vehicleOwner,glassMask,false,false,fastDiffuse);
-    float3 through = 1.0, sourceTint = 1.0;
-    if (!fastDiffuse && h.roughness > 0.35 && reach > 20.0)
-    {
-        if (distanceHit >= 0.0 && distanceHit <= 20.0)
-            sourceTint = PaneTransmission(ray,distanceHit,glassMask);
-    }
-    else through = PanePair(ray,reach,distanceHit,emission.a,glassMask,sourceTint);
+    float3 sourceTint;
+    float3 through = PanePair(ray,reach,distanceHit,emission.a,glassMask,sourceTint);
     float3 emitted = distanceHit >= 0.0 ? emission.rgb * sourceTint : 0.0;
     sum += throughput*((through*light*emission.a+emitted)*air.a+air.rgb);
     throughput *= through*emission.a*air.a;
@@ -1847,7 +1842,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         // moment channels are scratch until AccumulateRaster replaces them.
         if (!k && h.motion.w > 0.0 && firstHit.roughness < 0.35 && !firstHit.dynamic)
         {
-            float3 virtualPoint = camera.Direction*firstHit.t + reflect(ray.Direction,n)*reach;
+            float3 virtualPoint = camera.Direction*firstHit.t + reflect(ray.Direction*reach+h.paneOffset,n);
             float4 a = mul(relativeWorldToPreviousClip,float4(virtualPoint,1));
             float4 b = mul(relativeWorldToPreviousClip,float4(virtualPoint+reflect(h.motion.xyz,n),1));
             if (min(a.w,b.w) > nearClip)
@@ -1862,6 +1857,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         }
 #endif
         if (!more) break;
+        ray.Origin += h.paneOffset;
 #ifdef DXR_WAVEFRONT
         QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,seed);
 #endif
@@ -2746,11 +2742,11 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 glassRay.TMin = 0.02;
                 glassRay.TMax = min(55.0,maxRayDistance);
                 HitInfo other;
-                bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other);
+                bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other,true);
                 float glassReach = found ? other.t : glassRay.TMax;
                 float3 radiance;
                 if (found)
-                    radiance = RebuiltLight(other,glassRay.Origin+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
+                    radiance = RebuiltLight(other,glassRay.Origin+other.paneOffset+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
                 else
                     radiance = SkyRadiance(glassRay.Direction);
                 float gt;
