@@ -1,6 +1,8 @@
 #pragma once
 
 #include "scene.hpp"
+#include "emission.hpp"
+#include "view.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -152,6 +154,13 @@ namespace RenderScene
     {
         Packet& packet;
         uint32_t meshes = 0;
+
+        static bool ValidTransform(const float (&matrix)[3][4])
+        {
+            for (const auto& row : matrix)
+                for (float v : row) if (!std::isfinite(v)) return false;
+            return true;
+        }
     public:
         explicit Writer(Packet& p) : packet(p) {}
         Writer(const Writer&) = delete;
@@ -209,12 +218,38 @@ namespace RenderScene
 
         bool Place(const Instance& item, bool moving)
         {
-            if (packet.MotionOnly || packet.InstanceCount >= MaxInstances || (moving && packet.InstanceCount != packet.DynamicCount))
+            if (packet.MotionOnly || packet.InstanceCount >= MaxInstances || (moving && packet.InstanceCount != packet.DynamicCount) ||
+                item.DiffuseTextureSlot > MaxTextureSlots || !ValidTransform(item.Transform))
                 return false;
             packet.Instances[packet.InstanceCount++] = item;
             if (moving) ++packet.DynamicCount;
             return true;
         }
+
+        // A delta cannot change bindings or redirect motion to a different object.
+        bool UpdateTransform(uint32_t index, uint64_t mesh, uint32_t owner, const float (&matrix)[3][4])
+        {
+            if (!packet.MotionOnly || index >= packet.DynamicCount || index >= MaxInstances || !ValidTransform(matrix))
+                return false;
+            auto& item = packet.Instances[index];
+            if (item.Id != mesh || item.Owner != owner) return false;
+            std::memmove(item.Transform,matrix,sizeof(item.Transform));
+            return true;
+        }
+
+        bool SetEmission(uint32_t row, const EmissionControl::Gains& gains, float fallback = 1.f)
+        {
+            return EmissionControl::Set(packet.Frame,row,gains,fallback);
+        }
+
+        void ClearSprites() { ReflectionSprites::Clear(packet.Frame); }
+
+        bool ReflectedSprite(const Sprite& sprite, float halfWidth = 0.f, float halfHeight = 0.f, float pull = 0.f)
+        {
+            return ReflectionSprites::Add(packet.Frame,sprite,halfWidth,halfHeight,pull);
+        }
+
+        bool DistantSprite(const Sprite& sprite) { return ReflectionSprites::AddDistant(packet.Frame,sprite); }
 
         bool Effect(const Billboard& effect)
         {
@@ -241,7 +276,12 @@ namespace RenderScene
         bool Illuminate(const Light& light)
         {
             auto& f = packet.Frame;
-            if (f.LightCount >= MaxLights || !(light.InverseRadius > 0.f)) return false;
+            if (f.LightCount >= MaxLights || !(light.InverseRadius > 0.f) || !std::isfinite(light.InverseRadius) ||
+                !std::isfinite(light.OuterCos) || !std::isfinite(light.InnerCos) || !std::isfinite(light.HalfSpacing)) return false;
+            for (float v : light.Position) if (!std::isfinite(v)) return false;
+            for (float v : light.Direction) if (!std::isfinite(v)) return false;
+            for (float v : light.Color) if (!std::isfinite(v)) return false;
+            for (float v : light.Pad) if (!std::isfinite(v)) return false;
             f.Lights[f.LightCount++] = light;
             return true;
         }

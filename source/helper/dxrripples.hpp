@@ -246,7 +246,7 @@ namespace DxrReflections
                 {
                     namespace W = RenderScene::WaterContact;
                     const auto kind = inst.Contact & W::KindMask;
-                    if (!inst.Owner || !kind || kind > W::Airborne || (inst.Flags & RenderScene::InstanceFlags::VehiclePart)) continue;
+                    if (!inst.Owner || !kind || kind > W::Airborne || (inst.Flags & RenderScene::InstanceFlags::ArticulatedPart)) continue;
                     Source p{inst.Transform[0][3], inst.Transform[1][3], inst.WaterZ, time, inst.Transform[2][3]-inst.WaterZ, kind};
                     const float x = p.x - eye[0], y = p.y - eye[1];
                     if (!(x*x + y*y < 96*96 && std::isfinite(p.z))) continue;

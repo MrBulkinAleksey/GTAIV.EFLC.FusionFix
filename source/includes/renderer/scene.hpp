@@ -167,53 +167,36 @@ namespace RenderScene
 
     namespace InstanceFlags
     {
-        constexpr uint32_t Building = 1u << 0;
-        constexpr uint32_t Object = 1u << 1;
-        constexpr uint32_t Vehicle = 1u << 2;
-        constexpr uint32_t Ped = 1u << 3;
-        constexpr uint32_t Storefront = 1u << 4;
+        constexpr uint32_t StaticArchitecture = 1u << 0;
+        constexpr uint32_t StaticProp = 1u << 1;
+        constexpr uint32_t DynamicRigid = 1u << 2;
+        constexpr uint32_t DynamicSkinned = 1u << 3;
+        constexpr uint32_t ThinTransmissive = 1u << 4;
         constexpr uint32_t Emissive = 1u << 5;
         constexpr uint32_t EmissiveOnly = 1u << 6;
-        constexpr uint32_t EmissiveNight = 1u << 7;
+        constexpr uint32_t TimeModulatedEmissive = 1u << 7;
         // Higher flags travel in the extraFlags at byte 92 of the helper instance metadata.
-        constexpr uint32_t Ticker = 1u << 8;
-        constexpr uint32_t Foliage = 1u << 10;
-        constexpr uint32_t CarPaint = 1u << 11;
-        constexpr uint32_t VehiclePart = 1u << 12;
-        constexpr uint32_t VehicleLamp = 1u << 13;
-        constexpr uint32_t Hair = 1u << 14;
-        constexpr uint32_t Fence = 1u << 15;
-        constexpr uint32_t Grass = 1u << 16;
+        constexpr uint32_t AnimatedEmissive = 1u << 8;
+        constexpr uint32_t ThinSubsurface = 1u << 10;
+        constexpr uint32_t Clearcoat = 1u << 11;
+        constexpr uint32_t ArticulatedPart = 1u << 12;
+        constexpr uint32_t ControlledEmitter = 1u << 13;
+        constexpr uint32_t Strands = 1u << 14;
+        constexpr uint32_t CutoutGrid = 1u << 15;
+        constexpr uint32_t GroundCover = 1u << 16;
         constexpr uint32_t ThinGlass = 1u << 17;
         constexpr uint32_t Metal = 1u << 18;
         constexpr uint32_t Masonry = 1u << 19;
         constexpr uint32_t Fabric = 1u << 20;
         constexpr uint32_t Plastic = 1u << 21;
         constexpr uint32_t Layer = 1u << 22;
-        constexpr uint32_t Road = 1u << 23;
+        constexpr uint32_t Pavement = 1u << 23;
         // Controlled emitters use a one-based control row in the upper byte.
 
         constexpr uint32_t WindowPane = 1u << 9; // already sampled by the dedicated glass area lights
     }
 
-    // Game-agnostic material and geometry trait aliases over InstanceFlags so
-    // producers and core DX12 passes can speak in universal PBR terms.
-    namespace MaterialTraits
-    {
-        constexpr uint32_t StaticArchitecture = InstanceFlags::Building;
-        constexpr uint32_t StaticProp = InstanceFlags::Object;
-        constexpr uint32_t DynamicRigid = InstanceFlags::Vehicle;
-        constexpr uint32_t DynamicSkinned = InstanceFlags::Ped;
-        constexpr uint32_t ThinTransmissive = InstanceFlags::Storefront;
-        constexpr uint32_t Emissive = InstanceFlags::Emissive;
-        constexpr uint32_t EmissiveOnly = InstanceFlags::EmissiveOnly;
-        constexpr uint32_t TimeModulatedEmissive = InstanceFlags::EmissiveNight;
-        constexpr uint32_t AnimatedEmissive = InstanceFlags::Ticker;
-        constexpr uint32_t ThinSubsurface = InstanceFlags::Foliage;
-        constexpr uint32_t Clearcoat = InstanceFlags::CarPaint;
-        constexpr uint32_t ArticulatedPart = InstanceFlags::VehiclePart;
-        constexpr uint32_t ControlledEmitter = InstanceFlags::VehicleLamp;
-    }
+    namespace MaterialTraits = InstanceFlags;
 
     // Updated with FrameSerial, independently of mesh and transform uploads.
     constexpr uint32_t MaxEmissiveDraws = 512;
@@ -328,7 +311,7 @@ namespace RenderScene
 
         constexpr uint32_t Spot = 1u << 0;
         constexpr uint32_t Fill = 1u << 1;
-        constexpr uint32_t Vehicle = 1u << 2;
+        constexpr uint32_t MovingSource = 1u << 2;
         constexpr uint32_t Lamp = 1u << 3; // visible aperture of a map lamp or vehicle light
         constexpr uint32_t Emergency = 1u << 4; // native emergency vehicle flash
         constexpr uint32_t OccludeFill = 1u << 10; // test visibility to a fill emitter
@@ -351,9 +334,9 @@ namespace RenderScene
         float Direction[3];  // unit direction for spot lights
         float OuterCos;      // cos(outerCone)
         float InnerCos;      // cos(innerCone)
-        float HalfSpacing; // shared headlight beam, zero for single lamps
+        float HalfSpacing; // paired beam, zero for single lamps
         // Window Pad[1] is the one-based published pane for a drawn fill, zero for shadow-only.
-        // Vehicle spots instead use Pad[0] for an exactly representable pool reference
+        // Moving spots use Pad[0] for an exactly representable owner reference
         // and beam channel. Zero means no verified owner (including older senders).
         float Pad[2];
     };

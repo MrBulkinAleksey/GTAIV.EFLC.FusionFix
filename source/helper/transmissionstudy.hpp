@@ -45,6 +45,8 @@ namespace TransmissionStudy
             item.Id = mesh;
             item.Flags = flags;
             item.DiffuseTextureSlot = slot;
+            if (flags & I::ThinGlass)
+                Require(RS::SetPaneOptics(item,0.012f,1.5f),"pane optics failed");
             item.AlbedoRgb8 = 0x080808;
             item.Transform[0][0] = w;
             item.Transform[1][1] = 1;
@@ -61,7 +63,7 @@ namespace TransmissionStudy
             Require(writer.Place(item,false),"quad placement failed");
         };
         place(1,I::ThinGlass,1,0,0,3.2f,1.8f);
-        place(2,I::Object,0,0,1,6,4);
+        place(2,I::StaticProp,0,0,1,6,4);
         // From the virtual eye at y=5 the sources are 12 units away.
         // Centre each filter on the corresponding reflected ray.
         place(1,I::ThinGlass,2,-2.2f,-6,1,2.1f);
@@ -76,18 +78,17 @@ namespace TransmissionStudy
         place(4,emitter,3, 2.1f,-5.5f,0.315f,0.4375f);
     }
 
-    inline void SetControls(RS::FrameData& frame, uint32_t index)
+    inline void SetControls(RS::Writer& writer, uint32_t index)
     {
         Control::Gains gains{};
         gains[0] = 1;
         gains[1] = index == 1 ? 0.f : 1.f;
-        Require(Control::Set(frame,1,gains,6.f),"control update failed");
+        Require(writer.SetEmission(1,gains,6.f),"control update failed");
     }
 
-    inline void Sprites(RS::FrameData& frame, uint32_t index)
+    inline void Sprites(RS::Writer& writer, RS::FrameData& frame, uint32_t index)
     {
-        namespace S = RS::ReflectionSprites;
-        S::Clear(frame);
+        writer.ClearSprites();
         // Frames 4 and 5 split each rear glow into 31 coincident additive
         // samples. Compare the same 64 inputs with and without grouping.
         frame.Fx.DisabledOptimizations = index == 3 ? RS::PerfDisable::EmptySegments : 0u;
@@ -102,14 +103,14 @@ namespace TransmissionStudy
                     (front ? 0.016f : 0.035f)*d,{4,4,4},front ? 0.5f : 1.f/float(copies)};
                 const unsigned count = front ? 1u : copies;
                 for (unsigned n=0; n<count; ++n)
-                    Require(S::Add(frame,source),"paired sprite upload failed");
+                    Require(writer.ReflectedSprite(source),"paired sprite upload failed");
             }
         }
         if (index == 1)
         {
             // The unlit centre panel still blocks the green flash behind it.
-            Require(S::Add(frame,{{0,-8,1.5f},0.5f,{0,6,0},1},0,0,0.1f),"hidden flash upload failed");
-            Require(S::Add(frame,{{0,-6,1.5f},0.35f,{6,1,0},1}),"foreground glow upload failed");
+            Require(writer.ReflectedSprite({{0,-8,1.5f},0.5f,{0,6,0},1},0,0,0.1f),"hidden flash upload failed");
+            Require(writer.ReflectedSprite({{0,-6,1.5f},0.35f,{6,1,0},1}),"foreground glow upload failed");
         }
     }
 
@@ -132,8 +133,8 @@ namespace TransmissionStudy
                 frame.Flags |= RS::ReflectionFlags::HistoryValid;
             }
             Require(cameras.Perspective(frame,45,float(Width)/Height,0.1f,100,0,-5,1.5f,0,0),"camera setup failed");
-            SetControls(frame,i);
-            Sprites(frame,i);
+            SetControls(writer,i);
+            Sprites(writer,frame,i);
             Require(writer.Publish(21,i!=0),"scene publication failed");
             RS::Archive::Validate(packet);
             // After the baseline only frame constants change.

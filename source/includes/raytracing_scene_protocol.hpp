@@ -9,6 +9,32 @@ namespace RayTracingSceneProtocol
     using namespace RenderScene;
     using Shared = RenderScene::Packet;
 
+    // Translate the game's shader families at the producer boundary.
+    namespace InstanceFlags
+    {
+        using namespace RenderScene::InstanceFlags;
+        constexpr uint32_t Building = RenderScene::MaterialTraits::StaticArchitecture;
+        constexpr uint32_t Object = RenderScene::MaterialTraits::StaticProp;
+        constexpr uint32_t Vehicle = RenderScene::MaterialTraits::DynamicRigid;
+        constexpr uint32_t Ped = RenderScene::MaterialTraits::DynamicSkinned;
+        constexpr uint32_t Storefront = RenderScene::MaterialTraits::ThinTransmissive;
+        constexpr uint32_t EmissiveNight = RenderScene::MaterialTraits::TimeModulatedEmissive;
+        constexpr uint32_t Ticker = RenderScene::MaterialTraits::AnimatedEmissive;
+        constexpr uint32_t Foliage = RenderScene::MaterialTraits::ThinSubsurface;
+        constexpr uint32_t CarPaint = RenderScene::MaterialTraits::Clearcoat;
+        constexpr uint32_t VehiclePart = RenderScene::MaterialTraits::ArticulatedPart;
+        constexpr uint32_t VehicleLamp = RenderScene::MaterialTraits::ControlledEmitter;
+        constexpr uint32_t Hair = RenderScene::MaterialTraits::Strands;
+        constexpr uint32_t Fence = RenderScene::MaterialTraits::CutoutGrid;
+        constexpr uint32_t Grass = RenderScene::MaterialTraits::GroundCover;
+        constexpr uint32_t Road = RenderScene::MaterialTraits::Pavement;
+    }
+    namespace LightFlags
+    {
+        using namespace RenderScene::LightFlags;
+        constexpr uint32_t Vehicle = RenderScene::LightFlags::MovingSource;
+    }
+
     // These are properties of the source shaders, kept with the adapter
     // so old recordings can be translated without the game or its runtime.
     inline void SetMaterialInputs(FrameData& frame, uint32_t signalRows)

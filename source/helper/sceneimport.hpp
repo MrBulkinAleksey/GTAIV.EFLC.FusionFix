@@ -131,7 +131,7 @@ namespace SceneImport
             {
                 for (auto& row : item.Transform) for (auto& v : row) v = input.Scalar();
                 item.Id = id;
-                item.Flags = RS::InstanceFlags::Object;
+                item.Flags = RS::InstanceFlags::StaticProp;
                 item.Surface = masked ? 0u : RS::SurfaceFlags::Opaque;
                 if (normal || packed || smooth) item.Surface |= RS::SurfaceFlags::PbrMaps;
                 item.MaterialSlots = normal | (packed << 16);

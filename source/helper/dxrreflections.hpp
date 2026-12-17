@@ -1438,24 +1438,8 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HistoryOffset, &changes, sizeof(changes));
                 if (cb.environment[3] > 0.f)
                 {
-                    // A sky miss or distant wall from last frame cannot rule out a
-                    // car entering the ray now. Cover nearby traffic in 4 m cells.
                     TrafficHeights heights;
-                    for (auto& row : heights) std::fill_n(row, 32, -65504.f);
-                    for (const auto& inst : scene.MovingInstances())
-                    {
-                        namespace I = Protocol::InstanceFlags;
-                        if (!(inst.Flags & (I::Ped | I::Vehicle | I::Object))) continue;
-                        const float x = inst.Transform[0][3] - cb.eyePosition[0];
-                        const float y = inst.Transform[1][3] - cb.eyePosition[1];
-                        if (!(std::abs(x) < 72.f && std::abs(y) < 72.f)) continue;
-                        const float radius = (inst.Flags & I::Ped) ? 2.f : 6.f;
-                        const float top = inst.Transform[2][3] + ((inst.Flags & I::Ped) ? 2.5f : 5.f);
-                        const auto cell = [](float p) { return int(std::floor(16.f + p * 0.25f)); };
-                        for (int j = (std::max)(0, cell(y-radius)); j <= (std::min)(31, cell(y+radius)); ++j)
-                            for (int i = (std::max)(0, cell(x-radius)); i <= (std::min)(31, cell(x+radius)); ++i)
-                                heights[j][i] = (std::max)(heights[j][i], top);
-                    }
+                    scene.MovingHeights(cb.eyePosition,heights);
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TrafficOffset, heights, sizeof(heights));
                 }
                 if (cb.tickers.Count)
@@ -2231,7 +2215,7 @@ namespace DxrReflections
             {
                 auto lamp = cb.lights[cb.lampIndices[i]];
                 lamp.Flags &= ~Protocol::LightFlags::VolumeMask;
-                if (lamp.Flags & (Protocol::LightFlags::Emergency | Protocol::LightFlags::Vehicle)) continue;
+                if (lamp.Flags & (Protocol::LightFlags::Emergency | Protocol::LightFlags::MovingSource)) continue;
                 for (uint32_t j = 0; j < previousLampCount; ++j)
                     if (std::memcmp(&lamp, &previousLamps[j], offsetof(Protocol::Light, Pad)) == 0)
                     {

@@ -20,7 +20,7 @@ namespace EffectStudy
             {RS::Raw(positions),RS::Raw(indices),RS::Raw(uv)}),"floor upload failed");
         RS::Instance item{};
         item.Id = item.Owner = 1;
-        item.Flags = RS::InstanceFlags::Object;
+        item.Flags = RS::InstanceFlags::StaticProp;
         item.AlbedoRgb8 = 0xffffff;
         for (int k=0; k<3; ++k) item.Transform[k][k] = 1;
         item.DiffuseTextureSlot = 1;

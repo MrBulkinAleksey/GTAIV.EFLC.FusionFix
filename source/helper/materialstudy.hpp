@@ -103,7 +103,7 @@ namespace MaterialStudy
             {
                 RS::Instance item{};
                 item.Id = item.Owner = id;
-                item.Flags = RS::InstanceFlags::Object;
+                item.Flags = RS::InstanceFlags::StaticProp;
                 item.AlbedoRgb8 = rgb;
                 const bool floor = id==4;
                 if (!floor) item.Surface = RS::SurfaceFlags::PbrMaps;

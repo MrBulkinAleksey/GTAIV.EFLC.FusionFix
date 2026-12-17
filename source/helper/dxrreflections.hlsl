@@ -4987,7 +4987,9 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     {
         const float3 pointOnRay = ray.Origin + (float(j) * 3.0) * ray.Direction;
         const int2 cell = int2(floor((pointOnRay.xy - EyePosition().xy) * 0.25 + 16.0));
-        const float top = trafficHeights[cell.y * 8 + cell.x / 4][cell.x & 3];
+        int2 bounded = clamp(cell,0,31);
+        checkForeground = checkForeground || any(cell != bounded);
+        const float top = trafficHeights[bounded.y * 8 + bounded.x / 4][bounded.x & 3];
         checkForeground = checkForeground || top >= pointOnRay.z - 1.5;
     }
     return true;

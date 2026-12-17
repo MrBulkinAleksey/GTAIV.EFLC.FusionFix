@@ -301,6 +301,35 @@ namespace DxrScene
         const EmissionControls& ControlledEmitters() const { return emissionControls; }
         const std::vector<Protocol::Instance>& MovingInstances() const { return lastTransforms; }
 
+        // Ray reuse samples the height grid every three metres. Expand by
+        // half that interval so small moving objects cannot fall between taps.
+        void MovingHeights(const float* eye, float (&heights)[32][32]) const
+        {
+            for (auto& row : heights) std::fill_n(row,32,-65504.f);
+            for (const auto& inst : lastTransforms)
+            {
+                auto it = bottoms.find(inst.Id);
+                if (it == bottoms.end()) continue;
+                QueryBox box{};
+                WorldBounds(it->second,inst.Transform,box);
+                if (!box.valid)
+                {
+                    for (auto& row : heights) std::fill_n(row,32,65504.f);
+                    return;
+                }
+                const auto cell = [&](int axis, float p) {
+                    return int(std::clamp(std::floor(16.f+(p-eye[axis])*0.25f),-1.f,32.f));
+                };
+                int x0 = (std::max)(0,cell(0,box.lo[0]-1.5f));
+                int x1 = (std::min)(31,cell(0,box.hi[0]+1.5f));
+                int y0 = (std::max)(0,cell(1,box.lo[1]-1.5f));
+                int y1 = (std::min)(31,cell(1,box.hi[1]+1.5f));
+                for (int j=y0; j<=y1; ++j)
+                    for (int i=x0; i<=x1; ++i)
+                        heights[j][i] = (std::max)(heights[j][i],box.hi[2]);
+            }
+        }
+
         void StaticKeys(const float* origin, uint32_t (&keys)[256]) const
         {
             if (!gridCached || std::memcmp(gridXY,origin,sizeof(gridXY)))
@@ -457,6 +486,25 @@ namespace DxrScene
 
             bool operator==(const QueryBox&) const = default;
         };
+        static void WorldBounds(const auto& bottom, const float (&transform)[3][4], QueryBox& box)
+        {
+            float local[2][3];
+            box.valid = bottom.LocalBounds(local);
+            for (int a = 0; a < 3; ++a)
+            {
+                const auto& row = transform[a];
+                float lo = row[3]-0.05f, hi = row[3]+0.05f;
+                for (int k = 0; k < 3; ++k)
+                {
+                    float u = row[k]*local[0][k], v = row[k]*local[1][k];
+                    lo += (std::min)(u,v);
+                    hi += (std::max)(u,v);
+                }
+                box.lo[a] = lo;
+                box.hi[a] = hi;
+                box.valid &= std::isfinite(lo) && std::isfinite(hi);
+            }
+        }
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         mutable VisibilityGrid staticGrid{};
         struct Footprint { float lo[2], hi[2]; uint32_t key; };
@@ -3037,7 +3085,7 @@ namespace DxrScene
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
                 desc.InstanceID = placed;
-                const bool storefront = (instance.Flags & Protocol::InstanceFlags::Storefront) != 0;
+                const bool storefront = (instance.Flags & Protocol::InstanceFlags::ThinTransmissive) != 0;
                 const bool emissive = (instance.Flags & Protocol::InstanceFlags::Emissive) != 0;
                 const bool emissiveOnly = (instance.Flags & Protocol::InstanceFlags::EmissiveOnly) != 0;
                 emissives += emissive;
@@ -3088,7 +3136,7 @@ namespace DxrScene
                     }
                 }
                 if (storefront || emissive || found->second.cutout ||
-                    (instance.Flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) == 0)
+                    (instance.Flags & (Protocol::InstanceFlags::StaticArchitecture | Protocol::InstanceFlags::StaticProp)) == 0)
                     desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                 else
                 {
@@ -3151,22 +3199,7 @@ namespace DxrScene
                 {
                     QueryBox box{};
                     box.kind = (desc.InstanceMask & 10u) ? 0u : 1u;
-                    float local[2][3];
-                    box.valid = bottom.LocalBounds(local);
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        const auto& row = desc.Transform[a];
-                        float lo = row[3]-0.05f, hi = row[3]+0.05f;
-                        for (int k = 0; k < 3; ++k)
-                        {
-                            float u = row[k]*local[0][k], v = row[k]*local[1][k];
-                            lo += (std::min)(u,v);
-                            hi += (std::max)(u,v);
-                        }
-                        box.lo[a] = lo;
-                        box.hi[a] = hi;
-                        box.valid &= std::isfinite(lo) && std::isfinite(hi);
-                    }
+                    WorldBounds(bottom,desc.Transform,box);
                     if (i < shared->DynamicCount)
                         queryBoxes[1].push_back(box);
                     else
@@ -3199,7 +3232,7 @@ namespace DxrScene
                     std::memcpy(&box.strength, &instance.Reserved, sizeof(float));
                     box.draw = instance.MaterialSlots >> 16;
                     box.texture = texSlot;
-                    box.night = (instance.Flags & Protocol::InstanceFlags::EmissiveNight) != 0;
+                    box.night = (instance.Flags & Protocol::InstanceFlags::TimeModulatedEmissive) != 0;
                     float r2 = 0;
                     for (int a = 0; a < 3; ++a)
                     {
@@ -3219,7 +3252,7 @@ namespace DxrScene
                         EmitterInput input{};
                         input.id = instance.Id;
                         std::memcpy(input.transform, desc.Transform, sizeof(input.transform));
-                        input.triangles = !(instance.Flags & (Protocol::InstanceFlags::WindowPane | Protocol::InstanceFlags::Ticker));
+                        input.triangles = !(instance.Flags & (Protocol::InstanceFlags::WindowPane | Protocol::InstanceFlags::AnimatedEmissive));
                         if (signCount == emitterInputs.size())
                         {
                             emitterInputs.push_back(input);
@@ -3258,12 +3291,11 @@ namespace DxrScene
                     meta.surface |= Protocol::SurfaceFlags::Opaque;
                 meta.layers = instance.Layers;
                 meta.tint = instance.Tint;
-                // Ped damage and vehicle identity are mutually exclusive. Keep
-                // the chassis key available to recessed lens hits without a new buffer.
-                meta.damage = (instance.Flags & Protocol::InstanceFlags::Vehicle) ? instance.Owner : instance.Damage;
+                // Rigid owner and skinned damage share the same metadata word.
+                meta.damage = (instance.Flags & Protocol::InstanceFlags::DynamicRigid) ? instance.Owner : instance.Damage;
                 meta.extraFlags = instance.Flags & ~0xffu;
                 meta.blockerInfo = i >= shared->DynamicCount && !bottom.dynamic &&
-                    (instance.Flags & Protocol::InstanceFlags::Building) && !bottom.cutout;
+                    (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;
                 if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&
                     !(instance.Surface & Protocol::SurfaceFlags::LodTransition))
                     meta.blockerInfo |= (meta.uvOffset + bottom.blockerOffset) << 1;

@@ -89,7 +89,7 @@ namespace DxrReflections
                 if (!Eligible(l)) continue;
                 // A verified beam can move several metres between frames. The distance
                 // bound still rejects teleports. Unkeyed vehicles only match each other.
-                const bool vehicle = (l.Flags & F::Vehicle) != 0;
+                const bool vehicle = (l.Flags & F::MovingSource) != 0;
                 const float radius = vehicle ? (l.Pad[0] != 0.f ? 6.f : 1.f) : ((l.Flags & F::Cinematic) ? 1.5f : 0.01f);
                 const auto first = std::lower_bound(order, order + size, l.Position[0] - radius,
                     [&](uint32_t j, float x) { return previous[j].Position[0] < x; });
