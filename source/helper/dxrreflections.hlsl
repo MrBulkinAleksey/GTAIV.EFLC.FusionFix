@@ -7659,38 +7659,59 @@ float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 
 
 static const float3 WaterExtinction = float3(0.55,0.26,0.18);
 
-float3 SceneWaterTransmission(float3 pos, float3 view, float3 n)
+RayDesc WaterBedRay(float3 pos, float3 view, float3 n)
 {
     RayDesc ray;
     ray.Origin = pos - float3(0,0,0.035);
     ray.Direction = refract(view,n,0.7502);
     ray.TMin = 0.03;
     ray.TMax = 24.0;
-    // A missing bed or a long path converges to deep water, never the sky.
+    return ray;
+}
+
+// Keep one material query and one lighting evaluation in the water path.
+// The standalone transmission pass always selects the bed branch.
+float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out float travel)
+{
+    travel = ray.TMax;
     float3 light = ambientColor * ambientScale;
     const float nl = saturate(dot(n,sunDirection));
-    if (sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0 &&
-        !TraceShadowAny(pos + float3(0,0,0.045),sunDirection,min(maxRayDistance,120.0)))
-        light += sunColor * sunIntensity * nl;
+    [branch] if (bedRay && sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0)
+    {
+        if (!TraceShadowAny(pos + float3(0,0,0.045),sunDirection,min(maxRayDistance,120.0)))
+            light += sunColor * sunIntensity * nl;
+    }
     const float3 deep = light * float3(0.012,0.055,0.065);
-    if (ray.Direction.z >= -0.02) return deep;
-    HitInfo bottom;
-    if (!TraceMaterial(ray,RAY_FLAG_NONE,false,bottom)) return deep;
-    float3 bedPos = ray.Origin+ray.Direction*bottom.t;
-    float3 bed = RebuiltLight(bottom,bedPos,-ray.Direction,false);
+    if (bedRay && ray.Direction.z >= -0.02) return deep;
+    HitInfo hit;
+    if (!TraceMaterial(ray,RAY_FLAG_NONE,false,hit))
+    {
+        if (bedRay) return deep;
+        return SkyRadiance(ray.Direction);
+    }
+    travel = hit.t;
+    float3 hitPos = ray.Origin+ray.Direction*travel;
+    float3 radiance = RebuiltLight(hit,hitPos,-ray.Direction,false,false,!bedRay);
+    if (!bedRay) return radiance;
 #ifdef DXR_RASTER
-    float2 uv = bedPos.xy*1.15+ray.Direction.xy*0.35;
+    float2 uv = hitPos.xy*1.15+ray.Direction.xy*0.35;
     float a = sin(uv.x*2.1+waterTime)*cos(uv.y*2.3-waterTime*0.8);
     float b = sin(dot(uv,float2(2.38,-3.06))-waterTime*1.1)*cos(dot(uv,float2(2.85,1.95))+waterTime*0.6);
-    float caustic = pow(saturate(0.5+0.25*(a+b)),4.0)*exp(-bottom.t*0.22);
-    bed += bottom.albedo*max(light-ambientColor*ambientScale,0.0)*caustic*saturate(bottom.worldNormal.z);
+    float caustic = pow(saturate(0.5+0.25*(a+b)),4.0)*exp(-travel*0.22);
+    radiance += hit.albedo*max(light-ambientColor*ambientScale,0.0)*caustic*saturate(hit.worldNormal.z);
 #endif
-    float depth = max(0.0,pos.z-bedPos.z);
+    float depth = max(0.0,pos.z-hitPos.z);
     float sunPath = depth/max(0.2,sunDirection.z);
     // The bed receives attenuated sunlight before the return through water.
     float sunFraction = saturate(nl*sunIntensity/max(0.001,nl*sunIntensity+RadiancePeak(ambientColor)*ambientScale));
-    bed *= lerp(1.0,exp(-sunPath*WaterExtinction),sunFraction);
-    return lerp(deep, bed, exp(-bottom.t * WaterExtinction));
+    radiance *= lerp(1.0,exp(-sunPath*WaterExtinction),sunFraction);
+    return lerp(deep, radiance, exp(-travel * WaterExtinction));
+}
+
+float3 SceneWaterTransmission(float3 pos, float3 view, float3 n)
+{
+    float travel;
+    return WaterRayRadiance(WaterBedRay(pos,view,n),pos,n,true,travel);
 }
 
 float3 WaterRelative(uint2 pixel, float depth)

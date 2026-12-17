@@ -1766,14 +1766,17 @@ namespace
             return;
         }
         // Apply this only after a confirmed exit, for both CPU and GPU synchronization.
+        DWORD exitCode = 0;
+        const bool hasExitCode = GetExitCodeProcess(helper.process, &exitCode) != FALSE;
+        if (hasExitCode) Log("Helper process exit code 0x%08lX", exitCode);
+        else Log("Cannot read helper process exit code (error %lu)", GetLastError());
         if (firstDxrPending)
         {
             firstDxrPending = false;
-            DWORD exitCode = 0;
             // A cold driver may have cached some pipelines before our watchdog
             // fired. Retry once, only for this timeout, never for a crash.
             if (!retriedDxrStartup && helper.shared && helper.shared->Progress == Protocol::EvaluateStage::Lighting &&
-                GetExitCodeProcess(helper.process, &exitCode) && exitCode == ERROR_TIMEOUT)
+                hasExitCode && exitCode == ERROR_TIMEOUT)
             {
                 retriedDxrStartup = true;
                 Log("Initial DXR lighting setup timed out. Retrying once with DXR");

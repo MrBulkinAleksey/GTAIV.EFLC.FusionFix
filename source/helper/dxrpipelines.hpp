@@ -109,7 +109,7 @@ namespace DxrReflections
                     desc.Flags = flags;
                     Result built{};
                     const auto start = GetTickCount64();
-                    log("DXR driver begin %s", stage);
+                    log("DXR driver begin %s (%zu bytes)", stage, N);
                     const auto hr = cache.Create(dev.Get(), desc, rootHash, built.pipeline.GetAddressOf(), built.hit);
                     built.milliseconds = GetTickCount64() - start;
                     log("DXR driver end %s in %llu ms (0x%08lX)", stage, built.milliseconds, static_cast<unsigned long>(hr));

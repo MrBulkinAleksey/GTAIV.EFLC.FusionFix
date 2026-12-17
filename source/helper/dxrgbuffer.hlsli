@@ -1443,46 +1443,40 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
     else rasterEndpoints[offset] = job;
 }
 
-// A bounded pair of material queries. RebuiltLight never traces water recursively.
+// Keep both paths in one loop so the driver sees a single copy of the
+// inlined material and lighting code in primary and bounce shaders.
 float3 WaterInterface(float3 pos, float3 incoming, float3 normal)
 {
-    RayDesc reflected;
     bool exiting = normal.z < 0.0;
-    reflected.Origin = pos+float3(0,0,exiting ? -0.045 : 0.045);
-    reflected.Direction = reflect(incoming,normal);
-    reflected.TMin = 0.05;
-    reflected.TMax = maxRayDistance;
-    HitInfo remote;
-    bool found = TraceMaterial(reflected,RAY_FLAG_NONE,false,remote);
-    float3 reflectedLight;
-    if (found)
-        reflectedLight = RebuiltLight(remote,reflected.Origin+remote.t*reflected.Direction,-reflected.Direction,false,false,true);
-    else
-        reflectedLight = SkyRadiance(reflected.Direction);
-    float d = found ? remote.t : reflected.TMax;
-    reflectedLight *= PaneTransmission(reflected,d,8u|StorefrontMask);
-    float fresnel = 0.0204+0.9796*pow(1.0-saturate(-dot(incoming,normal)),5.0);
-    float3 transmitted;
-    if (exiting)
+    float3 reflectedLight = 0.0;
+    [loop] for (uint path = 0u; path < 2u; ++path)
     {
-        float3 dir = refract(incoming,normal,1.333);
-        transmitted = reflectedLight;
-        if (dot(dir,dir)>0.01)
+        bool transmission = path != 0u;
+        bool bedRay = transmission && !exiting;
+        RayDesc ray;
+        if (bedRay)
+            ray = WaterBedRay(pos,incoming,normal);
+        else
         {
-            RayDesc above = reflected;
-            above.Origin = pos+float3(0,0,0.045);
-            above.Direction = dir;
-            HitInfo other;
-            if (TraceMaterial(above,RAY_FLAG_NONE,false,other))
-                transmitted = RebuiltLight(other,above.Origin+dir*other.t,-dir,false,false,true);
-            else transmitted = SkyRadiance(dir);
+            ray.Origin = pos+float3(0,0,exiting && !transmission ? -0.045 : 0.045);
+            ray.Direction = transmission ? refract(incoming,normal,1.333) : reflect(incoming,normal);
+            if (transmission && dot(ray.Direction,ray.Direction) <= 0.01)
+                return reflectedLight; // Total internal reflection.
+            ray.TMin = 0.05;
+            ray.TMax = maxRayDistance;
         }
-        float3 absorb = exp(-d*WaterExtinction);
-        reflectedLight = lerp(float3(0.012,0.055,0.065),reflectedLight,absorb);
-        if (dot(dir,dir)<=0.01) fresnel = 1.0;
+        float travel;
+        float3 radiance = WaterRayRadiance(ray,pos,normal,bedRay,travel);
+        if (transmission)
+        {
+            float fresnel = 0.0204+0.9796*pow(1.0-saturate(-dot(incoming,normal)),5.0);
+            return lerp(radiance,reflectedLight,fresnel);
+        }
+        reflectedLight = radiance * PaneTransmission(ray,travel,8u|StorefrontMask);
+        if (exiting)
+            reflectedLight = lerp(float3(0.012,0.055,0.065),reflectedLight,exp(-travel*WaterExtinction));
     }
-    else transmitted = SceneWaterTransmission(pos,incoming,normal);
-    return lerp(transmitted,reflectedLight,fresnel);
+    return reflectedLight;
 }
 
 bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, float spread, inout float width,
