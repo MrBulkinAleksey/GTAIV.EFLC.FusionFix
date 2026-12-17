@@ -2,6 +2,7 @@
 
 #include "renderer/archive.hpp"
 #include "renderer/emission.hpp"
+#include "renderer/sprites.hpp"
 #include "renderer/view.hpp"
 #include <bit>
 
@@ -63,8 +64,8 @@ namespace TransmissionStudy
         place(2,I::Object,0,0,1,6,4);
         // From the virtual eye at y=5 the sources are 12 units away.
         // Centre each filter on the corresponding reflected ray.
-        place(1,I::ThinGlass,2,-2.2f,-6,1,1.4f);
-        place(1,I::ThinGlass,2, 2.6f,-8,1,1.4f);
+        place(1,I::ThinGlass,2,-2.2f,-6,1,2.1f);
+        place(1,I::ThinGlass,2, 2.6f,-8,1,2.5f);
         constexpr auto emitter = I::Emissive | I::EmissiveOnly;
         place(3,emitter,1,-2.4f,-7,0.72f,1);
         place(4,emitter,1,0,-7,0.72f,1);
@@ -81,6 +82,31 @@ namespace TransmissionStudy
         gains[0] = 1;
         gains[1] = index == 1 ? 0.f : 1.f;
         Require(Control::Set(frame,1,gains,6.f),"control update failed");
+    }
+
+    inline void Sprites(RS::FrameData& frame, uint32_t index)
+    {
+        namespace S = RS::ReflectionSprites;
+        S::Clear(frame);
+        // Coincident in projection, separated in depth. Reverse submission
+        // order on frame 3 without changing either pair's appearance.
+        for (float side : {-1.f,1.f})
+        {
+            for (unsigned j=0; j<2; ++j)
+            {
+                const bool front = (j == 0) != (index == 2);
+                const float d = front ? 10.5f : 12.f;
+                const RS::Sprite source{{side*0.2f*d,5.f-d,1.5f-0.15f*d},
+                    (front ? 0.016f : 0.035f)*d,{4,4,4},front ? 0.5f : 1.f};
+                Require(S::Add(frame,source),"paired sprite upload failed");
+            }
+        }
+        if (index == 1)
+        {
+            // The unlit centre panel still blocks the green flash behind it.
+            Require(S::Add(frame,{{0,-8,1.5f},0.5f,{0,6,0},1},0,0,0.1f),"hidden flash upload failed");
+            Require(S::Add(frame,{{0,-6,1.5f},0.35f,{6,1,0},1}),"foreground glow upload failed");
+        }
     }
 
     inline void Write(std::FILE* file, RS::Packet& packet)
@@ -103,6 +129,7 @@ namespace TransmissionStudy
             }
             Require(cameras.Perspective(frame,45,float(Width)/Height,0.1f,100,0,-5,1.5f,0,0),"camera setup failed");
             SetControls(frame,i);
+            Sprites(frame,i);
             Require(writer.Publish(21,i!=0),"scene publication failed");
             RS::Archive::Validate(packet);
             // After the baseline only frame constants change.

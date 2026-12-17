@@ -37,9 +37,11 @@ Start-Process -FilePath $helper -ArgumentList "--scene-replay effects.ffscene ef
 | Frame | Left | Centre | Right |
 | --- | --- | --- | --- |
 | 1 and 3 | Blue panel with a lighter blue inset | White | Uniform white |
-| 2 | Blue panel with a darker blue inset | Off | White with a grey inset |
+| 2 | Blue panel with a darker blue inset | Dark with an orange dot | White with a grey inset |
 
-A white inset on the left indicates missing attenuation between the two sources. A blue cast on the right indicates that a filter behind both sources affected their light. On frame 2 the insets stop emitting and retain their texture coverage.
+A white inset on the left indicates missing attenuation between the two sources. A blue cast on the right indicates that a filter behind both sources affected their light. On frame 2 the insets stop emitting and retain their texture coverage. The dark centre panel should hide a green flash behind it and leave an orange glow visible in front.
+
+Below each outer panel two white sprites overlap. The left pair should have a pale blue centre and a bluer halo. The right pair should stay neutral. Frames 1 and 3 submit the same sprites in opposite depth order. Compare those frames with **History** set to 0 to isolate ordering from temporal filtering.
 
 ```powershell
 Start-Process -FilePath $helper -ArgumentList "--scene-demo transmission transmission.ffscene" -Wait

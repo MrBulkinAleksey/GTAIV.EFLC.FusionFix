@@ -171,7 +171,26 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
         }
         for (unsigned j=4; j<9; ++j)
             CHECK(RS::EmissionControl::Row(items[j]) == 1);
-        const auto& gains = packet->Frame.Fx.Dimmers[0];
+        const auto& fx = packet->Frame.Fx;
+        CHECK(fx.Particles == (i == 1 ? 6u : 4u) && !fx.Distant);
+        for (unsigned side=0; side<2; ++side)
+        {
+            const auto& nearGlow = fx.Particle[2*side+(i == 2 ? 1 : 0)];
+            const auto& farGlow = fx.Particle[2*side+(i == 2 ? 0 : 1)];
+            const float nearDepth = eye-nearGlow.Position[1], farDepth = eye-farGlow.Position[1];
+            CHECK(nearDepth < farDepth);
+            CHECK(nearGlow.Position[1] > items[2+side].Transform[1][3]);
+            CHECK((farGlow.Position[1] < items[2+side].Transform[1][3]) == (side == 0));
+            CHECK(std::abs(nearGlow.Position[0]/nearDepth-farGlow.Position[0]/farDepth) < 1e-5f);
+            CHECK(std::abs((nearGlow.Position[2]-1.5f)/nearDepth-(farGlow.Position[2]-1.5f)/farDepth) < 1e-5f);
+        }
+        if (i == 1)
+        {
+            CHECK(fx.Particle[4].Position[1]+fx.ParticleShape[4][2] < items[5].Transform[1][3]);
+            CHECK(fx.Particle[5].Position[1] > items[5].Transform[1][3]);
+            CHECK(fx.Particle[4].Color[1] == 6 && fx.Particle[5].Color[0] == 6);
+        }
+        const auto& gains = fx.Dimmers[0];
         CHECK(gains[0] == 1.f && gains[1] == (i == 1 ? 0.f : 1.f));
         CHECK(gains[15] == 6.f);
     }
