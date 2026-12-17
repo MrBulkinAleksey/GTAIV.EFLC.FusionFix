@@ -271,13 +271,42 @@ namespace RenderScene
         uint32_t MaterialSlots; // normal/specular slots, or emission band and flags (low) and draw index (high)
         uint32_t Owner; // instance identity for rigid motion
         uint32_t DiffuseTextureSlot; // 0 = none
-        uint32_t Reserved; // emissive multiplier as float bits, packed PBR override or thin sheet optics
+        uint32_t Reserved; // emissive multiplier as float bits, packed PBR, coating or thin sheet optics
         uint32_t Contact; // WaterContact kind and optional footprint, one source per Owner
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
         uint32_t Tint; // RGB tint or weighted specular RGB, power = (A/255)^2 * 2048
         uint32_t Damage; // damage texture slot and one-based palette row
     };
+
+    // Texture-driven finishes retain both material maps. Zero keeps the
+    // implicit coating on legacy packets. Explicit PBR uses its own film code.
+    constexpr bool CanSetCoating(const Instance& item)
+    {
+        return (item.Flags & InstanceFlags::Clearcoat) &&
+            !(item.Flags & (InstanceFlags::Emissive | InstanceFlags::EmissiveOnly |
+                InstanceFlags::Layer | InstanceFlags::ThinGlass)) && !(item.Surface & SurfaceFlags::Pbr);
+    }
+
+    constexpr uint32_t PackCoating(float strength, float maxRoughness, float saturation,
+        float edgeRed, float edgeGreen, float edgeBlue)
+    {
+        if (!(strength >= 0.f && strength <= 2.f && maxRoughness >= 0.f && maxRoughness <= 1.f &&
+            saturation >= 0.f && saturation <= 2.f && edgeRed >= 0.f && edgeRed <= 0.155f &&
+            edgeGreen >= 0.f && edgeGreen <= 0.155f && edgeBlue >= 0.f && edgeBlue <= 0.155f)) return 0;
+        // One-based strength leaves zero reserved even for a fully disabled finish.
+        return (1u + uint32_t(strength*31.f+0.5f)) | (uint32_t(maxRoughness*31.f+0.5f)<<6) |
+            (uint32_t(saturation*31.f+0.5f)<<11) | (uint32_t(edgeRed*200.f+0.5f)<<17) |
+            (uint32_t(edgeGreen*200.f+0.5f)<<22) | (uint32_t(edgeBlue*200.f+0.5f)<<27);
+    }
+
+    constexpr bool SetCoating(Instance& item, uint32_t finish, float coverage = 1.f)
+    {
+        const auto code = finish & 63u;
+        if (!CanSetCoating(item) || !code || !(coverage >= 0.f && coverage <= 1.f)) return false;
+        item.Reserved = (finish & ~63u) | (1u + uint32_t((code-1u)*coverage+0.5f));
+        return true;
+    }
 
     // Dedicated non-emissive sheets can use the override word without
     // displacing normal or specular texture slots. Dimensions are metric.

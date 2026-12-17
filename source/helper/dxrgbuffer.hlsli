@@ -136,6 +136,11 @@ void PackRasterMaterial(HitInfo hit, bool water, bool moving, inout RasterSurfac
     uint2 oct = uint2(round(saturate(PackOctNormal(hit.worldNormal)*0.5+0.5)*65535.0));
     s.geometry = uint4(asuint(hit.t),oct.x | (oct.y << 16u),RasterHalf(hit.albedo.rg),
         RasterHalf(float2(hit.albedo.b,hit.specular)));
+    // A layered surface shares the high half-word between base F0 (10 bits)
+    // and coating weight (6 bits). Albedo stays FP16 on every surface.
+    if (hit.family & 2048u)
+        s.geometry.w = (s.geometry.w & 65535u) | (uint(round(saturate(hit.specular)*1023.0))<<16u) |
+            (uint(round(clamp(hit.coatStrength,0.0,2.0)*31.0))<<26u);
     // Reuse family bits 1..5 for coat roughness and 6..7 for the flake response.
     // Ticker already has bit 25. Preserve rain exclusion in its former duplicate.
     uint bits = (hit.family & 0xfffe01u) | (hit.dry ? 256u : 0u) | (hit.coatCode<<1u) | (hit.flakes<<6u) | (moving ? 1u<<24 : 0u) | (hit.ticker ? 1u<<25 : 0u) |
@@ -432,6 +437,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
                     }
                     hit.roughness = lerp(hit.roughness,roughness,mark.a);
                     hit.metallic *= 1.0-mark.a;
+                    hit.coatStrength *= 1.0-mark.a;
                     if (mark.a >= 0.5) hit.flakes = 0u;
                     face = 0u;
                 }
@@ -498,8 +504,13 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         {
             float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
             rasterDiffuseAlbedo[p] = float4(saturate(hit.albedo)*(1.0-hit.metallic),1.0);
+            if (hit.family & 2048u)
+            {
+                float film = CoatFresnel(hit,1.0);
+                f0 = film + f0*(1.0-film)*(1.0-film);
+            }
             rasterSpecularAlbedo[p] = float4(f0,1.0);
-            rasterNormalRoughness[p] = float4(hit.worldNormal,hit.roughness);
+            rasterNormalRoughness[p] = float4(hit.worldNormal,SpecularRoughness(hit));
         }
         else
         {
@@ -525,6 +536,11 @@ HitInfo RasterMaterial(RasterSurface s)
     h.dry = (bits & 256u) != 0u;
     h.family = (bits & 0xfffe01u) | ((bits & (1u<<25)) ? 256u : 0u);
     h.coatCode = (bits>>1u)&31u;
+    if (bits & 2048u)
+    {
+        h.specular = float((s.geometry.w>>16u)&1023u)/1023.0;
+        h.coatStrength = float(s.geometry.w>>26u)/31.0;
+    }
     h.flakes = (bits>>6u)&3u;
     h.dynamic = (bits & (1u<<24)) != 0u;
     h.ticker = (bits & (1u<<25)) != 0u;
@@ -1558,14 +1574,48 @@ float3 VisibleGGX(float3 n, float3 v, float alpha, float2 xi)
     return normalize(alpha*(t*m.x+b*m.y)+n*max(0.0,m.z));
 }
 
+bool CompatibleRasterFilter(RasterSurface s, RasterSurface other)
+{
+    const uint moving = 1u<<24u;
+    if ((s.material.y ^ other.material.y) & (moving|1u|2048u|16384u|(1u<<27u)|(1u<<29u))) return false;
+    if (s.material.y & 2048u)
+    {
+        if ((s.material.y ^ other.material.y) & 62u) return false;
+        if (abs(int(s.geometry.w>>26u)-int(other.geometry.w>>26u)) > 6) return false;
+    }
+    return !(s.material.y & moving) || s.material.z == other.material.z;
+}
+
+// Smooth subpixel normal variations on a polished film. Keep the shading
+// normal and the diffuse sampling frame untouched at the same vertex.
+float3 FilmReflectionNormal(uint index, float3 n)
+{
+    RasterSurface s = rasterSurfaces[index];
+    int2 p = int2(index%renderSize.x,index/renderSize.x);
+    float3 sum = n*2.0;
+    float depth = asfloat(s.geometry.x);
+    [unroll] for (uint j=0u; j<4u; ++j)
+    {
+        int2 d = int2((j&1u) ? 1 : -1,0);
+        int2 q = p+((j&2u) ? d.yx : d);
+        if (any(q < 0) || any(q >= int2(renderSize))) continue;
+        RasterSurface tap = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        if ((tap.material.y & (1u<<31u)) || !CompatibleRasterFilter(s,tap)) continue;
+        if (abs(asfloat(tap.geometry.x)-depth) > max(0.015,depth*0.005)) continue;
+        float3 neighbor = UnpackOctUint(tap.geometry.y);
+        sum += neighbor*smoothstep(0.9996,0.99995,dot(n,neighbor));
+    }
+    return normalize(sum);
+}
+
 bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, inout uint seed, out float3 f0,
     out float3 diffuse, out bool coated, out float film, out float specWeight, out float chance)
 {
     f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
     float3 fresnel = lerp(f0,1.0,pow(1.0-saturate(-dot(incoming,n)),5.0));
     diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
-    coated = (h.family & 2048u) != 0u;
-    film = coated ? CoatFresnel(-dot(incoming,n)) : 0.0;
+    coated = (h.family & 2048u) != 0u && h.coatStrength > 0.0;
+    film = coated ? CoatFresnel(h,-dot(incoming,n)) : 0.0;
     specWeight = film+(1.0-film)*RadiancePeak(fresnel);
     chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
     if (h.roughness < 0.30)
@@ -1574,8 +1624,9 @@ bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, inout uint seed, out
 }
 
 bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint seed,
-    inout float3 throughput, inout RayDesc ray, out bool glossy)
+    inout float3 throughput, inout RayDesc ray, out bool glossy, out float spread)
 {
+    spread = PixelCone()+0.08;
     float3 f0, diffuse;
     bool coated;
     float film, specWeight, chance;
@@ -1591,9 +1642,16 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
         float probability = coated ? clamp(film/max(1e-5,specWeight),0.05,0.95) : 0.0;
         bool coat = coated && Random(seed) < probability;
         float roughness = coat ? CoatRoughness(h) : h.roughness;
-        float a = max(0.002,roughness*roughness);
+        // Resolve an optically smooth primary film as a mirror. The base
+        // still samples its own GGX distribution, including on rough metals.
+        bool mirror = k == 0u && coat && roughness <= 0.065;
+        spread = PixelCone() + (mirror ? 0.0 : 0.06*roughness*roughness);
+        float a = mirror ? 0.0 : max(0.002,roughness*roughness);
         float a2 = a*a;
-        float3 m = VisibleGGX(n,-ray.Direction,a,xi);
+        [branch] if (mirror && h.t < 35.0 && -dot(ray.Direction,n) > 0.05)
+            n = FilmReflectionNormal(pixelIndex,n);
+        float3 m = n;
+        if (!mirror) m = VisibleGGX(n,-ray.Direction,a,xi);
         float nv = saturate(-dot(ray.Direction,n));
         float vm = saturate(-dot(ray.Direction,m));
         ray.Direction = reflect(ray.Direction,m);
@@ -1603,8 +1661,8 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
         float3 spec = lerp(f0,1.0,pow(1.0-vm,5.0));
         if (coated)
         {
-            if (coat) spec = CoatFresnel(vm)/probability;
-            else spec *= (1.0-film)*(1.0-CoatFresnel(nl))/(1.0-probability);
+            if (coat) spec = CoatFresnel(h,vm)/probability;
+            else spec *= (1.0-film)*(1.0-CoatFresnel(h,nl))/(1.0-probability);
         }
         float g1 = 2.0*nv/(nv+sqrt(a2+(1.0-a2)*nv*nv));
         throughput *= spec*(4.0*visibility*nl*nv/max(1e-6,g1*(separate ? 1.0 : chance)));
@@ -1615,7 +1673,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
         // Hybrid keeps 65% analytic diffuse ambient; scale only the diffuse
         // bounce lobe to 35% while leaving glossy reflections at full strength.
         float diffuseScale = (parity == 21u && k == 0u) ? 0.35 : 1.0;
-        if (coated) diffuse *= (1.0-film)*(1.0-CoatFresnel(dot(n,ray.Direction)));
+        if (coated) diffuse *= (1.0-film)*(1.0-CoatFresnel(h,dot(n,ray.Direction)));
         throughput *= diffuse*(diffuseScale/(separate ? 1.0 : 1.0-chance));
     }
     if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) return false;
@@ -1651,16 +1709,12 @@ void GrowDispatch(uint base, uint count)
     InterlockedMax(firstArgs[base+1u],size.y);
 }
 
-float ConeSpread(HitInfo h, bool glossy)
-{
-    return PixelCone() + (glossy ? 0.06*h.roughness*h.roughness : 0.08);
-}
-
 void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayDesc ray,
     float3 throughput, float width, uint seed)
 {
     bool glossy;
-    if (!SampleRasterRay(h,h.worldNormal,index,k,seed,throughput,ray,glossy)) return;
+    float raySpread;
+    if (!SampleRasterRay(h,h.worldNormal,index,k,seed,throughput,ray,glossy,raySpread)) return;
     if (!all(isfinite(throughput)) || any(throughput>65504.0)) return;
     PathState state;
     state.origin = ray.Origin;
@@ -1679,7 +1733,7 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
     }
     // The host limits wavefront capacity to 2^24 pixels. The remaining
     // byte carries the two lobe bits, depth and quantized angular spread.
-    uint spread = uint(round(saturate((ConeSpread(h,glossy)-PixelCone())/0.08)*31.0));
+    uint spread = uint(round(saturate((raySpread-PixelCone())/0.08)*31.0));
     uint job = index | (spread<<24u) | (steps == 3u ? 1u<<29u : 0u) |
         (glossy ? 1u<<30u : 0u) | (specular ? 1u<<31u : 0u);
     uint lanes = WaveActiveCountBits(true);
@@ -1947,15 +2001,15 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
     {
         float3 n = h.worldNormal;
         bool glossy;
-        if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy)) break;
-        float reach, spread = ConeSpread(h,glossy);
+        float reach, spread;
+        if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy,spread)) break;
         bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & 32768u),spread,width,reuse,p,camera.Direction*firstHit.t,n,
             seed,throughput,sum,h,reach);
         if (!k) firstDistance = min(reach,65472.0);
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
         // Mirror the moving endpoint across the receiver plane. The current
         // moment channels are scratch until AccumulateRaster replaces them.
-        if (!k && h.motion.w > 0.0 && firstHit.roughness < 0.35 && !firstHit.dynamic)
+        if (!k && h.motion.w > 0.0 && SpecularRoughness(firstHit) < 0.35 && !firstHit.dynamic)
         {
             float3 virtualPoint = camera.Direction*firstHit.t + reflect(ray.Direction*reach+h.paneOffset,n);
             float4 a = mul(relativeWorldToPreviousClip,float4(virtualPoint,1));
@@ -1988,6 +2042,7 @@ float2 HistorySurface(RasterSurface s, float historyLength)
     float2 rm = RasterRoughMetal(s);
     uint identity = s.material.y & 0x2fffff3fu;
     if (identity & (1u<<24u)) identity ^= Hash(s.material.z);
+    if (s.material.y & 2048u) identity ^= Hash(s.geometry.w>>29u);
     // NRD stores path lengths in XY and does not use the five history
     // length bits in W. Keep the complete packed value exact in FP16.
     uint family = Hash(identity) & ((giMode & 8388608u) ? 255u : 7u);
@@ -2763,7 +2818,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     {
         // RELAX shares one vector. Only steer it for specular-dominated surfaces.
         float2 rm = RasterRoughMetal(s);
-        float influence = (1.0-smoothstep(0.10,0.35,rm.x))*max(rm.y,
+        float influence = (1.0-smoothstep(0.10,0.35,SpecularRoughness(RasterMaterial(s))))*max(rm.y,
             smoothstep(0.5,2.0,RadiancePeak(specBounce)/max(0.01,RadiancePeak(bounce))));
         nrdInMv[p] = resolvedMotion[p]+endpointMotion*influence;
         // NRD RELAX handles its own temporal accumulation, antilag and disocclusion:
@@ -2939,13 +2994,6 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
 }
 
-bool CompatibleRasterFilter(RasterSurface s, RasterSurface other)
-{
-    const uint moving = 1u<<24u;
-    if ((s.material.y ^ other.material.y) & (moving|1u|16384u|(1u<<27u)|(1u<<29u))) return false;
-    return !(s.material.y & moving) || s.material.z == other.material.z;
-}
-
 float3 FilterSpecChannel(uint2 p, RasterSurface s, float3 n, float2 rm, float tolerance, float blur)
 {
     if (!(giMode & 32768u)) return 0.0;
@@ -3018,7 +3066,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float3 centerDemod = demod ? center.rgb/baseSafe : center.rgb;
     float3 sum = centerDemod;
     float total = 1.0;
-    float specBlur = smoothstep(0.05,0.50,rm.x);
+    float specBlur = smoothstep(0.05,0.50,SpecularRoughness(RasterMaterial(s)));
     float blur = splitSpec ? max(0.85, specBlur) : specBlur;
     float tolerance = max(0.035,0.006*center.w);
     float centerLuma = dot(centerDemod, float3(0.2126, 0.7152, 0.0722));
@@ -3211,7 +3259,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         else
         {
             float3 direct = litComposite[p].rgb;
-            litComposite[p] = float4(min(direct+filtered+FilterSpecChannel(p,s,n,rm,tolerance,blur),65504.0),1.0);
+            litComposite[p] = float4(min(direct+filtered+FilterSpecChannel(p,s,n,rm,tolerance,specBlur),65504.0),1.0);
         }
         return;
     }
@@ -3250,7 +3298,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     else
     {
         float3 direct = litComposite[p].rgb;
-        litComposite[p] = float4(min(direct+sum/total+FilterSpecChannel(p,s,n,rm,tolerance,blur),65504.0),1.0);
+        litComposite[p] = float4(min(direct+sum/total+FilterSpecChannel(p,s,n,rm,tolerance,specBlur),65504.0),1.0);
     }
 #endif
 }
@@ -3519,6 +3567,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base, 0.04);
     float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
+    float guideRoughness = SpecularRoughness(RasterMaterial(s));
     float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
     // Fill only skipped samples. A traced black sample is valid.
     float2 lengths = CurrentMoments(p).xy;
@@ -3562,7 +3611,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
                     if (nsSig.w > 0.0 && neighborLengths.y > 0.0)
                     {
                         float alignment = saturate(dot(n,nn));
-                        float sw = w*exp2(-(1.0-alignment)*lerp(512.0,16.0,saturate(rm.x*3.0)));
+                        float sw = w*exp2(-(1.0-alignment)*lerp(512.0,16.0,saturate(guideRoughness*3.0)));
                         sumLengths.y += neighborLengths.y * sw;
                         sumS += nsSig.rgb * sw;
                         sumWS += sw;
@@ -3575,7 +3624,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     }
     diffRad = all(isfinite(diffRad)) ? clamp(diffRad, 0.0, 65504.0) : 0.0;
     specRad = all(isfinite(specRad)) ? clamp(specRad, 0.0, 65504.0) : 0.0;
-    nrdInNormalRoughness[p] = float4(n, saturate(rm.x));
+    nrdInNormalRoughness[p] = float4(n, saturate(guideRoughness));
     nrdInViewZ[p] = clamp(diffSig.w, 0.001, 65504.0);
     nrdInDiff[p] = float4(diffRad, lengths.x);
     nrdInSpec[p] = float4(specRad, lengths.y);

@@ -514,6 +514,7 @@ struct HitInfo
     bool customPbr;
     float roughness;
     uint coatCode;
+    float coatStrength;
     uint flakes;
     bool frontFace;
     bool dynamic;
@@ -1537,6 +1538,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     info.vehicleOwner = isVehicle ? surface.w : 0u;
     info.specular = 0.04;
     info.roughness = 0.45;
+    info.coatStrength = 1.0;
     if (diffuseSlot != 0u)
     {
         const uint4 material = instanceMeta.Load4(instanceId * MetaStride + 16u);
@@ -1827,6 +1829,26 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.specular = min(info.specular, 0.055);
         info.roughness = max(info.roughness, 0.38);
     }
+    float mud = 0.0;
+    if (isVehicle && !(surface.x & 32u) && !(stamp.w & 8192u) && (stamp.w >> 24u))
+    {
+        if (dirtMask < 0.0) dirtMask = 1.0 - smoothstep(-0.45,0.85,objectPosition.z);
+        mud = (float(stamp.w >> 24u)/255.0) * dirtMask;
+    }
+    // Optional texture-driven coating. Apply the finish to the pigment
+    // before wetness, deposited dirt and decals change the surface.
+    if (stamp.w & 1u)
+    {
+        float clean = 1.0-mud;
+        info.coatStrength = float((meta.w & 63u)-1u)*(clean/31.0);
+        float ceiling = max(0.04,float((meta.w>>6u)&31u)/31.0);
+        info.roughness = lerp(info.roughness,min(info.roughness,ceiling),saturate(info.coatStrength));
+        float richness = float((meta.w>>11u)&63u)/31.0;
+        float3 tint = float3(uint3(meta.w>>17u,meta.w>>22u,meta.w>>27u)&31u)*0.005;
+        float edge = 1.0-saturate(-dot(ray.Direction,info.worldNormal));
+        float luma = dot(info.albedo,float3(0.2126,0.7152,0.0722));
+        info.albedo = saturate(info.albedo + clean*((info.albedo-luma)*(richness-1.0)+tint*edge*edge));
+    }
     if (stamp.w & 262144u)
     {
         info.specular = max(info.specular, 0.24);
@@ -1917,11 +1939,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 #endif
         info.albedo = ApplyDecal(ray, info.t, info.worldNormal, info.albedo);
     info.albedo *= 1.0 - damp * (cloth ? 0.28 : isVehicle ? 0.04 : 0.16);
-    if (isVehicle && !(surface.x & 32u) && !(stamp.w & 8192u) && (stamp.w >> 24u))
+    if (mud > 0.0)
     {
-        float3 localPos = objectPosition;
-        if (dirtMask < 0.0) dirtMask = 1.0 - smoothstep(-0.45,0.85,localPos.z);
-        float mud = (float(stamp.w >> 24u)/255.0) * dirtMask;
         info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
         info.roughness = lerp(info.roughness, 0.34-0.14*damp, mud);
     }
@@ -1945,7 +1964,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         const float3 delta = previous - world;
         if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
     }
-    info.slot = (surface.x & 16384u) ? Hash(meta.x ^ meta.w) : meta.w;
+    info.slot = ((surface.x & 16384u) || (stamp.w & 1u)) ? Hash(meta.x ^ meta.w) : meta.w;
     info.dynamic = info.dynamic || info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;
 }
@@ -2439,24 +2458,33 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
 
 // A dielectric film over the base material. Each crossing removes the
 // reflected energy from the base layer, including at grazing angles.
-float CoatFresnel(float cosine)
+float CoatFresnel(HitInfo hit, float cosine)
 {
-    return 0.04+0.96*pow(1.0-saturate(cosine),5.0);
+    // Below unity the weight is fractional coverage. Above unity raise
+    // normal-incidence reflectance while retaining the grazing limit.
+    float f0 = 0.04*max(1.0,hit.coatStrength);
+    return saturate(hit.coatStrength)*lerp(f0,1.0,pow(1.0-saturate(cosine),5.0));
 }
 float CoatRoughness(HitInfo hit)
 {
     if (hit.coatCode) return max(0.035,float(hit.coatCode-1u)/30.0);
     return clamp(0.025+hit.roughness*0.18,0.035,0.16);
 }
-float CoatTransmission(float3 n, float3 view, float3 l, uint family)
+float SpecularRoughness(HitInfo hit)
 {
-    if (!(family & 2048u)) return 1.0;
-    return (1.0-CoatFresnel(dot(n,view)))*(1.0-CoatFresnel(dot(n,l)));
+    if (!(hit.family & 2048u)) return hit.roughness;
+    return lerp(hit.roughness,min(hit.roughness,CoatRoughness(hit)),saturate(hit.coatStrength));
+}
+float CoatTransmission(HitInfo hit, float3 n, float3 view, float3 l)
+{
+    if (!(hit.family & 2048u)) return 1.0;
+    return (1.0-CoatFresnel(hit,dot(n,view)))*(1.0-CoatFresnel(hit,dot(n,l)));
 }
 float3 ClearcoatLobe(HitInfo hit, float3 view, float3 toLight)
 {
     if (!(hit.family & 2048u)) return 0.0;
-    return GgxHighlight(hit.worldNormal,view,toLight,float3(0.04,0.04,0.04),CoatRoughness(hit));
+    float f0 = 0.04*max(1.0,hit.coatStrength);
+    return saturate(hit.coatStrength)*GgxHighlight(hit.worldNormal,view,toLight,f0.xxx,CoatRoughness(hit));
 }
 
 // Subsurface scattering wrap + rim bleed for skin materials (hit.family & 1).
@@ -3341,7 +3369,7 @@ void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 r
     float3 base = hit.albedo*rad;
     [branch] if (hit.family & 2048u)
     {
-        float transmission = CoatTransmission(n,view,l,hit.family);
+        float transmission = CoatTransmission(hit,n,view,l);
         diffuse += base*transmission;
         highlight += rad*(transmission*(GgxHighlight(n,view,l,f0,roughness)+
             MicroGlint(pos,n,view,l,hit.family,hit.flakes))+ClearcoatLobe(hit,view,l));
@@ -3478,14 +3506,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float3 base = albedo*saturate(nl*paintCurve.x+paintCurve.y) +
                     PaintSunHighlight(normal,viewDir,hitRoughness,hit.specular) +
                     MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes);
-                float3 pSun = sunLight * (base*CoatTransmission(normal,viewDir,sunDirection,hit.family) +
+                float3 pSun = sunLight * (base*CoatTransmission(hit,normal,viewDir,sunDirection) +
                     ClearcoatLobe(hit,viewDir,sunDirection));
                 if (nrdSigmaSun) gDeferredSunLight = pSun;
                 else paintLight += pSun;
             }
             else
             {
-                float baseEnergy = CoatTransmission(normal,viewDir,sunDirection,hit.family);
+                float baseEnergy = CoatTransmission(hit,normal,viewDir,sunDirection);
                 float3 sDiff = albedo * sunLight * (max(nl,0.0)*baseEnergy);
                 if (hit.family & 1u)
                     sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);

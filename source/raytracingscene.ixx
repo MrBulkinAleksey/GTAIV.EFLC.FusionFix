@@ -58,6 +58,7 @@ import renderskip;
 import coronas;
 import vtablepatch;
 import procedural;
+import vehiclepaint;
 
 namespace
 {
@@ -112,6 +113,7 @@ namespace
         uintptr_t normalTexture = 0, specTexture = 0;
         uintptr_t paintShader = 0; // identity only, matched against the current vehicle effect
         uint32_t paintParameter = 0;
+        float paintCoverage = 1.f;
         uintptr_t dirtTexture = 0, liveryTexture = 0, damageTexture = 0;
         uint32_t surface = 0, tint = 0;
         uintptr_t diffuseParameter = 0; // sampler pointer in the native material parameter array
@@ -595,6 +597,7 @@ namespace
         std::unordered_map<uint64_t, uint32_t> windowSlots;
         uint64_t nextCacheSweep = 0, nextAudit = 0;
         uint32_t auditSerial = 0, auditSubmitted = 0;
+        uint32_t paintFinish = 0;
         bool moreToSend = false;
         bool reported = false;
         bool tried = false;
@@ -2099,14 +2102,24 @@ namespace
         {
             mesh.surface |= S::FlakeFinish | (finish.Channel() << S::ReflectanceShift);
             const auto hashes = Read<uintptr_t>(shader + 0x34);
+            const auto params = Read<uintptr_t>(shader + 0x14);
             const auto count = Read<uint8_t>(shader + 0x1c);
             for (unsigned j = 0; hashes && j < count && j < 32; ++j)
-                if (Read<uint32_t>(hashes + j * 4) == 0x185f047cu) // matDiffuseColor
+            {
+                const auto hash = Read<uint32_t>(hashes + j * 4);
+                if (hash == 0x185f047cu) // matDiffuseColor
                 {
                     mesh.paintShader = shader;
                     mesh.paintParameter = j + 1;
-                    break;
                 }
+                else if (params && hash == 0x5e0e088cu) // matDiffuseColor2
+                {
+                    // The deferred shader masks the film on matte trim with c72.w.
+                    float color[4];
+                    if (Copy(color,Read<uintptr_t>(params+j*4),sizeof(color)) && std::isfinite(color[3]))
+                        mesh.paintCoverage = std::clamp(color[3]*20.f,0.f,1.f);
+                }
+            }
         }
         if (EffectNamed(shader,"gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
         if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
@@ -7402,7 +7415,10 @@ namespace
             PublishSigns(shared,link.sent.get());
             return;
         }
-        if (!sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
+        // A menu or INI change must replace material data even on a stationary frame.
+        const uint32_t paintFinish = VehiclePaintFinish();
+        const bool sameFinish = paintFinish == link.paintFinish;
+        if (sameFinish && !sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
             !link.moreToSend && !costsChanged && !retryTexture)
         {
             if (const auto bytes = RefreshTextures(shared,now))
@@ -7417,7 +7433,7 @@ namespace
             return;
         }
 
-        if (snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
+        if (sameFinish && snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
             !sweepCaches && PublishMotion(shared, *snapshot))
         {
             shared.TextureBytes = RefreshTextures(shared,now);
@@ -7743,6 +7759,8 @@ namespace
                     }
                 }
                 out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : mesh.pbr;
+                if (out.Flags & Protocol::InstanceFlags::CarPaint)
+                    Protocol::SetCoating(out,paintFinish,mesh.paintCoverage);
                 if (out.Flags & Protocol::InstanceFlags::ThinGlass)
                     Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f);
                 std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
@@ -7794,6 +7812,7 @@ namespace
             textureCount += static_cast<uint32_t>(tier.slots.size());
         }
         shared.Serial = serial;
+        link.paintFinish = paintFinish;
         link.sent = std::move(snapshot);
         link.fullGeneration = nextGeneration;
         reportedTextureCount.store(textureCount, std::memory_order_relaxed);

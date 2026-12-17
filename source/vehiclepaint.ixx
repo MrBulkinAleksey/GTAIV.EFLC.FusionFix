@@ -5,6 +5,7 @@ module;
 #include <cmath>
 #include <functional>
 #include <optional>
+#include <renderer/scene.hpp>
 
 export module vehiclepaint;
 
@@ -56,6 +57,12 @@ class VehiclePaint
         fRainSpeed = std::clamp(iniReader.ReadFloat("WEATHER", "CarRaindropsSpeed", 0.15f), 0.0f, 3.0f);
     }
 
+    static bool PaintEnabled()
+    {
+        static auto paintPref = FusionFixSettings.GetRef("PREF_VEHICLE_PAINT");
+        return Pref(paintPref) != 0;
+    }
+
     // First command of the G-buffer pass: the paint's constants for this frame.
     static void BeginGBuffer()
     {
@@ -64,9 +71,8 @@ class VehiclePaint
             return;
         auto& R = PostFxResources;
 
-        static auto paintPref = FusionFixSettings.GetRef("PREF_VEHICLE_PAINT");
         static auto raindropsPref = FusionFixSettings.GetRef("PREF_CAR_RAINDROPS");
-        const bool paint = Pref(paintPref) != 0;
+        const bool paint = PaintEnabled();
         // Drops fall while it rains, the film dries as the wet ground does; none indoors.
         const bool raindrops = Pref(raindropsPref) != 0 && !R.bInteriorScene;
         const float rain = (raindrops && CWeather::Rain) ? std::clamp(*CWeather::Rain / 0.7f, 0.0f, 1.5f) : 0.0f;
@@ -88,6 +94,14 @@ class VehiclePaint
     }
 
 public:
+    static uint32_t Finish()
+    {
+        if (!PaintEnabled()) return RenderScene::PackCoating(0.f,1.f,1.f,0.f,0.f,0.f);
+        // Match the screen G-buffer gloss convention and the edge tint in c186.
+        return RenderScene::PackCoating(fClearcoat,1.f-std::sqrt(fClearcoatSmoothness),fColorRichness,
+            0.08f*fPearl,0.04f*fPearl,0.12f*fPearl);
+    }
+
     VehiclePaint()
     {
         FusionFix::onInitEventAsync() += []()
@@ -108,3 +122,8 @@ public:
         };
     }
 } VehiclePaint;
+
+export uint32_t VehiclePaintFinish()
+{
+    return VehiclePaint.Finish();
+}

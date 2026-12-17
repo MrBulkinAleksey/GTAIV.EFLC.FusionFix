@@ -42,7 +42,7 @@ namespace DxrScene
         uint32_t triangleOffset; // word offset of packed normals
         uint32_t albedoAndFlags; // low 24 bits: 0xBBGGRR average tint, high 8 bits: Protocol::InstanceFlags
         uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
-        uint32_t meshSlot;       // mesh hash, packed PBR or pane optics, or emissive multiplier bits
+        uint32_t meshSlot;       // mesh hash, packed PBR, coating or pane optics, or emissive multiplier bits
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
         float previous[3][4];
         // motionAndNormals bit 0 validates previous, bits 1..31 store the normal word offset.
@@ -3332,7 +3332,11 @@ namespace DxrScene
                     meta.blockerInfo |= (meta.uvOffset + bottom.blockerOffset) << 1;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
-                meta.meshSlot = (emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & 8u)) ?
+                // Bit zero of the extra flags is free. Tag a coating explicitly
+                // so a legacy mesh hash can never decode as material parameters.
+                const bool coating = Protocol::CanSetCoating(instance) && (instance.Reserved & 63u);
+                if (coating) meta.extraFlags |= 1u;
+                meta.meshSlot = (coating || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & 8u)) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
                 if ((instance.Owner || motion) && i < shared->DynamicCount && consecutive)
                 {
