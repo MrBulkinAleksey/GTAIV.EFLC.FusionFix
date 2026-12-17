@@ -1875,7 +1875,12 @@ float2 HistorySurface(RasterSurface s, float historyLength)
 {
     uint2 oct = uint2(round(float2(s.geometry.y & 65535u,s.geometry.y >> 16u) * (31.0 / 65535.0)));
     float2 rm = UnpackHalf2(s.material.x);
-    uint family = Hash(s.material.y & 0x2fffff3fu) & 7u;
+    uint identity = s.material.y & 0x2fffff3fu;
+    if (identity & (1u<<24u)) identity ^= Hash(s.material.z);
+    // NRD stores path lengths in XY and does not use the five history
+    // length bits in W. Keep the complete packed value exact in FP16.
+    uint family = Hash(identity) & ((giMode & 8388608u) ? 255u : 7u);
+    if (giMode & 8388608u) historyLength = 1.0;
     return float2(oct.x | (oct.y << 5u) | (uint(rm.y >= 0.5) << 10u),
         uint(round(saturate(rm.x)*7.0)) | (family << 3u) | (uint(clamp(historyLength,1.0,32.0)-1.0) << 6u));
 }
@@ -1885,21 +1890,28 @@ float4 PreviousMoments(uint2 tap)
     return (frame & 1u) ? momentsA[tap] : momentsB[tap];
 }
 
-bool HistoryMatches(RasterSurface s, uint2 tap)
+bool HistoryMatches(RasterSurface s, uint2 tap, out float4 m)
 {
-    float4 m = PreviousMoments(tap);
+    m = PreviousMoments(tap);
     if (!all(isfinite(m))) return false;
     uint2 key = uint2(HistorySurface(s,1.0));
     uint2 old = uint2(m.zw);
-    if (((old.x ^ key.x) & 1024u) || ((old.y ^ key.y) & 56u) ||
+    if (((old.x ^ key.x) & 1024u) || ((old.y ^ key.y) & ((giMode & 8388608u) ? 2040u : 56u)) ||
         abs(int(old.y & 7u)-int(key.y & 7u)) > 1) return false;
     uint2 q = uint2(old.x & 31u,(old.x >> 5u) & 31u);
     uint2 oct = uint2(round(float2(q)*(65535.0/31.0)));
     return dot(UnpackOctUint(oct.x | (oct.y<<16u)),UnpackOctUint(s.geometry.y)) > 0.93;
 }
 
-float4 PreviousSignal(uint2 p, RasterSurface s, bool samePixel = false)
+bool HistoryMatches(RasterSurface s, uint2 tap)
 {
+    float4 unused;
+    return HistoryMatches(s,tap,unused);
+}
+
+float4 ReadPreviousSignal(uint2 p, RasterSurface s, bool samePixel, out float4 moments)
+{
+    moments = 0.0;
     float2 prev = float2(p)+0.5-jitter+resolvedMotion[p]*float2(renderSize)+previousJitter;
     if (samePixel) prev = float2(p)+0.5;
     float expected = f16tof32(s.material.w & 65535u);
@@ -1907,12 +1919,19 @@ float4 PreviousSignal(uint2 p, RasterSurface s, bool samePixel = false)
     {
         uint2 tap = uint2(prev);
         float4 old = (frame & 1u) ? rasterHistoryA[tap] : rasterHistoryB[tap];
-        if (all(isfinite(old)) && old.w > 0.0 && abs(old.w-expected) < max(0.025,expected*0.003) && HistoryMatches(s,tap))
+        [branch] if (!all(isfinite(old)) || old.w <= 0.0 || abs(old.w-expected) >= max(0.025,expected*0.003)) return 0.0;
+        if (HistoryMatches(s,tap,moments))
         {
-            return float4(old.rgb,(giMode & 8388608u) ? PreviousMoments(tap).x : 1.0);
+            return float4(old.rgb,(giMode & 8388608u) ? moments.x : 1.0);
         }
     }
     return 0.0;
+}
+
+float4 PreviousSignal(uint2 p, RasterSurface s, bool samePixel = false)
+{
+    float4 unused;
+    return ReadPreviousSignal(p,s,samePixel,unused);
 }
 
 float4 CurrentMoments(uint2 p)
@@ -1934,7 +1953,8 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
         }
         else
         {
-            float4 old = PreviousSignal(p,s);
+            float4 oldM;
+            float4 old = ReadPreviousSignal(p,s,false,oldM);
             if (old.w > 0.0)
             {
                 float2 delta = resolvedMotion[p]*float2(renderSize)+previousJitter-jitter;
@@ -1949,16 +1969,10 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
                 light = lerp(light,old.rgb,w);
                 if (giMode & 4194304u)
                 {
-                    float2 prev = float2(p)+0.5-jitter+resolvedMotion[p]*float2(renderSize)+previousJitter;
-                    uint2 tap = min(uint2(max(prev, 0.0)), renderSize - 1u);
-                    float4 oldM = PreviousMoments(tap);
-                    if (all(isfinite(oldM)))
-                    {
-                        float mw = min(w, 0.85);
-                        m1 = lerp(luma, oldM.x, mw);
-                        m2 = lerp(luma * luma, oldM.y, mw);
-                        histLen = min(float(uint(oldM.w) >> 6u) + 2.0, 32.0);
-                    }
+                    float mw = min(w, 0.85);
+                    m1 = lerp(luma, oldM.x, mw);
+                    m2 = lerp(luma * luma, oldM.y, mw);
+                    histLen = min(float(uint(oldM.w) >> 6u) + 2.0, 32.0);
                 }
             }
         }
@@ -2273,9 +2287,11 @@ float4 PreviousSpecSignal(uint2 p, RasterSurface s, bool samePixel = false, floa
     if ((giMode & 4u) && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
     {
         uint2 tap = uint2(prev);
+        float4 moments;
         float4 old = (frame & 1u) ? rasterSpecHistoryA[tap] : rasterSpecHistoryB[tap];
-        if (all(isfinite(old)) && old.w > 0.0 && abs(old.w-expected) < max(0.025,expected*0.003) && HistoryMatches(s,tap))
-            return float4(old.rgb,(giMode & 8388608u) ? PreviousMoments(tap).y : 1.0);
+        [branch] if (!all(isfinite(old)) || old.w <= 0.0 || abs(old.w-expected) >= max(0.025,expected*0.003)) return 0.0;
+        if (HistoryMatches(s,tap,moments))
+            return float4(old.rgb,(giMode & 8388608u) ? moments.y : 1.0);
     }
     return 0.0;
 }
@@ -2290,7 +2306,7 @@ float3 RasterSpecHistory(uint2 p, RasterSurface s, float3 light, float z, bool s
             float4 old = PreviousSpecSignal(p,s,false,endpointMotion);
             if (old.w > 0.0)
             {
-                float2 delta = resolvedMotion[p]*float2(renderSize)+previousJitter-jitter;
+                float2 delta = (resolvedMotion[p]+endpointMotion)*float2(renderSize)+previousJitter-jitter;
                 float confidence = 1.0-smoothstep(0.5,8.0,length(delta));
                 float lNew = RadiancePeak(light);
                 float lOld = RadiancePeak(old.rgb);
@@ -2802,6 +2818,13 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,1.0);
 }
 
+bool CompatibleRasterFilter(RasterSurface s, RasterSurface other)
+{
+    const uint moving = 1u<<24u;
+    if ((s.material.y ^ other.material.y) & (moving|1u|16384u|(1u<<27u)|(1u<<29u))) return false;
+    return !(s.material.y & moving) || s.material.z == other.material.z;
+}
+
 float3 FilterSpecChannel(uint2 p, RasterSurface s, float3 n, float2 rm, float tolerance, float blur)
 {
     if (!(giMode & 32768u)) return 0.0;
@@ -2820,6 +2843,7 @@ float3 FilterSpecChannel(uint2 p, RasterSurface s, float3 n, float2 rm, float to
         float dz = abs(tap.w-center.w);
         if (tap.w <= 0.0 || dz >= tolerance) continue;
         RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        if (!CompatibleRasterFilter(s,other)) continue;
         if ((other.material.y ^ s.material.y) & ~0xc0u) continue;
         float alignment = dot(n,UnpackOctUint(other.geometry.y));
         float2 delta = abs(rm-UnpackHalf2(other.material.x));
@@ -2828,7 +2852,11 @@ float3 FilterSpecChannel(uint2 p, RasterSurface s, float3 n, float2 rm, float to
         nWeight += weight;
         nSum += weight*tap.rgb;
     }
-    if (nWeight > 0.25) sum = min(sum,max((nSum/nWeight)*2.5,0.15));
+    if (nWeight > 0.25)
+    {
+        float limit = max(RadiancePeak(nSum/nWeight)*lerp(4.0,2.25,saturate(blur)),0.15);
+        sum = LimitRadiance(sum,limit);
+    }
     return (sum+nSum)/(total+nWeight);
 }
 
@@ -2915,6 +2943,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             float dz = abs(tap.w - center.w);
             if (tap.w <= 0.0 || dz >= tolerance) continue;
             RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+            if (!CompatibleRasterFilter(s,other)) continue;
             float alignment = dot(n, UnpackOctUint(other.geometry.y));
             float2 delta = abs(rm - UnpackHalf2(other.material.x));
             float w = smoothstep(0.92, 0.995, alignment) * (1.0 - dz / tolerance) *
@@ -2950,6 +2979,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         float dz = abs(tap.w-center.w);
         if (tap.w <= 0.0 || dz >= tolerance) continue;
         RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        if (!CompatibleRasterFilter(s,other)) continue;
         float2 otherRm = UnpackHalf2(other.material.x);
         if ((!splitSpec && otherRm.x < 0.15) || otherRm.y >= 0.5) continue;
         float alignment = dot(n,UnpackOctUint(other.geometry.y));
@@ -3018,6 +3048,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             float dz = abs(tap.w-center.w);
             if (tap.w <= 0.0 || dz >= tolerance) continue;
             RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+            if (!CompatibleRasterFilter(s,other)) continue;
             float2 otherRm = UnpackHalf2(other.material.x);
             if ((!splitSpec && otherRm.x < 0.15) || otherRm.y >= 0.5) continue;
             float alignment = dot(n,UnpackOctUint(other.geometry.y));
@@ -3074,6 +3105,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         float dz = abs(tap.w-center.w);
         if (tap.w <= 0.0 || dz >= tolerance) continue;
         RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
+        if (!CompatibleRasterFilter(s,other)) continue;
         if ((other.material.y ^ s.material.y) & ~0xc0u) continue;
         if (!(giMode & 512u) && other.material.z != s.material.z) continue;
         float alignment = dot(n,UnpackOctUint(other.geometry.y));

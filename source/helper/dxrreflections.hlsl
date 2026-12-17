@@ -678,13 +678,16 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         float unused = 0.0;
         uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + 28u), uv, unused, animated);
     }
-    // Software opacity micromap for inline queries. 00 is unknown.
-    uint2 cell = min(uint2(frac(uv)*8.0),7u);
-    uint packedMap = texturePool.Load(8192u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
-    uint opacityState = (packedMap >> (2u*(cell.x+8u*(cell.y&1u)))) & 3u;
-    if (opacityState==1u) return false;
-    if (opacityState==2u) return true;
     uint family = instanceMeta.Load(instanceId * MetaStride + 92u);
+    // A base-level opacity cell cannot classify filtered strand coverage.
+    if (!(family & 16384u) || !(giMode & 64u) || rayT <= 0.0)
+    {
+        uint2 cell = min(uint2(frac(uv)*8.0),7u);
+        uint packedMap = texturePool.Load(8192u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
+        uint opacityState = (packedMap >> (2u*(cell.x+8u*(cell.y&1u)))) & 3u;
+        if (opacityState==1u) return false;
+        if (opacityState==2u) return true;
+    }
     float baseCutoff = cutoutDefault > 0.0 ? cutoutDefault : 0.5;
     // Filter sub-texel coverage for cards. Use the same threshold for all rays
     // through one texel in a frame, then rotate it for temporal accumulation.
@@ -3312,9 +3315,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     const float3 f0 = lerp(hit.specular.xxx, saturate(albedo), hit.metallic);
     const float hitRoughness = hit.roughness;
     // Centimetre-scale world biases skip noses, brows and hair cards.
-    const bool fine = primary && (giMode & 64u) && hit.t < 8.0 && (hit.family & (1u | 16384u));
-    const float shadowOffset = fine ? 0.003 : 0.05;
-    const float shadowMin = fine ? 0.002 : 0.04;
+    const bool fine = primary && (giMode & 64u) && (hit.family & (1u | 16384u));
+    const float detailWeight = fine ? 1.0-smoothstep(5.0,12.0,hit.t) : 0.0;
+    const float shadowOffset = lerp(0.05,0.003,detailWeight);
+    const float shadowMin = lerp(0.04,0.002,detailWeight);
 
     // Ambient hemisphere from the environment inputs
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
@@ -3353,7 +3357,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float nl = dot(normal, sunDirection);
         // Limit the lateral displacement of the shadow origin on curved
         // close bodywork. Advance the remaining bias along the sun ray.
-        float3 sunOrigin = worldPos + normal * (fine ? shadowOffset : 0.06);
+        float3 sunOrigin = worldPos + normal * lerp(0.06,0.003,detailWeight);
         if (!(qualityFlags & 536870912u) && nativePaint && hit.t < 18.0)
             sunOrigin = worldPos + normal * 0.022 + sunDirection * 0.035;
         const bool nrdSigmaSun = primary && !probePass && !reflection && ((giMode & 8388608u) != 0u);
@@ -3376,7 +3380,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float s0, c0;
                 sincos(ang, s0, c0);
                 float3 jitterDir = normalize(sunDirection + (tAxis * c0 + bAxis * s0) * rDisk);
-                gDeferredSunHitDist = TraceSunOccluderDist(sunOrigin, jitterDir, min(maxRayDistance, 120.0), fine ? shadowMin : 0.015);
+                gDeferredSunHitDist = TraceSunOccluderDist(sunOrigin, jitterDir, min(maxRayDistance, 120.0), lerp(0.015,0.002,detailWeight));
                 sunVis = 1.0; // NRD SIGMA_SHADOW applies denoised shadow in ResolveNrd
             }
             else
