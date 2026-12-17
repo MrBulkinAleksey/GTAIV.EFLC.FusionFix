@@ -1103,6 +1103,9 @@ namespace
     {
         // Slots touched in this packet cannot be recycled until the next one.
         std::bitset<Connection::LookupCount> valid{};
+        // Several materials and tiers can request the same device image.
+        // Allocate only on frames with outstanding render-target reads.
+        std::vector<uintptr_t> pendingTargets;
         bool reuse = false;
         uint32_t regular = 20; // frame-paced streaming budget to prevent CreateCommittedResource hitches
         uint32_t close = 12;
@@ -1260,17 +1263,25 @@ namespace
         auto* rgba = dst + sizeof(Protocol::TextureRecord);
         bool decoded = false, deferred = false;
         // A device write can leave the original CPU backing unchanged.
-        if (updating && recycle->second.dirty && key.d3d)
-            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens, now, deferred);
-        else if (key.pixels)
+        const bool deviceOnly = updating && recycle->second.dirty && key.d3d;
+        if (!deviceOnly && key.pixels)
         {
             const bool dxt1 = format == FmtDxt1;
             const uint32_t pitch = dxt1 || format == FmtDxt3 || format == FmtDxt5
                 ? ((width + 3u) / 4u) * (dxt1 ? 8u : 16u) : uint32_t(width) * 4u;
             decoded = DecodeRawPixels(reinterpret_cast<const uint8_t*>(key.pixels), pitch, width, height, format, outW, outH, rgba, key.lens);
         }
-        if (!decoded && key.d3d && !(updating && recycle->second.dirty))
-            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens, now, deferred);
+        if (!decoded && key.d3d)
+        {
+            auto& pending = budget.pendingTargets;
+            if (std::ranges::find(pending,key.d3d) != pending.end()) deferred = true;
+            else
+            {
+                decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d),
+                    width,height,format,outW,outH,rgba,key.lens,now,deferred);
+                if (deferred) pending.push_back(key.d3d);
+            }
+        }
         if (deferred)
         {
             if (!updating)

@@ -10,7 +10,7 @@ namespace TargetReads
         D3DSURFACE_DESC desc{};
         uintptr_t source = 0;
         uint64_t issued = 0;
-        uint32_t token = 0, revision = 0, submitted = 0, consumed = 0;
+        uint32_t token = 0, revision = 0, polled = 0, consumed = 0;
         bool pending = false;
 
         void Reset()
@@ -54,8 +54,9 @@ namespace TargetReads
                 s.Reset();
                 if (match) return Result::Unsupported;
             }
-            if (s.pending && s.submitted != frame)
+            if (s.pending && s.polled != frame)
             {
+                s.polled = frame;
                 const HRESULT hr = s.complete->GetData(nullptr,0,0);
                 if (FAILED(hr))
                 {
@@ -114,7 +115,7 @@ namespace TargetReads
         if (!ok) { s.Reset(); return Result::Unsupported; }
         s.desc = desc;
         s.token = token;
-        s.submitted = frame;
+        s.polled = frame; // Never poll a query in the frame that issued it.
         s.issued = now;
         s.consumed = 0;
         s.pending = true;
