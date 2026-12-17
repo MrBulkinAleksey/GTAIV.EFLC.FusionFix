@@ -597,9 +597,8 @@ float4 SampleTextureRGBA(uint slot, float2 uv)
 
 // Four independent wrapping A8R8G8B8 mip chains after the opacity table.
 // The UV repeat matches s13 in the deferred world shaders.
-float4 SurfaceDetail(uint id, float2 uv, float distanceToEye)
+float4 DetailLevel(uint id, float2 uv, uint level)
 {
-    uint level = min(4u, (uint)floor(log2(max(1.0, distanceToEye * 0.6))));
     uint side = 256u >> level;
     uint start = 8192u*8u + (id-1u)*87296u + (65536u - side*side)*4u/3u;
     float2 coord = frac(uv * 4.0) * side - 0.5;
@@ -614,6 +613,23 @@ float4 SurfaceDetail(uint id, float2 uv, float distanceToEye)
         values[j] = float4((p>>16)&255u,(p>>8)&255u,p&255u,p>>24) / 255.0 - 0.5;
     }
     return lerp(lerp(values[0],values[1],w.x),lerp(values[2],values[3],w.x),w.y);
+}
+
+float4 SurfaceDetail(uint id, float2 uv, float distanceToEye, float4 gradients)
+{
+    if (!any(gradients != 0.0))
+        return DetailLevel(id,uv,min(4u,(uint)floor(log2(max(1.0,distanceToEye*0.6)))));
+    // Four repeats of a 256 texel tile. Filter along the projected major
+    // axis without discarding the transverse slope at grazing incidence.
+    float2 axis = gradients.xy;
+    float major = length(axis), minor = length(gradients.zw);
+    float lod = clamp(log2(max(1.0,1024.0*max(minor,0.5*major))),0.0,4.0);
+    uint level = uint(lod);
+    float2 delta = axis * (0.25*saturate((major-minor)*1024.0));
+    float4 a = DetailLevel(id,uv-delta,level) + DetailLevel(id,uv+delta,level);
+    if (level == 4u || lod == 0.0) return 0.5*a;
+    float4 b = DetailLevel(id,uv-delta,level+1u) + DetailLevel(id,uv+delta,level+1u);
+    return 0.5*lerp(a,b,frac(lod));
 }
 
 float3 SampleTexturePool(uint slot, float2 uv)
@@ -1578,11 +1594,13 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             footprint = max(coneWidth,info.t*PixelCone())*density/(worldScale*sqrt(incidence));
         }
         float4 gradients = 0.0;
-        [branch] if (!coarse && flakeFinish && (giMode & 64u) && info.t < 14.0)
+        bool detailSurface = profile >= 1u && profile <= 4u;
+        [branch] if (!coarse && (giMode & 64u) && ((flakeFinish && info.t < 14.0) ||
+            (detailSurface && info.t < 28.0) || (isVehicle && (stamp.w & 2u) && info.t < 16.0)))
         {
             float incidence = max(0.15,abs(dot(geometricNormal,ray.Direction)));
             float pixelSize = max(coneWidth,info.t*PixelCone())*rsqrt(incidence);
-            grain = FinishGrain(objectPosition,pixelSize);
+            if (flakeFinish) grain = FinishGrain(objectPosition,pixelSize);
             if (material.z && footprint > 0.0)
             {
                 uint2 axes = surfaceUvs.Load2(material.z*4u+primitiveId*8u);
@@ -1687,7 +1705,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {
-            detail = SurfaceDetail(profile, uv, info.t);
+            float2 detailUV = uv;
 #ifdef DXR_RASTER
             // The profile atlas stores relief contrast, not measured height.
             // Offset only the tiled detail layer so cutouts and decals stay registered.
@@ -1708,19 +1726,25 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
                         float2 slope = float2(dot(ray.Direction,detailT),dot(ray.Direction,detailB));
                         float cosine = abs(dot(n,ray.Direction));
                         float fade = smoothstep(0.1,0.35,cosine)*(1.0-smoothstep(4.0,10.0,info.t));
-                        float2 offset = slope*(0.003*detail.w*fade/max(cosine,0.35));
-                        detail = SurfaceDetail(profile,uv-offset,info.t);
+                        // Only the final displaced sample needs anisotropic filtering.
+                        uint level = min(4u,uint(log2(max(1.0,footprint*1024.0))));
+                        float height = DetailLevel(profile,uv,level).w;
+                        detailUV -= slope*(0.003*height*fade/max(cosine,0.35));
                     }
                 }
             }
 #endif
+            detail = SurfaceDetail(profile,detailUV,info.t,gradients);
             detail.z += specVariation;
             detail *= saturate((28.0-info.t)/16.0);
             float3 relief = float3(detail.xy,detail.x-detail.y);
 #ifdef DXR_RASTER
             if (any(detailT != 0.0)) relief = detailT*detail.x + detailB*detail.y;
 #endif
-            info.worldNormal = normalize(info.worldNormal + 0.24 * relief);
+            // The denoised camera resolves direct light on the base normal.
+            // Retain small-scale relief and cavity contrast at close range.
+            float nearDetail = (giMode & 64u) ? (1.0-smoothstep(3.0,14.0,info.t)) : 0.0;
+            info.worldNormal = normalize(info.worldNormal + (0.24 + 0.16*nearDetail)*relief);
         }
         float lod = coarse ? coarseLod : (footprint > 0.0 ? MaterialLod(diffuseSlot,footprint) :
             (info.t > 45.0 ? clamp(log2(info.t*0.022),0.0,1.5) : 0.0));
@@ -1903,7 +1927,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         // Both paths share the texture detail, so screen hits and the irradiance cache remain usable.
         info.customPbr = false;
-        info.albedo *= 1.0 + detail.w * 0.22;
+        float cavities = (giMode & 64u) ? saturate(-detail.w)*(1.0-smoothstep(3.0,14.0,info.t)) : 0.0;
+        info.albedo *= (1.0+detail.w*0.22)*(1.0-0.32*cavities);
         info.roughness = saturate(info.roughness + detail.z * 0.16);
         if (meta.w & 0x80000000u)
             info.albedo = profile == 1u ? float3(0.08,0.35,1) : profile == 2u ? float3(0.1,0.9,0.8) :
