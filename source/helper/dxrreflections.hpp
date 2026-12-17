@@ -243,6 +243,8 @@ namespace DxrReflections
     constexpr uint32_t RasterDirectHistory = 1u << 25;
     constexpr uint32_t RasterParticleBins = 1u << 26;
     constexpr uint32_t RasterResetSky = 1u << 27;
+    constexpr uint32_t RasterBackground = 1u << 28;
+    constexpr uint32_t RasterDecalLayer = 1u << 29;
 
     template <UINT FrameSlots>
     class Pass
@@ -1266,6 +1268,9 @@ namespace DxrReflections
                         cb.cacheEpoch = cloudEpoch;
                         raster.resets += !(cb.giMode & 4u);
                     }
+                    if (cameraRays && color && depth && !(options & Protocol::RasterExperiment::NoClouds))
+                        cb.giMode |= RasterBackground;
+                    if (cameraRays && diffuse && depth) cb.giMode |= RasterDecalLayer;
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }

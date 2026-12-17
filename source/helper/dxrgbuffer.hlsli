@@ -357,6 +357,24 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if (solid || water)
     {
         bool moving = hit.dynamic || hit.vehicleOwner != 0u;
+        [branch] if (!water && (giMode & RasterDecalLayer))
+        {
+            float4 mark = gbufferDiffuse[p];
+            if (mark.a > 0.0)
+            {
+                bool layerValid;
+                float3 receiver = RelativeWorldAt(int2(p),layerValid);
+                float separation = abs(length(receiver)-hit.t)*max(0.25,abs(dot(hit.worldNormal,ray.Direction)));
+                if (layerValid && separation <= clamp(0.002*hit.t,0.035,0.15))
+                {
+                    hit.albedo = hit.albedo*(1.0-mark.a)+mark.rgb;
+                    hit.roughness = lerp(hit.roughness,max(hit.roughness,0.55),mark.a);
+                    hit.metallic *= 1.0-mark.a;
+                    if (mark.a >= 0.5) hit.flakes = 0u;
+                    face = 0u;
+                }
+            }
+        }
         PackRasterMaterial(hit,water,moving,s);
         float4 old = mul(relativeWorldToPreviousClip,float4(ray.Direction*hit.t+hit.motion.xyz,1));
         // Dynamic surfaces use this word for the original vehicle owner.
@@ -696,7 +714,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     {
         float3 physSky = HillaireSkyScattering(dir, sunDirection);
         float targetScale = max(RadiancePeak(horizon), 0.55) * 3.2;
-        sky = lerp(sky, physSky * targetScale, 0.72 * daylight * (1.0 - storm * 0.55));
+        sky = lerp(sky, physSky * targetScale, 0.38 * daylight * (1.0 - storm * 0.55));
     }
     float luma = dot(sky,float3(0.2126,0.7152,0.0722));
     sky = lerp(sky,luma.xxx*(0.68+0.22*(1.0-up)),storm*0.55);
@@ -778,7 +796,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
             {
                 float stepDt = emptyStreak >= 2u ? fineDt * 2.0 : fineDt;
                 float3 p = EyePosition() + dir * t;
-                p.z -= a * t * t;
+                p.z += a * t * t; // Same curved height as CloudShellCross.
                 float soft;
                 float d = CloudDensityVol(p, baseH, thick, cover, stratus, waterTime, emptyStreak < 2u, soft);
                 if (d > 0.002)
@@ -876,6 +894,12 @@ void UpdateSkyCloudLut(uint3 tid : SV_DispatchThreadID)
     skyCloudLutUav[tid.xy] = float4(all(isfinite(col)) ? clamp(col, 0.0, 65504.0) : 0.0, 1.0);
 }
 
+bool HasCameraSky(uint2 p)
+{
+    if (!(giMode & RasterBackground)) return false;
+    return depthTex[p] >= 0.99999 && all(isfinite(sceneColor[p].rgb));
+}
+
 // Half-res temporally accumulated 48-step volumetric cloud pass (sky pixels only).
 [numthreads(8,8,1)]
 void RenderClouds(uint3 tid : SV_DispatchThreadID)
@@ -890,7 +914,7 @@ void RenderClouds(uint3 tid : SV_DispatchThreadID)
     {
         uint2 fp = min(baseP + uint2(dx, dy), renderSize - 1u);
         RasterSurface s = rasterSurfaces[fp.y * renderSize.x + fp.x];
-        if (asfloat(s.geometry.x) <= 0.0 && !(s.material.y & (1u << 31))) hasSky = true;
+        if (asfloat(s.geometry.x) <= 0.0 && !(s.material.y & (1u << 31)) && !HasCameraSky(fp)) hasSky = true;
     }
     if (!hasSky)
     {
@@ -950,6 +974,7 @@ float3 SampleCloudsHalfRes(uint2 p)
 
 float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
 {
+    if (HasCameraSky(pixel)) return clamp(sceneColor[pixel].rgb,0.0,65504.0);
     if (giMode & 2097152u)
         return SampleCloudsHalfRes(pixel);
     return EvaluateSkyAndClouds(dir, 0.5, 16u);
@@ -2598,7 +2623,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             }
         }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
-        if (flags & FlagFog)
+        // A supplied background already includes its own aerial perspective.
+        if ((flags & FlagFog) && (solid || water || farHorizonTex[p].a > 0.5 || !HasCameraSky(p)))
         {
             float4 air = FogAt(p,reach);
             // Only apply ground-level fog extinction near the horizon on sky pixels

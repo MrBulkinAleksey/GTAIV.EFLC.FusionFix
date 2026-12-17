@@ -248,7 +248,7 @@ namespace UpscalerProtocol
         volatile EvaluateStage Progress;
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
         uint32_t HasRtHudOverlay; // Evaluate: 2D HUD RGBA overlay was copied
-        uint32_t ReservedHud;
+        uint32_t CameraLayers; // Independent camera only. 1 = sky in Color, 2 = premultiplied decals in RtDiffuse.
     };
 #pragma pack(pop)
 

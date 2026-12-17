@@ -754,6 +754,34 @@ private:
             });
             FusionFix::onBeforePresent() += []() { ExtractHudOverlay(); };
         }
+        RenderSkip::pDecalTarget = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
+        {
+            auto& R = PostFxResources;
+            const auto frame = FrameHistory::Frame();
+            if (R.decalFrame == frame) return R.decalSurf;
+            IDirect3DSurface9* surface = nullptr;
+            if (FAILED(real->GetRenderTarget(0,&surface)) || !surface) return nullptr;
+            D3DSURFACE_DESC d{}, old{};
+            HRESULT hr = surface->GetDesc(&d);
+            surface->Release();
+            if (FAILED(hr) || d.MultiSampleType != D3DMULTISAMPLE_NONE) return nullptr;
+            if (!R.decalSurf || FAILED(R.decalSurf->GetDesc(&old)) || old.Width != d.Width || old.Height != d.Height)
+            {
+                SAFE_RELEASE(R.decalSurf);
+                SAFE_RELEASE(R.decalTex);
+                if (FAILED(real->CreateTexture(d.Width,d.Height,1,D3DUSAGE_RENDERTARGET,
+                    D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&R.decalTex,nullptr))) return nullptr;
+                if (FAILED(R.decalTex->GetSurfaceLevel(0,&R.decalSurf)))
+                {
+                    SAFE_RELEASE(R.decalTex);
+                    return nullptr;
+                }
+            }
+            if (FAILED(real->ColorFill(R.decalSurf,nullptr,0))) return nullptr;
+            RenderSkip::decalReplays = 0;
+            R.decalFrame = frame;
+            return R.decalSurf;
+        };
         RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
         {
             auto& R = PostFxResources;
@@ -834,6 +862,8 @@ private:
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = (reflections && R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
+                out.HasBackground = !RenderSkip::bSkipRage3D;
+                if (R.decalFrame == FrameHistory::Frame()) out.DecalLayer = R.decalTex;
                 out.HudOverlay = (R.bRayTracingHudOverlay && R.bHudOverlayValid && R.HudOverlayTex) ? R.HudOverlayTex : nullptr;
                 // High preserves the configured scene and sampling density. Scale the live
                 // inputs only, so changing presets never overwrites the user's ini tuning.
@@ -1547,9 +1577,12 @@ private:
             // and SSR's history all take it. The other way round the clouds drew into the skin passes' own target, and
             // without temporal anti-aliasing the whole picture shook.
             IDirect3DBaseTexture9* scene = prevTex[1];
-            if (!PostFxResources.SkipReflectionCaptures())
-            {
+            const bool skipCaptures = PostFxResources.SkipReflectionCaptures();
+            // The camera can reuse the host's sky from the existing HDR input.
+            if (!skipCaptures || !RenderSkip::bSkipRage3D)
                 RenderVolumetricClouds(pDevice, prevTex[1]);
+            if (!skipCaptures)
+            {
                 ProfilerMark(pDevice, kProfSkin, true);
                 if (auto skin = RenderSkinScattering(pDevice, prevTex[1]))
                     scene = skin;

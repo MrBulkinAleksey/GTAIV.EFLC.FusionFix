@@ -2472,7 +2472,8 @@ namespace
                     device.Transition(cmd, true, { T::RtGlassReflection });
                 if (glassColor)
                     device.Transition(cmd, true, { T::RtGlassSceneColor });
-                auto diffuse = !independent && rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse)
+                auto diffuse = (independent ? (shared.CameraLayers & 2u) != 0 :
+                    rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse))
                     ? device.Texture(T::RtDiffuse) : nullptr;
                 if (diffuse)
                     device.Transition(cmd, true, { T::RtDiffuse });
@@ -2503,6 +2504,12 @@ namespace
                 if (hudOverlay) device.Transition(cmd, true, { T::RtHudOverlay });
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,hudOverlay};
+                if (independent && (shared.CameraLayers & 3u))
+                {
+                    targets.layerDepth = device.Texture(T::Depth);
+                    if (shared.CameraLayers & 1u) targets.background = device.Texture(T::Color);
+                    targets.decalLayer = diffuse;
+                }
                 device.fog.ticksPerMs = device.compute.ticksPerMs;
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     independent ? nullptr : &screen,device.compute.queue ? &device.fog : nullptr);

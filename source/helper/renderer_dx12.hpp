@@ -24,6 +24,9 @@ namespace RenderScene::DX12
         // A camera can write directly to a caller-owned HDR UAV. Integrations
         // with a separate reflection UAV may request internal HDR storage.
         ID3D12Resource *hdr{}, *reflection{}, *glass{}, *hudOverlay{};
+        // Optional matching camera inputs in NON_PIXEL_SHADER_RESOURCE state.
+        // HDR background, standard device Z and premultiplied diffuse decals.
+        ID3D12Resource *background{}, *layerDepth{}, *decalLayer{};
     };
 
     struct Result
@@ -111,7 +114,18 @@ namespace RenderScene::DX12
                         d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT && d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                         d.DepthOrArraySize==1 && d.SampleDesc.Count==1 && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 };
-                if (!frame || !CameraView(frame->Fx.Debug) ||
+                auto layer = [&](ID3D12Resource* resource, DXGI_FORMAT format)
+                {
+                    if (!resource) return true;
+                    const auto d = resource->GetDesc();
+                    return d.Width>=targets.width && d.Height>=targets.height && d.Format==format &&
+                        d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize==1 && d.SampleDesc.Count==1 &&
+                        !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && resource!=output && resource!=targets.hdr;
+                };
+                if ((targets.layerDepth && (!layer(targets.layerDepth,DXGI_FORMAT_R32_FLOAT) ||
+                        !layer(targets.background,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                        !layer(targets.decalLayer,DXGI_FORMAT_B8G8R8A8_UNORM))) ||
+                    !frame || !CameraView(frame->Fx.Debug) ||
                     (!(frame->SceneEpoch & RasterEpoch) && !IndependentCameraRequested()) ||
                     !valid(output) || (targets.hdr && targets.hdr!=output && !valid(targets.hdr)))
                 {
@@ -129,8 +143,9 @@ namespace RenderScene::DX12
             const ScreenInputs empty{};
             const auto& s = screen ? *screen : empty;
             result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,
-                s.color,s.depth,s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
-                s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
+                cameraOnly && targets.layerDepth ? targets.background : s.color,cameraOnly ? targets.layerDepth : s.depth,
+                s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
+                cameraOnly && targets.layerDepth ? targets.decalLayer : s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
                 targets.width,targets.height,targets.hdr,result.color,log,independent);
             // Optional camera failures leave a live host's original colour intact.
             result.failed = pass.Failed() || (independent && !targets.reflection && pass.CameraFailed());

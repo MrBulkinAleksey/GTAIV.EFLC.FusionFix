@@ -4279,7 +4279,7 @@ namespace
     void ObserveSprites(IDirect3DDevice9* device, UINT first, UINT vertices, UINT triangles,
         const void* indices, D3DFORMAT format, const void* data, UINT stride)
     {
-        if (!reflectionsEnabled.load(std::memory_order_relaxed) || !data || stride < 28 || stride > 256 ||
+        if (RenderSkip::decalTarget || !reflectionsEnabled.load(std::memory_order_relaxed) || !data || stride < 28 || stride > 256 ||
             triangles < 2 || triangles > 65536 || (triangles&1) || spriteDraws.size() >= Protocol::MaxBillboards ||
             (indices && format != D3DFMT_INDEX16 && format != D3DFMT_INDEX32)) return;
         auto* real = RageDirect3DDevice9::RealDevice(device);
@@ -6310,9 +6310,24 @@ namespace
         if (!frame || (!signal && type != D3DPT_TRIANGLELIST))
             return;
         const auto* target = RenderSkip::CurrentTarget();
-        if (!signal && dxr && target && !damageOwners.empty() && std::strcmp(target,"_DEFERRED_GBUFFER_0_") == 0)
+        if (!signal && dxr && target && std::strcmp(target,"_DEFERRED_GBUFFER_0_") == 0)
         {
-            CaptureDamage(RageDirect3DDevice9::RealDevice(device),frame,primitives);
+            auto* real = RageDirect3DDevice9::RealDevice(device);
+            if (!real) return;
+            if (!damageOwners.empty()) CaptureDamage(real,frame,primitives);
+            if (!RenderSkip::pDecalTarget || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions)) return;
+            DWORD blend=0, src=0, dst=0;
+            if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend ||
+                FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
+                FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) || dst != D3DBLEND_INVSRCALPHA) return;
+            IDirect3DPixelShader9* shader = nullptr;
+            if (FAILED(real->GetPixelShader(&shader)) || !shader) return;
+            const uint32_t psId = DrawCapture::ShaderNumber(shader,true);
+            shader->Release();
+            // Deferred projectors use gta_projtex_steep PS4 and gta_projtex PS4.
+            // They draw clipped triangles, not particle quads.
+            if (psId == 494u || psId == 505u)
+                RenderSkip::decalTarget = RenderSkip::pDecalTarget(real);
             return;
         }
         if (!target) return;
@@ -7686,7 +7701,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
+        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -7822,11 +7837,11 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         std::format("siren quads {} transition meshes {} cinematic lights {} ",sirenCount,fades,cinematic) +
         std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.

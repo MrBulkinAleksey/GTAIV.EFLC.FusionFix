@@ -334,6 +334,9 @@ public:
     IDirect3DTexture9* WaterGuide = nullptr;
     IDirect3DTexture9* HudBeforeTex = nullptr;
     IDirect3DTexture9* HudAfterTex = nullptr;
+    IDirect3DTexture9* decalTex = nullptr;
+    IDirect3DSurface9* decalSurf = nullptr;
+    uint32_t decalFrame = 0;
     IDirect3DTexture9* HudOverlayTex = nullptr;
     IDirect3DPixelShader9* HudExtract_PS = nullptr;
     uint32_t HudOverlayW = 0, HudOverlayH = 0;
@@ -390,6 +393,9 @@ public:
         SAFE_RELEASE(WaterMaskTex[1]);
         SAFE_RELEASE(HudBeforeTex);
         SAFE_RELEASE(HudAfterTex);
+        SAFE_RELEASE(decalSurf);
+        SAFE_RELEASE(decalTex);
+        decalFrame = 0;
         SAFE_RELEASE(HudOverlayTex);
         HudOverlayW = HudOverlayH = 0;
         bHudBeforeCaptured = false;

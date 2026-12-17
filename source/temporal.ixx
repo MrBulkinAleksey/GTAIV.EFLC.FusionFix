@@ -2569,6 +2569,11 @@ public:
             if (Upscaler::SetRayTracingFrame)
             {
                 frame.RtIndependentCamera = Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius, frame.RtWater != nullptr);
+                frame.RtBackground = frame.RtIndependentCamera && rtTargets.HasBackground;
+                if (frame.RtIndependentCamera && rtTargets.DecalLayer &&
+                    SUCCEEDED(rtTargets.DecalLayer->GetLevelDesc(0,&diffuse)) &&
+                    diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
+                    frame.RtDecalLayer = rtTargets.DecalLayer;
                 PublishedRT = true;
             }
 

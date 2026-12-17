@@ -92,6 +92,10 @@ export namespace RenderSkip
     // A ticker spans a batch. A vehicle or signal lens is armed by the draw observer for one draw.
     IDirect3DSurface9* (*pReflectionHistory)(bool lens) = nullptr;
     IDirect3DSurface9* (*pVehicleGlassHistory)(IDirect3DDevice9*) = nullptr;
+    bool bSkipRage3D = false;
+    IDirect3DSurface9* (*pDecalTarget)(IDirect3DDevice9*) = nullptr;
+    thread_local IDirect3DSurface9* decalTarget = nullptr;
+    uint32_t decalReplays = 0;
     thread_local IDirect3DSurface9* glassHistory = nullptr;
     thread_local IDirect3DSurface9* lensHistory = nullptr;
     uint32_t glassReplays = 0, lensReplays = 0, signalReplays = 0, sirenReplays = 0;
@@ -116,7 +120,6 @@ namespace RenderSkip
 
     enum Kind : uint8_t { None, CascadeTarget, CascadeAtlas, WaterReflection, ReflectionMap, LampShadow, DeferredGbuffer, Kinds };
     constexpr const char* KindNames[Kinds] = { "other", "cascades", "cascade atlas", "water reflection", "reflection map", "lamp shadows", "deferred gbuffer" };
-    bool bSkipRage3D = false;
 
     // A pass drawn every other frame: the scene frame it was decided for, and where the camera was when it was drawn
     struct HalfRate
@@ -1048,11 +1051,59 @@ namespace RenderSkip
         return result;
     }
 
+    // Keep the original depth test, projection, parallax and vertex alpha.
+    // Isolate RT0 and accumulate premultiplied albedo and coverage. None of
+    // the other G-buffer attachments may receive this extra draw.
+    template<class Draw>
+    void ReplayDecal(IDirect3DDevice9* device, IDirect3DSurface9* layer, Draw draw)
+    {
+        constexpr D3DRENDERSTATETYPE states[] = {
+            D3DRS_COLORWRITEENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA,
+            D3DRS_DESTBLENDALPHA, D3DRS_BLENDOPALPHA, D3DRS_STENCILWRITEMASK, D3DRS_ZWRITEENABLE
+        };
+        constexpr DWORD values[] = { 15,TRUE,D3DBLEND_ONE,D3DBLEND_INVSRCALPHA,D3DBLENDOP_ADD,0,FALSE };
+        DWORD saved[std::size(states)]{};
+        for (size_t i=0; i<std::size(states); ++i)
+            if (FAILED(device->GetRenderState(states[i],&saved[i]))) return;
+        D3DVIEWPORT9 vp{};
+        RECT rect{};
+        IDirect3DSurface9* rt[4]{};
+        if (!RealSetViewport || !RealSetScissorRect || FAILED(device->GetViewport(&vp)) ||
+            FAILED(device->GetScissorRect(&rect)) || FAILED(device->GetRenderTarget(0,&rt[0])) || !rt[0]) return;
+        bool ready = true;
+        for (DWORD i=1; i<4; ++i)
+        {
+            HRESULT hr = device->GetRenderTarget(i,&rt[i]);
+            if (FAILED(hr) && hr != D3DERR_NOTFOUND) ready = false;
+            if (rt[i] && FAILED(device->SetRenderTarget(i,nullptr))) ready = false;
+        }
+        if (ready && SUCCEEDED(device->SetRenderTarget(0,layer)))
+        {
+            ready = SUCCEEDED(RealSetViewport(device,&vp)) && SUCCEEDED(RealSetScissorRect(device,&rect));
+            for (size_t i=0; ready && i<std::size(states); ++i)
+                ready = SUCCEEDED(device->SetRenderState(states[i],values[i]));
+            if (ready && SUCCEEDED(draw())) ++decalReplays;
+            for (size_t i=0; i<std::size(states); ++i) device->SetRenderState(states[i],saved[i]);
+            device->SetRenderTarget(0,rt[0]);
+            RealSetViewport(device,&vp);
+            RealSetScissorRect(device,&rect);
+        }
+        for (DWORD i=1; i<4; ++i) if (rt[i]) device->SetRenderTarget(i,rt[i]);
+        for (auto* surface : rt) if (surface) surface->Release();
+    }
+
     // The fog copy precedes glass, LED batches, vehicle lenses and signal discs. Replay
     // the original shaded draw with its depth test, without changing scene depth.
     template<class Draw>
     void ReplayReflectionDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, Draw draw)
     {
+        if (decalTarget)
+        {
+            auto* layer = decalTarget;
+            decalTarget = nullptr;
+            ReplayDecal(device,layer,draw);
+            return;
+        }
         const bool glass = glassHistory != nullptr;
         const bool lens = lensHistory != nullptr;
         const bool siren = CoronaRender::sirenRun;
@@ -1147,7 +1198,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,0,start,count*3,count);
-        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitive(device, type, start, count); });
+        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitive(device, type, start, count); });
         return FinishDraw(RealDrawPrimitive(device, type, start, count));
     }
 
@@ -1171,7 +1222,7 @@ namespace RenderSkip
             environmentLock = nLocks;
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,base,minIndex,vertices,count);
-        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
+        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
         return FinishDraw(RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count));
     }
 
@@ -1194,7 +1245,7 @@ namespace RenderSkip
             pSpriteObserver(device,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
         if (pSpriteObserver && (type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)
             pSpriteObserver(device,0,4,2,nullptr,D3DFMT_UNKNOWN,data,stride);
-        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
+        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
         return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
 
@@ -1212,7 +1263,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count==2)) && indices)
             pSpriteObserver(device,minIndex,vertices,count,indices,format,data,stride);
-        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
+        if (decalTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
         return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }
 
