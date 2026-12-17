@@ -1365,8 +1365,22 @@ namespace DxrReflections
                     tree.Build(cb);
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
                 }
+                // Two generations of hashed reflection history, independent
+                // of render resolution. One slot per visible path, on demand.
+                const bool layers = (rasterView && sceneView && frame->Fx.Debug >= 21u) ||
+                    (lighting && std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t m){ return m != 0; }));
+                if (layers && !layerHistory && !layerHistoryFailed)
+                {
+                    try { layerHistory = MakeBuffer(2u*262144u*24u); }
+                    catch (const std::exception& e)
+                    {
+                        layerHistoryFailed = true;
+                        log("DXR reflection layer history unavailable: %s",e.what());
+                    }
+                }
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
-                    surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u, spray ? 1u : 0u };
+                    surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
+                    (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1843,8 +1857,11 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nativeOutput);
+                            TransitionLighting(cmd,raster.motion.Get(),false);
+                            if (layerHistory) UavBarrier(cmd,layerHistory.Get());
                             cmd->SetPipelineState(raster.composite.Get());
                             cmd->Dispatch(gx,gy,1);
+                            TransitionLighting(cmd,raster.motion.Get(),true);
                         }
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
                         if ((cb.giMode & 2097152u) && raster.skyCloudLutSrv)
@@ -2041,6 +2058,7 @@ namespace DxrReflections
                     if (overlap) joinAsync();
                     // The direct queue joins async integration before this transition.
                     if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), true);
+                    if (layers && layerHistory) UavBarrier(cmd,layerHistory.Get());
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
                     if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), false);
@@ -2136,7 +2154,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 34;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 74;
+        static constexpr UINT UavCount = 75;
         DxrNrd::Denoiser<FrameSlots> nrd;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
@@ -2374,7 +2392,8 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
         ComPtr<ID3D12Resource> fogCells, oldFogCells;
-        bool fogCacheFailed = false;
+        bool fogCacheFailed = false, layerHistoryFailed = false;
+        ComPtr<ID3D12Resource> layerHistory;
         float lastFogSlices = 0.f;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog, psoBuildGrid;
         ComPtr<ID3D12Resource> lightGrid;
@@ -2863,6 +2882,8 @@ namespace DxrReflections
             nextProbes.Reset();
             probeReady = false;
             froxels.Reset();
+            layerHistory.Reset();
+            layerHistoryFailed = false;
             fogCells.Reset();
             oldFogCells.Reset();
             lastFogSlices = 0.f;
@@ -3107,6 +3128,7 @@ namespace DxrReflections
             for (UINT i=0;i<3;++i) bufferView(69+i,raster.dispatchArgs[i].Get());
             bufferView(72, raster.waterJobs.Get());
             bufferView(73, raster.waterArgs.Get());
+            bufferView(74, layerHistory.Get(), 24);
             bufferView(65, raster.continuations.Get(), 4);
             bufferView(66, raster.directHistory[0].Get(), 8);
             bufferView(67, raster.directHistory[1].Get(), 8);

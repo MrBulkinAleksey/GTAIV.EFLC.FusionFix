@@ -2987,7 +2987,10 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         float t;
         uint tag;
         float3 mirrorLight;
-        if (solid && !water && PlanarReflection(p,ray.Direction,reach,mirrorLight)) colour = mirrorLight;
+        LayerGuide imageGuide = (LayerGuide)0;
+        bool mirror = false;
+        if (solid && !water) mirror = PlanarReflection(p,ray.Direction,reach,mirrorLight,imageGuide);
+        if (mirror) colour = mirrorLight;
         float4 emission = ReflectionEmission(ray,reach,t,tag,EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
         paneWeight *= paneWeight;
@@ -3004,7 +3007,9 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         if (paneWeight > 0.002 && paneDist > 0.0)
         {
             RayDesc glassRay;
-            glassRay.Origin = ray.Origin + paneDist*ray.Direction + 0.012*n;
+            float3 panePos = ray.Origin + paneDist*ray.Direction;
+            float paneBias = OriginBias(panePos,paneDist);
+            glassRay.Origin = panePos + paneBias*n;
             glassRay.Direction = reflect(ray.Direction,n);
             // Low coverage scales radiance but nearby sheets can still
             // reflect bright geometry even at normal incidence.
@@ -3014,7 +3019,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             }
             else
             {
-                glassRay.TMin = 0.02;
+                glassRay.TMin = 0.5*paneBias;
                 glassRay.TMax = min(55.0,maxRayDistance);
                 HitInfo other;
                 bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other,true);
@@ -3031,7 +3036,32 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 float3 backgroundTint = PanePair(glassRay,glassReach,gt,gEmit.a,8u | StorefrontMask,sourceTint,surfaceLight);
                 radiance = radiance*gEmit.a*backgroundTint + surfaceLight;
                 if (gt >= 0.0) radiance += gEmit.rgb * sourceTint;
+                LayerGuide reflected;
+                if (found)
+                {
+                    radiance = ResolveSpecularLayer(p,0xb6e035u,other,
+                        glassRay.Origin+other.paneOffset+other.t*glassRay.Direction,panePos,n,panePos,n,
+                        !gtag && gt < 0.0 && !any(other.paneOffset != 0.0),radiance,reflected);
+                    if (paneWeight > 0.5 && reflected.depth > 0.0) imageGuide = reflected;
+                }
                 colour += paneWeight * radiance;
+            }
+        }
+        // Replace the primary guides only on reflection-dominated pixels.
+        // Transmission keeps its own denoised background and depth tests.
+        if (imageGuide.depth > 0.0 && t < 0.0)
+        {
+            rasterMotion[p] = imageGuide.velocity;
+            // Keep the physical depth through visibility and composition.
+            // Export virtual depth for a fully reflective inset only.
+            if (mirror && paneDist <= 0.0 && (giMode & 64u))
+                rasterDepth[p] = saturate(farClip*(imageGuide.depth-nearClip) /
+                    max(1e-6,imageGuide.depth*(farClip-nearClip)));
+            if (giMode & 262144u)
+            {
+                rasterDiffuseAlbedo[p] = float4(imageGuide.diffuse,1.0);
+                rasterSpecularAlbedo[p] = float4(imageGuide.specular,1.0);
+                rasterNormalRoughness[p] = float4(imageGuide.normal,imageGuide.roughness);
             }
         }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);

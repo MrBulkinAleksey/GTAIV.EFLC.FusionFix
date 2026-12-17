@@ -5254,10 +5254,13 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
                     0.002, false, confidence, 1.0, true);
 }
 
+#include "dxrlayers.hlsli"
+
 // Exact polygon coverage in a short segment around the visible receiver.
 // The inset is excluded from all world masks, including its own bounce.
-bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 radiance)
+bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 radiance, out LayerGuide guide)
 {
+    guide = (LayerGuide)0;
     radiance = 0.0;
     uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
     if (!(reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u)))) return false;
@@ -5275,6 +5278,19 @@ bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 rad
     if (dot(normal,direction) >= 0.0) return false;
     RayDesc ray;
     float3 contact = probe.Origin + direction*q.CommittedRayT();
+    uint address = q.CommittedInstanceID()*MetaStride;
+    uint2 stamp = instanceMeta.Load2(address+80u);
+    uint owner = instanceMeta.Load(address+160u);
+    bool tracked = stamp.x == frame && (stamp.y & 1u);
+    float3 oldCentre = contact, oldNormal = normal;
+    if (tracked)
+    {
+        float4 a = asfloat(instanceMeta.Load4(address+32u));
+        float4 b = asfloat(instanceMeta.Load4(address+48u));
+        float4 c = asfloat(instanceMeta.Load4(address+64u));
+        oldCentre = float3(a.w,b.w,c.w);
+        oldNormal = normalize(float3(a.z,b.z,c.z));
+    }
     float bias = OriginBias(contact,reach);
     ray.Origin = contact + normal*bias;
     ray.Direction = reflect(direction,normal);
@@ -5291,6 +5307,9 @@ bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 rad
     uint mask = 8u | StorefrontMask;
     float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask);
     radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
+    if (found && all(isfinite(oldNormal)))
+        radiance = ResolveSpecularLayer(pixel,Hash(owner^0xa3f12u),hit,ray.Origin+hit.t*ray.Direction,
+            contact,normal,oldCentre,oldNormal,tracked && !tag && source < 0.0,radiance,guide);
     return all(isfinite(radiance));
 }
 
@@ -8882,7 +8901,7 @@ float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, flo
 // The same ray distance test clips drops against water, hulls and the shoreline.
 float4 WaterSpray(uint2 pixel, float3 relative, bool valid)
 {
-    if (!passOptions.w) return 0.0;
+    if (!(passOptions.w & 1u)) return 0.0;
     uint2 tile = pixel*16u/renderSize;
     uint mask = sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
     if (!mask) return 0.0;
@@ -9023,7 +9042,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float4 spray = WaterSpray(id.xy,relativePos,valid);
     const float depth = dot(worldToClip[3].xyz, relativePos);
     float3 mirrorLight;
-    if (valid && depth > 0.01 && PlanarReflection(id.xy,relativePos/max(0.01,length(relativePos)),length(relativePos),mirrorLight))
+    LayerGuide mirrorGuide;
+    if (valid && depth > 0.01 && PlanarReflection(id.xy,relativePos/max(0.01,length(relativePos)),length(relativePos),mirrorLight,mirrorGuide))
     {
         RayDesc camera;
         camera.Origin = EyePosition();
