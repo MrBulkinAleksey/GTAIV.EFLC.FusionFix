@@ -236,6 +236,7 @@ static const uint LightFlagEmergency = 16u;
 static const uint LightFlagFixedSource = 512u;
 static const uint LightFlagOccludeFill = 1024u;
 static const uint LightFlagWrappedFill = 2048u;
+static const uint LightFlagAsymmetricBeam = 4096u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
@@ -2598,8 +2599,8 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
         const float cosAngle = dot(-dir, light.direction);
         if (cosAngle <= light.outerCos) return 0.0;
         spot = saturate((cosAngle - light.outerCos) / max(light.innerCos - light.outerCos, 1e-4));
-        // Automotive asymmetric ECE/DOT headlamp beam gobo for vehicle spotlights.
-        if ((light.flags & LightFlagVehicle) && !(light.flags & LightFlagFill) && abs(light.direction.z) < 0.7)
+        // A projected cutoff needs a well-defined horizontal axis.
+        if ((light.flags & LightFlagAsymmetricBeam) && abs(light.direction.z) < 0.7)
         {
             float3 right = normalize(cross(light.direction, float3(0, 0, 1)));
             float3 up = cross(right, light.direction);
@@ -3858,6 +3859,24 @@ LightIterator BeginFogLights(float3 p, out uint fogSlice)
     return it;
 }
 
+float3 FogAperturePower(LocalLight lamp, float3 delta)
+{
+    float d2 = dot(delta,delta);
+    float distanceSq = d2 * lamp.inverseRadius * lamp.inverseRadius;
+    float range = 1.0 - distanceSq;
+    if (d2 < 0.01 || range <= 0.0) return 0.0;
+    float3 l = delta * rsqrt(d2);
+    float power = DirectAttenuation(lamp,l,l,RangeAttenuation(lamp,range));
+    if (lamp.flags >> 22u)
+    {
+        float radius = float((lamp.flags >> 13u) & 511u) / 256.0;
+        float gain = float(lamp.flags >> 22u) / 32.0;
+        float weight = saturate(1.0 - distanceSq / max(radius*radius,1e-6));
+        power *= 1.0 + gain * weight * weight;
+    }
+    return lamp.color * power;
+}
+
 float3 FogLamp(float3 p, inout uint hint, bool volume)
 {
     if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
@@ -3871,12 +3890,7 @@ float3 FogLamp(float3 p, inout uint hint, bool volume)
     {
         const LocalLight light = lights[i];
         if (light.flags & LightFlagFill) continue;
-        const float3 delta = light.position - p;
-        const float d2 = dot(delta,delta);
-        const float falloff = 1.0 - d2 * light.inverseRadius * light.inverseRadius;
-        if (falloff <= 0.0 || d2 < 0.01) continue;
-        const float3 L = delta * rsqrt(d2);
-        const float3 c = light.color * DirectAttenuation(light,L,L,RangeAttenuation(light, falloff));
+        const float3 c = FogAperturePower(light,light.position-p);
         if (RadiancePeak(c) > strongest)
         {
             strongest = RadiancePeak(c);
@@ -4030,15 +4044,6 @@ bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
         incident += value * weights[j];
     }
     return true;
-}
-
-float3 FogAperturePower(LocalLight lamp, float3 delta)
-{
-    float d2 = dot(delta,delta);
-    float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
-    if (d2 < 0.01 || range <= 0.0) return 0.0;
-    float3 l = delta * rsqrt(d2);
-    return lamp.color * DirectAttenuation(lamp,l,l,RangeAttenuation(lamp,range));
 }
 
 bool SplitHeadlights(LocalLight lamp)

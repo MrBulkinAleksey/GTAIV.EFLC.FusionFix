@@ -52,11 +52,13 @@ namespace RayTracingSceneProtocol
         }
     }
 
-    inline void SetFillProperties(Light& light)
+    inline void SetLightProperties(Light& light)
     {
-        constexpr auto vehicleFill = LightFlags::Vehicle | LightFlags::Fill;
-        if ((light.Flags & vehicleFill) == vehicleFill)
+        if (!(light.Flags & LightFlags::Vehicle)) return;
+        if (light.Flags & LightFlags::Fill)
             light.Flags |= LightFlags::WrappedFill | LightFlags::OccludeFill;
+        else if (light.Flags & LightFlags::Spot)
+            light.Flags |= LightFlags::AsymmetricBeam;
     }
 
     inline void SetTintProperties(Instance& instance)

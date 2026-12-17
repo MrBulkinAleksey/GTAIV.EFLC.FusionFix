@@ -10,7 +10,7 @@ namespace GtaIV
         namespace Adapter = RayTracingSceneProtocol;
         // Through protocol 45 this word held two bits per traffic group.
         Adapter::SetMaterialInputs(p.Frame,p.Frame.EmissionBandCount);
-        for (uint32_t i=0; i<p.Frame.LightCount; ++i) Adapter::SetFillProperties(p.Frame.Lights[i]);
+        for (uint32_t i=0; i<p.Frame.LightCount; ++i) Adapter::SetLightProperties(p.Frame.Lights[i]);
         for (uint32_t i=0; i<updatedInstances; ++i) Adapter::SetTintProperties(p.Instances[i]);
     }
 

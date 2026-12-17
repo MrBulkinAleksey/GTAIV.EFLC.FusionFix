@@ -48,7 +48,9 @@ namespace DxrReflections
         {
             namespace F = RenderScene::LightFlags;
             if ((a.Flags & F::Cinematic) && a.Pad[0] != b.Pad[0]) return false;
-            if (a.Flags != b.Flags || a.InverseRadius != b.InverseRadius ||
+            // Fog weights are re-evaluated at the current sample. A shaft
+            // fading with distance does not change the identity of the lamp.
+            if (((a.Flags ^ b.Flags) & ~F::VolumeMask) || a.InverseRadius != b.InverseRadius ||
                 a.OuterCos != b.OuterCos || a.InnerCos != b.InnerCos || a.HalfSpacing != b.HalfSpacing)
                 return false;
             if (a.Flags & F::Spot)

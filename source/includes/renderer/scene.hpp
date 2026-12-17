@@ -286,6 +286,20 @@ namespace RenderScene
 
     namespace LightFlags
     {
+        constexpr uint32_t AsymmetricBeam = 1u << 12; // horizontal spot with a raised right-hand cutoff
+        // Optional additive scattering inside the light's existing influence.
+        // Bits 13..21 encode radius / light radius in units of 1/256.
+        // Bits 22..31 encode peak scattering gain in units of 1/32.
+        constexpr uint32_t VolumeMask = 0xffffe000u;
+        constexpr uint32_t Volume(float radiusFraction, float gain)
+        {
+            if (!(radiusFraction > 0.f && gain > 0.f)) return 0u;
+            const auto radius = radiusFraction >= 511.f/256.f ? 511u : uint32_t(radiusFraction*256.f+0.5f);
+            const auto peak = gain >= 1023.f/32.f ? 1023u : uint32_t(gain*32.f+0.5f);
+            return radius && peak ? (radius<<13u) | (peak<<22u) : 0u;
+        }
+        constexpr float VolumeGain(uint32_t flags) { return float(flags >> 22u) / 32.f; }
+
         constexpr uint32_t Spot = 1u << 0;
         constexpr uint32_t Fill = 1u << 1;
         constexpr uint32_t Vehicle = 1u << 2;

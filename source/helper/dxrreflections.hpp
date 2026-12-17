@@ -179,12 +179,13 @@ namespace DxrReflections
             for (unsigned j = first; j < end; ++j)
             {
                 const auto& l = cb.lights[ids[j]];
+                const float fogBound = 1.f + Protocol::LightFlags::VolumeGain(l.Flags);
                 for (unsigned k = 0; k < 3; ++k)
                 {
                     if (first == j) box.lo[k] = box.hi[k] = l.Position[k];
                     box.lo[k] = (std::min)(box.lo[k], l.Position[k]);
                     box.hi[k] = (std::max)(box.hi[k], l.Position[k]);
-                    box.power = (std::max)(box.power, l.Color[k]);
+                    box.power = (std::max)(box.power, l.Color[k]*fogBound);
                 }
                 box.inverseRadius = (std::min)(box.inverseRadius, std::abs(l.InverseRadius));
             }
@@ -1121,7 +1122,7 @@ namespace DxrReflections
                     const float radius = r + ((l.Flags & Protocol::LightFlags::Spot) ? std::max(0.f,l.HalfSpacing) : 0.f);
                     const int x0 = (std::max)(0, cell(l, 0, -radius)), x1 = (std::min)(15, cell(l, 0, radius));
                     const int y0 = (std::max)(0, cell(l, 1, -radius)), y1 = (std::min)(15, cell(l, 1, radius));
-                    uint32_t lightKey = quantize(l.InverseRadius) ^ l.Flags ^ (quantize(l.HalfSpacing)*0x9e3779b9u) ^
+                    uint32_t lightKey = quantize(l.InverseRadius) ^ (l.Flags & ~Protocol::LightFlags::VolumeMask) ^ (quantize(l.HalfSpacing)*0x9e3779b9u) ^
                         (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
                     if (hashLighting || traceWater)
                         for (int j = 0; j < 3; ++j)
@@ -1395,7 +1396,7 @@ namespace DxrReflections
                                         std::bit_cast<uint32_t>(l.Color[0]),
                                         std::bit_cast<uint32_t>(l.Color[1]),
                                         std::bit_cast<uint32_t>(l.Color[2]),
-                                        l.Flags,
+                                        l.Flags & ~Protocol::LightFlags::VolumeMask,
                                         std::bit_cast<uint32_t>(l.HalfSpacing),
                                         std::bit_cast<uint32_t>(l.OuterCos)
                                     };
@@ -2259,7 +2260,8 @@ namespace DxrReflections
             // reservoirs. Compare the rendered light, excluding reservoir IDs.
             for (uint32_t i = 0; i < count; ++i)
             {
-                const auto& lamp = cb.lights[cb.lampIndices[i]];
+                auto lamp = cb.lights[cb.lampIndices[i]];
+                lamp.Flags &= ~Protocol::LightFlags::VolumeMask;
                 if (lamp.Flags & (Protocol::LightFlags::Emergency | Protocol::LightFlags::Vehicle)) continue;
                 for (uint32_t j = 0; j < previousLampCount; ++j)
                     if (std::memcmp(&lamp, &previousLamps[j], offsetof(Protocol::Light, Pad)) == 0)
@@ -2269,7 +2271,10 @@ namespace DxrReflections
                     }
             }
             for (uint32_t i = 0; i < count; ++i)
+            {
                 previousLamps[i] = cb.lights[cb.lampIndices[i]];
+                previousLamps[i].Flags &= ~Protocol::LightFlags::VolumeMask;
+            }
             previousLampCount = count;
 
             // Include transitions back to the original material when a draw

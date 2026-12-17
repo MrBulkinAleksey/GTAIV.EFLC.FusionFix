@@ -3932,6 +3932,9 @@ namespace
         }
         if (light->mFlags & rage::LF_FILLER)
             entry.Flags |= Protocol::LightFlags::Fill;
+        else if ((light->mFlags & rage::LF_SHAFT) && std::isfinite(light->mVolumeScale) &&
+            std::isfinite(light->mVolumeIntensity))
+            entry.Flags |= Protocol::LightFlags::Volume(light->mVolumeScale,light->mVolumeIntensity);
         // Fire and explosion lights also carry LF_TRAFFIC, together with LF_MAP.
         if ((light->mFlags & (rage::LF_TRAFFIC | rage::LF_MAP | rage::LF_VEHICLE)) == rage::LF_TRAFFIC)
             entry.Flags |= Protocol::LightFlags::FixedSource;
@@ -4817,7 +4820,7 @@ namespace
                     a.Direction[0]*b.Direction[0] + a.Direction[1]*b.Direction[1] + a.Direction[2]*b.Direction[2] > 0.f;
             }
             return a.Position[0] == b.Position[0] && a.Position[1] == b.Position[1] && a.Position[2] == b.Position[2] &&
-                a.InverseRadius == b.InverseRadius && ((a.Flags ^ b.Flags) & ~(Protocol::LightFlags::Window | Protocol::LightFlags::DxrContact)) == 0 &&
+                a.InverseRadius == b.InverseRadius && ((a.Flags ^ b.Flags) & ~(F::Window | F::DxrContact | F::VolumeMask)) == 0 &&
                 (!(a.Flags & Protocol::LightFlags::Spot) ||
                     (a.Direction[0] == b.Direction[0] && a.Direction[1] == b.Direction[1] && a.Direction[2] == b.Direction[2]));
         };
@@ -4872,7 +4875,7 @@ namespace
                 }
         }
         ApplyLightRules(out,lights);
-        for (auto& light : lights) Protocol::SetFillProperties(light);
+        for (auto& light : lights) Protocol::SetLightProperties(light);
         out.LightCount = uint32_t((std::min)(lights.size(), size_t(Protocol::MaxLights)));
         static uint64_t nextLightLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLightLog)
