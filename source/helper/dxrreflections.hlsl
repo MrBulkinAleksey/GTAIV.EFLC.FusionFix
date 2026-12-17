@@ -794,34 +794,36 @@ bool EmptySegment(RayDesc ray, uint kind)
 
 float3 BetweenEmitters(RayDesc ray, float nearT, float farT, uint mask);
 
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out uint animatedHit,
-    bool lighting, uint vehicleOwner = 0u, bool guided = false, bool mainReflection = false,
-    uint paneMask = 0u, float4 aperture = 0.0)
+struct EmissionHits
+{
+    float depths[4];
+    float4 layers[4]; // premultiplied colour, remaining transmission
+    uint count;
+};
+
+EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedHit,
+    bool lighting, uint vehicleOwner, bool mainReflection)
 {
     animatedHit = 0u;
-    firstDistance = aperture.w > 0.0 ? aperture.w : -1.0;
-    float4 uncovered = float4(aperture.rgb,aperture.w > 0.0 ? 0.0 : 1.0);
-    if ((flags & FlagHasEmissive) == 0u) return uncovered;
+    EmissionHits hits = (EmissionHits)0;
+    if ((flags & FlagHasEmissive) == 0u) return hits;
     // A recessed emitter must belong to the same rigid assembly as the hit.
     ray.TMax = min(ray.TMax, solidDistance + (vehicleOwner ? 0.16 : 0.03));
-    if (ray.TMax <= ray.TMin) return uncovered;
-    if (EmptySegment(ray,1u)) return uncovered;
+    if (ray.TMax <= ray.TMin) return hits;
+    if (EmptySegment(ray,1u)) return hits;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountEvent(8);
     query.TraceRayInline(emitterScene, RAY_FLAG_NONE, EmissiveMask, ray);
     // Ray-query candidates arrive in traversal order. Keep the four closest layers and composite them front to back
     // so an opaque sign in front of another sign does not double their brightness.
-    float depths[4];
-    float4 layers[4]; // premultiplied colour, remaining transmission
-    uint count = 0u;
     while (query.Proceed())
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
         const float t = query.CandidateTriangleRayT();
-        if (count == 4u)
+        if (hits.count == 4u)
         {
-            if (t >= depths[3]) continue;
+            if (t >= hits.depths[3]) continue;
         }
         const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
         const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
@@ -920,16 +922,16 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
         if (inspect) InterlockedOr(workList[report + 3u], channelMask);
-        uint insert = min(count, 3u);
+        uint insert = min(hits.count, 3u);
         [loop]
         while (insert > 0u)
         {
-            if (t >= depths[insert - 1u]) break;
-            depths[insert] = depths[insert - 1u];
-            layers[insert] = layers[insert - 1u];
+            if (t >= hits.depths[insert - 1u]) break;
+            hits.depths[insert] = hits.depths[insert - 1u];
+            hits.layers[insert] = hits.layers[insert - 1u];
             --insert;
         }
-        depths[insert] = t;
+        hits.depths[insert] = t;
         if (lighting)
         {
             // The projected solid angle already supplies distance falloff. Keep the
@@ -941,48 +943,39 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         }
         // Preserve occlusion and layer order when isolating native lenses.
         if (!lighting && debugView == 7u && !controlledEmitter) emitted = 0.0;
-        layers[insert] = float4(emitted, additive ? 1.0 : 1.0 - saturate(alpha));
-        count = min(count + 1u, 4u);
+        hits.layers[insert] = float4(emitted, additive ? 1.0 : 1.0 - saturate(alpha));
+        hits.count = min(hits.count + 1u, 4u);
     }
-    // A guided ray has no use for a world hit unless it found emission.
-    // The four nearest layers are sorted, so a blocker can only remove a
-    // suffix. Keep the same housing tolerance as the distance-first path.
-    if (count == 0u) return uncovered;
+    return hits;
+}
+
+// Direct lighting uses mesh sources alone. Guided rays need one blocker
+// test for the sorted stack and no sprite or aperture state.
+float4 TraceLightingEmission(RayDesc ray, float solidDistance, out float firstDistance, bool guided)
+{
+    uint unused;
+    EmissionHits hits = GatherEmission(ray,solidDistance,unused,true,0u,false);
+    firstDistance = -1.0;
+    if (hits.count == 0u) return float4(0,0,0,1);
     float visibleEnd = ray.TMax;
     if (guided)
     {
-        ray.TMax = depths[count - 1u];
+        ray.TMax = hits.depths[hits.count-1u];
         float blocker;
         CountEvent(32);
-        if (TraceDistance(ray, blocker)) visibleEnd = blocker + 0.03;
-        if (depths[0] > visibleEnd) return uncovered;
+        if (TraceDistance(ray,blocker)) visibleEnd = blocker + 0.03;
+        if (hits.depths[0] > visibleEnd) return float4(0,0,0,1);
     }
-    firstDistance = depths[0];
-    float3 sum = layers[0].rgb;
-    float transmission = layers[0].a;
-    // Keep the aperture behind the mesh stack. Coplanar additive overlays
-    // share the same tint. Stop before any layer hidden by opaque coverage.
-    float3 tint = 1.0;
-    float lastT = firstDistance;
-    uint end = count + uint(aperture.w > 0.0);
-    [loop]
-    for (uint i = 1u; i < end && transmission > 0.0; ++i)
+    firstDistance = hits.depths[0];
+    float4 result = hits.layers[0];
+    [unroll]
+    for (uint i=1u; i<4u; ++i)
     {
-        float4 layer = float4(aperture.rgb,0.0);
-        float t = aperture.w;
-        if (i < count)
-        {
-            layer = layers[i];
-            t = depths[i];
-            if (guided && t > visibleEnd) break;
-        }
-        if (paneMask && t > lastT)
-            tint *= BetweenEmitters(ray,lastT,t,paneMask);
-        sum += transmission * tint * layer.rgb;
-        transmission *= layer.a;
-        lastT = t;
+        if (i >= hits.count || result.a == 0.0 || hits.depths[i] > visibleEnd) break;
+        result.rgb += result.a * hits.layers[i].rgb;
+        result.a *= hits.layers[i].a;
     }
-    return float4(sum, transmission);
+    return result;
 }
 
 // A deferred light illuminates surfaces but has no triangles of its own.
@@ -1054,130 +1047,218 @@ float4 TraceAperture(RayDesc ray, float solidDistance, out uint dynamicEmission)
     return nearest < solidDistance ? float4(glow,nearest) : 0.0;
 }
 
-// Only extend a miss beyond the resident geometry. The proxy describes
-// radiance, never another contribution to the direct-light reservoir.
-void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inout float depth,
-    inout float4 blended, inout float transmission, float2 extents)
+// Keep the nearest two sprite hits exact. The remaining hits share a
+// weighted layer so dense effects never require a pane query per particle.
+static const float NoSprite = 1e30;
+
+struct SpriteHit
+{
+    float t;
+    float4 layer; // premultiplied RGB, remaining transmission
+};
+
+struct SpriteStack
+{
+    SpriteHit first, second;
+    float tailDepth;
+    float3 additive;
+    float4 blended;
+    float transmission;
+    uint tag;
+};
+
+void KeepNearerSprite(inout SpriteHit slot, inout SpriteHit sampleHit)
+{
+    // Give coincident additive glows priority over alpha coverage. Break
+    // colour ties consistently when the producer changes submission order.
+    bool earlier = sampleHit.t < slot.t;
+    if (sampleHit.t == slot.t)
+    {
+        float4 a = sampleHit.layer, b = slot.layer;
+        earlier = a.w != b.w ? a.w > b.w : a.x != b.x ? a.x > b.x :
+            a.y != b.y ? a.y > b.y : a.z > b.z;
+    }
+    if (earlier)
+    {
+        SpriteHit oldHit = slot;
+        slot = sampleHit;
+        sampleHit = oldHit;
+    }
+}
+
+void InsertSprite(inout SpriteStack stack, float t, float3 rgb, float opacity, bool flash)
+{
+    if (opacity <= 0.0 && !any(rgb > 0.0)) return;
+    stack.tag = flash ? SirenTag : max(stack.tag,1u);
+    SpriteHit hit;
+    hit.t = t;
+    hit.layer = float4(rgb,1.0-opacity);
+    KeepNearerSprite(stack.first,hit);
+    if (hit.t == NoSprite) return;
+    KeepNearerSprite(stack.second,hit);
+    if (hit.t == NoSprite) return;
+    stack.tailDepth = min(stack.tailDepth,hit.t);
+    if (hit.layer.a == 1.0) stack.additive += hit.layer.rgb;
+    else
+    {
+        stack.blended += float4(hit.layer.rgb,1.0-hit.layer.a);
+        stack.transmission *= hit.layer.a;
+    }
+}
+
+void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 shape, inout SpriteStack stack)
 {
     float3 offset = s.position - ray.Origin;
-    float t = dot(offset,ray.Direction);
-    if (t <= ray.TMin || t >= limit) return;
-    float3 delta = offset - ray.Direction*t;
-    float falloff = saturate(1.0 - dot(delta,delta) / max(0.001,s.radius*s.radius));
+    float centre = dot(offset,ray.Direction);
+    bool flash = shape.z > 0.0;
+    float t = centre - max(0.0,shape.z);
+    bool planeHit = !flash && all(shape.xy > 0.001);
+    if (!planeHit && (t <= ray.TMin || t >= min(limit,blocker))) return;
+    float3 delta = offset - ray.Direction*centre;
+    float falloff = saturate(1.0 - dot(delta,delta) / max(flash ? 1e-6 : 0.001,s.radius*s.radius));
     if (falloff <= 0.0) return;
-    if (all(extents > 0.001))
+    if (planeHit)
     {
+        // A tilted billboard can straddle the blocker. Use its plane hit.
         float3 front=EyePosition()-s.position;
         if (dot(front,front)<0.001) return;
         front=normalize(front);
         float denom=dot(front,ray.Direction);
         if (abs(denom)<0.001) return;
         t=dot(front,offset)/denom;
-        if (t<=ray.TMin || t>=limit) return;
         float3 right=normalize(cross(abs(front.z)<0.99 ? float3(0,0,1) : float3(0,1,0),front));
         float3 v=ray.Direction*t-offset;
-        float2 coord=float2(dot(v,right),dot(v,cross(front,right)))/extents;
-        if (any(abs(coord)>1.0)) return;
+        float2 coord=float2(dot(v,right),dot(v,cross(front,right)))/shape.xy;
         falloff=saturate(1.0-dot(coord,coord));
     }
-    // Negative opacity marks alpha-blended game sprites. Accumulate their
-    // weighted colour and transmittance independently of submission order.
+    if (t <= ray.TMin || t >= min(limit,blocker) || falloff <= 0.0) return;
     float alpha = falloff*falloff*abs(s.opacity);
-    if (s.opacity < 0.0)
+    float3 color = flash ? s.color : min(s.color,6.0);
+    bool blended = s.opacity < 0.0;
+    if (blended)
     {
-        alpha *= saturate((limit-t)/max(0.01,s.radius));
-        float3 litColor = s.color;
+        alpha = saturate(alpha*saturate((limit-t)/max(0.01,s.radius)));
+        color = s.color;
         if (parity >= 21u)
         {
             float phase = 0.65 + 0.35 * saturate(dot(ray.Direction, sunDirection));
             float3 env = ambientColor * ambientScale + sunColor * sunIntensity * (0.45 * phase);
-            litColor *= clamp(env, 0.15, 3.0);
+            color *= clamp(env, 0.15, 3.0);
         }
-        blended += float4(litColor,1.0)*alpha;
-        transmission *= 1.0-alpha;
     }
-    else glow += min(s.color, 6.0) * alpha;
-    depth = min(depth,t);
+    InsertSprite(stack,t,color*alpha,blended ? alpha : 0.0,flash);
 }
 
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint vehicleOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false)
+SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker)
 {
-    dynamicEmission = 0u;
-    float4 aperture = 0.0;
-    if (!skipLampSpheres) aperture = TraceAperture(ray,solidDistance,dynamicEmission);
-    bool lamp = aperture.w > 0.0;
-    uint animated;
-    float4 result = TraceEmissive(ray,lamp ? aperture.w : solidDistance,firstDistance,animated,false,
-        lamp ? 0u : vehicleOwner,false,mainReflection,debugView == 7u ? 0u : paneMask,
-        debugView == 7u ? 0.0 : aperture);
-    if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission,animated);
-    if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return result;
-    // FillSprites puts the native siren quads first. An opaque lamp or
-    // sign behind a pulled-forward quad must not mask that quad.
-    uint j = 0u;
-    float3 frontGlow = 0.0;
-    float3 glow = 0;
-    float nearest = 1e6;
-    float4 blended = 0;
-    float transmission = 1.0;
-    bool siren = false;
-    [loop] for (; j < particleCount; ++j)
-    {
-        const float toward = particleShape[j].z;
-        if (toward <= 0.0) break;
-        // Apply the native view offset along the reflected ray.
-        const SceneSprite s = particles[j];
-        const float3 toLight = s.position - ray.Origin;
-        const float centre = dot(toLight, ray.Direction);
-        const float t = centre - toward;
-        if (t <= ray.TMin || t >= solidDistance) continue;
-        const float3 delta = toLight - ray.Direction * centre;
-        const float falloff = 1.0 - dot(delta, delta) / max(1e-6, s.radius * s.radius);
-        if (falloff <= 0.0) continue;
-        const float3 flash = s.color * (falloff * falloff);
-        if (firstDistance < 0.0 || t < firstDistance) frontGlow += flash;
-        else if (result.a >= 0.001) glow += flash;
-        else continue;
-        nearest = min(nearest, t);
-        siren = true;
-    }
-    if (result.a < 0.001 && !siren) return result;
-    [loop] for (; j < particleCount && result.a >= 0.001; ++j)
-        SpriteGlow(particles[j],ray,solidDistance,glow,nearest,blended,transmission,particleShape[j].xy);
+    SpriteStack stack = (SpriteStack)0;
+    stack.first.t = stack.second.t = stack.tailDepth = NoSprite;
+    stack.transmission = 1.0;
+    if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return stack;
+    [loop] for (uint j=0u; j<particleCount; ++j)
+        SpriteGlow(particles[j],ray,solidDistance,blocker,particleShape[j].xyz,stack);
+
+    // Distant proxies extend misses beyond the resident geometry.
     float2 offset = ray.Origin.xy - EyePosition().xy;
     if (distantCount && (solidDistance >= ray.TMax || solidDistance > 200.0) && dot(offset,offset) < 625.0 &&
         dot(ray.Direction.xy,ray.Direction.xy) > 0.01)
     {
         int sector = int(floor(atan2(ray.Direction.y,ray.Direction.x)*10.18591636));
         uint4 mask = farSectors[(sector+64)&63];
+        float limit = solidDistance >= ray.TMax ? 500.0 : min(500.0,solidDistance+0.5);
         [loop] for (uint k = 0; k < 4; ++k)
         {
             uint bits = mask[k];
             [loop] while (bits)
             {
                 uint idx = k*32u + firstbitlow(bits);
+                if (idx >= distantCount) break;
                 bits &= bits-1u;
-                SpriteGlow(farLights[idx],ray,(solidDistance>=ray.TMax ? 500.0 : min(500.0,solidDistance+0.5)),glow,nearest,blended,transmission,float2(0,0));
+                SpriteGlow(farLights[idx],ray,limit,blocker,0.0,stack);
             }
         }
     }
-    if (nearest < 1e6)
+    return stack;
+}
+
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
+    uint vehicleOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false)
+{
+    dynamicEmission = 0u;
+    firstDistance = -1.0;
+    float4 aperture = 0.0;
+    if (!skipLampSpheres) aperture = TraceAperture(ray,solidDistance,dynamicEmission);
+    bool lamp = aperture.w > 0.0;
+    uint animated;
+    EmissionHits hits = GatherEmission(ray,lamp ? aperture.w : solidDistance,animated,false,
+        lamp ? 0u : vehicleOwner,mainReflection);
+    if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission,animated);
+    if (debugView == 7u)
     {
-        float3 scatter = blended.rgb * ((1.0-transmission)/max(0.0001,blended.a));
-        float3 sprites = frontGlow + (glow * transmission + scatter) * result.a;
-        // Sprites form one weighted group. If it moves the common endpoint
-        // forward, preserve the glass between it and the geometry behind it.
-        if (firstDistance > 0.0 && firstDistance != nearest)
+        paneMask = 0u;
+        aperture = 0.0;
+    }
+
+    // Only clip sprites behind opaque coverage. A transparent overlay or
+    // an aperture behind a particle must never discard that particle.
+    float blocker = aperture.w > 0.0 ? aperture.w : NoSprite;
+    [unroll] for (uint i=0u; i<4u; ++i)
+        if (i < hits.count && hits.layers[i].a == 0.0) blocker = min(blocker,hits.depths[i]);
+    SpriteStack sprites = GatherSprites(ray,solidDistance,blocker);
+    if (sprites.tag) dynamicEmission = sprites.tag;
+    if (!sprites.tag)
+    {
+        if (!hits.count)
         {
-            float3 tint = BetweenEmitters(ray,min(firstDistance,nearest),max(firstDistance,nearest),paneMask);
-            if (firstDistance > nearest) result.rgb *= tint;
-            else sprites *= tint;
+            if (aperture.w <= 0.0) return float4(0,0,0,1);
+            firstDistance = aperture.w;
+            return float4(aperture.rgb,0.0);
         }
-        result.rgb += sprites;
-        result.a *= transmission;
-        dynamicEmission = siren ? SirenTag : 1u;
-        firstDistance = firstDistance < 0.0 ? nearest : min(firstDistance,nearest);
+        if (hits.layers[0].a == 0.0 || (hits.count == 1u && aperture.w <= 0.0))
+        {
+            firstDistance = hits.depths[0];
+            return hits.layers[0];
+        }
+    }
+    float3 scatter = sprites.blended.rgb * ((1.0-sprites.transmission)/max(0.0001,sprites.blended.a));
+    float4 tail = float4(sprites.additive*sprites.transmission+scatter,sprites.transmission);
+
+    // Merge the two sorted sequences. Filter each distinct interval once
+    // and share its accumulated tint with every source behind it.
+    uint meshIndex = 0u;
+    float3 tint = 1.0;
+    float lastT = -1.0;
+    float4 result = float4(0,0,0,1);
+    // Four mesh surfaces, three sprite layers and the aperture.
+    [loop] for (uint stepIndex=0u; stepIndex<8u && result.a > 0.0; ++stepIndex)
+    {
+        float t = meshIndex < hits.count ? hits.depths[min(meshIndex,3u)] : NoSprite;
+        float4 layer;
+        if (sprites.first.t < t)
+        {
+            t = sprites.first.t;
+            layer = sprites.first.layer;
+            sprites.first = sprites.second;
+            sprites.second.t = sprites.tailDepth;
+            sprites.second.layer = tail;
+            sprites.tailDepth = NoSprite;
+        }
+        else if (meshIndex < hits.count)
+        {
+            layer = hits.layers[meshIndex];
+            ++meshIndex;
+        }
+        else
+        {
+            if (aperture.w <= 0.0) break;
+            t = aperture.w;
+            layer = float4(aperture.rgb,0.0);
+        }
+        if (firstDistance < 0.0) firstDistance = t;
+        else if (paneMask && t > lastT) tint *= BetweenEmitters(ray,lastT,t,paneMask);
+        result.rgb += result.a * tint * layer.rgb;
+        result.a *= layer.a;
+        lastT = t;
     }
     return result;
 }
@@ -2746,8 +2827,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     if (nl <= 0.0) return 0.0;
     CountEvent(22);
     float t;
-    uint animated;
-    float3 emitted = TraceEmissive(ray, ray.TMax, t, animated, true, 0u, true).rgb;
+    float3 emitted = TraceLightingEmission(ray,ray.TMax,t,true).rgb;
     if (t < 0.0) return 0.0;
     if (any(emitted > 0.0)) CountEvent(23);
     float c = saturate(dot(ray.Direction,axis));
@@ -2845,8 +2925,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     ray.TMax = 16.0;
     CountEvent(20);
     float t;
-    uint animated;
-    float3 emitted = TraceEmissive(ray, ray.TMax, t, animated, true, 0u, true).rgb;
+    float3 emitted = TraceLightingEmission(ray,ray.TMax,t,true).rgb;
     if (t < 0.0 || !any(emitted > 0.0)) return 0.0;
     CountEvent(21);
     float density = NeePdf(ids, weights, origin, ray.Direction);
@@ -4337,9 +4416,8 @@ float3 FogSign(float3 p)
     ray.TMax = length(delta) + 0.03;
     ray.Direction = normalize(delta);
     float t;
-    uint animated;
     CountEvent(20);
-    float3 emitted = TraceEmissive(ray,ray.TMax,t,animated,true,0u,true).rgb;
+    float3 emitted = TraceLightingEmission(ray,ray.TMax,t,true).rgb;
     if (t <= 0.0 || !any(emitted > 0.0)) return 0.0;
     CountEvent(21);
     return emitted * (solidAngle / 3.141593);
@@ -7792,8 +7870,7 @@ bool WriteLightingSample(uint3 id)
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
             float t, diffuseWeight;
-            uint animated;
-            const float4 emission = TraceEmissive(ray, solid ? hit.t : ray.TMax, t, animated, true);
+            const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
             const bool needWeight = (disabledOptimizations & 33554432u) || t >= 0.0;
             float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight, needWeight);
             if (t >= 0.0)
