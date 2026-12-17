@@ -88,6 +88,9 @@ export namespace RenderSkip
     void (*pDrawObserver)(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives) = nullptr;
     bool (*pWatchTextureWrites)() = nullptr;
     void (*pTextureWritten)(IDirect3DBaseTexture9*) = nullptr;
+    // Set only while a producer submits a known instance batch.
+    thread_local void (*pFirstBatchDraw)(IDirect3DDevice9*) = nullptr;
+    thread_local void (*pInstanceDraw)(IDirect3DDevice9*,INT,UINT,UINT,UINT,UINT) = nullptr;
     void (*pBufferedSpriteObserver)(IDirect3DDevice9*, INT, UINT, UINT, UINT) = nullptr;
     // User-memory draws only. The pointers expire when the original draw returns.
     void (*pSpriteObserver)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT) = nullptr;
@@ -1000,8 +1003,13 @@ namespace RenderSkip
     }
 
 
-    bool DropDraw()
+    bool DropDraw(IDirect3DDevice9* drawDevice)
     {
+        if (auto first = pFirstBatchDraw)
+        {
+            pFirstBatchDraw = nullptr;
+            first(drawDevice);
+        }
         ++nDraws;
         if (Tracing())
             traceDraws++;
@@ -1202,7 +1210,7 @@ namespace RenderSkip
 
     HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count)
     {
-        if (DropDraw())
+        if (DropDraw(device))
         {
             if (depth > 0 && stack[depth - 1].kind == None &&
                 pBufferedSpriteObserver && type == D3DPT_TRIANGLELIST)
@@ -1219,7 +1227,9 @@ namespace RenderSkip
 
     HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start, UINT count)
     {
-        if (DropDraw())
+        if (pInstanceDraw && type == D3DPT_TRIANGLELIST)
+            pInstanceDraw(device,base,minIndex,vertices,start,count);
+        if (DropDraw(device))
         {
             if (depth > 0 && stack[depth - 1].kind == None &&
                 pBufferedSpriteObserver && type == D3DPT_TRIANGLELIST)
@@ -1243,7 +1253,7 @@ namespace RenderSkip
 
     HRESULT __stdcall DrawPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT count, const void* data, UINT stride)
     {
-        if (DropDraw())
+        if (DropDraw(device))
         {
             if (depth > 0 && stack[depth - 1].kind == None && pSpriteObserver)
             {
@@ -1267,7 +1277,7 @@ namespace RenderSkip
     HRESULT __stdcall DrawIndexedPrimitiveUP(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT minIndex, UINT vertices, UINT count, const void* indices,
         D3DFORMAT format, const void* data, UINT stride)
     {
-        if (DropDraw())
+        if (DropDraw(device))
         {
             if (depth > 0 && stack[depth - 1].kind == None && pSpriteObserver &&
                 (type == D3DPT_TRIANGLELIST || ((type == D3DPT_TRIANGLESTRIP || type == D3DPT_TRIANGLEFAN) && count <= 65536)) && indices)

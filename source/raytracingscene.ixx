@@ -14,6 +14,7 @@ module;
 #include <dxgi1_4.h>
 #include <format>
 #include <functional>
+#include <intrin.h>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -4370,6 +4371,52 @@ namespace
         return id==2536 || id==2537 || id==2538 || id==2540 || id==2541;
     }
 
+    struct EffectBinding : PendingBillboardTex
+    {
+        std::shared_ptr<IDirect3DBaseTexture9> owner;
+    };
+
+    EffectBinding EffectTexture(IDirect3DDevice9* real)
+    {
+        if (!real) return {};
+        uintptr_t boundD3D = 0;
+        uint32_t boundW = 0, boundH = 0;
+        std::shared_ptr<IDirect3DBaseTexture9> textureRef;
+        IDirect3DBaseTexture9* baseTex = nullptr;
+        if (SUCCEEDED(real->GetTexture(0, &baseTex)) && baseTex)
+        {
+            if (baseTex->GetType() == D3DRTYPE_TEXTURE)
+            {
+                auto* tex2d = static_cast<IDirect3DTexture9*>(baseTex);
+                D3DSURFACE_DESC td{};
+                if (SUCCEEDED(tex2d->GetLevelDesc(0, &td)) &&
+                    (td.Pool == D3DPOOL_MANAGED || td.Pool == D3DPOOL_SYSTEMMEM) &&
+                    td.Width >= 8 && td.Height >= 8 && td.Width <= 4096 && td.Height <= 4096)
+                {
+                    TextureWrites::Identify(tex2d);
+                    boundD3D = reinterpret_cast<uintptr_t>(tex2d);
+                    boundW = td.Width;
+                    boundH = td.Height;
+                }
+            }
+            if (boundD3D) textureRef.reset(baseTex,[](auto* tex){ tex->Release(); });
+            else baseTex->Release();
+        }
+        return {{boundD3D,boundW,boundH},std::move(textureRef)};
+    }
+
+    void BindEffectTexture(uint32_t idx, const PendingBillboardTex& binding, bool streaming)
+    {
+        pendingBillboardTex[idx] = binding;
+        if (!binding.d3d) return;
+        const auto& slots = link.textures[uint32_t(Protocol::TextureTier::Standard)].slots;
+        const TextureKey key{0,binding.d3d,0,false};
+        const auto found = slots.find(key);
+        if (found != slots.end()) link.shared->Billboards[idx].TextureSlot = found->second.index;
+        if (streaming && (found == slots.end() || found->second.dirty) && !link.failedTextures.contains(key))
+            link.moreToSend = true;
+    }
+
     // Consume a CPU copy only. Never read a mapped device buffer here.
     void ObserveSprites(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT first, UINT vertices, UINT triangles,
         const void* indices, D3DFORMAT format, const void* data, UINT stride)
@@ -4383,6 +4430,12 @@ namespace
         const auto id = DrawCapture::ShaderNumber(vs,false);
         vs->Release();
         const bool isSprite = IsSpriteShader(id);
+        if (!isSprite)
+        {
+            // Exclude HUD, minimap and auxiliary passes with unrelated c0..3.
+            const auto* target = RenderSkip::CurrentTarget();
+            if (!target || (std::strcmp(target,"FullScreenCopy") && std::strcmp(target,"_DEFERRED_GBUFFER_0_"))) return;
+        }
         DWORD dst = 0;
         float world[4][4];
         if (FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) ||
@@ -4428,29 +4481,7 @@ namespace
             if (e.Usage == D3DDECLUSAGE_TEXCOORD && (e.Type == D3DDECLTYPE_FLOAT2 || e.Type == D3DDECLTYPE_FLOAT4)) texcoord = e.Offset;
         }
         if (pos > stride-12 || color > stride-4 || (isSprite ? size > stride-12 : texcoord > stride-8)) return;
-        uintptr_t boundD3D = 0;
-        uint32_t boundW = 0, boundH = 0;
-        std::shared_ptr<IDirect3DBaseTexture9> textureRef;
-        IDirect3DBaseTexture9* baseTex = nullptr;
-        if (SUCCEEDED(real->GetTexture(0, &baseTex)) && baseTex)
-        {
-            if (baseTex->GetType() == D3DRTYPE_TEXTURE)
-            {
-                auto* tex2d = static_cast<IDirect3DTexture9*>(baseTex);
-                D3DSURFACE_DESC td{};
-                if (SUCCEEDED(tex2d->GetLevelDesc(0, &td)) &&
-                    (td.Pool == D3DPOOL_MANAGED || td.Pool == D3DPOOL_SYSTEMMEM) &&
-                    td.Width >= 8 && td.Height >= 8 && td.Width <= 4096 && td.Height <= 4096)
-                {
-                    TextureWrites::Identify(tex2d);
-                    boundD3D = reinterpret_cast<uintptr_t>(tex2d);
-                    boundW = td.Width;
-                    boundH = td.Height;
-                }
-            }
-            if (boundD3D) textureRef.reset(baseTex,[](auto* tex){ tex->Release(); });
-            else baseTex->Release();
-        }
+        const auto binding = EffectTexture(real);
         const auto frame = FrameHistory::Frame();
         // A strip or fan uses N+2 entries. Only the buffered particle mirror
         // supplies a compact sequence of four vertices per two list triangles.
@@ -4558,15 +4589,16 @@ namespace
             }
             if (!(b.Radius > 0.006f && b.Radius < 5.f)) continue;
             draw.frame = frame;
-            draw.d3dTex = boundD3D;
-            draw.texW = boundW;
-            draw.texH = boundH;
-            draw.textureRef = textureRef;
+            draw.d3dTex = binding.d3d;
+            draw.texW = binding.width;
+            draw.texH = binding.height;
+            draw.textureRef = binding.owner;
             spriteDraws.push_back(std::move(draw));
         }
     }
 
 #include "dxrparticles.inl"
+#include "dxrdistant.inl"
 
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted)
     {
@@ -4608,21 +4640,7 @@ namespace
                 const uint32_t idx = billboardCount++;
                 auto& b = link.shared->Billboards[idx];
                 b = s;
-                uint32_t texSlot = 0u;
-                if (it->d3dTex && it->texW >= 8 && it->texH >= 8)
-                {
-                    const auto& slots = link.textures[uint32_t(Protocol::TextureTier::Standard)].slots;
-                    const TextureKey key{ 0, it->d3dTex, 0, false };
-                    if (const auto found = slots.find(key); found != slots.end())
-                    {
-                        texSlot = found->second.index;
-                        if (found->second.dirty && !link.failedTextures.contains(key)) link.moreToSend = true;
-                    }
-                    else if (!link.failedTextures.contains(key) && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
-                        link.moreToSend = true;
-                }
-                b.TextureSlot = texSlot;
-                pendingBillboardTex[idx] = { it->d3dTex, it->texW, it->texH };
+                BindEffectTexture(idx,{it->d3dTex,it->texW,it->texH},Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions));
             }
             if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
@@ -4638,6 +4656,7 @@ namespace
                 particle.Opacity = s.Opacity;
             }
         }
+        DistantTraffic::Append(out,billboardCount);
         if (link.shared) link.shared->BillboardCount = billboardCount;
         const auto captured = fx.Particles;
         capturedSpriteCount = captured;
@@ -7172,7 +7191,7 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         // Keep captured managed textures alive through all uploads and early exits.
-        struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); } } releaseSprites;
+        struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); DistantTraffic::retained.clear(); } } releaseSprites;
         FillFrameData(shared.Frame,snapshot.get());
         shared.WaterMap = snapshot ? snapshot->water : RenderScene::WaterGrid{};
         shared.NearWaterMap = snapshot ? snapshot->nearWater : RenderScene::WaterGrid{};
@@ -7822,6 +7841,8 @@ namespace
                 }
                 if (const auto base = SceneCEBase())
                 {
+                    if (ini.ReadInteger("REFLECTIONS","RayTracingDistantTraffic",1))
+                        DistantTraffic::Install(base);
                     constexpr uint32_t sites[] = {0x640AAA, 0x64100E, 0x64146F, 0x6417DF, 0x641DDA, 0x64230E};
                     static SafetyHookMid sirenHooks[std::size(sites)];
                     for (size_t i = 0; i < std::size(sites); ++i)

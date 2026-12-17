@@ -27,17 +27,18 @@ namespace SceneReplay
                 packet.Frame.LightCount,r.geometry,r.textures);
             std::fprintf(file.get(),"billboards %u horizon %u vertices %u indices %u\n",
                 packet.BillboardCount,packet.FarHorizonSerial,packet.FarVertexCount,packet.FarIndexCount);
-            unsigned triangles = 0, rotated = 0, tested = 0, textured = 0;
+            unsigned triangles = 0, surfaces = 0, rotated = 0, tested = 0, textured = 0;
             for (uint32_t j = 0; j < packet.BillboardCount; ++j)
             {
                 const auto& b = packet.Billboards[j];
                 triangles += (b.Flags & RS::BillboardFlags::Triangle) != 0;
+                surfaces += (b.Flags & RS::BillboardFlags::SurfaceLighting) != 0;
                 rotated += b.Rotation != 0.f;
                 tested += ((b.Flags >> RS::BillboardFlags::TestShift) & 7u) != 0;
                 textured += b.TextureSlot != 0;
             }
-            std::fprintf(file.get(),"effects triangles %u rotated %u alpha-tested %u textured %u\n",
-                triangles,rotated,tested,textured);
+            std::fprintf(file.get(),"effects triangles %u surfaces %u rotated %u alpha-tested %u textured %u\n",
+                triangles,surfaces,rotated,tested,textured);
             auto reportWater = [&](const char* name, const auto& grid)
             {
                 unsigned wet = 0, dry = 0;

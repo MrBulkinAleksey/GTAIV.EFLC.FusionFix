@@ -1097,6 +1097,7 @@ bool BillboardVisible(uint id, RayDesc axis, float slope)
 {
     SceneBillboard b = sceneBillboards[id];
     if ((giMode & RasterEffectLayer) && (b.flags & 4u)) return false;
+    if ((b.flags & 32u) && !b.textureSlot) return false;
     float3 off = b.position-axis.Origin;
     float t = dot(off,axis.Direction);
     if (t+b.radius <= axis.TMin) return false;
@@ -1123,7 +1124,7 @@ void BinBillboards(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 groupshared uint tileBillboardCount;
 
 // Universal soft-depth textured billboard renderer for particles/effects in DX12 (tile-culled).
-void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 colour)
+void RenderBillboards(RayDesc ray, float reach, uint tileCount, uint2 pixel, inout float3 colour)
 {
     if (!tileCount) return;
     float3 glow = 0.0;
@@ -1137,9 +1138,10 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
         if (t+b.radius <= ray.TMin || t-b.radius > reach+0.01) continue;
         float3 delta = offset - ray.Direction * t;
         if (dot(delta,delta) > b.radius*b.radius) continue;
-        float2 uv;
+        float2 uv = 0.0;
         float4 tint = float4(b.color,abs(b.opacity));
         float4 texel = 1.0;
+        float3 surfaceNormal = 0.0;
         if (b.flags & 8u)
         {
             float3 a = b.corners[0].offset;
@@ -1148,6 +1150,7 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
             float3 h = cross(ray.Direction,e2);
             float det = dot(e1,h);
             if (abs(det) < 1e-8) continue;
+            if (b.flags & 64u) surfaceNormal = normalize(cross(e1,e2))*sign(det);
             float3 origin = -offset-a;
             float3 q = cross(origin,e1);
             float2 bc = float2(dot(origin,h),dot(ray.Direction,q))/det;
@@ -1203,7 +1206,8 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
             if (b.flags & 2u)
             {
                 float phase = 0.65 + 0.35 * saturate(dot(ray.Direction, sunDirection));
-                float3 env = ambientColor * ambientScale + sunColor * sunIntensity * (0.45 * phase);
+                float direct = (b.flags & 64u) ? saturate(dot(surfaceNormal,sunDirection)) : 0.45*phase;
+                float3 env = ambientColor * ambientScale + sunColor * sunIntensity * direct;
                 // Illuminate smoke/exhaust/steam billboards with nearby headlights & streetlamps from sharedLightGrid.
                 uint cOff = ClusterOffset(b.position);
                 if (cOff)
@@ -1247,6 +1251,11 @@ void RenderBillboards(RayDesc ray, float reach, uint tileCount, inout float3 col
                     env += localLit;
                 }
                 rgb *= clamp(env, 0.15, 4.5);
+            }
+            if ((b.flags & 64u) && (flags & FlagFog))
+            {
+                float4 air = FogAt(pixel,t);
+                rgb = rgb*air.a+air.rgb;
             }
             blended += rgb * (transmission*alpha);
             transmission *= (1.0 - alpha);
@@ -2733,7 +2742,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             colour = colour*trans+fogScatter*fogWeight;
         }
         if ((giMode & 64u) && tileBCount)
-            RenderBillboards(ray,reach,tileBCount,colour);
+            RenderBillboards(ray,reach,tileBCount,p,colour);
         [branch] if (giMode & RasterEffectLayer)
         {
             float4 fx = glassSceneColor[p];

@@ -440,6 +440,7 @@ namespace RenderScene
     namespace BillboardFlags
     {
         constexpr uint32_t SoftDepth = 1u, Lit = 2u, Covered = 4u, Triangle = 8u, Multiply = 16u;
+        constexpr uint32_t RequireTexture = 32u, SurfaceLighting = 64u;
         // Alpha acceptance mask in bits 8..10 (less, equal, greater), reference byte in bits 24..31.
         // Zero mask disables comparison. Producers should discard never-passing draws.
         constexpr uint32_t TestShift = 8u, ReferenceShift = 24u;
