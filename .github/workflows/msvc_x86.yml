@@ -122,7 +122,19 @@ jobs:
         github_token: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Configure build
-      run: ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
+      shell: bash
+      run: |
+        mkdir -p build
+        sha256sum build/*.vcxproj build/*.vcxproj.filters 2>/dev/null > build/.proj-hashes || true
+        ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
+        if [ -f build/.cache-sha ] && [ -s build/.proj-hashes ]; then
+          while read -r hash file; do
+            if [ -f "$file" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$hash" ]; then
+              touch -c -t 200001010000 "$file"
+            fi
+          done < build/.proj-hashes
+        fi
+        rm -f build/.proj-hashes
 
     - name: Build Win32 plugin
       run: |
@@ -187,7 +199,19 @@ jobs:
         github_token: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Configure build
-      run: ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
+      shell: bash
+      run: |
+        mkdir -p build
+        sha256sum build/*.vcxproj build/*.vcxproj.filters 2>/dev/null > build/.proj-hashes || true
+        ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
+        if [ -f build/.cache-sha ] && [ -s build/.proj-hashes ]; then
+          while read -r hash file; do
+            if [ -f "$file" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$hash" ]; then
+              touch -c -t 200001010000 "$file"
+            fi
+          done < build/.proj-hashes
+        fi
+        rm -f build/.proj-hashes
 
     - name: Build x64 DX12 helper
       run: |

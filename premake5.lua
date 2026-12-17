@@ -32,6 +32,52 @@ function envdir(key)
    return path.translate(value)
 end
 
+local major = os.date("%d")
+local minor = os.date("%m")
+local build = os.date("%Y")
+local revision = os.date("%H") .. os.date("%M")
+
+if _OPTIONS["with-version"] then
+   local t = {}
+   for i in _OPTIONS["with-version"]:gmatch("([^.]+)") do
+      t[#t + 1], _ = i:gsub("%D+", "")
+   end
+   while #t < 4 do t[#t + 1] = 0 end
+   major    = math.min(tonumber(t[1]), 255)
+   minor    = math.min(tonumber(t[2]), 255)
+   build    = math.min(tonumber(t[3]), 65535)
+   revision = math.min(tonumber(t[4]), 65535)
+end
+
+local githash = ""
+local f = io.popen("git rev-parse --short HEAD")
+if f then
+   githash = f:read("*a"):gsub("%s+", "")
+   f:close()
+end
+
+local productVersion = major .. "." .. minor .. "." .. build .. "." .. revision
+if githash ~= "" then
+   productVersion = productVersion .. "-" .. githash
+end
+
+os.mkdir("build")
+local versionHeader = table.concat({
+   "#pragma once",
+   "#define rsc_FileVersion_MAJOR " .. major,
+   "#define rsc_FileVersion_MINOR " .. minor,
+   "#define rsc_FileVersion_BUILD " .. build,
+   "#define rsc_FileVersion_REVISION " .. revision,
+   "#define rsc_FileVersion \"" .. major .. "." .. minor .. "." .. build .. "\"",
+   "#define rsc_ProductVersion \"" .. productVersion .. "\"",
+   "#define rsc_GitSHA1 \"" .. githash .. "\"",
+   "#define rsc_GitSHA1W L\"" .. githash .. "\"",
+   ""
+}, "\n")
+if io.readfile("build/version_generated.h") ~= versionHeader then
+   io.writefile("build/version_generated.h", versionHeader)
+end
+
 workspace "GTAIV.EFLC.FusionFix"
    configurations { "Release", "Debug" }
    architecture "x86"
@@ -53,43 +99,7 @@ workspace "GTAIV.EFLC.FusionFix"
    resdefines { "rsc_FileDescription=\"GTAIV.EFLC.FusionFix\"" }
    resdefines { "rsc_UpdateUrl=\"https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix\"" }
 
-   local major = os.date("%d")
-   local minor = os.date("%m")
-   local build = os.date("%Y")
-   local revision = os.date("%H") .. os.date("%M")
-
-   if _OPTIONS["with-version"] then
-      local t = {}
-      for i in _OPTIONS["with-version"]:gmatch("([^.]+)") do
-         t[#t + 1], _ = i:gsub("%D+", "")
-      end
-      while #t < 4 do t[#t + 1] = 0 end
-      major    = math.min(tonumber(t[1]), 255)
-      minor    = math.min(tonumber(t[2]), 255)
-      build    = math.min(tonumber(t[3]), 65535)
-      revision = math.min(tonumber(t[4]), 65535)
-   end
-
-   local githash = ""
-   local f = io.popen("git rev-parse --short HEAD")
-   if f then
-      githash = f:read("*a"):gsub("%s+", "")
-      f:close()
-   end
-
-   local productVersion = major .. "." .. minor .. "." .. build .. "." .. revision
-   if githash ~= "" then
-      productVersion = productVersion .. "-" .. githash
-   end
-
-   resdefines { "rsc_FileVersion_MAJOR=" .. major }
-   resdefines { "rsc_FileVersion_MINOR=" .. minor }
-   resdefines { "rsc_FileVersion_BUILD=" .. build }
-   resdefines { "rsc_FileVersion_REVISION=" .. revision }
-   resdefines { "rsc_FileVersion=\"" .. major .. "." .. minor .. "." .. build .. "\"" }
-   resdefines { "rsc_ProductVersion=\"" .. productVersion .. "\"" }
-   resdefines { "rsc_GitSHA1=\"" .. githash .. "\"" }
-   resdefines { "rsc_GitSHA1W=L\"" .. githash .. "\"" }
+   resincludedirs { "build" }
 
    defines { "_CRT_SECURE_NO_WARNINGS" }
 
@@ -284,14 +294,7 @@ workspace "GTAIV.EFLC.FusionFix.Helper"
    resdefines { "rsc_InternalName=\"%{prj.name}\"", "rsc_ProductName=\"%{prj.name}\"", "rsc_OriginalFilename=\"%{cfg.buildtarget.name}\"" }
    resdefines { "rsc_FileDescription=\"GTAIV.EFLC.FusionFix upscaler helper\"" }
    resdefines { "rsc_UpdateUrl=\"https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix\"" }
-   resdefines { "rsc_FileVersion_MAJOR=" .. major }
-   resdefines { "rsc_FileVersion_MINOR=" .. minor }
-   resdefines { "rsc_FileVersion_BUILD=" .. build }
-   resdefines { "rsc_FileVersion_REVISION=" .. revision }
-   resdefines { "rsc_FileVersion=\"" .. major .. "." .. minor .. "." .. build .. "\"" }
-   resdefines { "rsc_ProductVersion=\"" .. productVersion .. "\"" }
-   resdefines { "rsc_GitSHA1=\"" .. githash .. "\"" }
-   resdefines { "rsc_GitSHA1W=L\"" .. githash .. "\"" }
+   resincludedirs { "build" }
    defines { "_CRT_SECURE_NO_WARNINGS", "_WINDOWS" }
 
 project "GTAIV.EFLC.FusionFix.Helper"
