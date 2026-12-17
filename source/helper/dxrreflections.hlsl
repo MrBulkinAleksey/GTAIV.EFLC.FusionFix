@@ -1093,6 +1093,28 @@ float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 directi
     return dot(normal, direction) > 0.0 ? -normal : normal;
 }
 
+// The same corner stream is used for opaque surfaces and thin interfaces.
+// Cofactors transform normals correctly under nonuniform scales and reflection.
+float3 ShadingNormal(uint offset, uint face, float2 bary, float3x4 transform,
+    float3 incident, float3 geometric, float minCosine)
+{
+    [branch] if (offset)
+    {
+        uint3 codes = surfaceUvs.Load3(offset*4u + face*12u);
+        float3 local = UnpackOctUint(codes.x)*(1.0-bary.x-bary.y) +
+            UnpackOctUint(codes.y)*bary.x + UnpackOctUint(codes.z)*bary.y;
+        float3 a = transform[0].xyz, b = transform[1].xyz, c = transform[2].xyz;
+        float3 n = float3(dot(cross(b,c),local),dot(cross(c,a),local),dot(cross(a,b),local));
+        float n2 = dot(n,n);
+        if (n2 > 1e-20)
+        {
+            n *= (dot(n,incident)>0.0 ? -1.0 : 1.0)*rsqrt(n2);
+            if (dot(n,geometric) > minCosine) return n;
+        }
+    }
+    return geometric;
+}
+
 float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
 {
     // A decal floating a few cm above a road spans much more ray distance at
@@ -1185,28 +1207,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     // Protocol 39 PBR imports use the color stream. Live rigid meshes
     // carry an independent normal stream alongside artist colors or UV1.
     const uint normalOffset = stamp.y >> 1u;
-    [branch] if (normalOffset || pbrMaps)
-    {
-        const uint baseNormal = normalOffset ? normalOffset : instanceMeta.Load(address + 20u);
-        if (baseNormal)
-        {
-            const uint3 codes = surfaceUvs.Load3(baseNormal*4u + primitiveId*12u);
-            const float3 localNormal = UnpackOctUint(codes.x)*(1.0-bary.x-bary.y) +
-                UnpackOctUint(codes.y)*bary.x + UnpackOctUint(codes.z)*bary.y;
-            // Inverse transpose up to scale. Orient the result against the ray,
-            // including mirrored instances, as for the geometric fallback.
-            const float3 a = objectToWorld[0].xyz, b = objectToWorld[1].xyz, c = objectToWorld[2].xyz;
-            const float3 smoothNormal = float3(dot(cross(b,c),localNormal),
-                dot(cross(c,a),localNormal),dot(cross(a,b),localNormal));
-            if (dot(smoothNormal,smoothNormal) > 1e-20)
-            {
-                float3 oriented = normalize(smoothNormal) * (dot(smoothNormal,ray.Direction)>0.0 ? -1.0 : 1.0);
-                // At a silhouette a flipped shading normal can send a bounce
-                // below the triangle. Retain the geometric normal there.
-                if (!normalOffset || dot(oriented,info.worldNormal) > 0.0) info.worldNormal = oriented;
-            }
-        }
-    }
+    uint baseNormal = normalOffset;
+    if (!baseNormal && pbrMaps) baseNormal = instanceMeta.Load(address + 20u);
+    info.worldNormal = ShadingNormal(baseNormal,primitiveId,bary,objectToWorld,ray.Direction,
+        geometricNormal,normalOffset ? 0.0 : -1.0);
     float normalVariance = 0.0;
     float2 roughMetal = 1.0;
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
@@ -1752,13 +1756,20 @@ float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out 
         if (coverage <= 0.005) continue;
         uint tri = instanceMeta.Load(address) + q.CandidatePrimitiveIndex();
         float3 normal = TriangleNormal(tri,q.CandidateObjectToWorld3x4(),ray.Direction);
+        bool eligiblePane = captureAll || (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u));
+        if (eligiblePane)
+        {
+            float3 smoothN = ShadingNormal(instanceMeta.Load(address+84u)>>1u,q.CandidatePrimitiveIndex(),
+                q.CandidateTriangleBarycentrics(),q.CandidateObjectToWorld3x4(),ray.Direction,normal,0.5);
+            // Keep the reflection above the actual sheet near silhouettes.
+            if (dot(reflect(ray.Direction,smoothN),normal) > 0.0) normal = smoothN;
+        }
         float cosine = saturate(-dot(ray.Direction,normal));
         float cosInside = sqrt(1.0 - (1.0-cosine*cosine) / 2.25);
         float fresnel = 0.04 + 0.96 * pow(1.0-cosine,5.0);
         float3 tint = pow(0.55 + 0.45*saturate(texel.rgb), 1.0/cosInside);
         // The transmission already pays for both interfaces. Return the
         // reflected share of the nearest pane to the camera or paint ray.
-        bool eligiblePane = captureAll || (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u));
         if (eligiblePane && (pane.t == 0.0 || q.CandidateTriangleRayT() < pane.t))
         {
             pane.instanceId = q.CandidateInstanceID();

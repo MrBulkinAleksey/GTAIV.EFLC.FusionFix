@@ -328,7 +328,7 @@ namespace DxrNrd
             relax.specularMaxFastAccumulatedFrameNum = 4;
             relax.historyFixFrameNum = 3;
             relax.diffusePrepassBlurRadius = 28.0f;
-            relax.specularPrepassBlurRadius = 24.0f;
+            relax.specularPrepassBlurRadius = 10.0f;
             relax.atrousIterationNum = 3;
             relax.diffusePhiLuminance = 2.0f;
             relax.specularPhiLuminance = 0.75f;

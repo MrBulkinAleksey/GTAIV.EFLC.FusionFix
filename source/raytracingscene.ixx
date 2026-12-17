@@ -3111,7 +3111,7 @@ namespace
                 // the optional normals would overflow an empty packet.
                 const size_t poseReserve = source.hasSkinning ? 192u * sizeof(SkinMatrix) :
                     allowSkinned ? 8u * sizeof(SkinMatrix) + source.vertexCount * sizeof(SkinVertex) : 0u;
-                if (!vertexNormals || (source.hasSkinning && !dynamicNormals) || source.storefront ||
+                if (!vertexNormals || (source.hasSkinning && !dynamicNormals) ||
                     source.decal || source.emissive || source.Bytes() + poseReserve > CopyBudget)
                     source.captureNormals = false;
                 const auto entry = cache.find(source);

@@ -2474,8 +2474,10 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
         else momentsA[p] = meta;
         // Negative depth keeps holes out of reprojection and neighbor taps.
         float depth = stable ? z : 0.0;
-        StoreSignal(p, float4(filtered, signal.w == MissingBounce ? -depth : depth));
-        if (splitSpec) StoreSpecSignal(p, float4(filteredSpec, specSignal.w == MissingBounce ? -depth : depth));
+        // An absent opposite lobe has length zero on disocclusion. Treat it
+        // like a checkerboard hole, never as a measured black reflection.
+        StoreSignal(p, float4(filtered, lengths.x > 0.0 ? depth : -depth));
+        if (splitSpec) StoreSpecSignal(p, float4(filteredSpec, lengths.y > 0.0 ? depth : -depth));
     }
     else
     {
@@ -3210,7 +3212,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
     // Fill only skipped samples. A traced black sample is valid.
     float2 lengths = CurrentMoments(p).xy;
-    bool fillSpec = splitSpec && specSig.w < 0.0 && rm.x >= 0.35;
+    bool fillSpec = splitSpec && specSig.w < 0.0;
     if (missing || fillSpec)
     {
         float3 sumD = 0.0, sumS = 0.0;
@@ -3223,18 +3225,20 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
             if (any(q < 0) || any(q >= int2(renderSize))) continue;
             uint2 uq = uint2(q);
             float4 nSig = CurrentSignal(uq);
-            if (!(nSig.w > 0.0)) continue;
+            // The neighboring pixel can carry a valid glossy sample even
+            // when its diffuse lobe is missing.
+            if (nSig.w == 0.0) continue;
             RasterSurface ns = rasterSurfaces[uq.y * renderSize.x + uq.x];
             if (ns.material.y & (1u << 31)) continue;
             float3 nn = UnpackOctUint(ns.geometry.y);
             float2 neighborRm = UnpackHalf2(ns.material.x);
             if ((neighborRm.y >= 0.5) != (rm.y >= 0.5) || abs(neighborRm.x-rm.x)>0.2) continue;
             float2 neighborLengths = CurrentMoments(uq).xy;
-            float zRatio = abs(nSig.w - diffSig.w) / max(diffSig.w, 0.25);
+            float zRatio = abs(abs(nSig.w) - diffSig.w) / max(diffSig.w, 0.25);
             float w = pow(saturate(dot(n, nn)), 8.0) * exp(-zRatio * 12.0);
             if (w > 1e-4)
             {
-                if (missing && neighborLengths.x > 0.0)
+                if (missing && nSig.w > 0.0 && neighborLengths.x > 0.0)
                 {
                     float3 nBase = max(float3(UnpackHalf2(ns.geometry.z), UnpackHalf2(ns.geometry.w).x), 0.04);
                     float3 nRad = demod ? (nSig.rgb / nBase) : nSig.rgb;
@@ -3247,9 +3251,11 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
                     float4 nsSig = CurrentSpecSignal(uq);
                     if (nsSig.w > 0.0 && neighborLengths.y > 0.0)
                     {
-                        sumLengths.y += neighborLengths.y * w;
-                        sumS += nsSig.rgb * w;
-                        sumWS += w;
+                        float alignment = saturate(dot(n,nn));
+                        float sw = w*exp2(-(1.0-alignment)*lerp(512.0,16.0,saturate(rm.x*3.0)));
+                        sumLengths.y += neighborLengths.y * sw;
+                        sumS += nsSig.rgb * sw;
+                        sumWS += sw;
                     }
                 }
             }
