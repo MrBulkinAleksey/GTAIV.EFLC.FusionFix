@@ -80,14 +80,32 @@ namespace RayTracingSceneProtocol
         return channel == 6u || (channel < 2u && IsBrakeProjection(light) && light.OuterCos < 0.4f);
     }
 
+    constexpr bool IsAmberLamp(const Light& light)
+    {
+        return light.HalfSpacing == 0.f && light.Color[0] > light.Color[1]*1.15f &&
+            light.Color[1] > light.Color[0]*0.15f && light.Color[1] > light.Color[2]*1.8f;
+    }
+
+    // Native indicators are short, untextured spots (2.5 m in the capture).
+    // Preserve the submitted blink envelope. Channels 2..6 identify explicit
+    // headlamp and tail lamp projections even when a mod tints them amber.
+    constexpr float VehicleSpotGain(const Light& light, bool hasProjectorTexture)
+    {
+        const auto key = uint32_t(light.Pad[0]);
+        const bool beamChannel = key && ((key-1u)&7u) >= 2u;
+        if (!hasProjectorTexture && !beamChannel && light.InverseRadius > 1.f/8.f &&
+            !(light.Flags & LightFlags::Emergency) && IsAmberLamp(light))
+            return 1.f;
+        return 2.4f;
+    }
+
     // Update the projection and return the physical aperture for distant sprites.
     inline Light BindVehicleLamps(Light& light, std::span<const VehicleLamps> vehicles)
     {
         namespace F = LightFlags;
         using Point = VehicleLamps::Point;
         if (!(light.Flags & F::Vehicle) || (light.Flags & F::Emergency)) return light;
-        const bool amber = light.HalfSpacing == 0.f && light.Color[0] > light.Color[1]*1.15f && light.Color[1] > light.Color[0]*0.15f &&
-            light.Color[1] > light.Color[2]*1.8f;
+        const bool amber = IsAmberLamp(light);
         const uint32_t key = (light.Flags & F::Spot) && !(light.Flags & F::Fill) ? uint32_t(light.Pad[0]) : 0u;
         if (!amber && !key) return light;
         const uint32_t channel = key ? (key-1u)&7u : 0u;

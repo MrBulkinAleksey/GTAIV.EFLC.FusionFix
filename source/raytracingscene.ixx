@@ -4192,11 +4192,8 @@ namespace
             {
                 if (SceneCEBase())
                     entry.Pad[0] = float(VehicleBeamHistoryKey(uint32_t(light->mCastShadows)));
-                // The native projection already starts at the car. Preserve
-                // its position when the corresponding lamp bones are unavailable.
-                entry.Color[0] *= 2.4f;
-                entry.Color[1] *= 2.4f;
-                entry.Color[2] *= 2.4f;
+                const float gain = Protocol::VehicleSpotGain(entry,light->mProjTexHash != 0);
+                for (auto& channel : entry.Color) channel *= gain;
             }
         }
         // Provisional until matched against the static glass in this snapshot.

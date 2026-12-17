@@ -75,6 +75,28 @@ TEST(rear_pair_rejects_missing_anchors_and_unrelated_vehicles)
     CHECK(front.Flags & Flags::AsymmetricBeam);
 }
 
+TEST(indicator_spill_preserves_native_blink_intensity_without_dimming_beams)
+{
+    Adapter::Light lamp{};
+    lamp.Flags = Flags::Vehicle | Flags::Spot;
+    lamp.InverseRadius = 1.f/2.5f;
+    for (float intensity : {24.f,5.92f})
+    {
+        lamp.Color[0] = intensity;
+        lamp.Color[1] = intensity*0.5f;
+        CHECK(Adapter::VehicleSpotGain(lamp,false) == 1.f);
+    }
+    CHECK(Adapter::VehicleSpotGain(lamp,true) == 2.4f);
+    lamp.Pad[0] = 2073.f+2.f;
+    CHECK(Adapter::VehicleSpotGain(lamp,false) == 2.4f);
+    lamp.Pad[0] = 0.f;
+    lamp.InverseRadius = 1.f/10.f;
+    CHECK(Adapter::VehicleSpotGain(lamp,false) == 2.4f);
+    lamp.InverseRadius = 1.f/4.f;
+    lamp.Color[1] = lamp.Color[0]*0.1f;
+    CHECK(Adapter::VehicleSpotGain(lamp,false) == 2.4f);
+}
+
 TEST(front_beam_uses_only_bodywork_below_and_in_front_of_the_lens)
 {
     const Adapter::VehicleLamps::Point lens{0.63f,2.218f,0.261f};
