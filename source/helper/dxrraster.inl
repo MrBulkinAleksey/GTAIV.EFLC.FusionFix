@@ -59,7 +59,7 @@ struct RasterState
     struct SecondaryTotals
     {
         uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
-        uint64_t waveFrames, second, third, directFrames, lutFrames, waterJobs;
+        uint64_t waveFrames, second, third, directFrames, lutFrames, waterJobs, coveredFrames, submergedFrames;
     } secondary{};
     double elapsed[RasterTicks-1]{}, budgetSum = 0;
     std::array<double,ComputeTicks-1> computeMs{};
@@ -282,6 +282,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary.lutFrames += (sample.giMode & 2097152u) && ((sample.giMode & RasterResetSky) || !(sample.frame & 3u));
         const auto* counts = counters + RasterCountsOffset/sizeof(UINT);
         r.secondary.waterJobs += counts[2];
+        r.secondary.coveredFrames += counts[3] == 1u;
+        r.secondary.submergedFrames += counts[3] == 2u;
         if (sample.giMode & RasterWavefront)
         {
             ++r.secondary.waveFrames;
@@ -304,8 +306,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, water %.3f, accumulate %.3f, final/post %.3f",
         r.elapsed[4],r.elapsed[2],r.elapsed[5],r.elapsed[6],r.elapsed[3],r.elapsed[8],first,r.elapsed[11],r.elapsed[12],r.elapsed[13],r.elapsed[14],r.elapsed[16]);
     if (sample.cameraRays)
-        log("DX12 first segment ms: diffuse/unified %.3f, glossy %.3f, primary and secondary water jobs %.0f/frame",
-            r.elapsed[9],r.elapsed[10],double(r.secondary.waterJobs)/r.measurements);
+        log("DX12 first segment ms: diffuse/unified %.3f, glossy %.3f, primary and secondary water jobs %.0f/frame, water overhead %llu, submerged %llu frames",
+            r.elapsed[9],r.elapsed[10],double(r.secondary.waterJobs)/r.measurements,
+            r.secondary.coveredFrames,r.secondary.submergedFrames);
     if (r.computeFrames)
     {
         for (auto& ms : r.computeMs) ms /= r.computeFrames;

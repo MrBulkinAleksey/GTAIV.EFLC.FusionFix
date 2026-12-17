@@ -1901,7 +1901,7 @@ namespace DxrReflections
                             cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+4,raster.args.Get(),33*4,4);
                         }
                         if (cameraRays)
-                            cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+8,raster.args.Get(),34*4,4);
+                            cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+8,raster.args.Get(),34*4,8);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
                         if (cb.giMode & 3u)
                         {

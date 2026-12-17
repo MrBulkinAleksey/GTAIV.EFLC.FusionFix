@@ -29,6 +29,11 @@ RWStructuredBuffer<uint> thirdArgs : register(u71);
 RWStructuredBuffer<uint> waterJobs : register(u72);
 RWStructuredBuffer<uint> waterArgs : register(u73);
 static const uint WaterJobCount = 34u;
+// Shared by visibility, composition and the existing asynchronous stats readback.
+static const uint CameraWaterState = 35u;
+static const uint CameraWaterLevel = 36u;
+static const uint WaterOverhead = 1u;
+static const uint CameraSubmerged = 2u;
 static const uint PrimaryWaterJob = 1u << 30;
 static const uint SpecularWaterJob = 1u << 31;
 RWStructuredBuffer<uint4> worldBounce : register(u42);
@@ -217,11 +222,13 @@ float WaterSample(int2 cell, bool detail)
     return detail ? detailLevels[k>>2u][k&3u] : waterLevels[k>>2u][k&3u];
 }
 
-float LocalWater(float2 pos)
+float LocalWater(float2 pos, bool requireKnown = false)
 {
     if (!waterLevelCount && !detailLevelCount) return 0.0;
     float coarse = WaterSample(int2(floor(pos*0.25))-waterGridOrigin,false);
-    if (!waterLevelCount || coarse == 65504.0) coarse = 0.0;
+    // Unmapped cells can extend the distant ocean. They cannot establish
+    // camera immersion while the producer is still populating a grid.
+    if (!waterLevelCount || coarse == 65504.0) coarse = requireKnown ? -65504.0 : 0.0;
     float2 xy = pos-float2(detailWaterOrigin)-0.5;
     if (!detailLevelCount || any(xy < -1.0) || any(xy >= 64.0)) return coarse;
     int2 base = int2(floor(xy));
@@ -238,6 +245,55 @@ float LocalWater(float2 pos)
         if (w.x*w.y > best) { best = w.x*w.y; height = z; }
     }
     return wet >= 0.5 ? height : -65504.0;
+}
+
+// A height field can also describe a river above a dry passage. Probe
+// only the segment up to the water surface. A bridge above it is irrelevant.
+// Ignore moving objects and foliage so a passing boat cannot change the medium.
+bool WaterColumnCovered(float3 origin, float depth)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = float3(0,0,1);
+    ray.TMin = 0.01;
+    ray.TMax = depth-0.01;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
+        RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(scene,RAY_FLAG_NONE,CameraMask,ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint id = q.CandidateInstanceID();
+        uint address = id*MetaStride;
+        if (instanceMeta.Load(address+160u) || ((instanceMeta.Load(address+4u)>>24u)&12u)) continue;
+        if (instanceMeta.Load(address+92u) & (1024u | 16384u | 32768u | 65536u)) continue;
+        if (AcceptCandidateAlpha(id,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+            ray.Direction,q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+    }
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+uint ClassifyCameraWater(float3 eye, out float level)
+{
+    level = -65504.0;
+    if (!(giMode & 64u) || !waterFlags) return 0u;
+    level = LocalWater(eye.xy,true);
+    float depth = level-eye.z;
+    if (!(depth > 0.05)) return 0u;
+    // A fixed world-space footprint avoids switching at narrow beams or
+    // seams as the view rotates. Stop once either side has a majority.
+    float radius = min(0.65,depth*0.25);
+    uint covered = 0u;
+    [loop] for (uint i=0u; i<5u; ++i)
+    {
+        float offset = (i&1u) ? radius : -radius;
+        float3 p = eye;
+        if (i) p.xy += i <= 2u ? float2(offset,0) : float2(0,offset);
+        if (WaterColumnCovered(p,depth)) ++covered;
+        if (covered >= 3u) return WaterOverhead;
+        if (i+1u-covered >= 3u) break;
+    }
+    return CameraSubmerged;
 }
 
 bool IntersectWater(RayDesc ray, out float distanceHit)
@@ -289,6 +345,9 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if (parity >= 21u && p.x == 0u && p.y == 0u)
     {
         rasterCounts[WaterJobCount] = 0u;
+        float level;
+        rasterCounts[CameraWaterState] = ClassifyCameraWater(EyePosition(),level);
+        rasterCounts[CameraWaterLevel] = asuint(level);
         if (waterFlags)
         {
             waterArgs[0] = 0u;
@@ -3113,12 +3172,14 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             float4 fx = glassSceneColor[p];
             if (all(isfinite(fx))) colour = colour*(1.0-saturate(fx.a))+max(0.0,fx.rgb);
         }
-        float eyeWater = ((giMode & 64u) && waterFlags) ? LocalWater(EyePosition().xy) : -65504.0;
-        if ((giMode & 64u) && surfaceWetness.w > 0.35 && !water && EyePosition().z >= eyeWater)
+        // Visibility classified the camera once, before the UAV barrier.
+        uint medium = rasterCounts[CameraWaterState];
+        if ((giMode & 64u) && surfaceWetness.w > 0.35 && !water && medium == 0u)
             colour += RainStreaks(ray,reach);
         // Underwater absorption and animated seabed caustics when camera is submerged.
-        if ((giMode & 64u) && EyePosition().z < eyeWater-0.05)
+        [branch] if (medium == CameraSubmerged)
         {
+            float eyeWater = asfloat(rasterCounts[CameraWaterLevel]);
             float3 hitPos = ray.Origin + ray.Direction * reach;
             if (solid && hitPos.z < eyeWater && hit.worldNormal.z > 0.1)
             {
