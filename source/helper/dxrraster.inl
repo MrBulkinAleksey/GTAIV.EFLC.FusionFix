@@ -1,6 +1,7 @@
 // Private members of Pass. Draw packet uploads and telemetry follow the
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
-static constexpr UINT RasterReadbackStride = 64u + 8u * sizeof(uint64_t);
+static constexpr UINT RasterSurfaceStride = 11u * sizeof(uint32_t);
+static constexpr UINT RasterReadbackStride = 64u + 8u * sizeof(uint64_t) + 8u;
 struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
@@ -21,6 +22,11 @@ struct RasterState
     bool exportGuides = false;
     ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs;
     ComPtr<ID3D12PipelineState> classifyBounce, diffuseBounce, glossyBounce;
+    ComPtr<ID3D12PipelineState> waveDiffuse, waveGlossy, waveSecond, waveThird, binBillboards;
+    ComPtr<ID3D12Resource> pathStates, continuations, directHistory[2], billboardMasks;
+    bool waveReady = false, waveFailed = false, binFailed = false, directFailed = false;
+    uint32_t cloudEpoch = 0, staticRevision = 0;
+    float cloudEye[3]{};
     bool compactReady = false, compactFailed = false;
     bool worldFailed = false;
     ComPtr<ID3D12PipelineState> hierarchy;
@@ -40,6 +46,7 @@ struct RasterState
     struct SecondaryTotals
     {
         uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
+        uint64_t waveFrames, second, third, directFrames, lutFrames;
     } secondary{};
     double elapsed[7]{}, budgetSum = 0;
     UINT measurements = 0, overBudget = 0;
@@ -162,8 +169,8 @@ void CreateRasterTargets()
     memory.Type = D3D12_HEAP_TYPE_UPLOAD;
     Check(device->CreateCommittedResource(&memory,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_GENERIC_READ,
         nullptr,IID_PPV_ARGS(&r.upload)),"raster packet upload");
-    if (uint64_t(texWidth)*texHeight > UINT_MAX/48u) throw std::runtime_error("oversized G-buffer");
-    r.gbuffer = MakeBuffer(texWidth*texHeight*48u);
+    if (uint64_t(texWidth)*texHeight > UINT_MAX/RasterSurfaceStride) throw std::runtime_error("oversized G-buffer");
+    r.gbuffer = MakeBuffer(texWidth*texHeight*RasterSurfaceStride);
     r.deviceDepth = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R32_FLOAT);
     r.motion = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16_FLOAT);
     for (auto& h : r.history) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -236,6 +243,14 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary.cloudFrames += (sample.giMode & 2097152u) != 0;
         r.secondary.nrdFrames += (sample.giMode & 8388608u) != 0;
         r.secondary.compactFrames += (sample.giMode & 32768u) != 0;
+        r.secondary.directFrames += (sample.giMode & RasterDirectHistory) != 0;
+        r.secondary.lutFrames += (sample.giMode & 2097152u) && ((sample.giMode & RasterResetSky) || !(sample.frame & 3u));
+        if (sample.giMode & RasterWavefront)
+        {
+            ++r.secondary.waveFrames;
+            r.secondary.second += counters[32];
+            r.secondary.third += counters[33];
+        }
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
         r.secondary.rays += counters[8];
@@ -251,11 +266,12 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
-        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), clouds %u/60, NRD %u/60, compact %u/60",
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), clouds %u/60, NRD %u/60, compact %u/60, wavefront %u/60, second %.0f, third %.0f, DI %u/60, sky LUT %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
             t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued),
-            double(t.worldHits)/r.measurements,UINT(t.worldFrames),UINT(t.cloudFrames),UINT(t.nrdFrames),UINT(t.compactFrames));
+            double(t.worldHits)/r.measurements,UINT(t.worldFrames),UINT(t.cloudFrames),UINT(t.nrdFrames),UINT(t.compactFrames),
+            UINT(t.waveFrames),double(t.second)/r.measurements,double(t.third)/r.measurements,UINT(t.directFrames),UINT(t.lutFrames));
         r.secondary = {};
     }
     if (adaptive)
@@ -404,7 +420,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         if (!r.upload)
         {
             CreateRasterTargets();
-            log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*72/1048576.0);
+            log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*(RasterSurfaceStride+64)/1048576.0);
         }
         if (r.exportGuides && !r.diffuseAlbedo)
         {
@@ -433,7 +449,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 {
                     if (!r.endpoints)
                     {
-                        const uint64_t bytes = uint64_t(texWidth)*texHeight*32;
+                        const uint64_t bytes = uint64_t(texWidth)*texHeight*4;
                         if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
                         r.endpoints = MakeBuffer(UINT(bytes));
                     }
@@ -446,6 +462,57 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             {
                 r.compactFailed = true;
                 log("DX12 compacted bounce unavailable, keeping unified pass: %s",ex.what());
+            }
+        }
+        if (cameraRays && mode == 22u && r.compactReady && !r.waveReady && !r.waveFailed)
+        {
+            try
+            {
+                if (Pipeline(r.waveDiffuse,log,"WaveDiffuse",DxrWaveDiffuseShader) &&
+                    Pipeline(r.waveGlossy,log,"WaveGlossy",DxrWaveGlossyShader) &&
+                    Pipeline(r.waveSecond,log,"WaveSecond",DxrWaveSecondShader) &&
+                    Pipeline(r.waveThird,log,"WaveThird",DxrWaveThirdShader))
+                {
+                    const uint64_t pixels = uint64_t(texWidth)*texHeight;
+                    if (pixels*36 > 384ull*1024*1024) throw std::runtime_error("path buffers above 384 MiB");
+                    auto paths = MakeBuffer(UINT(pixels*32));
+                    r.continuations = MakeBuffer(UINT(pixels*4));
+                    r.pathStates = std::move(paths);
+                    r.waveReady = true;
+                    log("DX12 wavefront PT ready, %.1f MiB",double(pixels)*36/1048576);
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                r.waveFailed = true;
+                log("DX12 wavefront unavailable, keeping unified PT: %s",ex.what());
+            }
+        }
+        if (cameraRays && !r.directHistory[0] && !r.directFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Reservoirs))
+        {
+            try
+            {
+                auto first = MakeBuffer(texWidth*texHeight*8);
+                r.directHistory[1] = MakeBuffer(texWidth*texHeight*8);
+                r.directHistory[0] = std::move(first);
+            }
+            catch (const std::exception& ex)
+            {
+                r.directFailed = true;
+                log("DX12 direct light history unavailable: %s",ex.what());
+            }
+        }
+        if (cameraRays && !r.billboardMasks && !r.binFailed)
+        {
+            try
+            {
+                if (Pipeline(r.binBillboards,log,"BinBillboards",DxrBinBillboardsShader))
+                    r.billboardMasks = MakeBuffer(((texWidth+63)/64)*((texHeight+63)/64)*256);
+            }
+            catch (const std::exception& ex)
+            {
+                r.binFailed = true;
+                log("DX12 billboard bins unavailable: %s",ex.what());
             }
         }
         if ((!cameraRays || rasterPrimary) && !r.visibility && !r.visibilityFailed)

@@ -50,6 +50,11 @@
 #include "dxr_ClassifyRasterBounce.h"
 #include "dxr_DiffuseRasterBounce.h"
 #include "dxr_GlossyRasterBounce.h"
+#include "dxr_WaveDiffuse.h"
+#include "dxr_WaveGlossy.h"
+#include "dxr_WaveSecond.h"
+#include "dxr_WaveThird.h"
+#include "dxr_BinBillboards.h"
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 #include "dxr_FilterRasterWide.h"
@@ -228,6 +233,11 @@ namespace DxrReflections
             return true;
         }
     };
+
+    constexpr uint32_t RasterWavefront = 1u << 24;
+    constexpr uint32_t RasterDirectHistory = 1u << 25;
+    constexpr uint32_t RasterParticleBins = 1u << 26;
+    constexpr uint32_t RasterResetSky = 1u << 27;
 
     template <UINT FrameSlots>
     class Pass
@@ -724,6 +734,9 @@ namespace DxrReflections
                     if (rasterView && frame->Fx.Debug >= 21u)
                     {
                         cb.flags |= frame->Flags & F::Fog;
+                        if (cameraRays && !(frame->Fx.Paint.DisabledQuality & 1u) &&
+                            (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache))
+                            cb.flags |= F::Probes;
                         // Independent DX12 camera always renders volumetric fog whenever
                         // the scene supplies non-zero fog density (no RAGE fog fallback).
                         if (rasterView && (frame->FogDensity > 0.f || frame->FogLightDensity > 0.f))
@@ -733,7 +746,7 @@ namespace DxrReflections
                 // Keep individual optional passes independent on low-memory devices.
                 auto prepare = [&](uint32_t flag, auto create)
                 {
-                    if ((!lighting && !(sceneView && rasterView && flag == F::Fog)) || !(cb.flags & flag)) return;
+                    if ((!lighting && !(sceneView && rasterView && (flag == F::Fog || flag == F::Probes))) || !(cb.flags & flag)) return;
                     if (!(unavailable & flag))
                     {
                         try { create(); }
@@ -1148,10 +1161,13 @@ namespace DxrReflections
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 // Both reservoirs refer to the same previous frame's lamp ranking.
                 const bool useReservoirs = lighting && surfaceLighting && previousLighting && (cb.flags & F::Reservoirs);
-                const bool trackLights = useReservoirs || fog.cache;
-                if (!trackLights || !(cb.flags & F::HistoryValid)) lightHistory.Reset();
+                const bool directHistory = cameraRays && raster.directHistory[0] &&
+                    !(scene.RasterDisabled() & Protocol::RasterDisable::Reservoirs);
+                const bool trackLights = useReservoirs || fog.cache || directHistory;
+                if (!trackLights || (!directHistory && !(cb.flags & F::HistoryValid))) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
                 cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
+                const uint32_t cloudEpoch = cb.cacheEpoch ^ (quantize(frame->CloudCover)*0x9e3779b9u);
                 if (rasterView && sceneView)
                 {
                     const auto options = scene.RasterDisabled();
@@ -1195,19 +1211,37 @@ namespace DxrReflections
                         raster.cloudBaseVol && raster.cloudDetailVol && raster.skyCloudLutTex &&
                         raster.skyTransmittanceLut && raster.cloudsHistory[0])
                         cb.giMode |= 2097152u;
-                    const bool singleStep = frame->Fx.Debug == 21u ||
-                        (frame->Fx.Debug == 22u && (cb.giMode & 16u) && (!mixedLengths || (options & Protocol::RasterExperiment::CompactedBounce)));
-                    if (singleStep && !(cb.giMode & 256u) &&
-                        (options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect)
-                        cb.giMode |= 32768u;
+                    const bool multiple = frame->Fx.Debug == 22u && (mixedLengths || !(cb.giMode & 16u));
+                    if ((options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect &&
+                        !(options & Protocol::RasterExperiment::ForceQueue) && frame->Fx.Debug >= 21u &&
+                        (!multiple || (raster.waveReady && !(options & Protocol::RasterDisable::BounceQueue))))
+                    {
+                        cb.giMode = (cb.giMode & ~256u) | 32768u;
+                        if (multiple) cb.giMode |= RasterWavefront;
+                    }
+                    if (directHistory) cb.giMode |= RasterDirectHistory;
+                    if (cameraRays && raster.billboardMasks && extras.billboardCount) cb.giMode |= RasterParticleBins;
                     if (raster.nrdReady && (cb.giMode & 8u) && (cb.giMode & 32768u))
                         cb.giMode |= 8388608u;
                     // Optional pipelines may become ready between frames.
                     // Their histories must start with the correct channel layout.
-                    if ((cb.giMode ^ raster.lastGiMode) & (32768u | 2097152u | 8388608u))
+                    if ((cb.giMode ^ raster.lastGiMode) & (32768u | 2097152u | 8388608u | RasterDirectHistory | 4194304u))
                     {
                         cb.giMode &= ~4u;
                         if (cb.giMode & 2u) cb.giMode ^= 3u;
+                    }
+                    if (cb.giMode & 2097152u)
+                    {
+                        bool resetSky = !(cb.giMode & 4u) || cloudEpoch != raster.cloudEpoch;
+                        for (UINT axis=0;axis<3;++axis)
+                            resetSky |= std::abs(cb.eyePosition[axis]-raster.cloudEye[axis]) > 8.f;
+                        if (resetSky) cb.giMode |= RasterResetSky;
+                    }
+                    if (cameraRays)
+                    {
+                        cb.probeHistory = (cb.giMode & 4u) && probeReady && (cb.flags & F::Probes) &&
+                            raster.staticRevision == scene.StaticRevision();
+                        cb.cacheEpoch = cloudEpoch ^ (scene.StaticRevision()*0x85ebca6bu);
                     }
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
@@ -1225,6 +1259,9 @@ namespace DxrReflections
                 if (simulateWaves)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + DetailsOffset, &ripples.details, sizeof(ripples.details));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SceneExtrasOffset, &extras, sizeof(extras));
+                if (cameraRays)
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + WaterOffset,
+                        &scene.WaterMap(), sizeof(Protocol::WaterGrid));
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 const bool useTree = cb.lightCount >= 64;
@@ -1472,7 +1509,8 @@ namespace DxrReflections
                         // with direct-queue visibility rasterization & primary ray resolve.
                         // Only runs asynchronously once cloudVolumeBuilt is true and skyCloudLutTex
                         // is already in UNORDERED_ACCESS from the end of the previous frame.
-                        const bool asyncCloudLut = (cb.giMode & 2097152u) && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
+                        const bool refreshLut = (cb.giMode & RasterResetSky) || !(cb.frame & 3u);
+                        const bool asyncCloudLut = (cb.giMode & 2097152u) && refreshLut && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
                         const bool needGrid = changes.gridState && !skipLightGridDispatch;
                         // CloudShadowAt samples the base volume in IntegrateFog. The
                         // initial UAV -> SRV transition is recorded after the join.
@@ -1497,6 +1535,7 @@ namespace DxrReflections
                         if (!overlapped) dispatchGrid();
                         cmd->SetPipelineState(raster.unpack.Get());
                         cmd->Dispatch(gx,gy,1);
+                        TransitionLighting(cmd,raster.motion.Get(),true);
                         UavBarrier(cmd,nullptr);
                         rasterStamp(2);
                         if (overlapped) joinAsync();
@@ -1511,7 +1550,7 @@ namespace DxrReflections
                                 TransitionLighting(cmd, raster.skyTransmittanceLut.Get(), true);
                                 raster.cloudVolumeBuilt = true;
                             }
-                            if (!overlapped || !asyncCloudLut)
+                            if (refreshLut && (!overlapped || !asyncCloudLut))
                             {
                                 if (raster.skyCloudLutSrv)
                                 {
@@ -1523,6 +1562,11 @@ namespace DxrReflections
                             }
                             TransitionLighting(cmd, raster.skyCloudLutTex.Get(), true);
                             raster.skyCloudLutSrv = true;
+                            if (refreshLut)
+                            {
+                                raster.cloudEpoch = cloudEpoch;
+                                std::memcpy(raster.cloudEye,cb.eyePosition,sizeof(raster.cloudEye));
+                            }
                             const UINT halfW = (width + 1u) / 2u, halfH = (height + 1u) / 2u;
                             cmd->SetPipelineState(raster.renderClouds.Get());
                             cmd->Dispatch((halfW + 7u) / 8u, (halfH + 7u) / 8u, 1);
@@ -1533,6 +1577,18 @@ namespace DxrReflections
                             if (!overlapped) integrate(cmd);
                             TransitionLighting(cmd,froxels.Get(),true);
                         }
+                        if (cameraRays && (cb.flags & F::Probes))
+                        {
+                            cmd->SetPipelineState(psoProbes.Get());
+                            cmd->Dispatch(2,2,8);
+                            UavBarrier(cmd,nullptr);
+                        }
+                        if (cb.giMode & RasterParticleBins)
+                        {
+                            cmd->SetPipelineState(raster.binBillboards.Get());
+                            cmd->Dispatch((width+63)/64,(height+63)/64,1);
+                            UavBarrier(cmd,raster.billboardMasks.Get());
+                        }
                         rasterStamp(3);
                         if (cb.giMode & 8388608u)
                             nrd.TransitionExternal(cmd, nrd.inPenumbra, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1542,22 +1598,36 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nativeOutput);
+                            if (cb.giMode & 8388608u) UavBarrier(cmd,raster.filterScratch.Get());
                             if (cb.giMode & 32768u)
                             {
                                 cmd->SetPipelineState(raster.classifyBounce.Get());
                                 cmd->Dispatch(gx,gy,1);
-                                UavBarrier(cmd,raster.endpoints.Get());
-                                BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
-                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false);
-                                cmd->CopyBufferRegion(raster.dispatchArgs.Get(),0,raster.args.Get(),64,24);
-                                BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
-                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_COPY_DEST,true);
-                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
-                                cmd->SetPipelineState(raster.diffuseBounce.Get());
-                                cmd->ExecuteIndirect(indirect.Get(),1,raster.dispatchArgs.Get(),0,nullptr,0);
-                                cmd->SetPipelineState(raster.glossyBounce.Get());
-                                cmd->ExecuteIndirect(indirect.Get(),1,raster.dispatchArgs.Get(),12,nullptr,0);
-                                BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
+                                auto dispatchQueue = [&](UINT offset, ID3D12PipelineState* first, ID3D12PipelineState* second = nullptr)
+                                {
+                                    UavBarrier(cmd,nullptr);
+                                    BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
+                                    BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false);
+                                    cmd->CopyBufferRegion(raster.dispatchArgs.Get(),0,raster.args.Get(),offset*4,second ? 24 : 12);
+                                    BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
+                                    BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_COPY_DEST,true);
+                                    BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
+                                    cmd->SetPipelineState(first);
+                                    cmd->ExecuteIndirect(indirect.Get(),1,raster.dispatchArgs.Get(),0,nullptr,0);
+                                    if (second)
+                                    {
+                                        cmd->SetPipelineState(second);
+                                        cmd->ExecuteIndirect(indirect.Get(),1,raster.dispatchArgs.Get(),12,nullptr,0);
+                                    }
+                                    BufferUse(cmd,raster.dispatchArgs.Get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
+                                };
+                                if (cb.giMode & RasterWavefront)
+                                {
+                                    dispatchQueue(16,raster.waveDiffuse.Get(),raster.waveGlossy.Get());
+                                    dispatchQueue(26,raster.waveSecond.Get());
+                                    dispatchQueue(30,raster.waveThird.Get());
+                                }
+                                else dispatchQueue(16,raster.diffuseBounce.Get(),raster.glossyBounce.Get());
                             }
                             else
                             {
@@ -1573,6 +1643,8 @@ namespace DxrReflections
                             cmd->SetPipelineState(raster.composite.Get());
                             cmd->Dispatch(gx,gy,1);
                         }
+                        if (frame->Fx.Debug >= 21u)
+                            UavBarrier(cmd,raster.moments[cb.frame & 1u].Get());
                         rasterStamp(6);
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
                         if ((cb.giMode & 2097152u) && raster.skyCloudLutSrv)
@@ -1636,6 +1708,7 @@ namespace DxrReflections
                             cmd->SetPipelineState(raster.postFxCombine.Get());
                             cmd->Dispatch(gx,gy,1);
                         }
+                        TransitionLighting(cmd,raster.motion.Get(),false);
                         rasterStamp(7);
                         rememberGrid();
                         const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
@@ -1645,6 +1718,11 @@ namespace DxrReflections
                                 8u,raster.readback.Get(),RasterReadbackStride*slot+64u);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
                         cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot,raster.args.Get(),0,64);
+                        if (cb.giMode & RasterWavefront)
+                        {
+                            cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot+128,raster.args.Get(),29*4,4);
+                            cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot+132,raster.args.Get(),33*4,4);
+                        }
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
                         if (cb.giMode & 3u)
                         {
@@ -1653,6 +1731,9 @@ namespace DxrReflections
                         }
                         raster.pending[slot] = true;
                         raster.lastFrame = cb.frame;
+                        probeReady = cameraRays && (cb.flags & F::Probes);
+                        if (probeReady) probes.Swap(nextProbes);
+                        raster.staticRevision = scene.StaticRevision();
                         raster.lastMode = frame->Fx.Debug;
                         raster.lastGiMode = cb.giMode;
                         raster.lastDisabled = scene.RasterDisabled();
@@ -1896,9 +1977,9 @@ namespace DxrReflections
         static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
-        static constexpr UINT SrvCount = 33;
+        static constexpr UINT SrvCount = 34;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 64;
+        static constexpr UINT UavCount = 69;
         DxrNrd::Denoiser<FrameSlots> nrd;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
@@ -1916,7 +1997,8 @@ namespace DxrReflections
         static constexpr UINT64 DetailsOffset = TreeOffset + sizeof(LightTree);
         static constexpr UINT64 SceneExtrasOffset = DetailsOffset + sizeof(Ripples::Details);
         static_assert(SceneExtrasOffset + sizeof(SceneExtras) - NeeOffset == 28640);
-        static constexpr UINT64 EffectsOffset = (SceneExtrasOffset + sizeof(SceneExtras) + 255) & ~UINT64(255);
+        static constexpr UINT64 WaterOffset = SceneExtrasOffset + sizeof(SceneExtras);
+        static constexpr UINT64 EffectsOffset = (WaterOffset + sizeof(Protocol::WaterGrid) + 255) & ~UINT64(255);
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);
@@ -2833,10 +2915,16 @@ namespace DxrReflections
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
             bufferView(35, receivers.Get(), 24);
-            bufferView(36, raster.gbuffer.Get(), 48);
+            bufferView(36, raster.gbuffer.Get(), RasterSurfaceStride);
+            makeTexSrv(33, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
             bufferView(37, raster.args.Get());
             bufferView(42, raster.worldCache.Get(), 16);
-            bufferView(43, raster.endpoints.Get(), 32);
+            bufferView(43, raster.endpoints.Get(), 4);
+            bufferView(64, raster.pathStates.Get(), 32);
+            bufferView(65, raster.continuations.Get(), 4);
+            bufferView(66, raster.directHistory[0].Get(), 8);
+            bufferView(67, raster.directHistory[1].Get(), 8);
+            bufferView(68, raster.billboardMasks.Get(), 4);
             makeTexUav(UavBase + 40, raster.deviceDepth.Get(), DXGI_FORMAT_R32_FLOAT);
             makeTexUav(UavBase + 41, raster.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
             makeTexUav(UavBase + 38, raster.history[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

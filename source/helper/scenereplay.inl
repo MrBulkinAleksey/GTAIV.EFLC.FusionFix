@@ -18,7 +18,7 @@ namespace SceneReplay
     {
         auto file = Open(output,L"wbx");
         std::unordered_set<uint64_t> meshes, textures;
-        std::fprintf(file.get(),"protocol %u frames %u\n",RS::Version,reader.Count());
+        std::fprintf(file.get(),"protocol %u frames %u\n",reader.ProtocolVersion(),reader.Count());
         for (uint32_t i=0; i<reader.Count(); ++i)
         {
             auto r = reader.Next(packet);
@@ -27,6 +27,13 @@ namespace SceneReplay
                 packet.Frame.LightCount,r.geometry,r.textures);
             std::fprintf(file.get(),"billboards %u horizon %u vertices %u indices %u\n",
                 packet.BillboardCount,packet.FarHorizonSerial,packet.FarVertexCount,packet.FarIndexCount);
+            unsigned wet = 0, dry = 0;
+            for (auto code : packet.WaterMap.cells)
+            {
+                wet += code && code <= packet.WaterMap.count;
+                dry += code == 255;
+            }
+            std::fprintf(file.get(),"water levels %u wet cells %u dry cells %u\n",packet.WaterMap.count,wet,dry);
             const auto& f = packet.Frame;
             std::fprintf(file.get(),"eye %.4f %.4f %.4f sun %.4f %.4f %.4f intensity %.4f ambient %.4f fog %.6f\n",
                 f.EyePosition[0],f.EyePosition[1],f.EyePosition[2],f.SunDirection[0],f.SunDirection[1],

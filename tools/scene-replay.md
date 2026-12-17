@@ -1,6 +1,6 @@
 # RenderScene with GTA IV
 
-The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 2 with scene protocol 42. The reader also accepts format 1 with protocol 42. Those recordings lack billboard and horizon data. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 3 with scene protocol 43. The reader also accepts formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Both older formats lack the water grid. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
 
 ## Start without game assets
 
@@ -117,7 +117,7 @@ Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene rel
 
 The replay arguments are input, output BMP, optional view (default 21), one-based frame (0 selects the last), history length (default 0), optional material list and optional view settings file. Use `-` to skip the material list when passing view settings. Exit status 0 indicates success. Supported views are 15 static, 17 albedo, 18 normals, 19 surface, 20 motion, 21 hybrid and 22 path tracing.
 
-The archive contains game-provided scene data, including lights, poses, camera transforms, effects and uploaded textures. Format 2 stores particle billboards every frame and replaces the far horizon mesh when its serial changes. Check both counts with `--scene-info`. Independent views 21 and 22 can reconstruct water at sea level from recorded water flags. It excludes shared screen textures, water coverage, original colour and depth, UI, upscaling and presentation. Sky can show through missing geometry. Comparison view 16 and reduced-pass view 23 require the game. The BMP uses fixed tone mapping for lit views and a display gamma curve. Renderer timings here include a different workload from live gameplay. Verify performance and final appearance in the game.
+The archive contains game-provided scene data, including lights, poses, camera transforms, effects and uploaded textures. Format 2 stores particle billboards every frame and replaces the far horizon mesh when its serial changes. Check both counts with `--scene-info`. Format 3 also records the 64×64 water grid after each frame header. Scene inspection reports height and cell counts. Views 21 and 22 use sea level where coverage is unknown. Archives exclude shared screen textures, the screen water mask, original colour and depth, UI, upscaling and presentation. Sky can show through missing geometry. Comparison view 16 and reduced-pass view 23 require the game. The BMP uses fixed tone mapping for lit views and a display gamma curve. Renderer timings here include a different workload from live gameplay. Verify performance and final appearance in the game.
 
 ## Material experiments
 

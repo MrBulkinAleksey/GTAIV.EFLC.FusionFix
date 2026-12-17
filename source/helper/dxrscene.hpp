@@ -190,6 +190,7 @@ namespace DxrScene
         ID3D12Resource* PaneTop() const { return subsetCounts[0] ? subsets[0].Get() : Top(); }
         ID3D12Resource* EmitterTop() const { return subsetCounts[1] ? subsets[1].Get() : Top(); }
         ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
+        uint32_t StaticRevision() const { return staticRevision; }
         uint32_t SurfaceNormalWords() const { return normalWords; }
         ID3D12Resource* SurfaceUvs() const { return normalBuffer.Get(); }
         uint32_t SurfaceUvWords() const { return normalWords; }
@@ -401,6 +402,7 @@ namespace DxrScene
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
         void ConfirmReducedRaster() const { shared->RasterSerial = shared->FrameSerial; }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
+        const Protocol::WaterGrid& WaterMap() const { return shared->WaterMap; }
         const Protocol::FrameData* Frame() const
         {
             return shared && shared->Signature == Protocol::Magic ? &shared->Frame : nullptr;
@@ -417,6 +419,7 @@ namespace DxrScene
         };
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         mutable VisibilityGrid staticGrid{};
+        uint32_t staticRevision = 0;
         mutable bool staticGridValid = false;
         mutable unsigned visibilityHits = 0, visibilityBuilds = 0;
         struct GlassBounds
@@ -1889,7 +1892,9 @@ namespace DxrScene
             const auto* smooth = !dynamic && (mesh.Flags & Protocol::GeometryFlags::HasNormals) ?
                 reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes +
                     uint64_t(mesh.Vertices)*4*(int(hasUvs)+int(hasColors))) : nullptr;
-            std::vector<uint32_t> uvs(smoothBase + (smooth ? triCount * 3u : 0u), 0u);
+            // Density is indexed backwards from UV0. Keep all other stream offsets relative to UV0.
+            std::vector<uint32_t> attributes(triCount + smoothBase + (smooth ? triCount * 3u : 0u), 0u);
+            auto* uvs = attributes.data() + triCount;
             for (uint32_t t = 0; t < triCount; ++t)
             {
                 const uint32_t i0 = idx[t * 3 + 0];
@@ -1950,12 +1955,20 @@ namespace DxrScene
                         uvs[c + 1] = vertColors[i1];
                         uvs[c + 2] = vertColors[i2];
                     }
-                    if (tangents)
+                    if (vertUvs)
                     {
                         const float du = halfValue(vertUvs[i1]) - halfValue(vertUvs[i0]);
                         const float dv = halfValue(vertUvs[i1] >> 16) - halfValue(vertUvs[i0] >> 16);
                         const float eu = halfValue(vertUvs[i2]) - halfValue(vertUvs[i0]);
                         const float ev = halfValue(vertUvs[i2] >> 16) - halfValue(vertUvs[i0] >> 16);
+                        const float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+                        const float area = std::sqrt(nx*nx + ny*ny + nz*nz);
+                        if (area > 1e-10f)
+                        {
+                            const float scale = std::sqrt(std::abs(du*ev-dv*eu)/area);
+                            if (std::isfinite(scale)) std::memcpy(&attributes[triCount-1-t], &scale, sizeof(scale));
+                        }
+                        if (!tangents) continue;
                         const float sign = du * ev < dv * eu ? -1.0f : 1.0f;
                         uvs[tangentBase + t * 2] = Protocol::PackOctNormal(sign*(ux*ev-vx*dv), sign*(uy*ev-vy*dv), sign*(uz*ev-vz*dv));
                         uvs[tangentBase + t * 2 + 1] = Protocol::PackOctNormal(sign*(vx*du-ux*eu), sign*(vy*du-uy*eu), sign*(vz*du-uz*eu));
@@ -2049,19 +2062,19 @@ namespace DxrScene
             entry.emitters = std::move(guides);
             if (hasBlockers)
             {
-                entry.blockerOffset = static_cast<uint32_t>(uvs.size());
-                uvs.resize(uvs.size() + sizeof(blockers)/sizeof(uint32_t));
-                std::memcpy(uvs.data()+entry.blockerOffset, blockers, sizeof(blockers));
+                const auto first = attributes.size();
+                entry.blockerOffset = static_cast<uint32_t>(first-triCount);
+                attributes.resize(first + sizeof(blockers)/sizeof(uint32_t));
+                std::memcpy(attributes.data()+first,blockers,sizeof(blockers));
             }
             if (!dynamic && (shared->Frame.SceneEpoch & Protocol::RasterEpoch))
             {
-                // Relocate with the existing attribute arena, including repacks.
-                entry.rasterOffset = uint32_t(entry.normals.size() + uvs.size());
-                const auto first = uvs.size();
-                uvs.resize(first + (vertexBytes + indexBytes) / 4);
-                std::memcpy(uvs.data()+first,data,vertexBytes+indexBytes);
+                const auto first = attributes.size();
+                entry.rasterOffset = uint32_t(entry.normals.size() + first);
+                attributes.resize(first + (vertexBytes + indexBytes) / 4);
+                std::memcpy(attributes.data()+first,data,vertexBytes+indexBytes);
             }
-            entry.uvs = std::move(uvs);
+            entry.uvs = std::move(attributes);
             entry.colors = hasColors;
             entry.smoothOffset = smooth ? smoothBase : 0u;
             entry.tangents = tangents;
@@ -2750,14 +2763,17 @@ namespace DxrScene
             const auto* fixed = shared->Instances + dynamic;
             const bool ordered = !(shared->Frame.Fx.Paint.DisabledQuality & 262144u);
             bool reuseStatic = motion;
+            bool geometryChanged = false;
             if (!motion)
             {
                 const auto oldSize = uint32_t(slotOrder.size());
                 // Texture uploads may invalidate metadata without changing
                 // any input slots. Keep the permutation in that case too.
+                // Moving actors can change the prefix length without changing the world.
+                geometryChanged = staticPacket.size() != total-dynamic ||
+                    (total > dynamic && std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)) != 0);
                 const bool sameTail = ordered && oldSize == total && previousDynamicCount == dynamic &&
-                    total > dynamic && staticPacket.size() == total-dynamic &&
-                    std::memcmp(staticPacket.data(),fixed,staticPacket.size()*sizeof(*fixed)) == 0;
+                    total > dynamic && !geometryChanged;
                 reuseStatic = sameTail && comparable && !newBottoms && !shared->TextureBytes && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
                     std::all_of(shared->Instances,shared->Instances+dynamic,
@@ -3023,11 +3039,11 @@ namespace DxrScene
                     }
                 }
                 meta.triangleOffset = bottom.triangleOffset;
-                meta.uvOffset = meta.triangleOffset + bottom.NormalWords();
+                meta.uvOffset = meta.triangleOffset + bottom.NormalWords() + tris;
                 meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
                 meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
                 if (bottom.poseFlags & Bottom::TangentPairs)
-                    meta.tangentOffset = meta.uvOffset - tris*2u;
+                    meta.tangentOffset = meta.uvOffset - tris*3u;
                 if (bottom.poseFlags & Bottom::Corners)
                     meta.motionAndNormals = (meta.triangleOffset + tris) << 1;
                 else if (bottom.smoothOffset)
@@ -3296,6 +3312,7 @@ namespace DxrScene
             placedEmissive = emissives;
             shared->BuiltInstances = placed;
             shared->ResidentMeshes = static_cast<uint32_t>(bottoms.size());
+            if (geometryChanged || evicted || compacted || newBottoms) ++staticRevision;
             return newBottoms;
         }
     };

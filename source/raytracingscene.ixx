@@ -194,6 +194,55 @@ namespace
 
     using SignUV = std::array<float, 6>;
 
+    // The collector owns this rolling cache. Publish only the immutable snapshot.
+    void CollectWater(const float* centre, RayTracingSceneProtocol::WaterGrid& grid, uint64_t now)
+    {
+        struct Cell { int x, y; float height; uint64_t updated; };
+        static Cell cells[4096]{};
+        static const auto order = []
+        {
+            std::array<int,4096> indices{};
+            for (int i=0;i<4096;++i) indices[i] = i;
+            auto distance = [](int i)
+            {
+                const int x = i%64-32, y = i/64-32;
+                return x*x+y*y;
+            };
+            std::sort(indices.begin(),indices.end(),[&](int a, int b){ return distance(a)<distance(b); });
+            return indices;
+        }();
+        grid.x = int(std::floor(centre[0]*0.25f))-32;
+        grid.y = int(std::floor(centre[1]*0.25f))-32;
+        grid.count = 1;
+        grid.heights[0] = 0.f;
+        unsigned budget = 64;
+        for (int i : order)
+        {
+            const int x = grid.x+i%64, y = grid.y+i/64;
+            auto& cell = cells[(x&63)+64*(y&63)];
+            const bool known = cell.updated && cell.x == x && cell.y == y;
+            if (budget && (!known || now-cell.updated >= 12000))
+            {
+                --budget;
+                float z = 0.f;
+                const bool wet = Natives::GetWaterHeightNoWaves(4.f*x+2.f,4.f*y+2.f,centre[2]+10.f,&z)
+                    && std::isfinite(z) && std::abs(z)<1000.f;
+                cell = {x,y,wet ? z : -65504.f,now};
+            }
+            else if (!known) continue;
+            if (cell.height == -65504.f)
+            {
+                grid.cells[i] = 255;
+                continue;
+            }
+            uint32_t level = 0;
+            while (level < grid.count && std::abs(grid.heights[level]-cell.height)>0.08f) ++level;
+            if (level >= 16) continue;
+            if (level == grid.count) grid.heights[grid.count++] = cell.height;
+            grid.cells[i] = static_cast<uint8_t>(level+1);
+        }
+    }
+
     struct Snapshot
     {
         std::shared_ptr<const std::vector<Instance>> world;
@@ -210,6 +259,7 @@ namespace
         uint64_t geometrySerial = 0;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
+        RayTracingSceneProtocol::WaterGrid water{};
     };
 
     // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
@@ -5756,57 +5806,8 @@ namespace
                 inst.objectToWorld[2][2] = 1.0f;
                 stats.triangles += grassMesh->indices.size() / 3;
             }
-            // Elevated local water surfaces (swimming pools, park ponds, fountains with z > 0.25 m).
-            static std::shared_ptr<const Mesh> elevatedWaterMesh;
-            static uint64_t waterRefresh = 0;
-            static float waterOrigin[3]{};
-            const float wdx = centre[0] - waterOrigin[0], wdy = centre[1] - waterOrigin[1], wdz = centre[2] - waterOrigin[2];
-            if (!elevatedWaterMesh || now - waterRefresh >= 1500 || wdx * wdx + wdy * wdy + wdz * wdz > 36.0f)
-            {
-                waterRefresh = now;
-                std::copy_n(centre, 3, waterOrigin);
-                auto wmesh = std::make_shared<Mesh>();
-                for (int gy = -4; gy <= 4; ++gy)
-                {
-                    for (int gx = -4; gx <= 4; ++gx)
-                    {
-                        const float wx = std::floor(centre[0] * 0.25f) * 4.0f + float(gx) * 4.0f + 2.0f;
-                        const float wy = std::floor(centre[1] * 0.25f) * 4.0f + float(gy) * 4.0f + 2.0f;
-                        float wz = 0.0f;
-                        if (Natives::GetWaterHeightNoWaves(wx, wy, centre[2] + 6.0f, &wz) &&
-                            std::isfinite(wz) && wz > 0.25f && wz < centre[2] + 10.0f)
-                        {
-                            const uint32_t base = static_cast<uint32_t>(wmesh->positions.size());
-                            wmesh->positions.push_back({ wx - 2.0f, wy - 2.0f, wz });
-                            wmesh->positions.push_back({ wx + 2.0f, wy - 2.0f, wz });
-                            wmesh->positions.push_back({ wx + 2.0f, wy + 2.0f, wz });
-                            wmesh->positions.push_back({ wx - 2.0f, wy + 2.0f, wz });
-                            wmesh->indices.push_back(base + 0); wmesh->indices.push_back(base + 1); wmesh->indices.push_back(base + 2);
-                            wmesh->indices.push_back(base + 0); wmesh->indices.push_back(base + 2); wmesh->indices.push_back(base + 3);
-                        }
-                    }
-                }
-                if (!wmesh->indices.empty())
-                {
-                    wmesh->id = ++nextMeshId;
-                    wmesh->albedoRgb8 = 0x001A3642u;
-                    wmesh->materialFlags = Protocol::InstanceFlags::ThinGlass;
-                    elevatedWaterMesh = std::move(wmesh);
-                }
-                else
-                    elevatedWaterMesh.reset();
-            }
-            if (elevatedWaterMesh && !elevatedWaterMesh->indices.empty() && snapshot->instances.size() < Protocol::MaxInstances)
-            {
-                auto& inst = snapshot->instances.emplace_back();
-                inst.mesh = elevatedWaterMesh;
-                inst.flags = Protocol::InstanceFlags::Object;
-                inst.objectToWorld[0][0] = 1.0f;
-                inst.objectToWorld[1][1] = 1.0f;
-                inst.objectToWorld[2][2] = 1.0f;
-                stats.triangles += elevatedWaterMesh->indices.size() / 3;
-            }
         }
+        if (independentView) CollectWater(centre,snapshot->water,now);
         // Keep only moving parts in the dynamic prefix. Consecutive materials
         // of a rigid submodel share one pose and reuse their existing BLAS.
         int32_t lastHandle = -1;
@@ -6911,6 +6912,8 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         FillFrameData(shared.Frame);
+        if (snapshot) shared.WaterMap = snapshot->water;
+        else shared.WaterMap = {};
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
@@ -6934,7 +6937,7 @@ namespace
                 link.auditSubmitted = 0;
             }
             // Cap per-frame BLAS uploads at 48 meshes so initial scene streaming and teleports
-            // stay well below the 2-second Windows GPU TDR limit while keeping protocol v42 unchanged.
+            // stay well below the 2-second Windows GPU TDR limit during initial uploads.
             constexpr uint32_t RuntimeMaxNewMeshes = 48u;
             if (shared.MeshResultCount != 0)
                 link.newMeshLimit = (std::min)(link.newMeshLimit + Connection::StartupMeshBatchStep, RuntimeMaxNewMeshes);

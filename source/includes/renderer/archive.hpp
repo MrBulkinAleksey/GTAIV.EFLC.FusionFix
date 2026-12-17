@@ -15,7 +15,7 @@ namespace RenderScene::Archive
     struct Header
     {
         uint32_t magic = 0x43534646u; // FFSC
-        uint32_t format = 2, protocol = Version, frameBytes = sizeof(FrameData);
+        uint32_t format = 3, protocol = Version, frameBytes = sizeof(FrameData);
         uint32_t instanceBytes = sizeof(Instance), count = 0;
     };
     struct Record
@@ -98,7 +98,7 @@ namespace RenderScene::Archive
             extra.vertices = p.FarVertexCount;
             extra.indices = p.FarIndexCount;
         }
-        std::vector<uint8_t> data(Size(r,&extra));
+        std::vector<uint8_t> data(Size(r,&extra)+sizeof(WaterGrid));
         auto* dst = data.data();
         auto put = [&](const void* part, size_t bytes)
         {
@@ -108,6 +108,7 @@ namespace RenderScene::Archive
         put(&r,sizeof(r));
         put(&extra,sizeof(extra));
         put(&p.Frame,sizeof(p.Frame));
+        put(&p.WaterMap,sizeof(p.WaterMap));
         put(p.Emission,sizeof(p.Emission));
         put(p.Instances,InstanceBytes(r));
         put(p.GeometryData,r.geometry);
@@ -206,7 +207,8 @@ namespace RenderScene::Archive
     {
         std::FILE* file;
         uint32_t next = 0, count = 0;
-        bool hasExtras = false;
+        bool hasExtras = false, hasWater = false;
+        uint32_t protocol = 0;
         uint64_t bytes = sizeof(Header);
         std::vector<uint8_t> data;
         void Read(void* dst, size_t length)
@@ -219,14 +221,18 @@ namespace RenderScene::Archive
             Header h, expected;
             Require(file != nullptr,"cannot open scene archive");
             Read(&h,sizeof(h));
-            Require(h.magic == expected.magic && (h.format == 1 || h.format == expected.format) &&
-                h.protocol == Version &&
+            Require(h.magic == expected.magic &&
+                (((h.format == 1 || h.format == 2) && h.protocol == 42) ||
+                 (h.format == expected.format && h.protocol == Version)) &&
                 h.frameBytes == sizeof(FrameData) && h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
             count = h.count;
+            protocol = h.protocol;
             hasExtras = h.format >= 2;
+            hasWater = h.format >= 3;
         }
         uint32_t Count() const { return count; }
+        uint32_t ProtocolVersion() const { return protocol; }
         Record Next(Packet& p)
         {
             Record r;
@@ -235,7 +241,7 @@ namespace RenderScene::Archive
                 "scene stream does not start with a full packet");
             FrameExtras extra{};
             if (hasExtras) Read(&extra,sizeof(extra));
-            const auto length = Size(r,hasExtras ? &extra : nullptr);
+            const auto length = Size(r,hasExtras ? &extra : nullptr) + (hasWater ? sizeof(WaterGrid) : 0);
             const size_t prefix = sizeof(r) + (hasExtras ? sizeof(extra) : 0);
             bytes += length;
             Require(bytes <= MaxBytes,"oversized scene archive");
@@ -256,6 +262,12 @@ namespace RenderScene::Archive
             p.FrameSerial = ++next;
             p.RasterDisabled = r.disabled;
             take(&p.Frame,sizeof(p.Frame));
+            if (hasWater)
+            {
+                take(&p.WaterMap,sizeof(p.WaterMap));
+                Require(p.WaterMap.count <= 16,"invalid water level count");
+            }
+            else p.WaterMap = {};
             take(p.Emission,sizeof(p.Emission));
             p.GeometryBytes = r.geometry;
             p.TextureBytes = r.textures;

@@ -164,6 +164,7 @@ namespace RenderScene
             packet.GeometryBytes = packet.TextureBytes = packet.SkippedByBudget = 0;
             packet.RecordFrames = packet.RasterDisabled = meshes = 0;
             packet.BillboardCount = 0;
+            packet.WaterMap = {};
             packet.FarHorizonSerial = packet.FarVertexCount = packet.FarIndexCount = 0;
             std::memset(packet.Emission,0,sizeof(packet.Emission));
             auto& f = packet.Frame;
