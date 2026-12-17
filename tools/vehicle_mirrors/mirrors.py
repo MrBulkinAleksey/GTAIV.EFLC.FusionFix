@@ -20,6 +20,10 @@ def find(name):
     gzmin=min(q[2] for q in gl); gzmax=max(q[2] for q in gl); gxmax=max(abs(q[0]) for q in gl)
     ws=[q for g in gs if g['shader'][0]=='gta_vehicle_vehglass' for q in g['verts'] if q[3] is not None and names_of(bn,q[3])=='windscreen']
     wymax=max(q[1] for q in ws) if ws else 9; wymin=min(q[1] for q in ws) if ws else -9
+    # Roof beacons can be the highest glass in the drawable. Reference
+    # the windscreen for the cabin search on vehicles with a light bar.
+    top=max((q[2] for q in ws),default=gzmax)
+    cabin_top=top if gzmax-top>0.25 else gzmax
     for side,bone in (('L','door_dside_f'),('R','door_pside_f'),('C',None)):
         best=None
         for gi,g in enumerate(gs):
@@ -34,7 +38,8 @@ def find(name):
                     if (cx<0)!=(side=='L'): continue
                     if cz < gzmin-0.08 or abs(cx) < gxmax-0.04 or not (wymin-0.5 < cy < wymax+0.6): continue
                 else:
-                    if abs(cx)>0.25 or cz<gzmax-0.3 or not (wymin-0.3<cy<wymax+0.1): continue
+                    if abs(cx)>0.25 or cz<cabin_top-0.3 or not (wymin-0.3<cy<wymax+0.1): continue
+                    if cabin_top!=gzmax and (cz>cabin_top+0.04 or abs(cx)>0.14): continue
                     if not all(bi is not None and names[bi] in ('chassis','bodyshell','windscreen') for bi in bones): continue
                 # plane key: quantised normal + distance
                 dd=n[0]*a[0]+n[1]*a[1]+n[2]*a[2]

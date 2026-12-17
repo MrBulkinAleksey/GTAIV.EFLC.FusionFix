@@ -333,6 +333,7 @@ namespace CarMirrors
     }
 
     export float ViewScale() { return zoomOut; }
+    export float GlassClearance() { return InFrontOfGlass; }
     export float RimClearance() { return ClipAhead; }
 
     // The plane's normal in the car's space: halfway between the way to the eye and the way to what the mirror shows.

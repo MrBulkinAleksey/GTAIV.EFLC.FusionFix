@@ -5522,7 +5522,8 @@ namespace
             CarMirrors::Aim(glass, camera ? eye : nullptr, aimed);
             if (camera)
                 item.reflectorOptics = RenderScene::PackReflectorOptics(CarMirrors::ViewScale(), CarMirrors::RimClearance());
-            for (int j = 0; j < 3; ++j) centre[j] = glass.centre[j] + 0.002f * glass.normal[j];
+            const float lift = glass.kind == 2 ? CarMirrors::GlassClearance() : 0.002f;
+            for (int j = 0; j < 3; ++j) centre[j] = glass.centre[j] + lift * glass.normal[j];
             const float* axes[] = {glass.right,glass.up,aimed,centre};
             for (int c=0; c<4; ++c)
             {
