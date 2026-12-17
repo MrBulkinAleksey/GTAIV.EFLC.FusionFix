@@ -27,6 +27,8 @@ namespace RenderScene::DX12
         // Optional matching camera inputs in NON_PIXEL_SHADER_RESOURCE state.
         // HDR background, standard device Z and premultiplied diffuse decals.
         ID3D12Resource *background{}, *layerDepth{}, *decalLayer{};
+        // Optional resolved gloss (G), packed primary cutouts and UV motion.
+        ID3D12Resource *decalGloss{}, *coverageLayer{}, *layerMotion{};
     };
 
     struct Result
@@ -124,7 +126,10 @@ namespace RenderScene::DX12
                 };
                 if ((targets.layerDepth && (!layer(targets.layerDepth,DXGI_FORMAT_R32_FLOAT) ||
                         !layer(targets.background,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-                        !layer(targets.decalLayer,DXGI_FORMAT_B8G8R8A8_UNORM))) ||
+                        !layer(targets.decalLayer,DXGI_FORMAT_B8G8R8A8_UNORM) ||
+                        !layer(targets.decalGloss,DXGI_FORMAT_B8G8R8A8_UNORM) ||
+                        !layer(targets.coverageLayer,DXGI_FORMAT_B8G8R8A8_UNORM) ||
+                        !layer(targets.layerMotion,DXGI_FORMAT_R16G16_FLOAT))) ||
                     !frame || !CameraView(frame->Fx.Debug) ||
                     (!(frame->SceneEpoch & RasterEpoch) && !IndependentCameraRequested()) ||
                     !valid(output) || (targets.hdr && targets.hdr!=output && !valid(targets.hdr)))
@@ -144,8 +149,10 @@ namespace RenderScene::DX12
             const auto& s = screen ? *screen : empty;
             result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,
                 cameraOnly && targets.layerDepth ? targets.background : s.color,cameraOnly ? targets.layerDepth : s.depth,
-                s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
-                cameraOnly && targets.layerDepth ? targets.decalLayer : s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
+                cameraOnly && targets.layerDepth ? targets.coverageLayer : s.normal,
+                cameraOnly && targets.layerDepth ? targets.decalGloss : s.specular,s.ssr,output,targets.glass,s.glassColor,
+                cameraOnly && targets.layerDepth ? targets.decalLayer : s.diffuse,s.material,s.water,s.environment,s.environmentView,
+                cameraOnly && targets.layerDepth ? targets.layerMotion : s.motion,s.reactive,
                 targets.width,targets.height,targets.hdr,result.color,log,independent);
             // Optional camera failures leave a live host's original colour intact.
             result.failed = pass.Failed() || (independent && !targets.reflection && pass.CameraFailed());

@@ -58,6 +58,7 @@ export namespace Upscaler
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
     inline bool (*ReducedRasterReady)(uint32_t frame, uint32_t view, uint32_t mask) = nullptr;
+    inline bool (*IndependentCameraActive)() = nullptr;
     inline std::atomic<uint32_t> RayReflectionView{0};
     inline constexpr uint32_t EnvironmentSide = UpscalerProtocol::EnvironmentSide;
     struct RayTracingTargets
@@ -80,6 +81,7 @@ export namespace Upscaler
         IDirect3DTexture9* HudOverlay = nullptr;
         bool HasBackground = false;
         IDirect3DTexture9* DecalLayer = nullptr;
+        IDirect3DTexture9* CoverageLayer = nullptr;
         float EnvironmentView[8]{};
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
@@ -2086,6 +2088,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtHudOverlay = nullptr;
         bool RtBackground = false;
         IDirect3DTexture9* RtDecalLayer = nullptr;
+        IDirect3DTexture9* RtCoverageLayer = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
         bool RtChangesColor = false;
@@ -2370,10 +2373,17 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
-        // The camera path has no screen diffuse input. Reuse its transfer slot.
-        if (rtActive && frame.RtIndependentCamera && frame.RtDecalLayer &&
-            helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtDiffuse)])
-            inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] = frame.RtDecalLayer;
+        // Reuse screen transfer slots only on frames with camera layers.
+        if (rtActive && frame.RtIndependentCamera)
+        {
+            if (frame.RtDecalLayer && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtDiffuse)])
+            {
+                inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] = frame.RtDecalLayer;
+                inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
+            }
+            if (frame.RtCoverageLayer)
+                inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtCoverageLayer;
+        }
         if (rtActive && frame.RtHudOverlay &&
             helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtHudOverlay)])
             inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] = frame.RtHudOverlay;
@@ -2397,8 +2407,14 @@ export namespace Upscaler
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
         if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
-        shared.CameraLayers = rtActive && frame.RtIndependentCamera ?
-            ((frame.RtBackground ? 1u : 0u) | (inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] ? 2u : 0u)) : 0u;
+        shared.CameraLayers = 0;
+        if (rtActive && frame.RtIndependentCamera)
+        {
+            if (frame.RtBackground) shared.CameraLayers |= Protocol::CameraLayer::Sky;
+            if (inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)]) shared.CameraLayers |= Protocol::CameraLayer::Decals;
+            if (inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)]) shared.CameraLayers |= Protocol::CameraLayer::Gloss;
+            if (frame.RtCoverageLayer) shared.CameraLayers |= Protocol::CameraLayer::Cutouts;
+        }
         shared.HasRtHudOverlay = inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] != nullptr;
         // Reflections are consumed next frame. In-place native passes can leave
         // the HDR scene untouched when only the reflection textures change.

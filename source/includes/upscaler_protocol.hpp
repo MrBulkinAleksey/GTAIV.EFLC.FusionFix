@@ -135,6 +135,14 @@ namespace UpscalerProtocol
         return texture == Texture::Output || IsFrameGenerationTexture(texture);
     }
 
+    namespace CameraLayer
+    {
+        constexpr uint32_t Sky = 1u;
+        constexpr uint32_t Decals = 2u;   // RtDiffuse
+        constexpr uint32_t Cutouts = 4u;  // RtNormal
+        constexpr uint32_t Gloss = 8u;    // RtSpecular, with Decals
+    }
+
     namespace ConfigureFlags
     {
         constexpr uint32_t EnhancedInputs = 1 << 0; // refine motion and build FSR masks
@@ -248,7 +256,7 @@ namespace UpscalerProtocol
         volatile EvaluateStage Progress;
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
         uint32_t HasRtHudOverlay; // Evaluate: 2D HUD RGBA overlay was copied
-        uint32_t CameraLayers; // Independent camera only. 1 = sky in Color, 2 = premultiplied decals in RtDiffuse.
+        uint32_t CameraLayers; // CameraLayer flags for the independent camera.
     };
 #pragma pack(pop)
 

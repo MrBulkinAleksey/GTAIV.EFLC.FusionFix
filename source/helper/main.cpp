@@ -2472,7 +2472,7 @@ namespace
                     device.Transition(cmd, true, { T::RtGlassReflection });
                 if (glassColor)
                     device.Transition(cmd, true, { T::RtGlassSceneColor });
-                auto diffuse = (independent ? (shared.CameraLayers & 2u) != 0 :
+                auto diffuse = (independent ? (shared.CameraLayers & Protocol::CameraLayer::Decals) != 0 :
                     rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse))
                     ? device.Texture(T::RtDiffuse) : nullptr;
                 if (diffuse)
@@ -2504,16 +2504,29 @@ namespace
                 if (hudOverlay) device.Transition(cmd, true, { T::RtHudOverlay });
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,hudOverlay};
-                if (independent && (shared.CameraLayers & 3u))
+                if (independent && shared.CameraLayers)
                 {
                     targets.layerDepth = device.Texture(T::Depth);
-                    if (shared.CameraLayers & 1u) targets.background = device.Texture(T::Color);
+                    if (shared.CameraLayers & Protocol::CameraLayer::Sky) targets.background = device.Texture(T::Color);
                     targets.decalLayer = diffuse;
+                    if (diffuse && (shared.CameraLayers & Protocol::CameraLayer::Gloss))
+                    {
+                        targets.decalGloss = device.Texture(T::RtSpecular);
+                        device.Transition(cmd,true,{T::RtSpecular});
+                    }
+                    if (shared.CameraLayers & Protocol::CameraLayer::Cutouts)
+                    {
+                        targets.coverageLayer = device.Texture(T::RtNormal);
+                        targets.layerMotion = device.Texture(T::Motion);
+                        device.Transition(cmd,true,{T::RtNormal});
+                    }
                 }
                 device.fog.ticksPerMs = device.compute.ticksPerMs;
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     independent ? nullptr : &screen,device.compute.queue ? &device.fog : nullptr);
                 frame.litColor = rendered.color;
+                if (targets.coverageLayer) device.Transition(cmd,false,{T::RtNormal});
+                if (targets.decalGloss) device.Transition(cmd,false,{T::RtSpecular});
                 if (hudOverlay) device.Transition(cmd, false, { T::RtHudOverlay });
                 if (environment) device.Transition(cmd, false, { T::RtEnvironment });
                 if (water) device.Transition(cmd, false, { T::RtWater });

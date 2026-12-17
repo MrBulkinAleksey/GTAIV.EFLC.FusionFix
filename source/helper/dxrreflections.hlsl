@@ -1177,6 +1177,9 @@ static const uint RasterParticleBins = 1u << 26;
 static const uint RasterResetSky = 1u << 27;
 static const uint RasterBackground = 1u << 28;
 static const uint RasterDecalLayer = 1u << 29;
+static const uint RasterCoverageLayer = 1u << 30;
+static const uint RasterLayerMotion = 1u << 11;
+static const uint RasterDecalGloss = 1u << 31;
 
 float PixelCone()
 {

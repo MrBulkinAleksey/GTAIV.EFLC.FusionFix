@@ -178,7 +178,9 @@ namespace GpuGrass
     constexpr float kCullCell = 16.0f;
     struct Cell { float centre[3]; float radius; uint32_t first, count; };
     std::vector<Cell> cells;
-    std::mutex piecesMutex;
+    IDirect3DTexture9* coverageTexture = nullptr;
+    IDirect3DSurface9* coverageSurface = nullptr;
+    uint32_t coverageFrame = 0;
     uint32_t piecesVersion = ~0u;
     uint32_t piecesCoversVersion = ~0u;
     std::array<float, 256> tagShare{};
@@ -202,7 +204,7 @@ namespace GpuGrass
     IDirect3DTexture9* cardTexture = nullptr;
     struct Handles
     {
-        D3DXHANDLE technique, viewProj, wind, windDir, blade, eye, nearPlane, farDivNear, bodies, bend, sun;
+        D3DXHANDLE technique, coverage, viewProj, wind, windDir, blade, eye, nearPlane, farDivNear, bodies, bend, sun;
         D3DXHANDLE motion, viewProjNoJitter, prevViewProj, windPrev, depthBias, edgeGrid, ditherFrame;
         D3DXHANDLE green, tip, dry;
         D3DXHANDLE groundTint, projInfo, worldX, worldY, worldZ, groundTintColour, tintAllow0, tintAllow1, tintRange;
@@ -703,11 +705,8 @@ namespace GpuGrass
         std::unique_lock lock(mutex);
         if (busy && done)
         {
-            {
-                std::lock_guard piecesLock(piecesMutex);
-                pieces.swap(build.pieces);
-                cells.swap(build.cells);
-            }
+            pieces.swap(build.pieces);
+            cells.swap(build.cells);
             edgeField.swap(build.edgeField);
             edgeOrigin[0] = build.edgeOrigin[0];
             edgeOrigin[1] = build.edgeOrigin[1];
@@ -982,6 +981,7 @@ namespace GpuGrass
             if (effect)
             {
                 h.technique = effect->GetTechniqueByName("Grass");
+                h.coverage = effect->GetTechniqueByName("GrassCoverage");
                 h.viewProj = effect->GetParameterByName(nullptr, "matViewProj");
                 h.wind = effect->GetParameterByName(nullptr, "vec4Wind");
                 h.windDir = effect->GetParameterByName(nullptr, "vec4WindDir");
@@ -1229,9 +1229,17 @@ namespace GpuGrass
 
 export namespace GpuGrass
 {
+    IDirect3DTexture9* CameraCoverage()
+    {
+        return coverageFrame && coverageFrame == FrameHistory::Frame() ? coverageTexture : nullptr;
+    }
+
     // Before a device reset: the instance buffer is in the default pool
     void OnDeviceLost()
     {
+        SAFE_RELEASE(coverageSurface);
+        SAFE_RELEASE(coverageTexture);
+        coverageFrame = 0;
         SAFE_RELEASE(instanceVB);
         if (effect)
             effect->OnLostDevice();
@@ -1242,7 +1250,7 @@ export namespace GpuGrass
     // The cards anisotropic, with the render scale's mip bias as the game's textures get it (texturequality): cards
     // stand upright and are seen from above, so a linear mip picked by their squeezed height blurred the blades
     // across, and the coverage kept on the coarse mip made each one a wide leaf, the more so the lower the resolution
-    void DrawBlades(IDirect3DDevice9* pDevice, D3DXHANDLE technique, IDirect3DBaseTexture9* ground, int count)
+    bool DrawBlades(IDirect3DDevice9* pDevice, D3DXHANDLE technique, IDirect3DBaseTexture9* ground, int count)
     {
         static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER,
                                                                   D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE, D3DSAMP_MAXANISOTROPY, D3DSAMP_MIPMAPLODBIAS };
@@ -1271,10 +1279,10 @@ export namespace GpuGrass
         pDevice->SetIndices(meshIB);
 
         UINT passes = 0;
-        effect->SetTechnique(technique);
-        effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-        effect->BeginPass(0);
-        effect->CommitChanges();
+        const bool begun = SUCCEEDED(effect->SetTechnique(technique)) &&
+            SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE));
+        const bool active = begun && passes && SUCCEEDED(effect->BeginPass(0));
+        const bool ready = active && SUCCEEDED(effect->CommitChanges());
         SetTextureBoth(pDevice, 0, ground);
         SetTextureBoth(pDevice, D3DVERTEXTEXTURESAMPLER1, trample);
         SetTextureBoth(pDevice, D3DVERTEXTEXTURESAMPLER2, edgeTexture);
@@ -1286,9 +1294,10 @@ export namespace GpuGrass
             SetSamplerStateBoth(pDevice, D3DVERTEXTEXTURESAMPLER1, kSamplerStates[i], kTrampleValues[i]);
             SetSamplerStateBoth(pDevice, D3DVERTEXTEXTURESAMPLER2, kSamplerStates[i], kEdgeValues[i]);
         }
-        pDevice->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, meshQuads * kVertsPerCard, 0, meshQuads * kIndicesPerCard / 3);
-        effect->EndPass();
-        effect->End();
+        const bool drawn = ready && SUCCEEDED(pDevice->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0,
+            meshQuads * kVertsPerCard, 0, meshQuads * kIndicesPerCard / 3));
+        if (active) effect->EndPass();
+        if (begun) effect->End();
 
         pDevice->SetStreamSourceFreq(0, 1);
         pDevice->SetStreamSourceFreq(1, 1);
@@ -1300,13 +1309,15 @@ export namespace GpuGrass
             for (size_t i = 0; i < std::size(kSamplerStates); ++i)
                 SetSamplerStateBoth(pDevice, kSamplers[s], kSamplerStates[i], oldSampler[s][i]);
         }
+        return drawn;
     }
 
     // At the end of the G-buffer pass, before temporal AA's motion vectors (TemporalAA::OnGBufferBeforeMotion, the
     // device state saved around it), so the camera's motion is made from depth with the grass in it: the grass into
     // the G-buffer.
-    void Render(IDirect3DDevice9* pDevice)
+    void Render(IDirect3DDevice9* pDevice, bool captureCoverage)
     {
+        coverageFrame = 0;
         static const CpuScopes::Id kCpuScope("GpuGrass.Render");
         CpuScopes::Scope cpuScope(kCpuScope);
         static auto pref = FusionFixSettings.GetRef("PREF_GPU_GRASS");
@@ -1476,9 +1487,33 @@ export namespace GpuGrass
             groundCopied = R.WetCopySurf[0] && SUCCEEDED(pDevice->StretchRect(targets[0], nullptr, R.WetCopySurf[0], nullptr, D3DTEXF_NONE));
         }
 
+        // Capture the same clipped fragments as the G-buffer. Rebuilding
+        // small CPU subsets loses the card atlas, placement, wind and LOD.
+        bool capture = false;
+        DWORD colourWrite3 = 0;
+        if (captureCoverage && h.coverage && desc.MultiSampleType == D3DMULTISAMPLE_NONE &&
+            SUCCEEDED(pDevice->GetRenderState(D3DRS_COLORWRITEENABLE3,&colourWrite3)))
+        {
+            D3DSURFACE_DESC old{};
+            if (!coverageSurface || FAILED(coverageSurface->GetDesc(&old)) ||
+                old.Width != desc.Width || old.Height != desc.Height)
+            {
+                SAFE_RELEASE(coverageSurface);
+                SAFE_RELEASE(coverageTexture);
+                if (SUCCEEDED(RealDevice(pDevice)->CreateTexture(desc.Width,desc.Height,1,D3DUSAGE_RENDERTARGET,
+                    D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&coverageTexture,nullptr)) &&
+                    FAILED(coverageTexture->GetSurfaceLevel(0,&coverageSurface)))
+                {
+                    SAFE_RELEASE(coverageTexture);
+                }
+            }
+            capture = coverageSurface && SUCCEEDED(pDevice->ColorFill(coverageSurface,nullptr,0));
+        }
         for (DWORD i = 0; i < 3; ++i)
             pDevice->SetRenderTarget(i, targets[i]);
-        pDevice->SetRenderTarget(3, nullptr);
+        capture = capture && SUCCEEDED(pDevice->SetRenderTarget(3, coverageSurface)) &&
+            SUCCEEDED(pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, 0x0F));
+        if (!capture) pDevice->SetRenderTarget(3, nullptr);
         pDevice->SetDepthStencilSurface(depth);
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
         pDevice->SetViewport(&viewport);
@@ -1567,9 +1602,17 @@ export namespace GpuGrass
         effect->SetFloat(h.nearPlane, camera.Near);
         effect->SetFloat(h.farDivNear, camera.Far / camera.Near);
 
-        DrawBlades(pDevice, h.technique, groundCopied ? R.WetCopyTex[0] : nullptr, count);
+        auto* groundCopy = groundCopied ? R.WetCopyTex[0] : nullptr;
+        bool drawn = DrawBlades(pDevice, capture ? h.coverage : h.technique, groundCopy, count);
+        if (capture)
+        {
+            pDevice->SetRenderTarget(3, nullptr);
+            pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, colourWrite3);
+            if (drawn) coverageFrame = FrameHistory::Frame();
+            else drawn = DrawBlades(pDevice, h.technique, groundCopy, count);
+        }
         drawnFrame = FrameHistory::Frame();
-        drawnCount = count;
+        drawnCount = drawn ? count : 0;
         drawnZFunc = zfunc == D3DCMP_ALWAYS || zfunc == D3DCMP_NEVER ? D3DCMP_LESSEQUAL : zfunc;
         pDevice->SetRenderState(D3DRS_COLORWRITEENABLE2, colourWrite2);
         pDevice->SetVertexShaderConstantF(0, vsConstants, 256);
@@ -1577,7 +1620,7 @@ export namespace GpuGrass
         for (auto& t : targets)
             SAFE_RELEASE(t);
         SAFE_RELEASE(depth);
-        status = "drawn";
+        status = drawn ? "drawn" : "draw failed";
         if (bLog)
             logCpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
@@ -1643,61 +1686,6 @@ export namespace GpuGrass
         return status;
     }
 
-    struct GrassTuft
-    {
-        float pos[3];
-        float height;
-        float width;
-        float seed;
-    };
-
-    uint32_t SampleGrassTufts(const float* camera, float maxDist, GrassTuft* out, uint32_t maxCount)
-    {
-        if (!camera || !out || !maxCount) return 0;
-        std::unique_lock lock(piecesMutex, std::try_to_lock);
-        if (!lock.owns_lock() || pieces.empty() || cells.empty()) return 0;
-        const float maxDistSq = maxDist * maxDist;
-        uint32_t count = 0;
-        auto hash01 = [](uint32_t x) -> float {
-            x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
-            return float(x & 0x00ffffffu) * (1.0f / 16777216.0f);
-        };
-        for (const auto& cell : cells)
-        {
-            const float cdx = cell.centre[0] - camera[0];
-            const float cdy = cell.centre[1] - camera[1];
-            const float cdz = cell.centre[2] - camera[2];
-            const float reach = maxDist + cell.radius;
-            if (cdx * cdx + cdy * cdy + cdz * cdz > reach * reach) continue;
-            const uint32_t end = (std::min)(cell.first + cell.count, uint32_t(pieces.size()));
-            for (uint32_t i = cell.first; i < end && count < maxCount; ++i)
-            {
-                const auto& p = pieces[i];
-                const float dx = p.centre[0] - camera[0];
-                const float dy = p.centre[1] - camera[1];
-                const float dz = p.centre[2] - camera[2];
-                if (dx * dx + dy * dy + dz * dz > maxDistSq) continue;
-                const uint32_t blades = (std::clamp)(int(p.share * 3.0f + 0.5f), 1, 3);
-                uint32_t h = uint32_t(p.seed * 65535.0f) ^ (i * 2654435761u);
-                for (uint32_t b = 0; b < blades && count < maxCount; ++b)
-                {
-                    float u = hash01(h + b * 3u + 1u);
-                    float v = hash01(h + b * 3u + 2u);
-                    if (u + v > 1.0f) { u = 1.0f - u; v = 1.0f - v; }
-                    auto& t = out[count++];
-                    t.pos[0] = p.corner[0] + u * p.edge1[0] + v * p.edge2[0];
-                    t.pos[1] = p.corner[1] + u * p.edge1[1] + v * p.edge2[1];
-                    t.pos[2] = p.corner[2] + u * p.edge1[2] + v * p.edge2[2];
-                    const float hScale = 0.7f + 0.6f * hash01(h + b * 3u + 3u);
-                    t.height = (0.18f + 0.24f * p.look.kinds[3]) * hScale;
-                    t.width = 0.14f + 0.08f * hash01(h + b * 3u + 4u);
-                    t.seed = hash01(h + b * 3u + 5u);
-                }
-            }
-            if (count >= maxCount) break;
-        }
-        return count;
-    }
 }
 
 class GpuGrassInit

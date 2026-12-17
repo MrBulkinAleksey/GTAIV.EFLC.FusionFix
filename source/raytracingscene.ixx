@@ -53,7 +53,7 @@ import nightshadows;
 import renderskip;
 import coronas;
 import vtablepatch;
-import gpugrass;
+import procedural;
 
 namespace
 {
@@ -5064,6 +5064,10 @@ namespace
                     (flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) &&
                     Read<uint8_t>(entity + 0x63) == 0)
                     return;
+                constexpr uint32_t propFlags = 0x40010000u;
+                if (independentView && (flags & Protocol::InstanceFlags::Object) &&
+                    (Read<uint32_t>(entity+0x24)&propFlags) == propFlags &&
+                    ProceduralGround::ReplacedByGrass(entity,index,std::sqrt(distanceSquared))) return;
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
                 const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
                 uint32_t surface = 0;
@@ -5797,71 +5801,6 @@ namespace
             {
                 AddVehicleWheels(body.flats, candidate.entity, candidate.model, models[candidate.model].info,
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
-            }
-        }
-        if (independentView && snapshot->instances.size() < Protocol::MaxInstances)
-        {
-            static std::shared_ptr<const Mesh> grassMesh;
-            static uint64_t grassRefresh = 0;
-            static float grassOrigin[3]{};
-            const float gdx = centre[0] - grassOrigin[0], gdy = centre[1] - grassOrigin[1], gdz = centre[2] - grassOrigin[2];
-            if (!grassMesh || now - grassRefresh >= 1500 || gdx * gdx + gdy * gdy + gdz * gdz > 36.0f)
-            {
-                grassRefresh = now;
-                std::copy_n(centre, 3, grassOrigin);
-                std::array<GpuGrass::GrassTuft, 384> tufts{};
-                const uint32_t count = GpuGrass::SampleGrassTufts(centre, 24.0f, tufts.data(), static_cast<uint32_t>(tufts.size()));
-                if (count > 0)
-                {
-                    auto mesh = std::make_shared<Mesh>();
-                    mesh->id = ++nextMeshId;
-                    mesh->albedoRgb8 = 0x0046642Cu;
-                    mesh->materialFlags = Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Foliage;
-                    mesh->positions.reserve(size_t(count) * 15);
-                    mesh->indices.reserve(size_t(count) * 15);
-                    for (uint32_t ti = 0; ti < count; ++ti)
-                    {
-                        const auto& t = tufts[ti];
-                        const float bladeHalfW = (std::max)(0.012f, t.width * 0.085f);
-                        const float spread = t.width * 0.32f;
-                        // Five slender, organically fanned and slightly tilted blades per tuft.
-                        for (int bi = 0; bi < 5; ++bi)
-                        {
-                            const float ang = t.seed * 6.2831853f + float(bi) * 1.2566371f + float(bi & 1) * 0.35f;
-                            const float ca = std::cos(ang);
-                            const float sa = std::sin(ang);
-                            const float radial = (bi == 0) ? 0.0f : spread * (0.45f + 0.55f * ((bi * 37 + int(t.seed * 100.f)) % 10) * 0.1f);
-                            const float bx = t.pos[0] + ca * radial;
-                            const float by = t.pos[1] + sa * radial;
-                            const float hScale = 0.65f + 0.50f * (((bi * 53 + int(t.seed * 97.f)) % 10) * 0.1f);
-                            const float bh = t.height * hScale;
-                            const float lean = bh * (0.18f + 0.16f * (bi & 1));
-                            // Blade plane perpendicular to radial lean direction.
-                            const float tx = -sa * bladeHalfW;
-                            const float ty =  ca * bladeHalfW;
-                            const uint32_t base = static_cast<uint32_t>(mesh->positions.size());
-                            mesh->positions.push_back({ bx - tx, by - ty, t.pos[2] });
-                            mesh->positions.push_back({ bx + tx, by + ty, t.pos[2] });
-                            mesh->positions.push_back({ bx + ca * lean, by + sa * lean, t.pos[2] + bh });
-                            mesh->indices.push_back(base + 0);
-                            mesh->indices.push_back(base + 1);
-                            mesh->indices.push_back(base + 2);
-                        }
-                    }
-                    grassMesh = std::move(mesh);
-                }
-                else
-                    grassMesh.reset();
-            }
-            if (grassMesh && !grassMesh->indices.empty())
-            {
-                auto& inst = snapshot->instances.emplace_back();
-                inst.mesh = grassMesh;
-                inst.flags = Protocol::InstanceFlags::Object;
-                inst.objectToWorld[0][0] = 1.0f;
-                inst.objectToWorld[1][1] = 1.0f;
-                inst.objectToWorld[2][2] = 1.0f;
-                stats.triangles += grassMesh->indices.size() / 3;
             }
         }
         if (independentView)
@@ -7755,6 +7694,10 @@ namespace
                     if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
                         activeRadius.store(independentCam ? (std::max)(sceneRadius, 600.0f) : sceneRadius);
                     return independentCam;
+                };
+                Upscaler::IndependentCameraActive = []()
+                {
+                    return Protocol::IndependentCamera(Upscaler::RayReflectionView.load(),disabledRaster.load());
                 };
                 Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t view, uint32_t mask) -> bool
                 {

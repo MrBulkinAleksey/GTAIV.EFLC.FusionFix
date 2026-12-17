@@ -245,6 +245,9 @@ namespace DxrReflections
     constexpr uint32_t RasterResetSky = 1u << 27;
     constexpr uint32_t RasterBackground = 1u << 28;
     constexpr uint32_t RasterDecalLayer = 1u << 29;
+    constexpr uint32_t RasterCoverageLayer = 1u << 30;
+    constexpr uint32_t RasterLayerMotion = 1u << 11;
+    constexpr uint32_t RasterDecalGloss = 1u << 31;
 
     template <UINT FrameSlots>
     class Pass
@@ -1270,7 +1273,16 @@ namespace DxrReflections
                     }
                     if (cameraRays && color && depth && !(options & Protocol::RasterExperiment::NoClouds))
                         cb.giMode |= RasterBackground;
-                    if (cameraRays && diffuse && depth) cb.giMode |= RasterDecalLayer;
+                    if (cameraRays && diffuse && depth)
+                    {
+                        cb.giMode |= RasterDecalLayer;
+                        if (specular) cb.giMode |= RasterDecalGloss;
+                    }
+                    if (cameraRays && normal && depth)
+                    {
+                        cb.giMode |= RasterCoverageLayer;
+                        if (motion) cb.giMode |= RasterLayerMotion;
+                    }
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }

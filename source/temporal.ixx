@@ -2574,6 +2574,10 @@ public:
                     SUCCEEDED(rtTargets.DecalLayer->GetLevelDesc(0,&diffuse)) &&
                     diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
                     frame.RtDecalLayer = rtTargets.DecalLayer;
+                if (frame.RtIndependentCamera && rtTargets.CoverageLayer &&
+                    SUCCEEDED(rtTargets.CoverageLayer->GetLevelDesc(0,&diffuse)) &&
+                    diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
+                    frame.RtCoverageLayer = rtTargets.CoverageLayer;
                 PublishedRT = true;
             }
 

@@ -863,7 +863,9 @@ private:
                 out.Ssr = (reflections && R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 out.HasBackground = !RenderSkip::bSkipRage3D;
+                out.CoverageLayer = GpuGrass::CameraCoverage();
                 if (R.decalFrame == FrameHistory::Frame()) out.DecalLayer = R.decalTex;
+                else RenderSkip::decalReplays = 0;
                 out.HudOverlay = (R.bRayTracingHudOverlay && R.bHudOverlayValid && R.HudOverlayTex) ? R.HudOverlayTex : nullptr;
                 // High preserves the configured scene and sampling density. Scale the live
                 // inputs only, so changing presets never overwrites the user's ini tuning.
@@ -986,7 +988,8 @@ private:
             };
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
-            GpuGrass::Render(device);
+            GpuGrass::Render(device, !RenderSkip::bSkipRage3D &&
+                Upscaler::IndependentCameraActive && Upscaler::IndependentCameraActive());
         };
         TemporalAA::OnGBufferEnd = [](IDirect3DDevice9* device)
         {

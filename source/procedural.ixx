@@ -120,6 +120,7 @@ export namespace ProceduralGround
     // A prop of `model` at `distance` from the camera left out of the scene, where other grass grows in its place
     // (gpugrass.ixx); `keep` is the prop's own random value, 0..1, the same each time it is made there
     inline bool (*HideGrass)(uint16_t model, float distance, float keep) = nullptr;
+    bool ReplacedByGrass(uintptr_t entity, uint16_t model, float distance);
     // How far ahead of the camera ground should be gathered (GPU grass's range), 0 for the manager's own circle around
     // it: its centre then moves ahead along the view by what its radius lacks of that, at most half the radius, so less
     // is held behind (Procedural::ShiftGatherCentre)
@@ -2392,6 +2393,15 @@ public:
 
 namespace ProceduralGround
 {
+    // Scene collectors use the same persistent per-prop sample as the
+    // render list when the procedural cards take over from plant models.
+    bool ReplacedByGrass(uintptr_t entity, uint16_t model, float distance)
+    {
+        if (!HideGrass) return false;
+        const auto [radius,keep] = Procedural::FindProp(entity);
+        return radius >= 0.f && HideGrass(model,distance,keep);
+    }
+
     uint8_t* Definitions()
     {
         return Procedural::pDefinitions;

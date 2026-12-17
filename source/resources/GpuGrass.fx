@@ -440,6 +440,41 @@ technique Grass
     }
 }
 
+struct CoveragePSOutput
+{
+    float4 colour : COLOR0;
+    float4 normal : COLOR1;
+    float4 specular : COLOR2;
+    float4 coverage : COLOR3;
+};
+
+CoveragePSOutput GrassCoveragePS(VSOutput input, float2 vPos : VPOS)
+{
+    PSOutput blade = GrassPS(input, vPos);
+    CoveragePSOutput output;
+    output.colour = blade.colour;
+    output.normal = blade.normal;
+    output.specular = blade.specular;
+    float3 normal = blade.normal.xyz * 2.0 - 1.0;
+    // Optional single BGRA8 attachment. Square-root RGB565 in RG leaves
+    // BA for an octahedral world normal. A zero colour code means empty.
+    float3 rgb = floor(sqrt(output.colour.rgb)*float3(31,63,31)+0.5);
+    float code = max(1.0,dot(rgb,float3(2048,32,1)));
+    float2 oct = normal.xy/dot(abs(normal),float3(1,1,1));
+    if (normal.z < 0.0) oct = (1.0-abs(oct.yx))*float2(oct.x>=0.0 ? 1.0 : -1.0,oct.y>=0.0 ? 1.0 : -1.0);
+    output.coverage = float4(frac(code/256.0)*(256.0/255.0),floor(code/256.0)/255.0,oct*0.5+0.5);
+    return output;
+}
+
+technique GrassCoverage
+{
+    pass P0
+    {
+        VertexShader = compile vs_3_0 GrassVS();
+        PixelShader = compile ps_3_0 GrassCoveragePS();
+    }
+}
+
 technique Motion
 {
     pass P0

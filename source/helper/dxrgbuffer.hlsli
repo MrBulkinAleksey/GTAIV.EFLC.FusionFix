@@ -268,6 +268,37 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
             hit.foliage || hit.customPbr || hit.ticker || hit.emissionChanged || (hit.family & 2048u) ||
             hit.roughness < 0.45 || hit.metallic > 0.05 || hit.specular > 0.08) face = 0u;
     }
+    // Optional rasterized cutouts supply subpixel detail from the host.
+    // Test the same camera segment against opaque geometry and water.
+    bool layerHit = false;
+    [branch] if (giMode & RasterCoverageLayer)
+    {
+        float4 data = gbufferNormal[p];
+        uint2 bytes = uint2(round(saturate(data.rg)*255.0));
+        uint code = bytes.x | (bytes.y<<8u);
+        if (code)
+        {
+            bool layerValid;
+            float t = length(RelativeWorldAt(int2(p),layerValid));
+            if (layerValid && t >= ray.TMin && t < ray.TMax && (!solid || t < hit.t+0.01))
+            {
+                hit = (HitInfo)0;
+                hit.t = t;
+                float3 pigment = float3(code>>11u,(code>>5u)&63u,code&31u)/float3(31,63,31);
+                hit.albedo = pigment*pigment;
+                hit.worldNormal = UnpackOctNormal(data.ba*2.0-1.0);
+                hit.frontFace = dot(hit.worldNormal,ray.Direction)<0.0;
+                hit.dynamic = true;
+                hit.foliage = true;
+                hit.family = 1024u;
+                hit.roughness = 0.62;
+                hit.specular = 0.025;
+                face = 0u;
+                solid = true;
+                layerHit = true;
+            }
+        }
+    }
     bool water = covered && !solid;
     bool valid = false;
     float reference = 0.0;
@@ -357,7 +388,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if (solid || water)
     {
         bool moving = hit.dynamic || hit.vehicleOwner != 0u;
-        [branch] if (!water && (giMode & RasterDecalLayer))
+        [branch] if (!water && !layerHit && (giMode & RasterDecalLayer))
         {
             float4 mark = gbufferDiffuse[p];
             if (mark.a > 0.0)
@@ -368,7 +399,16 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
                 if (layerValid && separation <= clamp(0.002*hit.t,0.035,0.15))
                 {
                     hit.albedo = hit.albedo*(1.0-mark.a)+mark.rgb;
-                    hit.roughness = lerp(hit.roughness,max(hit.roughness,0.55),mark.a);
+                    // A resolved gloss map carries the changing wet surface
+                    // of a projected layer, including its partially dry edge.
+                    float roughness = max(hit.roughness,0.55);
+                    if (giMode & RasterDecalGloss)
+                    {
+                        float gloss = saturate(gbufferSpecular[p].g);
+                        roughness = lerp(0.75,0.18,gloss);
+                        hit.specular = lerp(hit.specular,0.04,mark.a);
+                    }
+                    hit.roughness = lerp(hit.roughness,roughness,mark.a);
                     hit.metallic *= 1.0-mark.a;
                     if (mark.a >= 0.5) hit.flakes = 0u;
                     face = 0u;
@@ -384,6 +424,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
         deviceDepth = saturate(farClip*(z-nearClip)/max(1e-6,z*(farClip-nearClip)));
         velocity = old.w > 0.01 ? oldUV-currentUV : 0.0;
+        if (layerHit && (giMode & RasterLayerMotion)) velocity = receiverMotion[p];
     }
     velocity = all(isfinite(velocity)) ? clamp(velocity,-1.0,1.0) : 0.0;
     s.panes.x = status;
