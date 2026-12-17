@@ -1409,13 +1409,16 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
             float normalLod = MaterialLod(normalSlot,footprint);
             float4 bump = SampleFinishMap(normalSlot,uv,normalLod,gradients);
+            uint scaleCode = ((surface.x & 1024u) || pbrMaps) ? 0u : surface.x >> 25u;
+            float normalScale = scaleCode ? float(scaleCode-1u)/32.0 : (pbrMaps ? 1.0 : 0.65);
             float2 xy = ReadNormalChannels(bump,normalLayout);
             if (normalLod > 0.0)
             {
                 // Approximate slope variance lost to minification from two adjacent footprints.
                 float4 detailBump = SampleTextureRGBALod(normalSlot,uv,max(0.0,normalLod-1.0));
                 float2 fine = ReadNormalChannels(detailBump,normalLayout);
-                normalVariance = min(0.12,0.5*dot(xy-fine,xy-fine));
+                float2 delta = (xy-fine) * (scaleCode ? normalScale : 1.0);
+                normalVariance = min(0.12,0.5*dot(delta,delta));
             }
             const float3 n = info.worldNormal;
             if (abs(dot(cross(tangent, bitangent), n)) > 0.01)
@@ -1424,7 +1427,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
                 const float3 b = cross(n, t) * sign(dot(cross(n, t), bitangent));
                 const float nz = sqrt(saturate(1.0 - dot(xy, xy)));
                 info.worldNormal = normalize(n * max(pbrMaps ? 0.0 : 0.35, nz) +
-                    (t * xy.x + b * xy.y) * (pbrMaps ? 1.0 : 0.65));
+                    (t * xy.x + b * xy.y) * normalScale);
             }
         }
         float specVariation = 0.0;
@@ -1442,9 +1445,17 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             }
             uint component = (surface.x>>17u)&3u;
             float reflectance = glossInAlpha ? (component==3u ? spec.b : component==2u ? spec.g : spec.r) : spec.r;
+            if ((surface.x & (16777216u | 1024u | 64u)) == 16777216u)
+            {
+                float4 weights = UnpackRgba8(surface.z);
+                reflectance = saturate(dot(spec,weights.rgb));
+                float power = weights.a * weights.a * 2048.0 * saturate(mapValue.a);
+                info.roughness = sqrt(rsqrt(1.0 + 0.5 * power));
+            }
+            else
+                info.roughness = flakeFinish ? pow(2.0/(2.0+190.0*mapValue.a),0.25) :
+                    lerp(0.75, 0.18, glossInAlpha ? mapValue.a : spec.g);
             info.specular = lerp(0.015, 0.15, reflectance);
-            info.roughness = flakeFinish ? pow(2.0/(2.0+190.0*mapValue.a),0.25) :
-                lerp(0.75, 0.18, glossInAlpha ? mapValue.a : spec.g);
         }
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {

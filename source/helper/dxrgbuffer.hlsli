@@ -93,7 +93,7 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
     if (!isfinite(t) || t <= ray.TMin || t >= ray.TMax) return false;
     uint id = key-1u;
     float2 bary = float2(packed.z & 65535u,packed.z >> 16u) / 65535.0;
-    if ((packed.x & 0x40000u) && !AcceptCandidateAlpha(id,packed.y,bary,ray.Direction))
+    if ((packed.x & 0x40000u) && !AcceptCandidateAlpha(id,packed.y,bary,ray.Direction,t))
     {
         if (parity == 15u) return false;
         RasterCount(7u);

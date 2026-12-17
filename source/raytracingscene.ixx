@@ -1913,36 +1913,101 @@ namespace
         }
     }
 
-    // gta_spec and gta_normal_spec select one packed intensity channel
-    // with c73. A shared diffuse name alone cannot identify that channel.
-    unsigned AtlasSpecChannel(uintptr_t shader)
+    struct FinishParameters
     {
+        float mask[3]{}, power = -1.f, gain = -1.f, bump = -1.f;
+        bool hasMask = false, specSampler = false, bumpSampler = false;
+
+        unsigned Channel() const
+        {
+            if (hasMask)
+                for (unsigned i=0; i<3; ++i)
+                    if (mask[i] == 1.f && mask[(i+1)%3] == 0.f && mask[(i+2)%3] == 0.f)
+                        return i+1;
+            return 0;
+        }
+    };
+
+    FinishParameters ReadFinish(uintptr_t shader)
+    {
+        FinishParameters f;
         const auto hashes = Read<uintptr_t>(shader + 0x34);
         const auto params = Read<uintptr_t>(shader + 0x14);
         const auto count = Read<uint8_t>(shader + 0x1c);
-        if (!hashes || !params || count > 32) return 0;
-        for (unsigned j = 0; j < count; ++j)
+        if (!hashes || !params || count > 32) return f;
+        for (unsigned j=0; j<count; ++j)
         {
-            if (Read<uint32_t>(hashes + j * 4) != 0xff11711du) continue; // specMapIntMask
-            float mask[3]{};
-            if (!Copy(mask, Read<uintptr_t>(params + j * 4), sizeof(mask))) return 0;
-            for (unsigned i = 0; i < 3; ++i)
-                if (mask[i] == 1.f && mask[(i+1)%3] == 0.f && mask[(i+2)%3] == 0.f)
-                    return i + 1;
-            return 0;
+            float* scalar = nullptr;
+            switch (Read<uint32_t>(hashes + j*4))
+            {
+            case 0x608799c6u: f.specSampler = true; continue; // SpecSampler
+            case 0x46b7c64fu: f.bumpSampler = true; continue; // BumpSampler
+            case 0xff11711du: // specMapIntMask
+                f.hasMask = Copy(f.mask,Read<uintptr_t>(params + j*4),sizeof(f.mask)) &&
+                    std::ranges::all_of(f.mask,[](float v){ return v >= 0.f && v <= 1.f; });
+                continue;
+            case 0x166e0fd1u: scalar = &f.power; break; // specularFactor
+            case 0x484a5ebdu: scalar = &f.gain; break; // specularColorFactor
+            case 0xf6712b81u: scalar = &f.bump; break; // bumpiness
+            default: continue;
+            }
+            float value;
+            if (Copy(&value,Read<uintptr_t>(params + j*4),sizeof(value)) && std::isfinite(value))
+                *scalar = value;
         }
-        return 0;
+        return f;
+    }
+
+    bool UsesPackedNormal(uintptr_t shader)
+    {
+        // Only effects whose pixel shaders choose AG/RG by the sum of A and R.
+        char effect[64]{};
+        if (!Copy(effect,Read<uintptr_t>(shader+0x44),sizeof(effect)-1)) return false;
+        if (auto* suffix = std::strrchr(effect,'.'); suffix && !_stricmp(suffix,".fxc")) *suffix = 0;
+        constexpr const char* names[] = {
+            "gta_normal", "gta_normal_reflect", "gta_normal_reflect_alpha", "gta_normal_cubemap_reflect",
+            "gta_normal_spec", "gta_normal_spec_cubemap_reflect", "gta_normal_spec_reflect",
+            "gta_normal_decal", "gta_normal_spec_decal", "gta_normal_reflect_decal", "gta_normal_spec_reflect_decal",
+            "gta_decal_normal_only", "gta_glass", "gta_glass_normal_spec_reflect", "gta_trees_extended",
+            "gta_ped", "gta_ped_reflect", "gta_hair_sorted_alpha", "gta_hair_sorted_alpha_exp",
+            "gta_vehicle_badges", "gta_vehicle_basic", "gta_vehicle_disc", "gta_vehicle_generic",
+            "gta_vehicle_interior", "gta_vehicle_mesh", "gta_vehicle_shuts", "gta_vehicle_tire"
+        };
+        return std::ranges::any_of(names,[&](const char* name){ return !_stricmp(name,effect); });
+    }
+
+    void ApplyFinish(const FinishParameters& f, uintptr_t shader, Mesh& mesh)
+    {
+        namespace S = Protocol::SurfaceFlags;
+        if (mesh.normalTexture && f.bumpSampler && ((mesh.surface & S::Skin) || UsesPackedNormal(shader)))
+        {
+            mesh.surface |= 1u << S::NormalLayoutShift;
+            // Native slopes use (sample - 0.5) * bumpiness. The scene uses signed XY.
+            if (f.bump >= 0.f && f.bump <= 200.f)
+                mesh.surface |= (1u + uint32_t((std::min)(126.f,f.bump*16.f)+0.5f)) << S::NormalScaleShift;
+        }
+        if (!mesh.specTexture || !f.specSampler || !f.hasMask || (mesh.surface & S::FlakeFinish)) return;
+        // The source evaluates dot(spec.rgb, mask) * gain and spec.a * power.
+        // Tinted parts reserve the colour word. Keep their one-channel selection.
+        const auto channel = f.Channel();
+        if (channel) mesh.surface |= S::GlossInAlpha | (channel << S::ReflectanceShift);
+        if ((mesh.surface & S::Tint) || f.power < 0.f || f.power > 2048.f || f.gain < 0.f || f.gain > 1.f) return;
+        mesh.surface |= S::WeightedSpecular | S::GlossInAlpha;
+        mesh.tint = uint32_t(std::sqrt(f.power / 2048.f)*255.f + 0.5f) << 24;
+        for (unsigned i=0; i<3; ++i)
+            mesh.tint |= uint32_t(f.mask[i]*f.gain*255.f + 0.5f) << (8*i);
     }
 
     void SurfaceProperties(uintptr_t shader, Mesh& mesh)
     {
         namespace S = Protocol::SurfaceFlags;
         namespace I = Protocol::InstanceFlags;
+        const auto finish = (mesh.normalTexture || mesh.specTexture) ? ReadFinish(shader) : FinishParameters{};
         if (EffectNamed(shader,"gta_vehicle_interior",true) || EffectNamed(shader,"gta_vehicle_interior2",true))
             mesh.surface |= S::Dry | S::Interior;
         if (mesh.materialFlags & I::CarPaint)
         {
-            mesh.surface |= S::FlakeFinish | (AtlasSpecChannel(shader) << S::ReflectanceShift);
+            mesh.surface |= S::FlakeFinish | (finish.Channel() << S::ReflectanceShift);
             const auto hashes = Read<uintptr_t>(shader + 0x34);
             const auto count = Read<uint8_t>(shader + 0x1c);
             for (unsigned j = 0; hashes && j < count && j < 32; ++j)
@@ -1956,7 +2021,7 @@ namespace
         if (EffectNamed(shader,"gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
         if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
             mesh.surface |= S::Skin | S::Opaque | (1u << S::NormalLayoutShift) | S::GlossInAlpha |
-                (AtlasSpecChannel(shader) << S::ReflectanceShift);
+                (finish.Channel() << S::ReflectanceShift);
         if (EffectNamed(shader,"gta_wire",true)) mesh.surface |= S::Dry;
         if (EffectNamed(shader,"gta_mirror",true))
         {
@@ -1985,6 +2050,7 @@ namespace
                 break;
             }
         }
+        ApplyFinish(finish,shader,mesh);
         if ((!atlasMode && materialRules.empty()) || !mesh.grcTexture || mesh.emissive || mesh.storefront) return;
         const auto rule = MaterialRule(mesh.grcTexture, shader);
         mesh.surface |= rule.flags;
@@ -1992,7 +2058,7 @@ namespace
         // DXR only. Bits 24..26 hold the profile, 27..28 the channel
         // (0 absent, 1..3 RGB), and 31 the inspection switch.
         if (mesh.specTexture && (mesh.pbr >> 24))
-            mesh.pbr |= AtlasSpecChannel(shader) << 27;
+            mesh.pbr |= finish.Channel() << 27;
         if (rule.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
             mesh.materialFlags = rule.family;
     }

@@ -262,6 +262,8 @@ namespace RenderScene
         constexpr uint32_t GlossInAlpha = 1u << 19; // use ReflectanceShift for the intensity channel
         constexpr uint32_t NormalLayoutShift = 20; // bits 20..22, zero = RG
         constexpr uint32_t TintNeutral = 1u << 23; // tint bright neutral texels with AlbedoRgb8
+        constexpr uint32_t WeightedSpecular = 1u << 24; // Tint RGB weights and A gloss power, exclusive with Tint
+        constexpr uint32_t NormalScaleShift = 25; // 0 = default, 1..127 = (code-1)/32
         constexpr uint32_t LodTransition = 1024u; // bits 16..23: detail coverage, 24..31: group seed
     }
 
@@ -278,7 +280,8 @@ namespace RenderScene
         uint32_t Contact; // 1 wading, 2 swimming, 3 hull, 4 rotor, 5 submerged vehicle, 6 object, 7 above water
         float WaterZ;
         uint32_t Surface, Layers; // dirt (low), livery (high) texture slots
-        uint32_t Tint, Damage; // RGB tint, then damage texture slot and one-based palette row
+        uint32_t Tint; // RGB tint or weighted specular RGB, power = (A/255)^2 * 2048
+        uint32_t Damage; // damage texture slot and one-based palette row
     };
 
     namespace LightFlags
