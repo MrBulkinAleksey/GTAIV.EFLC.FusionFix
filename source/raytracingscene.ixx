@@ -5729,6 +5729,7 @@ namespace
                 bool keepDetail = false;
                 bool useParent = false;
                 bool protectedDetail = false;
+                bool hasEmissionDetail = false;
                 uint32_t transition = 0;
                 uint8_t nativeAlpha = 0;
                 float nearest = 1.e9f;
@@ -5797,10 +5798,13 @@ namespace
                         continue;
                 }
                 const auto& meshes = resolveModelMeshes(candidate);
-                if (candidate.parent && hasWorldGeometry(meshes))
+                if (group == lodGroups.end()) continue;
+                if (hasWorldGeometry(meshes))
                     staticLodParents.insert(candidate.parent);
-                else if (group!=lodGroups.end() && group->second.useParent)
-                    group->second.transition=0; // keep the parent solid if a child failed to stream
+                else if (std::ranges::any_of(meshes, [](const auto& mesh) { return mesh->emissiveOnly; }))
+                    group->second.hasEmissionDetail = true;
+                else if (group->second.useParent)
+                    group->second.transition = 0; // keep the parent solid if a child failed to stream
             }
             staticCache.instances.clear();
             staticCache.movingParts.clear();
@@ -5824,9 +5828,14 @@ namespace
                     ++omittedLod;
                     continue;
                 }
+                // Separate window/sign drawables can consist entirely of emission.
+                // Their LOD quads sit in front of the simplified facade. Retire
+                // only that layer, preserving any solid parent geometry.
+                const bool omitEmission = root != lodGroups.end() && !root->second.useParent && root->second.hasEmissionDetail;
                 const bool isDummy = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
                 for (const auto& mesh : resolveModelMeshes(candidate))
                 {
+                    if (omitEmission && mesh->emissiveOnly) continue;
                     if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
                         (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
                         continue;
@@ -5838,7 +5847,8 @@ namespace
                     instance.mesh = mesh;
                     if (!mesh->storefront && !mesh->decal)
                     {
-                        if (blending) instance.surfaceOverride = root->second.transition | Protocol::SurfaceFlags::LodParent;
+                        if (blending && (mesh->emissiveOnly || staticLodParents.contains(candidate.entity)))
+                            instance.surfaceOverride = root->second.transition | Protocol::SurfaceFlags::LodParent;
                         else if (group != lodGroups.end() && group->second.useParent)
                             instance.surfaceOverride = group->second.transition;
                     }
