@@ -134,6 +134,16 @@ TEST(camera_headlights_use_lamp_spacing_direction_and_range)
     CHECK(sprites[0].Position[1] < light.Position[1]);
     CHECK(sprites[0].Flags & Adapter::BillboardFlags::Atmospheric);
     const auto combined = sprites[0].Opacity+sprites[1].Opacity;
+
+    auto rotated = light;
+    rotated.Position[0] = -100.f;
+    rotated.Position[1] = 0.f;
+    rotated.Direction[0] = 1.f;
+    rotated.Direction[1] = 0.f;
+    CHECK(Adapter::HeadlightSprites(rotated,eye,sprites) == 2);
+    CHECK(sprites[0].Position[1] == -0.75f && sprites[1].Position[1] == 0.75f);
+    CHECK(sprites[0].Position[0] == sprites[1].Position[0] && sprites[0].Position[0] > rotated.Position[0]);
+
     light.HalfSpacing = 0.f;
     CHECK(Adapter::HeadlightSprites(light,eye,sprites) == 1);
     CHECK(sprites[0].Opacity == combined && combined > 0.f);

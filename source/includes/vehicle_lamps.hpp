@@ -61,8 +61,9 @@ namespace RayTracingSceneProtocol
                 b.Position[k] = light.Position[k] + 0.06f*d[k];
                 b.Color[k] = light.Color[k];
             }
-            b.Position[0] -= shift*d[1];
-            b.Position[1] += shift*d[0];
+            // Match the traced apertures: the first offset is along (dy, -dx).
+            b.Position[0] += shift*d[1];
+            b.Position[1] -= shift*d[0];
             b.Radius = (std::max)(0.18f,distance*0.0015f);
             const float coverage = 0.18f/b.Radius;
             b.Opacity = gain*coverage*coverage*0.65f/float(count);
