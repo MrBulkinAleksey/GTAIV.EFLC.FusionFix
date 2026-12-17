@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "skin_binding.hpp"
+#include "renderer/scene.hpp"
 
 TEST(skin_decode_respects_independent_declarations)
 {
@@ -40,4 +41,40 @@ TEST(skin_stale_world_matrices_cannot_stretch_vertices_to_origin)
     world[3][2] = 15.f;
     world[0][0] = 0.f;
     CHECK(!SceneSkin::UsableBone(world, root, false));
+}
+
+TEST(skin_cache_keeps_room_for_streamed_attachments)
+{
+    SceneSkin::MeshUsage usage;
+    usage.Add(96, false);
+    CHECK(usage.Fits(16, true, 96, 16));
+    CHECK(!usage.Fits(1, false, 96, 16));
+    usage.Add(16, true);
+    CHECK(!usage.Fits(1, true, 96, 16));
+    usage.Remove(4, false);
+    CHECK(usage.Fits(4, false, 96, 16));
+    CHECK(usage.Fits(4, true, 96, 16));
+    usage.Add(4, true);
+    CHECK(!usage.Fits(1, false, 96, 16));
+    usage.Remove(20, true);
+    CHECK(usage.total == 92 && usage.actors == 0);
+}
+
+TEST(skin_cadence_keeps_one_wearer_in_phase)
+{
+    CHECK(SceneSkin::PosePhase(0x10000, 5) == SceneSkin::PosePhase(0x10000, 6));
+    CHECK(SceneSkin::PosePhase(0, 5) == 5);
+}
+
+TEST(skin_crowd_admission_charges_actual_palettes_and_keeps_actors_whole)
+{
+    auto available = RenderScene::GeometryCapacity * 3 / 4;
+    const auto record = sizeof(RenderScene::Geometry) + 80u * 48u;
+    for (unsigned i = 0; i < 37; ++i)
+        CHECK(SceneSkin::ReservePose(available, 4, record));
+    CHECK(available == RenderScene::GeometryCapacity * 3 / 4 - 37 * 4 * record);
+    available = 3 * record;
+    CHECK(!SceneSkin::ReservePose(available, 4, record));
+    CHECK(SceneSkin::ReservePose(available, 3, record));
+    CHECK(available == 0);
 }

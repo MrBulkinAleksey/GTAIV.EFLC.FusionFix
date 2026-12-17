@@ -226,6 +226,7 @@ namespace
         std::shared_ptr<const std::vector<Instance>> world;
         std::shared_ptr<const WindowList> windows;
         size_t worldCount = 0;
+        size_t poseBytes = 0;
         size_t Size() const { return instances.size() + worldCount; }
         const Instance& At(size_t i) const
         {
@@ -247,6 +248,10 @@ namespace
     namespace Protocol = RayTracingSceneProtocol;
     constexpr size_t CopyBudget = Protocol::GeometryCapacity - sizeof(Protocol::Geometry);
     constexpr size_t CacheBudget = 96u << 20;
+    // Bounded headroom for streamed body parts and attachments when a
+    // building refresh fills the regular cache or copy allowance.
+    constexpr size_t PedCacheReserve = 16u << 20;
+    constexpr size_t PedCopyReserve = 1u << 20;
     constexpr uint16_t ModelCount = 31000;
     constexpr uint64_t CollectionInterval = 0;
     constexpr uint64_t UnusedLifetime = 5000;
@@ -291,7 +296,7 @@ namespace
     uint64_t nextLog = 0;
     uint64_t nextMeshId = 0;
     uint32_t sceneEpoch = 1;
-    size_t cachedBytes = 0;
+    SceneSkin::MeshUsage cacheUsage;
     std::atomic<size_t> reportedTextureCount{ 0 };
     std::atomic<size_t> reportedTextureBytes{ 0 };
 
@@ -1769,6 +1774,7 @@ namespace
     {
         std::shared_ptr<const Mesh> mesh; // null when the ground filter kept no triangles
         uint64_t lastUsed;
+        bool actor = false;
     };
     std::unordered_map<MeshSource, CachedMesh, MeshSourceHash> cache;
 
@@ -2713,7 +2719,7 @@ namespace
         uint8_t buildingBone = 0;
     };
 
-    enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts, PedProp };
+    enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts, PedProp, Ped };
 
     bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha = false)
     {
@@ -2857,7 +2863,7 @@ namespace
                     // Keep vehicle lens meshes in the opaque world TLAS as well as the emissive
                     // TLAS so unlit headlight/taillight reflectors still render their lens textures.
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture && !vehicleLamp;
-                    const bool pedPropForward = selection == DrawableMeshes::PedProp && forward;
+                    const bool pedPropForward = (selection == DrawableMeshes::PedProp || selection == DrawableMeshes::Ped) && forward;
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
                     if (forward && !badge && !storefront && !opaqueFragment && !emissive && !overlay && !pedPropForward &&
@@ -2877,9 +2883,11 @@ namespace
 
     struct Stats
     {
-        size_t bytes = 0, triangles = 0;
+        SceneSkin::MeshUsage copied;
+        size_t triangles = 0;
         uint32_t buildings = 0, objects = 0, vehicles = 0, peds = 0, unloaded = 0, lodParents = 0;
         uint32_t buildingsReplacedByLod = 0;
+        uint32_t pedMeshDeferred = 0, poseDeferred = 0, invalidPoses = 0, attachmentCount = 0;
         std::array<uint32_t, 6> meshes{};
     };
 
@@ -3397,6 +3405,8 @@ namespace
                 if (!vertexNormals || (source.hasSkinning && !dynamicNormals) ||
                     source.decal || source.emissive || source.Bytes() + poseReserve > CopyBudget)
                     source.captureNormals = false;
+                const bool actor = selection == DrawableMeshes::Ped;
+                const auto bytes = source.Bytes();
                 const auto entry = cache.find(source);
                 if (entry != cache.end())
                 {
@@ -3405,16 +3415,20 @@ namespace
                         continue;
                     meshes.push_back(entry->second.mesh);
                 }
-                else if (source.Bytes() > CopyBudget - stats.bytes || source.Bytes() > CacheBudget - cachedBytes)
+                else if (bytes > CopyBudget || !stats.copied.Fits(bytes, actor, CopyBudget, PedCopyReserve) ||
+                    !cacheUsage.Fits(bytes, actor, CacheBudget, PedCacheReserve))
+                {
+                    if (actor) ++stats.pedMeshDeferred;
                     status = MeshStatus::Budget;
+                }
                 else
                 {
-                    stats.bytes += source.Bytes();
+                    stats.copied.Add(bytes, actor);
                     bool groundFilteredOut = false;
                     if (auto mesh = CopyMesh(source, groundFilteredOut, morph, boneMap))
                     {
-                        cache.emplace(source, CachedMesh{ mesh, now });
-                        cachedBytes += source.Bytes();
+                        cache.emplace(source, CachedMesh{ mesh, now, actor });
+                        cacheUsage.Add(bytes, actor);
                         meshes.push_back(std::move(mesh));
                     }
                     else if (groundFilteredOut)
@@ -3722,7 +3736,7 @@ namespace
                         continue;
                     const auto compTex = cse > 0x10000
                         ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
-                    auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    auto part = ReadMeshes(compDrawable, model, now, stats, true, DrawableMeshes::Ped);
                     const bool head = FirstPersonHeadComponent(c);
                     for (auto& m : part)
                         meshes.push_back({ std::move(m), compTex, head });
@@ -3751,7 +3765,7 @@ namespace
                         continue;
                     const auto compTex = cse > 0x10000
                         ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
-                    auto part = ReadMeshes(compDrawable, model, now, stats, true);
+                    auto part = ReadMeshes(compDrawable, model, now, stats, true, DrawableMeshes::Ped);
                     const bool head = isPlayer && FirstPersonHeadComponent(c);
                     for (auto& m : part)
                         meshes.push_back({ std::move(m), compTex, head });
@@ -3763,7 +3777,7 @@ namespace
             const auto drawable = ReadDrawable(model);
             if (!drawable)
                 ++stats.unloaded;
-            auto fallback = ReadMeshes(drawable, model, now, stats, true);
+            auto fallback = ReadMeshes(drawable, model, now, stats, true, DrawableMeshes::Ped);
             for (auto& m : fallback)
                 meshes.push_back({ std::move(m), 0 });
         }
@@ -3852,10 +3866,11 @@ namespace
             if (!drawable) continue;
             const auto texture = textures ? LookupInDictionary(Read<uintptr_t>(textures), slot.texture) : 0;
             const auto diffuse = texture ? ResolveGrcTexture(texture) : 0;
-            for (auto& mesh : ReadMeshes(drawable, ped.model, now, stats, false, DrawableMeshes::PedProp, true))
+            for (auto& mesh : ReadMeshes(drawable, ped.model, now, stats, false, DrawableMeshes::Ped, true))
             {
                 if (snapshot.instances.size() >= Protocol::MaxInstances) return;
                 auto& instance = snapshot.instances.emplace_back();
+                ++stats.attachmentCount;
                 instance.owner = ped.entity;
                 instance.modelIndex = ped.model;
                 instance.flags = ped.flags;
@@ -5253,7 +5268,7 @@ namespace
         lastPosePriority.clear();
         nextPosePriority.clear();
         staticCache = {};
-        cachedBytes = 0;
+        cacheUsage = {};
         {
             std::lock_guard lock(lightMutex);
             fireCount = 0;
@@ -5455,7 +5470,7 @@ namespace
                     (staticCache.valid && entry.second.lastUsed >= staticCache.lastRefresh))
                     return false;
                 if (entry.second.mesh)
-                    cachedBytes -= entry.first.Bytes();
+                    cacheUsage.Remove(entry.first.Bytes(), entry.second.actor);
                 return true;
             });
         }
@@ -6145,15 +6160,14 @@ namespace
             if (candidate.parent && hasWorldGeometry(meshes))
                 lodParents.insert(candidate.parent);
         }
-        constexpr uint32_t MaxAnimatedPeds = 24;
-        constexpr float MaxAnimatedDistSq = 75.0f * 75.0f;
         uint32_t animatedPeds = 0;
         unsigned vehicleBudget = 4, contactBudget = 48, objectBudget = 16, movingCars = 0;
         std::erase_if(vehicleStates, [now](const auto& entry) { return now - entry.second.sampled > 3000; });
         // Leave packet space for new static meshes.
         WheelModels wheelModels;
         VehiclePaint vehiclePaint;
-        size_t poseBudget = Protocol::GeometryCapacity * 3 / 4;
+        constexpr size_t poseCapacity = Protocol::GeometryCapacity * 3 / 4;
+        size_t poseBudget = poseCapacity;
         std::vector<SkinMatrix> skinMats;
         for (const auto& candidate : candidates)
         {
@@ -6216,20 +6230,25 @@ namespace
                 };
                 PedPose pedPose{};
                 bool skinThisPed = false;
-                if (animatedPeds < MaxAnimatedPeds &&
-                    (candidate.priorityDistanceSquared < 0.0f || candidate.distanceSquared <= MaxAnimatedDistSq) &&
-                    std::ranges::any_of(pedMeshes, [](const PedMesh& part) { return !part.mesh->skin.empty(); }))
+                if (std::ranges::any_of(pedMeshes, [](const PedMesh& part) { return !part.mesh->skin.empty(); }))
                 {
-                    size_t poseBytes = 0;
-                    for (const auto& pm : pedMeshes)
-                        if (!pm.mesh->skin.empty())
-                            poseBytes += sizeof(Protocol::Geometry) + 192 * sizeof(SkinMatrix);
-                    if (poseBytes <= poseBudget && ReadSkinMatrices(candidate.entity, pedPos, skinMats, nullptr, &pedPose))
+                    if (ReadSkinMatrices(candidate.entity, pedPos, skinMats, nullptr, &pedPose))
                     {
-                        poseBudget -= poseBytes;
-                        skinThisPed = true;
-                        ++animatedPeds;
+                        // Admit a whole actor at its actual palette size. The
+                        // distance schedule throttles uploads for distant actors.
+                        const auto parts = std::ranges::count_if(pedMeshes, [&](const PedMesh& pm) {
+                            return pm.mesh->FitsSkeleton(skinMats.size());
+                        });
+                        const size_t recordBytes = sizeof(Protocol::Geometry) + skinMats.size() * sizeof(SkinMatrix);
+                        if (!parts) ++stats.invalidPoses;
+                        else if (!SceneSkin::ReservePose(poseBudget, size_t(parts), recordBytes)) ++stats.poseDeferred;
+                        else
+                        {
+                            skinThisPed = true;
+                            ++animatedPeds;
+                        }
                     }
+                    else ++stats.invalidPoses;
                 }
                 Placement posed{{{1.f, 0.f, 0.f, pedPos[0]}, {0.f, 1.f, 0.f, pedPos[1]}, {0.f, 0.f, 1.f, pedPos[2]}}};
                 const auto car = skinThisPed ? SeatedVehicle(candidate.entity) : 0;
@@ -6415,10 +6434,14 @@ namespace
                 staticCache.filtered = std::move(filtered);
             }
         }
+        snapshot->poseBytes = poseCapacity - poseBudget;
         auto split = snapshot->instances.begin() + worldInstanceCount;
-        if (animatedPeds)
-            std::stable_partition(snapshot->instances.begin(), split, [](const Instance& inst) { return inst.dynamicMeshId != 0; });
-        std::rotate(snapshot->instances.begin(), split, snapshot->instances.end());
+        // Submit body parts and their rigid attachments together, before
+        // storefronts can exhaust the new-mesh batch during streaming.
+        auto firstWorld = std::stable_partition(snapshot->instances.begin(), split, [](const Instance& inst) {
+            return (inst.flags & Protocol::InstanceFlags::Ped) || inst.dynamicMeshId != 0;
+        });
+        std::rotate(firstWorld, split, snapshot->instances.end());
         snapshot->world = staticCache.filtered;
         snapshot->windows = staticCache.windows;
         snapshot->worldCount = (std::min)(snapshot->world->size(), Protocol::MaxInstances - snapshot->instances.size());
@@ -6426,6 +6449,9 @@ namespace
         if (debugSceneLog && now >= nextLog)
         {
             nextLog = now + 3000;
+            FusionLog::Write("RayTracing", "Scene", "peds animated %u of %u, attachment meshes %u, missing pose %u, pose budget deferred %u, mesh budget deferred %u, all palettes %zu/%zu bytes\n",
+                animatedPeds, stats.peds, stats.attachmentCount, stats.invalidPoses, stats.poseDeferred, stats.pedMeshDeferred,
+                snapshot->poseBytes, poseCapacity);
             size_t glassInstances = 0, emissiveInstances = 0, signalInstances = 0, additiveInstances = 0;
             for (size_t i = 0; i < snapshot->Size(); ++i)
             {
@@ -6438,7 +6464,7 @@ namespace
                 radius, centre[0], centre[1], centre[2], includeBuildings ? "on" : "off", buildings, objects, dummyObjects, vehicles,
                 animatedPool != nullptr, staticCache.movingParts.size(), stats.buildings, stats.objects, stats.vehicles, stats.peds,
                 stats.unloaded, stats.lodParents, stats.buildingsReplacedByLod, snapshot->Size(), glassInstances, emissiveInstances, signalInstances, additiveInstances, stats.triangles,
-                stats.bytes / 1048576.0, cachedBytes / 1048576.0,
+                stats.copied.total / 1048576.0, cacheUsage.total / 1048576.0,
                 reportedTextureCount.load(std::memory_order_relaxed), reportedTextureBytes.load(std::memory_order_relaxed) / 1048576.0,
                 stats.meshes[0], stats.meshes[1], stats.meshes[2], stats.meshes[3], stats.meshes[4], stats.meshes[5]);
         }
@@ -7320,6 +7346,12 @@ namespace
     // Off-camera meshes can still cast shadows or appear in glass.
     constexpr RenderScene::PoseCadence poseCadence{32.f,55.f,0.12f,2,4,4};
 
+    uint64_t PosePhase(const Instance& inst)
+    {
+        return (inst.flags & Protocol::InstanceFlags::Ped) ?
+            SceneSkin::PosePhase(uint32_t(inst.owner), inst.dynamicMeshId) : inst.dynamicMeshId;
+    }
+
     // Retain the acknowledged instance table and texture assignments while only transforms
     // and poses change. Validate the entire dynamic prefix before touching shared memory.
     bool PublishMotion(Protocol::Shared& shared, const Snapshot& next)
@@ -7437,7 +7469,7 @@ namespace
             if (!inst.dynamicMeshId) continue;
             auto cost = link.meshCosts.find(inst.dynamicMeshId);
             if (cost != link.meshCosts.end() &&
-                !poseCadence.Due(shared.Frame,inst.objectToWorld,inst.dynamicMeshId,cost->second.lastPoseFrame)) continue;
+                !poseCadence.Due(shared.Frame,inst.objectToWorld,PosePhase(inst),cost->second.lastPoseFrame)) continue;
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
                 uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
                 (inst.deform ? Protocol::GeometryFlags::Deform : 0u), uint32_t(inst.palette->size()) };
@@ -7737,6 +7769,7 @@ namespace
             std::array<uint32_t,D3DDECLTYPE_UNUSED> fallbackTypes{};
         } counts;
         link.moreToSend = false;
+        size_t remainingPoses = snapshot ? snapshot->poseBytes : 0;
         if (snapshot)
             for (size_t index = 0; index < snapshot->Size(); ++index)
             {
@@ -7745,6 +7778,10 @@ namespace
                 const bool isDynamic = instance.dynamicMeshId && instance.palette && !instance.palette->empty() &&
                     (instance.deform || mesh.skin.size() == mesh.positions.size());
                 const uint32_t boneCount = isDynamic ? uint32_t(instance.palette->size()) : 0u;
+                // New bind streams share the packet with resident palettes.
+                // Keep room for every pending update, even on a full upload.
+                if (isDynamic)
+                    remainingPoses -= (std::min)(remainingPoses, sizeof(Protocol::Geometry) + boneCount * sizeof(SkinMatrix));
                 const uint64_t meshId = isDynamic ? instance.dynamicMeshId : mesh.id;
                 const auto& posVec = mesh.positions;
                 const bool allowNormals = !isDynamic || dynamicNormals;
@@ -7800,7 +7837,7 @@ namespace
                     const auto meshLimit = uint32_t(link.newMeshLimit * (1.f - pressure * 0.75f));
                     const auto byteLimit = size_t(Protocol::GeometryCapacity * (1.f - pressure * 0.75f));
                     if (newMeshes >= meshLimit || (newMeshes && bytes + payload > byteLimit) ||
-                        payload > Protocol::GeometryCapacity - bytes)
+                        payload + remainingPoses > Protocol::GeometryCapacity - bytes)
                     {
                         ++counts.deferred;
                         link.moreToSend = true;
@@ -7823,7 +7860,7 @@ namespace
                     ++newMeshes;
                 }
                 else if (isDynamic && firstInstance &&
-                    poseCadence.Due(shared.Frame,instance.objectToWorld,meshId,known->second.lastPoseFrame))
+                    poseCadence.Due(shared.Frame,instance.objectToWorld,PosePhase(instance),known->second.lastPoseFrame))
                 {
                     const Protocol::Geometry record{
                         meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),

@@ -2,12 +2,56 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 
 namespace SceneSkin
 {
     constexpr unsigned MaxBones = 192;
+
+    // Actor meshes can borrow the ordinary allowance too. Charging the
+    // reserved portion separately keeps a full actor cache from blocking
+    // a world mesh even when there is room in the world allowance.
+    struct MeshUsage
+    {
+        std::size_t total = 0, actors = 0;
+
+        constexpr bool Fits(std::size_t bytes, bool actor, std::size_t regular, std::size_t reserve) const
+        {
+            const auto dedicated = (std::min)(actors, reserve);
+            const auto extra = actor ? reserve - dedicated : 0;
+            return total - dedicated <= regular && bytes <= regular - (total - dedicated) + extra;
+        }
+
+        constexpr void Add(std::size_t bytes, bool actor)
+        {
+            total += bytes;
+            if (actor) actors += bytes;
+        }
+
+        constexpr void Remove(std::size_t bytes, bool actor)
+        {
+            total -= bytes;
+            if (actor) actors -= bytes;
+        }
+    };
+
+    // Reserve all component palettes together. A failed reservation
+    // leaves space for the next, smaller actor.
+    constexpr bool ReservePose(std::size_t& available, std::size_t parts, std::size_t recordBytes)
+    {
+        if (!parts || !recordBytes || parts > available / recordBytes) return false;
+        available -= parts * recordBytes;
+        return true;
+    }
+
+    // Use the same cadence for head, clothing and limbs. Pool addresses
+    // are aligned so mix away the low bits before selecting a frame.
+    constexpr uint64_t PosePhase(uint32_t owner, uint64_t mesh)
+    {
+        return owner ? (uint64_t(owner) * 2654435761u) >> 16 : mesh;
+    }
 
     // D3DCOLOR fetches BGRA bytes as RGBA. The weight and index
     // declarations are independent, including single-index rigid parts.
