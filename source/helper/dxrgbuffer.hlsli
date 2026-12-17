@@ -2988,14 +2988,21 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         uint tag;
         float3 mirrorLight;
         LayerGuide imageGuide = (LayerGuide)0;
-        bool mirror = false;
-        if (solid && !water) mirror = PlanarReflection(p,ray.Direction,reach,mirrorLight,imageGuide);
-        if (mirror) colour = mirrorLight;
-        float4 emission = ReflectionEmission(ray,reach,t,tag,EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
+        bool optical = false;
+        if ((solid && !water) || (passOptions.w & 4u))
+            optical = OpticalPrimary(p,ray.Direction,reach,mirrorLight,imageGuide);
+        if (optical) colour = mirrorLight;
+        bool mirror = optical && imageGuide.depth > 0.0;
+        float4 emission = ReflectionEmission(ray,reach,t,tag,optical ? 0u : EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
         paneWeight *= paneWeight;
         float paneDist = RasterPaneDistance(s);
         colour *= emission.a;
+        if (optical && paneDist > reach)
+        {
+            paneDist = paneWeight = 0.0;
+            colour *= PaneTransmission(ray,reach,8u | StorefrontMask);
+        }
         float3 n = 0.0;
         if (paneDist > 0.0)
         {
@@ -3066,12 +3073,12 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         }
         if (t >= 0.0) colour += emission.rgb*PaneTransmission(ray,t,8u | StorefrontMask);
         // A supplied background already includes its own aerial perspective.
-        if ((flags & FlagFog) && (solid || water || farHorizonTex[p].a > 0.5 || !HasCameraSky(p)))
+        if ((flags & FlagFog) && (optical || solid || water || farHorizonTex[p].a > 0.5 || !HasCameraSky(p)))
         {
             float4 air = FogAt(p,reach);
             // Only apply ground-level fog extinction near the horizon on sky pixels
             // so the upper sky dome and clouds remain crisp.
-            float fogWeight = (solid || water) ? 1.0 : saturate(1.0-saturate(ray.Direction.z)*4.0);
+            float fogWeight = (optical || solid || water) ? 1.0 : saturate(1.0-saturate(ray.Direction.z)*4.0);
             fogWeight *= (1.0 - interiorFactor * 0.85);
             float trans = lerp(1.0,air.a,fogWeight);
             // Modulate sunlit volumetric haze by the live 3D cloud shadow volume for accurate godrays.

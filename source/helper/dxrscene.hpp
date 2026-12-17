@@ -470,6 +470,10 @@ namespace DxrScene
         const std::vector<EmitterTriangle>& EmitterTriangles() const { return emitters; }
         uint64_t EmitterRevision() const { return emitterRevision; }
         const Protocol::EmissiveDraw* Emission() const { return shared->Emission; }
+        bool HasMedia() const
+        {
+            return std::any_of(subsetBlocks.begin(),subsetBlocks.end(),[](const auto& b){ return b.media != 0; });
+        }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
@@ -718,9 +722,10 @@ namespace DxrScene
         // per GPU group while the main list is being updated.
         struct SubsetBlock
         {
-            int panes = 0, emitters = 0, shadows = 0, world = 0;
+            int panes = 0, emitters = 0, shadows = 0, world = 0, media = 0;
             void Adjust(UINT mask, int delta)
             {
+                if (mask & TopPlan::MediumMask) media += delta;
                 if (mask & 4u) emitters += delta;
                 else if (mask & 10u) panes += delta;
                 if (mask & 1u) shadows += delta;
@@ -3163,6 +3168,7 @@ namespace DxrScene
                 desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
                     (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
                 if (instance.PlanarReflector()) desc.InstanceMask = instance.CameraVisible() ? TopPlan::ReflectorMask : 0u;
+                else if (Protocol::ClosedMedium(instance)) desc.InstanceMask = instance.CameraVisible() ? TopPlan::MediumMask : 0u;
                 else if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
                 storefronts += storefront;
                 if (storefront)
@@ -3363,6 +3369,7 @@ namespace DxrScene
                 if (instance.EmitterCover()) meta.extraFlags |= coverBit;
                 if (instance.VertexTint() && bottom.colors) meta.extraFlags |= 2u;
                 if (instance.CameraAlbedo()) meta.extraFlags |= 4u;
+                if (desc.InstanceMask & TopPlan::MediumMask) meta.extraFlags |= 8u;
                 meta.blockerInfo = i >= shared->DynamicCount && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;
                 if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&
@@ -3374,7 +3381,7 @@ namespace DxrScene
                 // so a legacy mesh hash can never decode as material parameters.
                 const bool coating = Protocol::CanSetCoating(instance) && (instance.Reserved & 63u);
                 if (coating) meta.extraFlags |= 1u;
-                meta.meshSlot = (coating || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & 8u)) ?
+                meta.meshSlot = (coating || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (8u | TopPlan::MediumMask))) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
                 if ((instance.Owner || motion) && i < shared->DynamicCount && consecutive)
                 {

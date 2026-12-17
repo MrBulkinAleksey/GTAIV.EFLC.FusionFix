@@ -16,7 +16,8 @@ namespace DxrScene
     {
         static constexpr uint32_t Panes = 1, Emitters = 2, Shadows = 4, World = 8;
         static constexpr uint32_t ReflectorMask = 0x40;
-        static constexpr uint32_t WorldMask = 1 | 8 | 16 | ReflectorMask; // GatherInstances
+        static constexpr uint32_t MediumMask = 0x80;
+        static constexpr uint32_t WorldMask = 1 | 8 | 16 | ReflectorMask | MediumMask; // GatherInstances
 
         static constexpr uint32_t Lists(uint32_t masks)
         {

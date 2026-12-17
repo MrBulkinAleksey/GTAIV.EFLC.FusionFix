@@ -565,7 +565,8 @@ namespace DxrReflections
                     ProjectReflectors(scene,*frame,mirrorTiles);
                 // A reflection-only session still needs colour resolve when
                 // a front-facing inset projects into the current viewport.
-                const bool resolveColour = (frame->Flags & F::Lighting) ||
+                const bool hasMedia = scene.HasMedia();
+                const bool resolveColour = hasMedia || (frame->Flags & F::Lighting) ||
                     std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t bits) { return bits != 0; });
                 bool lighting = !sceneView && !lightingFailed && ((traceWater && !detectWater) || resolveColour);
                 const bool wantsSurface = (frame->Flags & (F::Lighting & ~F::Fog)) != 0;
@@ -1380,7 +1381,7 @@ namespace DxrReflections
                 }
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
-                    (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) };
+                    (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) | (hasMedia ? 4u : 0u) };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));

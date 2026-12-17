@@ -5258,10 +5258,13 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
 
 // Exact polygon coverage in a short segment around the visible receiver.
 // The inset is excluded from all world masks, including its own bounce.
-bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 radiance, out LayerGuide guide)
+bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
+    out float3 contact, out float3 normal, out float3 oldCentre, out float3 oldNormal, out uint owner, out bool tracked)
 {
-    guide = (LayerGuide)0;
-    radiance = 0.0;
+    ray = (RayDesc)0;
+    contact = normal = oldCentre = oldNormal = 0.0;
+    owner = 0u;
+    tracked = false;
     uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
     if (!(reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u)))) return false;
     RayDesc probe;
@@ -5274,15 +5277,15 @@ bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 rad
     q.TraceRayInline(scene,RAY_FLAG_NONE,0x40u,probe);
     while (q.Proceed()) {}
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    float3 normal = normalize(mul((float3x3)q.CommittedObjectToWorld3x4(),float3(0,0,1)));
+    normal = normalize(mul((float3x3)q.CommittedObjectToWorld3x4(),float3(0,0,1)));
     if (dot(normal,direction) >= 0.0) return false;
-    RayDesc ray;
-    float3 contact = probe.Origin + direction*q.CommittedRayT();
+    contact = probe.Origin + direction*q.CommittedRayT();
     uint address = q.CommittedInstanceID()*MetaStride;
     uint2 stamp = instanceMeta.Load2(address+80u);
-    uint owner = instanceMeta.Load(address+160u);
-    bool tracked = stamp.x == frame && (stamp.y & 1u);
-    float3 oldCentre = contact, oldNormal = normal;
+    owner = instanceMeta.Load(address+160u);
+    tracked = stamp.x == frame && (stamp.y & 1u);
+    oldCentre = contact;
+    oldNormal = normal;
     if (tracked)
     {
         float4 a = asfloat(instanceMeta.Load4(address+32u));
@@ -5296,6 +5299,53 @@ bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 rad
     ray.Direction = reflect(direction,normal);
     ray.TMin = 0.5*bias;
     ray.TMax = max(1.0,maxRayDistance);
+    return true;
+}
+
+#include "dxrmedia.hlsli"
+
+bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3 radiance, out LayerGuide guide)
+{
+    guide = (LayerGuide)0;
+    radiance = 0.0;
+    float3 contact, normal, oldCentre, oldNormal;
+    uint owner;
+    bool tracked;
+    RayDesc ray;
+    bool mirror = ProbeInset(pixel,direction,reach,ray,contact,normal,oldCentre,oldNormal,owner,tracked);
+    float3 through = 1.0, specular = 0.0;
+    [branch] if ((passOptions.w & 4u) && reach > nearClip && all(isfinite(direction)) && dot(direction,direction)>0.5)
+    {
+        RayDesc camera;
+        camera.Origin = EyePosition();
+        camera.Direction = direction;
+        camera.TMin = nearClip;
+        camera.TMax = mirror ? min(reach,length(contact-camera.Origin)) : reach;
+        float first;
+        float3 transmission, fresnel;
+        if (RefractMedia(camera,true,first,transmission,fresnel))
+        {
+            ray = camera;
+            reach = first;
+            through = transmission;
+            specular = fresnel;
+            mirror = false;
+        }
+        else if (!mirror) return false;
+        else
+        {
+            RayDesc reflectedRay = ray;
+            if (RefractMedia(reflectedRay,false,first,transmission,fresnel))
+            {
+                ray = reflectedRay;
+                through = transmission;
+                specular = fresnel;
+                // A refracted path no longer has a single virtual plane.
+                mirror = false;
+            }
+        }
+    }
+    else if (!mirror) return false;
     HitInfo hit;
     bool found = TraceMaterial(ray,RAY_FLAG_NONE,false,hit);
     float distanceHit = found ? hit.t : ray.TMax;
@@ -5307,7 +5357,8 @@ bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 rad
     uint mask = 8u | StorefrontMask;
     float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask);
     radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
-    if (found && all(isfinite(oldNormal)))
+    radiance = specular+through*radiance;
+    if (mirror && found && all(isfinite(oldNormal)))
         radiance = ResolveSpecularLayer(pixel,Hash(owner^0xa3f12u),hit,ray.Origin+hit.t*ray.Direction,
             contact,normal,oldCentre,oldNormal,tracked && !tag && source < 0.0,radiance,guide);
     return all(isfinite(radiance));
@@ -9043,16 +9094,28 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float depth = dot(worldToClip[3].xyz, relativePos);
     float3 mirrorLight;
     LayerGuide mirrorGuide;
-    if (valid && depth > 0.01 && PlanarReflection(id.xy,relativePos/max(0.01,length(relativePos)),length(relativePos),mirrorLight,mirrorGuide))
+    float opticalReach = valid ? length(relativePos) : farClip;
+    float3 opticalDir = relativePos/max(0.01,opticalReach);
+    bool opticalValid = valid && depth > 0.01;
+    if (!valid && (passOptions.w & 4u))
     {
-        RayDesc camera;
-        camera.Origin = EyePosition();
-        camera.Direction = normalize(relativePos);
-        camera.TMin = nearClip;
-        camera.TMax = length(relativePos);
-        mirrorLight *= PaneTransmission(camera,camera.TMax,8u | StorefrontMask);
-        litComposite[id.xy] = float4(lerp(mirrorLight*fog.a+fog.rgb,spray.rgb,spray.a),source.a);
-        return;
+        float3 nearPoint = UnprojectRelative(float2(pixel)+0.5,0.0,opticalValid);
+        opticalDir = normalize(nearPoint);
+    }
+    [branch] if (opticalValid)
+    {
+        if (OpticalPrimary(id.xy,opticalDir,opticalReach,mirrorLight,mirrorGuide))
+        {
+            RayDesc camera;
+            camera.Origin = EyePosition();
+            camera.Direction = opticalDir;
+            camera.TMin = nearClip;
+            camera.TMax = opticalReach;
+            if (flags & FlagFog) fog = FogAt(id.xy,opticalReach);
+            mirrorLight *= PaneTransmission(camera,camera.TMax,8u | StorefrontMask);
+            litComposite[id.xy] = float4(lerp(mirrorLight*fog.a+fog.rgb,spray.rgb,spray.a),source.a);
+            return;
+        }
     }
     if (!valid || !surface || depth <= 0.01 || depth > 100.0)
     {

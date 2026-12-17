@@ -33,6 +33,25 @@ TEST(scene_instance_visibility_and_colour_options_are_independent)
     CHECK(item.AlbedoRgb8 == 0x007fa5bcu);
 }
 
+TEST(closed_medium_requires_a_dedicated_boundary_and_preserves_visibility)
+{
+    RS::Instance item{};
+    CHECK(!RS::SetClosedMedium(item,1.5f,1u));
+    item.Flags = RS::InstanceFlags::ThinGlass;
+    item.SetCameraVisible(false);
+    CHECK(RS::SetClosedMedium(item,1.333f,255u,0xaabbccu));
+    CHECK(!item.CameraVisible() && RS::ClosedMedium(item));
+    CHECK(item.Reserved == 0xc1ff0535u && (item.AlbedoRgb8 & 0xffffffu) == 0xaabbccu);
+    CHECK(!RS::SetClosedMedium(item,0.99f,1u));
+    CHECK(!RS::SetClosedMedium(item,1.33f,256u));
+    CHECK(!RS::SetClosedMedium(item,1.33f,1u,0x1000000u));
+    CHECK(item.Reserved == 0xc1ff0535u);
+    CHECK(RS::SetPaneOptics(item,0.005f,1.5f));
+    CHECK(!RS::ClosedMedium(item));
+    item.Flags |= RS::InstanceFlags::ThinTransmissive;
+    CHECK(!RS::SetClosedMedium(item,1.5f,0u));
+}
+
 TEST(pane_pigment_preserves_optics_and_excludes_other_materials)
 {
     RS::Instance sheet{};

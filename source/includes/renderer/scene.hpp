@@ -369,6 +369,28 @@ namespace RenderScene
         return true;
     }
 
+    // Closed boundaries are opt-in. The low colour bytes specify linear
+    // transmission through one metre, independent of the surface tint.
+    constexpr bool ClosedMedium(const Instance& item)
+    {
+        return (item.Flags & InstanceFlags::ThinGlass) && (item.Reserved>>24) == 0xc1u &&
+            !(item.Flags & (InstanceFlags::Emissive | InstanceFlags::EmissiveOnly |
+                InstanceFlags::Layer | InstanceFlags::ThinTransmissive)) &&
+            !item.PlanarReflector() && !(item.Surface & SurfaceFlags::Pbr) &&
+            (item.Reserved & 4095u) >= 1000u && (item.Reserved & 4095u) <= 4000u;
+    }
+
+    constexpr bool SetClosedMedium(Instance& item, float ior, uint32_t priority, uint32_t transmission = 0xffffffu)
+    {
+        if (!(ior >= 1.f && ior <= 4.f) || priority > 255u || transmission > 0xffffffu) return false;
+        Instance next = item;
+        next.Reserved = 0xc1000000u | (priority<<16) | uint32_t(ior*1000.f+0.5f);
+        if (!ClosedMedium(next)) return false;
+        next.AlbedoRgb8 = (next.AlbedoRgb8 & 0xff000000u) | transmission;
+        item = next;
+        return true;
+    }
+
     namespace LightFlags
     {
         constexpr uint32_t AsymmetricBeam = 1u << 12; // horizontal spot with a raised right-hand cutoff
