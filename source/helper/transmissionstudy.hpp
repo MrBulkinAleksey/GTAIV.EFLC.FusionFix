@@ -1,0 +1,110 @@
+#pragma once
+
+#include "renderer/archive.hpp"
+#include "renderer/emission.hpp"
+#include "renderer/view.hpp"
+#include <bit>
+
+// Three identical emitters behind the eye, seen via a single front pane.
+// Only the left emitter has tinted glass between it and the reflection point.
+namespace TransmissionStudy
+{
+    namespace RS = RenderScene;
+    namespace Control = RS::EmissionControl;
+    using RS::Archive::Require;
+    constexpr uint32_t Frames = 3, Width = 1280, Height = 720;
+
+    inline void Upload(RS::Writer& writer)
+    {
+        namespace G = RS::GeometryFlags;
+        namespace I = RS::InstanceFlags;
+        const std::array<float,12> quad{-1,0,-1, 1,0,-1, 1,0,1, -1,0,1};
+        const std::array<uint32_t,6> indices{0,1,2,0,2,3};
+        const std::array<uint32_t,4> uv{0,0x3c00,0x3c003c00,0x3c000000};
+        Require(writer.Mesh({1,4,6,G::HasUvs,0},{RS::Raw(quad),RS::Raw(indices),RS::Raw(uv)}),"pane upload failed");
+        Require(writer.Mesh({2,4,6,0,0},{RS::Raw(quad),RS::Raw(indices)}),"backing upload failed");
+        for (uint32_t channel=0; channel<2; ++channel)
+        {
+            std::array<uint32_t,4> colours;
+            colours.fill(0xffffffu | (channel << 24));
+            Require(writer.Mesh({3+channel,4,6,G::HasUvs | G::HasColors | G::Emissive,0},
+                {RS::Raw(quad),RS::Raw(indices),RS::Raw(uv),RS::Raw(colours)}),"emitter upload failed");
+        }
+        std::array<uint32_t,16> pixels;
+        pixels.fill(0xffffffffu);
+        Require(writer.Texture({1,4,4,0},RS::Raw(pixels)),"neutral texture failed");
+        pixels.fill(0xffff3004u);
+        Require(writer.Texture({2,4,4,0},RS::Raw(pixels)),"tint texture failed");
+
+        auto place = [&](uint32_t mesh, uint32_t flags, uint32_t slot, float x, float y, float w, float h)
+        {
+            RS::Instance item{};
+            item.Id = mesh;
+            item.Flags = flags;
+            item.DiffuseTextureSlot = slot;
+            item.AlbedoRgb8 = 0x080808;
+            item.Transform[0][0] = w;
+            item.Transform[1][1] = 1;
+            item.Transform[2][2] = h;
+            item.Transform[0][3] = x;
+            item.Transform[1][3] = y;
+            item.Transform[2][3] = 1.5f;
+            if (flags & I::Emissive)
+            {
+                item.Owner = 1;
+                item.Reserved = std::bit_cast<uint32_t>(-1.f);
+                Require(Control::Bind(item,1),"emitter binding failed");
+            }
+            Require(writer.Place(item,false),"quad placement failed");
+        };
+        place(1,I::ThinGlass,1,0,0,3.2f,1.8f);
+        place(2,I::Object,0,0,1,6,4);
+        // From the virtual eye at y=5 the sources are 12 units away.
+        // Centre each filter on the corresponding reflected ray.
+        place(1,I::ThinGlass,2,-2.2f,-6,1,1.4f);
+        place(1,I::ThinGlass,2, 2.6f,-8,1,1.4f);
+        constexpr auto emitter = I::Emissive | I::EmissiveOnly;
+        place(3,emitter,1,-2.4f,-7,0.72f,1);
+        place(4,emitter,1,0,-7,0.72f,1);
+        place(3,emitter,1,2.4f,-7,0.72f,1);
+    }
+
+    inline void SetControls(RS::FrameData& frame, uint32_t index)
+    {
+        Control::Gains gains{};
+        gains[0] = 1;
+        gains[1] = index == 1 ? 0.f : 1.f;
+        Require(Control::Set(frame,1,gains,6.f),"control update failed");
+    }
+
+    inline void Write(std::FILE* file, RS::Packet& packet)
+    {
+        RS::Writer writer(packet);
+        RS::ViewSequence cameras;
+        RS::Archive::Output stream(file);
+        Require(stream.Begin(),"cannot write scene header");
+        auto& frame = writer.Begin(1,1);
+        frame.BlasBudgetMiB = RS::MinBlasBudgetMiB;
+        for (int c=0; c<3; ++c)
+            frame.SkyHorizonColor[c] = frame.SkyZenithColor[c] = frame.AmbientColor[c] = 0.02f;
+        Upload(writer);
+        for (uint32_t i=0; i<Frames; ++i)
+        {
+            if (i)
+            {
+                Require(writer.BeginUpdate(i+1) == &frame,"scene update failed");
+                frame.Flags |= RS::ReflectionFlags::HistoryValid;
+            }
+            Require(cameras.Perspective(frame,45,float(Width)/Height,0.1f,100,0,-5,1.5f,0,0),"camera setup failed");
+            SetControls(frame,i);
+            Require(writer.Publish(21,i!=0),"scene publication failed");
+            RS::Archive::Validate(packet);
+            // After the baseline only frame constants change.
+            auto bytes = RS::Archive::Encode(packet,Width,Height,i,i==0);
+            Require(stream.Append(bytes),"cannot write scene frame");
+            packet.SeenSerial = packet.Serial;
+            packet.Result = RS::Status::Ready;
+        }
+        Require(stream.Finish(),"cannot finish scene header");
+    }
+}

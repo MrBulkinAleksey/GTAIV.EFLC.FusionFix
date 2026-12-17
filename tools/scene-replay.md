@@ -4,7 +4,7 @@ The live adapter and the offline player use the same DX12 scene builder and rast
 
 ## Start without game assets
 
-Run `python3 tools/scene_viewer.py`, select the matching helper and open **Demo** and choose **Materials** or **Effects**. The viewer generates a temporary archive, reads its report and opens the last frame. To keep the archive, use fresh filenames in PowerShell.
+Run `python3 tools/scene_viewer.py`, select the matching helper and choose **Materials**, **Effects** or **Transmission** from **Demo**. The viewer generates a temporary archive, reads its report and opens the last frame. To keep the archive, use fresh filenames in PowerShell.
 
 ```powershell
 $helper = ".\GTAIV.EFLC.FusionFix.exe"
@@ -30,6 +30,14 @@ Compare modes 21 and 22 with **Pin A**. To isolate the cool light on the right, 
 Start-Process -FilePath $helper -ArgumentList "--scene-demo effects effects.ffscene" -Wait
 Start-Process -FilePath $helper -ArgumentList "--scene-info effects.ffscene effects.txt" -Wait
 Start-Process -FilePath $helper -ArgumentList "--scene-replay effects.ffscene effects.bmp 21 17 4" -Wait
+```
+
+**Transmission** places three white panels behind the camera and shows their reflections in a clear pane. A blue filter sits between the pane and the left panel. The other filter sits beyond the right panel. On frames 1 and 3, expect a blue tint on the left and matching neutral reflections in the centre and on the right. A blue cast on the right indicates that a filter behind the source affected its light. Only the centre panel switches off on frame 2. Compare views 21 and 22 with **History** set to 2. Only frame 1 uploads the four meshes, two textures and seven static instances.
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-demo transmission transmission.ffscene" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffscene off.bmp 21 2 1" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffscene on.bmp 22 3 2" -Wait
 ```
 
 ## Import a static glTF scene
@@ -155,7 +163,7 @@ The public C++20 headers live in `source/includes/renderer/`. They have no Windo
 - `view.hpp` provides `ViewSequence::Perspective` for a new camera facing +Y with Z up. Set the history flag before calling it on consecutive frames. It also adjusts the camera and lighting and tracks the preceding edited projection for motion reprojection.
 - `archive.hpp` provides `Archive::Output` and `Archive::Reader`. Open a seekable binary file, call `Begin`, pass each mutable `Encode` result to `Append`, then call `Finish` and close the file. Check each return value. Only producer-owned data is recorded. For formats 1–4, pass the originating adapter's `LegacyUpgrade` callback to the reader. It receives the validated older frame and the count of replaced instances, which can be zero. The bundled helper supplies this callback automatically. Format 5 stores the material inputs directly.
 
-See `source/helper/materialstudy.hpp` and `source/helper/effectstudy.hpp` for complete producers using only the public C++20 headers. Both accept a file and a value-initialized packet and have no GPU or game dependencies.
+See `source/helper/materialstudy.hpp`, `source/helper/effectstudy.hpp` and `source/helper/transmissionstudy.hpp` for complete producers using only the public C++20 headers. All three accept a file and a value-initialized packet and have no GPU or game dependencies.
 
 Allocate one value-initialized `RenderScene::Packet` on the heap per stream. Use `RenderScene::Writer::Begin(epoch, frameIndex)` and populate the returned frame. Supply the camera in a Z-up world with metre units, row-major matrices, column-vector multiplication, translation-free projection and inverse, near and far clip planes, jitter in pixels, sky colours and light parameters. Set a new epoch on a world reset and resend all resources. The budget is fixed for the session.
 

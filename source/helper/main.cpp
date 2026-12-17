@@ -53,6 +53,7 @@
 #include "renderer/view.hpp"
 #include "materialstudy.hpp"
 #include "effectstudy.hpp"
+#include "transmissionstudy.hpp"
 #include "sceneimport.hpp"
 #include "renderer_dx12.hpp"
 

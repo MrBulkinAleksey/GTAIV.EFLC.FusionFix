@@ -115,7 +115,7 @@ class Viewer:
                     ttk.Button(line, text=name, command=action).pack(side="left", padx=2)
                 demo = ttk.Menubutton(line, text="Demo")
                 choices = tk.Menu(demo, tearoff=False)
-                for name in ("materials", "effects"):
+                for name in ("materials", "effects", "transmission"):
                     choices.add_command(label=name.title(), command=lambda key=name: self.demo(key))
                 demo.configure(menu=choices)
                 demo.pack(side="left", padx=2)

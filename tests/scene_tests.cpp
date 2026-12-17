@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "helper/effectstudy.hpp"
+#include "helper/transmissionstudy.hpp"
 #include "helper/effectorder.hpp"
 #include <memory>
 #ifdef _WIN32
@@ -38,7 +39,7 @@ TEST(scene_update_requires_acknowledged_membership)
     CHECK(!packet->GeometryBytes && packet->InstanceCount == 1);
 }
 
-TEST(scene_effects_keep_depth_order_and_texture_updates)
+static auto SceneFile()
 {
 #ifdef _WIN32
     // CRT tmpfile may require write access to the root of the current drive.
@@ -48,7 +49,12 @@ TEST(scene_effects_keep_depth_order_and_texture_updates)
 #else
     auto* stream = std::tmpfile();
 #endif
-    std::unique_ptr<std::FILE,decltype(&std::fclose)> file(stream,std::fclose);
+    return std::unique_ptr<std::FILE,decltype(&std::fclose)>(stream,std::fclose);
+}
+
+TEST(scene_effects_keep_depth_order_and_texture_updates)
+{
+    auto file = SceneFile();
     CHECK(file);
     if (!file) return;
     {
@@ -87,5 +93,59 @@ TEST(scene_effects_keep_depth_order_and_texture_updates)
             CHECK(upload[j].Rotation == packet->Billboards[j+2].Rotation);
         }
         CHECK(upload[96].TextureSlot == 2 && upload[97].Corners[2].UV == 0x3c000000);
+    }
+}
+
+TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
+{
+    auto file = SceneFile();
+    CHECK(file);
+    if (!file) return;
+    {
+        auto source = std::make_unique<RS::Packet>();
+        TransmissionStudy::Write(file.get(),*source);
+    }
+    std::rewind(file.get());
+    RS::Archive::Reader reader(file.get());
+    CHECK(reader.Count() == 3);
+    auto packet = std::make_unique<RS::Packet>();
+    for (uint32_t i=0; i<reader.Count(); ++i)
+    {
+        const auto r = reader.Next(*packet);
+        CHECK((r.changed != 0) == (i == 0));
+        CHECK((r.geometry != 0) == (i == 0));
+        CHECK((r.textures != 0) == (i == 0));
+        CHECK(RS::Archive::InstanceBytes(r) == (i ? 0 : 7*sizeof(RS::Instance)));
+        CHECK(packet->InstanceCount == 7 && !packet->DynamicCount);
+        CHECK(packet->Frame.FrameIndex == i+1);
+        CHECK(((packet->Frame.Flags & RS::ReflectionFlags::HistoryValid) != 0) == (i != 0));
+        const auto& items = packet->Instances;
+        CHECK(items[2].Transform[1][3] > items[4].Transform[1][3]);
+        CHECK(items[3].Transform[1][3] < items[6].Transform[1][3]);
+        CHECK(items[4].Id == items[6].Id && items[4].Id != items[5].Id);
+        if (!i)
+        {
+            // The final stream on each panel is RGBA8 with the channel in alpha.
+            unsigned panels = 0;
+            for (size_t cursor=0; cursor<r.geometry;)
+            {
+                RS::Geometry mesh{};
+                std::memcpy(&mesh,packet->GeometryData+cursor,sizeof(mesh));
+                cursor += sizeof(mesh)+RS::GeometryPayload(mesh);
+                if (!(mesh.Flags & RS::GeometryFlags::Emissive)) continue;
+                ++panels;
+                CHECK(mesh.Id == items[4].Id || mesh.Id == items[5].Id);
+                CHECK(mesh.Flags & RS::GeometryFlags::HasColors);
+                const auto* colors = packet->GeometryData+cursor-4*mesh.Vertices;
+                for (uint32_t j=0; j<mesh.Vertices; ++j)
+                    CHECK(colors[j*4+3] == (mesh.Id == items[5].Id ? 1 : 0));
+            }
+            CHECK(panels == 2);
+        }
+        for (unsigned j=4; j<7; ++j)
+            CHECK(RS::EmissionControl::Row(items[j]) == 1);
+        const auto& gains = packet->Frame.Fx.Dimmers[0];
+        CHECK(gains[0] == 1.f && gains[1] == (i == 1 ? 0.f : 1.f));
+        CHECK(gains[15] == 6.f);
     }
 }
