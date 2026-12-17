@@ -792,15 +792,20 @@ bool EmptySegment(RayDesc ray, uint kind)
     return true;
 }
 
-float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out uint animatedHit, bool lighting, uint vehicleOwner = 0u, bool guided = false, bool mainReflection = false)
+float3 BetweenEmitters(RayDesc ray, float nearT, float farT, uint mask);
+
+float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, out uint animatedHit,
+    bool lighting, uint vehicleOwner = 0u, bool guided = false, bool mainReflection = false,
+    uint paneMask = 0u, float4 aperture = 0.0)
 {
     animatedHit = 0u;
-    firstDistance = -1.0;
-    if ((flags & FlagHasEmissive) == 0u) return float4(0.0, 0.0, 0.0, 1.0);
+    firstDistance = aperture.w > 0.0 ? aperture.w : -1.0;
+    float4 uncovered = float4(aperture.rgb,aperture.w > 0.0 ? 0.0 : 1.0);
+    if ((flags & FlagHasEmissive) == 0u) return uncovered;
     // A recessed emitter must belong to the same rigid assembly as the hit.
     ray.TMax = min(ray.TMax, solidDistance + (vehicleOwner ? 0.16 : 0.03));
-    if (ray.TMax <= ray.TMin) return float4(0.0, 0.0, 0.0, 1.0);
-    if (EmptySegment(ray,1u)) return float4(0,0,0,1);
+    if (ray.TMax <= ray.TMin) return uncovered;
+    if (EmptySegment(ray,1u)) return uncovered;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountEvent(8);
     query.TraceRayInline(emitterScene, RAY_FLAG_NONE, EmissiveMask, ray);
@@ -942,7 +947,7 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
     // A guided ray has no use for a world hit unless it found emission.
     // The four nearest layers are sorted, so a blocker can only remove a
     // suffix. Keep the same housing tolerance as the distance-first path.
-    if (count == 0u) return float4(0.0, 0.0, 0.0, 1.0);
+    if (count == 0u) return uncovered;
     float visibleEnd = ray.TMax;
     if (guided)
     {
@@ -950,29 +955,42 @@ float4 TraceEmissive(RayDesc ray, float solidDistance, out float firstDistance, 
         float blocker;
         CountEvent(32);
         if (TraceDistance(ray, blocker)) visibleEnd = blocker + 0.03;
-        if (depths[0] > visibleEnd) return float4(0.0, 0.0, 0.0, 1.0);
-    }
-    float3 sum = 0.0;
-    float transmission = 1.0;
-    [unroll]
-    for (uint i = 0u; i < 4u; ++i)
-    {
-        if (i >= count) break;
-        if (guided && depths[i] > visibleEnd) break;
-        sum += transmission * layers[i].rgb;
-        transmission *= layers[i].a;
+        if (depths[0] > visibleEnd) return uncovered;
     }
     firstDistance = depths[0];
+    float3 sum = layers[0].rgb;
+    float transmission = layers[0].a;
+    // Keep the aperture behind the mesh stack. Coplanar additive overlays
+    // share the same tint. Stop before any layer hidden by opaque coverage.
+    float3 tint = 1.0;
+    float lastT = firstDistance;
+    uint end = count + uint(aperture.w > 0.0);
+    [loop]
+    for (uint i = 1u; i < end && transmission > 0.0; ++i)
+    {
+        float4 layer = float4(aperture.rgb,0.0);
+        float t = aperture.w;
+        if (i < count)
+        {
+            layer = layers[i];
+            t = depths[i];
+            if (guided && t > visibleEnd) break;
+        }
+        if (paneMask && t > lastT)
+            tint *= BetweenEmitters(ray,lastT,t,paneMask);
+        sum += transmission * tint * layer.rgb;
+        transmission *= layer.a;
+        lastT = t;
+    }
     return float4(sum, transmission);
 }
 
-// A deferred light illuminates surfaces but has no triangles of its own. Test only
-// apertures along the reflected segment, stopping at the first opaque surface.
-float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false, bool skipLampSpheres = false)
+// A deferred light illuminates surfaces but has no triangles of its own.
+// Return its radiance and intersection distance. Zero distance means no hit.
+float4 TraceAperture(RayDesc ray, float solidDistance, out uint dynamicEmission)
 {
     dynamicEmission = 0u;
-    if (skipLampSpheres || lightCount == 0u || lampIndices[0].x == 0xffffffffu)
-        return TraceEmissive(ray, solidDistance, firstDistance, dynamicEmission, false, vehicleOwner, false, mainReflection);
+    if (lightCount == 0u || lampIndices[0].x == 0xffffffffu) return 0.0;
 
     const float2 start = (ray.Origin.xy - gridOrigin.xy) / 24.0;
     int2 cell = int2(floor(start));
@@ -1033,12 +1051,7 @@ float4 LocalEmission(RayDesc ray, float solidDistance, out float firstDistance, 
                 (1.0 - smoothstep(0.35, 1.0, d2 / radius2)));
         }
     }
-    uint animated;
-    const float4 layer = TraceEmissive(ray, nearest, firstDistance, animated, false, nearest < solidDistance ? 0u : vehicleOwner, false, mainReflection);
-    if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission, animated);
-    if (nearest >= solidDistance || debugView == 7u) return layer;
-    if (firstDistance < 0.0) firstDistance = nearest;
-    return float4(layer.rgb + glow * layer.a, 0.0);
+    return nearest < solidDistance ? float4(glow,nearest) : 0.0;
 }
 
 // Only extend a miss beyond the resident geometry. The proxy describes
@@ -1087,9 +1100,18 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, inout float3 glow, inou
     depth = min(depth,t);
 }
 
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission, uint vehicleOwner, bool mainReflection = false, bool skipLampSpheres = false)
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
+    uint vehicleOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false)
 {
-    float4 result = LocalEmission(ray,solidDistance,firstDistance,dynamicEmission,vehicleOwner,mainReflection,skipLampSpheres);
+    dynamicEmission = 0u;
+    float4 aperture = 0.0;
+    if (!skipLampSpheres) aperture = TraceAperture(ray,solidDistance,dynamicEmission);
+    bool lamp = aperture.w > 0.0;
+    uint animated;
+    float4 result = TraceEmissive(ray,lamp ? aperture.w : solidDistance,firstDistance,animated,false,
+        lamp ? 0u : vehicleOwner,false,mainReflection,debugView == 7u ? 0u : paneMask,
+        debugView == 7u ? 0.0 : aperture);
+    if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission,animated);
     if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return result;
     // FillSprites puts the native siren quads first. An opaque lamp or
     // sign behind a pulled-forward quad must not mask that quad.
@@ -1143,7 +1165,16 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
     if (nearest < 1e6)
     {
         float3 scatter = blended.rgb * ((1.0-transmission)/max(0.0001,blended.a));
-        result.rgb += frontGlow + (glow * transmission + scatter) * result.a;
+        float3 sprites = frontGlow + (glow * transmission + scatter) * result.a;
+        // Sprites form one weighted group. If it moves the common endpoint
+        // forward, preserve the glass between it and the geometry behind it.
+        if (firstDistance > 0.0 && firstDistance != nearest)
+        {
+            float3 tint = BetweenEmitters(ray,min(firstDistance,nearest),max(firstDistance,nearest),paneMask);
+            if (firstDistance > nearest) result.rgb *= tint;
+            else sprites *= tint;
+        }
+        result.rgb += sprites;
         result.a *= transmission;
         dynamicEmission = siren ? SirenTag : 1u;
         firstDistance = firstDistance < 0.0 ? nearest : min(firstDistance,nearest);
@@ -1992,8 +2023,21 @@ float3 PaneTransmission(RayDesc ray, float limit, uint mask = 8u)
     return TracePanes(ray, limit, mask, false, unused);
 }
 
-float3 PanePair(RayDesc ray, float reach, float source, uint mask, out float3 sourceTint)
+// The caller filters the common path to the nearest source. Start at the
+// next representable positive distance so a shared endpoint is tinted once.
+float3 BetweenEmitters(RayDesc ray, float nearT, float farT, uint mask)
 {
+    ray.TMin = asfloat(asuint(nearT) + 1u);
+    ray.TMax = min(ray.TMax,farT);
+    if (mask == 0u || ray.TMax <= ray.TMin) return 1.0;
+    return PaneTransmission(ray,ray.TMax,mask);
+}
+
+float3 PanePair(RayDesc ray, float reach, float source, float transmission, uint mask, out float3 sourceTint)
+{
+    // Opaque coverage hides the background. The emission pass already
+    // filtered the intervals between visible sources.
+    if (transmission == 0.0 && source > 0.0) reach = min(reach,source);
     VehiclePane unused;
     bool separate = source > 0.0 && source < reach;
     float3 through = TracePaneLayers(ray,reach,mask,false,unused,false,separate ? source : 0.0,sourceTint);
@@ -3851,7 +3895,7 @@ float3 CompositeThroughPanes(RayDesc ray, float reach, uint mask, float3 backgro
     float4 emission, float source, uint tag, float screenWeight)
 {
     float3 sourceTint;
-    float3 through = PanePair(ray,reach,source,mask,sourceTint);
+    float3 through = PanePair(ray,reach,source,emission.a,mask,sourceTint);
     // Remove any screen-space duplicate before applying glass attenuation.
     float3 emitted = VisibleEmission(background,emission,tag,screenWeight);
     return background*emission.a*through + emitted*sourceTint;
@@ -4426,7 +4470,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     }
     float emissionDistance;
     uint dynamicEmission;
-    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner);
+    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner,8u);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
     if (!debugView)
         light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,8u,
@@ -5149,7 +5193,8 @@ void FinishReflection(ReflectionJob job)
             radiance = 0.0;
         }
         float emissionDistance;
-        const float4 emission = ReflectionEmission(ray, hitDist > 0.0 ? hitDist : ray.TMax, emissionDistance, dynamicEmission, hit.vehicleOwner, true);
+        const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
+        const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,hit.vehicleOwner,8u,true);
         if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
             const uint key = dynamicEmission - FirstControlTag;
@@ -5196,15 +5241,20 @@ void FinishReflection(ReflectionJob job)
         {
             VehiclePane pane;
             float3 sourceTint;
-            bool separate = emissionDistance > 0.0 && emissionDistance < hitDist;
-            float3 through = TracePaneLayers(ray,hitDist > 0.0 ? hitDist : min(ray.TMax,5.0),
+            // The history depth follows the foreground on a sky miss. Glass
+            // beyond a translucent source must still filter the visible sky.
+            float reach = hitDist > 0.0 ? hitDist : min(ray.TMax,5.0);
+            if (emissionDistance > 0.0 && emission.a > 0.001) reach = backgroundDistance;
+            bool separate = emissionDistance > 0.0 && emissionDistance < reach;
+            float3 through = TracePaneLayers(ray,reach,
                 8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint);
             foregroundEmission *= separate ? sourceTint : through;
             sharp = sharp*through + max(0.0,foregroundEmission);
             if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
             {
                 if (hitDist < 0.0) radiance = PaneSky(ray.Direction);
-                const float weight = pane.weight * (1.0 - smoothstep(3.0, 5.0, pane.t));
+                float visibility = emissionDistance > 0.0 && emissionDistance < pane.t ? emission.a : 1.0;
+                const float weight = visibility * pane.weight * (1.0 - smoothstep(3.0, 5.0, pane.t));
                 const float3 reflected = VehiclePaneRadiance(ray, pane, eye);
                 radiance = radiance * through + reflected * weight;
                 sharp += reflected * weight;
@@ -6012,10 +6062,10 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     }
     float t;
     uint tag;
-    const float4 emission = ReflectionEmission(ray, distanceToSurface, t, tag, hit.vehicleOwner);
     const uint glassMask = 8u | StorefrontMask;
+    const float4 emission = ReflectionEmission(ray, distanceToSurface, t, tag, hit.vehicleOwner,glassMask);
     float3 sourceTint;
-    const float3 through = PanePair(ray,distanceToSurface,t,glassMask,sourceTint);
+    const float3 through = PanePair(ray,distanceToSurface,t,emission.a,glassMask,sourceTint);
     colour *= through * emission.a;
     if (t >= 0.0) colour += emission.rgb * sourceTint;
     if (water) colour = cameraGlass * lerp(underwater, colour, fresnel);
@@ -8195,7 +8245,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
             float t;
             uint dynamicEmission;
-            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, hit.vehicleOwner);
+            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, hit.vehicleOwner,8u);
             moving = moving || dynamicEmission != 0u || (solid && (hit.ticker || hit.emissionChanged));
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
