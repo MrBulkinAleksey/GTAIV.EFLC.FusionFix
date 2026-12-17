@@ -722,7 +722,7 @@ namespace DxrScene
                 if (mask & 4u) emitters += delta;
                 else if (mask & 10u) panes += delta;
                 if (mask & 1u) shadows += delta;
-                // Main queries include solids, thin panes and decal layers.
+                // Main queries include solids, thin panes, decal layers and planar insets.
                 if (mask & TopPlan::WorldMask) world += delta;
             }
         };
@@ -3139,7 +3139,7 @@ namespace DxrScene
                 }
                 desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
                     (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
-                if (instance.PlanarReflector()) desc.InstanceMask = 0x40;
+                if (instance.PlanarReflector()) desc.InstanceMask = instance.CameraVisible() ? TopPlan::ReflectorMask : 0u;
                 else if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
                 storefronts += storefront;
                 if (storefront)

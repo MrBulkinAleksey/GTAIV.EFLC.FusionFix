@@ -179,7 +179,8 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     bool pane = (mask & 14u) != 0u && !(mask & 4u) && (indices & 65535u) != 0u;
     bool emitter = (mask & 4u) != 0u && (indices >> 16u) != 0u;
     bool caster = (mask & 1u) != 0u && (bones & 65535u) != 0u;
-    bool world = (mask & 25u) != 0u && (bones >> 16u) != 0u;
+    // Same membership as TopPlan::WorldMask, including planar insets.
+    bool world = (mask & (1u | 8u | 16u | 64u)) != 0u && (bones >> 16u) != 0u;
     // poseFlags selects the output lists that need fresh descriptors.
     // Keep the full counts in indices/bones for the offsets of later lists.
     pane = pane && (poseFlags & 1u) != 0u;

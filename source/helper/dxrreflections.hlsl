@@ -5230,7 +5230,7 @@ bool PlanarReflection(uint2 pixel, float3 direction, float reach, out float3 rad
     probe.Direction = direction;
     probe.TMin = max(nearClip,reach-0.045);
     probe.TMax = reach+0.006;
-    if (probe.TMin >= probe.TMax) return false;
+    if (!(reach > nearClip) || !isfinite(reach) || !all(isfinite(direction)) || probe.TMin >= probe.TMax) return false;
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene,RAY_FLAG_NONE,0x40u,probe);
     while (q.Proceed()) {}

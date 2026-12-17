@@ -93,6 +93,8 @@ TEST(scene_top_plan_keeps_special_only_updates_out_of_compact_world)
     CHECK(thin.Main(true) && thin.gather == (Plan::Panes | Plan::World));
     const Plan layer(false,16u,0u);
     CHECK(layer.Main(true) && layer.build == Plan::World);
+    const Plan reflector(false,Plan::ReflectorMask,0u);
+    CHECK(reflector.Main(true) && reflector.build == Plan::World && reflector.gather == Plan::World);
 }
 
 TEST(scene_top_plan_keeps_descriptors_on_in_place_pose_refits)

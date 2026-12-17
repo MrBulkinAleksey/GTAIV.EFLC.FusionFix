@@ -12,6 +12,24 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_instance_visibility_and_colour_options_are_independent)
+{
+    RS::Instance item{};
+    item.AlbedoRgb8 = 0x007fa5bcu;
+    CHECK(item.CameraVisible() && !item.EmitterCover() && !item.PlanarReflector() && !item.VertexTint());
+    item.SetCameraVisible(false);
+    item.SetEmitterCover(true);
+    item.SetVertexTint(true);
+    item.SetPlanarReflector(true);
+    CHECK(!item.CameraVisible() && item.EmitterCover() && item.PlanarReflector() && item.VertexTint());
+    item.SetPlanarReflector(false);
+    item.SetEmitterCover(false);
+    CHECK(!item.CameraVisible() && !item.EmitterCover() && !item.PlanarReflector() && item.VertexTint());
+    item.SetCameraVisible(true);
+    item.SetVertexTint(false);
+    CHECK(item.AlbedoRgb8 == 0x007fa5bcu);
+}
+
 TEST(pane_pigment_preserves_optics_and_excludes_other_materials)
 {
     RS::Instance sheet{};
