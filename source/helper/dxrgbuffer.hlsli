@@ -1526,8 +1526,10 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
     return weight*irradiance+sky;
 }
 
-float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse)
+float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
+    float coneWidth, bool allowTermination, out bool terminated)
 {
+    terminated = false;
     float3 light;
     if (ShadeTicker(h,at,view,light)) return light;
     float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
@@ -1535,6 +1537,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     bool eligible = (giMode & 1024u) && !glossy && SurfaceIsStaticMatte(h) &&
         !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr && !(h.family & (1u|2048u|16384u)) &&
         dot(h.worldNormal,view) >= 0.25 && all(weight >= 0.04);
+    // Anchor each resolution in world space. A short ray crossing a
+    // corner must not inherit illumination from the opposite wall.
+    uint level = coneWidth < 0.25 ? 0u : (coneWidth < 0.5 ? 1u : (coneWidth < 1.0 ? 2u : 3u));
+    float size = float(1u << level)*0.125;
+    eligible = eligible && coneWidth >= size*0.5 && h.t > size*1.733;
     bool matte = fastDiffuse && !more && !glossy && SurfaceIsStaticMatte(h) &&
         !(h.family & (2048u|1u|512u)) && !h.customPbr && !areaCount;
     // Cache misses and uncached hits share one copy of both lighting paths.
@@ -1547,14 +1554,27 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     bool valid = false;
     [branch] if (eligible)
     {
-        cell = int3(floor(at*4.0));
+        cell = int3(floor(at/size));
         uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*15.0));
         normalTag = oct.x | (oct.y<<4u) | (h.frontFace ? 256u : 0u);
         tag = CellTag(cell,normalTag);
         // Continuations have direct illumination only. Feeding a terminal
         // estimate into one would count the indirect contribution twice.
-        uint material = Hash(h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family);
-        lightingKey = ScreenSlot(at,material ^ (more ? 0x9e3779b9u : 0u));
+        uint material = Hash(h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family ^ (level*0xc2b2ae35u));
+        lightingKey = ScreenSlot(at,material);
+        // Only a recent full endpoint can replace a continuation. Keep
+        // the scheduled refresh on the traced path and the two caches disjoint.
+        if (more && allowTermination && (giMode & 4u) && coneWidth >= size)
+        {
+            uint fullKey = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
+            if (((fullKey+frame)&3u) != 0u && LoadIrradiance(fullKey,tag,irr,age) && age <= 2u)
+            {
+                terminated = true;
+                RasterCount(0u);
+                return irr*weight + SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
+            }
+        }
+        if (more) lightingKey ^= 0x9e3779b9u;
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
         if (giMode & 4u) valid = LoadIrradiance(key,tag,irr,age);
         if (valid) RasterCount(0u);
@@ -1574,7 +1594,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         age = 0u;
         if (giMode & 4u)
         {
-            float3 delta = frac(at*4.0)-0.5;
+            float3 delta = frac(at/size)-0.5;
             float3 acc = irr;
             float total = 1.0;
             [unroll] for (uint axis=0;axis<3;++axis)
@@ -1667,7 +1687,7 @@ bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, inout uint seed, out
 }
 
 bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint seed,
-    inout float3 throughput, inout RayDesc ray, out bool glossy, out float spread)
+    inout float3 throughput, inout RayDesc ray, out bool glossy, out float spread, inout float confidence)
 {
     spread = PixelCone()+0.08;
     float3 f0, diffuse;
@@ -1708,11 +1728,20 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
             else spec *= (1.0-film)*(1.0-CoatFresnel(h,nl))/(1.0-probability);
         }
         float g1 = 2.0*nv/(nv+sqrt(a2+(1.0-a2)*nv*nv));
+        // Density of the sampled VNDF after reflection. Delta events do
+        // not have a solid-angle PDF and must retain sharp highlights.
+        float nm = saturate(dot(n,m));
+        float denom = 1.0-nm*nm*(1.0-a2);
+        float pdf = a2*g1/max(1e-12,12.5663706*nv*denom*denom);
+        float selection = (separate ? 1.0 : chance)*(coat ? probability : 1.0-probability);
+        if (!mirror) confidence *= sqrt(selection*pdf/(pdf+0.025));
         throughput *= spec*(4.0*visibility*nl*nv/max(1e-6,g1*(separate ? 1.0 : chance)));
     }
     else
     {
         ray.Direction = DiffuseDirection(n,xi);
+        float pdf = saturate(dot(n,ray.Direction))*0.31830989;
+        confidence *= sqrt((separate ? 1.0 : 1.0-chance)*pdf/(pdf+0.025));
         // Hybrid keeps 65% analytic diffuse ambient; scale only the diffuse
         // bounce lobe to 35% while leaving glossy reflections at full strength.
         float diffuseScale = (parity == 21u && k == 0u) ? 0.35 : 1.0;
@@ -1756,17 +1785,21 @@ void GrowDispatch(uint base, uint count)
 }
 
 void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayDesc ray,
-    float3 throughput, float width, uint seed)
+    float3 throughput, float width, uint seed, float confidence)
 {
     bool glossy;
     float raySpread;
-    if (!SampleRasterRay(h,h.worldNormal,index,k,seed,throughput,ray,glossy,raySpread)) return;
+    if (!SampleRasterRay(h,h.worldNormal,index,k,seed,throughput,ray,glossy,raySpread,confidence)) return;
     if (!all(isfinite(throughput)) || any(throughput>65504.0)) return;
     PathState state;
     state.origin = ray.Origin;
     uint2 oct = uint2(round(saturate(PackOctNormal(ray.Direction)*0.5+0.5)*65535.0));
     state.direction = oct.x | (oct.y<<16u);
-    state.weightCone = uint2(RasterHalf(throughput.rg),RasterHalf(float2(throughput.b,width)));
+    // All four half values are non-negative. Carry path confidence in
+    // their sign bits without growing the continuation queue.
+    uint c = uint(round(saturate(confidence)*15.0));
+    state.weightCone = uint2(RasterHalf(throughput.rg),RasterHalf(float2(throughput.b,width))) & 0x7fff7fffu;
+    state.weightCone |= uint2(((c&1u)<<15u)|((c&2u)<<30u),((c&4u)<<13u)|((c&8u)<<28u));
     pathStates[index] = state;
     // The current moment ZW channels are free until AccumulateRaster.
     // Carry the actual sampling normal for the cosine/NEE balance heuristic.
@@ -1909,10 +1942,11 @@ float4 SegmentAir(RayDesc ray, float reach, bool fastDiffuse, bool transmissionO
     return float4(ambientColor*ambientScale*((1.0-ext)*0.45),ext);
 }
 
-bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, float spread, inout float width,
+bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, float spread, inout float width, float confidence,
     bool reuse, uint2 p, float3 relative, float3 n, inout uint seed, inout float3 throughput,
     inout float3 sum, out HitInfo h, out float reach)
 {
+    float3 priorSum = sum;
     float waterDistance;
     float cosineReach = ray.TMax;
     bool water = IntersectWater(ray,waterDistance);
@@ -1945,8 +1979,10 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
 #else
     bool fastDiffuse = !glossy && ((giMode & 8192u) != 0u);
 #endif
+    bool terminated = false;
     [branch] if (found && !cached)
-        light = RasterEndpointLight(h,ray.Origin + h.paneOffset + h.t*ray.Direction,-ray.Direction,glossy,k+1u < steps,fastDiffuse);
+        light = RasterEndpointLight(h,ray.Origin + h.paneOffset + h.t*ray.Direction,-ray.Direction,glossy,
+            k+1u < steps,fastDiffuse,width,!reuse && parity == 22u,terminated);
     if (!found)
     {
         light = 0.0;
@@ -2012,6 +2048,9 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     if (distanceHit > 0.0 && distanceHit < reach)
         sourceAir = SegmentAir(ray,distanceHit,fastDiffuse,true).a;
     sum += throughput*(attenuation*light+emitted*sourceAir+surfaceLight*air.a+air.rgb);
+    // Limit only the new contribution. A rare later event must not
+    // attenuate a valid mirror image or earlier direct illumination.
+    sum = priorSum + LimitRadiance(max(0.0,sum-priorSum),BounceLimit()*lerp(0.22,1.0,saturate(confidence)));
     throughput *= through*emission.a*air.a;
     if (emission.a == 0.0) return false;
     if (!found)
@@ -2020,7 +2059,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         return false;
     }
     // Non-terminal endpoints contain direct light only, even in the distance.
-    if (h.ticker) return false;
+    if (h.ticker || terminated) return false;
     // Russian Roulette termination on 2+ bounce paths in multi-bounce PT (mode 22).
     if (k >= 1u && k + 1u < steps)
     {
@@ -2039,6 +2078,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
     RayDesc ray = camera;
     uint seed = Hash(pixelIndex ^ (frame*0x85ebca6bu));
     float width = PixelCone()*h.t;
+    float confidence = 1.0;
 #ifdef DXR_SINGLE_BOUNCE
     [unroll] for (uint k=0; k<1u; ++k)
 #else
@@ -2048,8 +2088,8 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         float3 n = h.worldNormal;
         bool glossy;
         float reach, spread;
-        if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy,spread)) break;
-        bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & 32768u),spread,width,reuse,p,camera.Direction*firstHit.t,n,
+        if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy,spread,confidence)) break;
+        bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & 32768u),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
             seed,throughput,sum,h,reach);
         if (!k) firstDistance = min(reach,65472.0);
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
@@ -2074,7 +2114,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         if (!more) break;
         ray.Origin += h.paneOffset;
 #ifdef DXR_WAVEFRONT
-        QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,seed);
+        QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,seed,confidence);
 #endif
     }
     return LimitRadiance(max(0.0,sum),BounceLimit());
@@ -2819,7 +2859,10 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     ray.Direction = UnpackOctUint(state.direction);
     ray.TMin = OriginBias(state.origin,0.0)*0.5;
     ray.TMax = min(maxRayDistance,glossy ? 64.0 : lerp(18.0,13.0,saturate(budgetPressure)));
-    float4 packed = float4(UnpackHalf2(state.weightCone.x),UnpackHalf2(state.weightCone.y));
+    uint2 cBits = state.weightCone;
+    float confidence = float(((cBits.x>>15u)&1u)|((cBits.x>>30u)&2u)|
+        ((cBits.y>>13u)&4u)|((cBits.y>>28u)&8u))/15.0;
+    float4 packed = float4(UnpackHalf2(cBits.x & 0x7fff7fffu),UnpackHalf2(cBits.y & 0x7fff7fffu));
     float3 throughput = packed.xyz;
     float width = packed.w, reach;
     HitInfo hit;
@@ -2828,13 +2871,13 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     float3 receiverNormal = 0.0;
     if (!glossy && (flags & FlagEmissive) && (flags & FlagHasEmissive))
         receiverNormal = UnpackOctNormal(CurrentMoments(p).zw);
-    bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,false,p,
+    bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,confidence,false,p,
         0.0,receiverNormal,seed,throughput,sum,hit,reach);
     if (!all(isfinite(sum))) return;
     signal.rgb = LimitRadiance(max(0.0,sum),BounceLimit());
     if (specular) StoreSpecSignal(p,signal);
     else StoreSignal(p,signal);
-    if (k == 1u && more) QueueSegment(index,2u,steps,specular,hit,ray,throughput,width,seed);
+    if (k == 1u && more) QueueSegment(index,2u,steps,specular,hit,ray,throughput,width,seed,confidence);
 }
 #endif
 
