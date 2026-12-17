@@ -99,7 +99,7 @@ workspace "GTAIV.EFLC.FusionFix"
    resdefines { "rsc_FileDescription=\"GTAIV.EFLC.FusionFix\"" }
    resdefines { "rsc_UpdateUrl=\"https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix\"" }
 
-   resincludedirs { "build" }
+   resincludedirs { "source/resources", "build" }
 
    defines { "_CRT_SECURE_NO_WARNINGS" }
 
@@ -294,7 +294,6 @@ workspace "GTAIV.EFLC.FusionFix.Helper"
    resdefines { "rsc_InternalName=\"%{prj.name}\"", "rsc_ProductName=\"%{prj.name}\"", "rsc_OriginalFilename=\"%{cfg.buildtarget.name}\"" }
    resdefines { "rsc_FileDescription=\"GTAIV.EFLC.FusionFix upscaler helper\"" }
    resdefines { "rsc_UpdateUrl=\"https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix\"" }
-   resincludedirs { "build" }
    defines { "_CRT_SECURE_NO_WARNINGS", "_WINDOWS" }
 
 project "GTAIV.EFLC.FusionFix.Helper"
