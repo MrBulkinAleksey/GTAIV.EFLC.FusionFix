@@ -458,6 +458,79 @@ namespace SceneReplay
         }
     };
 
+    void Benchmark(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
+                   const Settings& settings, uint32_t mode, uint32_t source, const Path& output)
+    {
+        using Timing = RS::DX12::RasterTimings;
+        constexpr unsigned Warmup = 12, Samples = 60;
+        std::array<Timing,Samples> samples{};
+        auto& frame = packet.Frame;
+        // Hold the view still while advancing the random sequence and history.
+        for (int i=0; i<4; ++i)
+        {
+            const auto& row = frame.WorldToClip[i];
+            auto& prev = frame.RelativeWorldToPreviousClip[i];
+            std::memcpy(prev,row,sizeof(prev));
+            for (int j=0; j<3; ++j) prev[3] += row[j]*frame.EyePosition[j];
+        }
+        std::memcpy(frame.PreviousJitter,frame.Jitter,sizeof(frame.Jitter));
+        frame.Flags &= ~RS::ReflectionFlags::ResetCache;
+        frame.Flags |= RS::ReflectionFlags::HistoryValid;
+        // Renderer<1> reads the preceding frame at the next slot reuse.
+        // Discard the first draw and the warmup, then drain the last sample.
+        for (unsigned i=0; i<=Warmup+Samples; ++i)
+        {
+            const auto sequence = player.camera.LastRasterTimings().sequence;
+            ++frame.FrameIndex;
+            ++packet.FrameSerial;
+            Require(player.camera.Update(packet,player.device.device.Get(),player.device.queue.Get(),Log),
+                "benchmark scene update failed");
+            Require(player.Draw(record,settings,false),"benchmark draw failed");
+            if (i <= Warmup) continue;
+            const auto& timing = player.camera.LastRasterTimings();
+            Require(timing.sequence != sequence && timing.frame+1u == frame.FrameIndex && timing.mode == mode,
+                "missing or stale GPU timestamps for benchmark frame");
+            samples[i-Warmup-1] = timing;
+        }
+
+        auto file = Open(output,L"wbx");
+        auto* csv = file.get();
+        std::fprintf(csv,"stat,source,mode,width,height,disable,perf,gi_mode,frame,total_ms");
+        for (auto name : Timing::Names) std::fprintf(csv,",%s_ms",name);
+        std::fputc('\n',csv);
+        std::array<std::array<double,Samples>,1+Timing::Count> columns{};
+        auto prefix = [&](const char* stat, const Timing& t) {
+            std::fprintf(csv,"%s,%u,%u,%u,%u,%u,%u,%u,",stat,source,mode,record.width,record.height,t.options,t.perf,t.giMode);
+        };
+        for (unsigned i=0; i<Samples; ++i)
+        {
+            const auto& t = samples[i];
+            prefix("sample",t);
+            std::fprintf(csv,"%u",t.frame);
+            for (size_t j=0; j<t.ms.size(); ++j)
+            {
+                columns[j+1][i] = t.ms[j];
+                columns[0][i] += t.ms[j];
+            }
+            for (const auto& values : columns) std::fprintf(csv,",%.6f",values[i]);
+            std::fputc('\n',csv);
+        }
+        for (auto& values : columns) std::sort(values.begin(),values.end());
+        auto summary = [&](const char* stat, auto reduce) {
+            prefix(stat,samples.front());
+            for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
+            std::fputc('\n',csv);
+        };
+        summary("mean",[](const auto& values) {
+            double sum = 0;
+            for (double v : values) sum += v;
+            return sum/values.size();
+        });
+        summary("p50",[](const auto& v) { return (v[Samples/2-1]+v[Samples/2])*0.5; });
+        summary("p95",[](const auto& v) { return v[(95*Samples+99)/100-1]; });
+        Require(!std::ferror(csv) && std::fclose(file.release())==0,"cannot write benchmark CSV");
+    }
+
     int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade)
     {
         Require(argc>=4 && argc<=9,"expected input, output, optional mode, frame, history, overrides, settings");
@@ -507,6 +580,8 @@ namespace SceneReplay
         uint32_t last = argc>5 ? Number(argv[5]) : 0;
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
+        const bool benchmark = std::wstring_view(argv[1])==L"--scene-benchmark";
+        Require(!benchmark || (argc<=6 && (mode==21u || mode==22u)),"benchmark expects input, CSV, optional mode 21 or 22 and frame");
         const uint32_t history = argc>6 ? Number(argv[6]) : 0;
         const bool preview = std::wstring_view(argv[1])==L"--scene-preview";
         Require(!preview || (!history && argc==9),"preview requires a settings path and zero history");
@@ -526,6 +601,7 @@ namespace SceneReplay
             const auto r = reader.Next(*packet);
             auto& f = packet->Frame;
             if (preview && i+1==last) *preceding = f;
+            if (benchmark && i==last) selected = r;
             if (preview && i==last)
             {
                 *original = f;
@@ -550,6 +626,11 @@ namespace SceneReplay
             if (i+history>=last) drawn = player->Draw(r,settings,!drawn);
         }
         Require(drawn,"no drawable geometry at selected frame");
+        if (benchmark)
+        {
+            Benchmark(*player,*packet,selected,settings,mode,last,output);
+            return 0;
+        }
         if (!preview)
         {
             Save(player->device,player->OutputTarget(),output,mode,settings.exposure);

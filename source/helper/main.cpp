@@ -3031,6 +3031,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
     if (argc >= 2 && (std::wstring_view(argv[1]) == L"--scene-replay" ||
+                      std::wstring_view(argv[1]) == L"--scene-benchmark" ||
                       std::wstring_view(argv[1]) == L"--scene-preview" ||
                       std::wstring_view(argv[1]) == L"--scene-demo" ||
                       std::wstring_view(argv[1]) == L"--scene-import" ||

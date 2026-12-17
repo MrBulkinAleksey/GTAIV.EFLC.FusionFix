@@ -231,7 +231,18 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     uint64_t ticks[RasterTicks]{};
     std::memcpy(ticks,counters+16,sizeof(ticks));
     for (UINT i=0; i<RasterTicks-1; ++i) if (ticks[i+1]<ticks[i]) return;
-    for (UINT i=0; i<RasterTicks-1; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
+    if (ticks[RasterTicks-1] == ticks[0]) return;
+    ++lastTimings.sequence;
+    lastTimings.frame = sample.frame;
+    lastTimings.mode = mode;
+    lastTimings.options = sample.options;
+    lastTimings.perf = sample.perf;
+    lastTimings.giMode = sample.giMode;
+    for (UINT i=0; i<RasterTicks-1; ++i)
+    {
+        lastTimings.ms[i] = double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
+        r.elapsed[i] += lastTimings.ms[i];
+    }
     if (sample.computeTicksPerMs > 0)
     {
         uint64_t times[ComputeTicks];

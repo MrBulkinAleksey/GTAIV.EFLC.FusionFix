@@ -7,6 +7,7 @@
 
 namespace RenderScene::DX12
 {
+    using RasterTimings = DxrReflections::RasterTimings;
     template<UINT Slots> using AsyncFog = DxrReflections::AsyncFog<Slots>;
 
     // Optional guides for integrations which augment an existing rasterizer.
@@ -58,6 +59,7 @@ namespace RenderScene::DX12
             pass.SetAdapter(vendor,id,radv,cacheFolder);
         }
         void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
+        const RasterTimings& LastRasterTimings() const { return pass.LastRasterTimings(); }
         bool Ready() const { return Frame() && scene->HasTop(); }
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }
         const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }

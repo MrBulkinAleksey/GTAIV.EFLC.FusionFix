@@ -252,6 +252,18 @@ namespace DxrReflections
     constexpr uint32_t RasterEffectLayer = 1u << 12;
     constexpr uint32_t RasterDecalGloss = 1u << 31;
 
+    // Completed direct queue intervals, available after the slot fence.
+    struct RasterTimings
+    {
+        uint64_t sequence = 0;
+        UINT frame = 0, mode = 0, options = 0, perf = 0, giMode = 0;
+        static constexpr const char* Names[] = {
+            "visibility","grid_material","clouds","bins","join","fog","probes","direct",
+            "classify","diffuse_or_unified","glossy","second","third","water","accumulate","filter","final_post"};
+        static constexpr size_t Count = sizeof(Names)/sizeof(Names[0]);
+        std::array<double,Count> ms{};
+    };
+
     template <UINT FrameSlots>
     class Pass
     {
@@ -288,6 +300,7 @@ namespace DxrReflections
         bool MotionReady() const { return wroteMotion; }
         uint32_t ActiveSceneView() const { return drawnView; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
+        const RasterTimings& LastRasterTimings() const { return lastTimings; }
         bool CanReduceRaster() const { return raster.canReduce; }
         ID3D12Resource* RasterDepth() const { return raster.deviceDepth.Get(); }
         ID3D12Resource* RasterMotion() const { return raster.motion.Get(); }
@@ -353,6 +366,7 @@ namespace DxrReflections
             rootSig.Reset();
             srvUavHeap.Reset();
             clearCpuHeap.Reset();
+            lastTimings = {};
             queryHeap.Reset();
             queryReadback.Reset();
             constantBuffer.Reset();
@@ -2106,6 +2120,8 @@ namespace DxrReflections
         uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
         bool bindlessInitialized[FrameSlots]{};
         static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 18, ComputeTicks = 5;
+        RasterTimings lastTimings{};
+        static_assert(RasterTicks == 1 + RasterTimings::Count);
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);

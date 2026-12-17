@@ -53,6 +53,20 @@ Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffsce
 Start-Process -FilePath $helper -ArgumentList "--scene-replay transmission.ffscene grouped.bmp 21 5 0" -Wait
 ```
 
+## Compare GPU pass times
+
+Run the same archive, view and frame on each build with a fresh CSV filename. The following pair compares the two traversal paths in the transmission study.
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark transmission.ffscene direct.csv 22 4" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark transmission.ffscene grouped.csv 22 5" -Wait
+Import-Csv direct.csv,grouped.csv | Where-Object stat -eq p50 | Format-Table source,perf,total_ms,direct_ms,diffuse_or_unified_ms,glossy_ms
+```
+
+The optional view defaults to 21 and also accepts 22. The frame defaults to the last record. After restoring the archive the player holds geometry, lights, camera and jitter fixed. It advances the frame index and temporal history, discards the initial draw and 12 warmup frames, then collects 60 completed frames. Each CSV contains samples, mean, median and nearest-rank p95 for total time and 17 direct queue intervals in milliseconds. Each percentile is computed independently. Disabled stages can still show timestamp overhead. A unified first bounce appears in `diffuse_or_unified_ms`. Missing or stale timestamps fail the run.
+
+These GPU intervals cover visibility through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.
+
 ## Import a static glTF scene
 
 Choose **Open scene** and select a trusted local `.glb` or `.gltf`. The viewer runs `tools/import_gltf.py` in a separate Python process, then the matching helper writes a temporary archive. Import needs NumPy and Pillow. Existing recordings and **Demo** still work without those Python packages.
