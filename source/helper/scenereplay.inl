@@ -25,6 +25,8 @@ namespace SceneReplay
             std::fprintf(file.get(),"frame %u %ux%u source %u instances %u moving %u lights %u geometry %u textures %u\n",
                 i+1,r.width,r.height,packet.Frame.FrameIndex,packet.InstanceCount,packet.DynamicCount,
                 packet.Frame.LightCount,r.geometry,r.textures);
+            std::fprintf(file.get(),"billboards %u horizon %u vertices %u indices %u\n",
+                packet.BillboardCount,packet.FarHorizonSerial,packet.FarVertexCount,packet.FarIndexCount);
             const auto& f = packet.Frame;
             std::fprintf(file.get(),"eye %.4f %.4f %.4f sun %.4f %.4f %.4f intensity %.4f ambient %.4f fog %.6f\n",
                 f.EyePosition[0],f.EyePosition[1],f.EyePosition[2],f.SunDirection[0],f.SunDirection[1],
@@ -35,7 +37,7 @@ namespace SceneReplay
                 RS::TextureRecord t;
                 std::memcpy(&t,packet.TextureData+pos,sizeof(t));
                 pos += sizeof(t);
-                auto size = size_t(t.Width)*t.Height*4;
+                const auto size = size_t(RS::TexturePayloadBytes(t));
                 auto hash = RS::TextureKey(t,std::as_bytes(std::span(packet.TextureData+pos,size)));
                 if (textures.insert(hash).second)
                     std::fprintf(file.get(),"texture %016llx %u %u slot %u %s\n",

@@ -1406,6 +1406,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     RasterSurface s = rasterSurfaces[index];
     if (s.material.y & (1u<<31))
     {
+        if (giMode & 8388608u) nrdInPenumbra[p] = 65504.0;
         // TraceRasterBounce clears this pixel in the current history.
         litComposite[p] = sceneColor[p];
         return;
@@ -1555,11 +1556,6 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     }
     else if (!water)
     {
-        if (giMode & 8388608u)
-        {
-            filterScratch[p] = 0.0;
-            nrdInPenumbra[p] = 65504.0;
-        }
         float4 farH = farHorizonTex[p];
         colour = (farH.a > 0.5 && all(isfinite(farH.rgb))) ? farH.rgb : PrimarySkyRadiance(ray.Direction, p);
     }
@@ -1614,6 +1610,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         colour = lerp(under,reflectedLight,fresnel);
     }
     // Alpha is private to the lighting passes until the final composite.
+    if ((giMode & 8388608u) && !traceBounce) nrdInPenumbra[p] = 65504.0;
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,(traceBounce || parity == 15u) ? 1.0 : 0.0);
 }
 
@@ -1696,6 +1693,9 @@ groupshared uint bounceCounts;
 groupshared uint bouncePixels[128];
 #endif
 
+// Before composite, -1 means reprojected and -2 means no sample.
+static const float MissingBounce = -2.0;
+
 uint PrepareBounce(uint2 p)
 {
     if (any(p >= renderSize)) return 0u;
@@ -1736,7 +1736,6 @@ uint PrepareBounce(uint2 p)
             return 0u;
         }
     }
-    RasterCount(15u);
 #ifdef DXR_SINGLE_BOUNCE
     // Adaptive PT at saturated pressure always shortens to one segment.
     if (parity == 22u) RasterCount(13u);
@@ -1770,6 +1769,7 @@ void ClearBounceCell(uint2 p)
 
 void FinishRasterBounce(uint2 p, uint steps, bool split)
 {
+    RasterCount(15u);
     uint index = p.y*renderSize.x+p.x;
     HitInfo hit = RasterMaterial(rasterSurfaces[index]);
     RayDesc ray = CameraSegment(p);
@@ -1896,6 +1896,16 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
             if ((!glossy || h.roughness >= 0.35) && (giMode & 8388608u) != 0u && ((p.x ^ p.y ^ frame) & 1u) != 0u)
             {
                 active = false;
+                StoreSignal(p, float4(0, 0, 0, MissingBounce));
+                // For sharp materials the skipped lobe is always diffuse.
+                float4 spec = float4(0, 0, 0, MissingBounce);
+                if (h.roughness < 0.35)
+                {
+                    float4 old = PreviousSpecSignal(p,rasterSurfaces[index]);
+                    if (old.w > 0.0) spec = float4(old.rgb,-1.0);
+                }
+                StoreSpecSignal(p, spec);
+                if ((giMode & 3u) && RasterRepresentative(p)) ClearBounceCell(p);
             }
             else
             {
@@ -1961,10 +1971,10 @@ void TraceCompactedBounce(uint3 tid : SV_DispatchThreadID)
 [numthreads(8,8,1)]
 void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    // Cooperatively frustum-cull up to 512 billboards once per 8x8 tile (64x less work per pixel).
+    // Cull the complete uploaded list once per 8x8 tile.
     if (lane == 0u) tileBillboardCount = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const uint totalBillboards = (giMode & 64u) ? min(billboardCount, 512u) : 0u;
+    const uint totalBillboards = (giMode & 64u) ? billboardCount : 0u;
     if (totalBillboards)
     {
         uint2 tileCenterPx = min(gid.xy * 8u + 4u, renderSize - 1u);
@@ -2080,8 +2090,10 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             // feed it raw per-frame demodulatable bounce without double temporal blending.
             filtered = (stable && signal.w < 0.0) ? signal.rgb : clamp(bounce, 0.0, 65504.0);
             filteredSpec = splitSpec ? ((stable && specSignal.w < 0.0) ? specSignal.rgb : clamp(specBounce, 0.0, 65504.0)) : 0.0;
-            StoreSignal(p, float4(filtered, stable ? z : 0.0));
-            if (splitSpec) StoreSpecSignal(p, float4(filteredSpec, stable ? z : 0.0));
+            // Negative depth keeps holes out of reprojection and neighbor taps.
+            float depth = stable ? z : 0.0;
+            StoreSignal(p, float4(filtered, signal.w == MissingBounce ? -depth : depth));
+            if (splitSpec) StoreSpecSignal(p, float4(filteredSpec, specSignal.w == MissingBounce ? -depth : depth));
         }
         else
         {
@@ -2437,7 +2449,7 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         uint ly = idx / 12u;
         uint lx = idx % 12u;
         int2 src = clamp(int2(groupOrigin) + int2(lx, ly) - int2(2, 2), int2(0, 0), int2(renderSize) - 1);
-        postFxTileRgb[ly][lx] = litComposite[uint2(src)].rgb;
+        postFxTileRgb[ly][lx] = filterScratch[uint2(src)].rgb;
         postFxTileDist[ly][lx] = asfloat(rasterSurfaces[uint(src.y) * renderSize.x + uint(src.x)].geometry.x);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -2608,6 +2620,8 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
     litComposite[p] = float4(min(finalRgb, 65504.0), 1.0);
 #else
     if (any(p >= renderSize)) return;
+    // Filtering has finished. Snapshot HDR for the overlapping combine tiles.
+    filterScratch[p] = litComposite[p];
     // 13-tap Karis-weighted firefly-suppressing bloom prefilter + local log-luminance.
     static const int2 taps[13] = {
         int2(0,0),
@@ -2665,6 +2679,8 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     float4 diffSig = CurrentSignal(p);
     bool splitSpec = (giMode & 32768u) != 0u;
     float4 specSig = splitSpec ? CurrentSpecSignal(p) : 0.0;
+    bool missing = diffSig.w < 0.0;
+    diffSig.w = abs(diffSig.w);
     if ((s.material.y & (1u << 31)) || !(diffSig.w > 0.0))
     {
         nrdInMv[p] = 0.0;
@@ -2681,10 +2697,9 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     float3 baseSafe = max(base, 0.04);
     float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
     float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
-    // Bilateral 4-tap fill for checkerboard-skipped diffuse and rough-glossy pixels under NRD RELAX.
-    bool fillDiff = ((p.x ^ p.y ^ frame) & 1u) != 0u && RadiancePeak(diffSig.rgb) < 1e-6;
-    bool fillSpec = splitSpec && ((p.x ^ p.y ^ frame) & 1u) != 0u && rm.x >= 0.35 && RadiancePeak(specRad) < 1e-6;
-    if (fillDiff || fillSpec)
+    // Fill only skipped samples. A traced black sample is valid.
+    bool fillSpec = splitSpec && specSig.w < 0.0 && rm.x >= 0.35;
+    if (missing || fillSpec)
     {
         float3 sumD = 0.0, sumS = 0.0;
         float sumWD = 0.0, sumWS = 0.0;
@@ -2703,7 +2718,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
             float w = pow(saturate(dot(n, nn)), 8.0) * exp(-zRatio * 12.0);
             if (w > 1e-4)
             {
-                if (fillDiff)
+                if (missing)
                 {
                     float3 nBase = max(float3(UnpackHalf2(ns.geometry.z), UnpackHalf2(ns.geometry.w).x), 0.04);
                     float3 nRad = demod ? (nSig.rgb / nBase) : nSig.rgb;
@@ -2721,7 +2736,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
                 }
             }
         }
-        if (fillDiff && sumWD > 1e-4) diffRad = sumD / sumWD;
+        if (missing && sumWD > 1e-4) diffRad = sumD / sumWD;
         if (fillSpec && sumWS > 1e-4) specRad = sumS / sumWS;
     }
     diffRad = all(isfinite(diffRad)) ? clamp(diffRad, 0.0, 65504.0) : 0.0;
@@ -2743,7 +2758,7 @@ void ResolveNrd(uint3 tid : SV_DispatchThreadID)
     if (any(p >= renderSize)) return;
     RasterSurface s = rasterSurfaces[p.y * renderSize.x + p.x];
     float4 diffSig = CurrentSignal(p);
-    bool isSky = (s.material.y & (1u << 31)) || !(diffSig.w > 0.0);
+    bool isSky = (s.material.y & (1u << 31)) || !(abs(diffSig.w) > 0.0);
     if (WaveActiveAllTrue(isSky)) return;
     if (isSky) return;
     float2 rm = UnpackHalf2(s.material.x);

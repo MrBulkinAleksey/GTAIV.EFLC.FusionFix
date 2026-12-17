@@ -15,7 +15,7 @@ namespace RenderScene::Archive
     struct Header
     {
         uint32_t magic = 0x43534646u; // FFSC
-        uint32_t format = 1, protocol = Version, frameBytes = sizeof(FrameData);
+        uint32_t format = 2, protocol = Version, frameBytes = sizeof(FrameData);
         uint32_t instanceBytes = sizeof(Instance), count = 0;
     };
     struct Record
@@ -24,7 +24,13 @@ namespace RenderScene::Archive
         uint32_t instances, moving, geometry, textures;
         uint32_t motionOnly, disabled, skipped, checksum;
     };
-    static_assert(sizeof(Header) == 24 && sizeof(Record) == 48);
+    // Format 2 adds these lengths after Record. Billboards are per frame.
+    // A nonzero horizon serial replaces the mesh, including an empty one.
+    struct FrameExtras
+    {
+        uint32_t billboards, horizonSerial, vertices, indices;
+    };
+    static_assert(sizeof(Header) == 24 && sizeof(Record) == 48 && sizeof(FrameExtras) == 16);
 
     inline void Require(bool ok, const char* message)
     {
@@ -36,7 +42,7 @@ namespace RenderScene::Archive
         return (h.motionOnly ? h.moving : h.instances)*sizeof(Instance);
     }
 
-    inline size_t Size(const Record& h)
+    inline size_t Size(const Record& h, const FrameExtras* extra = nullptr)
     {
         Require(h.width && h.height && h.width <= 8192 && h.height <= 8192 &&
             uint64_t(h.width)*h.height <= 16777216, "invalid scene dimensions");
@@ -44,8 +50,15 @@ namespace RenderScene::Archive
             h.textures <= TextureCapacity && h.motionOnly <= 1 && h.changed <= 1 &&
             (h.changed || !(h.instances || h.moving || h.geometry || h.textures || h.motionOnly)),
             "invalid scene record lengths");
-        return sizeof(Record)+sizeof(FrameData)+sizeof(EmissiveDraw)*MaxEmissiveDraws+
+        const size_t base = sizeof(Record)+sizeof(FrameData)+sizeof(EmissiveDraw)*MaxEmissiveDraws+
             InstanceBytes(h)+h.geometry+h.textures;
+        if (!extra) return base;
+        Require(extra->billboards <= MaxBillboards && extra->vertices <= MaxFarVertices &&
+            extra->indices <= MaxFarIndices && extra->indices % 3 == 0 &&
+            (!extra->indices || extra->vertices) && (!extra->horizonSerial || h.changed) &&
+            (extra->horizonSerial || !(extra->vertices || extra->indices)), "invalid scene extras");
+        return base + sizeof(FrameExtras) + extra->billboards*sizeof(Billboard) +
+            extra->vertices*sizeof(FarVertex) + extra->indices*sizeof(uint32_t);
     }
 
     // Accidental corruption check. Archives are local, trusted debugging inputs.
@@ -64,7 +77,8 @@ namespace RenderScene::Archive
         return hash;
     }
 
-    inline std::vector<uint8_t> Encode(const Packet& p, uint32_t w, uint32_t h, uint32_t index, bool changed)
+    inline std::vector<uint8_t> Encode(const Packet& p, uint32_t w, uint32_t h, uint32_t index, bool changed,
+        uint32_t previousHorizon = 0)
     {
         Record r{w,h,index,uint32_t(changed)};
         r.disabled = p.RasterDisabled;
@@ -77,7 +91,14 @@ namespace RenderScene::Archive
             r.motionOnly = p.MotionOnly;
             r.skipped = p.SkippedByBudget;
         }
-        std::vector<uint8_t> data(Size(r));
+        FrameExtras extra{p.BillboardCount,0,0,0};
+        if (changed && p.FarHorizonSerial && p.FarHorizonSerial != previousHorizon)
+        {
+            extra.horizonSerial = p.FarHorizonSerial;
+            extra.vertices = p.FarVertexCount;
+            extra.indices = p.FarIndexCount;
+        }
+        std::vector<uint8_t> data(Size(r,&extra));
         auto* dst = data.data();
         auto put = [&](const void* part, size_t bytes)
         {
@@ -85,11 +106,15 @@ namespace RenderScene::Archive
             dst += bytes;
         };
         put(&r,sizeof(r));
+        put(&extra,sizeof(extra));
         put(&p.Frame,sizeof(p.Frame));
         put(p.Emission,sizeof(p.Emission));
         put(p.Instances,InstanceBytes(r));
         put(p.GeometryData,r.geometry);
         put(p.TextureData,r.textures);
+        put(p.Billboards,extra.billboards*sizeof(Billboard));
+        put(p.FarVertices,extra.vertices*sizeof(FarVertex));
+        put(p.FarIndices,extra.indices*sizeof(uint32_t));
         return data;
     }
 
@@ -109,7 +134,7 @@ namespace RenderScene::Archive
 
         bool Append(std::vector<uint8_t>& data)
         {
-            if (data.size() < sizeof(Record) || data.size() > MaxBytes-bytes || Count() >= MaxFrames)
+            if (data.size() < sizeof(Record)+sizeof(FrameExtras) || data.size() > MaxBytes-bytes || Count() >= MaxFrames)
                 return false;
             Record r;
             std::memcpy(&r,data.data(),sizeof(r));
@@ -181,6 +206,7 @@ namespace RenderScene::Archive
     {
         std::FILE* file;
         uint32_t next = 0, count = 0;
+        bool hasExtras = false;
         uint64_t bytes = sizeof(Header);
         std::vector<uint8_t> data;
         void Read(void* dst, size_t length)
@@ -193,12 +219,12 @@ namespace RenderScene::Archive
             Header h, expected;
             Require(file != nullptr,"cannot open scene archive");
             Read(&h,sizeof(h));
-            Require(h.magic == expected.magic && h.format == expected.format &&
-                // Version 40 adds an optional geometry stream. Old packets omit it.
-                (h.protocol == Version || (Version == 40 && h.protocol == 39)) &&
+            Require(h.magic == expected.magic && (h.format == 1 || h.format == expected.format) &&
+                h.protocol == Version &&
                 h.frameBytes == sizeof(FrameData) && h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
             count = h.count;
+            hasExtras = h.format >= 2;
         }
         uint32_t Count() const { return count; }
         Record Next(Packet& p)
@@ -207,16 +233,20 @@ namespace RenderScene::Archive
             Read(&r,sizeof(r));
             Require(next < count && r.index == next && (next || (r.changed && !r.motionOnly)),
                 "scene stream does not start with a full packet");
-            const auto length = Size(r);
+            FrameExtras extra{};
+            if (hasExtras) Read(&extra,sizeof(extra));
+            const auto length = Size(r,hasExtras ? &extra : nullptr);
+            const size_t prefix = sizeof(r) + (hasExtras ? sizeof(extra) : 0);
             bytes += length;
             Require(bytes <= MaxBytes,"oversized scene archive");
             data.resize(length);
             const auto checksum = r.checksum;
             r.checksum = 0;
             std::memcpy(data.data(),&r,sizeof(r));
-            Read(data.data()+sizeof(r),length-sizeof(r));
+            if (hasExtras) std::memcpy(data.data()+sizeof(r),&extra,sizeof(extra));
+            Read(data.data()+prefix,length-prefix);
             Require(Checksum(data.data(),length)==checksum,"scene record checksum mismatch");
-            auto* src = data.data()+sizeof(r);
+            auto* src = data.data()+prefix;
             auto take = [&](void* dest, size_t size)
             {
                 std::memcpy(dest,src,size);
@@ -241,6 +271,20 @@ namespace RenderScene::Archive
                 take(p.GeometryData,r.geometry);
                 take(p.TextureData,r.textures);
                 ++p.Serial;
+            }
+            p.BillboardCount = extra.billboards;
+            take(p.Billboards,extra.billboards*sizeof(Billboard));
+            for (uint32_t i=0; i<extra.billboards; ++i)
+                Require(p.Billboards[i].TextureSlot <= MaxTextureSlots,"invalid billboard texture slot");
+            if (!r.index || extra.horizonSerial)
+            {
+                p.FarHorizonSerial = extra.horizonSerial;
+                p.FarVertexCount = extra.vertices;
+                p.FarIndexCount = extra.indices;
+                take(p.FarVertices,extra.vertices*sizeof(FarVertex));
+                take(p.FarIndices,extra.indices*sizeof(uint32_t));
+                for (uint32_t i=0; i<extra.indices; ++i)
+                    Require(p.FarIndices[i] < extra.vertices,"invalid far horizon index");
             }
             Validate(p);
             return r;

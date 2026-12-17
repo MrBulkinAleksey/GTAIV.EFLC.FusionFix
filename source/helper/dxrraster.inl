@@ -1,6 +1,6 @@
 // Private members of Pass. Draw packet uploads and telemetry follow the
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
-static constexpr UINT RasterReadbackStride = 64u + 10u * sizeof(uint64_t);
+static constexpr UINT RasterReadbackStride = 64u + 8u * sizeof(uint64_t);
 struct RasterState
 {
     ComPtr<ID3D12RootSignature> root;
@@ -10,7 +10,7 @@ struct RasterState
     ComPtr<ID3D12DescriptorHeap> farRtv, farDsv;
     bool farFailed = false;
     ComPtr<ID3D12PipelineState> prepareNrd, resolveNrd;
-    bool nrdPipeFailed = false;
+    bool nrdPipeFailed = false, nrdReady = false;
     ComPtr<ID3D12PipelineState> postFxExtract, postFxCombine;
     bool postFxFailed = false;
     ComPtr<ID3D12PipelineState> cloudVolume, skyCloudLut, renderClouds;
@@ -27,7 +27,7 @@ struct RasterState
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, visibilityFailed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
-    UINT count = 0, lastMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
+    UINT count = 0, billboardCount = 0, lastMode = 0, lastGiMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
     UINT reports = 0, lastDisabled = 0, reportMode = 0;
     bool reportReduced = false;
     struct Sample
@@ -39,8 +39,7 @@ struct RasterState
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
-        uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, splitFrames, singleFrames, compactFrames;
-        double intersectMs, materialMs, shadeMs;
+        uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
     } secondary{};
     double elapsed[7]{}, budgetSum = 0;
     UINT measurements = 0, overBudget = 0;
@@ -50,7 +49,8 @@ struct RasterState
 } raster;
 
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
-static constexpr UINT PacketStride = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
+static constexpr UINT BillboardOffset = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
+static constexpr UINT PacketStride = BillboardOffset + Protocol::MaxBillboards*sizeof(Protocol::Billboard);
 
 void CreateRasterRoot()
 {
@@ -170,20 +170,19 @@ void CreateRasterTargets()
     for (auto& h : r.specHistory) h = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
     r.filterScratch = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
     for (auto& m : r.moments) m = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
-    const UINT halfW = (texWidth + 1u) / 2u, halfH = (texHeight + 1u) / 2u;
-    for (auto& h : r.cloudsHistory) h = CreateUavTexture(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    if (!r.cloudBaseVol)
-    {
-        r.cloudBaseVol = CreateUavTexture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 64);
-        r.cloudDetailVol = CreateUavTexture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, 32);
-        r.skyCloudLutTex = CreateUavTexture(256, 128, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        r.skyTransmittanceLut = CreateUavTexture(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        r.cloudVolumeBuilt = false;
-        r.skyCloudLutSrv = false;
-    }
 }
 
-// Queries 8 and 9 subdivide interval 4..5 on split frames only.
+void CreateRasterClouds()
+{
+    auto& r = raster;
+    const UINT halfW = (texWidth + 1u) / 2u, halfH = (texHeight + 1u) / 2u;
+    for (auto& h : r.cloudsHistory) h = CreateUavTexture(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    r.cloudBaseVol = CreateUavTexture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 64);
+    r.cloudDetailVol = CreateUavTexture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, 32);
+    r.skyCloudLutTex = CreateUavTexture(256, 128, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    r.skyTransmittanceLut = CreateUavTexture(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT);
+}
+
 // Read only the fenced slot. The fog interval includes any remaining queue wait.
 void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scene, LogFunction log)
 {
@@ -205,19 +204,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.budgetSum = 0;
         std::fill_n(r.elapsed,7,0.0);
     }
-    const bool split = (sample.giMode & 2048u) != 0;
-    uint64_t ticks[10]{};
-    std::memcpy(ticks,counters+16,(split ? 10u : 8u)*sizeof(uint64_t));
+    uint64_t ticks[8]{};
+    std::memcpy(ticks,counters+16,sizeof(ticks));
     for (UINT i=0; i<7; ++i) if (ticks[i+1]<ticks[i]) return;
-    if (split)
-    {
-        if (ticks[8] < ticks[4] || ticks[9] < ticks[8] || ticks[5] < ticks[9]) return;
-        const double ms = 1000.0/double(timestampFreq);
-        r.secondary.intersectMs += double(ticks[8]-ticks[4])*ms;
-        r.secondary.materialMs += double(ticks[9]-ticks[8])*ms;
-        r.secondary.shadeMs += double(ticks[5]-ticks[9])*ms;
-        ++r.secondary.splitFrames;
-    }
     for (UINT i=0; i<7; ++i) r.elapsed[i] += double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
@@ -244,7 +233,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             ++r.secondary.worldFrames;
         }
         r.secondary.queued += (sample.giMode & 256u) != 0;
-        r.secondary.singleFrames += (sample.giMode & 4096u) != 0;
+        r.secondary.cloudFrames += (sample.giMode & 2097152u) != 0;
+        r.secondary.nrdFrames += (sample.giMode & 8388608u) != 0;
         r.secondary.compactFrames += (sample.giMode & 32768u) != 0;
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
@@ -261,17 +251,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
-        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), split %u/60, single %u/60, compact %u/60",
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), clouds %u/60, NRD %u/60, compact %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
             t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued),
-            double(t.worldHits)/r.measurements,UINT(t.worldFrames),UINT(t.splitFrames),UINT(t.singleFrames),UINT(t.compactFrames));
-        if (t.splitFrames)
-        {
-            const double n = double(t.splitFrames);
-            log("DX12 split mode %u disable %u (%u samples): intersect %.3f, material %.3f, shade %.3f ms",
-                mode,sample.options,UINT(t.splitFrames),t.intersectMs/n,t.materialMs/n,t.shadeMs/n);
-        }
+            double(t.worldHits)/r.measurements,UINT(t.worldFrames),UINT(t.cloudFrames),UINT(t.nrdFrames),UINT(t.compactFrames));
         r.secondary = {};
     }
     if (adaptive)
@@ -297,6 +281,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
         if (mode >= 21u && (!Pipeline(r.bounce,log,"TraceRasterBounce",DxrTraceRasterBounceShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
+        r.nrdReady = false;
         if (mode >= 21u && !r.filterFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial))
         {
             try
@@ -312,12 +297,17 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 r.filterFailed = true;
                 log("DX12 spatial filter unavailable, using temporal only: %s",ex.what());
             }
-            if (!r.nrdPipeFailed && nrd.Initialize(device, activeWidth, activeHeight, log))
+            // Allocate for the shared target capacity. FSR changes its active
+            // rectangle without draining the GPU or replacing these targets.
+            if (r.filter && indirect && !r.compactFailed && !r.nrdPipeFailed &&
+                !(scene.RasterDisabled() & Protocol::RasterExperiment::NoNrd) &&
+                (scene.RasterDisabled() & Protocol::RasterExperiment::CompactedBounce) &&
+                nrd.Initialize(device, texWidth, texHeight, log))
             {
                 try
                 {
-                    if (!r.prepareNrd) Pipeline(r.prepareNrd,log,"PrepareNrd",DxrPrepareNrdShader);
-                    if (r.prepareNrd && !r.resolveNrd) Pipeline(r.resolveNrd,log,"ResolveNrd",DxrResolveNrdShader);
+                    r.nrdReady = Pipeline(r.prepareNrd,log,"PrepareNrd",DxrPrepareNrdShader) &&
+                        Pipeline(r.resolveNrd,log,"ResolveNrd",DxrResolveNrdShader);
                 }
                 catch (const std::exception& ex)
                 {
@@ -327,7 +317,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             }
         }
         if (mode >= 21u && (scene.RasterDisabled() & Protocol::RasterExperiment::PostFx) &&
-            !r.postFxCombine && !r.postFxFailed)
+            (!r.postFxExtract || !r.postFxCombine) && !r.postFxFailed)
         {
             try
             {
@@ -340,10 +330,12 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 log("DX12 PostFX unavailable: %s",ex.what());
             }
         }
-        if (mode >= 21u && !r.renderClouds && !r.cloudsFailed)
+        if (mode >= 21u && !(scene.RasterDisabled() & Protocol::RasterExperiment::NoClouds) &&
+            (!r.cloudVolume || !r.skyCloudLut || !r.renderClouds) && !r.cloudsFailed)
         {
             try
             {
+                if (!r.cloudBaseVol) CreateRasterClouds();
                 Pipeline(r.cloudVolume,log,"BuildCloudVolume",DxrCloudVolumeShader);
                 Pipeline(r.skyCloudLut,log,"UpdateSkyCloudLut",DxrSkyCloudLutShader);
                 Pipeline(r.renderClouds,log,"RenderClouds",DxrRenderCloudsShader);
@@ -525,6 +517,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         std::memset(bytes,0,64);
         const bool useRasterPackets = (!cameraRays || rasterPrimary) && !r.visibilityFailed && r.visibility && r.draws;
         r.count = useRasterPackets ? scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15) : 0u;
+        // Particles follow the camera frame, even when the mesh serial is unchanged.
+        r.billboardCount = cameraRays ? scene.CopyBillboards(bytes+BillboardOffset) : 0u;
         std::memcpy(bytes+32,&r.count,4);
         std::memcpy(bytes+36,&mode,4);
         r.upload->Unmap(0,nullptr);
@@ -548,7 +542,13 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,false);
     cmd->CopyBufferRegion(args,0,r.upload.Get(),offset,64);
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,true);
-    // A ray-resolved camera only needs the cleared counters and mode tag.
+    if (r.billboardCount)
+    {
+        auto* billboards = scene.BillboardBuffer();
+        BufferUse(cmd,billboards,D3D12_RESOURCE_STATE_COPY_DEST,false,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmd->CopyBufferRegion(billboards,0,r.upload.Get(),offset+BillboardOffset,r.billboardCount*sizeof(Protocol::Billboard));
+        BufferUse(cmd,billboards,D3D12_RESOURCE_STATE_COPY_DEST,true,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     if (!r.count || !r.visibility || !r.draws) return;
     cmd->SetComputeRootSignature(r.root.Get());
     cmd->SetComputeRootConstantBufferView(0,camera);

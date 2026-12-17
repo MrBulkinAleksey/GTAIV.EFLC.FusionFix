@@ -2216,7 +2216,7 @@ public:
     {
         RenderScale::RayTargetMs(false);
         if (Upscaler::SetRayTracingFrame)
-            Upscaler::SetRayTracingFrame({}, 0.0f);
+            Upscaler::SetRayTracingFrame({}, 0.0f, false);
         if (Upscaler::NotifyRayTracingEvaluated)
             Upscaler::NotifyRayTracingEvaluated(false, TemporalAA::SceneFrame);
         PublishedRT = false;
@@ -2421,12 +2421,10 @@ public:
             D3DSURFACE_DESC water{};
             if (rtTargets.Water && SUCCEEDED(rtTargets.Water->GetLevelDesc(0, &water)) &&
                 water.Width == frame.Width && water.Height == frame.Height && water.Format == D3DFMT_A16B16G16R16F)
-            {
                 frame.RtWater = rtTargets.Water;
-                rtInput.Water = rtTargets.WaterFlags;
-                rtInput.WaterIntensity = rtTargets.WaterIntensity;
-                rtInput.Fx.WaterWind[2] = rtTargets.WaterWind;
-            }
+            rtInput.Water = rtTargets.WaterFlags;
+            rtInput.WaterIntensity = rtTargets.WaterIntensity;
+            rtInput.Fx.WaterWind[2] = rtTargets.WaterWind;
             rtInput.WaterTimeMs = CTimer::m_snTimeInMilliseconds ? *CTimer::m_snTimeInMilliseconds : 0u;
             rtInput.CloudCover = rtTargets.CloudCover;
             // CPU fallback from CClock / CWeather when RAGE 3D passes are skipped or haven't populated sky/sun constants.
@@ -2570,7 +2568,7 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::ResetCache;
             if (Upscaler::SetRayTracingFrame)
             {
-                frame.RtIndependentCamera = Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius);
+                frame.RtIndependentCamera = Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius, frame.RtWater != nullptr);
                 PublishedRT = true;
             }
 
@@ -2578,7 +2576,7 @@ public:
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
             frame.CopyReflections = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Reflections) != 0;
-            frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || rtInput.Water || sceneView;
+            frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || (rtInput.Water && frame.RtWater) || sceneView;
             frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
             frame.RtEnvironment = rtTargets.Environment;

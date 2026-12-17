@@ -283,6 +283,7 @@ namespace DxrReflections
             previousSigns = {};
             previousNight = 0.f;
             compiler.Cancel();
+            nrd.Shutdown();
             pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
             compactTrace = coreReady = clearedReflection = wroteMotion = false;
             resetTiles.Reset();
@@ -657,7 +658,7 @@ namespace DxrReflections
                     std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 else cb.tickers.LensReplayMask = frame->Tickers.LensReplayMask;
-                cb.waterFlags = ((lighting && traceWater) || (sceneView && water)) ? frame->Water : 0u;
+                cb.waterFlags = ((lighting && traceWater) || (sceneView && (water || cameraRays))) ? frame->Water : 0u;
                 float travel = 0, alignment = 0;
                 for (int k = 0; k < 3; ++k)
                 {
@@ -877,7 +878,7 @@ namespace DxrReflections
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
                 SceneExtras extras{};
-                extras.billboardCount = scene.BillboardBuffer() ? scene.BillboardCount() : 0u;
+                extras.billboardCount = cameraRays ? raster.billboardCount : 0u;
                 extras.interiorFactor = std::clamp(frame->InteriorFactor, 0.0f, 1.0f);
                 extras.dofFocus = (std::max)(frame->DofFocus, 0.0f);
                 extras.dofStrength = std::clamp(frame->DofStrength, 0.0f, 1.0f);
@@ -1199,10 +1200,15 @@ namespace DxrReflections
                     if (singleStep && !(cb.giMode & 256u) &&
                         (options & Protocol::RasterExperiment::CompactedBounce) && raster.compactReady && indirect)
                         cb.giMode |= 32768u;
-                    if (frame->Fx.Debug >= 21u && !(options & Protocol::RasterExperiment::NoNrd) &&
-                        (cb.giMode & 8u) && (cb.giMode & 32768u) &&
-                        nrd.Ready() && raster.prepareNrd && raster.resolveNrd && !raster.nrdPipeFailed)
+                    if (raster.nrdReady && (cb.giMode & 8u) && (cb.giMode & 32768u))
                         cb.giMode |= 8388608u;
+                    // Optional pipelines may become ready between frames.
+                    // Their histories must start with the correct channel layout.
+                    if ((cb.giMode ^ raster.lastGiMode) & (32768u | 2097152u | 8388608u))
+                    {
+                        cb.giMode &= ~4u;
+                        if (cb.giMode & 2u) cb.giMode ^= 3u;
+                    }
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
@@ -1275,7 +1281,8 @@ namespace DxrReflections
                             if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 15 * sizeof(uint32_t));
                             // State 1 clears the two hint words. State 2 keeps only
                             // triangle candidates, never a previous visibility result.
-                            const bool retain = gridReady && !resetCache && (cb.flags & F::HistoryValid) &&
+                            const bool history = rasterLights ? (cb.giMode & 4u) != 0 : (cb.flags & F::HistoryValid) != 0;
+                            const bool retain = gridReady && !resetCache && history &&
                                 !(disabled & Protocol::PerfDisable::Blockers) &&
                                 gridAnchor[0] == cb.gridOrigin[0] && gridAnchor[1] == cb.gridOrigin[1] &&
                                 std::abs(gridAnchor[2] - cb.eyePosition[2]) < 4.f;
@@ -1283,21 +1290,32 @@ namespace DxrReflections
                             {
                                 changes.gridState = retain ? 2u : 1u;
                                 curLightGridHash = 14695981039346656037ull ^ cb.lightCount;
+                                auto mixGrid = [&](uint32_t word) { curLightGridHash = (curLightGridHash ^ word) * 1099511628211ull; };
+                                mixGrid(cb.qualityFlags & (67108864u | 4194304u));
+                                mixGrid(disabled & Protocol::PerfDisable::SparseLights);
                                 for (uint32_t li = 0; li < cb.lightCount; ++li)
                                 {
                                     const auto& l = cb.lights[li];
-                                    const uint32_t words[6] = {
+                                    const uint32_t words[] = {
                                         std::bit_cast<uint32_t>(l.Position[0]),
                                         std::bit_cast<uint32_t>(l.Position[1]),
                                         std::bit_cast<uint32_t>(l.Position[2]),
                                         std::bit_cast<uint32_t>(l.InverseRadius),
+                                        std::bit_cast<uint32_t>(l.Direction[0]),
+                                        std::bit_cast<uint32_t>(l.Direction[1]),
+                                        std::bit_cast<uint32_t>(l.Direction[2]),
+                                        std::bit_cast<uint32_t>(l.Color[0]),
+                                        std::bit_cast<uint32_t>(l.Color[1]),
+                                        std::bit_cast<uint32_t>(l.Color[2]),
                                         l.Flags,
                                         std::bit_cast<uint32_t>(l.OuterCos)
                                     };
                                     for (uint32_t w : words)
-                                        curLightGridHash = (curLightGridHash ^ w) * 1099511628211ull;
+                                        mixGrid(w);
                                 }
-                                if (retain && lastLightGridHash != 0 && curLightGridHash == lastLightGridHash)
+                                // Hints tolerate small vertical shifts. Cluster masks do not.
+                                if (retain && gridAnchor[2] == cb.eyePosition[2] &&
+                                    lastLightGridHash != 0 && curLightGridHash == lastLightGridHash)
                                     skipLightGridDispatch = true;
                             }
                         }
@@ -1380,6 +1398,16 @@ namespace DxrReflections
                     target->SetComputeRootDescriptorTable(2, GpuHandle(UavBase));
                     target->SetComputeRootDescriptorTable(5, GpuHandle(BindlessBase));
                 };
+                auto rememberGrid = [&]
+                {
+                    gridReady = changes.gridState != 0;
+                    if (!gridReady) return;
+                    lastLightGridHash = curLightGridHash;
+                    if (skipLightGridDispatch) return;
+                    gridAnchor[0] = cb.gridOrigin[0];
+                    gridAnchor[1] = cb.gridOrigin[1];
+                    gridAnchor[2] = cb.eyePosition[2];
+                };
                 auto dispatchGrid = [&]
                 {
                     if (!changes.gridState || skipLightGridDispatch) return;
@@ -1446,7 +1474,10 @@ namespace DxrReflections
                         // is already in UNORDERED_ACCESS from the end of the previous frame.
                         const bool asyncCloudLut = (cb.giMode & 2097152u) && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
                         const bool needGrid = changes.gridState && !skipLightGridDispatch;
-                        const bool wantAsyncRaster = (cb.flags & F::Fog) || asyncCloudLut || needGrid;
+                        // CloudShadowAt samples the base volume in IntegrateFog. The
+                        // initial UAV -> SRV transition is recorded after the join.
+                        const bool buildVolume = (cb.giMode & 2097152u) && !raster.cloudVolumeBuilt;
+                        const bool wantAsyncRaster = !buildVolume && ((cb.flags & F::Fog) || asyncCloudLut || needGrid);
                         const bool overlapped = wantAsyncRaster && startAsync([&](ID3D12GraphicsCommandList* target)
                         {
                             if (needGrid)
@@ -1556,6 +1587,7 @@ namespace DxrReflections
                                 UavBarrier(cmd,nativeOutput);
                                 UavBarrier(cmd,raster.history[cb.frame & 1u].Get());
                                 UavBarrier(cmd,raster.specHistory[cb.frame & 1u].Get());
+                                UavBarrier(cmd,raster.filterScratch.Get());
                                 nrd.TransitionExternal(cmd, nrd.inMv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                                 nrd.TransitionExternal(cmd, nrd.inNormalRoughness, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                                 nrd.TransitionExternal(cmd, nrd.inViewZ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1564,7 +1596,7 @@ namespace DxrReflections
                                 cmd->SetPipelineState(raster.prepareNrd.Get());
                                 cmd->Dispatch(gx,gy,1);
                                 nrd.Denoise(cmd, cb.worldToClip, cb.clipToRelativeWorld, cb.eyePosition,
-                                    cb.sunDirection, cb.jitter, cb.previousJitter, width, height, cb.frame,
+                                    cb.sunDirection, cb.jitter, cb.previousJitter, width, height, cb.frame, slot,
                                     !(cb.giMode & 4u), cb.maxRayDistance);
                                 ID3D12DescriptorHeap* mainHeaps[] = { srvUavHeap.Get() };
                                 cmd->SetDescriptorHeaps(1, mainHeaps);
@@ -1595,28 +1627,22 @@ namespace DxrReflections
                         }
                         if (cb.giMode & 524288u)
                         {
-                            UavBarrier(cmd,nativeOutput);
+                            // Finish history reads and the last use of filterScratch.
+                            UavBarrier(cmd,nullptr);
                             cmd->SetPipelineState(raster.postFxExtract.Get());
                             cmd->Dispatch(gx,gy,1);
-                            UavBarrier(cmd,raster.history[(cb.frame ^ 1u) & 1u].Get());
-                            UavBarrier(cmd,raster.args.Get());
+                            // Finish HDR reads as well as bloom and snapshot writes.
+                            UavBarrier(cmd,nullptr);
                             cmd->SetPipelineState(raster.postFxCombine.Get());
                             cmd->Dispatch(gx,gy,1);
                         }
                         rasterStamp(7);
-                        gridReady = changes.gridState != 0;
-                        if (gridReady)
-                        {
-                            lastLightGridHash = curLightGridHash;
-                            gridAnchor[0] = cb.gridOrigin[0];
-                            gridAnchor[1] = cb.gridOrigin[1];
-                            gridAnchor[2] = cb.eyePosition[2];
-                        }
+                        rememberGrid();
                         const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*TimestampsPerFrame,
-                                (cb.giMode & 2048u) ? 10u : 8u,raster.readback.Get(),RasterReadbackStride*slot+64u);
+                                8u,raster.readback.Get(),RasterReadbackStride*slot+64u);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false);
                         cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot,raster.args.Get(),0,64);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
@@ -1628,6 +1654,7 @@ namespace DxrReflections
                         raster.pending[slot] = true;
                         raster.lastFrame = cb.frame;
                         raster.lastMode = frame->Fx.Debug;
+                        raster.lastGiMode = cb.giMode;
                         raster.lastDisabled = scene.RasterDisabled();
                         raster.lastWidth = width;
                         raster.lastHeight = height;
@@ -1650,15 +1677,8 @@ namespace DxrReflections
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 0);
 
-                gridReady = changes.gridState != 0;
-                if (gridReady)
-                {
-                    lastLightGridHash = curLightGridHash;
-                    gridAnchor[0] = cb.gridOrigin[0];
-                    gridAnchor[1] = cb.gridOrigin[1];
-                    gridAnchor[2] = cb.eyePosition[2];
-                    dispatchGrid();
-                }
+                dispatchGrid();
+                rememberGrid();
                 if (tiled || profile || tiledWater || detectWater)
                 {
                     UavBarrier(cmd, tiledWater ? nullptr : workList.Get());
@@ -1879,7 +1899,7 @@ namespace DxrReflections
         static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
         static constexpr UINT UavCount = 64;
-        DxrNrd::Denoiser nrd;
+        DxrNrd::Denoiser<FrameSlots> nrd;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -2493,6 +2513,7 @@ namespace DxrReflections
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&srvUavHeap)), "could not create DXR descriptor heap");
 
+            std::fill_n(bindlessInitialized, FrameSlots, false);
             heapDesc.NumDescriptors = 3; // cache, reflection, storefront
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
             Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&clearCpuHeap)), "could not create DXR clear heap");
@@ -2625,12 +2646,13 @@ namespace DxrReflections
             return result;
         }
 
-        static void BufferUse(ID3D12GraphicsCommandList* cmd, ID3D12Resource* buffer, D3D12_RESOURCE_STATES state, bool restore)
+        static void BufferUse(ID3D12GraphicsCommandList* cmd, ID3D12Resource* buffer, D3D12_RESOURCE_STATES state,
+            bool restore, D3D12_RESOURCE_STATES initial = D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition.pResource = buffer;
-            b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            b.Transition.StateBefore = initial;
             b.Transition.StateAfter = state;
             if (restore) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             cmd->ResourceBarrier(1, &b);
@@ -2716,7 +2738,7 @@ namespace DxrReflections
             }
             makeTexSrv(26, raster.skyCloudLutTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(27, raster.skyTransmittanceLut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            const bool nrdReady = nrd.Ready();
+            const bool nrdReady = raster.nrdReady;
             makeTexSrv(28, nrdReady ? nrd.outDiffRadHit.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(29, nrdReady ? nrd.outSpecRadHit.resource.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(30, raster.farTarget.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

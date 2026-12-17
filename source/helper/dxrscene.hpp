@@ -102,8 +102,6 @@ namespace DxrScene
                 lastMotionFrame = shared->Frame.FrameIndex;
                 return;
             }
-            pendingWaitFence = waitBefore;
-            pendingWaitValue = waitBeforeValue;
             try
             {
                 const bool firstBuild = !device;
@@ -117,7 +115,11 @@ namespace DxrScene
                         return;
                     }
                 }
-                else if (sceneEpoch != shared->Frame.SceneEpoch)
+                // Order both resets and builds after the last consumer. The host
+                // can replace its shared fence as soon as the queues are drained.
+                if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && waitBefore && waitBeforeValue)
+                    Check(queue->Wait(waitBefore, waitBeforeValue), "could not wait for scene consumers");
+                if (!firstBuild && sceneEpoch != shared->Frame.SceneEpoch)
                     ResetSceneContents(log);
                 sceneEpoch = shared->Frame.SceneEpoch;
                 const auto buildStart = firstBuild ? GetTickCount64() : 0;
@@ -193,7 +195,13 @@ namespace DxrScene
         uint32_t SurfaceUvWords() const { return normalWords; }
         ID3D12Resource* InstanceMetaBuffer() const { return metaBuffer.Get(); }
         ID3D12Resource* BillboardBuffer() const { return billboardBuffer.Get(); }
-        uint32_t BillboardCount() const { return billboardCount; }
+        uint32_t CopyBillboards(void* dest) const
+        {
+            if (!shared || !billboardBuffer) return 0;
+            const auto count = (std::min)(shared->BillboardCount, Protocol::MaxBillboards);
+            std::memcpy(dest, shared->Billboards, count * sizeof(Protocol::Billboard));
+            return count;
+        }
         ID3D12Resource* FarHorizonVB() const { return farHorizonVB.Get(); }
         ID3D12Resource* FarHorizonIB() const { return farHorizonIB.Get(); }
         uint32_t FarHorizonIndexCount() const { return farHorizonIndexCount; }
@@ -514,8 +522,6 @@ namespace DxrScene
         ComPtr<ID3D12Device5> device;
         ID3D12CommandQueue* queue = nullptr;
         D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        ID3D12Fence* pendingWaitFence = nullptr;
-        uint64_t pendingWaitValue = 0;
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList4> list;
         ComPtr<ID3D12Fence> fence;
@@ -547,18 +553,16 @@ namespace DxrScene
         {
             ComPtr<ID3D12Resource> resource;
             uint64_t readyFence = 0;
-            ID3D12Fence* directFence = nullptr;
-            uint64_t directReadyFence = 0;
         };
         std::vector<RetiredResource> retired;
 
         void RetireResource(ComPtr<ID3D12Resource> res)
         {
             if (!res) return;
-            // Hold retired resources until BOTH 16 scene builds AND 4 direct-queue frames
-            // have completed so neither direct.queue nor async compute can fault on a freed VA.
-            retired.push_back({ std::move(res), fenceValue + 16ull,
-                pendingWaitFence, pendingWaitValue ? pendingWaitValue + 4ull : 0ull });
+            // This submission follows the last direct frame (including its async
+            // join), or waits for it on the compute queue. Its own fence survives
+            // replacement of the host's shared fences during reconfiguration.
+            retired.push_back({ std::move(res), fenceValue + 1 });
         }
 
         void ReclaimRetired()
@@ -566,26 +570,9 @@ namespace DxrScene
             if (retired.empty() || !fence) return;
             const uint64_t done = fence->GetCompletedValue();
             if (done == UINT64_MAX) return;
-            size_t write = 0;
-            for (size_t i = 0; i < retired.size(); ++i)
-            {
-                const auto& r = retired[i];
-                bool ready = done >= r.readyFence;
-                if (ready && r.directFence && r.directReadyFence)
-                {
-                    const uint64_t directDone = r.directFence->GetCompletedValue();
-                    if (directDone == UINT64_MAX || directDone < r.directReadyFence)
-                        ready = false;
-                }
-                if (!ready)
-                {
-                    if (write != i) retired[write] = std::move(retired[i]);
-                    ++write;
-                }
-            }
-            retired.resize(write);
+            std::erase_if(retired, [done](const RetiredResource& r) { return r.readyFence <= done; });
         }
-        ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload, billboardUpload;
+        ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
         static constexpr UINT SubsetCapacity = 2048;
         static constexpr UINT64 InstanceBytes = (Protocol::MaxInstances + 2 * SubsetCapacity) *
             sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
@@ -959,7 +946,6 @@ namespace DxrScene
                 bindlessSlabSize[bindlessIdx] = 0;
             }
         }
-        uint32_t billboardCount = 0;
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
         uint64_t normalCapacityBytes = 0;
         uint64_t dynamicUploadCapacity = 0;
@@ -971,7 +957,7 @@ namespace DxrScene
         struct Packet
         {
             ComPtr<ID3D12CommandAllocator> allocator;
-            ComPtr<ID3D12Resource> instances, metaUpload, billboardUpload, dynamicUpload, normalPatchUpload;
+            ComPtr<ID3D12Resource> instances, metaUpload, dynamicUpload, normalPatchUpload;
             std::vector<ComPtr<ID3D12Resource>> staging;
             uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{}, subsetRevision{};
             UINT index{};
@@ -1038,7 +1024,6 @@ namespace DxrScene
                         Check(device->CreateCommandAllocator(listType, IID_PPV_ARGS(&p.allocator)), "scene packet allocator");
                         p.instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrInstancesUpload");
                         p.metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrMetaUpload");
-                        p.billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrBillboardUpload");
                     }
                     catch (const std::exception&)
                     {
@@ -1056,7 +1041,6 @@ namespace DxrScene
                 swap(allocator, p.allocator);
                 swap(instances, p.instances);
                 swap(metaUpload, p.metaUpload);
-                swap(billboardUpload, p.billboardUpload);
                 swap(dynamicUpload, p.dynamicUpload);
                 swap(normalPatchUpload, p.normalPatchUpload);
                 swap(dynamicUploadCapacity, p.dynamicCapacity);
@@ -1267,7 +1251,6 @@ namespace DxrScene
             instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrInstancesUpload");
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrMetaUpload");
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-            billboardUpload = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrBillboardUpload");
             billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::MaxBlasBudgetMiB);
             // All 8192 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
@@ -2408,9 +2391,6 @@ namespace DxrScene
 
         void ResetSceneContents(LogFunction log)
         {
-            // The previous Evaluate may still be tracing the old scene after its build fence.
-            if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && pendingWaitFence && pendingWaitValue)
-                queue->Wait(pendingWaitFence, pendingWaitValue);
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
             WaitForSceneFence(fenceValue);
             WaitForCopyFence(copyFenceValue);
@@ -3195,8 +3175,7 @@ namespace DxrScene
                 }
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            const uint32_t nextBillboards = std::min(shared->BillboardCount, Protocol::MaxBillboards);
-            bool billboardsDirty = false;
+            bool horizonUploaded = false;
             if (shared->FarHorizonSerial && shared->FarHorizonSerial != farHorizonSerial)
             {
                 farHorizonSerial = shared->FarHorizonSerial;
@@ -3213,42 +3192,28 @@ namespace DxrScene
                     void* pV = nullptr;
                     void* pI = nullptr;
                     const D3D12_RANGE noR{ 0, 0 };
-                    if (SUCCEEDED(vbUp->Map(0, &noR, &pV)) && SUCCEEDED(ibUp->Map(0, &noR, &pI)))
-                    {
-                        std::memcpy(pV, shared->FarVertices, vbBytes);
-                        std::memcpy(pI, shared->FarIndices, ibBytes);
-                        vbUp->Unmap(0, nullptr);
-                        ibUp->Unmap(0, nullptr);
-                        list->CopyBufferRegion(vbGpu.Get(), 0, vbUp.Get(), 0, vbBytes);
-                        list->CopyBufferRegion(ibGpu.Get(), 0, ibUp.Get(), 0, ibBytes);
-                        Transition(vbGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                        Transition(ibGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                        if (farHorizonVB) RetireResource(std::move(farHorizonVB));
-                        if (farHorizonIB) RetireResource(std::move(farHorizonIB));
-                        staging.push_back(std::move(vbUp));
-                        staging.push_back(std::move(ibUp));
-                        farHorizonVB = std::move(vbGpu);
-                        farHorizonIB = std::move(ibGpu);
-                        farHorizonIndexCount = ic;
-                        billboardsDirty = true;
-                    }
+                    Check(vbUp->Map(0, &noR, &pV), "could not map far vertices");
+                    std::memcpy(pV, shared->FarVertices, vbBytes);
+                    vbUp->Unmap(0, nullptr);
+                    Check(ibUp->Map(0, &noR, &pI), "could not map far indices");
+                    std::memcpy(pI, shared->FarIndices, ibBytes);
+                    ibUp->Unmap(0, nullptr);
+                    list->CopyBufferRegion(vbGpu.Get(), 0, vbUp.Get(), 0, vbBytes);
+                    list->CopyBufferRegion(ibGpu.Get(), 0, ibUp.Get(), 0, ibBytes);
+                    Transition(vbGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    Transition(ibGpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    if (farHorizonVB) RetireResource(std::move(farHorizonVB));
+                    if (farHorizonIB) RetireResource(std::move(farHorizonIB));
+                    staging.push_back(std::move(vbUp));
+                    staging.push_back(std::move(ibUp));
+                    farHorizonVB = std::move(vbGpu);
+                    farHorizonIB = std::move(ibGpu);
+                    farHorizonIndexCount = ic;
+                    horizonUploaded = true;
                 }
                 else
                     farHorizonIndexCount = 0;
             }
-            if (nextBillboards > 0 && billboardUpload && billboardBuffer)
-            {
-                void* bbMapped = nullptr;
-                Check(billboardUpload->Map(0, &noRead, &bbMapped), "could not map billboard upload");
-                const size_t bbBytes = size_t(nextBillboards) * sizeof(Protocol::Billboard);
-                std::memcpy(bbMapped, shared->Billboards, bbBytes);
-                billboardUpload->Unmap(0, nullptr);
-                Transition(billboardBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyBufferRegion(billboardBuffer.Get(), 0, billboardUpload.Get(), 0, bbBytes);
-                Transition(billboardBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                billboardsDirty = true;
-            }
-            billboardCount = nextBillboards;
             if (frameCompactCount > 0 && compactInfoGpu && compactInfoReadback)
             {
                 Barrier(compactInfoGpu.Get());
@@ -3314,18 +3279,12 @@ namespace DxrScene
                 list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
             }
             Check(list->Close(), "could not close scene build");
-            if ((placed && dirty) || dirtyBytes || billboardsDirty || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            if ((placed && dirty) || dirtyBytes || horizonUploaded || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
                 if (pendingCopyWait && copyFence)
                 {
-                    queue->Wait(copyFence.Get(), pendingCopyWait);
+                    Check(queue->Wait(copyFence.Get(), pendingCopyWait), "could not wait for scene uploads");
                     pendingCopyWait = 0;
-                }
-                if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && pendingWaitFence && pendingWaitValue)
-                {
-                    queue->Wait(pendingWaitFence, pendingWaitValue);
-                    pendingWaitFence = nullptr;
-                    pendingWaitValue = 0;
                 }
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);

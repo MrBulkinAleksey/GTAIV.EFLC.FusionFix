@@ -139,7 +139,7 @@ namespace RenderScene
         if (!CameraView(view)) return false;
         f.SceneEpoch |= RasterEpoch;
         f.Fx.Debug = view;
-        f.Water = 0;
+        if (view != 21u && view != 22u) f.Water = 0;
         f.Flags &= ReflectionFlags::Emissive | ReflectionFlags::Fog | ReflectionFlags::ResetCache;
         f.Flags |= ReflectionFlags::Enabled;
         if (history) f.Flags |= ReflectionFlags::HistoryValid;
@@ -163,6 +163,8 @@ namespace RenderScene
             packet.InstanceCount = packet.DynamicCount = packet.MotionOnly = 0;
             packet.GeometryBytes = packet.TextureBytes = packet.SkippedByBudget = 0;
             packet.RecordFrames = packet.RasterDisabled = meshes = 0;
+            packet.BillboardCount = 0;
+            packet.FarHorizonSerial = packet.FarVertexCount = packet.FarIndexCount = 0;
             std::memset(packet.Emission,0,sizeof(packet.Emission));
             auto& f = packet.Frame;
             f = {};

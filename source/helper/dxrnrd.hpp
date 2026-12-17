@@ -90,6 +90,7 @@ namespace DxrNrd
         std::vector<nrd::ResourceRangeDesc> ranges;
     };
 
+    template <UINT kRingSlots>
     class Denoiser
     {
     public:
@@ -112,9 +113,6 @@ namespace DxrNrd
         {
             Shutdown();
         }
-
-        bool Ready() const { return ready.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire); }
-        bool Attempted() const { return attempted; }
 
         template <typename LogFn>
         bool Initialize(ID3D12Device* dev, UINT width, UINT height, LogFn&& log)
@@ -192,6 +190,9 @@ namespace DxrNrd
         {
             if (initThread.joinable()) initThread.join();
             ReleaseResources();
+            attempted = false;
+            failed.store(false, std::memory_order_release);
+            hasPrevMatrices = false;
         }
 
         void ReleaseResources()
@@ -265,18 +266,19 @@ namespace DxrNrd
             const float prevJitterPx[2],
             UINT width,
             UINT height,
-            uint32_t frameIndex,
+            uint32_t frameIndex, UINT ringSlot,
             bool resetHistory,
             float maxRayDist)
         {
-            if (!ready || !instance || width != poolWidth || height != poolHeight) return;
+            if (!ready || !instance || width > poolWidth || height > poolHeight || ringSlot >= kRingSlots) return;
+            resetHistory |= !hasPrevMatrices || lastNrdFrame + 1u != frameIndex;
 
             float worldToViewCol[16]{};
             float viewToClipCol[16]{};
-            BuildNrdMatrices(worldToClipRowMajor, clipToRelWorldRowMajor, eyePos, jitterPx, width, height,
+            BuildNrdMatrices(worldToClipRowMajor, clipToRelWorldRowMajor, eyePos,
                 worldToViewCol, viewToClipCol);
 
-            if (!hasPrevMatrices || resetHistory)
+            if (resetHistory)
             {
                 std::memcpy(prevWorldToViewCol, worldToViewCol, sizeof(worldToViewCol));
                 std::memcpy(prevViewToClipCol, viewToClipCol, sizeof(viewToClipCol));
@@ -290,29 +292,31 @@ namespace DxrNrd
             common.motionVectorScale[0] = 1.0f;
             common.motionVectorScale[1] = 1.0f;
             common.motionVectorScale[2] = 0.0f;
-            common.cameraJitter[0] = std::clamp(jitterPx[0], -0.5f, 0.5f);
-            common.cameraJitter[1] = std::clamp(jitterPx[1], -0.5f, 0.5f);
-            common.cameraJitterPrev[0] = std::clamp(prevJitterPx[0], -0.5f, 0.5f);
-            common.cameraJitterPrev[1] = std::clamp(prevJitterPx[1], -0.5f, 0.5f);
-            common.resourceSize[0] = uint16_t(width);
-            common.resourceSize[1] = uint16_t(height);
-            common.resourceSizePrev[0] = uint16_t(width);
-            common.resourceSizePrev[1] = uint16_t(height);
-            common.rectSize[0] = uint16_t(width);
-            common.rectSize[1] = uint16_t(height);
-            common.rectSizePrev[0] = uint16_t(width);
-            common.rectSizePrev[1] = uint16_t(height);
+            // The input jitter describes content displacement. Camera rays
+            // sample pixel - jitter, and NRD expects the sample displacement.
+            for (unsigned axis = 0; axis < 2; ++axis)
+            {
+                common.cameraJitter[axis] = std::clamp(-jitterPx[axis], -0.5f, 0.5f);
+                common.cameraJitterPrev[axis] = resetHistory ? common.cameraJitter[axis] :
+                    std::clamp(-prevJitterPx[axis], -0.5f, 0.5f);
+                common.resourceSizePrev[axis] = common.resourceSize[axis] = uint16_t(axis ? poolHeight : poolWidth);
+                common.rectSize[axis] = uint16_t(axis ? height : width);
+                common.rectSizePrev[axis] = resetHistory ? common.rectSize[axis] : prevRect[axis];
+            }
             common.viewZScale = 1.0f;
             common.denoisingRange = (std::max)(100.0f, maxRayDist);
             common.disocclusionThreshold = 0.015f;
             common.frameIndex = frameIndex;
-            common.accumulationMode = (!hasPrevMatrices || resetHistory)
+            common.accumulationMode = resetHistory
                 ? nrd::AccumulationMode::CLEAR_AND_RESTART
                 : nrd::AccumulationMode::CONTINUE;
             common.isMotionVectorInWorldSpace = false;
 
             std::memcpy(prevWorldToViewCol, worldToViewCol, sizeof(worldToViewCol));
             std::memcpy(prevViewToClipCol, viewToClipCol, sizeof(viewToClipCol));
+            lastNrdFrame = frameIndex;
+            prevRect[0] = common.rectSize[0];
+            prevRect[1] = common.rectSize[1];
             hasPrevMatrices = true;
 
             pSetCommonSettings(*instance, common);
@@ -350,7 +354,7 @@ namespace DxrNrd
             ID3D12DescriptorHeap* heaps[] = { descHeap.Get() };
             cmd->SetDescriptorHeaps(1, heaps);
 
-            const uint32_t ringSlot = frameIndex % kRingSlots;
+            // The host waits on this allocator slot, even across skipped scene frames.
             uint32_t descCursor = ringSlot * kDescsPerFrame;
             uint32_t cbOffset = ringSlot * kCbBytesPerFrame;
             D3D12_GPU_VIRTUAL_ADDRESS lastCbAddr = 0;
@@ -457,7 +461,6 @@ namespace DxrNrd
         }
 
     private:
-        static constexpr uint32_t kRingSlots = 6u;
         static constexpr uint32_t kDescsPerFrame = 4096u;
         static constexpr uint32_t kCbBytesPerFrame = 65536u;
 
@@ -498,6 +501,8 @@ namespace DxrNrd
         uint8_t* cbMapped = nullptr;
 
         bool hasPrevMatrices = false;
+        uint32_t lastNrdFrame = 0;
+        uint16_t prevRect[2]{};
         float prevWorldToViewCol[16]{};
         float prevViewToClipCol[16]{};
 
@@ -771,9 +776,6 @@ namespace DxrNrd
             const float worldToClip[4][4],
             const float clipToRelWorld[4][4],
             const float eye[3],
-            const float jitterPx[2],
-            UINT width,
-            UINT height,
             float outWorldToViewCol[16],
             float outViewToClipCol[16])
         {
@@ -829,13 +831,7 @@ namespace DxrNrd
                     for (int k = 0; k < 4; ++k)
                         v2c[r][c] += worldToClip[r][k] * v2w[k][c];
 
-            // Remove subpixel camera jitter from projection so NRD gets non-jittered matrices.
-            if (width > 0 && height > 0)
-            {
-                v2c[0][2] -= (2.0f * jitterPx[0]) / float(width);
-                v2c[1][2] += (2.0f * jitterPx[1]) / float(height);
-            }
-
+            // WorldToClip and its relative inverse already exclude jitter.
             // Convert row-major -> column-major for NRD.
             for (int col = 0; col < 4; ++col)
             {

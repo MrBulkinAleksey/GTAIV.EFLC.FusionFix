@@ -231,7 +231,7 @@ def compare(directory):
     mask = int(setting("RayTracingRasterDisable"))
     if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792):
         raise RuntimeError("Expected view 0 and a valid user raster disable mask")
-    experiments = int(setting("RayTracingRasterExperiments") or "0")
+    experiments = int(setting("RayTracingRasterExperiments") or "114")
     if experiments & ~511:
         raise RuntimeError("Unknown raster experiment")
     options = mask | (experiments << 11)
@@ -258,7 +258,6 @@ def compare(directory):
             result = capture(folder, 60)
             lines = helper_tail()
             (folder / "helper.json").write_text(json.dumps(lines, indent=2))
-            # A fallback or an adaptive transition can end a split run.
             # Only attach telemetry following the latest GPU window.
             window = next((i for i in reversed(range(len(lines)))
                            if "DX12 GPU mode " in lines[i] or "DXR GPU (" in lines[i]), None)
@@ -271,8 +270,6 @@ def compare(directory):
                 tag = f"DX12 bounce mode {mode} disable {128 | options} "
                 telemetry = lines[window + 1:]
                 result["bounce"] = next((x for x in telemetry if tag in x), None)
-                split_tag = f"DX12 split mode {mode} disable {128 | options} "
-                result["split"] = next((x for x in telemetry if split_tag in x), None)
             result["last_gpu_block"] = latest
             result["warmup"] = block
             results[mode] = result

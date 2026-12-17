@@ -23,7 +23,7 @@ namespace RenderScene
             std::deque<std::vector<uint8_t>> queue;
             size_t queued = 0;
             uint64_t bytes = sizeof(Archive::Header);
-            uint32_t epoch, limit, frames = 0, lastSerial = 0;
+            uint32_t epoch, limit, frames = 0, lastSerial = 0, lastHorizon = 0;
             bool ending = false;
             std::atomic<bool> done{false};
             std::thread worker;
@@ -82,7 +82,7 @@ namespace RenderScene
             {
                 if (lastSerial == p.FrameSerial) return;
                 lastSerial = p.FrameSerial;
-                auto data = Archive::Encode(p,w,h,frames,updated);
+                auto data = Archive::Encode(p,w,h,frames,updated,lastHorizon);
                 std::lock_guard lock(mutex);
                 // Stop at a valid prefix. Dropping an upload would break later refits.
                 if (queued+data.size() > 64u*1024*1024 || bytes+data.size() > Archive::MaxBytes)
@@ -94,6 +94,7 @@ namespace RenderScene
                 {
                     const auto size = data.size();
                     queue.push_back(std::move(data));
+                    if (updated) lastHorizon = p.FarHorizonSerial;
                     queued += size;
                     bytes += size;
                     ending = ++frames >= limit;

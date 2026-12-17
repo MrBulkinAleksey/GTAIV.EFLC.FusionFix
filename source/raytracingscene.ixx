@@ -1012,7 +1012,7 @@ namespace
 
     uint32_t Signature(const TextureKey& key)
     {
-        if (!key.texture) return static_cast<uint32_t>(key.d3d ^ (key.d3d >> 32));
+        if (!key.texture) return static_cast<uint32_t>(key.d3d ^ (uint64_t(key.d3d) >> 32));
         const auto size = Read<uint32_t>(key.texture + 0x1c);
         const auto format = Read<uint32_t>(key.texture + 0x20);
         uint32_t hash = size * 16777619u ^ format;
@@ -4450,11 +4450,14 @@ namespace
                 b.UvMin[0] = it->uvMin[0]; b.UvMin[1] = it->uvMin[1];
                 b.UvMax[0] = it->uvMax[0]; b.UvMax[1] = it->uvMax[1];
                 uint32_t texSlot = 0u;
-                if (it->d3dTex)
+                if (it->d3dTex && it->texW >= 8 && it->texH >= 8)
                 {
                     const auto& slots = link.textures[uint32_t(Protocol::TextureTier::Standard)].slots;
-                    if (const auto found = slots.find(TextureKey{ 0, it->d3dTex, 0, false }); found != slots.end())
+                    const TextureKey key{ 0, it->d3dTex, 0, false };
+                    if (const auto found = slots.find(key); found != slots.end())
                         texSlot = found->second.index;
+                    else if (!link.failedTextures.contains(key) && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
+                        link.moreToSend = true;
                 }
                 b.TextureSlot = texSlot;
                 b.Flags = it->isDecal ? 2u : 3u;
@@ -5400,7 +5403,7 @@ namespace
             staticCache.valid = true;
 
             // Rebuild far-horizon SLOD skyline mesh (320 m .. 4.5 km) every 2.5 s or after > 60 m travel.
-            if (independentView && !farCandidates.empty())
+            if (independentView && (!farCandidates.empty() || !farHorizonData.indices.empty()))
             {
                 const float fdx = centre[0] - farHorizonData.centre[0];
                 const float fdy = centre[1] - farHorizonData.centre[1];
@@ -6981,9 +6984,25 @@ namespace
                 return true;
             }))
             link.moreToSend = true;
+        // Horizon uploads use scene submissions, including motion-only packets.
+        const auto previousHorizon = shared.FarHorizonSerial;
+        {
+            std::lock_guard lock(farHorizonMutex);
+            if (farHorizonData.serial && shared.FarHorizonSerial != farHorizonData.serial)
+            {
+                const uint32_t vc = static_cast<uint32_t>((std::min)(farHorizonData.vertices.size(), Protocol::MaxFarVertices));
+                const uint32_t ic = static_cast<uint32_t>((std::min)(farHorizonData.indices.size(), Protocol::MaxFarIndices));
+                if (vc) std::memcpy(shared.FarVertices, farHorizonData.vertices.data(), vc * sizeof(Protocol::FarVertex));
+                if (ic) std::memcpy(shared.FarIndices, farHorizonData.indices.data(), ic * sizeof(uint32_t));
+                shared.FarVertexCount = vc;
+                shared.FarIndexCount = ic;
+                shared.FarHorizonSerial = farHorizonData.serial;
+            }
+        }
         const bool sameGeometry = snapshot == link.sent || (snapshot && link.sent && snapshot->geometrySerial &&
             snapshot->geometrySerial == link.sent->geometrySerial);
-        if (!sceneChanged && sameGeometry && !link.moreToSend && !costsChanged && !retryTexture)
+        if (!sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
+            !link.moreToSend && !costsChanged && !retryTexture)
         {
             PublishSigns(shared, snapshot.get());
             link.sent = std::move(snapshot);
@@ -7367,7 +7386,8 @@ namespace
         const uint32_t bbCount = (std::min)(shared.BillboardCount, Protocol::MaxBillboards);
         for (uint32_t bi = 0; bi < bbCount; ++bi)
         {
-            if (shared.Billboards[bi].TextureSlot || !pendingBillboardTex[bi].d3d) continue;
+            // Full packets can recycle old slots. Resolve even cached assignments again.
+            if (!pendingBillboardTex[bi].d3d) continue;
             const auto& pt = pendingBillboardTex[bi];
             if (pt.width < 8 || pt.height < 8) continue;
             const TextureKey bkey{ 0, pt.d3d, 0, false };
@@ -7376,19 +7396,6 @@ namespace
         }
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);
-        {
-            std::lock_guard lock(farHorizonMutex);
-            if (farHorizonData.serial && shared.FarHorizonSerial != farHorizonData.serial)
-            {
-                const uint32_t vc = static_cast<uint32_t>((std::min)(farHorizonData.vertices.size(), Protocol::MaxFarVertices));
-                const uint32_t ic = static_cast<uint32_t>((std::min)(farHorizonData.indices.size(), Protocol::MaxFarIndices));
-                if (vc) std::memcpy(shared.FarVertices, farHorizonData.vertices.data(), vc * sizeof(Protocol::FarVertex));
-                if (ic) std::memcpy(shared.FarIndices, farHorizonData.indices.data(), ic * sizeof(uint32_t));
-                shared.FarVertexCount = vc;
-                shared.FarIndexCount = ic;
-                shared.FarHorizonSerial = farHorizonData.serial;
-            }
-        }
         uint32_t textureCount = 0;
         for (auto& tier : link.textures)
         {
@@ -7448,7 +7455,7 @@ namespace
                     const bool independent = reader.ReadInteger("DEBUG", "RayTracingIndependentCamera", 0) != 0 ||
                         reader.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
                     disabledRaster = (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & Protocol::RasterDisable::UserMask) |
-                        ((uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterExperiments", 242)) <<
+                        ((uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterExperiments", 114)) <<
                             Protocol::RasterExperiment::Shift) & Protocol::RasterExperiment::Mask) |
                         (independent ? Protocol::RasterDisable::ScreenInputs : 0u);
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
@@ -7645,7 +7652,7 @@ namespace
                     }
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish, debugSceneLog);
-                Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius)
+                Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius, bool waterGuide)
                 {
                     currentFrame = frame;
                     // Snapshot once for both the bridge copy list and the scene packet.
@@ -7657,6 +7664,8 @@ namespace
                     }
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
                     const bool independentCam = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
+                    // Independent cameras intersect sea level without a RAGE guide.
+                    if (!independentCam && !waterGuide) currentFrame.Water = 0;
                     if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
                         activeRadius.store(independentCam ? (std::max)(sceneRadius, 600.0f) : sceneRadius);
                     return independentCam;
