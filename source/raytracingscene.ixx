@@ -3609,7 +3609,8 @@ namespace
     // crSkeleton +0x04 -> crSkeletonData (+0x00 = crBoneData stride 0xE0, +0x60 = defaultPos; +0x0C = invBindRot stride 0x40),
     // crSkeleton +0x14 -> m_pWorldMatrices (stride 0x40, world-space bone matrices), +0x10 -> boneCount.
     // p_world = ((p_bind - defaultPos[b]) * invBindRot[b]) * worldMat[b]
-    bool ReadSkinMatrices(uintptr_t entity, const float position[3], std::vector<SkinMatrix>& out, BoneMask* movingParts = nullptr, PedPose* pedPose = nullptr)
+    bool ReadSkinMatrices(uintptr_t entity, const float position[3], std::vector<SkinMatrix>& out, BoneMask* movingParts = nullptr, PedPose* pedPose = nullptr,
+        uintptr_t vehicleModel = 0)
     {
         const bool vehicle = movingParts != nullptr;
         out.clear();
@@ -3651,6 +3652,18 @@ namespace
             pedPose->count = boneCount;
             std::memcpy(pedPose->origin, poseOrigin, sizeof(pedPose->origin));
         }
+        // CE 0xA49B40 checks the translation of the live component matrix
+        // (0x4D0353). The script native exposes only slots 30..33. The
+        // model table also has the front and rear screens at 28 and 29.
+        BoneMask windows, shattered;
+        if (vehicle && vehicleModel && SceneCEBase())
+        {
+            const auto components = Read<uintptr_t>(vehicleModel + 0xCC);
+            int32_t indices[6]{};
+            if (components > 0x10000 && Copy(indices,components+28*sizeof(int32_t),sizeof(indices)))
+                for (auto index : indices)
+                    if (index > 0 && uint32_t(index) < boneCount) windows[index] = true;
+        }
         out.resize(boneCount);
         for (uint32_t b = 0; b < boneCount; ++b)
         {
@@ -3661,6 +3674,20 @@ namespace
             {
                 out.clear();
                 return false;
+            }
+            // Test before removing the chassis origin. Zero in local space
+            // also describes intact rigid parts. Never collapse the root.
+            if (vehicle && b && wm[3][0] == 0.f && wm[3][1] == 0.f && wm[3][2] == 0.f)
+            {
+                if (windows[b]) shattered[b] = true;
+                else
+                {
+                    const auto name = Read<uintptr_t>(boneData + size_t(b)*0xE0);
+                    char bone[24]{};
+                    if (name && Copy(bone,name,sizeof(bone)-1))
+                        for (const char* pane : {"windscreen","windscreen_r","window_lf","window_rf","window_lr","window_rr"})
+                            if (std::strcmp(bone,pane)==0) shattered[b] = true;
+                }
             }
             auto& dst = out[b].m;
             for (int r = 0; r < 3; ++r)
@@ -3709,47 +3736,10 @@ namespace
                             (*movingParts)[b] = true;
                     }
             }
-            // Collapse shattered vehicle window bones to zero-area triangles so broken glass disappears in DXR.
-            // IS_VEH_WINDOW_INTACT (0xBCCED0) maps only 4 indices (0..3 -> slots 30..33) with no bounds check;
-            // passing >= 4 reads .rdata floats as component IDs and crashes in Matrix34::Copy (0x432AF4).
-            if (auto* vehPool = CVehicle::GetCheckedVehiclePool())
-            {
-                const Vehicle handle = vehPool->GetIndex(reinterpret_cast<void*>(entity));
-                if (handle)
-                {
-                    static std::unordered_map<uint64_t, std::array<int16_t, 4>> windowBoneCache;
-                    if (windowBoneCache.size() > 512) windowBoneCache.clear();
-                    const uint64_t skelKey = uint64_t(skelData) ^ (uint64_t(boneCount) << 48);
-                    auto [it, inserted] = windowBoneCache.try_emplace(skelKey);
-                    if (inserted)
-                    {
-                        it->second.fill(-1);
-                        static constexpr const char* kWinNames[4] = {
-                            "window_lf", "window_rf", "window_lr", "window_rr"
-                        };
-                        for (uint32_t b = 0; b < boneCount; ++b)
-                        {
-                            const auto namePtr = Read<uintptr_t>(boneData + size_t(b) * 0xE0);
-                            if (!namePtr) continue;
-                            char bname[24]{};
-                            if (!Copy(bname, namePtr, sizeof(bname) - 1)) continue;
-                            for (int w = 0; w < 4; ++w)
-                                if (std::strcmp(bname, kWinNames[w]) == 0)
-                                    it->second[w] = static_cast<int16_t>(b);
-                        }
-                    }
-                    const auto& winBones = it->second;
-                    for (uint32_t w = 0; w < 4; ++w)
-                    {
-                        const int16_t wb = winBones[w];
-                        if (wb >= 0 && uint32_t(wb) < boneCount && !Natives::IsVehWindowIntact(handle, w))
-                        {
-                            std::memset(&out[wb].m, 0, sizeof(out[wb].m));
-                            (*movingParts)[wb] = true;
-                        }
-                    }
-                }
-            }
+            // A degenerate pane contributes neither transmission nor reflection.
+            for (uint32_t b = 1; b < boneCount; ++b)
+                if (shattered[b]) out[b] = {};
+            *movingParts |= shattered;
         }
         return true;
     }
@@ -5659,7 +5649,7 @@ namespace
             std::shared_ptr<const std::vector<SkinMatrix>> carBones;
             if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 &&
                 std::ranges::any_of(resolveModelMeshes(candidate), [](const auto& m) { return !m->skin.empty(); }) &&
-                ReadSkinMatrices(candidate.entity, xyz, skinMats, &movingParts))
+                ReadSkinMatrices(candidate.entity, xyz, skinMats, &movingParts, nullptr, models[candidate.model].info))
             {
                 ++movingCars;
                 if (movingParts.any())
