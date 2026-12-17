@@ -173,7 +173,9 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (lane < 8u) membership[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint mask = 0u;
-    if (i < vertices) mask = bindMesh.Load(i*64u+48u) >> 24u;
+    bool packed = (poseFlags & 16u) != 0u;
+    uint tail = packed ? i*16u : i*64u+48u;
+    if (i < vertices) mask = bindMesh.Load(tail) >> 24u;
     uint word = lane >> 5u;
     uint bit = 1u << (lane & 31u);
     bool pane = (mask & 14u) != 0u && !(mask & 4u) && (indices & 65535u) != 0u;
@@ -193,14 +195,22 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (world) InterlockedOr(membership[6u+word],bit);
     GroupMemoryBarrierWithGroupSync();
     if (!(pane || emitter || caster || world)) return;
-    uint4 starts = palette.Load4((i >> 6u)*16u);
+    uint4 starts = bindMesh.Load4((poseFlags & ~31u)+(i >> 6u)*16u);
+    // The metadata copy precedes this dispatch. Read the same row-major
+    // transform that the hit shader sees, once for all output lists.
+    uint4 row0 = palette.Load4(i*168u+112u);
+    uint4 row1 = palette.Load4(i*168u+128u);
+    uint4 row2 = palette.Load4(i*168u+144u);
+    uint4 header = bindMesh.Load4(tail);
     starts.yz += uint2(indices & 65535u, (indices & 65535u)+(indices >> 16u));
     [unroll] for (uint k=0u; k<4u; ++k)
     {
         if (!(membership[2u*k+word] & bit)) continue;
         uint slot = starts[k] + countbits(membership[2u*k+word] & (bit-1u));
         if (word != 0u) slot += countbits(membership[2u*k]);
-        [unroll] for (uint j=0; j<64u; j+=16u)
-            posed.Store4(slot*64u+j,bindMesh.Load4(i*64u+j));
+        posed.Store4(slot*64u,row0);
+        posed.Store4(slot*64u+16u,row1);
+        posed.Store4(slot*64u+32u,row2);
+        posed.Store4(slot*64u+48u,header);
     }
 }

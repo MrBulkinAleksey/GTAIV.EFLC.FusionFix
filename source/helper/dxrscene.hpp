@@ -54,6 +54,7 @@ namespace DxrScene
         float current[3][4]; // deferred hit material frame
         uint32_t historyOwner, poseDeltaOffset; // independent of material payloads
     };
+    static_assert(offsetof(InstanceMeta,current) == 112);
     static_assert(sizeof(InstanceMeta) == 168 && offsetof(InstanceMeta, historyOwner) == 160 && offsetof(InstanceMeta, surface) == 96);
 
 #if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT) && D3D12_SDK_VERSION >= 619
@@ -683,6 +684,7 @@ namespace DxrScene
 
         static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) == 64);
         static constexpr UINT64 IndexOffset = Protocol::MaxInstances * 64;
+        static_assert(IndexOffset < (1ull<<32) && IndexOffset % 32 == 0);
         static_assert((Protocol::MaxInstances + 2 * SubsetCapacity) * 4 <= InstanceBytes - IndexOffset);
         ComPtr<ID3D12Resource> compactInstances, shadowTop;
         ComPtr<ID3D12PipelineState> gatherPipeline;
@@ -790,10 +792,10 @@ namespace DxrScene
             Transition(compactInstances.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list->SetComputeRootSignature(skinRoot.Get());
             list->SetComputeRootShaderResourceView(0,instances->GetGPUVirtualAddress());
-            list->SetComputeRootShaderResourceView(1,instances->GetGPUVirtualAddress()+IndexOffset);
+            list->SetComputeRootShaderResourceView(1,metaBuffer->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(2,compactInstances->GetGPUVirtualAddress());
             const UINT args[]{count,subsetCounts[0] | (subsetCounts[1]<<16u),
-                shadowCount | (worldCount << 16u),lists};
+                shadowCount | (worldCount << 16u),UINT(IndexOffset) | lists | (worldCount ? 16u : 0u)};
             list->SetComputeRoot32BitConstants(3,4,args,0);
             list->SetPipelineState(gatherPipeline.Get());
             list->Dispatch((count+63)/64,1,1);
@@ -1069,19 +1071,37 @@ namespace DxrScene
             std::vector<ComPtr<ID3D12Resource>> staging;
             uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{}, subsetRevision{};
             UINT index{};
+            bool tailsOnly{};
         } spare[2];
         UINT packetIndex = 0, nextPacket = 0;
         uint64_t packetDone = 0, revision = 0, currentRevision = 0, fullRevision = 0;
         static constexpr uint32_t DescsPerBlock = 64;
         std::array<uint64_t, (Protocol::MaxInstances + DescsPerBlock - 1) / DescsPerBlock> blockRevision{};
 
+        decltype(blockRevision) tailRevision{};
+        bool tailsOnly = false;
+
         // Each rotating upload buffer can be several scene builds behind.
         // Merge adjacent changed blocks without reading write-combined memory.
         void UploadDescriptors(D3D12_RAYTRACING_INSTANCE_DESC* dst, uint32_t count,
             uint32_t dynamicCount, bool motion, bool blocks)
         {
+            const bool packed = gpuLists && worldCount;
+            if (packed != tailsOnly) currentRevision = 0;
+            tailsOnly = packed;
+            const auto& revisions = packed ? tailRevision : blockRevision;
             auto copy = [&](uint32_t first, uint32_t end)
             {
+                // Compact TLAS builds source transforms from resident GPU
+                // metadata. Only the ID, mask, flags and BLAS address travel.
+                if (packed)
+                {
+                    auto* bytes = reinterpret_cast<uint8_t*>(dst);
+                    for (uint32_t i = first; i < end; ++i)
+                        std::memcpy(bytes+i*16,reinterpret_cast<const uint8_t*>(&previousDescs[i])+48,16);
+                    instanceBytes += uint64_t(end-first)*16;
+                    return;
+                }
                 const size_t bytes = (end - first) * sizeof(*dst);
                 std::memcpy(dst + first, previousDescs.data() + first, bytes);
                 instanceBytes += bytes;
@@ -1093,13 +1113,13 @@ namespace DxrScene
                 const uint32_t limit = (count + DescsPerBlock - 1) / DescsPerBlock;
                 for (uint32_t i = 0; i < limit;)
                 {
-                    if (blockRevision[i] <= currentRevision)
+                    if (revisions[i] <= currentRevision)
                     {
                         ++i;
                         continue;
                     }
                     const auto first = i++;
-                    while (i < limit && blockRevision[i] > currentRevision) ++i;
+                    while (i < limit && revisions[i] > currentRevision) ++i;
                     copy(first * DescsPerBlock, (std::min)(count, i * DescsPerBlock));
                 }
             }
@@ -1157,6 +1177,7 @@ namespace DxrScene
                 swap(staging, p.staging);
                 swap(packetDone, p.done);
                 swap(currentRevision, p.revision);
+                swap(tailsOnly, p.tailsOnly);
                 swap(uploadedSubsetRevision, p.subsetRevision);
             }
             else if (spare[0].allocator || spare[1].allocator)
@@ -2645,6 +2666,8 @@ namespace DxrScene
             packetIndex = nextPacket = 0;
             packetDone = revision = currentRevision = fullRevision = 0;
             blockRevision.fill(0);
+            tailRevision.fill(0);
+            tailsOnly = false;
             subsetRevision = uploadedSubsetRevision = 0;
             previousDescs.clear();
             previousMeshes.clear();
@@ -3195,6 +3218,9 @@ namespace DxrScene
                 {
                     ++changed;
                     blockRevision[placed / DescsPerBlock] = revision;
+                    if (std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+48,
+                        reinterpret_cast<const uint8_t*>(&desc)+48,16))
+                        tailRevision[placed / DescsPerBlock] = revision;
                     const auto oldMask = previousDescs[placed].InstanceMask;
                     if (oldMask != desc.InstanceMask)
                     {
@@ -3403,7 +3429,11 @@ namespace DxrScene
             if (comparable)
                 for (uint32_t i = count; i < placedInstances; ++i)
                     subsetBlocks[i/64].Adjust(previousDescs[i].InstanceMask,-1);
-            if (!comparable || count != placedInstances) blockRevision.fill(revision);
+            if (!comparable || count != placedInstances)
+            {
+                blockRevision.fill(revision);
+                tailRevision.fill(revision);
+            }
             // A full packet can change textures or metadata alone. An identical
             // descriptor list and unchanged BLAS leave every TLAS valid.
             const auto nextMode = (disabled & (Protocol::PerfDisable::Subsets |
@@ -3432,8 +3462,6 @@ namespace DxrScene
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
                 auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
-                UploadDescriptors(descs, count, shared->DynamicCount, reuseStatic,
-                    !(disabled & Protocol::PerfDisable::DescriptorBlocks));
                 // GPU lists store block offsets. A matching packet can use them
                 // with fresh transforms. CPU lists contain full descriptors.
                 if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision)
@@ -3445,6 +3473,8 @@ namespace DxrScene
                     instanceBytes += gpuLists ? 16ull*((count+63)/64) :
                         uint64_t(subsetCounts[0]+subsetCounts[1])*sizeof(*descs);
                 }
+                UploadDescriptors(descs,count,shared->DynamicCount,reuseStatic,
+                    !(disabled & Protocol::PerfDisable::DescriptorBlocks));
                 instances->Unmap(0, nullptr);
             }
             uint64_t dirtyBytes = 0;
