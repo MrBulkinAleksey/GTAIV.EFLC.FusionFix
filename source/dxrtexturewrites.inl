@@ -5,7 +5,7 @@ namespace TextureWrites
     struct State
     {
         unsigned references = 0;
-        uint32_t writableLevels = 0;
+        uint32_t writableLevels = 0, revision = 0;
         bool dirty = false;
     };
     std::mutex mutex;
@@ -36,12 +36,20 @@ namespace TextureWrites
         nextDrain = 0;
     }
 
+    uint32_t Revision(uintptr_t id)
+    {
+        std::lock_guard lock(mutex);
+        auto it = watched.find(id);
+        return it == watched.end() ? 0u : it->second.revision;
+    }
+
     void Written(IDirect3DBaseTexture9* texture)
     {
         if (!texture || !reflectionsEnabled.load(std::memory_order_relaxed)) return;
         std::lock_guard lock(mutex);
         auto it = watched.find(reinterpret_cast<uintptr_t>(texture));
         if (it == watched.end()) return;
+        ++it->second.revision;
         it->second.dirty = true;
         pending.store(true,std::memory_order_release);
     }
@@ -104,7 +112,7 @@ namespace TextureWrites
         PatchVTable(table,19,originalLock,&Lock);
     }
 
-    // Coalesce writes from the same frame and rate-limit synchronous readbacks.
+    // Coalesce writes from the same frame and rate-limit readback requests.
     // A final write stays pending even if the source stops animating.
     bool Drain(uint64_t now,std::unordered_set<uintptr_t>& changes)
     {

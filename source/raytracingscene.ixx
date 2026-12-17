@@ -470,6 +470,7 @@ namespace
     std::unordered_map<uintptr_t,PosePriority> lastPosePriority, nextPosePriority;
 
 #include "dxrtexturewrites.inl"
+    namespace TargetReads { void Reset(); }
 
     struct TextureKey
     {
@@ -608,6 +609,7 @@ namespace
             fullGeneration = 1;
             refresh.clear();
             refreshEffects = false;
+            TargetReads::Reset();
             TextureWrites::Reset();
             for (auto& tier : textures) tier = {};
             failedTextures.clear();
@@ -896,8 +898,10 @@ namespace
         return true;
     }
 
+#include "dxrtargetreads.inl"
+
     bool TryDecodeD3DTexture(IDirect3DTexture9* d3dTex, uint32_t width, uint32_t height, uint32_t format,
-        uint32_t outW, uint32_t outH, uint8_t* dstRgba, bool lens)
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba, bool lens, uint64_t now, bool& deferred)
     {
         if (!d3dTex)
             return false;
@@ -914,6 +918,15 @@ namespace
                     (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8) &&
                     desc.Width == width && desc.Height == height && width <= 512 && height <= 512)
                 {
+                    const auto status = TargetReads::Read(d3dTex,desc,outW,outH,dstRgba,lens,now);
+                    if (status == TargetReads::Result::Ready) return true;
+                    if (status == TargetReads::Result::Pending)
+                    {
+                        deferred = true;
+                        return false;
+                    }
+                    // Older device implementations can reject lockable targets.
+                    ++TargetReads::fallback;
                     IDirect3DDevice9* dev = nullptr;
                     IDirect3DSurface9* srcSurf = nullptr;
                     IDirect3DSurface9* sysSurf = nullptr;
@@ -1243,15 +1256,12 @@ namespace
             if (!refreshOnly) link.moreToSend = true;
             return previousSlot;
         }
-        budget.largeDecoded |= large;
-        remaining -= (std::min)(remaining,decodeCost);
-
         auto* dst = link.shared->TextureData + bytes;
         auto* rgba = dst + sizeof(Protocol::TextureRecord);
-        bool decoded = false;
+        bool decoded = false, deferred = false;
         // A device write can leave the original CPU backing unchanged.
         if (updating && recycle->second.dirty && key.d3d)
-            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens);
+            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens, now, deferred);
         else if (key.pixels)
         {
             const bool dxt1 = format == FmtDxt1;
@@ -1260,7 +1270,24 @@ namespace
             decoded = DecodeRawPixels(reinterpret_cast<const uint8_t*>(key.pixels), pitch, width, height, format, outW, outH, rgba, key.lens);
         }
         if (!decoded && key.d3d && !(updating && recycle->second.dirty))
-            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens);
+            decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, outW, outH, rgba, key.lens, now, deferred);
+        if (deferred)
+        {
+            if (!updating)
+            {
+                // Initial admission still needs a texture slot and bindings.
+                scheduleRetry(now+16);
+            }
+            else if (!refreshOnly)
+            {
+                recycle->second.dirty = true;
+                link.refresh.push_back({key,level});
+            }
+            // Refresh-only work stays in the queue until its copy is ready.
+            return previousSlot;
+        }
+        budget.largeDecoded |= large;
+        remaining -= (std::min)(remaining,decodeCost);
         if (!decoded)
         {
             // Back off permanent failures. An existing image can become readable
@@ -7332,6 +7359,10 @@ namespace
             link.lookupHits = link.lookupRequests = 0;
             if (debugSceneLog && link.textureDeltas)
                 FusionLog::Write("RayTracing","Transfers","texture deltas %llu, %llu KiB\n",link.textureDeltas,link.deltaBytes/1024);
+            if (debugSceneLog && (TargetReads::submitted || TargetReads::consumed || TargetReads::fallback))
+                FusionLog::Write("RayTracing","Transfers","target copies submitted %u, consumed %u, synchronous fallback %u\n",
+                    TargetReads::submitted,TargetReads::consumed,TargetReads::fallback);
+            TargetReads::submitted = TargetReads::consumed = TargetReads::fallback = 0;
             link.textureDeltas = link.deltaBytes = 0;
             link.fastPackets = link.fullPackets = link.remapAttempts = link.remapSuccesses = 0;
             link.nextCacheSweep = now + cacheSweepInterval;
@@ -7800,7 +7831,7 @@ namespace
     {
         SceneInit()
         {
-            FusionFix::onBeforeReset() += []() { atlasSampler.Reset(); rasterBound = 0; };
+            FusionFix::onBeforeReset() += []() { TargetReads::Reset(); atlasSampler.Reset(); rasterBound = 0; };
             FusionFix::onGameInitEvent() += []()
             {
                 CIniReader ini("");

@@ -84,6 +84,7 @@ export namespace RenderSkip
     // The water's pixels seen by the latest query answered (a frame or few old), -1 while none is known
     int64_t WaterPixelsSeen();
     bool ShouldCaptureWater();
+    bool CopyReadback(IDirect3DDevice9*, IDirect3DSurface9*, IDirect3DSurface9*);
     // Render thread: called before each device draw that is not dropped (carmirrors.ixx's frame capture); set once at init
     void (*pDrawObserver)(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT primitives) = nullptr;
     bool (*pWatchTextureWrites)() = nullptr;
@@ -1337,6 +1338,15 @@ namespace RenderSkip
             return RealSetScissorRect(device, &moved);
         }
         return RealSetScissorRect(device, rect);
+    }
+
+    bool CopyReadback(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DSurface9* staging)
+    {
+        // Staging is owned by the observer, so this copy must not be dropped
+        // or reported as a host texture write.
+        if (RealStretchRect && device == RageDirect3DDevice9::GetRuntimeDevice())
+            return SUCCEEDED(RealStretchRect(device,source,nullptr,staging,nullptr,D3DTEXF_NONE));
+        return drop != Drop::Everything && SUCCEEDED(device->StretchRect(source,nullptr,staging,nullptr,D3DTEXF_NONE));
     }
 
     void SurfaceWritten(IDirect3DSurface9* target)
