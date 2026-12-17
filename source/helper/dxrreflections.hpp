@@ -1717,7 +1717,10 @@ namespace DxrReflections
                         if (!overlapped && probePass) dispatchProbes(cmd);
                         rasterStamp(7);
                         if (cb.giMode & 8388608u)
+                        {
                             nrd.TransitionExternal(cmd, nrd.inPenumbra, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            nrd.TransitionExternal(cmd, nrd.inDiffRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        }
                         cmd->SetPipelineState(raster.shade.Get());
                         cmd->Dispatch(gx,gy,1);
                         rasterStamp(8);
@@ -1812,10 +1815,11 @@ namespace DxrReflections
                                 UavBarrier(cmd,nrd.inMv.resource.Get());
                                 nrd.TransitionExternal(cmd, nrd.inNormalRoughness, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                                 nrd.TransitionExternal(cmd, nrd.inViewZ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                                nrd.TransitionExternal(cmd, nrd.inDiffRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                UavBarrier(cmd,nrd.inDiffRadHit.resource.Get());
                                 nrd.TransitionExternal(cmd, nrd.inSpecRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                                 cmd->SetPipelineState(raster.prepareNrd.Get());
                                 cmd->Dispatch(gx,gy,1);
+                                UavBarrier(cmd,nativeOutput);
                                 const bool denoised = nrd.Denoise(cmd, cb.worldToClip, cb.clipToRelativeWorld, cb.eyePosition,
                                     cb.sunDirection, cb.jitter, cb.previousJitter, width, height, cb.frame, slot,
                                     !(cb.giMode & 4u), cb.maxRayDistance);

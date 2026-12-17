@@ -2493,6 +2493,10 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 float tanSun = lerp(0.0095, 0.036, saturate(gridOrigin.z));
                 float pen = gDeferredSunHitDist >= 65504.0 ? 65504.0 : min(gDeferredSunHitDist * tanSun * 0.5, 32768.0);
                 nrdInPenumbra[p] = pen;
+                // Keep the full direct result available to secondary rays
+                // until PrepareNrd has finished reading the bounce histories.
+                float3 local = all(isfinite(gSampledLocal)) ? min(gSampledLocal,65504.0) : 0.0;
+                nrdInDiff[p] = float4(local,0.0);
             }
         }
     }
@@ -3830,6 +3834,16 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
         }
         if (missing && sumWD > 1e-4) { diffRad = sumD / sumWD; lengths.x = sumLengths.x / sumWD; }
         if (fillSpec && sumWS > 1e-4) { specRad = sumS / sumWS; lengths.y = sumLengths.y / sumWS; }
+    }
+    // Every receiver sampled local lighting, even when its diffuse bounce
+    // was skipped. Transfer it only after reconstructing the missing lobe.
+    // The raw resolve follows the same split if NRD validation fails.
+    float4 direct = litComposite[p];
+    float3 local = min(direct.rgb, nrdInDiff[p].rgb);
+    if (any(local > 0.0))
+    {
+        litComposite[p] = float4(direct.rgb-local,direct.a);
+        diffRad += demod ? local / baseSafe : local;
     }
     diffRad = all(isfinite(diffRad)) ? clamp(diffRad, 0.0, 65504.0) : 0.0;
     specRad = all(isfinite(specRad)) ? clamp(specRad, 0.0, 65504.0) : 0.0;

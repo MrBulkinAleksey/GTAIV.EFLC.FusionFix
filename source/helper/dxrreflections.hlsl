@@ -3422,6 +3422,9 @@ static uint gSelectedLamp = 0u;
 // Thread-local deferred sun shadow handoff for NRD SIGMA.
 static float gDeferredSunHitDist = 65504.0;
 static float3 gDeferredSunLight = 0.0;
+// The randomly sampled local lights share the diffuse denoiser. Keep
+// deterministic lights, emission and sharp highlights in the direct pass.
+static float3 gSampledLocal = 0.0;
 
 bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
     bool checkEnd, float3 endOrigin, out bool coversSpan, out float distanceHit);
@@ -3839,6 +3842,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 
 #ifndef DXR_COMPACT_TRACE
+    float3 fixedDiffuse = diffuse;
+    float3 fixedHighlight = highlight;
     // Use the same shadow radius across ranks to avoid visibility changes
     // under subpixel jitter. Secondary rays test the dominant source.
     // Ranks are sorted. Share one shadow and pane traversal across them.
@@ -3965,14 +3970,22 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
 #endif
 
+    // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
+    float specScale = 0.15 / (1.0 + RadiancePeak(highlight) * 0.18);
+#ifndef DXR_COMPACT_TRACE
+    if (primary && (giMode & 8388608u))
+    {
+        float3 scattered = (diffuse - fixedDiffuse) * (1.0 - f0) * (1.0 - hit.metallic);
+        float broad = smoothstep(0.25, 0.55, hitRoughness);
+        gSampledLocal = max(0.0, scattered + (highlight - fixedHighlight) * (specScale * broad));
+    }
+#endif
     if (areaCount && (flags & FlagEmissive))
     {
         uint areaSeed = primary ? 0x85ebca6bu : Hash(asuint(worldPos.x) ^ asuint(worldPos.y) ^ frame);
         diffuse += albedo * EditedLight(worldPos + normal*0.04, normal, areaSeed);
     }
-    // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
-    highlight *= 0.15;
-    highlight /= (1.0 + RadiancePeak(highlight) * 1.2);
+    highlight *= specScale;
     const float3 ibl = SurfaceSkySpecular(normal,viewDir,hitRoughness,f0);
     // Hybrid camera mode traces glossy reflections directly, so keep analytic
     // environment weight on diffuse ambient only without double-counting sky IBL.
