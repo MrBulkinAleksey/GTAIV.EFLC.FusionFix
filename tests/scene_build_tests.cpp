@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "helper/dxrbuildplan.hpp"
+#include "helper/dxremittercluster.hpp"
 #include "renderer/acceleration.hpp"
 
 namespace
@@ -147,4 +148,24 @@ TEST(scene_pose_schedule_catches_missed_phases_and_rear_motion)
     CHECK(cadence.Due(frame,transform,0,UINT32_MAX));
     frame.Flags = RenderScene::ReflectionFlags::ResetCache;
     CHECK(cadence.Due(frame,transform,0,0));
+}
+
+TEST(emitter_cluster_preserves_area_and_rejects_near_or_nonplanar_faces)
+{
+    struct Face
+    {
+        float p[3], u[3], v[3];
+        float Area() const { return 0.5f; }
+    };
+    Face faces[] = {{{0,0,0},{1,0,0},{1,1,0}},{{0,0,0},{1,1,0},{0,1,0}}};
+    struct { float p[3], u[3], v[3], gain, area, radius; } guide{};
+    guide.gain = 1.f;
+    CHECK(DxrScene::EmitterCluster(faces,2,1.f,guide) == 1);
+    CHECK(DxrScene::EmitterCluster(faces,2,144.f,guide) == 2);
+    CHECK(guide.area == 1.f && guide.radius < 0.f && guide.v[1] == 1.f);
+    faces[1].v[2] = 0.2f;
+    CHECK(DxrScene::EmitterCluster(faces,2,144.f,guide) == 1);
+    faces[1].v[2] = 0.f;
+    faces[1].p[0] = 8.f;
+    CHECK(DxrScene::EmitterCluster(faces,2,144.f,guide) == 1);
 }

@@ -2096,7 +2096,7 @@ namespace DxrScene
             // Bound sampling metadata independently of the BLAS size. The full
             // mesh remains visible to all rays, including the cosine estimator.
             std::vector<EmitterTriangle> guides;
-            float guideAreas[8]{};
+            float guideAreas[16]{};
             // Four direct-mapped opaque face candidates per rigid mesh.
             // Keep the original three positions, without normal or UV quantisation.
             float blockers[4][9]{}, areas[4]{};

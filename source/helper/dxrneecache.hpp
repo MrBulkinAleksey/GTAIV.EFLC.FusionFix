@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 #include "dxrscene.hpp"
+#include "dxremittercluster.hpp"
 
 namespace DxrReflections
 {
@@ -109,9 +110,16 @@ namespace DxrReflections
                         r2[2] += (src.v[a]-h)*(src.v[a]-h);
                     }
                     dst.radius = std::sqrt((std::max)({ r2[0], r2[1], r2[2] }));
+                    const float cx = center[0]-grid[0]-192, cy = center[1]-grid[1]-192, cz = center[2]-z;
+                    const size_t group = DxrScene::EmitterCluster(&src,b.triangleCount-j,cx*cx+cy*cy+cz*cz,dst);
+                    if (group > 1)
+                    {
+                        j += group-1;
+                        for (int a=0; a<3; ++a) center[a] = dst.p[a]+0.5f*(dst.u[a]+dst.v[a]);
+                    }
                     ++count;
                     // Include receivers at the cell corners. The shader checks true 3D range.
-                    const float reach = 16 + dst.radius + 5.657f;
+                    const float reach = 16 + std::abs(dst.radius) + 5.657f;
                     auto edge = [&](int a, float side) {
                         return int(std::floor((center[a] + side * reach - grid[a] - 64) / 8));
                     };

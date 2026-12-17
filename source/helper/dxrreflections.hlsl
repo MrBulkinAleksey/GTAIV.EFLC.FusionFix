@@ -3135,8 +3135,10 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
         float3 s = origin - tri.p;
         float3 q = cross(s, tri.u);
         float3 uvt = float3(dot(s,h), dot(dir,q), dot(tri.v,q)) / det;
-        if (all(uvt.xy >= -1e-6) && uvt.x + uvt.y <= 1.000001 && uvt.z > 0.0)
-            pdf += probabilities[i] * 2.0 * uvt.z * uvt.z / abs(det);
+        bool rect = tri.radius < 0.0;
+        float bound = rect ? max(uvt.x,uvt.y) : uvt.x+uvt.y;
+        if (all(uvt.xy >= -1e-6) && bound <= 1.000001 && uvt.z > 0.0)
+            pdf += probabilities[i] * (rect ? 1.0 : 2.0) * uvt.z * uvt.z / abs(det);
     }
     return pdf;
 }
@@ -3155,12 +3157,13 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     {
         if (!ids[i]) continue;
         NeeTriangle tri = neeTriangles[max(1u, ids[i]) - 1u];
-        float3 d = tri.p - origin + (tri.u + tri.v) / 3.0;
+        bool rect = tri.radius < 0.0;
+        float3 d = tri.p - origin + (tri.u + tri.v) * (rect ? 0.5 : 1.0/3.0);
         float d2 = dot(d,d);
-        float reach = 16.0 + tri.radius;
+        float reach = 16.0 + abs(tri.radius);
         if (d2 < 0.0001 || d2 > reach * reach) continue;
-        float projected = 0.5 * abs(dot(cross(tri.u,tri.v), d)) * rsqrt(d2);
-        float facing = saturate((dot(n,d) + tri.radius) * rsqrt(d2));
+        float projected = (rect ? 1.0 : 0.5) * abs(dot(cross(tri.u,tri.v), d)) * rsqrt(d2);
+        float facing = saturate((dot(n,d) + abs(tri.radius)) * rsqrt(d2));
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
@@ -3189,9 +3192,10 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
         pick -= weights[j];
     }
     NeeTriangle target = neeTriangles[max(1u, ids[selected]) - 1u];
-    float radial = sqrt(Random(state));
-    float edge = Random(state);
-    float3 delta = target.p - origin + radial * lerp(target.u, target.v, edge);
+    float x = Random(state);
+    float y = Random(state);
+    float3 delta = target.p - origin + (target.radius < 0.0 ?
+        x*target.u+y*target.v : sqrt(x)*lerp(target.u,target.v,y));
     bool companion = any(diffuseDir != 0.0);
     // The guided estimator still has a companion on misses. Only the
     // reciprocal weight for the diffuse contribution can be skipped.
@@ -4703,10 +4707,11 @@ float3 FogSign(float3 p)
     {
         if (!ids[j]) continue;
         NeeTriangle tri = neeTriangles[max(1u,ids[j])-1u];
-        float3 d = tri.p - p + (tri.u + tri.v) / 3.0;
+        bool rect = tri.radius < 0.0;
+        float3 d = tri.p - p + (tri.u + tri.v) * (rect ? 0.5 : 1.0/3.0);
         float d2 = dot(d,d);
         if (d2 < 0.04 || d2 > 256.0) continue;
-        float projected = 0.5 * abs(dot(cross(tri.u,tri.v),d)) * rsqrt(d2);
+        float projected = (rect ? 1.0 : 0.5) * abs(dot(cross(tri.u,tri.v),d)) * rsqrt(d2);
         float angle = projected / (d2 + tri.area);
         if (angle * tri.gain > best)
         {
