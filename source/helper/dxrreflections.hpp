@@ -1538,7 +1538,7 @@ namespace DxrReflections
                 const UINT splitMask = cameraRays && sceneView ? raster.split.mask &
                     (1u |
                     ((cb.giMode & RasterCompact) ? 24u : 0u) |
-                    ((cb.giMode & RasterWavefront) ? 2u : 0u) |
+                    ((cb.giMode & RasterWavefront) && policy.depth != 1u ? 2u : 0u) |
                     ((hybridInfo.features & HybridInfo::Film) ? 4u : 0u)) : 0u;
                 std::memcpy(frameBytes,&cb,sizeof(cb));
                 // Only the GPU copy uses the spare static lamp field. Preserve
@@ -2171,9 +2171,10 @@ namespace DxrReflections
                                 {
                                     dispatchQueue(0,variant.wave.Get(),raster.waveGlossy.Get());
                                     rasterStamp(12);
-                                    dispatchQueue(1,raster.waveSecond.Get());
+                                    // Preserve the timestamp slots even for disabled queues.
+                                    if (policy.depth != 1u) dispatchQueue(1,raster.waveSecond.Get());
                                     rasterStamp(13);
-                                    dispatchQueue(2,raster.waveThird.Get());
+                                    if (!policy.depth || policy.depth == 3u) dispatchQueue(2,raster.waveThird.Get());
                                 }
                                 else dispatchQueue(0,variant.first.Get(),raster.glossyBounce.Get());
                             }

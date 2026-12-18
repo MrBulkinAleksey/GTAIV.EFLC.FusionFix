@@ -9,6 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 
+if __package__:
+    from .dxr_audit import cache_report, write
+else:
+    from dxr_audit import cache_report, write
+
 
 @dataclass(frozen=True)
 class Sampling:
@@ -183,6 +188,7 @@ def main():
         budget = [] if args.budget is None else [args.budget]
         return run(command, name, args.mode, args.frame, 0, profile, args.resubmit, selection, *budget)
 
+    paths = []
     writer = None
     with (output / "summary.csv").open("x", encoding="utf-8", newline="") as stream:
         for variant in args.variants:
@@ -197,6 +203,14 @@ def main():
         for mask in masks:
             path = capture("benchmark", f"census-{mask.tag}.csv", mask, 1)
             writer.writerow(measure(path, mask, args.frame, 1, args.mode, args.budget))
+            if args.mode == 22:
+                for group in cache_report(read_samples(path)):
+                    if "pt_trace_one" in group:
+                        keys = ("sampling", "sampling_domains", "path_depth", "rr_second", "rr_third", "camera_level",
+                                "camera_budget_ms", "frames", "split_mask", "bounce_p50_ms", "bounce_p95_ms")
+                        paths.append({"file": path.name, **{k: v for k, v in group.items()
+                                                           if k.startswith("pt_") or k in keys}})
+    write(output / "paths.csv", paths)
 
     if args.stability:
         with (output / "stability.csv").open("x", encoding="utf-8", newline="") as stream:

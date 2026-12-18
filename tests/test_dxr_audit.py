@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.dxr_audit import cache_report
+from tools.dxr_audit import PT_ENDS, cache_report
 from tools.pt_compare import Sampling, parse_sampling, stability_report
 
 
@@ -38,6 +38,37 @@ class EndpointReport(unittest.TestCase):
         self.assertEqual(enabled["bounce_p50_ms"], 11.5)
         self.assertEqual(enabled["bounce_p95_ms"], 12)
         self.assertEqual(disabled["frames"], 1)
+
+
+class PathReport(unittest.TestCase):
+    def test_wavefront_costs_and_exit_conservation(self):
+        row = dict.fromkeys(PT_ENDS, 0)
+        row.update(mode="22", film_slots="0", gi_mode=str(1 << 24), pt_trace_one=10, pt_trace_two=6,
+                   pt_trace_three=2, pt_clipped=1, pt_end_miss=3, pt_end_depth=2, pt_end_angle=1,
+                   pt_diffuse_eligible=4, pt_diffuse_skipped=1, pt_third_eligible=5, pt_third_skipped=3,
+                   diffuse_or_unified_ms=0.01, glossy_ms=0.02, second_ms=0.012, third_ms=0.01)
+        other = dict(row, pt_trace_one=20, pt_end_miss=13, pt_diffuse_eligible=6, pt_diffuse_skipped=1)
+        report, = cache_report([row, other, dict(row, census=0)])
+        self.assertEqual(report["pt_exit_delta"], 0)
+        self.assertEqual(report["pt_reach_two_pct"], 40)
+        self.assertEqual(report["pt_reach_three_pct"], 13.33)
+        self.assertEqual(report["pt_mean_segments"], 1.5333)
+        self.assertEqual(report["pt_diffuse_survival_pct"], 80)
+        self.assertEqual(report["pt_third_survival_pct"], 40)
+        self.assertEqual(report["pt_clipped_pct"], 4.3478)
+        self.assertEqual(report["pt_trace_one_ns"], 2000)
+        self.assertEqual(report["pt_trace_two_ns"], 2000)
+        self.assertEqual(report["pt_trace_three_ns"], 5000)
+
+    def test_inline_missing_and_empty_data(self):
+        row = dict(mode=22, film_slots=0, gi=0, pt_trace_one=8, pt_trace_two=0, pt_trace_three=0,
+                   diffuse_or_unified_ms=1, glossy_ms=0, pt_third_eligible=0, pt_third_skipped=0)
+        report, = cache_report([row])
+        self.assertEqual(report["pt_mean_segments"], 1)
+        for key in ("pt_trace_one_ns", "pt_exit_delta", "pt_third_survival_pct"):
+            self.assertNotIn(key, report)
+        partial, = cache_report([row, dict(row, pt_trace_one="")])
+        self.assertNotIn("pt_mean_segments", partial)
 
 
 class SamplingComparison(unittest.TestCase):

@@ -82,7 +82,11 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, bool previousGl
     bool glossy;
     float raySpread;
     if (!SampleRasterRay(h,h.worldNormal,index,k,previousGlossy,seed,throughput,ray,glossy,raySpread,confidence)) return;
-    if (!all(isfinite(throughput)) || any(throughput>65504.0)) return;
+    if (!all(isfinite(throughput)) || any(throughput>65504.0))
+    {
+        SamplingEvent(PtEndPacking);
+        return;
+    }
     PathState state;
     state.origin = ray.Origin;
     uint2 oct = uint2(round(saturate(PackOctNormal(ray.Direction)*0.5+0.5)*65535.0));

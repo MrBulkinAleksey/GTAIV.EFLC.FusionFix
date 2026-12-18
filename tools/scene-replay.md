@@ -111,6 +111,12 @@ python tools/pt_compare.py $helper street.ffscene roulette --budget 0 --base 95:
 
 Check `path_depth`, `rr_second` and `rr_third` in each sample. Zero means no override. Fixed depth changes the last vertex to full endpoint lighting, so removing one segment also changes the preceding vertex.
 
+Read `paths.csv` alongside `summary.csv`. The path report uses only census frames and separates camera levels. First, second and third trace counts measure actual shaded rays including misses. Reach percentages use first traces as the denominator. Survival percentages use only eligible roulette draws, and remain blank without any draws. A surviving third draw can still fail BSDF sampling.
+
+Each traced path should have one exit. `pt_exit_delta` subtracts all `pt_end_*` counts and both roulette rejections from the first trace count. A nonzero value needs investigation. The existing `zero_*` counters precede the first trace. Weight bins use incoming peak RGB throughput below 0.05 or above 1.0 across all segments. `pt_clipped` counts new contributions above their confidence-dependent radiance limit before the final path clamp and water resolve.
+
+`pt_trace_*_ns` divides summed wavefront pass time by the matching number of traces, including launch, shading, rejection and queue overhead. Inline runs lack separate intervals. Use regular-frame times in `summary.csv` for performance decisions.
+
 ### Compare camera budgets
 
 For an independent camera, append a GPU target in milliseconds after the sampling mask on `--scene-benchmark`. Omitting the argument retains the recorded target. Zero disables the controller. Use the same recording and frame to compare [camera load levels](dxr-scene.md#independent-camera-gpu-targets).

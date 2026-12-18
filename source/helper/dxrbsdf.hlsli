@@ -156,6 +156,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         if (min(vm,min(nv,nl)) <= 0.0)
         {
             if (!k) SamplingEvent(ZeroHemisphere);
+            else SamplingEvent(PtEndAngle);
             return false;
         }
         float visibility = 0.5 / max(1e-6,nl*sqrt(a2+(1.0-a2)*nv*nv)+nv*sqrt(a2+(1.0-a2)*nl*nl));
@@ -189,12 +190,14 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0)
     {
         if (!k) SamplingEvent(ZeroThroughput);
+        else SamplingEvent(PtEndWeight);
         return false;
     }
     float3 face = RayFace(h);
     if (dot(face,ray.Direction) <= 0.0)
     {
         if (!k) SamplingEvent(ZeroFace);
+        else SamplingEvent(PtEndFace);
         return false;
     }
     // Roulette after sampling the second lobe, before tracing or queueing it.

@@ -2002,7 +2002,30 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     sum += throughput*(attenuation*light+emitted*sourceAir+surfaceLight*air.a+air.rgb);
     // Limit only the new contribution. A rare later event must not
     // attenuate a valid mirror image or earlier direct illumination.
-    sum = priorSum + LimitRadiance(max(0.0,sum-priorSum),BounceLimit()*lerp(0.22,1.0,saturate(confidence)));
+    float3 contribution = max(0.0,sum-priorSum);
+    float limit = BounceLimit()*lerp(0.22,1.0,saturate(confidence));
+    // Count actual traces after BSDF rejection and queue compaction. Mirror
+    // the exit order below so an opaque emitter over water counts only once.
+    [branch] if (parity == 22u && (hybridInfo.x & HybridCensus))
+    {
+        if (!k) SamplingEvent(PtTraceOne);
+        else if (k == 1u) SamplingEvent(PtTraceTwo);
+        else SamplingEvent(PtTraceThree);
+        float weight = RadiancePeak(throughput);
+        if (weight < 0.05) SamplingEvent(PtWeakWeight);
+        else if (weight > 1.0) SamplingEvent(PtHighWeight);
+        if (RadiancePeak(contribution) > limit) SamplingEvent(PtClipped);
+        if (emission.a == 0.0) SamplingEvent(PtEndCover);
+        else if (!found)
+        {
+            if (water) SamplingEvent(PtEndWater);
+            else SamplingEvent(PtEndMiss);
+        }
+        else if (h.ticker) SamplingEvent(PtEndTicker);
+        else if (terminated) SamplingEvent(PtEndCache);
+        else if (k+1u == steps) SamplingEvent(PtEndDepth);
+    }
+    sum = priorSum + LimitRadiance(contribution,limit);
     if (CameraOutput() == CameraSegmentOne+k) WriteCameraOutput(p,sum-priorSum);
     throughput *= through*emission.a*air.a;
     if (emission.a == 0.0) return false;
@@ -2016,6 +2039,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     // Russian Roulette termination on 2+ bounce paths in multi-bounce PT (mode 22).
     if (!(hybridInfo.y & ReferenceFrame) && k >= 1u && k + 1u < steps)
     {
+        SamplingEvent(PtThirdEligible);
         float survive = ThirdSurvival(RadiancePeak(throughput),hybridInfo.w);
         float draw = Random(seed);
         [branch] if (SequenceEnabled(DomainRoulette))
@@ -2023,7 +2047,11 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
             draw = CameraPair(p.y*renderSize.x+p.x,6u,DomainRoulette).y;
             SamplingEvent(SequenceLong);
         }
-        if (draw >= survive) return false;
+        if (draw >= survive)
+        {
+            SamplingEvent(PtThirdSkipped);
+            return false;
+        }
         throughput /= survive;
     }
     return k+1u < steps;
@@ -3176,7 +3204,11 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
         receiverNormal = UnpackOctNormal(CurrentMoments(p).zw);
     bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,confidence,false,p,
         0.0,receiverNormal,seed,throughput,sum,hit,reach,job);
-    if (!all(isfinite(sum))) return;
+    if (!all(isfinite(sum)))
+    {
+        if (more) SamplingEvent(PtEndSignal);
+        return;
+    }
     signal.rgb = LimitRadiance(max(0.0,sum),BounceLimit());
     if (specular) StoreSpecSignal(p,signal);
     else StoreSignal(p,signal);

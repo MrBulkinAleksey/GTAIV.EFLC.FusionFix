@@ -195,6 +195,51 @@ def endpoint_work(batch, result):
             result[name + "_p95_ms"] = round(values[math.ceil(0.95 * len(values))-1], 6)
 
 
+PT_TRACES = ("pt_trace_one", "pt_trace_two", "pt_trace_three")
+PT_ENDS = tuple("pt_end_" + reason for reason in
+                ("cover", "miss", "water", "ticker", "cache", "depth", "angle", "weight", "face", "packing", "signal"))
+PT_WEIGHTS = ("pt_weak_weight", "pt_high_weight", "pt_clipped")
+PT_ROULETTE = ("pt_diffuse_eligible", "pt_diffuse_skipped", "pt_third_eligible", "pt_third_skipped")
+
+
+def path_work(batch, result):
+    """Compare actual continuation rays with roulette decisions on census frames."""
+    if str(result.get("mode")) != "22":
+        return
+    for metric in PT_TRACES + PT_ENDS + PT_WEIGHTS + PT_ROULETTE:
+        if all(r.get(metric) not in ("", None) for r in batch):
+            result[metric] = sum(int(r[metric]) for r in batch)
+    for stage in ("diffuse", "third"):
+        eligible = result.get(f"pt_{stage}_eligible")
+        skipped = result.get(f"pt_{stage}_skipped")
+        if eligible and skipped is not None:
+            result[f"pt_{stage}_survival_pct"] = round(100 * (eligible - skipped) / eligible, 2)
+    if not all(k in result for k in PT_TRACES):
+        return
+    first, second, third = (result[k] for k in PT_TRACES)
+    total = first + second + third
+    if first:
+        result["pt_mean_segments"] = round(total / first, 4)
+        result["pt_reach_two_pct"] = round(100 * second / first, 2)
+        result["pt_reach_three_pct"] = round(100 * third / first, 2)
+        for key in PT_WEIGHTS:
+            if key in result:
+                result[key + "_pct"] = round(100 * result[key] / total, 4)
+    exits = PT_ENDS + ("pt_diffuse_skipped", "pt_third_skipped")
+    if all(k in result for k in exits):
+        result["pt_exit_delta"] = first - sum(result[k] for k in exits)
+
+    # Inline transport includes every segment in one pass. Only wavefront
+    # timestamps isolate the cost of each queue, including its launch cost.
+    if not all(int(r.get("gi_mode", r.get("gi", 0)) or 0) & (1 << 24) for r in batch):
+        return
+    for key, fields in zip(PT_TRACES, (("diffuse_or_unified_ms", "glossy_ms"), ("second_ms",), ("third_ms",))):
+        if result[key] and all(r.get(k) not in ("", None) for r in batch for k in fields):
+            ms = math.fsum(float(r[k]) for r in batch for k in fields)
+            if ms > 0:
+                result[key + "_ns"] = round(ms * 1e6 / result[key], 3)
+
+
 def cache_report(rows):
     """Keep write contention separate from acceptance on the following frame."""
     columns = ("mode", "width", "height", "path_depth", "rr_second", "rr_third", "capacity_width", "capacity_height", "disable", "perf",
@@ -235,6 +280,7 @@ def cache_report(rows):
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)
+        path_work(batch, result)
         endpoint_work(batch, result)
         shadow_work(batch, result)
         if result.get("hiz_candidates") and "hiz_oversize" in result:

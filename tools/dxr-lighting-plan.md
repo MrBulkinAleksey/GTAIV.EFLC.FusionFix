@@ -118,6 +118,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **5b controls** in `archive.hpp`, `dxrflags.hlsli`, `dxrbsdf.hlsli` and `dxrgbuffer.hlsli` support [fixed PT depth and independent roulette floors](scene-replay.md#compare-pt-path-lengths-and-roulette). The helper chooses depth before terminal lighting and queue encoding. Surviving paths keep inverse-probability compensation. Policy changes reset camera history and budget windows. Compare 95:7:3 with 95:7:1 and 95:7:2, then vary one threshold at a time. Defaults and recorded frames are unchanged.
 
+**5b census** counts continuation draws and shaded rays in `dxrbsdf.hlsli`, `dxrgbuffer.hlsli` and `dxrpathqueue.hlsli`. Fixed-depth replay omits unreachable wavefront dispatches and queries. Compare `paths.csv` trace counts, survival rates, weight bins, clipping and inclusive wavefront nanoseconds per trace. Require zero exit imbalance. Keep the instrumented times separate from ordinary frame times.
+
 **8b** changes the inline and split first glossy ray masks in `dxrgbuffer.hlsli` when camera-only detail is present. Select the original mesh at a cone spread of at least 0.015 beyond the pixel cone. Displaced pages stay shared by both masks. Later diffuse rays already use the parent when available. Keep primary, sharp film, shadow and reference passes unchanged. Compare 95 against 2147483743 with detail enabled in both split and inline dispatches. If both detail counters are zero the recording did not exercise the change.
 
 ## Validation log
@@ -147,6 +149,7 @@ A checked item means the code is present. Record CI and visual or performance re
 | 4b stability | Added lag, ring wrap, edge and reset tests | Pending | Compare static output and inspect recordings in motion |
 | 4b comparisons | CSV, domain separation and temporal validation tests added | Pending | Compare separate Hybrid and PT runs at the same camera level |
 | 5b controls | Added parsing, default probability, compensation and report isolation cases | Pending | Sweep depth and thresholds at fixed budget |
+| 5b census | Added weighted pass costs, exit balance, partial and inline report tests | Pending | Check queue counts, exits and clipping against the reference |
 | 8b | Static review and unsigned mask and cone tests added | Pending | Compare silhouettes, reflections, leaks and traversal time with detail pages active |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
