@@ -622,6 +622,7 @@ struct HitInfo
     bool textured;
     uint diffuseSlot;
     uint meshKey;
+    uint detailCode;
     uint faceOct; // oriented geometric normal, independent of texture and smoothing
     uint triangleKey;
     uint family;
@@ -1685,7 +1686,7 @@ float3 PoseDelta(uint word)
 
 float3 PreviousPose(float3 position, uint tableOffset, uint primitiveId, float2 bary)
 {
-    if (!tableOffset) return position;
+    if (!tableOffset || (tableOffset & 0x80000000u)) return position;
     uint3 words = tableOffset - surfaceUvs.Load3(tableOffset*4u+primitiveId*12u);
     return position + PoseDelta(words.x)*(1.0-bary.x-bary.y) +
         PoseDelta(words.y)*bary.x + PoseDelta(words.z)*bary.y;
@@ -1699,6 +1700,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint4 stamp = instanceMeta.Load4(address + 80u);
     const uint4 surface = instanceMeta.Load4(address + 96u);
     uint2 temporal = instanceMeta.Load2(address+160u);
+    info.detailCode = (temporal.y & 0x80000000u) ? temporal.y & 15u : 0u;
     info.historyOwner = temporal.x;
     info.dynamic = info.dynamic || temporal.x != 0u;
     info.dry = (surface.x & 1u) != 0u;

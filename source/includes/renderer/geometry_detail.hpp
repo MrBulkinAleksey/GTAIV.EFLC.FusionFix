@@ -51,10 +51,11 @@ namespace RenderScene::Detail
     {
         Geometry mesh{};
         std::vector<uint32_t> words;
+        float deviation=0; // Peak distance from a source triangle plane, in object space.
         bool Valid() const
         {
             constexpr auto attributes=GeometryFlags::HasNormals|GeometryFlags::HasUvs|GeometryFlags::Tangents|GeometryFlags::HasColors;
-            if (mesh.Reserved || (mesh.Flags&~attributes) || !(mesh.Flags&GeometryFlags::HasNormals) ||
+            if (!(deviation>=0.f && deviation<1.e6f) || mesh.Reserved || (mesh.Flags&~attributes) || !(mesh.Flags&GeometryFlags::HasNormals) ||
                 !mesh.Vertices || !mesh.Indices || mesh.Indices%3 || words.size()>PageBytes/4 ||
                 GeometryPayload(mesh)!=words.size()*4ull) return false;
             for (size_t j=0;j<size_t(mesh.Vertices)*3;++j)
@@ -64,7 +65,12 @@ namespace RenderScene::Detail
             return true;
         }
     };
-    struct Region { V centre; float radius=0, error=0; };
+    struct Region
+    {
+        V centre;
+        float radius=0, error=0;
+        bool bands=false;
+    };
     enum class Auxiliary : uint32_t { Color, SecondUV, UV10Rgb4 };
     inline uint32_t InterpolateAux(Auxiliary layout,V w,uint32_t a,uint32_t b,uint32_t c)
     {
@@ -101,6 +107,14 @@ namespace RenderScene::Detail
         Vertex v[3];
         V control[3][2]{},middle{};
         struct Band { V shift{},normal{}; float width=0; } band[3];
+        float bend[3]{};
+        bool Changes(unsigned level,bool relief) const
+        {
+            if (!level) return false;
+            for (unsigned k=0;k<3;++k)
+                if (band[k].width>0 || (level==2 && bend[k]>0)) return true;
+            return level==2 && relief;
+        }
         V Evaluate(V w) const
         {
             const float a=w.x,b=w.y,c=w.z;
@@ -236,7 +250,19 @@ namespace RenderScene::Detail
                 box.centre=box.centre*(1.f/float(group.faces.size()*3));
                 for (auto f:group.faces) for (auto i:faces[f].index)
                     box.radius=(std::max)(box.radius,Length(vertices[i].p-box.centre));
-                box.error=(std::min)(radius,box.radius*0.04f);
+                for (auto f:group.faces)
+                {
+                    if (faces[f].altitude<0.001f) continue;
+                    const Patch patch=MakePatch(faces[f]);
+                    for (unsigned k=0;k<3;++k)
+                    {
+                        box.bands|=patch.band[k].width>0;
+                        box.error=(std::max)({box.error,patch.band[k].width,patch.bend[k]});
+                    }
+                    if (textured && src.profile)
+                        box.error=(std::max)(box.error,(std::min)(0.006f,faces[f].altitude*0.01f));
+                }
+                box.error=(std::min)(box.error,box.radius*0.04f);
             }
             return true;
         }
@@ -269,8 +295,9 @@ namespace RenderScene::Detail
                     const auto& other=faces[neighbour];
                     float cosine=Dot(face.normal,other.normal);
                     const float limit=(std::min)(face.altitude,other.altitude);
-                    if (cosine>0.72f)
+                    if (cosine>0.72f && limit>=0.001f)
                     {
+                        const V start=handles[0],end=handles[1];
                         // Canonical endpoint normals give the same cubic curve
                         // even across a texture seam with duplicated vertices.
                         for (unsigned j=0;j<2;++j)
@@ -301,6 +328,10 @@ namespace RenderScene::Detail
                             handles[0]=a.p+(b.p-a.p)*(1.f/3.f)+delta;
                             handles[1]=b.p+(a.p-b.p)*(1.f/3.f)+delta;
                         }
+                        // Suppress sub-0.1 mm changes and keep both orientations straight.
+                        float bend=(std::max)(Length(handles[0]-start),Length(handles[1]-end));
+                        if (bend>=0.0001f) p.bend[k]=bend;
+                        else { handles[0]=start; handles[1]=end; }
                     }
                     else if (cosine>-0.48f && limit>0.004f &&
                         Dot(p.v[(k+2)%3].p-a.p,other.normal)<-1.e-5f)
@@ -323,17 +354,22 @@ namespace RenderScene::Detail
         // coplanar normal bands. Level two rounds the silhouette
         // and samples signed relief only in the interior of a patch.
         template<class Height>
-        Page Bake(unsigned group,unsigned level,Height height) const
+        Page Bake(unsigned group,unsigned level,Height height,bool relief=true) const
         {
             if (group>=groups.size() || level>2) return {};
             std::vector<Vertex> points;
             std::vector<uint32_t> indices;
             bool valid=true;
+            relief=relief && textured && level==2;
+            float peak=0;
             for (auto f:groups[group].faces)
             {
                 const auto& face=faces[f];
                 const auto p=MakePatch(face);
+                const size_t first=points.size();
                 auto add=[&](Vertex v) {
+                    if (level==2 && points.size()>=first+3)
+                        peak=(std::max)(peak,std::abs(Dot(v.p-p.v[0].p,face.normal)));
                     points.push_back(v);
                     return uint32_t(points.size()-1);
                 };
@@ -344,7 +380,7 @@ namespace RenderScene::Detail
                 };
                 uint32_t corners[3];
                 for (unsigned i=0;i<3;++i) corners[i]=add(p.v[i]);
-                if (!level || face.altitude<0.001f)
+                if (face.altitude<0.001f || !p.Changes(level,relief))
                 {
                     tri(corners[0],corners[1],corners[2]);
                     continue;
@@ -356,7 +392,7 @@ namespace RenderScene::Detail
                         p.v[0].uv*w.x+p.v[1].uv*w.y+p.v[2].uv*w.z};
                     if (colored)
                         v.color=InterpolateAux(auxiliary,w,p.v[0].color,p.v[1].color,p.v[2].color);
-                    if (textured && level==2 && (std::min)({w.x,w.y,w.z})>0.05f)
+                    if (relief && (std::min)({w.x,w.y,w.z})>0.05f)
                     {
                         float limit=(std::min)(0.006f,face.altitude*0.01f);
                         v.p=v.p+face.normal*std::clamp(height(v.uv),-limit,limit);
@@ -370,11 +406,10 @@ namespace RenderScene::Detail
                     const unsigned j=(k+1)%3;
                     const auto& band=p.band[k];
                     const bool rounded=band.width>0;
-                    const int neighbour=face.neighbour[k];
-                    const bool locked=neighbour<0 || faces[neighbour].group!=face.group;
                     unsigned last=corners[k],innerLast=last;
                     // Independent page boundaries remain single original edges.
-                    const unsigned segments=locked?1u:(rounded?4u:level*2u);
+                    const unsigned segments=rounded ? 2u*level :
+                        (level==2 && p.bend[k]>0 ? (p.bend[k]>0.005f?4u:2u) : 1u);
                     for (unsigned step=1;step<=segments;++step)
                     {
                         const bool end=step==segments;
@@ -398,7 +433,7 @@ namespace RenderScene::Detail
                         }
                         if (inner!=next) tri(last,next,inner);
                         if (last!=innerLast) tri(last,inner,innerLast);
-                        if (level==2 && !rounded && face.altitude>0.04f)
+                        if (relief && !rounded && face.altitude>0.04f)
                         {
                             const float s=(float(step)-0.5f)/float(segments);
                             const unsigned core=add(at((axis[k]*(1-s)+axis[j]*s)*0.6f+centre*0.4f));
@@ -414,6 +449,7 @@ namespace RenderScene::Detail
             }
             if (!valid) return {};
             Page out;
+            out.deviation=peak;
             out.mesh={0,uint32_t(points.size()),uint32_t(indices.size()),GeometryFlags::HasNormals |
                 (colored?GeometryFlags::HasColors:0u) | (textured?GeometryFlags::HasUvs:0u) | (tangents?GeometryFlags::Tangents:0u),0};
             auto& dst=out.words;

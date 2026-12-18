@@ -561,6 +561,10 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
             }
         }
         PackRasterMaterial(hit,water,moving,s);
+        // Debug only. Carry four bits in the two least significant bits of
+        // each 16-bit oct component. Leave depth, panes and history keys intact.
+        if (qualityFlags & 0x80000000u)
+            s.geometry.y = (s.geometry.y & 0xfffcfffcu) | (hit.detailCode & 3u) | ((hit.detailCode >> 2u) << 16u);
         float4 old = mul(relativeWorldToPreviousClip,float4(ray.Direction*hit.t+hit.motion.xyz,1));
         uint identity = moving ? (hit.vehicleOwner ? hit.vehicleOwner : hit.historyOwner) : face;
         s.material.zw = uint2(identity,f32tof16(old.w));
@@ -3491,6 +3495,13 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             float3 scatter = float3(0.018, 0.075, 0.105) * (0.25 + 0.75 * saturate(sunDirection.z));
             colour = colour * absorb + scatter * (1.0 - absorb);
         }
+    }
+    if ((qualityFlags & 0x80000000u) && solid && !water)
+    {
+        uint code = (s.geometry.y & 3u) | ((s.geometry.y >> 14u) & 12u);
+        float3 tint = code == 0u ? float3(0.35,0.35,0.35) : code == 1u ? float3(0.0,0.9,1.0) :
+            float3(1.0,lerp(0.9,0.04,saturate((float(code)-2.0)/13.0)),0.02);
+        colour = tint*(0.4+0.6*abs(dot(ray.Direction,hit.worldNormal)));
     }
     if ((giMode & 1048576u) && !(giMode & 524288u))
     {

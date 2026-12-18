@@ -38,6 +38,27 @@ namespace RenderScene::Detail
         for (auto& m:inst.Transform) s=(std::max)(s,Dot({m[0],m[1],m[2]},{m[0],m[1],m[2]}));
         return std::sqrt(s);
     }
+    inline uint64_t PageBudget(uint64_t world,uint64_t base)
+    {
+        const uint64_t ceiling=world*7/10;
+        return base>=ceiling ? 0 : (std::min)({world/10,uint64_t(64)<<20,ceiling-base});
+    }
+
+    // A cover is all or nothing. Repeated placements need additional
+    // instance slots, but their shared BLAS are charged only once.
+    struct CoverBudget
+    {
+        uint64_t remaining;
+        size_t room;
+        bool Reserve(uint64_t bytes,size_t instances)
+        {
+            if (bytes>remaining || instances>room) return false;
+            remaining-=bytes;
+            room-=instances;
+            return true;
+        }
+    };
+
     struct View
     {
         V eye{},ahead{},velocity{};
@@ -93,7 +114,7 @@ namespace RenderScene::Detail
         // Exclude the transient mesh ID and any texture addresses.
         uint64_t layout=(uint64_t(src.mesh.Vertices)<<32)|src.mesh.Indices;
         uint64_t style=(uint64_t(src.mesh.Flags)<<32)|std::bit_cast<uint32_t>(src.bevel);
-        return HashWords(Mix(layout)^Mix(style)^Mix(src.profile+0x30000u+(uint32_t(src.auxiliary)<<8)),src.words);
+        return HashWords(Mix(layout)^Mix(style)^Mix(src.profile+0x40000u+(uint32_t(src.auxiliary)<<8)),src.words);
     }
     inline uint64_t PageKey(uint64_t asset,unsigned part,unsigned level)
     {
@@ -110,7 +131,12 @@ namespace RenderScene::Detail
     class Disk
     {
         std::filesystem::path root;
-        struct Header { uint64_t key=0,checksum=0; Geometry mesh{}; };
+        struct Header { uint64_t key=0,checksum=0; Geometry mesh{}; float deviation=0; };
+        static uint64_t Checksum(uint64_t key,const Page& page)
+        {
+            return HashWords(key^std::bit_cast<uint32_t>(page.deviation)^page.mesh.Flags^
+                (uint64_t(page.mesh.Vertices)<<32)^page.mesh.Indices,page.words);
+        }
         struct Sector { uint64_t cell=0; uint64_t keys[64]{},assets[16]{}; };
         struct SourceHeader
         {
@@ -158,17 +184,17 @@ namespace RenderScene::Detail
                 h.mesh.Id || h.mesh.Vertices>PageBytes/12 || h.mesh.Indices>PageBytes/4 || h.mesh.Reserved) return {};
             auto n=GeometryPayload(h.mesh);
             if (!n || n>PageBytes) return {};
-            Page p{h.mesh,{}};
+            Page p{h.mesh,{},h.deviation};
             p.words.resize(size_t(n/4));
             if (!in.read(reinterpret_cast<char*>(p.words.data()),std::streamsize(n)) ||
-                !p.Valid() || HashWords(key^h.mesh.Flags^(uint64_t(h.mesh.Vertices)<<32)^h.mesh.Indices,p.words)!=h.checksum)
+                !p.Valid() || Checksum(key,p)!=h.checksum)
                 return {};
             return p;
         }
         void Write(uint64_t key,const Page& page)
         {
             if (root.empty() || !page.Valid()) return;
-            Header h{key,HashWords(key^page.mesh.Flags^(uint64_t(page.mesh.Vertices)<<32)^page.mesh.Indices,page.words),page.mesh};
+            Header h{key,Checksum(key,page),page.mesh,page.deviation};
             h.mesh.Id=0;
             std::ofstream out(Path(key,false),std::ios::binary);
             out.write(reinterpret_cast<const char*>(&h),sizeof(h));
@@ -302,6 +328,8 @@ namespace RenderScene::Detail
                     if (predict && (queue.empty() || served>=32)) { job.cell=forecast; predict=false; served=0; }
                     else { job=std::move(queue.front()); queue.pop_front(); ++served; }
                 }
+                // A cancelled request has no remaining consumer.
+                if (job.ticket && job.ticket.use_count()==1) continue;
                 try
                 {
                     if (!job.asset) { disk.Predict(job.cell,prepare); continue; }
@@ -312,8 +340,12 @@ namespace RenderScene::Detail
                         asset.key=ContentKey(asset.src);
                         if (auto* graph=topology())
                         {
-                            for (auto& group:graph->groups) asset.bounds.push_back(group.region);
-                            if (job.cell) disk.Remember(job.cell,asset.key,asset.src);
+                            if (std::any_of(graph->groups.begin(),graph->groups.end(),
+                                [](const auto& group){ return group.region.error>0; }))
+                            {
+                                for (auto& group:graph->groups) asset.bounds.push_back(group.region);
+                                if (job.cell) disk.Remember(job.cell,asset.key,asset.src);
+                            }
                         }
                     }
                     else
@@ -324,7 +356,7 @@ namespace RenderScene::Detail
                         if (page.mesh.Vertices) ++diskHits;
                         else if (auto* graph=topology())
                         {
-                            page=graph->Bake(job.part,job.level,[&](V uv){return height(asset.src.profile,uv);});
+                            page=graph->Bake(job.part,job.level,[&](V uv){return height(asset.src.profile,uv);},asset.src.profile!=0);
                             if (page.mesh.Vertices) { disk.Write(key,page); ++generated; }
                         }
                         if (page.mesh.Vertices && job.cell) disk.Record(job.cell,key);

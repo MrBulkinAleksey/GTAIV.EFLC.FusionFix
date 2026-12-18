@@ -7917,6 +7917,10 @@ namespace
         FillFrameData(shared.Frame,snapshot.get());
         shared.WaterMap = snapshot ? snapshot->water : RenderScene::WaterGrid{};
         shared.NearWaterMap = snapshot ? snapshot->nearWater : RenderScene::WaterGrid{};
+        static auto detailDebug = FusionFixSettings.GetRef("PREF_RT_GEOM_DBG");
+        shared.Frame.Fx.Paint.DisabledQuality &= ~Protocol::GeometryDebug;
+        if (detail && detailDebug && detailDebug->get())
+            shared.Frame.Fx.Paint.DisabledQuality |= Protocol::GeometryDebug;
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;

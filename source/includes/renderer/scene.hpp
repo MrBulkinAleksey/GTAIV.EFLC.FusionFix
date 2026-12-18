@@ -731,6 +731,8 @@ namespace RenderScene
         constexpr uint32_t TextureLookups = 1073741824u;
     }
 
+    // High bit of the per-frame quality word selects a camera diagnostic.
+    constexpr uint32_t GeometryDebug = 1u << 31;
     struct PaintLighting
     {
         float Ambient[3], SpecularScale;

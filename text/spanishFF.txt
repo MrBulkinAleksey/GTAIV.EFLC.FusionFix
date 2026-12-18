@@ -397,6 +397,9 @@ Cáusticas RT del agua
 [RTProbes]
 Sondas de luz DDGI
 
+[RTGeomDebug]
+Niveles de detalle de geometría RT
+
 [RTGeometry]
 RT Geometry Detail
 

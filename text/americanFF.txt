@@ -397,6 +397,9 @@ RT Water Caustics
 [RTProbes]
 DDGI probes
 
+[RTGeomDebug]
+RT Geometry LOD
+
 [RTGeometry]
 RT Geometry Detail
 

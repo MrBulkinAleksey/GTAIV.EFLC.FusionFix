@@ -397,6 +397,9 @@ Caustiche RT dell’acqua
 [RTProbes]
 Sonde DDGI
 
+[RTGeomDebug]
+Livelli di dettaglio geometria RT
+
 [RTGeometry]
 RT Geometry Detail
 

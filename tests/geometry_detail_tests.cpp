@@ -38,6 +38,9 @@ TEST(detail_welds_uv_seams_and_keeps_coplanar_preview)
     CHECK(low.Valid() && preview.Valid() && nearPage.Valid());
     CHECK(low.mesh.Indices==6 && preview.mesh.Indices>low.mesh.Indices);
     CHECK(nearPage.mesh.Indices>preview.mesh.Indices);
+    CHECK(t.groups[0].region.bands);
+    CHECK(low.deviation==0.f && preview.deviation==0.f);
+    CHECK(std::abs(nearPage.deviation-0.005f*0.42f/std::sqrt(2.f))<0.00001f);
     for (unsigned i=0;i<preview.mesh.Vertices;++i)
     {
         auto v=Position(preview,i);
@@ -54,6 +57,51 @@ TEST(detail_welds_uv_seams_and_keeps_coplanar_preview)
         }
     }
     CHECK(shared==2);
+}
+
+TEST(detail_avoids_tessellating_unchanged_faces_and_measures_relief)
+{
+    auto src=Corner();
+    // Unfold the second triangle into the first one's plane.
+    src.words[16]=std::bit_cast<uint32_t>(-1.f);
+    src.words[17]=0;
+    D::Topology t;
+    CHECK(t.Build(src));
+    if (t.groups.empty()) return;
+    CHECK(!t.groups[0].region.bands && t.groups[0].region.error==0.f);
+    auto low=t.Bake(0,0,Flat);
+    auto preview=t.Bake(0,1,Flat);
+    auto nearPage=t.Bake(0,2,Flat,false);
+    CHECK(low.Valid() && preview.words==low.words && nearPage.words==low.words);
+    src.profile=1;
+    CHECK(t.Build(src));
+    if (t.groups.empty()) return;
+    CHECK(t.groups[0].region.error>0);
+    auto bumped=t.Bake(0,2,[](D::V){return -0.003f;});
+    CHECK(bumped.Valid() && bumped.mesh.Indices>low.mesh.Indices);
+    CHECK(std::abs(bumped.deviation-0.003f)<0.00001f);
+}
+
+TEST(detail_page_budget_leaves_room_for_base_meshes)
+{
+    constexpr uint64_t mib=1ull<<20;
+    CHECK(D::PageBudget(1024*mib,0)==64*mib);
+    CHECK(D::PageBudget(400*mib,0)==40*mib);
+    CHECK(D::PageBudget(400*mib,270*mib)==10*mib);
+    CHECK(D::PageBudget(400*mib,280*mib)==0);
+    CHECK(D::PageBudget(400*mib,320*mib)==0);
+}
+
+TEST(detail_reserves_complete_covers_and_shares_blas)
+{
+    D::CoverBudget admission{300,6};
+    CHECK(admission.Reserve(200,2));
+    CHECK(!admission.Reserve(101,2));
+    CHECK(!admission.Reserve(100,5));
+    CHECK(admission.remaining==100 && admission.room==4);
+    CHECK(admission.Reserve(0,2));
+    CHECK(admission.Reserve(100,2));
+    CHECK(!admission.Reserve(0,1));
 }
 
 TEST(detail_does_not_bridge_unmatched_or_nonmanifold_edges)
@@ -185,10 +233,13 @@ TEST(detail_disk_cache_rejects_corruption_and_slot_collisions)
     {
         D::Topology t;
         CHECK(t.Build(Corner()));
-        auto page=t.Bake(0,1,Flat);
+        auto page=t.Bake(0,2,Flat);
         D::Disk disk(root);
         disk.Write(12,page);
-        CHECK(disk.Read(12).Valid());
+        auto cached=disk.Read(12);
+        CHECK(cached.Valid() && cached.deviation==page.deviation && cached.deviation>0);
+        cached.deviation=(std::numeric_limits<float>::quiet_NaN)();
+        CHECK(!cached.Valid());
         CHECK(!disk.Read(4108).Valid());
         fs::resize_file(root/"12.page",10);
         CHECK(!disk.Read(12).Valid());

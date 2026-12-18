@@ -60,7 +60,13 @@ struct DetailBatch
 struct PageSlot
 {
     uint64_t id[3]{};
+    uint32_t cost[3]{};
     unsigned last=0;
+    uint64_t Estimate(unsigned level) const
+    {
+        // Learn exact adapter-specific BLAS sizes from the prebuild query.
+        return cost[level] ? cost[level] : Protocol::BlasAlignment+(level==2?32768u:8192u);
+    }
     uint32_t touched=0;
     std::shared_ptr<Protocol::Detail::Ticket> pending;
     unsigned requested=0,failed=0;
@@ -69,7 +75,10 @@ struct DetailAsset
 {
     std::shared_ptr<Protocol::Detail::Asset> asset;
     std::vector<PageSlot> slots;
-    uint32_t seen=0;
+    uint32_t seen=0,selected=0;
+    std::vector<unsigned> target;
+    uint32_t feedbackTick=0;
+    unsigned priority=0;
 };
 struct DetailState
 {
@@ -85,7 +94,10 @@ struct DetailState
     std::vector<std::pair<unsigned,uint64_t>> layout,previousLayout;
     uint32_t dynamic=0;
     uint64_t clock=0,nextId=0,bytes=0,sourceBytes=0;
-    unsigned active=0,waiting=0,tickets=0;
+    unsigned active=0,waiting=0,tickets=0,deferred=0;
+    unsigned levels[3]{},original=0,triangles=0,shifted=0;
+    float peak=0;
+    uint64_t reclaim=0;
     bool hidden=false;
     bool disabled=false;
     ~DetailState() { batch.Drain(); }
@@ -190,24 +202,42 @@ bool TrimDetail()
     if (detail.pages.empty() && detail.assets.empty()) return false;
     bool removed=false;
     auto completed=detail.batch.fence?detail.batch.fence->GetCompletedValue():0;
-    for (auto it=detail.pages.begin();it!=detail.pages.end();)
+    // Only retire stale variants. The previous packet identified all
+    // admitted targets and the bytes still needed for their missing pages.
+    std::vector<std::pair<uint32_t,uint64_t>> stale;
+    for (const auto& [id,page]:detail.pages)
     {
+        const auto age=buildTick-page.requestedAt;
+        if (page.availableAfter<=completed && (pressure || age>=90u || (detail.reclaim && age>1u)))
+            stale.emplace_back(age,id);
+    }
+    std::sort(stale.rbegin(),stale.rend());
+    for (auto [age,id]:stale)
+    {
+        if (!pressure && age<90u && !detail.reclaim) break;
+        auto it=detail.pages.find(id);
         auto& page=it->second;
-        if (page.availableAfter>completed || (!pressure && buildTick-page.requestedAt<90u)) { ++it; continue; }
+        detail.reclaim-=(std::min)(detail.reclaim,page.bytes);
         RetireResource(std::move(page.result));
         FreeWords(page.triangleOffset,page.Words());
         detail.bytes-=page.bytes;
         residentBytes-=page.bytes;
-        it=detail.pages.erase(it);
+        detail.pages.erase(it);
         removed=true;
     }
     for (auto it=detail.assets.begin();it!=detail.assets.end();)
     {
         const auto& asset=it->second;
-        if (buildTick-asset.seen<120u)
+        // An unchanged mesh only needs a negative result on its parent.
+        // Release source storage so flat scenery cannot fill the asset cache.
+        if (asset.asset->ready.load(std::memory_order_acquire) && asset.asset->bounds.empty())
+        {
+            if (auto base=bottoms.find(it->first);base!=bottoms.end()) base->second.flatDetail=true;
+        }
+        else if (buildTick-asset.seen<120u)
         {
             for (auto& slot:it->second.slots)
-                if (slot.pending && buildTick-slot.touched>30u)
+                if (slot.pending && buildTick-slot.touched>1u)
                 {
                     slot.pending.reset();
                     --detail.tickets;
@@ -231,7 +261,7 @@ void ResetDetail()
     detail.roles.clear();
     detail.layout.clear();
     detail.previousLayout.clear();
-    detail.sourceBytes=detail.bytes=0;
+    detail.sourceBytes=detail.bytes=detail.reclaim=0;
     detail.view={};
     detail.feedback={};
     detail.clock=0;
@@ -250,7 +280,11 @@ void PrepareDetail(std::vector<Bottom*>& added)
     detail.previousLayout.swap(detail.layout);
     detail.layout.clear();
     detail.dynamic=shared->DynamicCount;
-    detail.active=detail.waiting=0;
+    detail.active=detail.waiting=detail.deferred=detail.original=detail.triangles=0;
+    detail.levels[0]=detail.levels[1]=detail.levels[2]=0;
+    detail.peak=0;
+    detail.shifted=0;
+    detail.reclaim=0;
     detail.hidden=false;
     detail.expanded.clear();
     detail.roles.clear();
@@ -276,15 +310,38 @@ void PrepareDetail(std::vector<Bottom*>& added)
         auto found=bottoms.find(item.Id);
         if (found==bottoms.end()) continue;
         const auto& b=found->second;
-        if (!b.rasterOffset || b.dynamic || b.cutout || b.emissive || b.storefront ||
+        if (b.flatDetail || !b.rasterOffset || b.dynamic || b.cutout || b.emissive || b.storefront ||
             b.indices>3*D::FacesPerPage*D::MaxPages || b.vertices>65536) continue;
         D::V a{b.bounds[0][0],b.bounds[0][1],b.bounds[0][2]};
         D::V z{b.bounds[1][0],b.bounds[1][1],b.bounds[1][2]};
         const auto p=D::World(item,(a+z)*0.5f);
-        const auto d=detail.view.Distance(p,D::Length(z-a)*0.5f*D::Scale(item));
+        const float radius=D::Length(z-a)*0.5f*D::Scale(item);
+        const auto d=detail.view.Distance(p,radius);
         if (!(d<36.f)) continue;
-        const auto priority=detail.feedback.Priority(b.triangleOffset);
-        candidates.push_back({d-1.5f*float(priority),i,priority});
+        auto priority=detail.feedback.Priority(b.triangleOffset);
+        bool recent=false;
+        if (auto asset=detail.assets.find(item.Id);asset!=detail.assets.end())
+        {
+            auto& entry=asset->second;
+            recent=buildTick-entry.selected==1u;
+            // A covered parent may no longer be present in the camera TLAS.
+            if (entry.feedbackTick!=buildTick)
+            {
+                for (const auto& slot:entry.slots)
+                {
+                    if (priority==4) break;
+                    if (auto old=detail.pages.find(slot.id[slot.last]);old!=detail.pages.end())
+                        priority=(std::max)(priority,detail.feedback.Priority(old->second.triangleOffset));
+                }
+                entry.feedbackTick=buildTick;
+                entry.priority=priority;
+            }
+            priority=entry.priority;
+        }
+        const auto* forward=frame.WorldToClip[3];
+        const bool behind=D::Dot(p-detail.view.eye,{forward[0],forward[1],forward[2]}) < -radius;
+        const float sizePenalty=(std::min)(3.f,float(b.indices)/(3.f*D::FacesPerPage*16.f));
+        candidates.push_back({d+(behind?8.f:0.f)+sizePenalty-2.f*float(priority)-(recent?0.75f:0.f),i,priority});
     }
     const size_t count=(std::min)(candidates.size(),size_t(256));
     std::partial_sort(candidates.begin(),candidates.begin()+count,candidates.end(),[](auto a,auto b){
@@ -294,6 +351,10 @@ void PrepareDetail(std::vector<Bottom*>& added)
     struct Cover { std::vector<uint64_t> ids; bool displaced; };
     std::map<unsigned,Cover> covers;
     const auto room=(std::min)(size_t(1024),Protocol::MaxInstances-total);
+    const uint64_t world=(uint64_t(blasBudgetMiB)<<20)-Protocol::StorefrontBlasBudgetBytes;
+    const uint64_t budget=D::PageBudget(world,residentBytes-residentStorefrontBytes-detail.bytes);
+    D::CoverBudget admission{budget,room};
+    uint64_t missing=0;
     for (size_t j=0;j<count;++j)
     {
         const auto i=candidates[j].index,priority=candidates[j].feedback;
@@ -313,30 +374,47 @@ void PrepareDetail(std::vector<Bottom*>& added)
         entry.seen=buildTick;
         auto& asset=entry.asset;
         if (!asset->ready.load(std::memory_order_acquire)) { ++detail.waiting; continue; }
-        if (asset->bounds.empty() || detail.active+asset->bounds.size()>room) continue;
+        if (asset->bounds.empty()) continue;
         if (entry.slots.empty()) entry.slots.resize(asset->bounds.size());
         std::vector<unsigned> levels;
         bool refine=false;
         for (unsigned p=0;p<entry.slots.size();++p)
         {
             auto& slot=entry.slots[p];
-            unsigned hits=priority;
-            if (auto old=detail.pages.find(slot.id[slot.last]);old!=detail.pages.end())
-                hits=(std::max)(hits,detail.feedback.Priority(old->second.triangleOffset));
-            unsigned level=detail.view.Level(instance,asset->bounds[p],hits,slot.last);
+            const auto& bounds=asset->bounds[p];
+            unsigned level=detail.view.Level(instance,bounds,priority,slot.last);
             while (level && (slot.failed&(1u<<level))) --level;
+            if (level==1 && !bounds.bands) level=0;
+            if (!level && (slot.failed&1u)) { refine=false; break; }
             levels.push_back(level);
             refine|=level!=0;
         }
         if (!refine) continue;
+        // The highest ranked placement selects a shared mesh's variants.
+        // Reserve all pages up front, including unchanged parts of the cover.
+        const bool first=entry.selected!=buildTick;
+        uint64_t charge=0;
+        if (first)
+            for (size_t p=0;p<levels.size();++p) charge+=entry.slots[p].Estimate(levels[p]);
+        if (!admission.Reserve(charge,levels.size())) { ++detail.deferred; continue; }
+        if (first)
+        {
+            entry.selected=buildTick;
+            entry.target=std::move(levels);
+        }
         std::vector<uint64_t> cover;
         bool useful=false,displaced=false;
         for (unsigned p=0;p<entry.slots.size();++p)
         {
             auto& slot=entry.slots[p];
             slot.touched=buildTick;
-            const unsigned want=levels[p];
-            if (slot.pending && slot.pending->ready.load(std::memory_order_acquire) && builds<6)
+            const unsigned want=entry.target[p];
+            if (slot.pending && slot.requested!=want)
+            {
+                slot.pending.reset();
+                --detail.tickets;
+            }
+            if (first && slot.pending && slot.pending->ready.load(std::memory_order_acquire) && builds<6)
             {
                 auto& page=slot.pending->page;
                 if (!page.mesh.Vertices)
@@ -363,26 +441,38 @@ void PrepareDetail(std::vector<Bottom*>& added)
                         detail.active=0;
                         return;
                     }
+                    if (bytes!=UINT32_MAX && bytes) slot.cost[want]=bytes;
                     if (built)
                     {
-                        added.push_back(&detail.pages.at(id));
-                        --detail.tickets;
-                        slot.pending.reset();
-                        ++builds;
+                        auto& gpu=detail.pages.at(id);
+                        gpu.detailLevel=want;
+                        gpu.deviation=page.deviation;
+                        added.push_back(&gpu);
                     }
+                    else if (!bytes || bytes==UINT32_MAX) slot.failed|=1u<<want;
+                    // Reconsider a rejected cover with the measured cost next packet.
+                    --detail.tickets;
+                    slot.pending.reset();
+                    ++builds;
                 }
             }
             auto resident=[&](unsigned lod) {
                 auto gpu=detail.pages.find(slot.id[lod]);
                 if (gpu==detail.pages.end()) return false;
-                gpu->second.requestedAt=buildTick;
+                if (lod==want) gpu->second.requestedAt=buildTick;
                 return gpu->second.availableAfter<=completed;
             };
             unsigned shown=want;
             if (!resident(want))
             {
-                ++detail.waiting;
-                if (!slot.pending && detail.tickets<96 && !detail.pages.contains(slot.id[want]) && !(slot.failed&(1u<<want)) && requests<12)
+                const bool absent=!detail.pages.contains(slot.id[want]);
+                if (first)
+                {
+                    ++detail.waiting;
+                    if (absent) missing+=slot.Estimate(want);
+                }
+                if (first && !slot.pending && detail.tickets<96 && absent && !(slot.failed&(1u<<want)) &&
+                    detail.bytes+slot.Estimate(want)<=budget && requests<12)
                 {
                     auto ticket=std::make_shared<D::Ticket>();
                     if (detail.stream->Request(asset,ticket,p,want,i>=shared->DynamicCount?cell:0))
@@ -398,15 +488,27 @@ void PrepareDetail(std::vector<Bottom*>& added)
             }
             slot.last=shown;
             useful|=shown!=0;
-            displaced|=shown==2;
+            displaced|=shown==2 && detail.pages.at(slot.id[shown]).deviation>0.f;
             cover.push_back(slot.id[shown]);
         }
-        if (useful && cover.size()==levels.size())
+        if (useful && cover.size()==entry.slots.size())
         {
+            detail.original+=bottoms.at(instance.Id).indices/3;
+            const float scale=D::Scale(instance);
+            for (auto id:cover)
+            {
+                const auto& gpu=detail.pages.at(id);
+                ++detail.levels[gpu.detailLevel];
+                const float deviation=gpu.deviation*scale;
+                detail.peak=(std::max)(detail.peak,deviation);
+                if (deviation>=0.001f) ++detail.shifted;
+                detail.triangles+=gpu.indices/3;
+            }
             detail.active+=unsigned(cover.size());
             covers.emplace(i,Cover{std::move(cover),displaced});
         }
     }
+    if (detail.bytes+missing>budget) detail.reclaim=detail.bytes+missing-budget;
     detail.batch.Submit();
     if (!detail.active) return;
     detail.expanded.reserve(total+detail.active);

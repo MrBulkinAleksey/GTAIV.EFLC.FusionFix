@@ -55,7 +55,7 @@ namespace DxrScene
         uint32_t motionFrame, motionAndNormals, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
         uint32_t surface, layers, tint, damage;
         float current[3][4]; // deferred hit material frame
-        uint32_t historyOwner, poseDeltaOffset; // independent of material payloads
+        uint32_t historyOwner, poseDeltaOffset; // high bit tags a rigid detail page, never a pose address
     };
     static_assert(offsetof(InstanceMeta,current) == 112);
     static_assert(sizeof(InstanceMeta) == 168 && offsetof(InstanceMeta, historyOwner) == 160 && offsetof(InstanceMeta, surface) == 96);
@@ -142,9 +142,12 @@ namespace DxrScene
                 if (firstBuild) log("DXR opacity maps: %s",hardwareOpacity ? "hardware + shader" : "shader");
                 const auto built = Build(warmingUp);
                 if (detail.stream && DetailEnabled() && buildTick%300u==0)
-                    log("Geometry pages: %u visible, %u waiting, %zu resident, %.1f MiB, %llu generated, %llu from disk",
+                    log("Geometry pages: %u visible, %u waiting, %zu resident, %.1f MiB, %llu generated, %llu from disk, "
+                        "%u deferred objects, %u tickets, LOD 0/1/2 %u/%u/%u, triangles %u -> %u, %u pages >=1 mm, peak %.3f mm",
                         detail.active,detail.waiting,detail.pages.size(),detail.bytes/1048576.0,
-                        detail.stream->generated.load(),detail.stream->diskHits.load());
+                        detail.stream->generated.load(),detail.stream->diskHits.load(),detail.deferred,detail.tickets,
+                        detail.levels[0],detail.levels[1],detail.levels[2],detail.original,detail.triangles,
+                        detail.shifted,detail.peak*1000.f);
                 QueryPerformanceCounter(&end);
                 const unsigned paths = unsigned(gpuLists) | (shadowCount ? 2u : 0u);
                 if (paths != lastSubsetPaths)
@@ -559,6 +562,9 @@ namespace DxrScene
             uint64_t bytes;
             uint32_t sourceFlags = 0, requestedAt = 0;
             uint64_t availableAfter = 0;
+            bool flatDetail = false;
+            unsigned detailLevel = 0;
+            float deviation = 0;
             uint32_t unusedSince = 0;
             uint32_t instanceMasks = 0; // conservative union for in-place BLAS updates
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
@@ -2120,9 +2126,9 @@ namespace DxrScene
             if (bytes > limit)
                 return false;
             // Leave room for streaming base meshes, including a teleport burst.
-            if (detailPage && (detail.bytes+bytes>(std::min)(uint64_t(worldBudget)/10,uint64_t(64)<<20) ||
-                taken+bytes>limit*7/10)) return false;
             requiredBytes = static_cast<uint32_t>(bytes);
+            if (detailPage && detail.bytes+bytes>Protocol::Detail::PageBudget(worldBudget,taken-detail.bytes))
+                return false;
             if (taken > limit - bytes)
                 return false;
 
@@ -3436,6 +3442,13 @@ namespace DxrScene
                         ((uint32_t(instance.Id ^ (instance.Id >> 32)) * 2654435761u) ^ (i+1u)) | 0x80000000u;
                     if ((bottom.poseFlags & Bottom::PoseDelta) && bottom.refitFrame == shared->Frame.FrameIndex)
                         meta.poseDeltaOffset = meta.triangleOffset + bottom.NormalWords() + bottom.poseIndices;
+                }
+                if (page)
+                {
+                    const float millimetres=bottom.deviation*Protocol::Detail::Scale(instance)*1000.f;
+                    const uint32_t code=bottom.detailLevel<2 ? bottom.detailLevel :
+                        2u+uint32_t((std::min)(13.f,millimetres*2.f));
+                    meta.poseDeltaOffset=0x80000000u|code;
                 }
                 meta.materialSlots = instance.MaterialSlots;
                 std::memcpy(meta.current, instance.Transform, sizeof(meta.current));
