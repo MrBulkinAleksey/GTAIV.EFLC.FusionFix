@@ -259,6 +259,16 @@ namespace DxrScene
                 residentMeta.clear();
                 shared->Result = Protocol::Status::Failed;
                 log("DXR scene: %s", failure.what());
+                if (device)
+                    log("DXR scene failure: frame %u epoch %u serial %u slot %u packet fence %llu, scene fence %llu, device 0x%08X",
+                        shared->Frame.FrameIndex, shared->Frame.SceneEpoch, shared->Serial, packetIndex, packetDone, fenceValue,
+                        unsigned(device->GetDeviceRemovedReason()));
+                for (const auto& t : buildTrace)
+                    if (t.signal)
+                        log("DXR scene submission: frame %u epoch %u serial %u signal %llu, BLAS new %u refit %u, "
+                            "instances %u main %u (%s), panes %u emitters %u shadows %u, gather mask 0x%X",
+                            t.frame, t.epoch, t.serial, t.signal, t.added, t.poses, t.placed, t.main,
+                            t.mainAction, t.panes, t.emitters, t.shadows, t.gather);
             }
         }
 
@@ -986,7 +996,7 @@ namespace DxrScene
                 pso.pRootSignature = skinRoot.Get();
                 pso.CS = { DxrGatherInstancesShader, sizeof(DxrGatherInstancesShader) };
                 Check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&gatherPipeline)), "instance gather");
-                compactInstances = Buffer(InstanceBytes + IndexOffset,false,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                compactInstances = Buffer(InstanceBytes + IndexOffset, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true, L"DxrGatheredInstances");
                 return true;
             }
             catch (const std::exception&) { gatherFailed = true; return false; }
@@ -1415,6 +1425,11 @@ namespace DxrScene
         {
             uint32_t frame{},epoch{},serial{};
             LogFunction write{};
+            // Retain the last submission per upload slot even without profiling.
+            // A GPU error can surface several packets after the offending build.
+            uint64_t signal{};
+            uint32_t added{}, poses{}, placed{}, main{}, panes{}, emitters{}, shadows{}, gather{};
+            const char* mainAction{};
         } buildTrace[3]{};
         LogFunction traceWriter{};
         ComPtr<ID3D12QueryHeap> buildQueries;
@@ -1612,8 +1627,16 @@ namespace DxrScene
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             desc.Flags = (!upload && allowUav) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
             ComPtr<ID3D12Resource> result;
-            Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result)), "could not create scene buffer");
-            result->SetName(debugName ? debugName : (upload ? L"DxrSceneUpload" : L"DxrSceneBuf"));
+            const auto* name = debugName ? debugName : (upload ? L"DxrSceneUpload" : L"DxrSceneBuf");
+            const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result));
+            if (FAILED(hr))
+            {
+                char error[256]{};
+                std::snprintf(error, sizeof(error), "could not create scene buffer %ls (%llu bytes, heap %u, state 0x%X): 0x%08X",
+                    name, desc.Width, unsigned(heap.Type), unsigned(state), unsigned(hr));
+                throw std::runtime_error(error);
+            }
+            result->SetName(name);
             return result;
         }
 
@@ -1659,7 +1682,7 @@ namespace DxrScene
             device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);
             if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
                 throw std::runtime_error("could not size the top-level acceleration structure");
-            top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true, L"DxrWorldTlas");
             topScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes), false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
             inputs.NumDescs = SubsetCapacity;
@@ -1668,8 +1691,9 @@ namespace DxrScene
             {
                 try
                 {
-                    for (auto& r : subsets)
-                        r = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+                    for (UINT i = 0; i < 2; ++i)
+                        subsets[i] = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                            true, i ? L"DxrEmitterTlas" : L"DxrPaneTlas");
                     subsetScratch = Buffer(sizes.ScratchDataSizeInBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
                 catch (const std::exception&)
@@ -2754,7 +2778,13 @@ namespace DxrScene
                 LARGE_INTEGER start{}, end{};
                 QueryPerformanceCounter(&start);
                 Check(fence->SetEventOnCompletion(value, event), "could not wait for scene build");
-                if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0 || fence->GetCompletedValue() < value)
+                const DWORD wait = WaitForSingleObject(event, 1000);
+                // Removal also signals the event. Never recycle this packet or
+                // read its query results when the fence reports device loss.
+                completed = fence->GetCompletedValue();
+                if (completed == UINT64_MAX)
+                    throw std::runtime_error("device removed while waiting for scene build");
+                if (wait != WAIT_OBJECT_0 || completed < value)
                     throw std::runtime_error("scene build timed out");
                 QueryPerformanceCounter(&end);
                 waitTicks += end.QuadPart - start.QuadPart;
@@ -2995,6 +3025,7 @@ namespace DxrScene
             packetIndex = nextPacket = 0;
             sunKeysValid=false;
             packetDone = revision = currentRevision = fullRevision = 0;
+            for (auto& trace : buildTrace) trace = {};
             blockRevision.fill(0);
             tailRevision.fill(0);
             tailsOnly = false;
@@ -4076,14 +4107,17 @@ namespace DxrScene
                 ++skipped;
                 if (dirty) ++skippedWorld;
             }
+            UINT gatherMask = 0;
             if (placed && dirty && gpuLists)
             {
                 const UINT active = (subsetCounts[0] ? TopPlan::Panes : 0u) |
                     (subsetCounts[1] ? TopPlan::Emitters : 0u) | (shadowCount ? TopPlan::Shadows : 0u) |
                     (worldCount ? TopPlan::World : 0u);
-                if (active & plan.gather) CompactInstances(placed,active & plan.gather);
+                gatherMask = active & plan.gather;
+                if (gatherMask) CompactInstances(placed,gatherMask);
                 else ++skippedGathers;
             }
+            const char* mainAction = "skip";
             bool refitShadow = false;
             if (placed && buildMain)
             {
@@ -4110,6 +4144,7 @@ namespace DxrScene
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                     build.SourceAccelerationStructureData = top->GetGPUVirtualAddress();
+                    mainAction = "refit";
                     ++refits;
                     ++updated;
                     refitShadow = stableTop && !layoutChanged && changed <= shadowCount/2;
@@ -4117,6 +4152,7 @@ namespace DxrScene
                 }
                 else
                 {
+                    mainAction = "rebuild";
                     ++rebuilt;
                     if (previousSize != nextSize) ++sizeRebuilds;
                     else if (churn) ++churnRebuilds;
@@ -4151,7 +4187,9 @@ namespace DxrScene
                 queue->ExecuteCommandLists(1, lists);
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
                 packetDone = fenceValue;
-                buildTrace[packetIndex]={shared->Frame.FrameIndex,sceneEpoch,shared->Serial,traceWriter};
+                buildTrace[packetIndex] = { shared->Frame.FrameIndex, sceneEpoch, shared->Serial, traceWriter,
+                    packetDone, newBottoms, uint32_t(updatedBottoms.size()), placed, worldCount ? worldCount : tlasPoolSize,
+                    subsetCounts[0], subsetCounts[1], shadowCount, gatherMask, mainAction };
             }
             placedInstances = placed;
             placedStorefronts = storefronts;
