@@ -41,6 +41,7 @@ struct RasterState
         ComPtr<ID3D12DescriptorHeap> rtv, dsv;
         ComPtr<ID3D12PipelineState> cull, draw;
         LampShadowCache lamps;
+        std::vector<DxrScene::LampCaster> casters;
         bool failed = false;
     } shadows;
     ComPtr<ID3D12PipelineState> classifyBounce, glossyBounce;
@@ -366,6 +367,10 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             std::string line;
             line.reserve(2700);
             line += " gpu_ms="+std::to_string(t.gpu[r.measurements]);
+            line += " lamp_maps="+std::to_string(sample.lampMaps);
+            line += " lamp_refreshes="+std::to_string(sample.refreshed);
+            line += " film_queue="+std::to_string((sample.hybrid & HybridInfo::Film) != 0u);
+            line += " diffuse_pressure="+std::to_string(float((sample.hybrid>>4)&15u)*0.125f);
             if (measuredAsync)
             {
                 line += " async_grid_ms="+std::to_string(asyncMs[0]);
@@ -488,9 +493,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         if (mode == 21u)
             log("DX12 Hybrid: maps %u/60, lamp maps %u (%u refreshed), film queue %u/60, material GI %u/60",
                 t.mapFrames,t.lampMaps,t.refreshed,t.filmQueueFrames,t.giFrames);
-        log("DX12 film mode %u (per frame): %.0f rays, sky camera %.0f, hemisphere %.0f, fallback %.0f, hemisphere bound %u/60",
+        log("DX12 film mode %u (per frame): %.0f rays, sky camera %.0f, hemisphere %.0f, fallback %.0f, hemisphere bound %u/60, film queue %u/60",
             mode,double(t.filmRays)/r.measurements,double(t.filmCamera)/r.measurements,
-            double(t.filmEnvironment)/r.measurements,double(t.filmFallback)/r.measurements,UINT(t.hemisphereFrames));
+            double(t.filmEnvironment)/r.measurements,double(t.filmFallback)/r.measurements,UINT(t.hemisphereFrames),UINT(t.filmQueueFrames));
         log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, screen cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), clouds %u/60, NRD %u/60, compact %u/60, wavefront %u/60, second %.0f, third %.0f, DI %u/60, sky LUT %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,

@@ -153,12 +153,12 @@ namespace DxrScene
                     if (QueryPerformanceFrequency(&frequency))
                     {
                         const double ms=1000.0/frequency.QuadPart;
-                        log("DX12 build_frame=%u epoch=%u serial=%u build_ms=%.6f allocator_wait_ms=%.6f submitted=%u dynamic_prefix=%u placed=%u shadow_instances=%u meshes_built=%u rejected=%u geometry_bytes=%u texture_bytes=%u metadata_bytes=%llu instance_bytes=%llu tlas_rebuild=%u tlas_update=%u tlas_skip=%u detail_pages=%u detail_source=%u detail_shown=%u",
+                        log("DX12 build_frame=%u epoch=%u serial=%u build_ms=%.6f allocator_wait_ms=%.6f submitted=%u dynamic_prefix=%u placed=%u shadow_instances=%u meshes_built=%u rejected=%u geometry_bytes=%u texture_bytes=%u metadata_bytes=%llu instance_bytes=%llu tlas_rebuild=%u tlas_update=%u tlas_skip=%u tlas_capacity=%u detail_pages=%u detail_source=%u detail_shown=%u",
                             shared->Frame.FrameIndex,sceneEpoch,shared->Serial,(end.QuadPart-begin.QuadPart)*ms,(waitTicks-oldWait)*ms,
                             shared->InstanceCount,shared->DynamicCount,placedInstances,shadowCount,built,rejectedMeshes,
                             shared->GeometryBytes,shared->TextureBytes,static_cast<unsigned long long>(metaBytes-oldMeta),
                             static_cast<unsigned long long>(instanceBytes-oldInstances),rebuilt-oldRebuild,updated-oldUpdate,skipped-oldSkip,
-                            detail.active,detail.original,detail.triangles);
+                            worldCount ? worldCount : tlasPoolSize,detail.active,detail.original,detail.triangles);
                     }
                 }
                 if (detail.stream && DetailEnabled() &&
@@ -304,6 +304,36 @@ namespace DxrScene
             }
             return count;
         }
+        // The moving prefix may have holes. Inspect only placed draws
+        // admitted to the same caster pass and use posed bounds for skins.
+        bool LampCasters(std::vector<LampCaster>& result) const
+        {
+            result.clear();
+            const auto count = (std::min)(placedInstances,previousDynamicCount);
+            if (rasterPackets.size() < count || previousDescs.size() < count || previousMeshes.size() < count)
+                return false;
+            for (uint32_t i=0; i<count; ++i)
+            {
+                const auto& packet = rasterPackets[i];
+                if (!packet.count || !(packet.flags & 2u)) continue;
+                const auto id = previousMeshes[i];
+                const auto found = bottoms.find(id);
+                if (found == bottoms.end()) return false;
+                const auto& transform = previousDescs[i].Transform;
+                QueryBox box{};
+                WorldBounds(found->second,transform,box);
+                if (!box.valid) return false;
+                auto& caster = result.emplace_back();
+                std::copy_n(box.lo,3,caster.low);
+                std::copy_n(box.hi,3,caster.high);
+                uint32_t hash = uint32_t(id) ^ uint32_t(id>>32u) ^ packet.flags;
+                for (const auto& row : transform)
+                    for (float v : row) hash = (hash ^ std::bit_cast<uint32_t>(v))*16777619u;
+                caster.key = hash ^ (hash>>16u);
+            }
+            return true;
+        }
+
         // Conservative lower bounds on view depth. A box crossing the camera plane
         // covers the screen, since projecting just its positive-w corners would clip it.
         bool ProjectGlass(float (&depth)[36][64]) const

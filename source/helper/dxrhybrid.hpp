@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/scene.hpp"
+#include "dxrbuildplan.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -32,7 +33,8 @@ namespace DxrReflections
         } tiles[2];
 
         void Prepare(HybridInfo& info, std::span<const RenderScene::Light> lights, const float* eye,
-            const float* origin, const uint32_t* geometry, const uint32_t* moving, uint32_t frame, uint32_t epoch)
+            const float* origin, const uint32_t* geometry, const uint32_t* moving, uint32_t frame, uint32_t epoch,
+            std::span<const DxrScene::LampCaster> casters = {})
         {
             namespace F = RenderScene::LightFlags;
             info.lights[0] = info.lights[1] = info.refresh = 0;
@@ -91,9 +93,25 @@ namespace DxrReflections
                     {
                         const int cell = y*16+x;
                         key = (key ^ geometry[cell])*16777619u;
-                        movingCaster |= moving[cell] != 0;
-                        key = (key ^ moving[cell])*16777619u;
+                        if (moving)
+                        {
+                            movingCaster |= moving[cell] != 0;
+                            key = (key ^ moving[cell])*16777619u;
+                        }
                     }
+                // A missing bound falls back to the full coarse grid. Never
+                // mix exact and coarse movement signatures across frames.
+                if (!moving)
+                {
+                    uint32_t local = 0;
+                    for (const auto& caster : casters)
+                        if (caster.Overlaps(l.Position,radius))
+                        {
+                            movingCaster = true;
+                            local += caster.key;
+                        }
+                    key = (key ^ local ^ 0xab2364f1u)*16777619u;
+                }
                 // Keep the short limit around animated geometry. Empty
                 // moving-caster cells can retain the six faces longer.
                 const uint32_t lifetime = movingCaster ? 4u : 16u;

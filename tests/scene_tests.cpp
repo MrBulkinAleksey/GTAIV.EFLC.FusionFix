@@ -720,6 +720,34 @@ TEST(scene_hybrid_lamp_cache_requires_complete_faces_and_stable_casters)
     CHECK(prepare(25,2)==0u && !info.lights[0]);
 }
 
+TEST(scene_lamp_tiles_ignore_motion_outside_the_light_cube)
+{
+    DxrReflections::LampShadowCache cache{};
+    DxrReflections::HybridInfo info{};
+    float eye[3]{}, origin[2]{-192,-192};
+    uint32_t geometry[256]{}, coarse[256]{};
+    RS::Light lights[1]{};
+    lights[0].Flags = RS::LightFlags::Lamp;
+    lights[0].InverseRadius = 0.125f;
+    lights[0].Color[0] = 1.f;
+    DxrScene::LampCaster casters[] = {{{9,0,0},{10,1,1},1u},{{0,0,9},{1,1,10},2u}};
+    auto draw = [&](uint32_t frame, bool bounded = true) {
+        cache.Prepare(info,lights,eye,origin,geometry,bounded ? nullptr : coarse,frame,1u,casters);
+        if (info.refresh) cache.Complete(0);
+        return info.refresh;
+    };
+    CHECK(draw(1) == 1u);
+    ++casters[0].key;
+    ++casters[1].key;
+    CHECK(draw(2) == 0u);
+    casters[0].low[0] = 8.f;
+    CHECK(draw(3) == 1u);
+    CHECK(draw(4) == 0u);
+    ++casters[0].key;
+    CHECK(draw(5) == 1u);
+    CHECK(draw(6,false) == 1u);
+}
+
 TEST(scene_raster_visibility_keeps_geometry_for_both_independent_cameras)
 {
     const auto rays = RS::CameraProfile::Standalone;
