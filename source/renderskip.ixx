@@ -590,8 +590,11 @@ namespace RenderSkip
         lastCascade = -1;
         if (pSkipIndependentPasses && pSkipIndependentPasses())
         {
+            // This staging target is never sampled by the independent
+            // camera. Keep the neutral atlas clear for native consumers,
+            // but skip per-cascade clears and copies as well as casters.
             bNightCascade = true;
-            return Drop::Draws;
+            return Drop::Everything;
         }
         bCascadeAtNight = IsNight();
         bNightCascade = !bCascadesAtNight && bCascadeAtNight;
