@@ -13,7 +13,7 @@ struct LightDraws
 LightDraws BeginDraws(inout LightIterator it, float3 n, bool enabled, bool primary, uint seed)
 {
     LightDraws d = (LightDraws)0;
-    if (!enabled || !(hybridInfo.x & SampleTree) || !it.tree || !it.cluster ||
+    if (!enabled || !(hybridInfo.y & SampleTree) || !it.tree || !it.cluster ||
         (disabledOptimizations & 4096u)) return d;
     uint candidates = 0u;
     float4 lowCount = 0.0, highCount = 0.0;

@@ -56,21 +56,22 @@ DXR_FLAG HybridVolumes = 256u;
 DXR_FLAG HybridDiffuseRate = 512u;
 DXR_FLAG HybridFilmRate = 1024u;
 
-// Bits 11..30 mirror the camera sampling mask. Only some bits are consumed on the GPU.
-DXR_FLAG HybridSamplingShift = 11u;
-DXR_FLAG SampleDirect = 1u << HybridSamplingShift;
-DXR_FLAG SampleSecondary = 2u << HybridSamplingShift;
-DXR_FLAG SampleTree = 4u << HybridSamplingShift;
-DXR_FLAG MovingShadows = 8u << HybridSamplingShift;
-DXR_FLAG MirrorLayer = 16u << HybridSamplingShift;
-DXR_FLAG ReferenceFrame = 32u << HybridSamplingShift;
-DXR_FLAG SampleDiffuseContinuation = 64u << HybridSamplingShift;
-DXR_FLAG NoFilmLighting = 4096u << HybridSamplingShift;
+// hybridInfo.y mirrors the complete camera sampling mask.
+DXR_FLAG SampleDirect = 1u;
+DXR_FLAG SampleSecondary = 2u;
+DXR_FLAG SampleTree = 4u;
+DXR_FLAG MovingShadows = 8u;
+DXR_FLAG MirrorLayer = 16u;
+DXR_FLAG ReferenceFrame = 32u;
+DXR_FLAG SampleDiffuseContinuation = 64u;
+DXR_FLAG NoFilmLighting = 4096u;
 
-DXR_FLAG SkipDiffuseCache = 65536u << HybridSamplingShift;
-DXR_FLAG SkipScreenLookup = 131072u << HybridSamplingShift;
-DXR_FLAG SkipWorldInterpolation = 262144u << HybridSamplingShift;
-DXR_FLAG ExactReflectionLights = 524288u << HybridSamplingShift;
+DXR_FLAG SkipDiffuseCache = 65536u;
+DXR_FLAG SkipScreenLookup = 131072u;
+DXR_FLAG SkipWorldInterpolation = 262144u;
+DXR_FLAG ExactReflectionLights = 524288u;
+
+DXR_FLAG ConfidenceCache = 1048576u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -133,7 +134,10 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(ShortPathTwo,67,short_path_two) \
     X(SpatialIrradiance,68,spatial_irradiance) \
     X(ReducedDraws,69,reduced_draws) \
-    X(FarHemisphere,70,far_hemisphere)
+    X(FarHemisphere,70,far_hemisphere) \
+    X(WorldTrusted,71,world_trusted) \
+    X(WorldUncertain,72,world_uncertain) \
+    X(WorldChanged,73,world_changed)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

@@ -264,11 +264,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         primary ? Hash(asuint(floor(worldPos.x * 8.0)) ^ Hash(asuint(floor(worldPos.y * 8.0))) ^ asuint(floor(worldPos.z * 8.0))) :
         Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
 #ifdef DXR_RASTER
-    bool reference = (hybridInfo.x & ReferenceFrame) != 0u;
+    bool reference = (hybridInfo.y & ReferenceFrame) != 0u;
     bool sampled = !probePass && !storefront && !reflection &&
-        (primary ? (hybridInfo.x & SampleDirect) && (giMode & RasterNrd) && !hit.dynamic &&
+        (primary ? (hybridInfo.y & SampleDirect) && (giMode & RasterNrd) && !hit.dynamic &&
             !hit.foliage && !hit.vehicleOwner && !hit.coatCode && hitRoughness >= 0.45 && hit.metallic < 0.1 :
-            (hybridInfo.x & SampleSecondary) != 0u);
+            (hybridInfo.y & SampleSecondary) != 0u);
     if (sampled)
     {
         if (primary) SamplingEvent(0u);
@@ -282,7 +282,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     // proposal from the remaining ranks. Reference can test every lamp.
 #ifdef DXR_RASTER
     bool reflectedPt = reflection && !storefront && !probePass && (giMode & RasterIndependent) && parity == 22u;
-    if (reflectedPt && (hybridInfo.x & ExactReflectionLights)) reference = true;
+    if (reflectedPt && (hybridInfo.y & ExactReflectionLights)) reference = true;
 #else
     const bool reflectedPt = false;
 #endif

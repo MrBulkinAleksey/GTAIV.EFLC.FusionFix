@@ -1,3 +1,5 @@
+#include "dxrconfidence.hlsli"
+
 // Local movement can invalidate a diffuse endpoint without throwing
 // away all the lighting in a 24 m cell. Keep a distinct cache domain.
 uint DiffuseSlot(float3 at, uint material)
@@ -19,10 +21,11 @@ uint CellTag(int3 cell, uint normalTag)
         (uint(cell.z & 127) << 23u) | 0x80000000u;
 }
 
-bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
+bool ReadIrradiance(uint key, uint tag, out float3 value, out uint age, out uint score)
 {
     uint4 old = worldBounce[((frame^1u)&1u)*WorldSlots + (key & (WorldSlots-1u))];
-    value = float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u));
+    score = IrradianceScore(old.y,old.z);
+    value = float3(UnpackHalf2(old.y & 0x7fff7fffu),f16tof32(old.z & 0x7fffu));
     // The write stamp arbitrates concurrent writers. Keep the actual age
     // of the lighting sample separately across buffer promotions.
     uint elapsed = frame-old.w;
@@ -45,6 +48,20 @@ bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
         else if (!finiteValue) FrameEvent(84u);
     }
     return recent && old.x == key && matchTag && finiteValue;
+}
+
+// Only exact cell refreshes may use an unconfirmed estimate. Gate
+// neighbouring taps and PT termination on at least two observations.
+bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
+{
+    uint score;
+    if (!ReadIrradiance(key,tag,value,age,score)) return false;
+    if ((hybridInfo.y & ConfidenceCache) && score < 2u)
+    {
+        SamplingEvent(WorldUncertain);
+        return false;
+    }
+    return true;
 }
 
 // Bridge an empty cell only between two recent samples on the same
@@ -110,7 +127,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
     uint fillId = lightCount;
     uint rng = Hash(frame ^ asuint(at.x) ^ Hash(asuint(at.y) ^ asuint(at.z)));
     LightIterator it = BeginSurfaceLights(at);
-    bool sampled = (hybridInfo.x & SampleSecondary) != 0u;
+    bool sampled = (hybridInfo.y & SampleSecondary) != 0u;
     if (sampled) SamplingEvent(1u);
     LightDraws draws = BeginDraws(it,n,sampled,false,rng);
     uint id;
@@ -249,7 +266,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // A diffuse ray arriving on ordinary dry concrete or plaster does
     // not need a glossy evaluation. Leave primary and glossy hits intact.
     bool ordinary = !more && !glossy && OrdinaryDiffuseReceiver(h);
-    bool eligible = (giMode & RasterWorldCache) && !(hybridInfo.x & SkipDiffuseCache) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
+    bool eligible = (giMode & RasterWorldCache) && !(hybridInfo.y & SkipDiffuseCache) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
         !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr && !(h.family & (1u|2048u|16384u)) &&
         dot(h.worldNormal,view) >= 0.25 && all(weight >= (ordinary ? 0.016 : 0.04));
     // Anchor each resolution in world space. A short ray crossing a
@@ -286,7 +303,8 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Cache misses and uncached hits share one copy of both lighting paths.
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
-    uint age = 0u;
+    uint age = 0u, score = 0u;
+    bool useAgreement = (hybridInfo.y & ConfidenceCache) != 0u;
     uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
     float3 sky = 0.0, irr = 0.0;
     if (!more && (eligible || matte)) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
@@ -319,7 +337,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
                 // Two agreeing terminal samples may also replace a path.
                 // Keep the 1-in-4 refresh and never promote spatial estimates.
                 [branch] if (!reuseFull && CameraLoad() >= 5u && broad &&
-                    !(hybridInfo.x & SkipWorldInterpolation))
+                    !(hybridInfo.y & SkipWorldInterpolation))
                     reuseFull = BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,
                         frac(at/size)-0.5,irr);
             }
@@ -337,9 +355,9 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     {
         if (more) lightingKey ^= 0x9e3779b9u;
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
-        if (giMode & RasterHistoryValid) valid = LoadIrradiance(key,tag,irr,age);
+        if (giMode & RasterHistoryValid) valid = ReadIrradiance(key,tag,irr,age,score);
         else ProfileEvent(24u);
-        [branch] if (!valid && !(hybridInfo.x & SkipWorldInterpolation) && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
+        [branch] if (!valid && !(hybridInfo.y & SkipWorldInterpolation) && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
         {
             float3 interpolated;
             if (BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,frac(at/size)-0.5,interpolated))
@@ -348,6 +366,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
                 ProfileEvent(25u);
                 return interpolated*weight+sky;
             }
+        }
+        if (valid && useAgreement)
+        {
+            ageLimit = RefreshInterval(score,ageLimit);
+            if (score >= 4u) SamplingEvent(WorldTrusted);
         }
         refresh = age >= ageLimit || (key+frame)%ageLimit == 0u;
         if (valid)
@@ -363,6 +386,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         }
         else if (giMode & RasterHistoryValid) ProfileEvent(28u);
     }
+    float3 measured = irr;
     // The rotating refresh prevents promotion from freezing the EMA.
     [branch] if (!valid || refresh)
     {
@@ -389,9 +413,22 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (!eligible || !matte) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
-        irr = valid ? lerp(irr,fresh,age >= ageLimit ? 0.5 : 0.25) : fresh;
+        float blend = age >= ageLimit ? 0.5 : 0.25;
+        if (useAgreement)
+        {
+            score = valid ? UpdateAgreement(score,RadiancePeak(abs(irr-fresh)),
+                max(RadiancePeak(irr),RadiancePeak(fresh))) : 1u;
+            if (!score)
+            {
+                SamplingEvent(WorldChanged);
+                blend = 1.0;
+            }
+        }
+        else score = 0u;
+        irr = valid ? lerp(irr,fresh,blend) : fresh;
+        measured = irr;
         age = 0u;
-        if ((giMode & RasterHistoryValid) && !(hybridInfo.x & SkipWorldInterpolation))
+        if ((giMode & RasterHistoryValid) && !(hybridInfo.y & SkipWorldInterpolation))
         {
             float3 delta = frac(at/size)-0.5;
             float3 acc = irr;
@@ -420,6 +457,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     if (prior == frame) ProfileEvent(57u);
     else ProfileEvent(87u);
     if (prior != frame)
-        worldBounce[current].xyz = uint3(key,RasterHalf(irr.rg),(age<<29u)|(Hash(tag)&0x1fff0000u)|f32tof16(irr.b));
+    {
+        // Keep spatial filtering out of the next agreement measurement.
+        float3 saved = useAgreement ? measured : irr;
+        worldBounce[current].xyz = uint3(key,IrradianceRG(RasterHalf(saved.rg),score),
+            (age<<29u)|(Hash(tag)&0x1fff0000u)|IrradianceB(f32tof16(saved.b),score));
+    }
     return irr*weight+sky;
 }

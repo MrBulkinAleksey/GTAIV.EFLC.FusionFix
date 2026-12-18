@@ -169,6 +169,7 @@ def cache_report(rows):
                        "reflected_dominant", "reflected_tail", "glass_water", "world_empty", "world_other_key",
                        "quarter_skipped", "quarter_repaired", "short_path_one", "short_path_two",
                        "spatial_irradiance", "reduced_draws", "far_hemisphere",
+                       "world_trusted", "world_uncertain", "world_changed",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)

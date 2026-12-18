@@ -33,6 +33,9 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 131072 | Bypass the screen lookup for both diffuse and clearcoat. | `screen_hits`, `film_reuse` |
 | 262144 | Disable bracketing and neighbour blending in diffuse cache lookups. | `interpolated`, `lookup` |
 | 524288 | Check every ordinary reflected lamp in PT using the reference visibility test. | `glossy_queries`, `reflected_dominant`, `reflected_tail` |
+| 1048576 | Use agreement across measured irradiance samples for world cache refresh and termination. | `world_trusted`, `world_uncertain`, `world_changed` |
+
+With 1048576 enabled the diffuse world cache tracks zero to seven levels of agreement. A fresh entry starts at one. Strong disagreement replaces the current estimate and forces another evaluation at the next visit. Only scores of two or higher can supply neighbour taps or replace a continuation. Four or higher allows one extra frame up to the seven-frame age limit. `world_trusted` counts exact matches with scores of four or higher, `world_uncertain` counts denied secondary reads and `world_changed` counts strong disagreement on refresh. Use the same camera target and profile flags for both runs.
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 

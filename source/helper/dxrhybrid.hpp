@@ -64,27 +64,27 @@ namespace DxrReflections
         static constexpr uint32_t Bytes(uint32_t film) { return 2u*(Mirrors+film)*Stride; }
     };
 
-    // One register before the irradiance grid. The two jobs are a static
+    // CPU scheduling data. The two jobs are a static
     // cube and an optional moving overlay. Shading uses per-light bindings.
     struct HybridInfo
     {
         static constexpr uint32_t Maps = HybridMaps, Film = HybridFilm, GI = HybridGI, Census = HybridCensus;
         uint32_t features = 0, lights[2]{}, refresh = 0;
     };
-    static_assert(sizeof(HybridInfo) == 16);
-    static_assert(SampleDirect == (RenderScene::CameraSampling::Direct << HybridSamplingShift));
-    static_assert(SampleSecondary == (RenderScene::CameraSampling::Secondary << HybridSamplingShift));
-    static_assert(SampleTree == (RenderScene::CameraSampling::Tree << HybridSamplingShift));
-    static_assert(MovingShadows == (RenderScene::CameraSampling::MovingShadows << HybridSamplingShift));
-    static_assert(MirrorLayer == (RenderScene::CameraSampling::MirrorLayer << HybridSamplingShift));
-    static_assert(ReferenceFrame == (RenderScene::CameraSampling::Reference << HybridSamplingShift));
-    static_assert(SampleDiffuseContinuation == (RenderScene::CameraSampling::DiffuseContinuation << HybridSamplingShift));
-    static_assert(NoFilmLighting == (RenderScene::CameraSampling::NoFilmLighting << HybridSamplingShift));
+    static_assert(SampleDirect == RenderScene::CameraSampling::Direct);
+    static_assert(SampleSecondary == RenderScene::CameraSampling::Secondary);
+    static_assert(SampleTree == RenderScene::CameraSampling::Tree);
+    static_assert(MovingShadows == RenderScene::CameraSampling::MovingShadows);
+    static_assert(MirrorLayer == RenderScene::CameraSampling::MirrorLayer);
+    static_assert(ReferenceFrame == RenderScene::CameraSampling::Reference);
+    static_assert(SampleDiffuseContinuation == RenderScene::CameraSampling::DiffuseContinuation);
+    static_assert(NoFilmLighting == RenderScene::CameraSampling::NoFilmLighting);
 
-    static_assert(SkipDiffuseCache == (RenderScene::CameraSampling::NoWorldDiffuse << HybridSamplingShift));
-    static_assert(SkipScreenLookup == (RenderScene::CameraSampling::NoScreenLookup << HybridSamplingShift));
-    static_assert(SkipWorldInterpolation == (RenderScene::CameraSampling::NoWorldInterpolation << HybridSamplingShift));
-    static_assert(ExactReflectionLights == (RenderScene::CameraSampling::ExactReflections << HybridSamplingShift));
+    static_assert(SkipDiffuseCache == RenderScene::CameraSampling::NoWorldDiffuse);
+    static_assert(SkipScreenLookup == RenderScene::CameraSampling::NoScreenLookup);
+    static_assert(SkipWorldInterpolation == RenderScene::CameraSampling::NoWorldInterpolation);
+    static_assert(ConfidenceCache == RenderScene::CameraSampling::ConfidenceCache);
+    static_assert(ExactReflectionLights == RenderScene::CameraSampling::ExactReflections);
 
     struct LampShadowCache
     {

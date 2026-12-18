@@ -14,7 +14,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 ### 1. Radiance caching and confidence
 
-- [ ] 1a. Track agreement between actual irradiance measurements. Bound sample age, accelerate refresh after disagreement and protect early termination from unstable estimates. Separate terminal and direct-only entries. Count reuse, refresh, rejections and collisions.
+- [x] 1a. Track agreement between actual irradiance measurements. Bound sample age, accelerate refresh after disagreement and protect early termination from unstable estimates. Separate terminal and direct-only entries. Count reuse, refresh, rejections and collisions.
 - [ ] 1b. Measure retention across sparse visits. Compare associative storage and multiple normal bins with the current hashed 12.5 cm, 25 cm, 50 cm and 1 m levels. Add validated parent fallback and 2–4 m cells for distant, broad footprints. Reject opposite walls, thin partitions and incompatible illumination.
 - [ ] 1c. Separate persistent static lighting from moving sources, blockers and animated emissives. Invalidate affected regions, refresh on disocclusion and compare probes, screen hits and world hits per eligible lookup. Track cache memory and GPU time.
 
@@ -72,10 +72,15 @@ A checked item means the code is present. Record CI and visual or performance re
 - [ ] 11b. Compare optional ray reconstruction backends with NRD using the same exported guides. Retain portable fallback and isolate backend-specific dependencies.
 - [ ] 11c. Evaluate neural radiance caching against the classical cache at equal memory and frame cost. Account for training, inference, resets, startup, portability and reference error before enabling any backend.
 
+## Implementation notes
+
+**1a** uses three sign bits in the nonnegative RGB halves of each world record. `dxrconfidence.hlsli` defines the packing, score and refresh policy. `dxrendpoint.hlsli` permits spatial reads and early termination only after agreement. Promotions preserve age and score. Neighbour filtering affects output only in this experiment. Compare sampling masks 95 and 1048671. Inspect `world_trusted`, `world_uncertain`, `world_changed`, `refresh`, `occupied`, `written`, `terminated` and total GPU time. The full sampling word now travels separately from runtime features inside the existing camera constant register. This keeps high bits available in replays, timing history and shaders.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
 | --- | --- | --- | --- |
 | e9b90899 | Baseline recorded | Unverified here | Matched comparison pending |
+| 1a | Static review and packing tests added | Pending | Compare abrupt lamp changes and persistent dark walls |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

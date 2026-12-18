@@ -12,6 +12,7 @@
 #include "helper/effectorder.hpp"
 #include "helper/dxrhybrid.hpp"
 #include "helper/dxrbouncesignal.hlsli"
+#include "helper/dxrconfidence.hlsli"
 #include "helper/dxrlightbudget.hpp"
 #include "helper/dxrlighthistory.hpp"
 #include <cmath>
@@ -740,6 +741,26 @@ TEST(scene_height_lists_and_receiver_bounds)
     CHECK(volume.Reaches(eye,1.f));
 }
 
+TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
+{
+    using namespace DxrReflections;
+    for (unsigned score=0;score<8;++score)
+    {
+        const unsigned rg=IrradianceRG(0x7bff0001u,score);
+        const unsigned b=IrradianceB(0x3c00u,score) | 0xbada0000u;
+        CHECK(IrradianceScore(rg,b)==score);
+        CHECK((rg&0x7fff7fffu)==0x7bff0001u);
+        CHECK((b&0xffff7fffu)==0xbada3c00u);
+        CHECK(IrradianceScore(IrradianceRG(0,score),IrradianceB(0,score))==score);
+    }
+    CHECK(UpdateAgreement(6,0.9f,1.f)==0);
+    CHECK(UpdateAgreement(4,0.24f,1.f)==3);
+    CHECK(UpdateAgreement(1,0.f,0.f)==2);
+    CHECK(UpdateAgreement(7,0.f,1.f)==7);
+    CHECK(RefreshInterval(0,7)==1 && RefreshInterval(1,4)==2);
+    CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
+}
+
 TEST(scene_camera_budget_limits_spikes_and_recovers_slowly)
 {
     DxrReflections::CameraBudget budget{};
@@ -887,9 +908,9 @@ TEST(scene_camera_comparison_switches_preserve_interactive_and_reference_masks)
     namespace S = RS::CameraSampling;
     CHECK(S::Interactive==95u);
     CHECK((S::Allowed & S::Reference)==0u);
-    CHECK((S::Allowed & ~(S::Diagnostics|S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
+    CHECK((S::Allowed & ~(S::Diagnostics|S::ConfidenceCache|S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
         S::LegacySunKeys|S::NoFilmLighting|S::InlineFirst|S::SmallFilmHistory))==S::Interactive);
-    CHECK((S::Allowed & ~S::Diagnostics)==32735u);
+    CHECK((S::Allowed & ~(S::Diagnostics|S::ConfidenceCache))==32735u);
 }
 
 TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
@@ -901,7 +922,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"1048576",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"2097152",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

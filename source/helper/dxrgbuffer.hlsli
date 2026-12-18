@@ -1704,7 +1704,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
 {
     hit = (HitInfo)0;
     light = 0.0;
-    if (hybridInfo.x & SkipScreenLookup) return false;
+    if (hybridInfo.y & SkipScreenLookup) return false;
     uint face = (surface.moving || any(surface.shift != 0.0)) ? 0u : RasterFace(surface);
     if (!face) { if (filtered) SamplingEvent(30u); else ProfileEvent(12u); return false; }
     float3 relative = (ray.Origin-EyePosition())+surface.t*ray.Direction;
@@ -2000,7 +2000,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     // Non-terminal endpoints contain direct light only, even in the distance.
     if (h.ticker || terminated) return false;
     // Russian Roulette termination on 2+ bounce paths in multi-bounce PT (mode 22).
-    if (!(hybridInfo.x & ReferenceFrame) && k >= 1u && k + 1u < steps)
+    if (!(hybridInfo.y & ReferenceFrame) && k >= 1u && k + 1u < steps)
     {
         float survive = clamp(RadiancePeak(throughput), 0.12, 0.90);
         if (Random(seed) >= survive) return false;
@@ -2215,7 +2215,7 @@ RWStructuredBuffer<uint2> directB : register(u67);
 // the newly lit side of a moving shadow as well as the current blocker.
 bool RefreshShadow(uint index)
 {
-    if (!(giMode & RasterDirectHistory) || !(hybridInfo.x & MovingShadows)) return false;
+    if (!(giMode & RasterDirectHistory) || !(hybridInfo.y & MovingShadows)) return false;
     uint packed = (frame & 1u) ? directB[index].x : directA[index].x;
     return (packed & 0x3000u) != 0u;
 }
@@ -2359,7 +2359,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             // Keep the game's ambient hemisphere in hybrid mode. The sampled
             // continuation replaces a fraction of that estimate, not the sun.
             uint shadowAge = 0u;
-            gTrackBlockers = (giMode & RasterDirectHistory) && (hybridInfo.x & MovingShadows) && !hit.dynamic;
+            gTrackBlockers = (giMode & RasterDirectHistory) && (hybridInfo.y & MovingShadows) && !hit.dynamic;
             if ((giMode & RasterDirectHistory) && (giMode & RasterHistoryValid) && (lightCount || sunIntensity > 0.0) && !hit.dynamic)
             {
                 float2 prev = float2(p)+0.5-jitter+resolvedMotion[p]*float2(renderSize)+previousJitter;
@@ -2662,7 +2662,7 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
 #else
     uint steps = parity == 22u ? 3u : 1u;
     if (steps > 1u && (giMode & RasterIndependent) && CameraLoad() > 0u &&
-        (giMode & RasterHistoryValid) && !(hybridInfo.x & ReferenceFrame))
+        (giMode & RasterHistoryValid) && !(hybridInfo.y & ReferenceFrame))
     {
         // Select the terminal vertex before shading so it receives full
         // lighting. Never drop already weighted continuation jobs.

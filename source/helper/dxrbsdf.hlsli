@@ -194,7 +194,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     // The first endpoint has already contributed. Keep bright paths and
     // reflections intact, and cap the surviving diffuse weight gain at 2x.
     if (k == 1u && parity == 22u && !previousGlossy && !glossy &&
-        (hybridInfo.x & SampleDiffuseContinuation) && !(hybridInfo.x & ReferenceFrame) &&
+        (hybridInfo.y & SampleDiffuseContinuation) && !(hybridInfo.y & ReferenceFrame) &&
         (giMode & RasterNrd) && (giMode & RasterHistoryValid) && SurfaceIsStaticMatte(h) &&
         !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr &&
         (h.dry || wetness <= 0.05) && RadiancePeak(throughput) < 0.25)

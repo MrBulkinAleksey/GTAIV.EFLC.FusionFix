@@ -1213,7 +1213,7 @@ namespace DxrReflections
                 const bool sameBudget = cameraTarget > 0 && raster.windowMode == frame->Fx.Debug &&
                     raster.window.cameraRays && raster.window.budget == cameraTarget &&
                     raster.window.width == width && raster.window.height == height &&
-                    (raster.window.hybrid>>HybridSamplingShift) == cameraSampling &&
+                    raster.window.sampling == cameraSampling &&
                     raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
                     raster.window.epoch == frame->SceneEpoch;
                 const UINT cameraLevel = sameBudget ? raster.cameraBudget.level : 0u;
@@ -1470,7 +1470,6 @@ namespace DxrReflections
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= RasterRepair;
                 }
                 auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,useLampMaps,cameraLevel,log);
-                hybridInfo.features |= cameraSampling << HybridSamplingShift;
                 if (hybrid && (hybridInfo.features & HybridInfo::GI) && !(scene.RasterDisabled() & Protocol::RasterDisable::DiffuseRate))
                     hybridInfo.features |= HybridDiffuseRate;
                 if (hybrid && (hybridInfo.features & HybridInfo::Film) && !(scene.RasterDisabled() & Protocol::RasterDisable::FilmRate))
@@ -1506,8 +1505,9 @@ namespace DxrReflections
                     static_assert(sizeof(nee.bands)==4096);
                     std::memcpy(bytes+GuideHeightOffset,nee.bands,sizeof(nee.bands));
                 }
+                const UINT cameraOptions[4] = {hybridInfo.features,cameraSampling,0u,0u};
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HybridOffset,
-                    &hybridInfo,sizeof(hybridInfo));
+                    cameraOptions,sizeof(cameraOptions));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+SunOffset,
                     raster.shadows.sun.projection,SunBytes);
                 auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
@@ -2322,7 +2322,7 @@ namespace DxrReflections
                         const auto& maps=raster.shadows.lamps;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode,
                             overlapped && measureCompute ? asyncFog->ticksPerMs : 0.0,cb.environment[3] > 0.f,
-                            hybridInfo.features,maps.mapped,UINT(std::popcount(hybridInfo.refresh)),
+                            hybridInfo.features,cameraSampling,maps.mapped,UINT(std::popcount(hybridInfo.refresh)),
                             census,(frame->Flags & F::Profile) != 0,cb.lightCount,scene.PlacedInstances(),raster.billboardCount,
                             maps.tiers[0],maps.tiers[1],maps.tiers[2],maps.overlays,UINT(std::popcount(maps.jobs[0].faces)),
                             UINT(std::popcount(maps.jobs[1].faces)),maps.fallbackFaces,raster.shadows.sun.mask,{},

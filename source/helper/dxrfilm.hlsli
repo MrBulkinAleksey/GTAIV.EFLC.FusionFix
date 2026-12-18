@@ -116,7 +116,7 @@ void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
 float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
 {
     bool eligible = (hybridInfo.x & HybridFilm) && (giMode & RasterWorldCache) && (giMode & RasterBounceCache) &&
-        !(hybridInfo.x & (ReferenceFrame|NoFilmLighting)) && BroadDielectric(h) &&
+        !(hybridInfo.y & (ReferenceFrame|NoFilmLighting)) && BroadDielectric(h) &&
         h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
         !surface.moving && !any(surface.shift!=0.0) && dot(view,h.worldNormal)>0.45 && !areaCount;
     [branch] if (eligible) eligible = !HasEmitterGuide(at+RayFace(h)*OriginBias(at,h.t));
@@ -186,7 +186,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
     SurfaceHit surface;
     RasterCount(FilmRays);
     bool found = IntersectSharp(ray,water,surface,transform);
-    bool allowReuse = !(hybridInfo.x & ReferenceFrame);
+    bool allowReuse = !(hybridInfo.y & ReferenceFrame);
 #endif
     float3 radiance = 0.0;
     HitInfo other = (HitInfo)0;
@@ -223,7 +223,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
     uint tag;
     uint mask = 8u | StorefrontMask;
     float4 emission = ReflectionEmission(ray,reach,source,tag,EmitterCoverOwner(other),mask);
-    if ((hybridInfo.x & MirrorLayer) && (passOptions.w & 2u) && found && !cached &&
+    if ((hybridInfo.y & MirrorLayer) && (passOptions.w & 2u) && found && !cached &&
         !tag && source < 0.0 && !any(other.paneOffset != 0.0))
     {
         uint2 pixel = uint2(index%renderSize.x,index/renderSize.x);
