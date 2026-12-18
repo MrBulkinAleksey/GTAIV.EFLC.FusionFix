@@ -1,5 +1,6 @@
 // The direct queue retires each producer/consumer pair before reusing
 // this buffer. A packet holds either a SIGMA job or an exact surface hit.
+// The first diffuse queue uses shift for RGB throughput (no pane bending).
 // No FP16 round-trip for barycentrics, pane shifts or local coordinates.
 struct HitPacket
 {

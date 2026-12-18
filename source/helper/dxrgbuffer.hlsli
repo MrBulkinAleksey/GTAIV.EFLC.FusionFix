@@ -2208,6 +2208,23 @@ bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, float filmShare, ino
     return Random(seed) < chance;
 }
 
+void SetBounceSegment(HitInfo h, float3 origin, float3 face, bool glossy, float glossyRange, inout RayDesc ray)
+{
+    float bias = OriginBias(origin,h.t);
+    ray.Origin = origin+face*bias;
+    ray.TMin = 0.5*bias;
+    float diffuseBudget = budgetPressure;
+    if (!glossy && DiffusePressure() > 0.0 && (HybridMatte(h) || OrdinaryDiffuseReceiver(h)))
+        diffuseBudget = max(diffuseBudget,DiffusePressure()*smoothstep(8.0,32.0,h.t));
+    ray.TMax = min(maxRayDistance,glossy ? glossyRange : lerp(18.0, 13.0, saturate(diffuseBudget)));
+}
+
+float DiffuseConfidence(float3 n, float3 direction, float selection)
+{
+    float pdf = saturate(dot(n,direction))*0.31830989;
+    return sqrt(selection*pdf/(pdf+0.025));
+}
+
 bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previousGlossy, inout uint seed,
     inout float3 throughput, inout RayDesc ray, out bool glossy, out float spread, inout float confidence)
 {
@@ -2268,8 +2285,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     else
     {
         ray.Direction = DiffuseDirection(n,xi);
-        float pdf = saturate(dot(n,ray.Direction))*0.31830989;
-        confidence *= sqrt((separate ? 1.0 : 1.0-chance)*pdf/(pdf+0.025));
+        confidence *= DiffuseConfidence(n,ray.Direction,separate ? 1.0 : 1.0-chance);
         // Match the analytic fraction in ShadeRaster for both Hybrid profiles.
         float diffuseScale = (parity == 21u && k == 0u) ? 1.0-CameraAmbientWeight() : 1.0;
         if (coated) diffuse *= (1.0-film)*(1.0-CoatFresnel(h,dot(n,ray.Direction)));
@@ -2298,13 +2314,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         }
         throughput /= survive;
     }
-    float bias = OriginBias(origin,h.t);
-    ray.Origin = origin+face*bias;
-    ray.TMin = 0.5*bias;
-    float diffuseBudget = budgetPressure;
-    if (!glossy && DiffusePressure() > 0.0 && (HybridMatte(h) || OrdinaryDiffuseReceiver(h)))
-        diffuseBudget = max(diffuseBudget,DiffusePressure()*smoothstep(8.0,32.0,h.t));
-    ray.TMax = min(maxRayDistance,glossy ? glossyRange : lerp(18.0, 13.0, saturate(diffuseBudget)));
+    SetBounceSegment(h,origin,face,glossy,glossyRange,ray);
     return true;
 }
 
@@ -2517,6 +2527,9 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     found = (packet.flags & PacketFound)!=0u;
     if (!found) ray.TMax = packet.distanceHit;
     {
+#if defined(DXR_SPLIT_FIRST) && DXR_COMPACT_KIND == 0
+        packet.shift = 0.0; // IntersectFirst used these words for diffuse throughput.
+#endif
         SurfaceHit endpoint = UnpackSurface(packet);
         float3x4 transform = (float3x4)0;
 #else
@@ -2685,7 +2698,19 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
 #ifdef DXR_SPLIT_FIRST
         if (splitHits[queuedJob].flags & PacketSkip) break;
 #endif
+#if defined(DXR_SPLIT_FIRST) && DXR_COMPACT_KIND == 0
+        // The producer already evaluated the diffuse BSDF and rejected
+        // invalid rays. Advance past SelectRasterLobe's one random draw.
+        Random(seed);
+        glossy = false;
+        throughput = splitHits[queuedJob].shift;
+        spread = PixelCone()+0.08;
+        ray.Direction = DiffuseDirection(n,DiffuseSample(pixelIndex,0u));
+        confidence = DiffuseConfidence(n,ray.Direction,1.0);
+        SetBounceSegment(h,camera.Origin+camera.Direction*h.t,RayFace(h),false,0.0,ray);
+#else
         if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence)) break;
+#endif
         previousGlossy = glossy;
         // A polished next surface preserves the angular extent of the
         // incoming cone, including any earlier diffuse scatter.
@@ -3558,8 +3583,8 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
 
 #ifdef DXR_COMPACT_KIND
 #ifdef DXR_SPLIT_FIRST
-// Recreate the same BSDF sample from the original pixel and frame in
-// both passes. Only the producer traverses the scene. The consumer owns
+// Both passes recover the ray direction from the original pixel and
+// frame. Only the producer traverses the scene. The consumer owns
 // history, reservoir writes and all continuation and water queue slots.
 [numthreads(64,1,1)]
 void IntersectFirst(uint3 tid : SV_DispatchThreadID)
@@ -3590,6 +3615,11 @@ void IntersectFirst(uint3 tid : SV_DispatchThreadID)
         bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,glossy,endpoint,transform,
             detailed ? CameraMask : WorldMask);
         packet = PackSurface(record,endpoint,found,water,ray.TMax);
+#if DXR_COMPACT_KIND == 0
+        // Only glossy rays can bend through panes. Keep full precision
+        // and reuse their three displacement words on the diffuse queue.
+        packet.shift = throughput;
+#endif
         if (found) SamplingEvent(DXR_COMPACT_KIND ? 43u : 40u);
         else SamplingEvent(DXR_COMPACT_KIND ? 44u : 41u);
     }

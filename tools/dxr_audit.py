@@ -196,6 +196,13 @@ def queue_report(rows, registers):
             launched = sum(int(r[threads]) for r in measured)
             if active > launched:
                 raise ValueError(f"{pipeline}: more active jobs than dispatched threads")
+            # Rejected samples consumed a classification slot but never traced a ray.
+            skip_key = {8: "first_diffuse_skip", 16: "first_glossy_skip"}.get(flag)
+            skipped = None
+            if skip_key and measured and all(r.get(skip_key) not in (None, "") for r in measured):
+                skipped = sum(int(r[skip_key]) for r in measured)
+                if active + skipped > launched:
+                    raise ValueError(f"{pipeline}: more classified jobs than dispatched threads")
             if flag == 1 and int(mode) == 22:
                 companion = "ShadePtSun"
             for name in (pipeline, companion):
@@ -210,6 +217,9 @@ def queue_report(rows, registers):
                 if name == pipeline and launched:
                     result.update(active_jobs=active, cs_invocations=launched,
                                   useful_pct=round(100*active/launched, 2))
+                    if skipped is not None:
+                        result.update(skipped_jobs=skipped, padding_threads=launched-active-skipped,
+                                      skipped_pct=round(100*skipped/max(1, active+skipped), 2))
                 result.update(registers.get(name, {}))
                 yield result
 
