@@ -3018,7 +3018,8 @@ namespace DxrScene
             const auto dense = [&](const auto& inst) { return !inst.ResidencyOnly() && bottoms.contains(inst.Id); };
             const auto dynamic = shared->DynamicCount;
             const auto total = shared->InstanceCount;
-            const auto* fixed = shared->Instances + dynamic;
+            const auto* prefixBegin = shared->Instances;
+            const auto* fixed = prefixBegin + dynamic;
             const bool pinnedTail = previousStaticPins && previousDynamicCount == dynamic &&
                 previousDescs.size() == total && placedInstances + previousStaticPins == total &&
                 staticPacket.size() == total-dynamic &&
@@ -3030,7 +3031,7 @@ namespace DxrScene
             const bool sameOrdering = options.stableSlots == !slotOrder.empty();
             const bool motion = shared->MotionOnly && sameOrdering && !evicted && !staticDiffuseChanged && !newBottoms &&
                 dynamic <= total && comparable && previousDynamicCount == dynamic &&
-                std::all_of(shared->Instances,fixed,dense);
+                std::all_of(prefixBegin,fixed,dense);
             const bool ordered = options.stableSlots;
             bool reuseStatic = motion;
             bool geometryChanged = false;
@@ -3046,7 +3047,7 @@ namespace DxrScene
                     total > dynamic && !geometryChanged;
                 reuseStatic = sameTail && comparable && !newBottoms && !staticDiffuseChanged && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
-                    std::all_of(shared->Instances,fixed,dense);
+                    std::all_of(prefixBegin,fixed,dense);
                 if (ordered)
                 {
                     slotOrder.resize(total);
