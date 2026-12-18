@@ -7,7 +7,8 @@ static constexpr UINT SplitReadback = ProbeReadback + ProbeTicks*sizeof(uint64_t
 static constexpr UINT InvocationReadback = SplitReadback + SplitTicks*sizeof(uint64_t);
 static constexpr UINT RasterCountsOffset = InvocationReadback + SplitTicks*sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
 static_assert(SplitTicks==RasterTimings::InvocationCount);
-static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
+static_assert(RasterDrawBytes == 2*sizeof(D3D12_GPU_VIRTUAL_ADDRESS) + 2*sizeof(UINT) + sizeof(D3D12_DRAW_ARGUMENTS));
+static constexpr UINT FeedbackOffset = 64 + 2*RasterDrawBytes*Protocol::MaxInstances;
 static_assert(42u + 9u*MaxHitBatches <= FeedbackOffset/4); // Retired draw words in dxrhitqueue.hlsli.
 static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
@@ -219,14 +220,16 @@ void CreateRasterVisibility(LogFunction log)
     auto& r = raster;
     CreateRasterRoot();
     D3D12_INDIRECT_ARGUMENT_DESC fields[4]{};
-    fields[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-    fields[0].Constant.RootParameterIndex = 4;
-    fields[0].Constant.Num32BitValuesToSet = 2;
-    fields[1].Type = fields[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
-    fields[1].ShaderResourceView.RootParameterIndex = 2;
-    fields[2].ShaderResourceView.RootParameterIndex = 3;
+    // D3D12 requires increasing root parameter indices. EmitDraw writes
+    // this same layout for both visibility phases and all shadow views.
+    fields[0].Type = fields[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+    fields[0].ShaderResourceView.RootParameterIndex = 2;
+    fields[1].ShaderResourceView.RootParameterIndex = 3;
+    fields[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    fields[2].Constant.RootParameterIndex = 4;
+    fields[2].Constant.Num32BitValuesToSet = 2;
     fields[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
-    D3D12_COMMAND_SIGNATURE_DESC signature{40,4,fields,0};
+    D3D12_COMMAND_SIGNATURE_DESC signature{RasterDrawBytes,4,fields,0};
     Check(device->CreateCommandSignature(&signature,r.root.Get(),IID_PPV_ARGS(&r.draws)),"raster draws");
     D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
     cs.pRootSignature = r.root.Get();
@@ -1312,7 +1315,7 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
         }
         cmd->OMSetRenderTargets(1,&color,FALSE,&depth);
         cmd->SetPipelineState(r.graphics.Get());
-        cmd->ExecuteIndirect(r.draws.Get(),r.count,args,phase == 2 ? 64+40*r.count : 64,args,phase == 2 ? 40 : 0);
+        cmd->ExecuteIndirect(r.draws.Get(),r.count,args,phase == 2 ? 64+RasterDrawBytes*r.count : 64,args,phase == 2 ? 40 : 0);
         cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
         std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
         cmd->ResourceBarrier(1,&b);

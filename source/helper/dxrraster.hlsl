@@ -124,9 +124,10 @@ void EmitDraw(Packet p, bool second)
 {
     uint slot;
     commands.InterlockedAdd(second ? 40u : 0u,1u,slot);
-    uint address = 64u+40u*(slot+(second ? instance : 0u));
-    commands.Store2(address,uint2(p.id,p.properties));
-    commands.Store4(address+8u,uint4(p.vb,p.ib));
+    uint address = 64u+RasterDrawBytes*(slot+(second ? instance : 0u));
+    // Match CreateRasterVisibility. The input Packet keeps its upload layout.
+    commands.Store4(address,uint4(p.vb,p.ib));
+    commands.Store2(address+16u,uint2(p.id,p.properties));
     commands.Store4(address+24u,uint4(p.count,1u,0u,0u));
 }
 

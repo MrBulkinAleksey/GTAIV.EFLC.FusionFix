@@ -72,6 +72,10 @@ DXR_FLAG SkipScreenLookup = 131072u << HybridSamplingShift;
 DXR_FLAG SkipWorldInterpolation = 262144u << HybridSamplingShift;
 DXR_FLAG ExactReflectionLights = 524288u << HybridSamplingShift;
 
+// ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
+// supply two GPU addresses and two constants before the Draw arguments.
+DXR_FLAG RasterDrawBytes = 40u;
+
 // One dispatch argument record per batch per queue. The two first-lobe
 // lists and the water/film pair interleave their records.
 DXR_FLAG DispatchRow = 256u;
