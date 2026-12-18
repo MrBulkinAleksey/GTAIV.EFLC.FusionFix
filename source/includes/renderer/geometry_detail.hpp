@@ -140,6 +140,7 @@ namespace RenderScene::Detail
         std::vector<uint32_t> weld;
         std::vector<V> weighted;
         bool textured=false,tangents=false,colored=false,unitUV=false;
+        bool preserveSheet=false;
         float radius=0;
         Auxiliary auxiliary=Auxiliary::Color;
 
@@ -227,6 +228,28 @@ namespace RenderScene::Detail
                     }
                 }
             }
+            // A shallow single-sided sheet can sit just millimetres above a
+            // decal. Cubic interpolation of its folds may push even a flat
+            // triangle behind the decal. Keep the original depth across all
+            // page boundaries. Explicit height profiles still own their relief.
+            V area{};
+            for (const auto& face:faces) area=area+face.area;
+            const V axis=Unit(area);
+            preserveSheet=!src.profile && Dot(axis,axis)>0.5f;
+            float lo=0.f,hi=0.f;
+            for (const auto& face:faces)
+            {
+                if (!preserveSheet) break;
+                if (face.altitude<1.e-5f) continue;
+                if (Dot(axis,face.normal)<0.98480775f) { preserveSheet=false; break; } // 10 degrees
+                for (auto i:face.index)
+                {
+                    float d=Dot(vertices[i].p-vertices[faces.front().index[0]].p,axis);
+                    lo=(std::min)(lo,d);
+                    hi=(std::max)(hi,d);
+                }
+                if (hi-lo>0.05f) preserveSheet=false;
+            }
             // Grow connected patches first, then fill unused room with nearby
             // source triangles. Edges between two groups are always locked.
             for (uint32_t f=0;f<faces.size();++f)
@@ -293,7 +316,7 @@ namespace RenderScene::Detail
                 handles[0]=a.p+(b.p-a.p)*(1.f/3.f);
                 handles[1]=b.p+(a.p-b.p)*(1.f/3.f);
                 const int neighbour=face.neighbour[k];
-                if (neighbour>=0 && faces[neighbour].group==face.group)
+                if (!preserveSheet && neighbour>=0 && faces[neighbour].group==face.group)
                 {
                     const auto& other=faces[neighbour];
                     float cosine=Dot(face.normal,other.normal);
@@ -363,7 +386,7 @@ namespace RenderScene::Detail
             std::vector<Vertex> points;
             std::vector<uint32_t> indices;
             bool valid=true;
-            relief=relief && textured && level==2;
+            relief=relief && !preserveSheet && textured && level==2;
             float peak=0;
             for (auto f:groups[group].faces)
             {

@@ -120,6 +120,31 @@ TEST(detail_avoids_tessellating_unchanged_faces_and_measures_relief)
     CHECK(std::abs(bumped.deviation-0.003f)<0.00001f);
 }
 
+TEST(detail_keeps_a_shallow_fold_above_the_wall_decal)
+{
+    // A flat centre with raised outer edges. Smoothing across either seam
+    // can push the centre through a layer just 1 mm behind the paper.
+    D::Source src;
+    src.mesh={42,8,18,G::HasUvs,0};
+    for (unsigned x=0;x<4;++x)
+        for (float y:{0.f,0.6f})
+            for (float v:{float(x)*0.25f,y,x==0 || x==3 ? 0.03f : 0.f})
+                src.words.push_back(std::bit_cast<uint32_t>(v));
+    src.words.insert(src.words.end(),{0,2,1,1,2,3,2,4,3,3,4,5,4,6,5,5,6,7});
+    src.words.resize(src.words.size()+8);
+    D::Topology t;
+    CHECK(t.Build(src));
+    if (t.groups.empty()) return;
+    CHECK(t.groups[0].region.error==0.f);
+    auto low=t.Bake(0,0,Flat);
+    auto high=t.Bake(0,2,Flat);
+    CHECK(high.Valid() && high.words==low.words && high.deviation==0.f);
+
+    // Reusing the topology for a solid must restore edge rounding.
+    CHECK(t.Build(Corner()));
+    CHECK(!t.groups.empty() && t.groups[0].region.bands);
+}
+
 TEST(detail_page_budget_leaves_room_for_base_meshes)
 {
     constexpr uint64_t mib=1ull<<20;

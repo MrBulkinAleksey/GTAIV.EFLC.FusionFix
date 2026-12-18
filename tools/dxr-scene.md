@@ -98,6 +98,8 @@ After the helper confirms independent rendering, the adapter can skip native loc
 
 For geometry decals using `gta_decal_dirt`, the adapter supplies vertex colour and the RGB channel weights from `dirtDecalMask`. DXR multiplies the weighted texture sample by vertex alpha and rejects masks more than 0.5 mm behind the receiver along the ray. Ordinary projected markings keep their grazing-angle search range. To check both paths, compare the rug and wall poster in Roman's apartment in views 0, 17, 21 and 22, then check road markings from a low camera angle. The room's shadow layer should darken exposed floor and walls without covering the rug or poster.
 
+Allow geometry detail to finish streaming before checking the poster. A shallow fold can curve behind the dirt layer even when all original triangles are in front. The detail builder preserves single-sided sheets with face normals within 10 degrees of their area-weighted average and a depth span up to 5 cm along that axis. Materials with an explicit relief profile retain their displacement.
+
 ### Independent Hybrid lighting
 
 View 21 with independent camera inputs and hardware visibility uses two 1536² sun cascades with half extents of 24 and 96 metres. The direct queue draws them from the current scene packets before camera visibility. Four depth comparisons filter each sample. A short ray checks contact within 65 cm on lit primary receivers closer than 14 metres. Cutouts, cube seams, missing streams and points outside coverage use the existing DXR query. A failed atlas allocation or pipeline also keeps traced shadows. View 22 always uses its traced shadows.
