@@ -65,7 +65,18 @@ Import-Csv direct.csv,grouped.csv | Where-Object stat -eq p50 | Format-Table sou
 
 The optional view defaults to 21 and also accepts 22. The frame defaults to the last record. After restoring the archive the player holds geometry, lights, camera and jitter fixed. It advances the frame index and temporal history, discards the initial draw and 12 warmup frames, then collects 60 completed frames. Each CSV contains samples, mean, median and nearest-rank p95 for total time and 19 direct queue intervals in milliseconds. Each percentile is computed independently. Disabled stages can still show timestamp overhead. A unified first bounce appears in `diffuse_or_unified_ms`. Missing or stale timestamps fail the run.
 
-The CSV appends a `census` flag and 96 counters. Detailed events are populated on sampled frames, or every frame with the profile flag. The first four counters are available on every independent frame. A blank cell indicates an uncollected event or a timing summary row. See [independent frame diagnostics](dxr-scene.md#independent-frame-diagnostics) for interpretation.
+For controlled A/B/A runs append a decimal raster disable mask, a census switch and a resubmission switch after the frame number. The mask replaces user bits while preserving the recorded camera and experiment bits. Supplying the mask defaults the census switch to 0 for normal sampling. Set it to 1 for full diagnostics. Resubmission 1 advances the packet serial with unchanged placements and resident poses, exercising detail selection and static reuse without replaying resource uploads. The benchmark still measures camera passes alone. Offline playback cannot reproduce GTA light admission, camera movement, bridge copies or presentation.
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene before.csv 22 180 25165824 0 1" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene stable.csv 22 180 0 0 1" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene repeat.csv 22 180 25165824 0 1" -Wait
+python tools/dxr_audit.py --benchmarks before.csv stable.csv repeat.csv
+```
+
+Repeat with mask 536870912 to pin covers and 553648128 to pin covers with page-sensitive keys. Verify comparable page and triangle counts in the helper log. For a night Hybrid run use mode 21 and compare each [camera control](dxr-scene.md#camera-comparison-controls) separately. Keep the final comparison free of full profiling. The audit script separates census frames from regular frames.
+
+The CSV appends a `census` flag and 112 counters. Detailed events are populated on sampled frames, or every frame with the profile flag. The first four counters are available on every independent frame. A blank cell indicates an uncollected event or a timing summary row. See [independent frame diagnostics](dxr-scene.md#independent-frame-diagnostics) for interpretation.
 
 These GPU intervals cover shadow maps through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.
 

@@ -182,7 +182,7 @@ def wait_scene(seconds):
 
 
 def helper_tail():
-    # Full diagnostics can generate six lines per frame plus window summaries.
+    # Short window only. Full per-source captures require the on-disk logs.
     return debug("log_tail", feature="UpscalerHelper", lines=1000)["lines"]
 
 
@@ -192,13 +192,14 @@ def frame_rows(lines):
     builds = {}
     for line in lines:
         _, marker, payload = line.partition("DX12 ")
-        if not marker or not payload.startswith(("frame=", "build_frame=")):
+        if not marker or not payload.startswith(("frame=", "build_frame=", "group_frame=")):
             continue
         row = dict(field.split("=", 1) for field in payload.split() if "=" in field)
         if "epoch" not in row:
             continue
-        if "build_frame" in row:
-            builds[row["epoch"], row.pop("build_frame")] = row
+        if "build_frame" in row or "group_frame" in row:
+            key = "build_frame" if "build_frame" in row else "group_frame"
+            builds.setdefault((row["epoch"], row.pop(key)), {}).update(row)
         elif "frame" in row and "final_post_ms" in row:
             row.update(builds.pop((row["epoch"], row["frame"]), {}))
             yield row
@@ -307,7 +308,9 @@ def compare(directory):
                 result["first_segment"] = next((x for x in telemetry if "DX12 first segment ms:" in x), None)
                 result["bounce"] = next((x for x in telemetry if tag in x), None)
                 result["diagnostics"] = [line for line in telemetry if "DX12 " in line and
-                                         "DX12 frame=" not in line and "DX12 build_frame=" not in line]
+                                         not any(f"DX12 {key}=" in line for key in
+                                                 ("frame", "build_frame", "group_frame", "build_gpu_frame",
+                                                  "light_frame", "helper_id", "gpu_id"))]
                 rows = [row for row in frame_rows(line for line in lines if line not in before)
                         if row.get("mode") == str(mode) and row.get("disable") == str(128 | options)]
                 if rows:

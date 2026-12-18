@@ -5556,6 +5556,8 @@ namespace
             }
             return key;
         };
+        const bool budgetWindows=out.Fx.Debug==21u && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions) &&
+            !(currentRasterOptions & Protocol::RasterDisable::FarEmitters) && camera.frustum.count;
         auto score = [&](const Protocol::Light& l)
         {
             const float x = eye.x - l.Position[0], y = eye.y - l.Position[1], z = eye.z - l.Position[2];
@@ -5570,9 +5572,18 @@ namespace
             const float r = 1.0f / (std::max)(l.InverseRadius, 0.001f);
             const auto& p = l.Position;
             const WorldBox bounds{ {p[0]-r, p[1]-r, p[2]-r}, {p[0]+r, p[1]+r, p[2]+r} };
-            if (bounds.Intersects(camera.frustum)) weight *= 1.25f;
-            if (std::ranges::any_of(glass, [&](const auto& plane) { return bounds.Intersects(plane); }))
-                weight *= 1.6f;
+            const bool visible=bounds.Intersects(camera.frustum);
+            const bool reflected=std::ranges::any_of(glass,[&](const auto& plane) { return bounds.Intersects(plane); });
+            if (visible) weight *= 1.25f;
+            if (reflected) weight *= 1.6f;
+            // Provisional outdoor point fills are matched to actual panes
+            // after admission. Only break overflow ties in favour of local
+            // receivers. Preserve camera and planar reflection coverage.
+            if (budgetWindows && !visible && !reflected && (l.Flags & Protocol::LightFlags::Window))
+            {
+                const float gap=std::abs(z)-r;
+                weight*=1.f-0.8f*std::clamp((gap-12.f)/24.f,0.f,1.f);
+            }
             return weight * std::sqrt((std::max)(power, 0.0f)) / (1.0f + d2 * l.InverseRadius * l.InverseRadius);
         };
         static std::vector<std::pair<float, size_t>> ranked;
@@ -8275,6 +8286,20 @@ namespace
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
+        if ((shared.Frame.Flags & Protocol::ReflectionFlags::Profile) && shared.Frame.FrameIndex%60u==0u &&
+            Protocol::IndependentCamera(view,currentRasterOptions))
+        {
+            // BindWindowLights clears provisional outdoor fills that cannot
+            // be associated with a pane. Retain the source mask for analysis
+            // without putting adapter-specific tags into the renderer ABI.
+            uint32_t mask[8]{};
+            static_assert(Protocol::MaxLights==256);
+            for (unsigned i=0;i<shared.Frame.LightCount;++i)
+                if (shared.Frame.Lights[i].Flags & Protocol::LightFlags::Window)
+                    mask[i/32]|=1u<<(i&31u);
+            FusionLog::Write("Upscaler","Game","D3D9 pane_frame=%u epoch=%u eye_z=%.3f mask0=%u mask1=%u mask2=%u mask3=%u mask4=%u mask5=%u mask6=%u mask7=%u",
+                shared.Frame.FrameIndex,epoch,shared.Frame.EyePosition[2],mask[0],mask[1],mask[2],mask[3],mask[4],mask[5],mask[6],mask[7]);
+        }
         shared.RasterDisabled = currentRasterOptions;
         if (snapshot && link.sent && (snapshot->includeBuildings != link.sent->includeBuildings ||
             snapshot->enclosedInterior != link.sent->enclosedInterior ||

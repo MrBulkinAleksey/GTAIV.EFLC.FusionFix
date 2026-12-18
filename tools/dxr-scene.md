@@ -102,6 +102,41 @@ Hybrid uses 6 m moving-caster tiles for diffuse lighting within the 24 m static 
 
 Only distant static Hybrid geometry without recent camera or glossy feedback uses the lower background detail priority and measured displacement. Inspect silhouette stability on turns. During native independent rendering, host depth is copied for imported layers and motion for cutouts. The host reactive mask is skipped. The Upscaler timing log counts these transfers and estimates skipped payload bytes.
 
+### Per-frame audit
+
+For a short live capture enable both `UpscalerTimingLog = 1` and `RayTracingRayCounters = 1` in `[DEBUG]`. Keep a single game session per log pair. Run the following from the repository root with the two log paths and an unused output directory.
+
+```powershell
+python tools/dxr_audit.py GTAIV.EFLC.FusionFix.Upscaler.log GTAIV.EFLC.FusionFix.UpscalerHelper.log --out street
+```
+
+`frames.csv` joins game and helper by exchange ID, verifies both fence values, then matches the camera by epoch and frame, and builds by packet serial as well. A build may be absent on a reused packet. The last few GPU records can be missing until their slots retire. Vulkan rows include copied texel bytes and a texture bitmask in protocol order. GPU clock conversions use milliseconds relative to the game's Evaluate entry. The DX12 calibration interval is the CPU cost of reading the clock pair. It is not a guaranteed error bound. Vulkan supplies its own maximum deviation in nanoseconds when available. Without calibration only raw ticks and local durations are available.
+
+`dx_wait_span_ms` spans a diagnostic direct queue marker before the input fence through the first Evaluate timestamp. It includes submission gaps and instrumentation overhead. A negative value means no marker. The Evaluate interval overlaps the camera intervals. `present_ms` measures the runtime call on the render thread. A frame presented externally can have just a ready marker. `cpu_to_present_ms` starts at Evaluate and excludes earlier game work. None of these measure display latency.
+
+The group prefixes are `architecture`, `prop`, `rigid`, `skinned` and `other`. GTA IV maps buildings, objects, vehicles and pedestrians to the first four groups. The most dynamic trait wins when flags overlap. The moving prefix is independent of the category. A moving building part can stay in architecture. Processed counts include pages and measure instance processing during a build, including unchanged entries visited by a full rebuild. The raster counters partition input packets into frustum rejects, Hi-Z rejects and submitted draws. Draw triangles precede clipping and pixel depth tests. A ray-only primary has no raster partition. Both primary paths report mesh hit pixels before host layers and water, including the resolved surface behind alpha cutouts.
+
+`lights.csv` contains one row per local light on each 60th frame and extra rows for shadow cube refreshes. IDs are local to the frame. Use flags and pose to match sources. A candidate is a provisional exterior point fill before glass matching. Flag 32 marks a confirmed pane match. The legacy `window` event only counts non-fill branches. Use `window_range` and `window_lit` for primary window fills. A lit sample is a positive lighting connection before final compositing. Zero samples can result from sparse selection or cache hits. Blocker reuse counts as blocked without issuing a new query. The five query fields count the sun, primary local, diffuse, glossy and fill paths, excluding async probe work. The old `secondary_queries` field includes primary calls through the shared routine. `refresh_ms` covers the six faces of one updated lamp. `receiver_empty` concerns occupied mesh bounds and only affects map admission.
+
+### Camera comparison controls
+
+Add these decimal bits to `RayTracingRasterDisable`. Use a fixed view and also compare camera motion, thin edges, interiors, vehicle paint and wet roads.
+
+| Bit | Effect |
+| --- | --- |
+| 8388608 | Recompute static detail covers on every scene update |
+| 16777216 | Use page-sensitive static lighting keys |
+| 33554432 | Bypass the additional height masks, fill refinement and receiver checks |
+| 67108864 | Use brightness and distance alone for eligible Hybrid cube maps |
+| 134217728 | Restore the previous Hybrid matte update and cache policy |
+| 268435456 | Disable the Hybrid budget for elevated emissive guides and the lower overflow priority of distant off-screen exterior fills |
+| 536870912 | Pin admitted static covers for diagnosis until a view, residency or placement check fails. Leave 8388608 clear |
+| 1073741824 | Keep the prior Hybrid split between the film pass and stochastic coating |
+
+The new height masks use 4 m layers for lights and panes and 8 m layers for triangle proposals. Receivers outside the vertical range keep the original lists. Hybrid reserves at most four of 32 bounds and one eighth of triangle proposals for high or low emitters. This affects explicit sampling. Surface emission and reflected geometry remain available. PT retains the full proposal budget. Shadow feedback adjusts the two eligible lights using recent measured map reads, local shadow queries and refresh time. A source excluded from the atlas retains ray visibility. Disable bits 33554432 and 67108864 together to compare with the former atlas policy.
+
+For FSR the host reactive pass may be skipped following an acknowledged independent frame. A sudden camera failure can leave one fallback frame without this optional mask. Set bit 32 to retain that work and other host screen passes during comparison.
+
 ### Independent DX12 camera in GTA IV
 
 Use a matched ASI and helper. Enable DXR reflections and set the following under `[DEBUG]`. Reload with **Ctrl+Shift+F10**.

@@ -798,6 +798,23 @@ namespace
     // call it through a pointer it kept from before a hook in the vtable, which then never saw the game's Present.
     SafetyHookInline shPresent{};
 
+    // The device may call through to SwapChain::Present. Consume the ID
+    // once, on the calling thread, before entering either runtime function.
+    struct CameraPresent
+    {
+        uint64_t id{};
+        int64_t start{};
+        CameraPresent()
+        {
+            if (!bInPresent) id=Upscaler::TakeCameraPresent();
+            if (id) start=Upscaler::TimingStart();
+        }
+        ~CameraPresent()
+        {
+            if (id) Upscaler::EndCameraPresent(id,start);
+        }
+    };
+
     HRESULT __stdcall Present(IDirect3DDevice9* device, const RECT* source, const RECT* destination, HWND window, const RGNDATA* dirty)
     {
         if (bSkipPresent && !bInPresent && GetCurrentThreadId() == RenderThread)
@@ -805,6 +822,7 @@ namespace
             bSkipPresent = false;
             return D3D_OK;
         }
+        CameraPresent cameraPresent;
         return shPresent.unsafe_stdcall<HRESULT>(device, source, destination, window, dirty);
     }
 
@@ -818,6 +836,7 @@ namespace
             bSkipPresent = false;
             return D3D_OK;
         }
+        CameraPresent cameraPresent;
         return shSwapChainPresent.unsafe_stdcall<HRESULT>(swapChain, source, destination, window, dirty, flags);
     }
 
@@ -907,7 +926,8 @@ namespace
     void ReadSettings(CIniReader& iniReader)
     {
         fDelay = std::clamp(iniReader.ReadFloat("ANTIALIASING", "FrameGenerationDelay", 0.5f), 0.0f, 1.0f);
-        Upscaler::SetTimingLog(iniReader.ReadInteger("DEBUG", "UpscalerTimingLog", 0) != 0);
+        Upscaler::SetTimingLog(iniReader.ReadInteger("DEBUG", "UpscalerTimingLog", 0) != 0,
+            iniReader.ReadInteger("DEBUG","RayTracingRayCounters",0)!=0);
         nDebug = iniReader.ReadInteger("DEBUG", "FrameGenerationDebug", 0) & (Debug::Similarity | Debug::PacingLog);
         nPacing = std::clamp(iniReader.ReadInteger("ANTIALIASING", "FrameGenerationPacing", 2), 0, 2);
         bDeferredSetting = iniReader.ReadInteger("ANTIALIASING", "FrameGenerationDeferred", 1) != 0;
@@ -1482,8 +1502,11 @@ public:
             FusionFix::onBeforePresent() += []()
             {
                 auto start = Upscaler::TimingStart();
+                if (Upscaler::HasCameraPresent() && !shPresent)
+                    if (auto* device=rage::grcDevice::GetD3DDevice()) InstallPresentHooks(device);
                 bPresentedByHelper = false;
                 OnBeforePresent();
+                Upscaler::MarkCameraReady(bPresentedByHelper || bSkipPresent);
                 if (!bPresentedByHelper)
                     Upscaler::PresentedByGame();
                 if (mode != Mode::Off)

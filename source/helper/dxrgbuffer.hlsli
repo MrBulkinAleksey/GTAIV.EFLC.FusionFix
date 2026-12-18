@@ -105,8 +105,9 @@ uint RasterFace(SurfaceHit surface)
         ((surface.primitiveId+1u)<<15u) | surface.instanceId : 0u;
 }
 
-bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
+bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face, out uint resolvedId)
 {
+    resolvedId = 0u;
     face = 0u;
     hit = (HitInfo)0;
     uint key = packed.x & 65535u;
@@ -122,6 +123,7 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
         SurfaceHit behind;
         float3x4 transform;
         if (!IntersectMaterial(ray,RAY_FLAG_NONE,false,false,behind,transform,CameraMask)) return false;
+        resolvedId = behind.instanceId;
         face = RasterFace(behind);
         return EvaluateSurface(ray,false,behind,transform,hit);
     }
@@ -141,6 +143,7 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face)
     visible.moving = (packed.x & 0x20000u) != 0u;
     visible.front = (packed.x & 0x80000000u) != 0u;
     if (giMode & 64u) PreferFacingSide(ray,m,visible);
+    resolvedId = visible.instanceId;
     face = RasterFace(visible);
     return EvaluateSurface(ray,false,visible,m,hit);
 }
@@ -391,7 +394,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // Independent cameras have no game depth to repair visibility. Query
     // the same acceleration structure and alpha rules as TraceScene.
     bool solid;
-    uint face = 0u;
+    uint face = 0u, resolvedId = 0u;
     [branch] if ((giMode & 64u) && !(giMode & 65536u) && (parity == 21u || parity == 22u))
     {
         SurfaceHit primary;
@@ -400,6 +403,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         hit = (HitInfo)0;
         if (solid)
         {
+            resolvedId = primary.instanceId;
             solid = EvaluateSurface(ray,false,primary,transform,hit);
             if ((giMode & 512u) && !hit.dynamic && !hit.vehicleOwner && !hit.foliage &&
                 !hit.customPbr && !hit.ticker && !hit.emissionChanged && !(hit.family & 2048u) &&
@@ -409,10 +413,19 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     }
     else
     {
-        solid = RasterHit(rasterVisibility[p],ray,hit,face);
+        solid = RasterHit(rasterVisibility[p],ray,hit,face,resolvedId);
         if (!solid || !(giMode & 65536u) || !(giMode & 512u) || hit.dynamic || hit.vehicleOwner ||
             hit.foliage || hit.customPbr || hit.ticker || hit.emissionChanged || (hit.family & 2048u) ||
             hit.roughness < 0.45 || hit.metallic > 0.05 || hit.specular > 0.08) face = 0u;
+    }
+    // Camera hits before host layers and water. Same groups for ray and
+    // raster primaries, including the actual surface behind a cutout.
+    if (solid && (hybridInfo.x & 8u))
+    {
+        uint kind=(instanceMeta.Load(resolvedId*MetaStride+4u)>>24u)&15u;
+        uint groupId=kind ? firstbithigh(kind) : 4u;
+        [unroll] for (uint g=0u;g<5u;++g)
+            if (groupId==g) FrameEvent(112u+256u*8u+25u+g);
     }
     if (solid && ((p.x+17u*p.y+frame)&31u)==0u && rasterCounts[GeometryHeader])
         ReportGeometry(hit.meshKey,0u);

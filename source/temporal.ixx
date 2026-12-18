@@ -2623,10 +2623,16 @@ public:
             if (native) return false;
         }
 
-        // Native independent shading has its own material history. DLSS also skips this mask.
+        // FSR ignores the host reactive mask when the camera supplies its
+        // own depth and motion. Retain the normal fallback on resets, cold
+        // starts, dropped acknowledgements and view or settings changes.
+        const bool cameraHistory=frame.RtIndependentCamera && !frame.Reset &&
+            backend==Upscaler::Backend::FSR && Upscaler::ReducedRasterReady &&
+            Upscaler::ReducedRasterReady(SceneFrame,Upscaler::RayReflectionView.load(),
+                RayTracingSceneProtocol::RasterDisable::SkipScreen);
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, true);
-        frame.Reactive = backend != Upscaler::Backend::DLSS && !(native && frame.RtIndependentCamera) ?
+        frame.Reactive = backend != Upscaler::Backend::DLSS && !cameraHistory && !(native && frame.RtIndependentCamera) ?
             RenderReactive(device, scene) : nullptr;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, false);

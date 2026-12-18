@@ -145,6 +145,7 @@ namespace DxrScene
                 const auto oldWait=waitTicks, oldMeta=metaBytes, oldInstances=instanceBytes;
                 const auto oldRebuild=rebuilt, oldUpdate=updated, oldSkip=skipped;
                 QueryPerformanceCounter(&begin);
+                traceWriter=(shared->Frame.Flags & Protocol::ReflectionFlags::Profile) ? log : nullptr;
                 changedGroups={};
                 const auto built = Build(warmingUp);
                 QueryPerformanceCounter(&end);
@@ -1255,6 +1256,12 @@ namespace DxrScene
         uint32_t previousStaticPins = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
         std::vector<uint64_t> previousMeshes;
+        struct BuildTrace
+        {
+            uint32_t frame{},epoch{},serial{};
+            LogFunction write{};
+        } buildTrace[3]{};
+        LogFunction traceWriter{};
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
         uint64_t gpuHz = 0, blasTicks = 0, tlasTicks = 0, waitTicks = 0;
@@ -1326,6 +1333,17 @@ namespace DxrScene
                         blasTicks += t[1] - t[0];
                         tlasTicks += t[2] - t[1];
                         ++gpuSamples;
+                        const auto& trace=buildTrace[packetIndex];
+                        if (trace.write)
+                        {
+                            uint64_t gpu=0,qpc=0;
+                            LARGE_INTEGER a{},b{};
+                            QueryPerformanceCounter(&a);
+                            if (FAILED(queue->GetClockCalibration(&gpu,&qpc))) qpc=0;
+                            QueryPerformanceCounter(&b);
+                            trace.write("DX12 build_gpu_frame=%u epoch=%u serial=%u start_tick=%llu blas_tick=%llu end_tick=%llu gpu_hz=%llu gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld",
+                                trace.frame,trace.epoch,trace.serial,t[0],t[1],t[2],gpuHz,gpu,qpc,b.QuadPart-a.QuadPart);
+                        }
                     }
                     const D3D12_RANGE none{};
                     buildResults->Unmap(0, &none);
@@ -3966,6 +3984,7 @@ namespace DxrScene
                 queue->ExecuteCommandLists(1, lists);
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
                 packetDone = fenceValue;
+                buildTrace[packetIndex]={shared->Frame.FrameIndex,sceneEpoch,shared->Serial,traceWriter};
             }
             placedInstances = placed;
             placedStorefronts = storefronts;

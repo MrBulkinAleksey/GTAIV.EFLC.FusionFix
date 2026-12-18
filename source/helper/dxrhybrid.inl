@@ -115,11 +115,15 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->SetGraphicsRootShaderResourceView(1,scene.InstanceMetaBuffer()->GetGPUVirtualAddress());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->OMSetRenderTargets(1,&color,FALSE,&depth);
+    const bool timeLamps=queryHeap && (info.features & HybridInfo::Census);
+    const UINT query=(RasterTicks+ComputeTicks)*FrameSlots+LampTicks*slot;
     for (UINT tile=0;tile<14;++tile)
     {
         const bool sun = tile < 2;
         const UINT lamp = sun ? 0u : (tile-2)/6;
         if (sun ? cb.sunIntensity <= 0.f : !(info.refresh & (1u<<lamp))) continue;
+        if (timeLamps && !sun && (tile-2)%6==0)
+            cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+lamp*2);
         const UINT size = sun ? SunSize : LampSize;
         const UINT x = (sun ? tile : tile-2)*size, y = sun ? 0u : SunSize;
         const D3D12_RECT rect{LONG(x),LONG(y),LONG(x+size),LONG(y+size)};
@@ -148,7 +152,16 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
         cmd->SetPipelineState(m.draw.Get());
         cmd->ExecuteIndirect(r.draws.Get(),r.count,args,64,args,0);
         BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
-        if (!sun && (tile-2)%6 == 5) m.lamps.Complete(lamp);
+        if (!sun && (tile-2)%6 == 5)
+        {
+            if (timeLamps)
+            {
+                cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+lamp*2+1);
+                cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+lamp*2,2,r.readback.Get(),
+                    RasterReadbackStride*slot+LampReadback+lamp*16u);
+            }
+            m.lamps.Complete(lamp);
+        }
     }
     cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
     std::swap(b.Transition.StateBefore,b.Transition.StateAfter);

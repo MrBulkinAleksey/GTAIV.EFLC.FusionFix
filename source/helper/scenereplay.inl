@@ -459,7 +459,7 @@ namespace SceneReplay
     };
 
     void Benchmark(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
-                   const Settings& settings, uint32_t mode, uint32_t source, const Path& output)
+                   const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit)
     {
         using Timing = RS::DX12::RasterTimings;
         constexpr unsigned Warmup = 12, Samples = 60;
@@ -483,6 +483,15 @@ namespace SceneReplay
             const auto sequence = player.camera.LastRasterTimings().sequence;
             ++frame.FrameIndex;
             ++packet.FrameSerial;
+            // Keep the original placements and resident poses. Advance the
+            // producer serial to exercise detail admission and static reuse
+            // without re-sending the last archive record's resource deltas.
+            if (resubmit)
+            {
+                packet.GeometryBytes=packet.TextureBytes=0;
+                packet.MotionOnly=1;
+                ++packet.Serial;
+            }
             Require(player.camera.Update(packet,player.device.device.Get(),player.device.queue.Get(),Log),
                 "benchmark scene update failed");
             Require(player.Draw(record,settings,false),"benchmark draw failed");
@@ -590,12 +599,24 @@ namespace SceneReplay
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
         const bool benchmark = std::wstring_view(argv[1])==L"--scene-benchmark";
-        Require(!benchmark || (argc<=6 && (mode==21u || mode==22u)),"benchmark expects input, CSV, optional mode 21 or 22 and frame");
-        const uint32_t history = argc>6 ? Number(argv[6]) : 0;
+        Require(!benchmark || (argc<=9 && (mode==21u || mode==22u)),"benchmark expects input, CSV, optional mode 21 or 22, frame, disable mask, census and resubmit");
+        const uint32_t history = !benchmark && argc>6 ? Number(argv[6]) : 0;
+        const bool overrideMask=benchmark && argc>6;
+        uint32_t mask=0;
+        if (overrideMask)
+        {
+            wchar_t* end=nullptr;
+            const auto bits=std::wcstoull(argv[6],&end,10);
+            Require(end!=argv[6] && !*end && !(bits & ~uint64_t(RS::RasterDisable::UserMask)),"invalid raster disable mask");
+            mask=uint32_t(bits);
+        }
+        const uint32_t census=benchmark && argc>7 ? Number(argv[7]) : 0;
+        const uint32_t resubmit=benchmark && argc>8 ? Number(argv[8]) : 0;
+        Require(census<=1 && resubmit<=1,"census and resubmit must be 0 or 1");
         const bool preview = std::wstring_view(argv[1])==L"--scene-preview";
         Require(!preview || (!history && argc==9),"preview requires a settings path and zero history");
-        auto materials = argc>7 && std::wstring_view(argv[7])!=L"-" ? LoadOverrides(argv[7]) : RS::MaterialLibrary{};
-        const auto settings = argc>8 ? LoadSettings(argv[8]) : Settings{};
+        auto materials = !benchmark && argc>7 && std::wstring_view(argv[7])!=L"-" ? LoadOverrides(argv[7]) : RS::MaterialLibrary{};
+        const auto settings = !benchmark && argc>8 ? LoadSettings(argv[8]) : Settings{};
         RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
@@ -613,6 +634,12 @@ namespace SceneReplay
                 f.Tickers.LensReplayMask |= legacyDisplay;
             if (preview && i+1==last) *preceding = f;
             if (benchmark && i==last) selected = r;
+            if (overrideMask)
+            {
+                packet->RasterDisabled=(packet->RasterDisabled & ~RS::RasterDisable::UserMask) | mask;
+                if (census) f.Flags |= RS::ReflectionFlags::Profile;
+                else f.Flags &= ~RS::ReflectionFlags::Profile;
+            }
             if (preview && i==last)
             {
                 *original = f;
@@ -639,7 +666,7 @@ namespace SceneReplay
         Require(drawn,"no drawable geometry at selected frame");
         if (benchmark)
         {
-            Benchmark(*player,*packet,selected,settings,mode,last,output);
+            Benchmark(*player,*packet,selected,settings,mode,last,output,resubmit!=0);
             return 0;
         }
         if (!preview)

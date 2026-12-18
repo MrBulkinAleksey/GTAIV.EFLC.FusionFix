@@ -131,6 +131,10 @@ namespace
         constexpr uint32_t Frames = 300;
 
         bool enabled = false;
+        bool profileCamera = false;
+        uint64_t exchange = 0;
+        int64_t flushBegin = 0, flushEnd = 0;
+        inline thread_local uint64_t pendingPresent = 0;
         LARGE_INTEGER frequency{};
         double sums[Parts]{};
         double maxima[Parts]{};
@@ -391,6 +395,10 @@ namespace
         PFN_vkCmdResetQueryPool vkCmdResetQueryPool = nullptr;
         PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp = nullptr;
         PFN_vkGetQueryPoolResults vkGetQueryPoolResults = nullptr;
+#ifdef VK_EXT_calibrated_timestamps
+        PFN_vkGetCalibratedTimestampsEXT vkGetCalibratedTimestampsEXT = nullptr;
+        PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT vkGetPhysicalDeviceCalibrateableTimeDomainsEXT = nullptr;
+#endif
         PFN_vkCreateImage vkCreateImage = nullptr;
         PFN_vkDestroyImage vkDestroyImage = nullptr;
         PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements = nullptr;
@@ -462,6 +470,10 @@ namespace
             LOAD_DEVICE(vkCmdResetQueryPool);
             LOAD_DEVICE(vkCmdWriteTimestamp);
             LOAD_DEVICE(vkGetQueryPoolResults);
+#ifdef VK_EXT_calibrated_timestamps
+            LOAD_INSTANCE(vkGetPhysicalDeviceCalibrateableTimeDomainsEXT);
+            LOAD_DEVICE(vkGetCalibratedTimestampsEXT);
+#endif
             LOAD_DEVICE(vkQueueSubmit);
             LOAD_DEVICE(vkCreateFence);
             LOAD_DEVICE(vkWaitForFences);
@@ -552,6 +564,8 @@ namespace
             VkCommandBuffer output = VK_NULL_HANDLE;
             VkFence fence = VK_NULL_HANDLE;
             uint32_t query = 0, direction = 0;
+            uint64_t exchange = 0, bytes = 0;
+            uint32_t textures = 0;
             bool timed = false;
             bool submitted = false;
         };
@@ -619,6 +633,25 @@ namespace
             wine = IsWine();
 
             timestampMs = properties.properties.limits.timestampPeriod / 1000000.0;
+#ifdef VK_EXT_calibrated_timestamps
+            if (vk.vkGetCalibratedTimestampsEXT)
+            {
+                auto domains = vk.vkGetPhysicalDeviceCalibrateableTimeDomainsEXT;
+                uint32_t n=0;
+                bool qpc=false, gpu=false;
+                if (domains && domains(physicalDevice,&n,nullptr)==VK_SUCCESS && n)
+                {
+                    std::vector<VkTimeDomainEXT> list(n);
+                    if (domains(physicalDevice,&n,list.data())==VK_SUCCESS)
+                        for (auto d:list)
+                        {
+                            qpc |= d==VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+                            gpu |= d==VK_TIME_DOMAIN_DEVICE_EXT;
+                        }
+                }
+                if (!qpc || !gpu) vk.vkGetCalibratedTimestampsEXT=nullptr;
+            }
+#endif
             if (vk.vkGetPhysicalDeviceQueueFamilyProperties && vk.vkCreateQueryPool && vk.vkDestroyQueryPool &&
                 vk.vkCmdResetQueryPool && vk.vkCmdWriteTimestamp && vk.vkGetQueryPoolResults)
             {
@@ -910,9 +943,21 @@ namespace
             }
             s.timed = true;
             s.direction = direction;
+            s.exchange = direction<2u ? Timing::exchange : 0;
+            s.bytes=0;
+            s.textures=0;
             s.query = slot * 2;
             vk.vkCmdResetQueryPool(cmd, copyQueries, s.query, 2);
             vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, copyQueries, s.query);
+        }
+
+        void CountCopy(Slot& s,size_t i)
+        {
+            if (!s.timed || !s.exchange) return;
+            const auto format=Format(i);
+            const unsigned bpp=format==VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : format==VK_FORMAT_R16_SFLOAT ? 2u : 4u;
+            s.bytes+=uint64_t(Width(i))*Height(i)*bpp;
+            s.textures|=1u<<i;
         }
 
         void ReadCopyTiming(Slot& s)
@@ -923,7 +968,24 @@ namespace
             if (vk.vkGetQueryPoolResults(device, copyQueries, s.query, 2, sizeof(ticks), ticks, sizeof(uint64_t),
                 VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
             const auto i = s.direction;
-            copyMs[i] += double((ticks[1] - ticks[0]) & timestampMask) * timestampMs;
+            const double duration = double((ticks[1] - ticks[0]) & timestampMask) * timestampMs;
+            copyMs[i] += duration;
+            if (s.exchange)
+            {
+                uint64_t clock[2]{}, deviation=0;
+#ifdef VK_EXT_calibrated_timestamps
+                if (vk.vkGetCalibratedTimestampsEXT)
+                {
+                    const VkCalibratedTimestampInfoEXT domains[]={
+                        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT,nullptr,VK_TIME_DOMAIN_DEVICE_EXT},
+                        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT,nullptr,VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT}};
+                    if (vk.vkGetCalibratedTimestampsEXT(device,2,domains,clock,&deviation)!=VK_SUCCESS)
+                        clock[1]=0;
+                }
+#endif
+                Log("DXVK copy_id=%llu direction=%u copy_ms=%.6f start_tick=%llu end_tick=%llu tick_ns=%.9f mask=%llu gpu_ref=%llu qpc_ref=%llu deviation_ns=%llu bytes=%llu textures=%u",
+                    s.exchange,i,duration,ticks[0],ticks[1],timestampMs*1e6,timestampMask,clock[0],clock[1],deviation,s.bytes,s.textures);
+            }
             if (++copyCount[i] == 300)
             {
                 constexpr const char* labels[] = { "scene inputs", "scene outputs", "presentation inputs", "generated output" };
@@ -990,7 +1052,9 @@ namespace
             // can give a texture new storage (relocation), which only its command thread knows about.
             {
                 Timing::Scope timed(Upscaler::TimingPart::Flush);
+                if (Timing::exchange && activeW) Timing::flushBegin=Timing::Now();
                 interop->FlushRenderingCommands();
+                if (Timing::exchange && activeW) Timing::flushEnd=Timing::Now();
             }
 
             auto imagesStart = Timing::Start();
@@ -1048,6 +1112,7 @@ namespace
             {
                 if (!inputs[i])
                     continue;
+                CountCopy(s,i);
                 auto copy = FullCopy(Width(i), Height(i));
                 vk.vkCmdCopyImage(cmd, sources[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             }
@@ -1123,6 +1188,7 @@ namespace
             for (size_t i = 0; i < TextureCount; ++i)
             {
                 if (!outputs[i]) continue;
+                CountCopy(s,i);
                 auto copy = FullCopy(Width(i), Height(i));
                 vk.vkCmdCopyImage(cmd, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     targets[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
@@ -2245,6 +2311,9 @@ export namespace Upscaler
     // Render thread: upscales Frame.Color into Frame.Output, false leaves Output untouched
     bool Evaluate(Backend backend, const Frame& frame)
     {
+        Timing::pendingPresent=0;
+        Timing::exchange=0;
+        const auto startCamera = Timing::enabled && Timing::profileCamera && frame.RtIndependentCamera ? Timing::Now() : 0;
         Timing::NextFrame();
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
@@ -2413,8 +2482,11 @@ export namespace Upscaler
             if (!layerDepth) inputs[static_cast<size_t>(Protocol::Texture::Depth)] = nullptr;
             if (!frame.RtCoverageLayer) inputs[static_cast<size_t>(Protocol::Texture::Motion)] = nullptr;
         }
+        if (startCamera && rtActive) Timing::exchange=frameId+1;
+        Timing::flushBegin=Timing::flushEnd=0;
         const auto inputStart = Timing::Start();
         const bool submittedInputs = bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height);
+        const auto inputEnd = Timing::exchange ? Timing::Now() : 0;
         Timing::Add(TimingPart::InputCopies, inputStart);
         if (!submittedInputs)
         {
@@ -2484,8 +2556,11 @@ export namespace Upscaler
         shared.FrameId = ++frameId;
         shared.HudLess = frame.HudLess ? 1 : 0;
         const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
+        const auto sceneBegin = Timing::exchange ? Timing::Now() : 0;
         if (publishScene)
             publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0);
+        const auto sceneEnd = Timing::exchange ? Timing::Now() : 0;
+        int64_t posted=0;
         if (logDxrEvaluate)
             Log("DXR first Evaluate requested for frame %llu: prepare and submit inputs %llu ms, publish scene %llu ms",
                 frameId, publishStart - prepareInputsStart, GetTickCount64() - publishStart);
@@ -2516,6 +2591,15 @@ export namespace Upscaler
             }
             const auto outputStart = Timing::Start();
             const bool submitted = bridge->SubmitOutputs(outputs, outputValue, true);
+            if (Timing::exchange)
+            {
+                const auto end=Timing::Now();
+                Log("DXVK game_id=%llu hz=%lld begin=%lld input_begin=%lld flush_begin=%lld flush_end=%lld input_end=%lld publish_begin=%lld publish_end=%lld posted=%lld output_begin=%lld output_end=%lld input=%llu output=%llu layers=%u success=%u",
+                    frameId,Timing::frequency.QuadPart,startCamera,inputStart,Timing::flushBegin,Timing::flushEnd,
+                    inputEnd,sceneBegin,sceneEnd,posted,outputStart,end,inputValue,outputValue,shared.CameraLayers,unsigned(submitted));
+                if (submitted) Timing::pendingPresent=frameId;
+                Timing::exchange=0;
+            }
             Timing::Add(TimingPart::OutputCopies, outputStart);
             rtCopySubmitted = submitted && outputs[size_t(T::RtReflection)];
             rtGlassCopySubmitted = submitted && outputs[size_t(T::RtGlassReflection)];
@@ -2531,6 +2615,7 @@ export namespace Upscaler
         if (!bridge->WaitOnCpu())
         {
             Post(Protocol::Command::Evaluate);
+            if (Timing::exchange) posted=Timing::Now();
             // Cold driver pipeline creation can outlive a GPU queue wait.
             // Wait for submission before queueing the dependent copy during
             // startup, so the render thread can recover even if the helper dies.
@@ -2545,6 +2630,7 @@ export namespace Upscaler
         // CpuSyncTimeout for it. Allow extra startup time for driver pipeline creation.
         auto waitStart = Timing::Start();
         helper.Post(Protocol::Command::Evaluate);
+        if (Timing::exchange) posted=Timing::Now();
         const auto answer = helper.Collect(firstEvaluation ? StartupEvaluateTimeout : CpuSyncTimeout);
         bool answered = answer == HelperProcess::Answer::Ok;
         Timing::Add(TimingPart::CpuWait, waitStart);
@@ -2799,8 +2885,30 @@ export namespace Upscaler
     }
 
     // UpscalerTimingLog
-    void SetTimingLog(bool enabled)
+    bool HasCameraPresent() { return Timing::pendingPresent!=0; }
+
+    void MarkCameraReady(bool external)
     {
+        if (!Timing::pendingPresent) return;
+        Log("D3D9 ready_id=%llu before_present=%lld external=%u",Timing::pendingPresent,Timing::Now(),unsigned(external));
+        if (external) Timing::pendingPresent=0;
+    }
+
+    uint64_t TakeCameraPresent()
+    {
+        const auto id=Timing::pendingPresent;
+        Timing::pendingPresent=0;
+        return id;
+    }
+
+    void EndCameraPresent(uint64_t id,int64_t start)
+    {
+        Log("D3D9 present_id=%llu present_begin=%lld present_end=%lld",id,start,Timing::Now());
+    }
+
+    void SetTimingLog(bool enabled,bool rays=false)
+    {
+        Timing::profileCamera=rays;
         if (enabled && !Timing::enabled)
         {
             QueryPerformanceFrequency(&Timing::frequency);

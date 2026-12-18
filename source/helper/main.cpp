@@ -161,6 +161,13 @@ namespace
         return double(now.QuadPart) * scale;
     }
 
+    int64_t FrameQpc()
+    {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        return qpc.QuadPart;
+    }
+
     struct CpuInterval
     {
         double total{}, peak{};
@@ -269,6 +276,13 @@ namespace
             double ticksPerMs = 0.0;
             std::array<uint32_t, Frames> stampCounts{};
             std::array<Work, Frames> stampWork{};
+            struct Trace
+            {
+                uint64_t id{};
+                bool beforeWait=false, end=false;
+            };
+            std::array<Trace,Frames> trace{};
+            std::array<ComPtr<ID3D12GraphicsCommandList>,Frames> markers;
 
             bool Create(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type)
             {
@@ -303,7 +317,9 @@ namespace
         // GPU time of the helper's own work, a few timestamps a command list, read back once its allocator is reused
         // and logged every 300 frames: what the upscaler and the frame generation cost without the copies and the
         // waits on the game's side
-        static constexpr uint32_t StampsPerFrame = 4;
+        // Four existing stage boundaries, plus the end of the command list
+        // and a diagnostic timestamp immediately before the input fence.
+        static constexpr uint32_t StampsPerFrame = 6;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
         const uint64_t* queryData = nullptr;
@@ -350,16 +366,45 @@ namespace
         void Stamp(ID3D12GraphicsCommandList* cmd)
         {
             auto& r = *current;
-            if (!queryHeap || !r.ticksPerMs || r.stampCounts[r.frame] >= StampsPerFrame)
+            if (!queryHeap || !r.ticksPerMs || r.stampCounts[r.frame] >= 4u)
                 return;
             cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, r.stampBase + r.frame * StampsPerFrame + r.stampCounts[r.frame]++);
         }
 
-        // Before the frame's command list is closed
+        // The extra marker includes the queue submission gap around Wait.
+        void MarkBeforeInput(Ring& r)
+        {
+            const auto slot=r.frame;
+            if (!r.trace[slot].id || !queryHeap || &r!=&direct) return;
+            auto& marker=r.markers[slot];
+            // The main list is closed and the allocator is fenced by this
+            // same slot. Failure to allocate instrumentation is nonfatal.
+            if (!marker)
+            {
+                if (FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,r.allocators[slot].Get(),
+                    nullptr,IID_PPV_ARGS(&marker)))) return;
+            }
+            else if (FAILED(marker->Reset(r.allocators[slot].Get(),nullptr))) return;
+            const auto index=r.stampBase+slot*StampsPerFrame+5;
+            marker->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);
+            marker->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index,1,queryReadback.Get(),8ull*index);
+            if (FAILED(marker->Close())) { marker.Reset(); return; }
+            ID3D12CommandList* lists[]={marker.Get()};
+            r.queue->ExecuteCommandLists(1,lists);
+            r.trace[slot].beforeWait=true;
+        }
+
         void ResolveStamps()
         {
             auto& r = *current;
             auto first = r.stampBase + r.frame * StampsPerFrame;
+            if (r.trace[r.frame].id && queryHeap && r.stampCounts[r.frame])
+            {
+                auto* last=fog.pending ? fog.tail.Get() : r.list.Get();
+                last->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first+4);
+                last->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first+4,1,queryReadback.Get(),8ull*(first+4));
+                r.trace[r.frame].end=true;
+            }
             if (queryHeap && r.stampCounts[r.frame])
                 (fog.pending ? fog.tail.Get() : r.list.Get())->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, r.stampCounts[r.frame], queryReadback.Get(),
                     sizeof(uint64_t) * first);
@@ -379,6 +424,17 @@ namespace
             auto& g = gpuStats;
             if (work == Work::Evaluate && count >= 3)
             {
+                const auto& trace=r.trace[slot];
+                if (trace.id && trace.end)
+                {
+                    uint64_t gpu=0,qpc=0;
+                    const auto a=FrameQpc();
+                    if (FAILED(r.queue->GetClockCalibration(&gpu,&qpc))) qpc=0;
+                    const auto b=FrameQpc();
+                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
+                        trace.id,slot,t[0],t[4],trace.beforeWait?t[5]:0ull,trace.beforeWait?ms(5,0):-1.,
+                        ms(0,1),ms(1,2),ms(0,4),gpu,qpc,b-a,r.ticksPerMs);
+                }
                 ++g.evaluates;
                 g.inputsMs += ms(0, 1);
                 auto upscale = ms(1, 2);
@@ -503,6 +559,7 @@ namespace
                 ReadStamps(r, r.frame);
             r.stampCounts[r.frame] = 0;
             r.stampWork[r.frame] = work;
+            r.trace[r.frame]={};
             RequireGpu(SUCCEEDED(r.allocators[r.frame]->Reset()) &&
                 SUCCEEDED(r.list->Reset(r.allocators[r.frame].Get(), nullptr)), "frame allocator");
             return r.list.Get();
@@ -570,6 +627,7 @@ namespace
             auto& r = *current;
             ResolveStamps();
             RequireGpu(SUCCEEDED((fog.pending ? fog.tail.Get() : r.list.Get())->Close()), "queue submission");
+            if (execute && r.trace[r.frame].id) MarkBeforeInput(r);
             RequireGpu(SUCCEEDED(r.queue->Wait(inputFence.Get(), waitValue)), "queue submission");
             if (!execute) r.stampCounts[r.frame] = 0;
             if (execute) ExecuteFrameLists(r);
@@ -2405,10 +2463,14 @@ namespace
 
             shared.Progress = Protocol::EvaluateStage::Scene;
             const auto evaluateStart = GetTickCount64();
+            const auto received=FrameQpc();
+            uint32_t serial=0, cameraSerial=0;
             if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
             {
                 if (auto* packet = gameScene.Acquire(shared.GameProcessId))
                 {
+                    serial=packet->Serial;
+                    cameraSerial=packet->FrameSerial;
                     const bool updated = packet->Serial != packet->SeenSerial;
                     // Keep Scene::Build on the direct queue so it never contends with asyncFog/clouds
                     // on device.compute.queue or races with single-buffered scene upload heaps.
@@ -2468,7 +2530,11 @@ namespace
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
             ID3D12Resource* reflected = nullptr;
+            const bool traceCamera=dxrFrame && independent && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Profile);
+            const auto beginSlot=traceCamera?FrameQpc():0;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
+            const auto acquired=traceCamera?FrameQpc():0;
+            if (traceCamera) device.direct.trace[device.direct.frame].id=frame.frameId;
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
             const auto reflectionsStart = GetTickCount64();
@@ -2657,12 +2723,17 @@ namespace
             if (logDxrEvaluate) Log("DXR first Evaluate: backend result %d, submitting frame", int(evaluated));
             shared.Progress = Protocol::EvaluateStage::Submit;
             const auto submitStart = GetTickCount64();
+            const auto submitting=traceCamera?FrameQpc():0;
             // Answered once the output is in the shared texture
             if (device.cpuSync)
                 evaluated = device.SubmitFrameAndWait() && evaluated;
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
+            if (traceCamera)
+                Log("DX12 helper_id=%llu frame=%u epoch=%u serial=%u camera_serial=%u input=%llu output=%llu received=%lld begin_slot=%lld acquired=%lld submitting=%lld submitted=%lld cpu_sync=%u success=%u",
+                    frame.frameId,rtFrame->FrameIndex,rtFrame->SceneEpoch,serial,cameraSerial,shared.WaitValue,shared.SignalValue,
+                    received,beginSlot,acquired,submitting,FrameQpc(),unsigned(device.cpuSync),unsigned(evaluated));
             // A cleared reflection while PSOs compile is a successful upscale,
             // but the first actual dispatch still needs the startup watchdog.
             // During this handshake the game has not queued its output wait.

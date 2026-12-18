@@ -1043,7 +1043,9 @@ namespace DxrReflections
                 const bool volumes = cameraRays && !(scene.RasterDisabled() & Protocol::RasterDisable::ReceiverGrid);
                 const bool limitEmitters = cameraRays && frame->Fx.Debug==21u &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::FarEmitters);
-                if (volumes && cb.lightCount) scene.Receivers(raster.receivers,cb.eyePosition);
+                const bool census = cameraRays && ((frame->Flags & F::Profile) || cb.frame%60u == 0u);
+                if (volumes && cb.lightCount && (census || frame->Fx.Debug==21u))
+                    scene.Receivers(raster.receivers,cb.eyePosition);
                 else raster.receivers.valid=false;
                 HeightMasks heights{};
                 UINT farGuides=0,signGuides=0,windowCount=0;
@@ -1418,7 +1420,6 @@ namespace DxrReflections
                     hybridInfo.features |= UINT(raster.pressure*8.f) << 4;
                 // Collect a complete census once per window in normal play.
                 // Profiling mode counts every frame, including independent PT.
-                const bool census = cameraRays && ((frame->Flags & F::Profile) || cb.frame%60u == 0u);
                 if (census)
                 {
                     hybridInfo.features |= HybridInfo::Census;
@@ -2365,7 +2366,7 @@ namespace DxrReflections
         uint32_t uploadedBindlessVersion[FrameSlots]{};
         uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
         bool bindlessInitialized[FrameSlots]{};
-        static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 20, ComputeTicks = 5;
+        static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 20, ComputeTicks = 5, LampTicks = 4;
         RasterTimings lastTimings{};
         static_assert(RasterTicks == 1 + RasterTimings::Count);
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
@@ -3050,7 +3051,7 @@ namespace DxrReflections
             {
                 D3D12_QUERY_HEAP_DESC qhDesc{};
                 qhDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-                qhDesc.Count = (RasterTicks + ComputeTicks) * FrameSlots;
+                qhDesc.Count = (RasterTicks + ComputeTicks + LampTicks) * FrameSlots;
                 if (SUCCEEDED(device->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(&queryHeap))))
                 {
                     const D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };

@@ -107,11 +107,14 @@ namespace DxrReflections
 
         // Bound the influence of prior observations. Unseen lights can still
         // enter the atlas and all unselected lights retain ray visibility.
-        static float Score(unsigned mapped,unsigned rays,bool refreshed)
+        static float Score(unsigned mapped,unsigned rays,bool refreshed,float refreshMs=0.f)
         {
             const float tests=float(mapped)+float(rays);
             const float weight=std::sqrt((tests+4096.f)/65536.f);
-            return std::clamp(weight*(refreshed?0.8f:1.f),0.25f,4.f);
+            // Include the measured cost of all six faces, with a bounded
+            // penalty so one transient stall cannot evict a busy light.
+            const float cost=refreshed ? 0.25f+std::clamp(refreshMs,0.f,0.75f) : 0.f;
+            return std::clamp(weight/(1.f+cost),0.25f,4.f);
         }
     };
 }

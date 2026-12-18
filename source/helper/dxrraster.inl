@@ -1,7 +1,8 @@
 // Private members of Pass. Draw packet uploads and telemetry follow the
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
 static constexpr UINT RasterSurfaceStride = 10u * sizeof(uint32_t);
-static constexpr UINT RasterCountsOffset = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
+static constexpr UINT LampReadback = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
+static constexpr UINT RasterCountsOffset = LampReadback + LampTicks*sizeof(uint64_t);
 static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
 static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
@@ -256,7 +257,7 @@ void CreateRasterClouds()
     r.skyTransmittanceLut = CreateUavTexture(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
-// Read only the fenced slot. The fog interval includes any remaining queue wait.
+// Read only the fenced slot. Join and fog have separate direct queue intervals.
 void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scene, LogFunction log)
 {
     auto& r = raster;
@@ -356,27 +357,39 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             if (sources.lamps.size()==sample.lights)
             {
                 auto& demand=r.demand;
-                demand.previous.clear();
-                demand.epoch=sample.epoch;
-                demand.frame=sample.frame;
+                // Profiling must not accelerate adaptation.
+                const bool feedback=sample.frame%60u==0u;
+                if (feedback)
+                {
+                    demand.previous.clear();
+                    demand.epoch=sample.epoch;
+                    demand.frame=sample.frame;
+                }
                 UINT empty=0,unvisited=0,unlit=0,windows=0,usedWindows=0;
                 for (UINT i=0;i<sample.lights;++i)
                 {
                     const auto& lamp=sources.lamps[i];
                     const auto* row=events+FrameCounterWords+SourceWords*i;
                     bool refresh=false;
+                    double refreshMs=0;
                     for (unsigned j=0;j<2;++j)
-                        if (sources.selected[j]==i+1) refresh=(sources.refresh&(1u<<j))!=0;
+                        if (sources.selected[j]==i+1 && (sources.refresh&(1u<<j)))
+                        {
+                            refresh=true;
+                            uint64_t stamp[2]{};
+                            std::memcpy(stamp,counters+LampReadback/4+4*j,sizeof(stamp));
+                            if (stamp[1]>stamp[0]) refreshMs=double(stamp[1]-stamp[0])*1000./timestampFreq;
+                        }
                     empty+=!sources.reachable[i];
                     unvisited+=!row[0] && !row[1];
                     unlit+=!row[7];
                     if (lamp.Flags&Protocol::LightFlags::Window) { ++windows; usedWindows+=row[7]!=0; }
-                    if (mode==21u && (lamp.Flags&(Protocol::LightFlags::Lamp|Protocol::LightFlags::OccludeFill)))
-                        demand.previous.push_back({lamp,LightDemand::Score(row[4],row[5],refresh)});
-                    if (sample.profile && !(sample.frame%60u))
-                        log("DX12 light_frame=%u epoch=%u mode=%u id=%u flags=%u x=%.3f y=%.3f z=%.3f radius=%.3f receiver=%u primary=%u secondary=%u range=%u qualified=%u mapped=%u queries=%u blocked=%u lit=%u refreshed=%u",
+                    if (feedback && mode==21u && (lamp.Flags&(Protocol::LightFlags::Lamp|Protocol::LightFlags::OccludeFill)))
+                        demand.previous.push_back({lamp,LightDemand::Score(row[4],row[5],refresh,float(refreshMs))});
+                    if (sample.profile && (feedback || refresh))
+                        log("DX12 light_frame=%u epoch=%u mode=%u id=%u flags=%u x=%.3f y=%.3f z=%.3f radius=%.3f receiver=%u primary=%u secondary=%u range=%u qualified=%u mapped=%u queries=%u blocked=%u lit=%u refreshed=%u refresh_ms=%.6f",
                             sample.frame,sample.epoch,mode,i,lamp.Flags,lamp.Position[0],lamp.Position[1],lamp.Position[2],
-                            1.f/lamp.InverseRadius,unsigned(sources.reachable[i]),row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],unsigned(refresh));
+                            1.f/lamp.InverseRadius,unsigned(sources.reachable[i]),row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],unsigned(refresh),refreshMs);
                 }
                 auto& fields=lastTimings.events;
                 fields[106]=sources.farGuides;
@@ -414,13 +427,16 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             // including for the scene counts and queue lengths.
             std::string line;
             line.reserve(3800);
-            if (counters[8])
             {
                 static constexpr const char* groups[]={"architecture","prop","rigid","skinned","other"};
                 static constexpr const char* metrics[]={"_input","_frustum","_hiz","_draw","_triangles"};
                 for (unsigned g=0;g<std::size(groups);++g)
-                    for (unsigned m=0;m<GroupWords;++m)
-                        line+=" "+std::string(groups[g])+metrics[m]+"="+std::to_string(events[GroupStart+g*GroupWords+m]);
+                {
+                    line+=" "+std::string(groups[g])+"_hits="+std::to_string(events[GroupStart+5*GroupWords+g]);
+                    if (counters[8])
+                        for (unsigned m=0;m<GroupWords;++m)
+                            line+=" "+std::string(groups[g])+metrics[m]+"="+std::to_string(events[GroupStart+g*GroupWords+m]);
+                }
             }
             line += " gpu_ms="+std::to_string(t.gpu[r.measurements]);
             line += " lamp_maps="+std::to_string(sample.lampMaps);
