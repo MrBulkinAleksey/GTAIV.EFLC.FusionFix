@@ -112,12 +112,16 @@ python tools/dxr_audit.py --benchmarks hybrid-base.csv hybrid-budget.csv pt-base
 
 Check `camera_budget_ms` and `camera_level` on individual samples. A changing level means the window includes adaptation. Use another full census run for event counts. Compare both median and p95 GPU times with the budget off and on. Verify frame pacing separately in the game.
 
-### Repeat a PT comparison
+### Repeat a PT or Hybrid comparison
 
 ```powershell
 python tools/pt_compare.py $helper street.ffscene run-01 --frame 180 --variants 223 351 607 8287 --label "commit, adapter, driver"
 python tools/pt_compare.py $helper street.ffscene run-02 --frame 180 --variants 32863 --channels beauty segment1 validity
+python tools/pt_compare.py $helper street.ffscene run-03 --mode 22 --budget 0 --stability --variants 536871007:1 1073741919:1 95:128
+python tools/pt_compare.py $helper street.ffscene run-04 --mode 21 --budget 0 --stability --variants 536871007:8 1073741919:8
 ```
+
+The optional stability run produces one raw CSV per configuration and a separate `stability.csv` summary. Compare the pooled RMS and the p95 of per-frame changes. The script checks the effective sampling domains, GPU target and frame continuity. `--budget` applies to benchmark and stability runs. Image exports keep the recorded camera budget and the reference always uses PT. Hybrid supports only the beauty export.
 
 Use a new directory per run. Each variant gets A/B/A then B/A/B against the base (95 by default). The script checks the actual mask, dimensions and queue configuration across 60 samples per run. It excludes periodic census frames from the timing percentiles and collects one fully profiled run per mask separately. Compare the spread of repeated base measurements before interpreting changes in `summary.csv`. Keep `--resubmit 0` and `--resubmit 1` runs separate. Use `tools/dxr_audit.py --benchmarks` on the raw census CSVs for individual queues. Optional image exports use the selected frame with eight preceding frames, and a frozen reference with 128 samples by default.
 

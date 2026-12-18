@@ -1,31 +1,73 @@
-"""Run frozen PT comparisons with the native Windows helper. Keep every input and result local."""
+"""Run frozen PT or Hybrid comparisons with the native Windows helper. Keep every input and result local."""
 import argparse
 import csv
 import hashlib
 import json
 import math
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 
 
-def measure(path, mask, frame, profile):
+@dataclass(frozen=True)
+class Sampling:
+    mask: int
+    domains: int = 7
+
+    def __str__(self):
+        return str(self.mask) if self.domains == 7 else f"{self.mask}:{self.domains}"
+
+    @property
+    def tag(self):
+        # Windows filenames cannot contain the command-line separator.
+        return str(self).replace(":", "-d")
+
+
+def parse_sampling(text):
+    parts = text.split(":")
+    if len(parts) > 2 or not all(p.isascii() and p.isdecimal() for p in parts):
+        raise argparse.ArgumentTypeError("expected MASK or MASK:DOMAINS")
+    selection = Sampling(*map(int, parts))
+    if selection.mask >= (1 << 32) or selection.mask & 32 or selection.domains > 255:
+        raise argparse.ArgumentTypeError("invalid interactive sampling mask or domain bits")
+    return selection
+
+
+def read_samples(path, stability=False):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
             raise ValueError(f"{path}: missing or duplicate CSV fields")
-        rows = [r for r in reader if r["stat"] == "sample"]
-    if len(rows) != 60 or any(None in r or None in r.values() for r in rows):
-        raise ValueError(f"{path}: expected 60 complete camera samples")
+        rows = [r for r in reader if stability or r["stat"] == "sample"]
+    count = 128 if stability else 60
+    if len(rows) != count or any(None in r or None in r.values() for r in rows):
+        raise ValueError(f"{path}: expected {count} complete camera samples")
+    return rows
+
+
+def camera_metadata(rows, path, selection, frame, mode, budget, extra=()):
     metadata = {}
-    for key in ("source", "mode", "width", "height", "capacity_width", "capacity_height", "disable",
-                "perf", "sampling", "split_mask", "hit_batches", "film_queue", "film_slots"):
+    for key in ("source", "mode", "width", "height", "sampling", *extra):
         values = {int(r[key]) for r in rows}
         if len(values) != 1:
             raise ValueError(f"{path}: {key} changed during measurement")
         metadata[key] = values.pop()
-    if metadata["mode"] != 22 or metadata["sampling"] != mask or (frame and metadata["source"] != frame):
+    if metadata["mode"] != mode or metadata["sampling"] != selection.mask or (frame and metadata["source"] != frame):
         raise ValueError(f"{path}: unexpected mode, frame or sampling mask")
+    if any(int(r.get("sampling_domains", 7)) != selection.domains for r in rows):
+        raise ValueError(f"{path}: unexpected sampling domains")
+    metadata["sampling_domains"] = selection.domains
+    if budget is not None and any(int(r.get("camera_budget_ms", -1)) != budget for r in rows):
+        raise ValueError(f"{path}: unexpected camera budget")
+    return metadata
+
+
+def measure(path, selection, frame, profile, mode=22, budget=None):
+    rows = read_samples(path)
+    metadata = camera_metadata(rows, path, selection, frame, mode, budget,
+                               ("capacity_width", "capacity_height", "disable", "perf", "split_mask",
+                                "hit_batches", "film_queue", "film_slots"))
     # Normal play collects a periodic census. Keep it out of the timing series.
     times = sorted(float(r["total_ms"]) for r in rows if int(r["census"]) == profile)
     if len(times) < (60 if profile else 58) or not all(math.isfinite(t) and t > 0 for t in times):
@@ -45,14 +87,46 @@ def measure(path, mask, frame, profile):
                 p50_ms=median(times), p95_ms=times[math.ceil(0.95 * len(times))-1])
 
 
+def stability_report(path, selection, frame, mode, budget):
+    rows = read_samples(path, stability=True)
+    metadata = camera_metadata(rows, path, selection, frame, mode, budget, ("camera_budget_ms", "pixels"))
+    expected = ((metadata["width"] + 3) // 4) * ((metadata["height"] + 3) // 4)
+    if not expected or metadata["pixels"] != expected:
+        raise ValueError(f"{path}: invalid sample grid")
+    levels = sorted({int(row["camera_level"]) for row in rows})
+    if levels[0] < 0 or levels[-1] > 8:
+        raise ValueError(f"{path}: invalid camera level")
+    first = int(rows[0]["frame"])
+    if any(int(row["frame"]) != (first + i) % (1 << 32) for i, row in enumerate(rows)):
+        raise ValueError(f"{path}: incomplete temporal sequence")
+    result = dict(file=path.name, **metadata, camera_levels=" ".join(map(str, levels)), first_frame=first)
+    for lag in (0, 1, 4, 8, 64):
+        key = f"log_rms_{lag}" if lag else "mean_luma"
+        if any(row[key] for row in rows[:lag]):
+            raise ValueError(f"{path}: premature {key} observation")
+        values = sorted(float(row[key]) for row in rows[lag:])
+        if not all(math.isfinite(v) and v >= 0 for v in values):
+            raise ValueError(f"{path}: invalid {key}")
+        if lag:
+            result[key] = math.sqrt(math.fsum(v * v for v in values) / len(values))
+            result[key + "_p95"] = values[math.ceil(0.95 * len(values))-1]
+        else:
+            result[key] = math.fsum(values) / len(values)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("helper", type=Path)
     parser.add_argument("scene", type=Path)
     parser.add_argument("output", type=Path, help="new directory for the raw CSVs and summary")
     parser.add_argument("--frame", type=int, default=0, help="one-based frame number, zero selects the last")
-    parser.add_argument("--base", type=int, default=95)
-    parser.add_argument("--variants", type=int, nargs="+", default=[223, 351, 607, 8287])
+    parser.add_argument("--mode", type=int, choices=(21, 22), default=22)
+    parser.add_argument("--budget", type=int, help="override timing and stability GPU target in ms, zero disables")
+    parser.add_argument("--stability", action="store_true", help="add an untimed 128-frame luminance study")
+    parser.add_argument("--base", type=parse_sampling, default=Sampling(95))
+    parser.add_argument("--variants", type=parse_sampling, nargs="+", metavar="MASK[:DOMAINS]",
+                        default=[Sampling(m) for m in (223, 351, 607, 8287)])
     parser.add_argument("--resubmit", type=int, choices=(0, 1), default=1)
     parser.add_argument("--channels", nargs="+", default=[], help="optional linear outputs, e.g. beauty sun-specular")
     parser.add_argument("--samples", type=int, default=128)
@@ -62,7 +136,11 @@ def main():
     if not 0 <= args.frame <= 600 or not 1 <= args.samples <= 600:
         parser.error("frame must be 0..600 and samples 1..600")
     masks = [args.base, *args.variants]
-    if len(set(masks)) != len(masks) or any(m < 0 or m >= (1 << 32) or m & 32 for m in masks):
+    if args.budget is not None and not 0 <= args.budget <= 100:
+        parser.error("camera budget must be 0..100")
+    if args.mode == 21 and any(c != "beauty" for c in args.channels):
+        parser.error("Hybrid exports support only beauty")
+    if len(set(masks)) != len(masks):
         parser.error("specify distinct interactive or diagnostic masks")
     if len(set(args.channels)) != len(args.channels) or any(
             not c.replace("-", "").isalnum() for c in args.channels):
@@ -70,7 +148,9 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = dict(helper=str(helper), sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
-                    scene=str(scene), frame=args.frame, label=args.label, masks=masks, resubmit=args.resubmit)
+                    scene=str(scene), frame=args.frame, label=args.label, resubmit=args.resubmit,
+                    masks=[m.mask if m.domains == 7 else str(m) for m in masks], mode=args.mode,
+                    budget=args.budget, stability=args.stability)
     (output / "run.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     def run(command, name, *options):
@@ -82,26 +162,41 @@ def main():
             raise ValueError(f"missing helper output {dest}")
         return dest
 
+    def capture(command, name, selection, profile):
+        budget = [] if args.budget is None else [args.budget]
+        return run(command, name, args.mode, args.frame, 0, profile, args.resubmit, selection, *budget)
+
     writer = None
     with (output / "summary.csv").open("x", encoding="utf-8", newline="") as stream:
         for variant in args.variants:
             for index, mask in enumerate((args.base, variant, args.base, variant, args.base, variant)):
-                path = run("benchmark", f"v{variant}-{index}-{mask}.csv", 22, args.frame, 0, 0, args.resubmit, mask)
-                result = measure(path, mask, args.frame, 0)
+                path = capture("benchmark", f"v{variant.tag}-{index}-{mask.tag}.csv", mask, 0)
+                result = measure(path, mask, args.frame, 0, args.mode, args.budget)
                 if writer is None:
                     writer = csv.DictWriter(stream, fieldnames=result.keys())
                     writer.writeheader()
                 writer.writerow(result)
                 stream.flush()
         for mask in masks:
-            path = run("benchmark", f"census-{mask}.csv", 22, args.frame, 0, 1, args.resubmit, mask)
-            writer.writerow(measure(path, mask, args.frame, 1))
+            path = capture("benchmark", f"census-{mask.tag}.csv", mask, 1)
+            writer.writerow(measure(path, mask, args.frame, 1, args.mode, args.budget))
+
+    if args.stability:
+        with (output / "stability.csv").open("x", encoding="utf-8", newline="") as stream:
+            for index, mask in enumerate(masks):
+                path = capture("stability", f"stability-{mask.tag}.csv", mask, 0)
+                result = stability_report(path, mask, args.frame, args.mode, args.budget)
+                if not index:
+                    writer = csv.DictWriter(stream, fieldnames=result.keys())
+                    writer.writeheader()
+                writer.writerow(result)
+                stream.flush()
 
     for channel in args.channels:
         suffix = [] if channel == "beauty" else [channel]
         run("reference", f"reference-{channel}.pfm", args.samples, args.frame, *suffix)
         for mask in masks:
-            run("replay", f"{mask}-{channel}.pfm", 22, args.frame, 8, "-", "-", mask, *suffix)
+            run("replay", f"{mask.tag}-{channel}.pfm", args.mode, args.frame, 8, "-", "-", mask, *suffix)
 
 
 if __name__ == "__main__":

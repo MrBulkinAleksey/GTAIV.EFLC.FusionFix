@@ -114,6 +114,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **4b stability** adds a separate frozen-view run. After 128 warmup frames collect 128 linear luminance observations at one fixed pixel per 4×4 block. Check mean energy and RMS log-luminance differences at lags 1, 4, 8 and 64. Readback frames are excluded from GPU comparisons. A live camera sequence is still needed for ghosting and disocclusion.
 
+**4b comparisons** use `pt_compare.py --mode 21` or `--mode 22` with `--budget 0 --stability`. The output separates timing, census and luminance runs. Compare plain 95 with 536871007:1, 1073741919:1 and 95:128 first. Repeat per domain where counters confirm the feature ran. See [replay commands](scene-replay.md#repeat-a-pt-or-hybrid-comparison).
+
 **8b** changes the inline and split first glossy ray masks in `dxrgbuffer.hlsli` when camera-only detail is present. Select the original mesh at a cone spread of at least 0.015 beyond the pixel cone. Displaced pages stay shared by both masks. Later diffuse rays already use the parent when available. Keep primary, sharp film, shadow and reference passes unchanged. Compare 95 against 2147483743 with detail enabled in both split and inline dispatches. If both detail counters are zero the recording did not exercise the change.
 
 ## Validation log
@@ -141,6 +143,7 @@ A checked item means the code is present. Record CI and visual or performance re
 | 4b controls | Mask parsing and rollback tests added | Pending | Compare isolated domains with identical recordings |
 | 4b sequences | Extended stratification, address and checker tests | Pending | Inspect temporal stability, area shadows, GI and survival rates |
 | 4b stability | Added lag, ring wrap, edge and reset tests | Pending | Compare static output and inspect recordings in motion |
+| 4b comparisons | CSV, domain separation and temporal validation tests added | Pending | Compare separate Hybrid and PT runs at the same camera level |
 | 8b | Static review and unsigned mask and cone tests added | Pending | Compare silhouettes, reflections, leaks and traversal time with detail pages active |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

@@ -1,7 +1,12 @@
 """Regression cases for camera census reports from logs and replay CSVs."""
+import argparse
+import csv
+import tempfile
 import unittest
+from pathlib import Path
 
 from tools.dxr_audit import cache_report
+from tools.pt_compare import Sampling, parse_sampling, stability_report
 
 
 class EndpointReport(unittest.TestCase):
@@ -33,3 +38,46 @@ class EndpointReport(unittest.TestCase):
         self.assertEqual(enabled["bounce_p50_ms"], 11.5)
         self.assertEqual(enabled["bounce_p95_ms"], 12)
         self.assertEqual(disabled["frames"], 1)
+
+
+class SamplingComparison(unittest.TestCase):
+    def test_domain_mask_validation_and_filenames(self):
+        self.assertEqual(parse_sampling("95:7"), parse_sampling("95"))
+        self.assertEqual(parse_sampling("536871007:64").tag, "536871007-d64")
+        self.assertEqual(str(parse_sampling("2147483743:255")), "2147483743:255")
+        for value in ("32:1", "95:-1", "95:256", "95:", ":0", "1:2:3", "4294967296"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                parse_sampling(value)
+
+    def test_validate_stability_and_keep_lag_windows_separate(self):
+        rows = []
+        for i in range(128):
+            row = dict(source=5, mode=21, width=9, height=7, pixels=6, sampling=95, sampling_domains=128,
+                       frame=(0xfffffff0 + i) % (1 << 32), camera_budget_ms=0, camera_level=0, mean_luma=1)
+            for lag in (1, 4, 8, 64):
+                row[f"log_rms_{lag}"] = "" if i < lag else int(i >= 96)
+            rows.append(row)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "stability.csv"
+
+            def report():
+                with path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+                    writer.writeheader()
+                    writer.writerows(rows)
+                return stability_report(path, Sampling(95, 128), 5, 21, 0)
+
+            result = report()
+            self.assertAlmostEqual(result["log_rms_64"], 0.5**0.5)
+            self.assertEqual(result["log_rms_64_p95"], 1)
+            for key, changed in (("frame", 42), ("sampling_domains", 7), ("camera_budget_ms", 20),
+                                 ("log_rms_1", "nan"), ("log_rms_64", 0), ("pixels", 5)):
+                original = rows[4][key]
+                rows[4][key] = changed
+                with self.assertRaises(ValueError):
+                    report()
+                rows[4][key] = original
+
+    def test_cache_reports_do_not_mix_domains(self):
+        groups = list(cache_report([dict(film_slots=0, sampling_domains=d) for d in (1, 1, 2)]))
+        self.assertEqual([r["frames"] for r in groups], [2, 1])
