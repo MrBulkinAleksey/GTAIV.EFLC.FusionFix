@@ -153,17 +153,19 @@ namespace DxrScene
                     if (QueryPerformanceFrequency(&frequency))
                     {
                         const double ms=1000.0/frequency.QuadPart;
-                        log("DX12 build_frame=%u epoch=%u serial=%u build_ms=%.6f allocator_wait_ms=%.6f submitted=%u dynamic_prefix=%u placed=%u shadow_instances=%u meshes_built=%u rejected=%u geometry_bytes=%u texture_bytes=%u metadata_bytes=%llu instance_bytes=%llu tlas_rebuild=%u tlas_update=%u tlas_skip=%u tlas_capacity=%u detail_pages=%u detail_source=%u detail_shown=%u",
+                        log("DX12 build_frame=%u epoch=%u serial=%u build_ms=%.6f allocator_wait_ms=%.6f submitted=%u dynamic_prefix=%u placed=%u shadow_instances=%u meshes_built=%u rejected=%u geometry_bytes=%u texture_bytes=%u metadata_bytes=%llu instance_bytes=%llu tlas_rebuild=%u tlas_update=%u tlas_skip=%u tlas_capacity=%u detail_pages=%u detail_source=%u detail_shown=%u held_covers=%u prefix_reject=%u",
                             shared->Frame.FrameIndex,sceneEpoch,shared->Serial,(end.QuadPart-begin.QuadPart)*ms,(waitTicks-oldWait)*ms,
                             shared->InstanceCount,shared->DynamicCount,placedInstances,shadowCount,built,rejectedMeshes,
                             shared->GeometryBytes,shared->TextureBytes,static_cast<unsigned long long>(metaBytes-oldMeta),
                             static_cast<unsigned long long>(instanceBytes-oldInstances),rebuilt-oldRebuild,updated-oldUpdate,skipped-oldSkip,
-                            worldCount ? worldCount : tlasPoolSize,detail.active,detail.original,detail.triangles);
+                            worldCount ? worldCount : tlasPoolSize,detail.active,detail.original,detail.triangles,detail.held,staticReject);
                     }
                 }
                 if (detail.stream && DetailEnabled() &&
                     (buildTick%60u==0 || profileScene))
                 {
+                    log("Geometry hold: %u static covers, prefix rejection flags %u, canonical keys %u",
+                        detail.held,staticReject,unsigned(canonicalDetail));
                     log("Geometry pages: %u visible, %u waiting, %zu resident, %.1f MiB, %llu generated, %llu from disk, "
                         "%u deferred objects, %u tickets, LOD 0/1/2 %u/%u/%u, triangles %u -> %u, %u pages >=1 mm, peak %.3f mm",
                         detail.active,detail.waiting,detail.pages.size(),detail.bytes/1048576.0,
@@ -591,6 +593,8 @@ namespace DxrScene
         mutable VisibilityGrid staticGrid{};
         struct Footprint { float lo[2], hi[2]; uint32_t key; };
         std::vector<Footprint> footprints;
+        bool canonicalDetail = false;
+        uint32_t staticReject = 0;
         // Only diffuse bindings participate in the static coverage map,
         // opacity micromaps and resident metadata's missing-texture fallback.
         std::bitset<Protocol::MaxTextureSlots> staticDiffuse;
@@ -3142,11 +3146,16 @@ namespace DxrScene
             sceneInput = detail.active ? detail.expanded.data() : shared->Instances;
             const auto* prefixBegin = sceneInput;
             const auto dense = [&](const auto& inst) {
-                const bool page = detail.active && detail.roles[&inst-prefixBegin];
+                const auto role = detail.active ? detail.roles[&inst-prefixBegin] : 0;
+                const bool page = role==1 || role==2;
                 return !inst.ResidencyOnly() && (page ? detail.pages : bottoms).contains(inst.Id);
             };
             // Feedback can change topology even on a producer motion packet.
-            const bool motionPacket = shared->MotionOnly && detail.layout==detail.previousLayout;
+            const bool canonical = !(RasterDisabled() & Protocol::RasterDisable::DetailKeys);
+            const bool sameKeys = canonical==canonicalDetail;
+            canonicalDetail = canonical;
+            const bool sameLayout = detail.layout==detail.previousLayout;
+            const bool motionPacket = sameKeys && shared->MotionOnly && sameLayout;
             const auto* fixed = prefixBegin + dynamic;
             const bool pinnedTail = previousStaticPins && previousDynamicCount == dynamic &&
                 previousDescs.size() == total && placedInstances + previousStaticPins == total &&
@@ -3161,6 +3170,11 @@ namespace DxrScene
                 dynamic <= total && comparable && previousDynamicCount == dynamic &&
                 std::all_of(prefixBegin,fixed,dense);
             const bool ordered = options.stableSlots;
+            staticReject = unsigned(!shared->MotionOnly) | (unsigned(!sameLayout)<<1) |
+                (unsigned(evicted)<<2) | (unsigned(staticDiffuseChanged)<<3) |
+                (unsigned(newBottoms!=0)<<4) | (unsigned(pageUpload)<<5) |
+                (unsigned(!comparable)<<6) | (unsigned(previousDynamicCount!=dynamic)<<7) |
+                (unsigned(!sameOrdering || !sameKeys)<<8);
             bool reuseStatic = motion;
             bool geometryChanged = false;
             if (!motion)
@@ -3173,7 +3187,7 @@ namespace DxrScene
                     (total > dynamic && std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)) != 0);
                 const bool sameTail = ordered && oldSize == total && previousDynamicCount == dynamic &&
                     total > dynamic && !geometryChanged;
-                reuseStatic = sameTail && comparable && !newBottoms && !pageUpload && !staticDiffuseChanged && !evicted &&
+                reuseStatic = sameKeys && sameTail && comparable && !newBottoms && !pageUpload && !staticDiffuseChanged && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
                     std::all_of(prefixBegin,fixed,dense);
                 if (ordered)
@@ -3273,7 +3287,8 @@ namespace DxrScene
                     if (i >= dynamic) ++previousStaticPins;
                     continue;
                 }
-                const bool page = detail.active && detail.roles[i];
+                const auto role = detail.active ? detail.roles[i] : 0;
+                const bool page = role==1 || role==2;
                 auto& pool = page ? detail.pages : bottoms;
                 const auto found = pool.find(instance.Id);
                 if (found == pool.end())
@@ -3289,10 +3304,17 @@ namespace DxrScene
                 {
                     staticStorefronts += storefront;
                     staticEmissives += emissive;
-                    // Hash scene content independently of placement order and BLAS addresses.
+                }
+                // A normal-only page never replaces the parent's shadow geometry.
+                // Keep one key for the unmodified placement. Displaced covers
+                // still hash the actual geometry, including all page IDs.
+                if (i >= dynamic && !(canonical && role==1))
+                {
+                    auto physical = instance;
+                    if (canonical && role==3) physical.SetCameraVisible(true);
                     auto& box = footprints.emplace_back();
                     box.key = 2166136261u;
-                    for (auto word : std::bit_cast<std::array<uint32_t,sizeof(instance)/4>>(instance))
+                    for (auto word : std::bit_cast<std::array<uint32_t,sizeof(instance)/4>>(physical))
                         box.key = (box.key ^ word)*16777619u;
                     if (instance.DiffuseTextureSlot && instance.DiffuseTextureSlot <= coverage.size())
                     {

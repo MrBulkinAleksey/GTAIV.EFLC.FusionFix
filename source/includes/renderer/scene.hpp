@@ -670,7 +670,11 @@ namespace RenderScene
         constexpr uint32_t StaticHistory = 256u, BounceQueue = 512u, BounceCache = 1024u;
         // Bits 11..19 are packed raster experiments.
         constexpr uint32_t HybridMaps = 1u << 20, HybridFilm = 1u << 21, HybridGI = 1u << 22;
-        constexpr uint32_t UserMask = HybridMaps | HybridFilm | HybridGI | HiZ | Reservoirs | Spatial | Adaptive | Repair | SkipScreen |
+        constexpr uint32_t DetailHold = 1u << 23, DetailKeys = 1u << 24, ReceiverGrid = 1u << 25;
+        constexpr uint32_t LampFeedback = 1u << 26, DiffuseRate = 1u << 27, FarEmitters = 1u << 28;
+        constexpr uint32_t PinDetail = 1u << 29; // diagnostic, hold until view or content changes
+        constexpr uint32_t UserMask = DetailHold | DetailKeys | ReceiverGrid | LampFeedback | DiffuseRate | FarEmitters | PinDetail |
+            HybridMaps | HybridFilm | HybridGI | HiZ | Reservoirs | Spatial | Adaptive | Repair | SkipScreen |
             SkipAO | StaticHistory | BounceQueue | BounceCache;
     }
 

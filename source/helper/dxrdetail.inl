@@ -82,8 +82,23 @@ struct DetailAsset
     unsigned priority=0;
     uint32_t lastForeground=0;
 };
+struct DetailCover
+{
+    std::vector<uint64_t> ids;
+    bool displaced;
+    uint64_t parent;
+    unsigned priority;
+    float transform[3][4];
+};
 struct DetailState
 {
+    // Relative to the static suffix. A change to the dynamic prefix alone
+    // must not move the selection to a different placement.
+    std::map<unsigned,DetailCover> stable;
+    Protocol::Detail::V anchor{},direction{};
+    float focal=0;
+    uint32_t selectedAt=0,mode=0;
+    unsigned held=0;
     DetailBatch batch;
     std::unordered_map<uint64_t,Bottom> pages;
     std::unordered_map<uint64_t,DetailAsset> assets;
@@ -269,6 +284,8 @@ void ResetDetail()
     detail.roles.clear();
     detail.layout.clear();
     detail.previousLayout.clear();
+    detail.stable.clear();
+    detail.selectedAt=detail.held=0;
     detail.sourceBytes=detail.bytes=detail.reclaim=0;
     detail.view={};
     detail.feedback={};
@@ -288,6 +305,8 @@ void PrepareDetail(std::vector<Bottom*>& added)
     detail.previousLayout.swap(detail.layout);
     detail.layout.clear();
     detail.dynamic=shared->DynamicCount;
+    detail.held=0;
+    const auto previousPages=detail.active;
     detail.active=detail.waiting=detail.deferred=detail.original=detail.triangles=0;
     auto& distribution=detail.distribution;
     distribution={};
@@ -310,13 +329,77 @@ void PrepareDetail(std::vector<Bottom*>& added)
     detail.stream->Predict(D::Cell(detail.view.ahead));
     const auto cell=D::Cell(detail.view.eye);
     const auto completed=detail.batch.fence?detail.batch.fence->GetCompletedValue():0;
+    const auto* axis=frame.WorldToClip[3];
+    const D::V direction{axis[0],axis[1],axis[2]};
+    const bool pin=(RasterDisabled()&Protocol::RasterDisable::PinDetail)!=0;
+    const bool stable=!(RasterDisabled()&Protocol::RasterDisable::DetailHold);
+    const auto room=(std::min)(size_t(1024),Protocol::MaxInstances-total);
+    const uint64_t world=(uint64_t(blasBudgetMiB)<<20)-Protocol::StorefrontBlasBudgetBytes;
+    const uint64_t budget=D::PageBudget(world,residentBytes-residentStorefrontBytes-detail.bytes);
+    D::CoverBudget admission{budget,room};
+    std::map<unsigned,DetailCover> covers;
+    // Keep an admitted cover for a short interval. Never extend its lifetime
+    // through eviction, a cut, an asset replacement or a visibility change.
+    bool hold=stable && !detail.stable.empty() && detail.mode==frame.Fx.Debug &&
+        !(frame.Flags&Protocol::ReflectionFlags::ResetCache) &&
+        (pin || (previousPages>=64 && buildTick-detail.selectedAt<12u)) && detail.bytes<=budget &&
+        D::Length(detail.view.eye-detail.anchor)<0.40f &&
+        D::Length(direction-detail.direction)<0.09f &&
+        std::abs(detail.view.focal-detail.focal)<0.015f*detail.focal;
+    if (hold)
+    {
+        std::unordered_set<uint64_t> charged;
+        for (const auto& [relative,cover]:detail.stable)
+        {
+            const unsigned i=shared->DynamicCount+relative;
+            if (i>=total) { hold=false; break; }
+            const auto& item=shared->Instances[i];
+            if (item.Id!=cover.parent || !DetailCandidate(item) || !bottoms.contains(item.Id) ||
+                std::memcmp(cover.transform,item.Transform,sizeof(cover.transform)))
+            { hold=false; break; }
+            uint64_t bytes=0;
+            for (auto id:cover.ids)
+            {
+                auto p=detail.pages.find(id);
+                if (p==detail.pages.end() || p->second.availableAfter>completed) { hold=false; break; }
+                if (charged.insert(id).second) bytes+=p->second.bytes;
+            }
+            if (!hold || !admission.Reserve(bytes,cover.ids.size())) { hold=false; break; }
+            covers.emplace(i,cover);
+        }
+    }
+    if (!hold)
+    {
+        covers.clear();
+        admission={budget,room};
+        detail.stable.clear();
+        detail.selectedAt=buildTick;
+        detail.anchor=detail.view.eye;
+        detail.direction=direction;
+        detail.focal=detail.view.focal;
+        detail.mode=frame.Fx.Debug;
+    }
+    else
+    {
+        detail.held=unsigned(covers.size());
+        for (const auto& [i,cover]:covers)
+        {
+            auto a=detail.assets.find(cover.parent);
+            if (a!=detail.assets.end())
+            {
+                a->second.seen=buildTick;
+                for (auto& slot:a->second.slots) slot.touched=buildTick;
+            }
+            for (auto id:cover.ids) detail.pages.at(id).requestedAt=buildTick;
+        }
+    }
     struct Candidate { float rank; unsigned index,feedback; };
     std::vector<Candidate> candidates;
     for (unsigned i=0;i<total;++i)
     {
         const auto& item=shared->Instances[i];
         if (!item.CameraVisible() && !item.ResidencyOnly()) detail.hidden=true;
-        if (!DetailCandidate(item)) continue;
+        if ((hold && i>=shared->DynamicCount) || !DetailCandidate(item)) continue;
         auto found=bottoms.find(item.Id);
         if (found==bottoms.end()) continue;
         const auto& b=found->second;
@@ -363,12 +446,6 @@ void PrepareDetail(std::vector<Bottom*>& added)
     auto& requests=distribution.requests;
     auto& builds=distribution.builds;
     unsigned layouts=0;
-    struct Cover { std::vector<uint64_t> ids; bool displaced; };
-    std::map<unsigned,Cover> covers;
-    const auto room=(std::min)(size_t(1024),Protocol::MaxInstances-total);
-    const uint64_t world=(uint64_t(blasBudgetMiB)<<20)-Protocol::StorefrontBlasBudgetBytes;
-    const uint64_t budget=D::PageBudget(world,residentBytes-residentStorefrontBytes-detail.bytes);
-    D::CoverBudget admission{budget,room};
     uint64_t missing=0;
     for (size_t j=0;j<count;++j)
     {
@@ -512,32 +589,43 @@ void PrepareDetail(std::vector<Bottom*>& added)
         }
         if (useful && cover.size()==entry.slots.size())
         {
-            const unsigned sourceTriangles=bottoms.at(instance.Id).indices/3;
-            namespace Flags=Protocol::InstanceFlags;
-            const auto flags=instance.Flags;
-            const unsigned material=flags&Flags::Clearcoat ? 0u : flags&Flags::Metal ? 1u :
-                flags&Flags::Masonry ? 2u : flags&Flags::Pavement ? 3u : flags&Flags::Fabric ? 4u :
-                flags&Flags::Plastic ? 5u : flags&Flags::StaticArchitecture ? 6u : 7u;
-            distribution.materialIn[material]+=sourceTriangles;
-            detail.original+=sourceTriangles;
-            ++distribution.objects[priority];
-            distribution.source[priority]+=sourceTriangles;
-            const float scale=D::Scale(instance);
-            for (auto id:cover)
-            {
-                const auto& gpu=detail.pages.at(id);
-                ++detail.levels[gpu.detailLevel];
-                const float deviation=gpu.deviation*scale;
-                detail.peak=(std::max)(detail.peak,deviation);
-                if (deviation>=0.001f) ++detail.shifted;
-                detail.triangles+=gpu.indices/3;
-                distribution.shown[priority]+=gpu.indices/3;
-                distribution.materialOut[material]+=gpu.indices/3;
-                distribution.lod[gpu.detailLevel]+=gpu.indices/3;
-            }
-            detail.active+=unsigned(cover.size());
-            covers.emplace(i,Cover{std::move(cover),displaced});
+            DetailCover selection{std::move(cover),displaced,instance.Id,priority,{}};
+            std::memcpy(selection.transform,instance.Transform,sizeof(selection.transform));
+            if (stable && i>=shared->DynamicCount)
+                detail.stable.emplace(i-shared->DynamicCount,selection);
+            covers.emplace(i,std::move(selection));
         }
+    }
+    for (const auto& [i,selected]:covers)
+    {
+        const auto& instance=shared->Instances[i];
+        const auto& cover=selected.ids;
+        const auto priority=selected.priority;
+        for (auto id:cover) detail.pages.at(id).requestedAt=buildTick;
+        const unsigned sourceTriangles=bottoms.at(instance.Id).indices/3;
+        namespace Flags=Protocol::InstanceFlags;
+        const auto flags=instance.Flags;
+        const unsigned material=flags&Flags::Clearcoat ? 0u : flags&Flags::Metal ? 1u :
+            flags&Flags::Masonry ? 2u : flags&Flags::Pavement ? 3u : flags&Flags::Fabric ? 4u :
+            flags&Flags::Plastic ? 5u : flags&Flags::StaticArchitecture ? 6u : 7u;
+        distribution.materialIn[material]+=sourceTriangles;
+        detail.original+=sourceTriangles;
+        ++distribution.objects[priority];
+        distribution.source[priority]+=sourceTriangles;
+        const float scale=D::Scale(instance);
+        for (auto id:cover)
+        {
+            const auto& gpu=detail.pages.at(id);
+            ++detail.levels[gpu.detailLevel];
+            const float deviation=gpu.deviation*scale;
+            detail.peak=(std::max)(detail.peak,deviation);
+            if (deviation>=0.001f) ++detail.shifted;
+            detail.triangles+=gpu.indices/3;
+            distribution.shown[priority]+=gpu.indices/3;
+            distribution.materialOut[material]+=gpu.indices/3;
+            distribution.lod[gpu.detailLevel]+=gpu.indices/3;
+        }
+        detail.active+=unsigned(cover.size());
     }
     if (detail.bytes+missing>budget) detail.reclaim=detail.bytes+missing-budget;
     detail.batch.Submit();
@@ -558,6 +646,7 @@ void PrepareDetail(std::vector<Bottom*>& added)
             detail.roles.push_back(0);
             if (!covered) continue;
             detail.expanded.back().SetCameraVisible(false);
+            detail.roles.back()=3; // unchanged ray parent behind camera-only pages
         }
         else if (i<shared->DynamicCount) --detail.dynamic;
         for (auto id:next->second.ids)
