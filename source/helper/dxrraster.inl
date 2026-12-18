@@ -3,7 +3,10 @@
 static constexpr UINT RasterSurfaceStride = 10u * sizeof(uint32_t);
 static constexpr UINT LampReadback = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
 static constexpr UINT ProbeReadback = LampReadback + LampTicks*sizeof(uint64_t);
-static constexpr UINT RasterCountsOffset = ProbeReadback + ProbeTicks*sizeof(uint64_t);
+static constexpr UINT SplitReadback = ProbeReadback + ProbeTicks*sizeof(uint64_t);
+static constexpr UINT InvocationReadback = SplitReadback + SplitTicks*sizeof(uint64_t);
+static constexpr UINT RasterCountsOffset = InvocationReadback + SplitTicks*sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+static_assert(SplitTicks==RasterTimings::InvocationCount);
 static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
 static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
@@ -18,7 +21,7 @@ static constexpr UINT GroupWords = 5;
 static constexpr UINT SamplingStart = GroupStart + 6*GroupWords;
 static constexpr UINT FrameCounterBytes = (SamplingStart + UINT(RasterTimings::SamplingCount))*sizeof(UINT);
 static constexpr UINT FrameCounterReadback = FeedbackReadback + FeedbackSize;
-static constexpr UINT RasterReadbackStride = FrameCounterReadback + FrameCounterBytes;
+static constexpr UINT RasterReadbackStride = (FrameCounterReadback + FrameCounterBytes + 7u)&~7u;
 struct RasterState
 {
     std::vector<DxrScene::Scene::RasterPacket> uploadedPackets[FrameSlots];
@@ -53,6 +56,13 @@ struct RasterState
     } shadows;
     ComPtr<ID3D12PipelineState> classifyBounce, glossyBounce;
     ComPtr<ID3D12PipelineState> waveGlossy, waveSecond, waveThird, binBillboards;
+    struct SplitPasses
+    {
+        ComPtr<ID3D12Resource> hits,solarArgs;
+        ComPtr<ID3D12PipelineState> shade,shadePt,solar,intersectSecond,shadeSecond,intersectFilm,shadeFilm;
+        UINT mask=0;
+        bool failed=false;
+    } split;
     struct DiffuseVariant
     {
         ComPtr<ID3D12PipelineState> first, wave;
@@ -93,6 +103,8 @@ struct RasterState
         UINT lampNear, lampMedium, lampFar, overlays, staticFaces, movingFaces, fallbackFaces;
         UINT sunMask, sunPixels[SunCache::Count];
         double probeTicksPerMs;
+        UINT splitMask, dormant;
+        bool measureThreads;
     } samples[FrameSlots]{};
     struct SourceFrame
     {
@@ -306,6 +318,16 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.events = {};
     lastTimings.samplingEvents = {};
     lastTimings.detailMs = {};
+    lastTimings.splitMask=sample.splitMask;
+    lastTimings.dormant=sample.dormant;
+    lastTimings.measuredMask=sample.measureThreads ? sample.splitMask : 0u;
+    lastTimings.invocations={};
+    for (UINT j=0;j<SplitTicks;++j) if (lastTimings.measuredMask&(1u<<j))
+    {
+        D3D12_QUERY_DATA_PIPELINE_STATISTICS stats{};
+        std::memcpy(&stats,counters+(InvocationReadback+j*sizeof(stats))/sizeof(UINT),sizeof(stats));
+        lastTimings.invocations[j]=stats.CSInvocations;
+    }
     if (sample.census)
     {
         for (UINT j=0;j<2*SunCache::Count;++j) if (sample.sunMask&(1u<<j))
@@ -313,6 +335,18 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             uint64_t span[2]{};
             std::memcpy(span,counters+LampReadback/4+4*(j+2),sizeof(span));
             if (span[1]>span[0]) lastTimings.detailMs[j]=double(span[1]-span[0])*1000./timestampFreq;
+        }
+        // Solar traversal is the tail of direct. The other traces are
+        // prefixes of second and film. Never add nested times to the total.
+        constexpr UINT begin[]={8,12,17};
+        static_assert(RasterTimings::DetailCount==2*SunCache::Count+4+SplitTicks);
+        for (UINT j=0;j<SplitTicks;++j) if (sample.splitMask&(1u<<j))
+        {
+            uint64_t stamp=0;
+            std::memcpy(&stamp,counters+SplitReadback/4+2*j,sizeof(stamp));
+            const UINT i=begin[j];
+            if (stamp>=ticks[i] && stamp<=ticks[i+1])
+                lastTimings.detailMs[2*SunCache::Count+4+j]=double(j?stamp-ticks[i]:ticks[i+1]-stamp)*1000./timestampFreq;
         }
         if (sample.probeTicksPerMs>0.)
         {
@@ -367,6 +401,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         auto& t = r.secondary;
         std::copy_n(events,FrameCounterWords,lastTimings.events.begin());
         std::copy_n(events+SamplingStart,RasterTimings::SamplingCount,lastTimings.samplingEvents.begin());
+        if (sample.census && !(sample.frame%60u) && (sample.hybrid & HybridInfo::Maps))
+            r.shadows.sun.Observe(events+SamplingStart+10u,sample.epoch,mode);
         if (!r.measurements) t.firstFrame = sample.frame;
         t.gpu[r.measurements] = double(ticks[RasterTicks-1]-ticks[0])*1000.0/double(timestampFreq);
         if (scene.DetailEnabled()) scene.DetailTiming(float(t.gpu[r.measurements]),sample.budget);
@@ -478,6 +514,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 " lamp_static_faces="+std::to_string(sample.staticFaces)+" lamp_moving_faces="+std::to_string(sample.movingFaces)+
                 " lamp_fallback_faces="+std::to_string(sample.fallbackFaces);
             line += " sun_mask="+std::to_string(sample.sunMask);
+            line += " sun_dormant="+std::to_string(sample.dormant)+" split_mask="+std::to_string(sample.splitMask);
+            for (UINT j=0;j<SplitTicks;++j) if (lastTimings.measuredMask&(1u<<j))
+                line+=" "+std::string(RasterTimings::InvocationNames[j])+"="+std::to_string(lastTimings.invocations[j]);
             for (UINT j=0;j<SunCache::Count;++j)
                 line+=" sun_c"+std::to_string(j)+"_pixels="+std::to_string(sample.sunPixels[j]);
             for (size_t j=0;j<RasterTimings::DetailCount;++j)
@@ -661,17 +700,62 @@ bool PrepareRasterDiffuse(bool wave, LogFunction log)
     return ready;
 }
 
+// One shared allocation bounds the additional scratch at 192 MiB. Keep
+// the original single-dispatch shaders for reference, comparison and OOM.
+bool PrepareSplit(const DxrScene::Scene& scene,UINT mode,bool cameraRays,bool compact,LogFunction log)
+{
+    auto& r=raster;
+    auto& split=r.split;
+    split.mask=0;
+    namespace S=Protocol::CameraSampling;
+    const UINT sampling=scene.Frame()->Sampling;
+    if (!cameraRays || !indirect || split.failed || (sampling&S::Reference)) return true;
+    const bool sun=!(sampling&S::InlineSun);
+    const bool second=mode==22u && compact && !(sampling&S::InlineSecond) &&
+        !(scene.RasterDisabled() & Protocol::RasterDisable::BounceQueue);
+    const bool film=r.waterArgs && r.waterJobs && r.pathStates && !(sampling&S::InlineFilm) &&
+        !(scene.RasterDisabled() & Protocol::RasterDisable::HybridFilm);
+    if (!sun && !second && !film) return true;
+    try
+    {
+        static_assert(Protocol::MaxInstances<=0x1000000u);
+        if (!split.hits)
+        {
+            const uint64_t bytes=uint64_t(texWidth)*texHeight*48u;
+            if (bytes>192ull*1024*1024) throw std::runtime_error("hit buffer exceeds 192 MiB");
+            split.hits=MakeBuffer(UINT(bytes));
+            log("DX12 shared hit queue %.1f MiB",double(bytes)/1048576.);
+        }
+        if (sun)
+        {
+            if (!split.solarArgs) split.solarArgs=MakeBuffer(sizeof(D3D12_DISPATCH_ARGUMENTS));
+            const bool ready=mode==22u ? Pipeline(split.shadePt,log,"ShadePtSun",DxrShadePtSunShader) :
+                Pipeline(split.shade,log,"ShadeQueuedSun",DxrShadeQueuedSunShader);
+            if (!ready || !Pipeline(split.solar,log,"TraceSolarQueue",DxrTraceSolarQueueShader)) return false;
+        }
+        if (second && (!Pipeline(split.intersectSecond,log,"IntersectSecond",DxrIntersectSecondShader) ||
+            !Pipeline(split.shadeSecond,log,"ShadeSecond",DxrShadeSecondShader))) return false;
+        if (film && (!Pipeline(split.intersectFilm,log,"IntersectRasterFilm",DxrIntersectRasterFilmShader) ||
+            !Pipeline(split.shadeFilm,log,"ResolveRasterFilm",DxrResolveRasterFilmShader))) return false;
+        split.mask=(sun?1u:0u)|(second?2u:0u)|(film?4u:0u);
+    }
+    catch (const std::exception& e)
+    {
+        split.failed=true;
+        log("DX12 split passes unavailable, retaining inline shading: %s",e.what());
+    }
+    return true;
+}
+
 bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, bool rasterPrimary, bool hasWater, LogFunction log)
 {
     auto& r = raster;
     if (r.failed) return false;
     try
     {
-        if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader) ||
-            !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
+        if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader)) return false;
         if (mode >= 21u && (!Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
-        if (cameraRays && !Pipeline(r.film,log,"ShadeRasterFilm",DxrShadeRasterFilmShader)) return false;
         if (mode >= 21u && hasWater)
         {
             if (!Pipeline(r.shadeWater,log,"ShadeRasterWater",DxrShadeRasterWaterShader)) return false;
@@ -687,6 +771,9 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         const auto options = scene.RasterDisabled();
         const bool compact = mode >= 21u && indirect && (options & Protocol::RasterExperiment::CompactedBounce) &&
             !(options & Protocol::RasterExperiment::ForceQueue);
+        if (!PrepareSplit(scene,mode,cameraRays,compact,log)) return false;
+        if (!(r.split.mask&1u) && !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
+        if (cameraRays && !(r.split.mask&4u) && !Pipeline(r.film,log,"ShadeRasterFilm",DxrShadeRasterFilmShader)) return false;
         r.nrdReady = false;
         if (mode >= 21u && !r.filterFailed && !(scene.RasterDisabled() & Protocol::RasterDisable::Spatial))
         {
@@ -882,13 +969,24 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         r.useCompact = compact && diffuse.compactReady;
         // Independent PT uses the continuation queues from the first frame.
         const bool wave = r.useCompact && cameraRays && mode == 22u && !(options & Protocol::RasterDisable::BounceQueue);
+        if (wave && !(r.split.mask&2u) && !r.waveFailed && !r.waveSecond)
+        {
+            try
+            {
+                if (!Pipeline(r.waveSecond,log,"WaveSecond",DxrWaveSecondShader)) return false;
+            }
+            catch (const std::exception& ex)
+            {
+                r.waveFailed=true;
+                log("DX12 inline continuation unavailable: %s",ex.what());
+            }
+        }
         if (wave && !diffuse.waveReady && !r.waveFailed)
         {
             try
             {
                 if (PrepareRasterDiffuse(true,log) &&
                     Pipeline(r.waveGlossy,log,"WaveGlossy",DxrWaveGlossyShader) &&
-                    Pipeline(r.waveSecond,log,"WaveSecond",DxrWaveSecondShader) &&
                     Pipeline(r.waveThird,log,"WaveThird",DxrWaveThirdShader))
                 {
                     const uint64_t pixels = uint64_t(texWidth)*texHeight;
@@ -906,7 +1004,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             }
         }
         if (wave && !diffuse.waveReady && !r.waveFailed && !r.bounce) return false;
-        r.useWave = wave && diffuse.waveReady;
+        r.useWave = wave && diffuse.waveReady && !r.waveFailed;
         if (mode >= 21u && (!r.useCompact || (mode == 22u && !r.useWave)) &&
             !Pipeline(r.bounce,log,"TraceRasterBounce",DxrTraceRasterBounceShader)) return false;
 

@@ -816,6 +816,9 @@ namespace RenderScene
         constexpr uint32_t Direct=1u, Secondary=2u, Tree=4u, MovingShadows=8u, MirrorLayer=16u;
         constexpr uint32_t DiffuseContinuation=64u;
         constexpr uint32_t Interactive=Direct|Secondary|Tree|MovingShadows|MirrorLayer|DiffuseContinuation;
+        // Independent comparison switches. Recorded masks keep their estimator bits.
+        constexpr uint32_t InlineSecond=128u, InlineFilm=256u, InlineSun=512u, AllCascades=1024u;
+        constexpr uint32_t Allowed=Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades;
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging
     }
 

@@ -9023,7 +9023,7 @@ namespace
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
                     cameraSampling = uint32_t(reader.ReadInteger("DEBUG","RayTracingCameraSampling",Protocol::CameraSampling::Interactive)) &
-                        Protocol::CameraSampling::Interactive;
+                        Protocol::CameraSampling::Allowed;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     legacyFog = reader.ReadInteger("DEBUG", "RayTracingLegacyFog", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,

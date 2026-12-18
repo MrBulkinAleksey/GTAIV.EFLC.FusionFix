@@ -787,6 +787,52 @@ TEST(scene_sun_cache_scrolls_only_exposed_strips)
     CHECK(cache.mask==1023u);
 }
 
+TEST(scene_camera_comparison_switches_preserve_interactive_and_reference_masks)
+{
+    namespace S = RS::CameraSampling;
+    CHECK(S::Interactive==95u);
+    CHECK((S::Allowed & S::Reference)==0u);
+    CHECK((S::Allowed & ~(S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades))==S::Interactive);
+    CHECK(S::Allowed==2015u);
+}
+
+TEST(scene_sun_feedback_sleeps_and_rebuilds_without_stale_depth)
+{
+    using Cache=DxrReflections::SunCache;
+    Cache cache{};
+    float eye[3]{},sun[3]{0,0,1};
+    uint32_t keys[Cache::Count]{},hits[Cache::Count]{0,0,500,500,1};
+    cache.Prepare(eye,sun,1,1,keys,false,22,true);
+    cache.Observe(hits,2,22);
+    cache.Observe(hits,1,21);
+    cache.Observe(hits,1,22);
+    CHECK(!cache.dormant);
+    cache.Observe(hits,1,22);
+    cache.Prepare(eye,sun,1,2,keys,false,22,true);
+    CHECK(cache.dormant==16u && !cache.state[4].valid);
+    CHECK(!cache.projection[4].axis[2] && !(cache.mask&528u));
+    hits[4]=100;
+    cache.Observe(hits,1,22);
+    CHECK(cache.dormant==16u);
+    hits[4]=256;
+    cache.Observe(hits,1,22);
+    cache.Prepare(eye,sun,1,3,keys,false,22,true);
+    CHECK(!cache.dormant && (cache.mask&528u)==528u);
+    CHECK(cache.updates[4].pixels==512*512);
+    ++keys[2]; ++keys[3]; ++keys[4];
+    for (unsigned frame=4;frame<=6;++frame)
+    {
+        cache.Prepare(eye,sun,1,frame,keys,false,22,true);
+        const auto refreshed=cache.mask&28u;
+        CHECK(refreshed && !(refreshed&(refreshed-1)));
+        for (unsigned i=2;i<5;++i)
+            CHECK(cache.state[i].valid==(cache.projection[i].axis[2]!=0.f));
+    }
+    for (unsigned i=2;i<5;++i) CHECK(cache.state[i].valid && cache.state[i].key==keys[i]);
+    cache.Prepare(eye,sun,1,7,keys,true,22,true);
+    CHECK(cache.mask==1023u);
+}
+
 TEST(scene_lamp_tiers_are_disjoint_and_hysteretic)
 {
     using Cache=DxrReflections::LampShadowCache;

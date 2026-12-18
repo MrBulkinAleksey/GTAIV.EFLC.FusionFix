@@ -8,7 +8,7 @@ See the [adapter coverage audit](dxr-adapter-audit.md) for a comparison with the
 
 ## Independent camera sampling
 
-In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22. The default is 95. Zero restores the previous estimators. Changing the mask invalidates camera history and starts a new timing window.
+In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22. The default is 95. Zero disables the six sampling features and keeps the new dispatch and cascade policies. Changing the mask invalidates camera history and starts a new timing window.
 
 | Value | Effect | Full census counters |
 | --- | --- | --- |
@@ -18,10 +18,24 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 8 | Detect motion at shadow hits on static receivers. Refresh the affected samples and reject stale denoiser history. Requires direct history buffers. | `shadow_moving`, `shadow_refresh` |
 | 16 | Reproject an opaque reflected endpoint on the sharp clearcoat layer. | `film_guides`, `film_reused` |
 | 64 | With valid PT and NRD history, use Russian roulette for weak diffuse-to-diffuse second segments on static matte surfaces. Keep at least half the eligible samples in expectation and compensate surviving weights. | `pt_diffuse_eligible`, `pt_diffuse_skipped` |
+| 128 | Keep intersection and lighting together for the second PT segment. | `second_ms` |
+| 256 | Keep intersection and lighting together for clearcoat. PT evaluates all selected materials. | `film_ms` |
+| 512 | Trace the solar disk inside primary shading. | `direct_ms` |
+| 1024 | Keep distant cascades active and allow simultaneous rebuilds. | `sun_mask`, `sun_dormant` |
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 
 Read the mask in `sampling` on a profiled DX12 frame or a benchmark CSV row. The first two counters measure receivers entering each estimator, including those with no surviving lamps. Compare actual visibility queries using `primary_queries`, `diffuse_queries` and `fill_queries`. Inspect night streets with windows, daylight moving shadows, and a rotating vehicle close to a bright sign. Use the [frozen PT reference](scene-replay.md#frozen-pt-reference) for stationary lighting checks.
+
+### Measuring split dispatches
+
+Use the same recording and compare 95 with 223 for PT continuation, 351 for clearcoat, 607 for solar visibility and 1119 for cascade scheduling. Use 991 to keep all three traces inline or 2015 to also keep all cascades active. The second and film comparisons include the associated material shortcuts. Judge frame time on unprofiled runs and collect counters separately.
+
+Read `split_mask` for the actual dispatches. Bit 1 selects the SIGMA solar queue, bit 2 the compact second PT segment and bit 4 the polished pixel list. The solar queue can be empty without SIGMA. These paths share one 48-byte packet per allocated pixel (about 95 MiB at 1920 × 1080). The helper falls back to inline shading above 192 MiB, on allocation or pipeline failure, or without indirect dispatch support. Reference rendering stays inline. Surface hits and misses fill opposite ends of each queue. Each producer wave also groups its surface hits by material. The second segment extends the matte lighting path to broad, dry, static building surfaces.
+
+Census rows include `sun_queue_ms` inside `direct_ms`, `second_intersect_ms` inside `second_ms` and `film_intersect_ms` inside `film_ms`. Each parent includes dispatch and synchronization overhead. With full profiling, `sun_threads`, `second_threads` and `film_threads` count launched compute threads where pipeline statistics are available. Compare them with `sun_queue`, `second_surface` plus `second_miss`, and `film_surface` plus `film_water` plus `film_sky`. The latter excludes `film_rejected`. Inspect `second_matte`, `film_reuse` and `film_material` for lighting work.
+
+`tools/dxr_audit.py` writes `queues.csv` with joined logs and prints the queue breakdown with `--benchmarks`. It subtracts child time per frame before computing percentiles. The useful percentage measures jobs per launched thread. For occupancy and register counts, optionally pass `--registers capture.csv` from the same GPU, build and run. Use the header `pipeline,source,vgpr,sgpr,scratch_bytes,occupancy_pct`, one row per pipeline, and leave unavailable metrics blank. Use the capture identifier as the source. Pipeline names are `ShadeQueuedSun` (Hybrid), `ShadePtSun` (PT), `TraceSolarQueue`, `IntersectSecond`, `ShadeSecond`, `IntersectRasterFilm` and `ResolveRasterFilm`.
 
 ## Live GTA IV geometry and material coverage
 
@@ -185,9 +199,11 @@ Independent Hybrid (21) uses the solar atlas for direct visibility. Interactive 
 | 100–250 m | 1024² | 512² | 4 frames |
 | 250–600 m | 512² | 256² | 8 frames |
 
+The helper samples lookup counts every 60 frames. Levels 2–4 sleep after two samples below 64 lookups and wake at 256. Lookups include blend requests to inactive levels. Outside resets the helper budgets one full distant static rebuild per frame, rotating priority. Deferred and sleeping projections use DXR until refreshed. Check `sun_deferred` for affected lookups and `sun_dormant` in the frame log or benchmark CSV for sleeping levels.
+
 Static projections scroll in 32-texel increments. Scissored draws fill exposed strips. A changed caster set, sun rotation beyond the per-level threshold, camera cut or discontinuity forces a rebuild. The last three levels drop static bounds under 0.6 texels in diameter and use the game's streamed LODs. Coverage still depends on available geometry and the 120 m blocker search limit.
 
-The PCSS filter estimates blocker distance with up to eight depth samples and uses up to eight extra disk samples for a penumbra up to ten texels in radius. The clear sun half-angle is about 0.266 degrees. Cloud broadening and ordinary lamp radii are approximations. The helper uses radii of 14 cm for spots, 22 cm for points and 8.5 cm for vehicle emitters. Partial primary sun visibility with SIGMA enabled gets a solar disk ray. A short ray checks contact within 65 cm on lit Hybrid primary receivers closer than 14 metres. Cutouts, cube seams, missing streams and points outside coverage use the existing DXR query. A failed atlas allocation or pipeline also keeps traced shadows.
+The PCSS filter estimates blocker distance with up to eight depth samples and uses up to eight extra disk samples for a penumbra up to ten texels in radius. The clear sun half-angle is about 0.266 degrees. Cloud broadening and ordinary lamp radii are approximations. The helper uses radii of 14 cm for spots, 22 cm for points and 8.5 cm for vehicle emitters. Solar taps correct depth for receiver slope. Grazing primary surfaces and mixed blocker searches use rays even when the four central taps agree. SIGMA filters the solar disk samples when available. A short ray checks contact within 65 cm on lit Hybrid primary receivers closer than 14 metres. Cutouts, cube seams, missing streams and points outside coverage use the existing DXR query. A failed atlas allocation or pipeline also keeps traced shadows.
 
 Census frames report per-layer GPU time in `sun_cN_static_ms` and `sun_cN_moving_ms` for N from 0 to 4, plus lookup counts, `sun_edge_sigma`, `sun_pcss` and `lamp_pcss`. The latter two count filter invocations across layers. The frame log also contains a ten-bit refresh mask and static pixel counts. Probe timings split the update dispatch on census frames only. Detailed timings overlap the existing stage totals.
 
@@ -203,7 +219,7 @@ Each frame can build one static cube and update one of eight separate 256 × 256
 
 For comparisons use the same recording with and without raster disable bit 1048576. Allow enough warmup for one static bake per frame. Check turns at each distance boundary, moving cars, fences, tree silhouettes and the sun cascade boundary. Compare total GPU time including map draws, direct and bounce passes. Inspect `lamp_256`, `lamp_128`, `lamp_64`, `lamp_overlays`, `lamp_static_faces`, `lamp_moving_faces` and `lamp_fallback_faces` in the frame CSV. The last metric counts affected faces without a current overlay. Per-light rows include `face_size`, `overlay` (one-based slot or zero) and `moving_faces`. The update count includes both static and moving jobs, even when they serve the same source.
 
-Both independent cameras queue polished pixels during accumulation and reuse the retired water list. PT evaluates every selected reflection hit. Hybrid can reuse the filtered lighting of a verified static matte triangle. Its projection must match the face, depth and facing, and exclude coated surfaces and refracted paths. Other hits use material evaluation. The full-screen film dispatch remains available without indirect dispatch support.
+Both independent cameras queue polished pixels during accumulation and reuse the retired water list. Hybrid can reuse the filtered lighting of a verified static matte triangle. Split interactive PT also requires a dry, rough dielectric and nearly parallel viewing directions. Its projection must match the face, depth and facing, and exclude coated surfaces and refracted paths. Other hits use material evaluation. The full-screen film dispatch remains available without indirect dispatch support.
 
 The surface lighting grid adds a 48 × 48 × 16 m inner volume for scenes with at least 16 lights. Cells measure 1.5 × 1.5 × 2 m. The outer grid still handles distant hits and supplies blocker hints. Compare primary and secondary candidate counts, grid time and direct shading across a 24 m grid boundary. The sparse-light disable bit 4096 in the performance mask restores the coarse iterator.
 

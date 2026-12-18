@@ -62,6 +62,13 @@
 #include "dxr_WaveDiffuse.h"
 #include "dxr_FastWaveDiffuse.h"
 #include "dxr_WaveGlossy.h"
+#include "dxr_ShadeQueuedSun.h"
+#include "dxr_ShadePtSun.h"
+#include "dxr_TraceSolarQueue.h"
+#include "dxr_IntersectSecond.h"
+#include "dxr_ShadeSecond.h"
+#include "dxr_IntersectRasterFilm.h"
+#include "dxr_ResolveRasterFilm.h"
 #include "dxr_WaveSecond.h"
 #include "dxr_WaveThird.h"
 #include "dxr_BinBillboards.h"
@@ -308,15 +315,22 @@ namespace DxrReflections
             "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused",
             "pt_diffuse_eligible","pt_diffuse_skipped",
             "sun_c0_lookups","sun_c1_lookups","sun_c2_lookups","sun_c3_lookups","sun_c4_lookups",
-            "sun_edge_sigma","sun_pcss","lamp_pcss","probe_visibility","probe_blocked"};
+            "sun_edge_sigma","sun_pcss","lamp_pcss","probe_visibility","probe_blocked","sun_deferred",
+            "sun_queue","second_surface","second_miss","second_matte","film_surface",
+            "film_water","film_sky","film_rejected","film_material"};
         static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
         std::array<UINT,SamplingCount> samplingEvents{};
         static constexpr const char* DetailNames[]={
             "sun_c0_static_ms","sun_c1_static_ms","sun_c2_static_ms","sun_c3_static_ms","sun_c4_static_ms",
             "sun_c0_moving_ms","sun_c1_moving_ms","sun_c2_moving_ms","sun_c3_moving_ms","sun_c4_moving_ms",
-            "probe_1m_ms","probe_4m_ms","probe_16m_ms","probe_50cm_ms"};
+            "probe_1m_ms","probe_4m_ms","probe_16m_ms","probe_50cm_ms",
+            "sun_queue_ms","second_intersect_ms","film_intersect_ms"};
         static constexpr size_t DetailCount = sizeof(DetailNames)/sizeof(DetailNames[0]);
         std::array<double,DetailCount> detailMs{};
+        static constexpr const char* InvocationNames[]={"sun_threads","second_threads","film_threads"};
+        static constexpr size_t InvocationCount=sizeof(InvocationNames)/sizeof(InvocationNames[0]);
+        std::array<uint64_t,InvocationCount> invocations{};
+        UINT splitMask=0, measuredMask=0, dormant=0;
     };
 
     template <UINT FrameSlots>
@@ -423,6 +437,7 @@ namespace DxrReflections
             clearCpuHeap.Reset();
             lastTimings = {};
             queryHeap.Reset();
+            invocationHeap.Reset();
             queryReadback.Reset();
             constantBuffer.Reset();
             mappedConstants = nullptr;
@@ -509,7 +524,7 @@ namespace DxrReflections
                 const bool rasterView = frame->Fx.Debug >= Protocol::RasterView;
                 const bool cameraRays = independent && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u);
                 const UINT cameraSampling = cameraRays ?
-                    frame->Sampling & (Protocol::CameraSampling::Interactive | Protocol::CameraSampling::Reference) : 0u;
+                    frame->Sampling & (Protocol::CameraSampling::Allowed | Protocol::CameraSampling::Reference) : 0u;
                 const bool rasterPrimary = cameraRays && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u) &&
                     (scene.RasterDisabled() & Protocol::RasterExperiment::RasterPrimary) &&
                     (frame->SceneEpoch & Protocol::RasterEpoch);
@@ -1471,6 +1486,12 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+SunOffset,
                     raster.shadows.sun.projection,SunBytes);
                 auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
+                const UINT splitMask = cameraRays && sceneView ? raster.split.mask &
+                    (1u |
+                    ((cb.giMode & RasterWavefront) ? 2u : 0u) |
+                    ((hybridInfo.features & HybridInfo::Film) ? 4u : 0u)) : 0u;
+                const UINT splitOptions[4]{splitMask};
+                std::memcpy(frameBytes+SplitOffset,splitOptions,sizeof(splitOptions));
                 std::memcpy(frameBytes,&cb,sizeof(cb));
                 // Only the GPU copy uses the spare static lamp field. Preserve
                 // window dimensions, cinematic IDs and moving beam owners.
@@ -1786,6 +1807,20 @@ namespace DxrReflections
                     cmd = asyncFog->split ? asyncFog->shade.Get() : asyncFog->tail.Get();
                     bind(cmd);
                 };
+                const UINT splitBase = (RasterTicks+ComputeTicks+LampTicks+ProbeTicks)*FrameSlots+SplitTicks*slot;
+                const bool measureThreads = queryHeap && invocationHeap && (frame->Flags & F::Profile);
+                auto countThreads = [&](UINT index,bool begin)
+                {
+                    if (!measureThreads) return;
+                    const UINT id=slot*SplitTicks+index;
+                    if (begin) cmd->BeginQuery(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,id);
+                    else cmd->EndQuery(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,id);
+                };
+                auto splitStamp = [&](UINT index)
+                {
+                    if (queryHeap && census)
+                        cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,splitBase+index);
+                };
                 UINT nextStamp = 0;
                 auto rasterStamp = [&](UINT index)
                 {
@@ -1934,8 +1969,22 @@ namespace DxrReflections
                             nrd.TransitionExternal(cmd, nrd.inPenumbra, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                             nrd.TransitionExternal(cmd, nrd.inDiffRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         }
-                        cmd->SetPipelineState(raster.shade.Get());
+                        auto* queuedShade = hybrid ? raster.split.shade.Get() : raster.split.shadePt.Get();
+                        cmd->SetPipelineState((splitMask&1u) ? queuedShade : raster.shade.Get());
                         cmd->Dispatch(gx,gy,1);
+                        if (splitMask&1u)
+                        {
+                            UavBarrier(cmd,nullptr);
+                            auto* args=raster.split.solarArgs.Get();
+                            BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
+                            splitStamp(0);
+                            cmd->SetPipelineState(raster.split.solar.Get());
+                            countThreads(0,true);
+                            cmd->ExecuteIndirect(indirect.Get(),1,args,0,nullptr,0);
+                            countThreads(0,false);
+                            BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
+                            UavBarrier(cmd,nullptr);
+                        }
                         rasterStamp(9);
                         if (directHistory && (cameraSampling & Protocol::CameraSampling::MovingShadows))
                             UavBarrier(cmd,raster.directHistory[cb.frame & 1u].Get());
@@ -1968,7 +2017,15 @@ namespace DxrReflections
                                 {
                                     dispatchQueue(0,variant.wave.Get(),raster.waveGlossy.Get());
                                     rasterStamp(12);
-                                    dispatchQueue(1,raster.waveSecond.Get());
+                                    if (splitMask&2u)
+                                    {
+                                        countThreads(1,true);
+                                        dispatchQueue(1,raster.split.intersectSecond.Get());
+                                        countThreads(1,false);
+                                        splitStamp(1);
+                                        dispatchQueue(1,raster.split.shadeSecond.Get());
+                                    }
+                                    else dispatchQueue(1,raster.waveSecond.Get());
                                     rasterStamp(13);
                                     dispatchQueue(2,raster.waveThird.Get());
                                 }
@@ -2094,16 +2151,30 @@ namespace DxrReflections
                             {
                                 if (layerHistory && (cameraSampling & Protocol::CameraSampling::MirrorLayer))
                                     UavBarrier(cmd,layerHistory.Get());
-                                cmd->SetPipelineState(raster.film.Get());
                                 if (hybridInfo.features & HybridInfo::Film)
                                 {
                                     UavBarrier(cmd,nullptr);
                                     auto* args = raster.waterArgs.Get();
                                     BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
+                                    if (splitMask&4u)
+                                    {
+                                        cmd->SetPipelineState(raster.split.intersectFilm.Get());
+                                        countThreads(2,true);
+                                        cmd->ExecuteIndirect(indirect.Get(),1,args,sizeof(D3D12_DISPATCH_ARGUMENTS),nullptr,0);
+                                        countThreads(2,false);
+                                        UavBarrier(cmd,nullptr);
+                                        splitStamp(2);
+                                        cmd->SetPipelineState(raster.split.shadeFilm.Get());
+                                    }
+                                    else cmd->SetPipelineState(raster.film.Get());
                                     cmd->ExecuteIndirect(indirect.Get(),1,args,sizeof(D3D12_DISPATCH_ARGUMENTS),nullptr,0);
                                     BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
                                 }
-                                else cmd->Dispatch(gx,gy,1);
+                                else
+                                {
+                                    cmd->SetPipelineState(raster.film.Get());
+                                    cmd->Dispatch(gx,gy,1);
+                                }
                                 UavBarrier(cmd,nativeOutput);
                             }
                             rasterStamp(18);
@@ -2143,7 +2214,17 @@ namespace DxrReflections
                             census,(frame->Flags & F::Profile) != 0,cb.lightCount,scene.PlacedInstances(),raster.billboardCount,
                             maps.tiers[0],maps.tiers[1],maps.tiers[2],maps.overlays,UINT(std::popcount(maps.jobs[0].faces)),
                             UINT(std::popcount(maps.jobs[1].faces)),maps.fallbackFaces,raster.shadows.sun.mask,{},
-                            timeProbes ? (overlapped ? asyncFog->ticksPerMs : double(timestampFreq)/1000.) : 0.};
+                            timeProbes ? (overlapped ? asyncFog->ticksPerMs : double(timestampFreq)/1000.) : 0.,
+                            splitMask,raster.shadows.sun.dormant,measureThreads};
+                        if (measureThreads)
+                            for (UINT j=0;j<SplitTicks;++j) if (splitMask&(1u<<j))
+                                cmd->ResolveQueryData(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                                    slot*SplitTicks+j,1,raster.readback.Get(),RasterReadbackStride*slot+
+                                    InvocationReadback+sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)*j);
+                        if (queryHeap && census)
+                            for (UINT j=0;j<SplitTicks;++j) if (splitMask&(1u<<j))
+                                cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,splitBase+j,1,
+                                    raster.readback.Get(),RasterReadbackStride*slot+SplitReadback+8u*j);
                         for (UINT j=0;j<SunCache::Count;++j)
                             raster.samples[slot].sunPixels[j]=raster.shadows.sun.updates[j].pixels;
                         if (queryHeap)
@@ -2423,7 +2504,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 35;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 75;
+        static constexpr UINT UavCount = 77;
         DxrNrd::Denoiser<FrameSlots> nrd;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
@@ -2432,7 +2513,7 @@ namespace DxrReflections
         uint32_t uploadedBindlessVersion[FrameSlots]{};
         uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
         bool bindlessInitialized[FrameSlots]{};
-        static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 20, ComputeTicks = 5, LampTicks = 4+4*SunCache::Count, ProbeTicks = 5;
+        static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 20, ComputeTicks = 5, LampTicks = 4+4*SunCache::Count, ProbeTicks = 5, SplitTicks = 3;
         RasterTimings lastTimings{};
         static_assert(RasterTicks == 1 + RasterTimings::Count);
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
@@ -2464,8 +2545,9 @@ namespace DxrReflections
         static constexpr UINT64 SunOffset = ProposalOffset + sizeof(LightProposal);
         static constexpr UINT64 SunBytes = SunCache::Count*sizeof(SunProjection);
         static_assert(SunOffset - NeeOffset == 63088);
-        static_assert(SunOffset + SunBytes - NeeOffset <= 65536);
-        static constexpr UINT64 EffectsOffset = (SunOffset + SunBytes + 255) & ~UINT64(255);
+        static constexpr UINT64 SplitOffset = SunOffset + SunBytes;
+        static_assert(SplitOffset + 16 - NeeOffset <= 65536);
+        static constexpr UINT64 EffectsOffset = (SplitOffset + 16 + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 
@@ -2593,7 +2675,7 @@ namespace DxrReflections
         bool sceneViewFailed = false;
         uint32_t drawnView = 0;
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
-        ComPtr<ID3D12QueryHeap> queryHeap;
+        ComPtr<ID3D12QueryHeap> queryHeap, invocationHeap;
         ComPtr<ID3D12Resource> queryReadback;
         ComPtr<ID3D12Resource> constantBuffer, neeTriangleBuffer;
         DxrScene::EmissionRows previousLenses{};
@@ -3123,8 +3205,12 @@ namespace DxrReflections
             if (queue && SUCCEEDED(queue->GetTimestampFrequency(&timestampFreq)) && timestampFreq > 0)
             {
                 D3D12_QUERY_HEAP_DESC qhDesc{};
+                qhDesc.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+                qhDesc.Count = SplitTicks*FrameSlots;
+                if (FAILED(device->CreateQueryHeap(&qhDesc,IID_PPV_ARGS(&invocationHeap))))
+                    invocationHeap.Reset();
                 qhDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-                qhDesc.Count = (RasterTicks + ComputeTicks + LampTicks + ProbeTicks) * FrameSlots;
+                qhDesc.Count = (RasterTicks + ComputeTicks + LampTicks + ProbeTicks + SplitTicks) * FrameSlots;
                 if (SUCCEEDED(device->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(&queryHeap))))
                 {
                     const D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
@@ -3414,6 +3500,8 @@ namespace DxrReflections
             bufferView(72, raster.waterJobs.Get());
             bufferView(73, raster.waterArgs.Get());
             bufferView(74, layerHistory.Get(), 24);
+            bufferView(75, raster.split.hits.Get(), 48);
+            bufferView(76, raster.split.solarArgs.Get());
             bufferView(65, raster.continuations.Get(), 4);
             bufferView(66, raster.directHistory[0].Get(), 8);
             bufferView(67, raster.directHistory[1].Get(), 8);

@@ -151,6 +151,7 @@ cbuffer NeeGuides : register(b1)
     float4 proposalNodes[16];
     uint4 proposalMasks[2];
     float4 sunTransforms[20];
+    uint4 splitOptions;
 };
 
 cbuffer Constants : register(b0)
@@ -3803,6 +3804,11 @@ static uint gSelectedLamp = 0u;
 #endif
 // Thread-local deferred sun shadow handoff for NRD SIGMA.
 static float gDeferredSunHitDist = 65504.0;
+#ifdef DXR_QUEUE_SUN
+static bool gQueueSun = false;
+static float3 gSunOrigin = 0.0, gSunDirection = 0.0;
+static float gSunMinT = 0.0;
+#endif
 static float3 gDeferredSunLight = 0.0;
 // The randomly sampled local lights share the diffuse denoiser. Keep
 // deterministic lights, emission and sharp highlights in the direct pass.
@@ -4024,11 +4030,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         // diffuse lobe. A second test behind the face leaves a hard seam.
         if (nl > 0.0 || (fine && (hit.family & 1u) && nl > -0.35))
         {
-#ifdef DXR_RASTER
+#if defined(DXR_RASTER) && !defined(DXR_PT_PRIMARY)
             // Keep camera and specular visibility ray traced in interactive PT.
             float mappedSun = -1.0;
             [branch] if (!probePass && (parity == 21u || (!primary && diffuseBounce)))
-                mappedSun = HybridSun(sunOrigin,RayFace(hit),min(maxRayDistance,120.0));
+                mappedSun = HybridSun(sunOrigin,RayFace(hit),min(maxRayDistance,120.0),primary);
             if (nrdSigmaSun && mappedSun > 0.001 && mappedSun < 0.999)
             {
                 SamplingEvent(15u);
@@ -4058,6 +4064,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 }
             }
             else
+#elif defined(DXR_PT_PRIMARY)
+            if (primary) ProfileEvent(37u);
 #endif
             if (nrdSigmaSun)
             {
@@ -4079,7 +4087,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float s0, c0;
                 sincos(ang, s0, c0);
                 float3 jitterDir = normalize(sunDirection + (tAxis * c0 + bAxis * s0) * rDisk);
+#ifdef DXR_QUEUE_SUN
+                gQueueSun = true;
+                gSunOrigin = sunOrigin;
+                gSunDirection = jitterDir;
+                gSunMinT = shadowMin;
+#else
                 gDeferredSunHitDist = TraceSunOccluderDist(sunOrigin, jitterDir, min(maxRayDistance, 120.0), shadowMin);
+#endif
                 sunVis = 1.0; // NRD SIGMA_SHADOW applies denoised shadow in ResolveNrd
             }
             else

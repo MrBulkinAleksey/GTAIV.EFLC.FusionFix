@@ -71,6 +71,24 @@ namespace DxrReflections
         State state[Count]{};
         Update updates[2*Count]{};
         uint32_t epoch=0, mask=0;
+        // Lookups are counted before testing residency, including blend taps.
+        // Dormant levels stay fully ray traced until demand returns.
+        uint32_t dormant=0, demandMode=0;
+        unsigned quiet[Count]{};
+        void Observe(const uint32_t* lookups,uint32_t scene,uint32_t mode)
+        {
+            if (scene!=epoch || mode!=demandMode) return;
+            for (unsigned i=2;i<Count;++i)
+            {
+                if (lookups[i]>=256u) { quiet[i]=0; dormant&=~(1u<<i); }
+                else if (lookups[i]<64u)
+                {
+                    if (quiet[i]<2) ++quiet[i];
+                    if (quiet[i]==2) dormant|=1u<<i;
+                }
+                else quiet[i]=0;
+            }
+        }
         static float Dot(const float* a,const float* b)
         {
             return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
@@ -82,15 +100,31 @@ namespace DxrReflections
             c[2]=a[0]*b[1]-a[1]*b[0];
         }
         void Prepare(const float* eye,const float* sun,uint32_t scene,uint32_t frame,
-            const uint32_t* keys,bool cut)
+            const uint32_t* keys,bool cut,uint32_t mode=0,bool adaptive=false)
         {
+            const bool fresh=cut || epoch!=scene || mode!=demandMode;
+            if (fresh || !adaptive)
+            {
+                dormant=0;
+                std::fill_n(quiet,Count,0u);
+            }
+            demandMode=mode;
             mask=0;
+            bool rebuiltFar=false;
             for (auto& u:updates) u={};
             constexpr unsigned period[]={1,1,2,4,8},phase[]={0,0,0,1,3};
-            for (unsigned i=0;i<Count;++i)
+            for (unsigned n=0;n<Count;++n)
             {
+                // Rotate priority when several distant static sets change at once.
+                const unsigned i=n<2?n:2+(n-2+frame%3)%3;
                 auto& s=state[i];
                 auto& p=projection[i];
+                if (dormant&(1u<<i))
+                {
+                    s.valid=false;
+                    p={};
+                    continue;
+                }
                 const int size=int(Address(i).size);
                 const float step=2.f*Extent(i)/float(size);
                 const float angle=(std::min)(0.004f,(std::max)(0.0004f,step/60.f));
@@ -107,6 +141,15 @@ namespace DxrReflections
                 reset|=std::abs(dx)>=size/2 || std::abs(dy)>=size/2;
                 if (reset)
                 {
+                    // A zero projection sends all lookups to DXR. Never read a
+                    // previous depth with a new transform or a missing caster.
+                    if (adaptive && !fresh && i>=2 && rebuiltFar)
+                    {
+                        s.valid=false;
+                        p={};
+                        continue;
+                    }
+                    if (i>=2) rebuiltFar=true;
                     p={};
                     const float z[]={0,0,1},yAxis[]={0,1,0};
                     std::copy_n(sun,3,p.axis);

@@ -580,7 +580,9 @@ namespace SceneReplay
                    const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit)
     {
         using Timing = RS::DX12::RasterTimings;
-        constexpr unsigned Warmup = 64, Samples = 60;
+        // Cover both 60-frame demand samples and the readback lag before
+        // measuring. Use identical frame indices with scheduling disabled.
+        constexpr unsigned Warmup = 128, Samples = 60;
         std::array<Timing,Samples> samples{};
         auto& frame = packet.Frame;
         FreezeView(frame);
@@ -616,6 +618,8 @@ namespace SceneReplay
         for (auto name : Timing::Names) std::fprintf(csv,",%s_ms",name);
         std::fprintf(csv,",census");
         for (auto name : Timing::EventNames) std::fprintf(csv,",%s",name);
+        std::fprintf(csv,",split_mask,sun_dormant");
+        for (auto name : Timing::InvocationNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::DetailNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::SamplingNames) std::fprintf(csv,",%s",name);
         std::fputc('\n',csv);
@@ -640,6 +644,12 @@ namespace SceneReplay
                 std::fputc(',',csv);
                 if (t.census || (t.independent && j<4)) std::fprintf(csv,"%u",t.events[j]);
             }
+            std::fprintf(csv,",%u,%u",t.splitMask,t.dormant);
+            for (size_t j=0;j<Timing::InvocationCount;++j)
+            {
+                std::fputc(',',csv);
+                if (t.measuredMask&(1u<<j)) std::fprintf(csv,"%llu",static_cast<unsigned long long>(t.invocations[j]));
+            }
             for (auto value : t.detailMs)
             {
                 std::fputc(',',csv);
@@ -656,7 +666,7 @@ namespace SceneReplay
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
-            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount;++j) std::fputc(',',csv);
+            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+2;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {
@@ -731,7 +741,7 @@ namespace SceneReplay
         Require(!(benchmark || study) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
         const bool overrideSampling = (benchmark || replay) && argc>9;
         const uint32_t sampling = overrideSampling ? Number(argv[9]) : 0u;
-        Require(!(sampling & ~RS::CameraSampling::Interactive),"invalid camera sampling mask");
+        Require(!(sampling & ~RS::CameraSampling::Allowed),"invalid camera sampling mask");
         const uint32_t history = !study && !benchmark && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;

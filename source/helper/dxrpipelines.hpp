@@ -143,6 +143,9 @@ namespace DxrReflections
             pending.erase(it);
             auto built = result.get();
             target = std::move(built.pipeline);
+            // Preserve stable dispatch names in vendor captures on cache hits too.
+            const std::wstring name(stage,stage+std::char_traits<char>::length(stage));
+            target->SetName(name.c_str());
             log("DXR pipeline %s ready in %llu ms (background, %s)", stage, built.milliseconds,
                 built.hit ? "library hit" : "compiled");
             return true;

@@ -114,18 +114,93 @@ def summarize(rows, columns):
                   f"p95={values[math.ceil(0.95 * len(values))-1]:9.3f}")
 
 
+# Timings for these child dispatches are included in the parent stage.
+# Never add them to the frame total. Hardware CSInvocations includes padding.
+QUEUES = (
+    (1, "TraceSolarQueue", "ShadeQueuedSun", "sun_threads", ("sun_queue",), "sun_queue_ms", "direct_ms"),
+    (2, "IntersectSecond", "ShadeSecond", "second_threads", ("second_surface", "second_miss"),
+     "second_intersect_ms", "second_ms"),
+    (4, "IntersectRasterFilm", "ResolveRasterFilm", "film_threads", ("film_surface", "film_water", "film_sky"),
+     "film_intersect_ms", "film_ms"),
+)
+
+
+def read_registers(path):
+    if not path:
+        return {}
+    result = {}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for record in csv.DictReader(stream):
+            name = record["pipeline"].strip()
+            source = record["source"].strip()
+            if not name or not source or name in result:
+                raise ValueError(f"{path}: expected one named row per pipeline with a capture source")
+            values = {"source": source}
+            for key in ("vgpr", "sgpr", "scratch_bytes", "occupancy_pct"):
+                if not record.get(key):
+                    continue
+                value = float(record[key])
+                if not math.isfinite(value) or value < 0 or (key == "occupancy_pct" and value > 100):
+                    raise ValueError(f"{path}: invalid {key} for {name}")
+                values[key] = value
+            result[name] = values
+    return result
+
+
+def queue_report(rows, registers):
+    groups = defaultdict(list)
+    for row in rows:
+        if row.get("split_mask") in ("", None) or str(row.get("census", 1)) == "0":
+            continue
+        key = tuple(row.get(k, "") for k in ("mode", "width", "height", "disable", "perf", "sampling", "split_mask"))
+        groups[key].append(row)
+    for (mode, width, height, disable, perf, sampling, mask), batch in groups.items():
+        for flag, pipeline, companion, threads, counters, part, total in QUEUES:
+            if not int(mask) & flag:
+                continue
+            valid = [r for r in batch if all(r.get(k) not in ("", None) for k in (part, total, *counters))]
+            if not valid:
+                continue
+            timed = [r for r in valid if 0 < float(r[part]) <= float(r[total])]
+            measured = [r for r in valid if r.get(threads) not in (None, "") and int(r[threads]) > 0]
+            active = sum(sum(int(r[k]) for k in counters) for r in measured)
+            launched = sum(int(r[threads]) for r in measured)
+            if active > launched:
+                raise ValueError(f"{pipeline}: more active jobs than dispatched threads")
+            if flag == 1 and int(mode) == 22:
+                companion = "ShadePtSun"
+            for name in (pipeline, companion):
+                result = dict(mode=mode, width=width, height=height, disable=disable, perf=perf,
+                              sampling=sampling, split_mask=mask,
+                              pipeline=name, frames=len(valid), timed=len(timed))
+                if timed:
+                    values = [float(r[part]) if name == pipeline else float(r[total])-float(r[part])
+                              for r in timed]
+                    result["p50_ms"] = round(median(values), 6)
+                    result["p95_ms"] = round(sorted(values)[math.ceil(len(values)*0.95)-1], 6)
+                if name == pipeline and launched:
+                    result.update(active_jobs=active, cs_invocations=launched,
+                                  useful_pct=round(100*active/launched, 2))
+                result.update(registers.get(name, {}))
+                yield result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+", type=Path)
     parser.add_argument("--out", type=Path, help="new directory for joined CSV files")
     parser.add_argument("--benchmarks", action="store_true", help="read replay CSV files instead of logs")
+    parser.add_argument("--registers", type=Path, help="optional per-pipeline counters from a matching GPU capture")
     args = parser.parse_args()
+    registers = read_registers(args.registers)
     if args.benchmarks:
         for path in args.files:
             with path.open(encoding="utf-8-sig", newline="") as stream:
                 rows = [r for r in csv.DictReader(stream) if r["stat"] == "sample"]
             if not rows:
                 parser.error(f"no samples in {path}")
+            for entry in queue_report(rows, registers):
+                print(entry)
             print(path, "mode", rows[0]["mode"], "mask", rows[0]["disable"])
             for flag in ("0", "1"):
                 batch = [r for r in rows if r["census"] == flag]
@@ -154,6 +229,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     write(args.out / "frames.csv", rows)
     write(args.out / "lights.csv", lights)
+    write(args.out / "queues.csv", list(queue_report(rows, registers)))
     print("helper frames", len(rows), "matched game", sum("game_hz" in r for r in rows),
           "matched camera", sum("gpu_ms" in r for r in rows))
     for mode in sorted({r["mode"] for r in rows if "mode" in r}):

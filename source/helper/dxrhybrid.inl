@@ -83,7 +83,8 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
         float axis[3]{};
         for (unsigned k=0;k<3;++k) axis[k]=cb.sunDirection[k]/sunLength;
         m.sun.Prepare(cb.eyePosition,axis,scene.Frame()->SceneEpoch,cb.frame,keys,
-            (cb.flags&Protocol::ReflectionFlags::ResetCache)!=0);
+            (cb.flags&Protocol::ReflectionFlags::ResetCache)!=0,cb.parity,
+            !(scene.Frame()->Sampling & Protocol::CameraSampling::AllCascades));
     }
     else m.sun={};
     const bool bounded = cb.lightCount && scene.LampCasters(m.casters);

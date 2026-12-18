@@ -27,6 +27,7 @@ RWStructuredBuffer<uint> secondArgs : register(u70);
 RWStructuredBuffer<uint> thirdArgs : register(u71);
 RWStructuredBuffer<uint> waterJobs : register(u72);
 RWStructuredBuffer<uint> waterArgs : register(u73);
+#include "dxrhitqueue.hlsli"
 static const uint WaterJobCount = 34u;
 // Shared by visibility, composition and the existing asynchronous stats readback.
 static const uint CameraWaterState = 35u;
@@ -356,6 +357,23 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     }
     if (parity >= 21u && p.x == 0u && p.y == 0u)
     {
+        if (splitOptions.x & 1u)
+        {
+            rasterCounts[SolarJobs] = 0u;
+            solarArgs[0] = 0u;
+            solarArgs[1] = 1u;
+            solarArgs[2] = 1u;
+        }
+        if (splitOptions.x & 2u)
+        {
+            rasterCounts[SecondBins] = 0u;
+            rasterCounts[SecondBins+1u] = 0u;
+        }
+        if (splitOptions.x & 4u)
+        {
+            rasterCounts[FilmBins] = 0u;
+            rasterCounts[FilmBins+1u] = 0u;
+        }
         rasterCounts[WaterJobCount] = 0u;
         rasterCounts[FilmRays] = 0u;
         rasterCounts[FilmFallback] = 0u;
@@ -1652,6 +1670,9 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
         [branch] if ((!aligned && !BroadDielectric(candidate)) || (s.material.y & ((1u<<28u)|2048u)) ||
             RasterPaneDistance(s) > 0.0 || abs(asfloat(s.geometry.x)-distanceToEye) > max(0.03,distanceToEye*0.002))
             return false;
+        // Interactive PT admits only nearly coincident view directions on
+        // dry, uncoated, broad dielectrics. Reference frames stay inline.
+        if (parity==22u && (!aligned || !BroadDielectric(candidate))) return false;
         hit = candidate;
         hit.t = surface.t;
         hit.meshKey = instanceMeta.Load(surface.instanceId*MetaStride);
@@ -1938,6 +1959,14 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         !h.coatCode && !h.flakes && h.roughness >= 0.6 && !h.metallic;
     bool matte = fastDiffuse && (!more || distantMatte) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
         !(h.family & (2048u|1u|512u)) && !h.customPbr && !areaCount;
+#ifdef DXR_SPLIT_SECOND
+    // Broaden the matte path for dry diffuse receivers. A continuation
+    // supplies indirect light. Terminal hits retain guided emission.
+    bool broad = fastDiffuse && !glossy && BroadDielectric(h) && !areaCount &&
+        h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
+        dot(h.worldNormal,view)>0.4 && coneWidth>=0.25;
+    if (broad) matte = true;
+#endif
     // Cache misses and uncached hits share one copy of both lighting paths.
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
@@ -2012,6 +2041,9 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             ProfileEvent(29u);
             matte = false;
         }
+#ifdef DXR_SPLIT_SECOND
+        if (matte) SamplingEvent(24u);
+#endif
         if (matte) ProfileEvent(30u);
         else ProfileEvent(31u);
         [branch] if (matte) light = MatteEndpoint(h,at,weight,sky,more,sampleGuide);
@@ -2441,16 +2473,25 @@ float4 SegmentAir(RayDesc ray, float reach, bool fastDiffuse, bool transmissionO
 
 bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, float spread, inout float width, float confidence,
     bool reuse, uint2 p, float3 relative, float3 n, inout uint seed, inout float3 throughput,
-    inout float3 sum, out HitInfo h, out float reach)
+    inout float3 sum, out HitInfo h, out float reach, uint queuedJob = 0u)
 {
     float3 priorSum = sum;
-    float waterDistance;
     float cosineReach = ray.TMax;
-    bool water = IntersectWater(ray,waterDistance);
-    if (water) ray.TMax = waterDistance;
     bool found, cached = false;
     float3 light = 0.0;
     h = (HitInfo)0;
+#ifdef DXR_SPLIT_SECOND
+    HitPacket packet = splitHits[queuedJob];
+    bool water = (packet.flags & PacketWater)!=0u;
+    found = (packet.flags & PacketFound)!=0u;
+    if (!found) ray.TMax = packet.distanceHit;
+    {
+        SurfaceHit endpoint = UnpackSurface(packet);
+        float3x4 transform = (float3x4)0;
+#else
+    float waterDistance;
+    bool water = IntersectWater(ray,waterDistance);
+    if (water) ray.TMax = waterDistance;
     {
         SurfaceHit endpoint;
         float3x4 transform;
@@ -2458,6 +2499,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         bool detailed = glossy && k==0u && (rasterCounts[GeometryHeader]&2u);
         found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,glossy && k == 0u,endpoint,transform,
             detailed ? CameraMask : WorldMask);
+#endif
         if (found && ((p.x+17u*p.y+frame)&31u)==0u && rasterCounts[GeometryHeader])
             ReportGeometry(instanceMeta.Load(endpoint.instanceId*MetaStride),glossy ? 1u : 2u);
         if (found) width += spread*endpoint.t;
@@ -2479,7 +2521,12 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
             }
         }
         [branch] if (found && !cached)
+        {
+#ifdef DXR_SPLIT_SECOND
+            transform = InstanceTransform(endpoint.instanceId);
+#endif
             found = EvaluateSurface(ray,!glossy || k>0u,endpoint,transform,h,width);
+        }
         if (found && (hybridInfo.x & 8u))
         {
             if (h.dynamic) FrameEvent(54u);
@@ -2803,6 +2850,39 @@ void StoreLamp(uint index, uint2 value)
     else directA[index] = value;
 }
 
+// The solar queue runs before any secondary lighting reads filterScratch.
+// Preserve the skin diffusion auxiliary channel and the current lamp hint.
+[numthreads(64,1,1)]
+void TraceSolarQueue(uint3 tid : SV_DispatchThreadID)
+{
+    uint job = tid.x + tid.y*DispatchRow*64u;
+    if (job >= rasterCounts[SolarJobs]) return;
+    HitPacket packet = splitHits[job];
+    uint index = packet.record;
+    uint2 p = uint2(index%renderSize.x,index/renderSize.x);
+    gSunBlocker = packet.primitiveId;
+    gTrackBlockers = (packet.flags & 1u)!=0u;
+    float d = TraceSunOccluderDist(packet.local,packet.shift,min(maxRayDistance,120.0),packet.distanceHit);
+    nrdInPenumbra[p] = d>=65504.0 ? 65504.0 : min(d*SunTangent()*0.5,32768.0);
+    if (!(packet.flags & 2u))
+    {
+        float4 v = filterScratch[p];
+        v.a = d>=65504.0 ? 1.0 : 0.0;
+        filterScratch[p] = v;
+    }
+    if ((giMode & RasterDirectHistory) && !(packet.flags & 4u))
+    {
+        uint2 value = (frame & 1u) ? directB[index] : directA[index];
+        if (gMovingBlocker)
+        {
+            if (!(packet.flags & 8u)) SamplingEvent(4u);
+            value.x = 3u<<12u;
+        }
+        value.y = (value.y & 65535u) | (gSunBlocker<=65535u ? gSunBlocker<<16u : 0u);
+        StoreLamp(index,value);
+    }
+}
+
 [numthreads(8,8,1)]
 void ShadeRaster(uint3 tid : SV_DispatchThreadID)
 {
@@ -2953,6 +3033,31 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
                 colour += SurfaceSkySpecular(hit.worldNormal,-ray.Direction,hit.roughness,f0);
             }
+#ifdef DXR_QUEUE_SUN
+            if (gQueueSun)
+            {
+                SamplingEvent(21u);
+                uint lanes = WaveActiveCountBits(true);
+                uint offset = 0u;
+                if (WaveIsFirstLane())
+                {
+                    InterlockedAdd(rasterCounts[SolarJobs],lanes,offset);
+                    uint2 size = DispatchSize(offset+lanes);
+                    InterlockedMax(solarArgs[0],size.x);
+                    InterlockedMax(solarArgs[1],size.y);
+                }
+                HitPacket packet = (HitPacket)0;
+                packet.record = index;
+                packet.flags = (gTrackBlockers ? 1u : 0u) |
+                    (hit.dynamic && (hit.family & 1u) ? 2u : 0u) |
+                    (hit.dynamic ? 4u : 0u) | (gMovingBlocker ? 8u : 0u);
+                packet.primitiveId = gSunBlocker;
+                packet.local = gSunOrigin;
+                packet.shift = gSunDirection;
+                packet.distanceHit = gSunMinT;
+                splitHits[WaveReadLaneFirst(offset)+WavePrefixCountBits(true)] = packet;
+            }
+#endif
             gTrackBlockers = false;
             if ((giMode & RasterDirectHistory) && !hit.dynamic)
             {
@@ -3428,6 +3533,35 @@ void TraceCompactedBounce(uint3 tid : SV_DispatchThreadID)
 }
 #endif
 
+RayDesc ContinuationRay(PathState state, bool glossy)
+{
+    RayDesc ray;
+    ray.Origin = state.origin;
+    ray.Direction = UnpackOctUint(state.direction);
+    ray.TMin = OriginBias(state.origin,0.0)*0.5;
+    ray.TMax = min(maxRayDistance,glossy ? 64.0 : lerp(18.0,13.0,saturate(budgetPressure)));
+    return ray;
+}
+
+[numthreads(64,1,1)]
+void IntersectSecond(uint3 tid : SV_DispatchThreadID)
+{
+    uint job = tid.x + tid.y*DispatchRow*64u;
+    uint total = rasterCounts[29u];
+    if (job >= total) return;
+    uint record = continuations[job];
+    RayDesc ray = ContinuationRay(pathStates[record & 0x00ffffffu], (record & (1u<<30u))!=0u);
+    float waterT;
+    bool water = IntersectWater(ray,waterT);
+    if (water) ray.TMax = waterT;
+    SurfaceHit surface;
+    float3x4 transform;
+    bool found = IntersectMaterial(ray,RAY_FLAG_NONE,true,false,surface,transform,WorldMask);
+    if (found) SamplingEvent(22u);
+    else SamplingEvent(23u);
+    PublishHit(SecondBins,total,PackSurface(record,surface,found,water,ray.TMax));
+}
+
 #ifdef DXR_CONTINUATION
 [numthreads(64,1,1)]
 void TraceContinuation(uint3 tid : SV_DispatchThreadID)
@@ -3435,7 +3569,11 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     const uint k = DXR_CONTINUATION;
     uint job = tid.x + tid.y*DispatchRow*64u;
     if (job >= rasterCounts[k == 1u ? 29u : 33u]) return;
+#ifdef DXR_SPLIT_SECOND
+    uint record = splitHits[job].record;
+#else
     uint record = k == 1u ? continuations[job] : rasterEndpoints[job];
+#endif
     uint index = record & 0x00ffffffu;
     uint2 p = uint2(index%renderSize.x,index/renderSize.x);
     PathState state = pathStates[index];
@@ -3444,11 +3582,7 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     bool specular = (record & (1u<<31u)) != 0u;
     float spread = PixelCone()+float((record>>24u)&31u)*(0.08/31.0);
     uint seed = Hash(index ^ (frame*0x85ebca6bu) ^ (k*0x51d7348du));
-    RayDesc ray;
-    ray.Origin = state.origin;
-    ray.Direction = UnpackOctUint(state.direction);
-    ray.TMin = OriginBias(state.origin,0.0)*0.5;
-    ray.TMax = min(maxRayDistance,glossy ? 64.0 : lerp(18.0,13.0,saturate(budgetPressure)));
+    RayDesc ray = ContinuationRay(state,glossy);
     uint2 cBits = state.weightCone;
     float confidence = float(((cBits.x>>15u)&1u)|((cBits.x>>30u)&2u)|
         ((cBits.y>>13u)&4u)|((cBits.y>>28u)&8u))/15.0;
@@ -3462,7 +3596,7 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     if (!glossy && (flags & FlagEmissive) && (flags & FlagHasEmissive))
         receiverNormal = UnpackOctNormal(CurrentMoments(p).zw);
     bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,confidence,false,p,
-        0.0,receiverNormal,seed,throughput,sum,hit,reach);
+        0.0,receiverNormal,seed,throughput,sum,hit,reach,job);
     if (!all(isfinite(sum))) return;
     signal.rgb = LimitRadiance(max(0.0,sum),BounceLimit());
     if (specular) StoreSpecSignal(p,signal);
@@ -3574,36 +3708,109 @@ bool PreviousFilmContact(uint2 p, float3 contact, out float3 previous)
     return true;
 }
 
-// One deterministic ray per polished primary pixel.
-float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share)
+// Water and path queues have retired before the film list starts.
+// Use their per-pixel scratch to carry the exact filtered normal and weight.
+RayDesc FilmRay(RayDesc camera, HitInfo h, float3 n, float3 contact)
 {
-    float3 n = FilmReflectionNormal(index,h.worldNormal);
-    float nv = saturate(-dot(camera.Direction,n));
-    float weight = share*CoatFresnel(h,nv);
-    if (nv <= 0.0 || weight <= 0.0) return 0.0;
-    float3 contact = camera.Origin+camera.Direction*h.t;
-    float3 face = RayFace(h);
     float bias = OriginBias(contact,h.t);
     RayDesc ray;
-    ray.Origin = contact+face*bias;
+    ray.Origin = contact+RayFace(h)*bias;
     ray.Direction = reflect(camera.Direction,n);
-    if (dot(ray.Direction,face) <= 0.0) return 0.0;
     ray.TMin = 0.5*bias;
     ray.TMax = min(maxRayDistance,SharpReflectionRange);
+    return ray;
+}
+
+float FilmWeight(RayDesc camera, HitInfo h, float3 n, float share)
+{
+    float nv = saturate(-dot(camera.Direction,n));
+    return nv>0.0 ? share*CoatFresnel(h,nv) : 0.0;
+}
+
+bool IntersectFilm(inout RayDesc ray, out bool water, out SurfaceHit surface, out float3x4 transform)
+{
     RasterCount(FilmRays);
     float waterT;
-    bool water = IntersectWater(ray,waterT);
+    water = IntersectWater(ray,waterT);
     if (water) ray.TMax = waterT;
-    HitInfo other;
     bool detailed = (rasterCounts[GeometryHeader]&2u) != 0u;
-    SurfaceHit surface;
+    return IntersectMaterial(ray,RAY_FLAG_NONE,false,true,surface,transform,detailed ? CameraMask : WorldMask);
+}
+
+[numthreads(64,1,1)]
+void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
+{
+    uint job = tid.x + tid.y*DispatchRow*64u;
+    uint total = rasterCounts[FilmJobs];
+    if (job >= total) return;
+    uint index = waterJobs[job];
+    HitInfo h = RasterMaterial(rasterSurfaces[index]);
+    RayDesc camera = CameraSegment(uint2(index%renderSize.x,index/renderSize.x));
+    float3 n = FilmReflectionNormal(index,h.worldNormal);
+    float weight = FilmWeight(camera,h,n,SharpFilmShare(h));
+    RayDesc ray = FilmRay(camera,h,n,camera.Origin+camera.Direction*h.t);
+    HitPacket packet = (HitPacket)0;
+    packet.flags = PacketSkip;
+    [branch] if (weight>0.0 && dot(ray.Direction,RayFace(h))>0.0)
+    {
+        bool water;
+        SurfaceHit surface;
+        float3x4 transform;
+        bool found = IntersectFilm(ray,water,surface,transform);
+        packet = PackSurface(index,surface,found,water,ray.TMax);
+        PathState state;
+        state.origin = n;
+        state.direction = asuint(weight);
+        state.weightCone = uint2(asuint(ray.TMax),0u);
+        pathStates[index] = state;
+        if (found) SamplingEvent(25u);
+        else if (water)
+        {
+            SamplingEvent(26u);
+            // No surface needs the local position fields on a water miss.
+            float3 at = ray.Origin+ray.TMax*ray.Direction;
+            packet.local = WaterInterface(at,ray.Direction,SecondaryWaterNormal(at,ray.Direction));
+        }
+        else SamplingEvent(27u);
+    }
+    else SamplingEvent(28u);
+    PublishHit(FilmBins,total,packet);
+}
+
+// One deterministic ray per polished primary pixel.
+float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, uint job)
+{
+    float3 contact = camera.Origin+camera.Direction*h.t;
     float3x4 transform;
-    bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,true,surface,transform,detailed ? CameraMask : WorldMask);
+#ifdef DXR_SPLIT_FILM
+    PathState state = pathStates[index];
+    float3 n = state.origin;
+    float weight = asfloat(state.direction);
+    RayDesc ray = FilmRay(camera,h,n,contact);
+    ray.TMax = asfloat(state.weightCone.x);
+    HitPacket packet = splitHits[job];
+    bool water = (packet.flags & PacketWater)!=0u;
+    bool found = (packet.flags & PacketFound)!=0u;
+    SurfaceHit surface = UnpackSurface(packet);
+    transform = (float3x4)0;
+    if (found) transform = InstanceTransform(surface.instanceId);
+    bool allowReuse = true;
+#else
+    float3 n = FilmReflectionNormal(index,h.worldNormal);
+    float weight = FilmWeight(camera,h,n,share);
+    RayDesc ray = FilmRay(camera,h,n,contact);
+    if (weight<=0.0 || dot(ray.Direction,RayFace(h))<=0.0) return 0.0;
+    bool water;
+    SurfaceHit surface;
+    bool found = IntersectFilm(ray,water,surface,transform);
+    bool allowReuse = parity == 21u;
+#endif
     float3 radiance = 0.0;
-    other = (HitInfo)0;
+    HitInfo other = (HitInfo)0;
     bool cached = false;
-    if (found && parity == 21u && (hybridInfo.x & 2u) && (giMode & 512u))
+    if (found && allowReuse && (hybridInfo.x & 2u) && (giMode & 512u))
         cached = CachedRasterEndpoint(ray,surface,other,radiance,true);
+    if (found && !cached) SamplingEvent(29u);
     [branch] if (found && !cached) found = EvaluateSurface(ray,false,surface,transform,other);
     float reach = found ? other.t : ray.TMax;
     [branch] if (found)
@@ -3615,8 +3822,12 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share)
     else if (water)
     {
         // The rough path already owns this pixel's single water queue slot.
-        float3 at = ray.Origin+waterT*ray.Direction;
+#ifdef DXR_SPLIT_FILM
+        radiance = packet.local;
+#else
+        float3 at = ray.Origin+ray.TMax*ray.Direction;
         radiance = WaterInterface(at,ray.Direction,SecondaryWaterNormal(at,ray.Direction));
+#endif
     }
     else if (ray.Direction.z > 0.0)
     {
@@ -3661,11 +3872,16 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share)
 void ShadeRasterFilm(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint2 p = tid.xy;
+    uint job = (group.y*DispatchRow+group.x)*64u+lane;
     if (hybridInfo.x & 2u)
     {
-        uint job = (group.y*DispatchRow+group.x)*64u+lane;
         if (job >= rasterCounts[FilmJobs]) return;
+#ifdef DXR_SPLIT_FILM
+        if (splitHits[job].flags & PacketSkip) return;
+        uint pixel = splitHits[job].record;
+#else
         uint pixel = waterJobs[job];
+#endif
         p = uint2(pixel%renderSize.x,pixel/renderSize.x);
     }
     else if (any(p >= renderSize)) return;
@@ -3676,7 +3892,7 @@ void ShadeRasterFilm(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, 
     HitInfo hit = RasterMaterial(s);
     float share = SharpFilmShare(hit);
     if (share <= 0.0) return;
-    float3 film = SharpFilmReflection(index,CameraSegment(p),hit,share);
+    float3 film = SharpFilmReflection(index,CameraSegment(p),hit,share,job);
     float4 base = litComposite[p];
     litComposite[p] = float4(min(base.rgb+film,65504.0),base.a);
 }
