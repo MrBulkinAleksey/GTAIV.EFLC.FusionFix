@@ -144,7 +144,7 @@ cbuffer NeeGuides : register(b1)
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
     float4 heightFog;
     uint4 secondaryDistant;
-    uint4 hybridInfo; // runtime features, camera sampling mask, sampling domains, reserved
+    uint4 hybridInfo; // runtime features, camera sampling mask, sampling domains, packed PT path policy
     uint4 irradianceCells[1024];
     uint4 heightMasks[192];
     uint4 guideBands[256];

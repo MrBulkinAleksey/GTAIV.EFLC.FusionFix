@@ -197,7 +197,7 @@ def endpoint_work(batch, result):
 
 def cache_report(rows):
     """Keep write contention separate from acceptance on the following frame."""
-    columns = ("mode", "width", "height", "capacity_width", "capacity_height", "disable", "perf",
+    columns = ("mode", "width", "height", "path_depth", "rr_second", "rr_third", "capacity_width", "capacity_height", "disable", "perf",
                "sampling", "sampling_domains", "split_mask", "hit_batches", "film_queue", "film_slots", "world_cache_bytes",
                "camera_budget_ms", "camera_level")
     groups = defaultdict(list)
@@ -251,14 +251,16 @@ def cache_report(rows):
 
 
 def queue_report(rows, registers):
+    columns = ("mode", "width", "height", "disable", "perf", "sampling", "sampling_domains",
+               "path_depth", "rr_second", "rr_third", "split_mask", "camera_budget_ms", "camera_level")
     groups = defaultdict(list)
     for row in rows:
         if row.get("split_mask") in ("", None) or str(row.get("census", 1)) == "0":
             continue
-        key = tuple(row.get(k, "") for k in ("mode", "width", "height", "disable", "perf", "sampling",
-                                             "sampling_domains", "split_mask", "camera_budget_ms", "camera_level"))
-        groups[key].append(row)
-    for (mode, width, height, disable, perf, sampling, domains, mask, budget, level), batch in groups.items():
+        groups[tuple(row.get(k, "") for k in columns)].append(row)
+    for key, batch in groups.items():
+        settings = dict(zip(columns, key))
+        mask, mode = settings["split_mask"], settings["mode"]
         for flag, pipeline, companion, threads, counters, part, total in QUEUES:
             if not int(mask) & flag:
                 continue
@@ -281,9 +283,7 @@ def queue_report(rows, registers):
             if flag == 1 and int(mode) == 22:
                 companion = "ShadePtSun"
             for name in (pipeline, companion):
-                result = dict(mode=mode, width=width, height=height, disable=disable, perf=perf,
-                              sampling=sampling, sampling_domains=domains, split_mask=mask, camera_budget_ms=budget, camera_level=level,
-                              pipeline=name, frames=len(valid), timed=len(timed))
+                result = dict(settings, pipeline=name, frames=len(valid), timed=len(timed))
                 if timed:
                     values = [float(r[part]) if name == pipeline else float(r[total])-float(r[part])
                               for r in timed]

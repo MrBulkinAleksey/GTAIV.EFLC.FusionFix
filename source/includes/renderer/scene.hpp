@@ -842,6 +842,20 @@ namespace RenderScene
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging
     }
 
+    // Standalone PT experiments only. Keep the recorded frame layout unchanged.
+    struct CameraPathPolicy
+    {
+        uint32_t depth = 0, second = 0, third = 0;
+        constexpr bool Valid(uint32_t sampling) const
+        {
+            return depth <= 3u &&
+                (!second || (depth != 1u && (sampling & CameraSampling::DiffuseContinuation) &&
+                    second >= 25u && second <= 100u)) &&
+                (!third || ((!depth || depth == 3u) && ((third >= 10u && third <= 90u) || third == 100u)));
+        }
+        constexpr uint32_t Pack() const { return depth | (second << 8u) | (third << 16u); }
+    };
+
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))

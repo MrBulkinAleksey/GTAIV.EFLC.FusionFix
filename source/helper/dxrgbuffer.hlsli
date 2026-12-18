@@ -2016,7 +2016,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     // Russian Roulette termination on 2+ bounce paths in multi-bounce PT (mode 22).
     if (!(hybridInfo.y & ReferenceFrame) && k >= 1u && k + 1u < steps)
     {
-        float survive = clamp(RadiancePeak(throughput), 0.12, 0.90);
+        float survive = ThirdSurvival(RadiancePeak(throughput),hybridInfo.w);
         float draw = Random(seed);
         [branch] if (SequenceEnabled(DomainRoulette))
         {
@@ -2746,6 +2746,13 @@ uint PrepareBounce(uint2 p, out HitInfo hit, out uint period)
     return 1u;
 #else
     uint steps = parity == 22u ? 3u : 1u;
+    // Choose the terminal lighting model before tracing or queueing any work.
+    uint fixedDepth = hybridInfo.w & 255u;
+    if (steps > 1u && fixedDepth)
+    {
+        if (fixedDepth < 3u) RasterCount(13u);
+        return fixedDepth;
+    }
     if (steps > 1u && (giMode & RasterIndependent) && CameraLoad() > 0u &&
         (giMode & RasterHistoryValid) && !(hybridInfo.y & ReferenceFrame))
     {
@@ -2808,7 +2815,7 @@ void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
             lightingSurface[p>>1u] = float4(PackOctNormal(hit.worldNormal),z,0.0);
         }
     }
-    if (parity == 22u && CameraLoad() > 0u)
+    if (parity == 22u && (CameraLoad() > 0u || (hybridInfo.w & 255u)))
     {
         if (steps == 1u) SamplingEvent(ShortPathOne);
         else if (steps == 2u) SamplingEvent(ShortPathTwo);

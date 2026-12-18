@@ -667,7 +667,7 @@ namespace SceneReplay
         FreezeView(packet.Frame);
         auto file=Open(output,L"wbx");
         auto* csv=file.get();
-        std::fprintf(csv,"source,mode,width,height,sampling,sampling_domains,camera_budget_ms,camera_level,frame,pixels,mean_luma");
+        std::fprintf(csv,"source,mode,width,height,sampling,sampling_domains,path_depth,rr_second,rr_third,camera_budget_ms,camera_level,frame,pixels,mean_luma");
         for (auto lag : RS::CameraStability::Lags) std::fprintf(csv,",log_rms_%u",lag);
         std::fputc('\n',csv);
         ComPtr<ID3D12Resource> buffer;
@@ -683,8 +683,9 @@ namespace SceneReplay
                 const auto& t=player.camera.LastRasterTimings();
                 Require(t.sequence!=sequence && t.frame+1u==packet.Frame.FrameIndex && t.mode==mode,
                     "stale camera state for temporal measurement");
-                std::fprintf(csv,"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.9g",source,mode,record.width,record.height,
-                    t.sampling,t.domains,t.cameraBudgetMs,t.cameraLevel,t.frame,previous.samples,previous.mean);
+                std::fprintf(csv,"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.9g",source,mode,record.width,record.height,
+                    t.sampling,t.domains,t.pathPolicy.depth,t.pathPolicy.second,t.pathPolicy.third,
+                    t.cameraBudgetMs,t.cameraLevel,t.frame,previous.samples,previous.mean);
                 for (size_t j=0;j<previous.rms.size();++j)
                 {
                     std::fputc(',',csv);
@@ -742,7 +743,7 @@ namespace SceneReplay
         for (auto name : Timing::InvocationNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::DetailNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::SamplingNames) std::fprintf(csv,",%s",name);
-        std::fprintf(csv,",camera_budget_ms,camera_level,world_cache_bytes,sampling_domains");
+        std::fprintf(csv,",camera_budget_ms,camera_level,world_cache_bytes,sampling_domains,path_depth,rr_second,rr_third");
         using Work = decltype(Timing::shadows);
         for (auto group : Work::Groups)
             for (auto field : Work::Fields)
@@ -788,7 +789,8 @@ namespace SceneReplay
                 std::fputc(',',csv);
                 if (t.census) std::fprintf(csv,"%u",value);
             }
-            std::fprintf(csv,",%u,%u,%u,%u",t.cameraBudgetMs,t.cameraLevel,t.worldCacheBytes,t.domains);
+            std::fprintf(csv,",%u,%u,%u,%u,%u,%u,%u",t.cameraBudgetMs,t.cameraLevel,t.worldCacheBytes,t.domains,
+                t.pathPolicy.depth,t.pathPolicy.second,t.pathPolicy.third);
             for (const auto& group : t.shadows.values)
                 for (auto value : group)
                 {
@@ -801,7 +803,7 @@ namespace SceneReplay
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
-            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+Work::ColumnCount+16;++j) std::fputc(',',csv);
+            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+Work::ColumnCount+19;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {
@@ -880,8 +882,10 @@ namespace SceneReplay
         Require(cameraBudget<=100u,"camera GPU budget must be 0 to 100 ms");
         const bool overrideSampling = (benchmark || replay) && argc>9;
         uint32_t sampling = 0, domains = DxrReflections::DefaultDomains;
-        Require(!overrideSampling || RS::Archive::ParseSampling(argv[9],DxrReflections::AllowedDomains,sampling,domains),
-            "invalid camera sampling mask or sampling domains");
+        RS::CameraPathPolicy policy{};
+        Require(!overrideSampling || RS::Archive::ParseSampling(argv[9],DxrReflections::AllowedDomains,sampling,domains,policy),
+            "invalid sampling mask, domains or path policy");
+        Require(!policy.Pack() || mode==22u,"path policy requires PT");
         const uint32_t history = !study && !benchmark && !reference && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;
@@ -899,6 +903,7 @@ namespace SceneReplay
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
         player->camera.SetSamplingDomains(domains);
+        player->camera.SetPathPolicy(policy);
         if ((replay && argc==11) || (reference && argc==7))
         {
             Require(mode==22u && settings.upscale==RS::DX12::UpscalerBackend::None,

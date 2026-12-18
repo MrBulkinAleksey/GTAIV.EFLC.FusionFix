@@ -150,6 +150,31 @@ float PathRoughness(float authored, uint segment, bool previousGlossy)
     return authored < minimum ? minimum : authored;
 }
 
+// Zero bytes select the interactive defaults. A 100% floor leaves the
+// random stream intact while disabling rejection and weight amplification.
+#ifdef __cplusplus
+inline constexpr float SecondSurvival(float peak, unsigned policy)
+#else
+float SecondSurvival(float peak, uint policy)
+#endif
+{
+    float percent = float((policy >> 8u) & 255u);
+    float lower = percent > 0.0f ? percent/100.0f : 0.5f;
+    return peak >= 0.25f ? 1.0f : (4.0f*peak > lower ? 4.0f*peak : lower);
+}
+
+#ifdef __cplusplus
+inline constexpr float ThirdSurvival(float peak, unsigned policy)
+#else
+float ThirdSurvival(float peak, uint policy)
+#endif
+{
+    float percent = float((policy >> 16u) & 255u);
+    if (percent == 100.0f) return 1.0f;
+    float lower = percent > 0.0f ? percent/100.0f : 0.12f;
+    return peak > 0.90f ? 0.90f : (peak > lower ? peak : lower);
+}
+
 // Shared between visibility, GI storage and reprojection. Low bit is X.
 #ifdef __cplusplus
 inline constexpr unsigned CameraPhase(unsigned serial, bool lastX, bool lastY, bool reverseOrder = false)

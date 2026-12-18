@@ -199,7 +199,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     }
     // Roulette after sampling the second lobe, before tracing or queueing it.
     // The first endpoint has already contributed. Keep bright paths and
-    // reflections intact, and cap the surviving diffuse weight gain at 2x.
+    // reflections intact, and cap the default surviving diffuse weight gain at 2x.
     if (k == 1u && parity == 22u && !previousGlossy && !glossy &&
         (hybridInfo.y & SampleDiffuseContinuation) && !(hybridInfo.y & ReferenceFrame) &&
         (giMode & RasterNrd) && (giMode & RasterHistoryValid) && SurfaceIsStaticMatte(h) &&
@@ -207,7 +207,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         (h.dry || wetness <= 0.05) && RadiancePeak(throughput) < 0.25)
     {
         SamplingEvent(8u);
-        float survive = max(0.5,4.0*RadiancePeak(throughput));
+        float survive = SecondSurvival(RadiancePeak(throughput),hybridInfo.w);
         // Independent of the BSDF and the random stream for the next vertex.
         uint roulette = pixelIndex ^ (frame*0x9e3779b9u) ^ 0x7f4a7c15u;
         float draw = Random(roulette);

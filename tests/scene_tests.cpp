@@ -1291,15 +1291,47 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
 TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
 {
     using namespace DxrReflections;
+    RS::CameraPathPolicy policy{};
     uint32_t mask=0, domains=DefaultDomains;
-    CHECK(RS::Archive::ParseSampling(L"95",AllowedDomains,mask,domains));
+    CHECK(RS::Archive::ParseSampling(L"95",AllowedDomains,mask,domains,policy));
     CHECK(mask==95 && domains==7);
-    CHECK(RS::Archive::ParseSampling(L"2147483743:1",AllowedDomains,mask,domains));
+    CHECK(RS::Archive::ParseSampling(L"2147483743:1",AllowedDomains,mask,domains,policy));
     CHECK(mask==2147483743u && domains==DomainDiffuse);
-    for (auto bad : {L"95:",L":1",L"1:2:3",L"32:1",L"95:256",L"95:-1",L"95:4294967296"})
+    for (auto bad : {L"95:",L":1",L"1:2:4",L"32:1",L"95:256",L"95:-1",L"95:4294967296"})
     {
-        CHECK(!RS::Archive::ParseSampling(bad,AllowedDomains,mask,domains));
+        CHECK(!RS::Archive::ParseSampling(bad,AllowedDomains,mask,domains,policy));
         CHECK(mask==2147483743u && domains==DomainDiffuse);
+    }
+}
+
+TEST(scene_pt_depth_and_roulette_are_atomic_and_compensated)
+{
+    using namespace DxrReflections;
+    uint32_t mask=0, domains=DefaultDomains;
+    RS::CameraPathPolicy policy{};
+    auto parse = [&](const wchar_t* text) {
+        return RS::Archive::ParseSampling(text,AllowedDomains,mask,domains,policy);
+    };
+    CHECK(parse(L"95:7:1") && policy.Pack()==1u);
+    CHECK(parse(L"95:7:2:100:0") && SecondSurvival(0.01f,policy.Pack())==1.f);
+    CHECK(parse(L"95:64:3:25:100"));
+    CHECK(SecondSurvival(0.01f,policy.Pack())==0.25f && ThirdSurvival(0.01f,policy.Pack())==1.f);
+    for (auto bad : {L"95:7:3:75",L"95:7:3:25:91",L"95:7:3:24:0",L"95:7:0:101:0",L"95:7:3:0:9",
+                     L"31:7:3:50:12",L"95:7:1:50:0",L"95:7:2:0:90",L"95:7:3:0:0:",L"95:7::0:0"})
+    {
+        CHECK(!parse(bad));
+        CHECK(mask==95 && domains==64 && policy.Pack()==(3u | (25u<<8u) | (100u<<16u)));
+    }
+    CHECK(parse(L"95:7") && !policy.Pack());
+    CHECK(SecondSurvival(0.1f,0)==0.5f && SecondSurvival(0.2f,0)==0.8f);
+    CHECK(ThirdSurvival(0.01f,0)==0.12f && ThirdSurvival(1.f,0)==0.90f);
+    CHECK(parse(L"95:7:0:75:25"));
+    for (float probability : {SecondSurvival(0.1f,policy.Pack()),ThirdSurvival(0.01f,policy.Pack())})
+    {
+        double sum=0;
+        for (unsigned i=0;i<100;++i)
+            if ((i+0.5)/100 < probability) sum+=1.0/probability;
+        CHECK(std::abs(sum-100.0)<1e-8);
     }
 }
 

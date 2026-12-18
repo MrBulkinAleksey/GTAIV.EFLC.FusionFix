@@ -45,14 +45,25 @@ class SamplingComparison(unittest.TestCase):
         self.assertEqual(parse_sampling("95:7"), parse_sampling("95"))
         self.assertEqual(parse_sampling("536871007:64").tag, "536871007-d64")
         self.assertEqual(str(parse_sampling("2147483743:255")), "2147483743:255")
-        for value in ("32:1", "95:-1", "95:256", "95:", ":0", "1:2:3", "4294967296"):
+        for value in ("32:1", "95:-1", "95:256", "95:", ":0", "1:2:4", "4294967296"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 parse_sampling(value)
+
+    def test_path_policy_roundtrip_and_grouping(self):
+        for text in ("95:7:1", "95:7:2:100:0", "95:64:0:25:10", "31:7:3:0:100", "95:7:3:75:90"):
+            self.assertEqual(str(parse_sampling(text)), text)
+        for text in ("95:7:3:25", "95:7:3:24:0", "95:7:3:0:91", "31:7:3:50:0", "95:7:2:0:10",
+                     "95:7:1:50:0", "95:7:0:101:10", "95:7:3:0:9", "95:7:3:0:0:0"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                parse_sampling(text)
+        rows = [dict(film_slots=0, path_depth=d, rr_second=s, rr_third=t)
+                for d, s, t in ((1, 0, 0), (3, 0, 0), (3, 50, 0), (3, 50, 25))]
+        self.assertEqual(len(list(cache_report(rows))), 4)
 
     def test_validate_stability_and_keep_lag_windows_separate(self):
         rows = []
         for i in range(128):
-            row = dict(source=5, mode=21, width=9, height=7, pixels=6, sampling=95, sampling_domains=128,
+            row = dict(source=5, mode=21, path_depth=0, rr_second=0, rr_third=0, width=9, height=7, pixels=6, sampling=95, sampling_domains=128,
                        frame=(0xfffffff0 + i) % (1 << 32), camera_budget_ms=0, camera_level=0, mean_luma=1)
             for lag in (1, 4, 8, 64):
                 row[f"log_rms_{lag}"] = "" if i < lag else int(i >= 96)
@@ -71,6 +82,7 @@ class SamplingComparison(unittest.TestCase):
             self.assertAlmostEqual(result["log_rms_64"], 0.5**0.5)
             self.assertEqual(result["log_rms_64_p95"], 1)
             for key, changed in (("frame", 42), ("sampling_domains", 7), ("camera_budget_ms", 20),
+                                 ("path_depth", 3), ("rr_second", 50), ("rr_third", 90),
                                  ("log_rms_1", "nan"), ("log_rms_64", 0), ("pixels", 5)):
                 original = rows[4][key]
                 rows[4][key] = changed

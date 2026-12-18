@@ -14,8 +14,15 @@ from statistics import median
 class Sampling:
     mask: int
     domains: int = 7
+    path_depth: int = 0
+    rr_second: int = 0
+    rr_third: int = 0
 
     def __str__(self):
+        if self.rr_second or self.rr_third:
+            return f"{self.mask}:{self.domains}:{self.path_depth}:{self.rr_second}:{self.rr_third}"
+        if self.path_depth:
+            return f"{self.mask}:{self.domains}:{self.path_depth}"
         return str(self.mask) if self.domains == 7 else f"{self.mask}:{self.domains}"
 
     @property
@@ -26,11 +33,15 @@ class Sampling:
 
 def parse_sampling(text):
     parts = text.split(":")
-    if len(parts) > 2 or not all(p.isascii() and p.isdecimal() for p in parts):
-        raise argparse.ArgumentTypeError("expected MASK or MASK:DOMAINS")
+    if len(parts) not in (1, 2, 3, 5) or not all(p.isascii() and p.isdecimal() for p in parts):
+        raise argparse.ArgumentTypeError("expected MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]")
     selection = Sampling(*map(int, parts))
     if selection.mask >= (1 << 32) or selection.mask & 32 or selection.domains > 255:
         raise argparse.ArgumentTypeError("invalid interactive sampling mask or domain bits")
+    depth, second, third = selection.path_depth, selection.rr_second, selection.rr_third
+    if depth > 3 or (second and (depth == 1 or not selection.mask & 64 or not 25 <= second <= 100)) or (
+            third and (depth in (1, 2) or not (10 <= third <= 90 or third == 100))):
+        raise argparse.ArgumentTypeError("invalid or unreachable PT depth or roulette setting")
     return selection
 
 
@@ -58,6 +69,10 @@ def camera_metadata(rows, path, selection, frame, mode, budget, extra=()):
     if any(int(r.get("sampling_domains", 7)) != selection.domains for r in rows):
         raise ValueError(f"{path}: unexpected sampling domains")
     metadata["sampling_domains"] = selection.domains
+    for key in ("path_depth", "rr_second", "rr_third"):
+        if any(int(r.get(key, 0)) != getattr(selection, key) for r in rows):
+            raise ValueError(f"{path}: unexpected {key}")
+        metadata[key] = getattr(selection, key)
     if budget is not None and any(int(r.get("camera_budget_ms", -1)) != budget for r in rows):
         raise ValueError(f"{path}: unexpected camera budget")
     return metadata
@@ -125,7 +140,7 @@ def main():
     parser.add_argument("--budget", type=int, help="override timing and stability GPU target in ms, zero disables")
     parser.add_argument("--stability", action="store_true", help="add an untimed 128-frame luminance study")
     parser.add_argument("--base", type=parse_sampling, default=Sampling(95))
-    parser.add_argument("--variants", type=parse_sampling, nargs="+", metavar="MASK[:DOMAINS]",
+    parser.add_argument("--variants", type=parse_sampling, nargs="+", metavar="MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]",
                         default=[Sampling(m) for m in (223, 351, 607, 8287)])
     parser.add_argument("--resubmit", type=int, choices=(0, 1), default=1)
     parser.add_argument("--channels", nargs="+", default=[], help="optional linear outputs, e.g. beauty sun-specular")
@@ -138,6 +153,8 @@ def main():
     masks = [args.base, *args.variants]
     if args.budget is not None and not 0 <= args.budget <= 100:
         parser.error("camera budget must be 0..100")
+    if args.mode == 21 and any(m.path_depth or m.rr_second or m.rr_third for m in masks):
+        parser.error("depth and roulette settings require PT")
     if args.mode == 21 and any(c != "beauty" for c in args.channels):
         parser.error("Hybrid exports support only beauty")
     if len(set(masks)) != len(masks):
@@ -149,7 +166,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     manifest = dict(helper=str(helper), sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
                     scene=str(scene), frame=args.frame, label=args.label, resubmit=args.resubmit,
-                    masks=[m.mask if m.domains == 7 else str(m) for m in masks], mode=args.mode,
+                    masks=[m.mask if m == Sampling(m.mask) else str(m) for m in masks], mode=args.mode,
                     budget=args.budget, stability=args.stability)
     (output / "run.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 

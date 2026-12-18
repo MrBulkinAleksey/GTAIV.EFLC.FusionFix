@@ -98,6 +98,19 @@ These GPU intervals cover shadow maps through final postprocessing. They exclude
 
 Use the benchmark arguments with `--scene-stability` for a separate, untimed readback run. For example, `--scene-stability street.ffscene stable.csv 22 180 0 0 1 536871007:1 0` freezes frame 180 and disables budget feedback. The helper holds camera jitter fixed, warms up for 128 frames, then samples the final native image for 128 frames. It measures one fixed position per 4×4 block including partial edges. `mean_luma` uses linear RGB. `log_rms_N` is the per-frame root mean square change in log2(1 + luminance) over N frames. Blank cells lack an earlier observation. Compare lags 1, 4, 8 and 64 together. A periodic artifact can produce an artificially low score at its own period. Stable brightness alone cannot establish accuracy. Use reference images and motion captures as well.
 
+### Compare PT path lengths and roulette
+
+Use `MASK:DOMAINS:DEPTH` or `MASK:DOMAINS:DEPTH:RR2:RR3` in mode 22. All fields are decimal. A depth of 1, 2 or 3 fixes the maximum number of traced segments after the camera surface. Zero keeps the adaptive choice. Other early exits can still shorten a path. Use `--budget 0` to hold the other load controls fixed.
+
+RR2 and RR3 set minimum survival percentages. Zero keeps the default (50 and 12 respectively). RR2 accepts 25 through 100 and needs bit 64, history, NRD and an eligible weak, static diffuse path. RR3 accepts 10 through 90 or 100. The normal upper limit is 90%. Setting either floor to 100 disables rejection at that stage while preserving random draws. Specify both fields together and leave unreachable stages at zero.
+
+```powershell
+python tools/pt_compare.py $helper street.ffscene depth --budget 0 --base 95:7:3 --variants 95:7:1 95:7:2
+python tools/pt_compare.py $helper street.ffscene roulette --budget 0 --base 95:7:3 --variants 95:7:3:25:0 95:7:3:100:0 95:7:3:0:25 95:7:3:0:100 95:7:3:100:100
+```
+
+Check `path_depth`, `rr_second` and `rr_third` in each sample. Zero means no override. Fixed depth changes the last vertex to full endpoint lighting, so removing one segment also changes the preceding vertex.
+
 ### Compare camera budgets
 
 For an independent camera, append a GPU target in milliseconds after the sampling mask on `--scene-benchmark`. Omitting the argument retains the recorded target. Zero disables the controller. Use the same recording and frame to compare [camera load levels](dxr-scene.md#independent-camera-gpu-targets).

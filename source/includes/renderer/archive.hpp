@@ -34,16 +34,26 @@ namespace RenderScene::Archive
         return text && ParseMaskDigits(text,allowed,result);
     }
 
-    // A plain mask keeps the client's default domains. Validate both
-    // words before committing either override to the replay.
-    constexpr bool ParseSampling(std::wstring_view text, uint32_t allowedDomains, uint32_t& sampling, uint32_t& domains)
+    // MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]. Commit only after validating every field.
+    constexpr bool ParseSampling(std::wstring_view text, uint32_t allowedDomains, uint32_t& sampling,
+        uint32_t& domains, CameraPathPolicy& policy)
     {
-        const auto split = text.find(L':');
-        uint32_t mask = 0, selected = domains;
-        if (!ParseMaskDigits(text.substr(0,split),CameraSampling::Allowed,mask)) return false;
-        if (split!=text.npos && !ParseMaskDigits(text.substr(split+1),allowedDomains,selected)) return false;
-        sampling = mask;
-        domains = selected;
+        uint32_t words[5] = {0,domains};
+        unsigned count = 0;
+        for (;;)
+        {
+            const auto split = text.find(L':');
+            if (count == 5 || !ParseMaskDigits(text.substr(0,split),UINT32_MAX,words[count])) return false;
+            ++count;
+            if (split == text.npos) break;
+            text.remove_prefix(split+1);
+        }
+        const CameraPathPolicy candidate{words[2],words[3],words[4]};
+        if (count == 4 || (words[0] & ~CameraSampling::Allowed) || (words[1] & ~allowedDomains) ||
+            !candidate.Valid(words[0])) return false;
+        sampling = words[0];
+        domains = words[1];
+        policy = candidate;
         return true;
     }
 
