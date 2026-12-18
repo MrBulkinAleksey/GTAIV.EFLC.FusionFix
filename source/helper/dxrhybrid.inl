@@ -48,11 +48,11 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     auto& r = raster;
     auto& m = r.shadows;
     const UINT disabled = scene.RasterDisabled();
-    if (active)
-    {
-        if (indirect && r.waterArgs && r.waterJobs && !(disabled & Protocol::RasterDisable::HybridFilm)) info.features |= HybridInfo::Film;
-        if (!(disabled & Protocol::RasterDisable::HybridGI)) info.features |= HybridInfo::GI;
-    }
+    // Either independent camera can compact polished pixels. Only Hybrid
+    // may reuse filtered endpoint radiance or substitute mapped shadows.
+    if ((cb.giMode & 64u) && indirect && r.waterArgs && r.waterJobs &&
+        !(disabled & Protocol::RasterDisable::HybridFilm)) info.features |= HybridInfo::Film;
+    if (active && !(disabled & Protocol::RasterDisable::HybridGI)) info.features |= HybridInfo::GI;
     if (!active || !(cb.giMode & 65536u) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))
     {
         m.lamps = {};

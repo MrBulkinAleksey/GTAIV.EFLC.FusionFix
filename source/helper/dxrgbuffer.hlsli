@@ -3450,7 +3450,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share)
     float3 radiance = 0.0;
     other = (HitInfo)0;
     bool cached = false;
-    if (found && (hybridInfo.x & 2u) && (giMode & 512u))
+    if (found && parity == 21u && (hybridInfo.x & 2u) && (giMode & 512u))
         cached = CachedRasterEndpoint(ray,surface,other,radiance,true);
     [branch] if (found && !cached) found = EvaluateSurface(ray,false,surface,transform,other);
     float reach = found ? other.t : ray.TMax;

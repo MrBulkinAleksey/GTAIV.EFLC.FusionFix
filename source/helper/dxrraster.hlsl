@@ -272,6 +272,16 @@ void CullCasters(uint tid : SV_DispatchThreadID)
     if (!(p.properties & 1u))
     {
         float3x4 transform = Transform(p.id);
+        // Reject distant casters before projecting eight corners for each
+        // cube face. The absolute linear transform also covers shear and
+        // nonuniform scale. Keep the full face test for the surviving box.
+        [branch] if (phase >= 2u && shadowInvRadius > 0.0)
+        {
+            float3 center = mul(transform,float4((p.low+p.high)*0.5,1.0));
+            float3 radius = mul(abs((float3x3)transform),abs(p.high-p.low)*0.5);
+            float3 nearest = max(abs(center-shadowLamp)-radius-0.05,0.0);
+            if (any(nearest*shadowInvRadius > 1.0)) return;
+        }
         uint outside = 63u;
         [unroll] for (uint j=0; j<8; ++j)
         {
