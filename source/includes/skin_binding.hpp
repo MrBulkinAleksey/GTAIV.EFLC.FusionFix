@@ -87,6 +87,17 @@ namespace SceneSkin
         return true;
     }
 
+    // A pickup can use a skinned declaration for a rigid object. Its
+    // positions are already in model space only for an identity root.
+    inline bool RigidObjectRoot(unsigned count, std::span<const uint16_t> palette, const float (&bind)[4][4])
+    {
+        if (count != 1 || palette.size() != 1 || palette.front() != 0) return false;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c)
+                if (!(std::abs(bind[r][c] - (r == c ? 1.f : 0.f)) <= 1.e-6f)) return false;
+        return true;
+    }
+
     // RAGE hides an optional vehicle component by collapsing all three
     // axes onto the chassis. The fourth column is padding in the live pose.
     inline bool HiddenVehicleExtra(std::string_view name, const float (&world)[4][4], const float (&root)[3])

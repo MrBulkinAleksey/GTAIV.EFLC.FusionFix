@@ -1,6 +1,7 @@
 #include "check.hpp"
 #include "skin_binding.hpp"
 #include "renderer/scene.hpp"
+#include <limits>
 
 TEST(skin_decode_respects_independent_declarations)
 {
@@ -41,6 +42,31 @@ TEST(skin_stale_world_matrices_cannot_stretch_vertices_to_origin)
     world[3][2] = 15.f;
     world[0][0] = 0.f;
     CHECK(!SceneSkin::UsableBone(world, root, false));
+}
+
+TEST(skin_rigid_pickup_requires_one_identity_root_and_valid_indices)
+{
+    const uint16_t root[]{0}, other[]{1}, multiple[]{0,1};
+    const float padding = std::numeric_limits<float>::quiet_NaN();
+    float bind[4][4]{{1,0,0,padding},{0,1,0,padding},{0,0,1,padding},{0,0,0,padding}};
+    CHECK(SceneSkin::RigidObjectRoot(1,root,bind));
+    CHECK(!SceneSkin::RigidObjectRoot(2,root,bind));
+    CHECK(!SceneSkin::RigidObjectRoot(1,{},bind));
+    CHECK(!SceneSkin::RigidObjectRoot(1,other,bind));
+    CHECK(!SceneSkin::RigidObjectRoot(1,multiple,bind));
+    bind[3][0] = 0.1f;
+    CHECK(!SceneSkin::RigidObjectRoot(1,root,bind));
+    bind[3][0] = 0.f;
+    bind[1][1] = padding;
+    CHECK(!SceneSkin::RigidObjectRoot(1,root,bind));
+
+    // Both meshes of the wall-mounted first-aid kit use D3DCOLOR.
+    uint8_t weights[]{0,0,255,0}, indices[]{0,0,0,0}, bones[4]{};
+    SceneSkin::Decode(weights,indices,true,true,false);
+    CHECK(weights[0] == 255 && SceneSkin::Resolve(bones,weights,indices,root));
+    CHECK(bones[0] == 0);
+    indices[0] = 1;
+    CHECK(!SceneSkin::Resolve(bones,weights,indices,root));
 }
 
 TEST(skin_vehicle_extras_preserve_the_host_visibility_state)

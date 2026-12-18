@@ -1775,7 +1775,7 @@ namespace
         bool hasColor;
         bool vehicleLamp, rgbaColor, packedIndices, packedWeights;
         uint32_t boneMapHash;
-        bool hasSkinning;
+        bool hasSkinning, rigidObjectRoot;
         bool cutout;
         bool decal;
         bool storefront;
@@ -1817,7 +1817,7 @@ namespace
 
     enum class MeshStatus { Ready, Shader, Layout, Buffers, Budget, Invalid };
 
-    MeshStatus GetMeshSource(uintptr_t geometry, uintptr_t shader, MeshSource& mesh, bool allowSkinned)
+    MeshStatus GetMeshSource(uintptr_t geometry, uintptr_t shader, MeshSource& mesh, bool allowSkinned, bool object)
     {
         const auto vb = Read<uintptr_t>(geometry + 0xc), ib = Read<uintptr_t>(geometry + 0x1c);
         if (!geometry || !vb || !ib || (!allowSkinned && (Read<uintptr_t>(geometry + 0x44) || Read<uint32_t>(geometry + 0x48))) ||
@@ -1857,7 +1857,8 @@ namespace
                 return MeshStatus::Layout;
             if (element.Stream == 0xff)
             {
-                if (allowSkinned && hasIndices)
+                if (mesh.rigidObjectRoot && (!hasWeights || !hasIndices)) return MeshStatus::Layout;
+                if ((allowSkinned || mesh.rigidObjectRoot) && hasIndices)
                 {
                     mesh.hasSkinning = true;
                     if (!hasWeights) mesh.weightOffset = UINT16_MAX;
@@ -1869,7 +1870,11 @@ namespace
             if (element.Stream != 0)
                 return MeshStatus::Layout;
             if (!allowSkinned && (element.Usage == D3DDECLUSAGE_BLENDINDICES || element.Usage == D3DDECLUSAGE_BLENDWEIGHT))
-                return MeshStatus::Layout;
+            {
+                if (!object || element.UsageIndex || (element.Usage == D3DDECLUSAGE_BLENDINDICES ? hasIndices : hasWeights))
+                    return MeshStatus::Layout;
+                mesh.rigidObjectRoot = true;
+            }
             if (element.Usage == D3DDECLUSAGE_POSITION && !element.UsageIndex &&
                 (element.Type == D3DDECLTYPE_FLOAT3 || element.Type == D3DDECLTYPE_FLOAT4) && element.Offset + 12u <= mesh.stride)
             {
@@ -2611,6 +2616,14 @@ namespace
                 for (int j = 0; j < 4; ++j)
                     if (sv.weights[j]) mesh->influences[sv.bones[j]] = true;
             }
+        if (source.rigidObjectRoot)
+        {
+            // An invalid weight or palette index above clears the skin.
+            // Only admit verified root-bound geometry to the rigid cache.
+            if (!mesh->FitsSkeleton(1)) return {};
+            std::vector<SkinVertex>().swap(mesh->skin);
+            mesh->influences.reset();
+        }
         if (normalsFailed.load(std::memory_order_relaxed))
             mesh->normals.clear();
         if (source.groundOnly)
@@ -3400,7 +3413,7 @@ namespace
 
     std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
         bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World, bool includeOpaqueFragment = false,
-        const std::array<float, 12>* fragmentTransform = nullptr, bool animatedBuilding = false, bool distantVehicle = false)
+        const std::array<float, 12>* fragmentTransform = nullptr, bool animatedBuilding = false, bool distantVehicle = false, bool object = false)
     {
         std::vector<std::shared_ptr<const Mesh>> meshes;
         if (!drawable)
@@ -3426,7 +3439,7 @@ namespace
             source.additiveBlend = dg.additiveBlend;
             source.trafficSignal = dg.trafficSignal;
             source.groundOnly = selection == DrawableMeshes::GroundAndStorefronts && !dg.storefront && !dg.emissiveOnly;
-            auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned);
+            auto status = GetMeshSource(dg.geometry, dg.shader, source, allowSkinned, object);
             if (status == MeshStatus::Ready)
             {
                 // Streaming can reuse a map address with different contents.
@@ -3444,6 +3457,20 @@ namespace
                         uint32_t hash = 2166136261u;
                         for (auto bone : boneMap) hash = (hash ^ bone) * 16777619u;
                         source.boneMapHash = hash;
+                    }
+                }
+                if (source.rigidObjectRoot)
+                {
+                    // Check the drawable before looking up the mesh. A
+                    // streamed replacement can change its skeleton in place.
+                    const auto skeleton = Read<uintptr_t>(drawable + 0x0c);
+                    const auto matrices = skeleton ? Read<uintptr_t>(skeleton + 0x10) : 0;
+                    float bind[4][4]{};
+                    if (!matrices || !Copy(bind,matrices,sizeof(bind)) ||
+                        !SceneSkin::RigidObjectRoot(Read<uint16_t>(skeleton + 0x14),boneMap,bind))
+                    {
+                        ++stats.meshes[size_t(MeshStatus::Layout)];
+                        continue;
                     }
                 }
                 if (source.storefront)
@@ -6000,8 +6027,8 @@ namespace
         {
             const auto modelIndex = candidate.model;
             const bool allowSkinned = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
-            const bool closeObject = (candidate.flags & Protocol::InstanceFlags::Object) != 0 &&
-                candidate.distanceSquared <= 25.0f * 25.0f;
+            const bool object = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
+            const bool closeObject = object && candidate.distanceSquared <= 25.0f * 25.0f;
             auto selection = allowSkinned ? DrawableMeshes::World :
                 closeObject ? DrawableMeshes::PedProp : DrawableMeshes::WorldAndStorefronts;
             if (!includeBuildings && (candidate.flags & Protocol::InstanceFlags::Building) != 0)
@@ -6026,7 +6053,7 @@ namespace
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable)
                     ++stats.unloaded;
-                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated, distantVehicle);
+                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated, distantVehicle, object);
                 if (distantVehicle && !hasWorldGeometry(entry->second))
                     entry->second = ReadMeshes(drawable, modelIndex, now, stats, true, selection);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
