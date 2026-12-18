@@ -225,7 +225,7 @@ The two replay commands use eight preceding frames, default materials and settin
 
 The optional reference sample count defaults to 64 and accepts 1 through 600. Frame 0 or an omitted frame selects the last record. Choose a new output file. The helper restores preceding uploads, freezes the selected placements and camera jitter, and advances the path seed per sample. It averages linear HDR values in double precision before applying exposure, tone mapping and gamma once.
 
-This comparison uses the independent mode 22 camera, up to three continuation segments, full local lamp visibility checks, no Russian roulette, no NRD and no reuse of prior camera samples. Each sample needs a GPU readback. The reference keeps the renderer's material approximations, submitted light list, radiance limits and atmosphere. Use it to inspect light leakage, missing shadows and changes in average brightness. Motion artifacts still need a live sequence.
+This comparison uses the independent mode 22 camera, up to three continuation segments, full local lamp visibility checks, no Russian roulette, no NRD and no reuse of prior camera samples. Each sample needs a GPU readback. The reference keeps the renderer's material approximations, submitted light list, radiance limits and atmosphere. The camera retains the mode 22 ambient floor. Without probe history this floor uses the ambient hemisphere alone, so differences from a warmed interactive frame can include probe lighting. Use it to inspect light leakage, missing shadows and changes in average brightness. Motion artifacts still need a live sequence.
 
 ## Adapter boundary
 

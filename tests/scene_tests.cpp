@@ -12,6 +12,7 @@
 #include "helper/effectorder.hpp"
 #include "helper/dxrhybrid.hpp"
 #include "helper/dxrlightbudget.hpp"
+#include "helper/dxrlighthistory.hpp"
 #include <cmath>
 #include <memory>
 #ifdef _WIN32
@@ -785,6 +786,30 @@ TEST(scene_sun_cache_scrolls_only_exposed_strips)
     CHECK(cache.mask==1023u);
     cache.Prepare(eye,sun,2,7,keys,true);
     CHECK(cache.mask==1023u);
+}
+
+TEST(scene_light_identity_wrap_keeps_a_matched_zero_tag)
+{
+    DxrReflections::LightHistory history;
+    RS::Light lights[RS::MaxLights]{};
+    uint32_t mapping[RS::MaxLights/2]{};
+    for (unsigned i=0;i<RS::MaxLights;++i)
+    {
+        lights[i].Position[0]=float(i);
+        lights[i].Color[0]=1.f;
+    }
+    for (unsigned i=0;i<65536/RS::MaxLights;++i)
+    {
+        history.Reset();
+        history.Prepare(lights,RS::MaxLights,mapping);
+    }
+    CHECK(lights[255].Pad[1]==0.f);
+    CHECK(mapping[127]==0u);
+    std::swap(lights[0],lights[255]);
+    history.Prepare(lights,RS::MaxLights,mapping);
+    CHECK(lights[0].Pad[1]==0.f);
+    CHECK((mapping[127]>>16)==1u);
+    CHECK((mapping[0]&65535u)==256u);
 }
 
 TEST(scene_camera_comparison_switches_preserve_interactive_and_reference_masks)

@@ -71,7 +71,8 @@ namespace DxrReflections
         void Reset() { previousCount = 0; }
 
         // Two one-based current indices per word. Zero means the previous sample expired.
-        // Pad[1] is private to the helper's copy. Its 16-bit identity survives reordering.
+        // Pad[1] is private to the helper's copy. All 16-bit identities,
+        // including zero on wrap, are valid. Only the mapping expires a slot.
         void Prepare(Light (&lights)[Capacity], uint32_t count, uint32_t (&mapping)[Capacity / 2])
         {
             namespace F = RenderScene::LightFlags;

@@ -1,12 +1,19 @@
 #pragma once
 
 #include <memory>
+#include <cwchar>
+#include <dxgi.h>
 #include "dxrscene.hpp"
 #include "dxrreflections.hpp"
 #include "renderer_upscaler.hpp"
 
 namespace RenderScene::DX12
 {
+    inline bool IsRadv(const DXGI_ADAPTER_DESC1& desc)
+    {
+        return std::wcsstr(desc.Description, L"RADV") != nullptr;
+    }
+
     using RasterTimings = DxrReflections::RasterTimings;
     template<UINT Slots> using AsyncFog = DxrReflections::AsyncFog<Slots>;
 
@@ -39,7 +46,9 @@ namespace RenderScene::DX12
     struct Result
     {
         ID3D12Resource *color{}, *depth{}, *motion{}, *reflectionMotion{};
-        ID3D12Resource *diffuseAlbedo{}, *specularAlbedo{}, *normalRoughness{}, *specularHitDistance{};
+        ID3D12Resource *diffuseAlbedo{}, *specularAlbedo{}, *normalRoughness{};
+        // Reserved for ray reconstruction. The current camera exports no hit-distance guide.
+        ID3D12Resource* specularHitDistance{};
         uint32_t view{};
         bool glassWritten{}, reflectionWritten{}, pending{}, failed{};
     };
@@ -67,8 +76,11 @@ namespace RenderScene::DX12
         void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
         const RasterTimings& LastRasterTimings() const { return pass.LastRasterTimings(); }
         void SetDetailScale(float scale) { if (scene) scene->SetDetailScale(scale); }
-        auto GeometryTimings() const { return scene->GeometryTimings(); }
-        void InspectGeometry(std::FILE* out) const { scene->InspectGeometry(out); }
+        DxrScene::Scene::GeometryStats GeometryTimings() const
+        {
+            return scene ? scene->GeometryTimings() : DxrScene::Scene::GeometryStats{};
+        }
+        void InspectGeometry(std::FILE* out) const { if (scene && out) scene->InspectGeometry(out); }
         bool Ready() const { return Frame() && scene->HasTop(); }
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }
         const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }

@@ -242,7 +242,7 @@ namespace SceneReplay
                 FAILED(probe->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,&options,sizeof(options))) ||
                 options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) continue;
             Require(device.Create(desc.AdapterLuid),"cannot initialize scene device");
-            camera.SetAdapter(desc.VendorId,desc.DeviceId,false);
+            camera.SetAdapter(desc.VendorId,desc.DeviceId,RS::DX12::IsRadv(desc));
             Log("Scene replay GPU: %ls",desc.Description);
             return;
         }

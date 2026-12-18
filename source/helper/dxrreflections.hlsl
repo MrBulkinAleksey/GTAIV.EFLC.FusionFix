@@ -8491,7 +8491,6 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         float spAngle = Random(state) * 6.2831853;
 #else
         uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
-#endif
         // Spend reconnection tests on noisy receivers. Uninitialised history,
         // disocclusions and large movements keep the pressure-based policy.
         if (!(qualityFlags & 2097152u) && passOptions.y && (flags & FlagAdaptive) &&
@@ -8507,6 +8506,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
             if (candidates < originalCandidates) CountEvent(62);
             if (candidates > originalCandidates) CountEvent(63);
         }
+#endif // DXR_RASTER
         [loop] for (uint j = 0; j < candidates; ++j)
         {
 #ifdef DXR_RASTER

@@ -762,6 +762,8 @@ namespace DxrNrd
                     return false;
                 }
             }
+            // PrepareNrd stores signed XYZ and linear roughness directly. FP16
+            // preserves that encoding without requiring a SNORM UAV store.
             if (!CreateTex(width, height, DXGI_FORMAT_R16G16_FLOAT, inMv) ||
                 !CreateTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, inNormalRoughness) ||
                 !CreateTex(width, height, DXGI_FORMAT_R32_FLOAT, inViewZ) ||

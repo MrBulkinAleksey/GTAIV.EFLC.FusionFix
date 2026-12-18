@@ -3000,7 +3000,7 @@ namespace
             DXGI_ADAPTER_DESC1 adapterDesc{};
             device.adapter->GetDesc1(&adapterDesc);
             Log("Adapter: %ls", adapterDesc.Description);
-            const bool radv = std::wcsstr(adapterDesc.Description, L"RADV") != nullptr;
+            const bool radv = RenderScene::DX12::IsRadv(adapterDesc);
             renderer.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv, L"FusionFix");
             if (radv) Log("RADV: using direct DXR reflection shading without material queues");
 
