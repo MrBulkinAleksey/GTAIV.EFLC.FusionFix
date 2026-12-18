@@ -13,19 +13,24 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | Value | Effect | Full census counters |
 | --- | --- | --- |
 | 1 | Resample local lights on static rough nonmetallic receivers with NRD. Moving, glossy and foliage receivers retain their ranked lights. | `ris_primary` |
-| 2 | Sample one ordinary light or shadowed fill on a diffuse continuation. Glossy paths retain their existing lighting. | `ris_secondary` |
+| 2 | Sample one ordinary light or shadowed fill on a diffuse continuation. PT reflections keep the dominant lamp and sample one additional shadowed lamp from the remaining ranks. | `ris_secondary` |
 | 4 | In dense clusters draw six primary or three secondary candidates for enabled estimators. Sparse clusters keep their existing enumeration. | `tree_receivers`, `tree_draws` |
 | 8 | Detect motion at shadow hits on static receivers. Refresh the affected samples and reject stale denoiser history. Requires direct history buffers. | `shadow_moving`, `shadow_refresh` |
 | 16 | Reproject an opaque reflected endpoint on the sharp clearcoat layer. | `film_guides`, `film_reused` |
 | 64 | With valid PT and NRD history, use Russian roulette for weak diffuse-to-diffuse second segments on static matte surfaces. Keep at least half the eligible samples in expectation and compensate surviving weights. | `pt_diffuse_eligible`, `pt_diffuse_skipped` |
 | 128 | Keep intersection and lighting together for the second PT segment. | `second_ms` |
-| 256 | Keep intersection and lighting together for clearcoat. PT evaluates all selected materials. | `film_ms` |
+| 256 | Keep intersection and lighting together for clearcoat. Screen and world lighting reuse have separate switches. | `film_ms` |
 | 512 | Trace the solar disk inside primary shading. | `direct_ms` |
 | 1024 | Keep distant cascades active and allow simultaneous rebuilds. | `sun_mask`, `sun_dormant` |
 | 2048 | Use full instance and texture hashes instead of static depth caster keys. | `sun_changed_keys`, `sun_rebuilt` |
 | 4096 | Disable one-frame lighting reuse for reflected surfaces. | `film_world_candidates`, `film_world_hits` |
 | 8192 | Keep intersection and shading together for both first-bounce lobes. | `diffuse_or_unified_ms`, `glossy_ms` |
 | 16384 | Limit clearcoat history to the original 65,536 entries per generation. | `film_slots`, `film_collisions` |
+| 32768 | Disable GI reservoirs while preserving direct history. | `gi_fresh`, `gi_above_legacy` |
+| 65536 | Bypass diffuse world caching while preserving probes and reflected lighting. | `lookup`, `world_hits` |
+| 131072 | Bypass the screen lookup for both diffuse and clearcoat. | `screen_hits`, `film_reuse` |
+| 262144 | Disable bracketing and neighbour blending in diffuse cache lookups. | `interpolated`, `lookup` |
+| 524288 | Check every ordinary reflected lamp in PT using the reference visibility test. | `glossy_queries`, `reflected_dominant`, `reflected_tail` |
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 
@@ -33,7 +38,7 @@ Read the mask in `sampling` on a profiled DX12 frame or a benchmark CSV row. The
 
 ### Measuring split dispatches
 
-Use the same recording and compare 95 with 223 for PT continuation, 351 for clearcoat, 607 for solar visibility and 1119 for cascade scheduling. Compare 2143 for the old caster keys, 4191 without the reflected lighting cache and 8287 with inline first bounces. Use 9183 to keep all traces inline or 32735 to set every comparison flag. The second and film comparisons include the associated material shortcuts. Judge frame time on unprofiled runs and collect counters separately.
+Use the same recording and compare 95 with 223 for PT continuation, 351 for clearcoat, 607 for solar visibility and 1119 for cascade scheduling. Compare 2143 for the old caster keys, 4191 without the reflected lighting cache and 8287 with inline first bounces. Use 9183 to keep all traces inline or 32735 to set the original comparison flags. Compare 32863, 65631, 131167, 262239 and 524383 separately to isolate the five diagnostics. Both inline and split second segments use the same broad matte rule. Both clearcoat shaders can reuse lighting on a queued film pass. Judge frame time on unprofiled runs and collect counters separately.
 
 Read `split_mask` for the actual dispatches. Bit 1 selects the SIGMA solar queue, bit 2 the compact second PT segment and bit 4 the polished pixel list. Bits 8 and 16 select the first diffuse and glossy queues together. They require compact bounces and FastDiffuse. The solar queue can be empty without SIGMA. These paths share one 48-byte packet per allocated pixel (about 95 MiB at 1920 × 1080). The helper falls back to inline shading above 192 MiB, on allocation or pipeline failure, or without indirect dispatch support. Reference rendering stays inline. Surface hits and misses fill opposite ends of each queue. Each producer wave also groups its surface hits by material. The second segment extends the matte lighting path to broad, dry, static building surfaces.
 

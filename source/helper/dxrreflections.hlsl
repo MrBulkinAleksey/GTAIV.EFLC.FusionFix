@@ -658,6 +658,7 @@ struct HitInfo
     bool emissionChanged;
     bool staticBuilding;
     bool dry;
+    bool checkedShelter;
     bool foliage;
     bool textured;
     uint diffuseSlot;
@@ -2094,7 +2095,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     }
     else if (stamp.w & 2048u)
     {
-        if (!info.customPbr)
+        if (!(surface.x & 16384u))
         {
             info.specular = clamp(info.specular, 0.06, 0.14);
             info.roughness = clamp(info.roughness * 0.45, 0.04, 0.24);
@@ -2176,7 +2177,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     if (damp > 0.01 && info.t < (coarse ? 8.0 : 28.0))
     {
         float3 origin = ray.Origin + ray.Direction * info.t + info.worldNormal * 0.04;
-        if (TraceShadowAny(origin,float3(0,0,1),24.0))
+        // The camera also needs the taller bridge test. Remember a clear
+        // result so that exposed roads do not pay for both traversals.
+        info.checkedShelter = (giMode & RasterIndependent) && !coarse && !info.dynamic && info.worldNormal.z > 0.65;
+        if (TraceShadowAny(origin,float3(0,0,1),info.checkedShelter ? 45.0 : 24.0))
         {
             info.dry = true;
             damp = 0.0;
@@ -4017,17 +4021,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
     float3 highlight = 0.0;
     const bool nativePaint = !(giMode & RasterIndependent) && (reflection || primary) && (hit.family & 2048u) && !hit.customPbr && paintCurve.z > 0.0;
-    float3 paintLight = 0.0;
+    float3 separateLight = 0.0;
     if (nativePaint)
     {
-        paintLight = albedo * max(0.0, paintAmbient + hemiDown * paintHemisphere);
+        separateLight = albedo * max(0.0, paintAmbient + hemiDown * paintHemisphere);
         diffuse = 0.0;
     }
 
     // A continuation ray supplies the hemisphere at non-terminal path vertices.
     float environmentWeight = directOnly ? 0.0 : ambientWeight;
     diffuse *= environmentWeight;
-    paintLight *= environmentWeight;
+    separateLight *= environmentWeight;
 
     // Feed a bounded diffuse fraction back into the next generation.
     // The local albedo transfers hue. Metallic and specular energy stay out.
@@ -4154,7 +4158,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 float3 pSun = sunLight * (base*CoatTransmission(hit,normal,viewDir,sunDirection) +
                     ClearcoatLobe(hit,viewDir,sunDirection));
                 if (nrdSigmaSun) gDeferredSunLight = pSun;
-                else paintLight += pSun;
+                else separateLight += pSun;
             }
             else
             {
@@ -4165,8 +4169,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) +
                     MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes)) +
                     ClearcoatLobe(hit,viewDir,sunDirection));
-                if (nrdSigmaSun)
-                    gDeferredSunLight = sDiff * (1.0 - f0) * (1.0 - hit.metallic) + sSpec;
+                // Primary camera sunlight is composed outside the lamp
+                // rolloff with either inline or deferred visibility.
+                float3 solar = sDiff * (1.0 - f0) * (1.0 - hit.metallic) + sSpec;
+                if (nrdSigmaSun) gDeferredSunLight = solar;
+                else if (primary && (giMode & RasterIndependent)) separateLight += solar;
                 else
                 {
                     diffuse += sDiff;
@@ -4221,8 +4228,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     const bool reference = false, sampled = false;
 #endif
     bool reuseDirect = !sampled && !reference && (giMode & RasterDirectHistory) && primary;
+    // Reflections keep the dominant lamp and draw one visibility-tested
+    // proposal from the remaining ranks. Reference can test every lamp.
+#ifdef DXR_RASTER
+    bool reflectedPt = reflection && !storefront && !probePass && (giMode & RasterIndependent) && parity == 22u;
+    if (reflectedPt && (hybridInfo.x & ExactReflectionLights)) reference = true;
+#else
+    const bool reflectedPt = false;
+#endif
     // Dynamic receivers do not read lamp history. Keep their stable ranks.
     uint lastRank = reuseDirect && (giMode & RasterHistoryValid) && !hit.dynamic && hitRoughness >= 0.35 ? 1u : 3u;
+    if (reflectedPt) lastRank = 0u;
     if (reuseDirect || sampled || reference)
         state = Hash(state ^ frame ^ asuint(worldPos.x) ^ Hash(asuint(worldPos.y)));
     // A vertical set of receivers can share the same x,y coordinates.
@@ -4437,16 +4453,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     [loop]
     for (uint rank = 0; rank < 4; ++rank)
     {
-        if (bestScore[rank] <= 0.002) break;
+        if (bestScore[rank] <= (reflectedPt ? 0.0 : 0.002)) break;
         const LocalLight light = lights[best[rank]];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
         const float areaRadius = LampRadius(light);
         float3 rad = light.color * bestAtten[rank];
         const bool nrdActive = (giMode & RasterNrd) != 0u;
-        const bool shadowTest = primary ? (hit.t < 55.0) : (rank == 0u && hit.t < 50.0);
+        const bool shadowTest = primary ? (hit.t < 55.0) : (rank == 0u && (reflectedPt || hit.t < 50.0));
         if (shadowTest)
         {
+            if (reflectedPt) SamplingEvent(ReflectedDominant);
             float3 samplePos = light.position;
             if (primary && dist > areaRadius * 2.0 && (nrdActive || directOnly))
             {
@@ -4576,11 +4593,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             chosen = 0xffffffffu;
         }
     }
-    if (chosen != 0xffffffffu && chosenScore > (sampled ? 0.0 : 0.002) && reservoirTotal > 0.0)
+    if (chosen != 0xffffffffu && chosenScore > ((sampled || reflectedPt) ? 0.0 : 0.002) && reservoirTotal > 0.0)
     {
 #ifdef DXR_RASTER
         if (primary) ProfileEvent(35u);
 #endif
+        if (reflectedPt) SamplingEvent(ReflectedTail);
         const LocalLight light = lights[chosen];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
@@ -4588,7 +4606,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         float reach = length(fromSurface);
         float3 shadowDir = fromSurface/max(reach,1e-5);
         float limit = ShadowReach(reach,0.35);
-        float visibility = (!sampled && !reuseDirect && hit.t >= 35.0) ? 1.0 : -1.0;
+        float visibility = (!sampled && !reuseDirect && !reflectedPt && hit.t >= 35.0) ? 1.0 : -1.0;
 #ifdef DXR_RASTER
         if (visibility < 0.0)
         {
@@ -4605,7 +4623,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             float3 rad = light.color * (visibility * chosenAtten * reservoirTotal / chosenScore);
             // A reselected light can be on the other side of a sheet.
             // Apply transmission on the current connection after selection.
-            if ((sampled || reuseDirect) && hit.t < 20.0 && reach > 0.4)
+            if ((sampled || reuseDirect || reflectedPt) && hit.t < 20.0 && reach > 0.4)
                 rad *= LightTransmission(worldPos+lift,shadowDir,shadowMin,limit);
             if (!probePass && any(rad>0.0)) LightSample(chosen,7u);
             ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);
@@ -4633,7 +4651,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     // Hybrid camera mode traces glossy reflections directly, so keep analytic
     // environment weight on diffuse ambient only without double-counting sky IBL.
     const float iblWeight = (primary && ambientWeight < 1.0) ? 0.0 : environmentWeight;
-    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl * iblWeight + paintLight, 0.0);
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl * iblWeight + separateLight, 0.0);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)
@@ -5418,10 +5436,15 @@ float3 FogSign(float3 p)
 
 // Only integrate from the reflector to the reflected object. The camera
 // segment is already in ResolveLighting. Alpha attenuates sharp sources too.
+bool HasSegmentFog(float reach)
+{
+    return (flags & FlagFog) && !debugView && reach >= 0.5 && (eyePosition.w > 0.0 || fogLightDensity > 0.0);
+}
+
 float4 ReflectedAir(RayDesc ray, float reach, bool transmissionOnly = false)
 {
     float4 air = float4(0,0,0,1);
-    if (!(flags & FlagFog) || debugView || reach < 0.5 || (eyePosition.w <= 0.0 && fogLightDensity <= 0.0)) return air;
+    if (!HasSegmentFog(reach)) return air;
     float span = min(reach, 96.0);
     uint steps = budgetPressure < 0.35 && span > 18.0 ? 2u : 1u;
     float ds = span / float(steps);
@@ -7294,6 +7317,24 @@ float2 PreviousReceiver(uint2 pixel, float4 prev)
     return (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
 }
 
+#ifdef DXR_RASTER
+uint2 RasterPhaseOffset(uint serial, uint2 base)
+{
+    uint phase = CameraPhase(serial,base.x+1u >= renderSize.x,base.y+1u >= renderSize.y);
+    return uint2(phase&1u,phase>>1u);
+}
+
+int2 PreviousRasterCell(float2 projected)
+{
+    // Reject off-screen projections before snapping the edge cells.
+    if (any(projected < 0.0) || any(projected >= float2(renderSize))) return int2(-32,-32);
+    uint2 base = uint2(projected) & ~1u;
+    float2 offset = float2(RasterPhaseOffset(frame-1u,base));
+    int2 cell = int2(floor((projected - offset + 0.5) * 0.5));
+    return clamp(cell,int2(0,0),int2((renderSize-1u)>>1u));
+}
+#endif
+
 int2 PreviousCell(float2 projected)
 {
     const uint oldFrame = frame - 1u;
@@ -8517,9 +8558,13 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     {
         const float2 projected = PreviousReceiver(pixel, prev);
 #endif
+#ifdef DXR_RASTER
+        const int2 center = PreviousRasterCell(projected);
+#else
         const int2 center = PreviousCell(projected);
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         const int2 offset = (frame & 2u) ? side : -side;
+#endif
 #ifdef DXR_RASTER
         // Full spatio-temporal ReSTIR GI in Path Tracing: 1 temporal + 3 rotated-disk spatial neighbors (6..18 px).
         uint candidates = 4u;
@@ -8625,10 +8670,22 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     // Store the same energy that can reach the receiver. Otherwise a
     // large Jacobian survives the output clamp and biases the next draw.
     const float peak = max(1e-6, RadiancePeak(chosen.radiance));
-    const float normalization = min(4.0, min(MaxGiBounce, sum / samples) / peak);
+    // Independent PT uses incident radiance before throughput. The legacy
+    // bounce gain belongs to the screen estimator. TraceSegment limits the
+    // actual PT contribution after attenuation and path weighting.
+    float mean = sum / samples;
+#ifdef DXR_RASTER
+    bool pt = parity == 22u && (giMode & RasterIndependent);
+    if (pt && samples == 1u) SamplingEvent(GiFresh);
+    if (pt && mean > MaxGiBounce) SamplingEvent(GiAboveLegacy);
+    if (!pt) mean = min(MaxGiBounce,mean);
+#else
+    mean = min(MaxGiBounce,mean);
+#endif
+    const float normalization = min(4.0, mean / peak);
     uint2 dest = cell * uint2(4,2);
     uint2 oct = uint2(round(saturate(PackOctNormal(chosen.normal)*0.5+0.5)*1023.0));
-    uint3 rgb = f32tof16(chosen.radiance);
+    uint3 rgb = f32tof16(clamp(chosen.radiance,0.0,65504.0));
     giReservoirs[dest] = asuint(chosen.position.x);
     giReservoirs[dest + uint2(1,0)] = asuint(chosen.position.y);
     giReservoirs[dest + uint2(2,0)] = asuint(chosen.position.z);

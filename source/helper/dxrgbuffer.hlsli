@@ -337,6 +337,8 @@ bool SupportsFaceCache(HitInfo hit)
         hit.roughness >= 0.45 && hit.metallic <= 0.05 && hit.specular <= 0.08;
 }
 
+#include "dxrcameradetail.hlsli"
+
 [numthreads(8,8,1)]
 void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
 {
@@ -567,10 +569,11 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         hit.dynamic = true;
     }
     // Keep sheltered surfaces under bridges, roofs and tunnels dry when raining.
-    if ((giMode & RasterIndependent) && solid && !water && !hit.dry && wetness > 0.1 && hit.worldNormal.z > 0.65 && !hit.dynamic && hit.roughness < 0.38)
+    if ((giMode & RasterIndependent) && solid && !water && !hit.dry && !hit.dynamic &&
+        ((wetness > 0.1 && hit.worldNormal.z > 0.65 && hit.roughness < 0.38) || PuddleReceiver(hit)))
     {
         float3 wp = ray.Origin + hit.t * ray.Direction + hit.worldNormal * 0.12;
-        if (interiorFactor > 0.5 || TraceShadowAny(wp, float3(0, 0, 1), 45.0))
+        if (interiorFactor > 0.5 || (!hit.checkedShelter && TraceShadowAny(wp, float3(0, 0, 1), 45.0)))
         {
             hit.dry = true;
             hit.roughness = max(hit.roughness, 0.58);
@@ -617,6 +620,12 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
                     face = 0u;
                 }
             }
+        }
+        if ((giMode & RasterIndependent) && !water && parity >= 21u)
+        {
+            float3 pos = ray.Origin+ray.Direction*hit.t;
+            float coverage = ApplyPuddle(hit,pos);
+            ApplyMicroDetail(hit,pos,coverage);
         }
         PackRasterMaterial(hit,water,moving,s);
         // Debug only. Carry four bits in the two least significant bits of
@@ -1624,13 +1633,8 @@ void RenderBillboards(RayDesc ray, float reach, uint2 wordsLeft, uint2 pixel, in
 // vertex, alternating glossy and cosine lobes with probability compensation.
 bool RasterRepresentative(uint2 p)
 {
-    // Visit 00, 10, 11, 01 so x^y matches the checkerboard phase.
-    uint y = (frame>>1u)&1u;
-    uint2 offset = uint2((frame&1u)^y,y);
     uint2 base = p & ~1u;
-    if (base.x+1u >= renderSize.x) offset = uint2(0u,frame&1u);
-    if (base.y+1u >= renderSize.y) offset = uint2(frame&1u,0u);
-    return all(p == min(base+offset,renderSize-1u));
+    return all(p == base + RasterPhaseOffset(frame,base));
 }
 
 // Only receivers with a guide can sample a mesh emitter explicitly.
@@ -1657,8 +1661,9 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
 {
     hit = (HitInfo)0;
     light = 0.0;
-    uint face = RasterFace(surface);
-    if (!face || surface.moving || any(surface.shift != 0.0)) { if (filtered) SamplingEvent(30u); else ProfileEvent(12u); return false; }
+    if (hybridInfo.x & SkipScreenLookup) return false;
+    uint face = (surface.moving || any(surface.shift != 0.0)) ? 0u : RasterFace(surface);
+    if (!face) { if (filtered) SamplingEvent(30u); else ProfileEvent(12u); return false; }
     float3 relative = (ray.Origin-EyePosition())+surface.t*ray.Direction;
     float4 clip = mul(worldToClip,float4(relative,0.0));
     if (!(clip.w > nearClip)) { if (filtered) SamplingEvent(31u); else ProfileEvent(13u); return false; }
@@ -1767,7 +1772,13 @@ bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
     if (hybridInfo.x & HybridCensus)
     {
         FrameEvent(80u);
-        if (old.x != key) FrameEvent(81u);
+        if (old.x != key)
+        {
+            FrameEvent(81u);
+            if (!any(old.xyz)) SamplingEvent(WorldEmpty);
+            else if (!recent) SamplingEvent(WorldStale);
+            else SamplingEvent(WorldOtherKey);
+        }
         else if (!matchTag) FrameEvent(82u);
         else if (!recent) FrameEvent(83u);
         else if (!finiteValue) FrameEvent(84u);
@@ -1953,7 +1964,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
 }
 
 float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
-    float coneWidth, bool allowTermination, out bool terminated)
+    float coneWidth, uint segment, bool allowTermination, out bool terminated)
 {
     terminated = false;
     float3 light;
@@ -1963,34 +1974,37 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // A diffuse ray arriving on ordinary dry concrete or plaster does
     // not need a glossy evaluation. Leave primary and glossy hits intact.
     bool ordinary = !more && !glossy && OrdinaryDiffuseReceiver(h);
-    bool eligible = (giMode & RasterWorldCache) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
+    bool eligible = (giMode & RasterWorldCache) && !(hybridInfo.x & SkipDiffuseCache) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
         !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr && !(h.family & (1u|2048u|16384u)) &&
         dot(h.worldNormal,view) >= 0.25 && all(weight >= (ordinary ? 0.016 : 0.04));
     // Anchor each resolution in world space. A short ray crossing a
     // corner must not inherit illumination from the opposite wall.
     uint level = coneWidth < 0.25 ? 0u : (coneWidth < 0.5 ? 1u : (coneWidth < 1.0 ? 2u : 3u));
     float size = float(1u << level)*0.125;
-    if (!glossy && (giMode & RasterWorldCache))
-    {
-        if (!eligible) ProfileEvent(20u);
-        else if (coneWidth < size*0.5 || h.t <= size*1.733) ProfileEvent(21u);
-        else ProfileEvent(22u);
-    }
-    eligible = eligible && coneWidth >= size*0.5 && h.t > size*1.733;
     // Broad diffuse continuations need only direct illumination. Their
     // next segment supplies the environment and indirect contribution.
     bool distantMatte = more && coneWidth >= 0.5 && h.t >= 12.0 && !h.vehicleOwner &&
         !h.coatCode && !h.flakes && h.roughness >= 0.6 && !h.metallic;
     bool matte = fastDiffuse && (!more || distantMatte) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
         !(h.family & (2048u|1u|512u)) && !h.customPbr && !areaCount;
-#ifdef DXR_SPLIT_SECOND
     // Broaden the matte path for dry diffuse receivers. A continuation
     // supplies indirect light. Terminal hits retain guided emission.
     bool broad = fastDiffuse && !glossy && BroadDielectric(h) && !areaCount &&
         h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
         dot(h.worldNormal,view)>0.4 && coneWidth>=0.25;
-    if (broad) matte = true;
-#endif
+    if (broad && segment == 1u && parity == 22u && (giMode & RasterIndependent)) matte = true;
+    // A view-dependent full BRDF cannot be promoted as irradiance.
+    // Keep the terminal lookup for early termination of a continuation.
+    bool canTerminate = more && allowTermination && (giMode & RasterHistoryValid) && coneWidth >= size;
+    eligible = eligible && (matte || canTerminate);
+    bool footprintOk = coneWidth >= size*0.5 && h.t > size*1.733;
+    if (!glossy && (giMode & RasterWorldCache))
+    {
+        if (!eligible) ProfileEvent(20u);
+        else if (!footprintOk) ProfileEvent(21u);
+        else ProfileEvent(22u);
+    }
+    eligible = eligible && footprintOk;
     // Cache misses and uncached hits share one copy of both lighting paths.
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
@@ -2017,7 +2031,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         lightingKey = DiffuseSlot(at,material);
         // Only a recent full endpoint can replace a continuation. Keep
         // the scheduled refresh on the traced path and the two caches disjoint.
-        if (more && allowTermination && (giMode & RasterHistoryValid) && coneWidth >= size)
+        if (canTerminate)
         {
             uint fullKey = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
             if (((fullKey+frame)&3u) != 0u && LoadIrradiance(fullKey,tag,irr,age) && age <= 2u)
@@ -2028,11 +2042,15 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
                 return irr*weight + SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
             }
         }
+        eligible = matte;
+    }
+    [branch] if (eligible)
+    {
         if (more) lightingKey ^= 0x9e3779b9u;
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
         if (giMode & RasterHistoryValid) valid = LoadIrradiance(key,tag,irr,age);
         else ProfileEvent(24u);
-        [branch] if (!valid && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
+        [branch] if (!valid && !(hybridInfo.x & SkipWorldInterpolation) && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
         {
             float3 interpolated;
             if (BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,frac(at/size)-0.5,interpolated))
@@ -2079,12 +2097,12 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             bounce.emitterWeight = more ? 0.0 : 1.0;
             light = RebuiltLight(h,at,view,bounce);
         }
-        if (!eligible) return light;
+        if (!eligible || !matte) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
         irr = valid ? lerp(irr,fresh,age >= ageLimit ? 0.5 : 0.25) : fresh;
         age = 0u;
-        if (giMode & RasterHistoryValid)
+        if ((giMode & RasterHistoryValid) && !(hybridInfo.x & SkipWorldInterpolation))
         {
             float3 delta = frac(at/size)-0.5;
             float3 acc = irr;
@@ -2204,6 +2222,9 @@ bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, float filmShare, ino
     chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
     if (h.roughness < 0.30)
         chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
+    // A pure conductor has no diffuse component. Still consume the same
+    // dimension so that split and inline RNG streams agree.
+    if (!any(diffuse > 0.0) && specWeight > 0.0) chance = 1.0;
     if (HybridMatte(h)) chance = 0.0;
     return Random(seed) < chance;
 }
@@ -2262,7 +2283,11 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         float vm = saturate(-dot(ray.Direction,m));
         ray.Direction = reflect(ray.Direction,m);
         float nl = saturate(dot(ray.Direction,n));
-        if (min(vm,min(nv,nl)) <= 0.0) return false;
+        if (min(vm,min(nv,nl)) <= 0.0)
+        {
+            if (!k) SamplingEvent(ZeroHemisphere);
+            return false;
+        }
         float visibility = 0.5 / max(1e-6,nl*sqrt(a2+(1.0-a2)*nv*nv)+nv*sqrt(a2+(1.0-a2)*nl*nl));
         float3 spec = lerp(f0,1.0,pow(1.0-vm,5.0));
         if (coated)
@@ -2291,9 +2316,17 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         if (coated) diffuse *= (1.0-film)*(1.0-CoatFresnel(h,dot(n,ray.Direction)));
         throughput *= diffuse*(diffuseScale/(separate ? 1.0 : 1.0-chance));
     }
-    if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) return false;
+    if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0)
+    {
+        if (!k) SamplingEvent(ZeroThroughput);
+        return false;
+    }
     float3 face = RayFace(h);
-    if (dot(face,ray.Direction) <= 0.0) return false;
+    if (dot(face,ray.Direction) <= 0.0)
+    {
+        if (!k) SamplingEvent(ZeroFace);
+        return false;
+    }
     // Roulette after sampling the second lobe, before tracing or queueing it.
     // The first endpoint has already contributed. Keep bright paths and
     // reflections intact, and cap the surviving diffuse weight gain at 2x.
@@ -2508,6 +2541,7 @@ float3 WaterInterface(float3 pos, float3 incoming, float3 normal)
 float4 SegmentAir(RayDesc ray, float reach, bool fastDiffuse, bool transmissionOnly = false)
 {
     if (!fastDiffuse) return ReflectedAir(ray,reach,transmissionOnly);
+    if (!HasSegmentFog(reach)) return float4(0,0,0,1);
     float ext = exp(-min(reach,96.0)*(0.0025+surfaceWetness.w*0.004));
     return float4(ambientColor*ambientScale*((1.0-ext)*0.45),ext);
 }
@@ -2587,7 +2621,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     bool terminated = false;
     [branch] if (found && !cached)
         light = RasterEndpointLight(h,ray.Origin + h.paneOffset + h.t*ray.Direction,-ray.Direction,glossy,
-            k+1u < steps,fastDiffuse,width,!reuse && parity == 22u,terminated);
+            k+1u < steps,fastDiffuse,width,k,!reuse && parity == 22u,terminated);
     if (!found)
     {
         light = 0.0;
@@ -2943,8 +2977,6 @@ void TraceSolarQueue(uint3 tid : SV_DispatchThreadID)
     }
 }
 
-#include "dxrcameradetail.hlsli"
-
 [numthreads(8,8,1)]
 void ShadeRaster(uint3 tid : SV_DispatchThreadID)
 {
@@ -2989,7 +3021,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     bool traceBounce = false;
     if (solid && !water)
     {
-        // Classify the original material before applying camera detail.
+        // Independent cameras classify the same surface used for transport.
         bool matte = HybridMatte(hit);
         if (hybridInfo.x & HybridCensus)
         {
@@ -3006,8 +3038,11 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
         float3 interiorBoost = 0.0;
         if (parity >= 21u)
         {
-            float puddleMask = ApplyPuddle(hit,pos);
-            ApplyMicroDetail(hit,pos,puddleMask);
+            if (!(giMode & RasterIndependent))
+            {
+                float puddleMask = ApplyPuddle(hit,pos);
+                ApplyMicroDetail(hit,pos,puddleMask);
+            }
             interiorBoost = WindowInterior(hit,pos,ray.Direction);
         }
         if (!ShadeTicker(hit,pos,-ray.Direction,colour))
@@ -3217,9 +3252,9 @@ float4 PreviousSpecSignal(uint2 p, RasterSurface s, bool samePixel = false, floa
     return 0.0;
 }
 
-float3 RasterSpecHistory(uint2 p, RasterSurface s, float3 light, float z, bool stable, float4 signal, float2 endpointMotion)
+float3 RasterSpecHistory(uint2 p, RasterSurface s, float3 light, float z, bool stable, float4 signal, float2 endpointMotion, bool refresh)
 {
-    if (stable)
+    if (stable && !refresh)
     {
         if (signal.w < 0.0) light = signal.rgb;
         else
@@ -3248,9 +3283,7 @@ groupshared uint bounceCounts;
 groupshared uint bouncePixels[128];
 #endif
 
-// Before composite positive lengths are fresh, negative lengths are held.
-// Reserve -65504 for checkerboard holes. Sky misses use the ray limit.
-static const float MissingBounce = -65504.0;
+#include "dxrbouncesignal.hlsli"
 
 uint PrepareBounce(uint2 p, out HitInfo hit)
 {
@@ -3303,11 +3336,11 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
         {
             if (rateLimited) ProfileEvent(104u);
             RasterCount(14u);
-            StoreSignal(p,float4(old.rgb,-old.w));
+            StoreSignal(p,HeldSignal(old));
             if (giMode & RasterCompact)
             {
                 float4 oldSpec = PreviousSpecSignal(p,s,samePixel);
-                StoreSpecSignal(p,oldSpec.w > 0.0 ? float4(oldSpec.rgb,-oldSpec.w) : 0.0);
+                StoreSpecSignal(p,HeldSignal(oldSpec));
             }
             return 0u;
         }
@@ -3368,16 +3401,20 @@ void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
     float2 motion = resolvedMotion[p]*float2(renderSize);
     bool samePixel = (giMode & RasterStaticHistory) && dot(motion,motion) < 0.01;
 #if DXR_COMPACT_KIND == 0
-    StoreSignal(p,float4(clean,firstDistance));
-    float4 oldSpec = HybridMatte(hit) ? 0.0 : PreviousSpecSignal(p,s,samePixel);
-    StoreSpecSignal(p,oldSpec.w > 0.0 ? float4(oldSpec.rgb,-oldSpec.w) : 0.0);
+    StoreSignal(p,FreshSignal(clean,firstDistance));
+    bool refresh = RefreshShadow(index);
+    if (refresh) SamplingEvent(RefreshDiffuse);
+    float4 oldSpec = (refresh || HybridMatte(hit)) ? 0.0 : PreviousSpecSignal(p,s,samePixel);
+    StoreSpecSignal(p,HeldSignal(oldSpec));
 #else
-    StoreSpecSignal(p,float4(clean,firstDistance));
-    float4 oldDiff = PreviousSignal(p,s,samePixel);
-    StoreSignal(p,oldDiff.w > 0.0 ? float4(oldDiff.rgb,-oldDiff.w) : 0.0);
+    StoreSpecSignal(p,FreshSignal(clean,firstDistance));
+    bool refresh = RefreshShadow(index);
+    if (refresh) SamplingEvent(RefreshGlossy);
+    float4 oldDiff = refresh ? 0.0 : PreviousSignal(p,s,samePixel);
+    StoreSignal(p,HeldSignal(oldDiff));
 #endif
 #else
-    StoreSignal(p,float4(clean,firstDistance));
+    StoreSignal(p,FreshSignal(clean,firstDistance));
 #endif
 }
 
@@ -3477,6 +3514,7 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
                 bool coated;
                 float film, specWeight, chance;
                 glossy = SelectRasterLobe(h,h.worldNormal,ray.Direction,SharpFilmShare(h),seed,f0,diffuse,coated,film,specWeight,chance);
+                if (chance == 1.0) SamplingEvent(ZeroDiffuseAvoided);
                 // Sort by the lobe axis. Only the consuming shader samples the actual direction.
                 float3 d = glossy ? reflect(ray.Direction,h.worldNormal) : h.worldNormal;
                 uint oct = (d.x >= 0.0 ? 1u : 0u) | (d.y >= 0.0 ? 2u : 0u) | (d.z >= 0.0 ? 4u : 0u);
@@ -3717,8 +3755,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
         // feed it raw per-frame demodulatable bounce without double temporal blending.
         filtered = (stable && signal.w < 0.0) ? signal.rgb : clamp(bounce, 0.0, 65504.0);
         filteredSpec = splitSpec ? ((stable && specSignal.w < 0.0) ? specSignal.rgb : clamp(specBounce, 0.0, 65504.0)) : 0.0;
-        float2 lengths = float2(signal.w == MissingBounce ? 0.0 : abs(signal.w),
-            specSignal.w == MissingBounce ? 0.0 : abs(specSignal.w));
+        float2 lengths = float2(BounceDistance(signal.w),BounceDistance(specSignal.w));
         float4 meta = float4(lengths,HistorySurface(s,1.0));
         if (frame & 1u) momentsB[p] = meta;
         else momentsA[p] = meta;
@@ -3726,13 +3763,13 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
         float depth = stable ? z : 0.0;
         // An absent opposite lobe has length zero on disocclusion. Treat it
         // like a checkerboard hole, never as a measured black reflection.
-        StoreSignal(p, float4(filtered, lengths.x > 0.0 ? depth : -depth));
-        if (splitSpec) StoreSpecSignal(p, float4(filteredSpec, lengths.y > 0.0 ? depth : -depth));
+        StoreSignal(p, float4(filtered, HasBounce(signal.w) ? depth : -depth));
+        if (splitSpec) StoreSpecSignal(p, float4(filteredSpec, HasBounce(specSignal.w) ? depth : -depth));
     }
     else
     {
         filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal,refresh);
-        filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal,endpointMotion) : 0.0;
+        filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal,endpointMotion,refresh) : 0.0;
     }
     if (!(giMode & RasterSpatial) && stable)
         litComposite[p] = float4(min(litComposite[p].rgb+filtered+filteredSpec,65504.0),1.0);
@@ -3782,14 +3819,37 @@ float FilmWeight(RayDesc camera, HitInfo h, float3 n, float share)
     return nv>0.0 ? share*CoatFresnel(h,nv) : 0.0;
 }
 
-bool IntersectFilm(inout RayDesc ray, out bool water, out SurfaceHit surface, out float3x4 transform)
+bool IntersectSharp(inout RayDesc ray, out bool water, out SurfaceHit surface, out float3x4 transform)
 {
-    RasterCount(FilmRays);
     float waterT;
     water = IntersectWater(ray,waterT);
     if (water) ray.TMax = waterT;
     bool detailed = (rasterCounts[GeometryHeader]&2u) != 0u;
     return IntersectMaterial(ray,RAY_FLAG_NONE,false,true,surface,transform,detailed ? CameraMask : WorldMask);
+}
+
+bool EvaluateSharp(RayDesc ray, float cameraDistance, SurfaceHit surface, float3x4 transform, out HitInfo other)
+{
+    return EvaluateSurface(ray,false,surface,transform,other,PixelCone()*(cameraDistance+surface.t));
+}
+
+float3 SharpWater(RayDesc ray)
+{
+    float3 at = ray.Origin+ray.TMax*ray.Direction;
+    return WaterInterface(at,ray.Direction,SecondaryWaterNormal(at,ray.Direction));
+}
+
+float3 SharpSegment(RayDesc ray, float reach, bool finiteEndpoint, float3 radiance,
+    float4 emission, float source, uint tag)
+{
+    // Sky captures already include atmosphere. Only the near emitter
+    // and solid or water endpoints need additional air along this ray.
+    float4 air = float4(0,0,0,1);
+    if (finiteEndpoint) air = ReflectedAir(ray,reach);
+    float sourceAir = air.a;
+    if (source > 0.0 && source < reach) sourceAir = ReflectedAir(ray,source,true).a;
+    emission.rgb *= sourceAir;
+    return CompositeThroughPanes(ray,reach,8u | StorefrontMask,radiance*air.a,emission,source,tag,0.0)+air.rgb;
 }
 
 [numthreads(64,1,1)]
@@ -3811,7 +3871,8 @@ void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
         bool water;
         SurfaceHit surface;
         float3x4 transform;
-        bool found = IntersectFilm(ray,water,surface,transform);
+        RasterCount(FilmRays);
+        bool found = IntersectSharp(ray,water,surface,transform);
         packet = PackSurface(index,surface,found,water,ray.TMax);
         PathState state;
         state.origin = n;
@@ -3819,13 +3880,7 @@ void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
         state.weightCone = uint2(asuint(ray.TMax),0u);
         pathStates[index] = state;
         if (found) SamplingEvent(25u);
-        else if (water)
-        {
-            SamplingEvent(26u);
-            // No surface needs the local position fields on a water miss.
-            float3 at = ray.Origin+ray.TMax*ray.Direction;
-            packet.local = WaterInterface(at,ray.Direction,SecondaryWaterNormal(at,ray.Direction));
-        }
+        else if (water) SamplingEvent(26u);
         else SamplingEvent(27u);
     }
     else SamplingEvent(28u);
@@ -3837,8 +3892,7 @@ void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
 // foreground panes, fog, emission along the ray or the receiver Fresnel.
 float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
 {
-#ifdef DXR_SPLIT_FILM
-    bool eligible = (giMode & RasterWorldCache) && (giMode & RasterBounceCache) &&
+    bool eligible = (hybridInfo.x & HybridFilm) && (giMode & RasterWorldCache) && (giMode & RasterBounceCache) &&
         !(hybridInfo.x & (ReferenceFrame|NoFilmLighting)) && BroadDielectric(h) &&
         h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
         !surface.moving && !any(surface.shift!=0.0) && dot(view,h.worldNormal)>0.45 && !areaCount;
@@ -3870,9 +3924,7 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
             }
         }
     }
-#endif
     float3 result = RebuiltLight(h,at,view,SurfaceLightOptions(true));
-#ifdef DXR_SPLIT_FILM
     if (eligible && all(isfinite(result)) && all(abs(result)<=65504.0))
     {
         uint slot = 2u*WorldSlots+(frame&1u)*FilmLightingSlots+(key&(FilmLightingSlots-1u));
@@ -3881,7 +3933,6 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
         if (prior!=frame)
             worldBounce[slot].xyz = uint3(key,RasterHalf(result.rg),(tag<<16u)|f32tof16(result.b));
     }
-#endif
     return result;
 }
 
@@ -3910,8 +3961,9 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
     if (weight<=0.0 || dot(ray.Direction,RayFace(h))<=0.0) return 0.0;
     bool water;
     SurfaceHit surface;
-    bool found = IntersectFilm(ray,water,surface,transform);
-    bool allowReuse = parity == 21u;
+    RasterCount(FilmRays);
+    bool found = IntersectSharp(ray,water,surface,transform);
+    bool allowReuse = !(hybridInfo.x & ReferenceFrame);
 #endif
     float3 radiance = 0.0;
     HitInfo other = (HitInfo)0;
@@ -3919,7 +3971,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
     if (found && allowReuse && (hybridInfo.x & HybridFilm) && (giMode & RasterBounceCache))
         cached = CachedRasterEndpoint(ray,surface,other,radiance,true);
     if (found && !cached) SamplingEvent(29u);
-    [branch] if (found && !cached) found = EvaluateSurface(ray,false,surface,transform,other);
+    [branch] if (found && !cached) found = EvaluateSharp(ray,h.t,surface,transform,other);
     float reach = found ? other.t : ray.TMax;
     [branch] if (found)
     {
@@ -3930,12 +3982,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
     else if (water)
     {
         // The rough path already owns this pixel's single water queue slot.
-#ifdef DXR_SPLIT_FILM
-        radiance = packet.local;
-#else
-        float3 at = ray.Origin+ray.TMax*ray.Direction;
-        radiance = WaterInterface(at,ray.Direction,SecondaryWaterNormal(at,ray.Direction));
-#endif
+        radiance = SharpWater(ray);
     }
     else if (ray.Direction.z > 0.0)
     {
@@ -3964,12 +4011,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
         radiance = ResolveSpecularLayer(pixel,Hash(h.historyOwner^0x75cf2b91u),other,
             ray.Origin+reach*ray.Direction,contact,n,oldContact,n,stable,radiance,filmGuide,true);
     }
-    float4 air = float4(0,0,0,1);
-    if (found || water) air = ReflectedAir(ray,reach);
-    float sourceAir = air.a;
-    if (source > 0.0 && source < reach) sourceAir = ReflectedAir(ray,source,true).a;
-    emission.rgb *= sourceAir;
-    float3 reflected = CompositeThroughPanes(ray,reach,mask,radiance*air.a,emission,source,tag,0.0)+air.rgb;
+    float3 reflected = SharpSegment(ray,reach,found || water,radiance,emission,source,tag);
     return all(isfinite(reflected)) ? max(0.0,reflected)*weight : 0.0;
 }
 
@@ -4158,29 +4200,36 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             glassRay.Direction = reflect(ray.Direction,n);
             // Low coverage scales radiance but nearby sheets can still
             // reflect bright geometry even at normal incidence.
-            if (paneDist > 45.0)
+            float fade = smoothstep(40.0,50.0,paneDist);
+            float3 distant = 0.0;
+            if (fade > 0.0 && glassRay.Direction.z > 0.0) distant = SkyRadiance(glassRay.Direction);
+            if (fade >= 1.0)
             {
-                colour += paneWeight * SkyRadiance(glassRay.Direction);
+                colour += paneWeight * distant;
             }
             else
             {
                 glassRay.TMin = 0.5*paneBias;
                 glassRay.TMax = min(SharpReflectionRange,maxRayDistance);
-                HitInfo other;
-                bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other,true);
+                HitInfo other = (HitInfo)0;
+                bool behindWater;
+                SurfaceHit surface;
+                float3x4 transform;
+                bool found = IntersectSharp(glassRay,behindWater,surface,transform);
+                if (found) found = EvaluateSharp(glassRay,paneDist,surface,transform,other);
                 float glassReach = found ? other.t : glassRay.TMax;
                 float3 radiance;
                 if (found)
                     radiance = RebuiltLight(other,glassRay.Origin+other.paneOffset+other.t*glassRay.Direction,-glassRay.Direction,SurfaceLightOptions(true));
-                else
-                    radiance = SkyRadiance(glassRay.Direction);
+                else if (behindWater)
+                {
+                    SamplingEvent(GlassWater);
+                    radiance = SharpWater(glassRay);
+                }
+                else radiance = glassRay.Direction.z > 0.0 ? SkyRadiance(glassRay.Direction) : 0.0;
                 float gt;
                 uint gtag;
                 float4 gEmit = ReflectionEmission(glassRay,glassReach,gt,gtag,EmitterCoverOwner(other),8u | StorefrontMask);
-                float3 sourceTint, surfaceLight;
-                float3 backgroundTint = PanePair(glassRay,glassReach,gt,gEmit.a,8u | StorefrontMask,sourceTint,surfaceLight);
-                radiance = radiance*gEmit.a*backgroundTint + surfaceLight;
-                if (gt >= 0.0) radiance += gEmit.rgb * sourceTint;
                 LayerGuide reflected;
                 bool movingPane = (s.panes.y & ((s.panes.y & 1u) ? 0x80000000u : 2u)) != 0u;
                 if (found && !movingPane)
@@ -4190,7 +4239,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                         !gtag && gt < 0.0 && !any(other.paneOffset != 0.0),radiance,reflected);
                     if (paneWeight > 0.5 && reflected.depth > 0.0) imageGuide = reflected;
                 }
-                colour += paneWeight * radiance;
+                radiance = SharpSegment(glassRay,glassReach,found || behindWater,radiance,gEmit,gt,gtag);
+                colour += paneWeight * lerp(radiance,distant,fade);
             }
         }
         // Replace the primary guides only on reflection-dominated pixels.

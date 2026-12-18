@@ -264,8 +264,9 @@ def compare(directory):
 
     original = setting("RayTracingIndependentCamera")
     mask = int(setting("RayTracingRasterDisable"))
-    if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792 | (7 << 20)):
+    if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792 | (2047 << 20)):
         raise RuntimeError("Expected view 0 and a valid user raster disable mask")
+    sampling = int(setting("RayTracingCameraSampling") or "95") & ((1 << 20) - 1 - 32)
     experiments = int(setting("RayTracingRasterExperiments") or "114")
     if experiments & ~511:
         raise RuntimeError("Unknown raster experiment")
@@ -280,6 +281,7 @@ def compare(directory):
         frozen["original_independent_camera"] = original
         frozen["raster_disable"] = mask
         frozen["raster_experiments"] = experiments
+        frozen["camera_sampling"] = sampling
         (directory / "camera.json").write_text(json.dumps(frozen, indent=2))
         for mode in (0, 21, 22):
             if mode == 21 and original == "0":
@@ -306,6 +308,7 @@ def compare(directory):
                 tag = f"DX12 bounce mode {mode} disable {128 | options} "
                 telemetry = lines[window + 1:]
                 result["hardware_primary"] = hardware
+                result["camera_sampling"] = sampling
                 result["shadow_film"] = next((x for x in telemetry if "DX12 shadow maps " in x), None)
                 result["hybrid"] = next((x for x in telemetry if "DX12 Hybrid:" in x), None)
                 result["passes"] = next((x for x in telemetry if "DX12 passes ms:" in x), None)
@@ -318,6 +321,8 @@ def compare(directory):
                 rows = [row for row in frame_rows(line for line in lines if line not in before)
                         if row.get("mode") == str(mode) and row.get("disable") == str(128 | options)]
                 if rows:
+                    if any(row.get("sampling") != str(sampling) for row in rows):
+                        raise RuntimeError(f"Unexpected camera sampling in mode {mode}, expected {sampling}")
                     write_frames(folder / "frames.csv", rows)
                     result["profiled_frames"] = len(rows)
             result["last_gpu_block"] = latest

@@ -1,9 +1,15 @@
-// World-space detail evaluated only on the camera copy of the material.
-// The original G-buffer stays available to history tests and bounce rays.
+// Primary optical properties are resolved before packing. Keep the
+// geometric face, owner and motion separate from the wet shading normal.
+bool PuddleReceiver(HitInfo hit)
+{
+    return !hit.dry && wetness > 0.05 && hit.worldNormal.z > 0.90 && hit.staticBuilding &&
+        !hit.foliage && hit.metallic < 0.25 && interiorFactor < 0.35;
+}
+
 float ApplyPuddle(inout HitInfo hit, float3 pos)
 {
     float puddleMask = 0.0;
-    if (!hit.dry && wetness > 0.05 && hit.worldNormal.z > 0.90 && hit.staticBuilding && !hit.foliage && hit.metallic < 0.25 && interiorFactor < 0.35)
+    if (PuddleReceiver(hit))
     {
         float2 wp = pos.xy * 0.19;
         float n1 = sin(wp.x * 1.7 + cos(wp.y * 1.3)) * 0.5 + 0.5;
@@ -22,7 +28,7 @@ float ApplyPuddle(inout HitInfo hit, float3 pos)
                 float2 cell = floor(pos.xy * 1.8);
                 float2 loc = frac(pos.xy * 1.8) - 0.5;
                 float hCell = frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
-                float tR = frac(float(frame) * 0.022 + hCell);
+                float tR = frac(waterTime * 1.32 + hCell);
                 float dR = length(loc);
                 float ring = sin((dR - tR * 0.48) * 42.0) * exp(-abs(dR - tR * 0.48) * 18.0) * (1.0 - tR);
                 float2 rGrad = (loc / max(dR, 0.01)) * ring * (0.045 * saturate(surfaceWetness.w) * (1.0 - smoothstep(14.0, 28.0, hit.t)));

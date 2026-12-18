@@ -11,6 +11,23 @@
 namespace RenderScene::Archive
 {
     constexpr uint32_t MaxFrames = 600;
+    // A replay mask has its own bit domain, independent of the archive length.
+    constexpr bool ParseMask(const wchar_t* text, uint32_t allowed, uint32_t& result)
+    {
+        if (!text || !*text) return false;
+        uint32_t value = 0;
+        for (; *text; ++text)
+        {
+            if (*text < L'0' || *text > L'9') return false;
+            const auto digit = uint32_t(*text - L'0');
+            if (value > (UINT32_MAX - digit) / 10u) return false;
+            value = value * 10u + digit;
+        }
+        if (value & ~allowed) return false;
+        result = value;
+        return true;
+    }
+
     constexpr uint64_t MaxBytes = 2ull << 30;
     struct Header
     {

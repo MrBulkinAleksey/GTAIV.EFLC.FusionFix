@@ -43,6 +43,11 @@ namespace DxrReflections
     static_assert(SampleDiffuseContinuation == (RenderScene::CameraSampling::DiffuseContinuation << HybridSamplingShift));
     static_assert(NoFilmLighting == (RenderScene::CameraSampling::NoFilmLighting << HybridSamplingShift));
 
+    static_assert(SkipDiffuseCache == (RenderScene::CameraSampling::NoWorldDiffuse << HybridSamplingShift));
+    static_assert(SkipScreenLookup == (RenderScene::CameraSampling::NoScreenLookup << HybridSamplingShift));
+    static_assert(SkipWorldInterpolation == (RenderScene::CameraSampling::NoWorldInterpolation << HybridSamplingShift));
+    static_assert(ExactReflectionLights == (RenderScene::CameraSampling::ExactReflections << HybridSamplingShift));
+
     struct LampShadowCache
     {
         using Light = RenderScene::Light;

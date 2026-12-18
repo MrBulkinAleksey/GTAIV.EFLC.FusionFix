@@ -10,6 +10,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <iterator>
 #include "dxrscene.hpp"
 #include "dxrhybrid.hpp"
@@ -278,7 +279,7 @@ namespace DxrReflections
     struct RasterTimings
     {
         uint64_t sequence = 0;
-        UINT frame = 0, mode = 0, options = 0, perf = 0, giMode = 0;
+        UINT frame = 0, mode = 0, options = 0, perf = 0, giMode = 0, sampling = 0;
         static constexpr const char* Names[] = {
             "shadow_maps","visibility","grid_material","clouds","bins","join","fog","probes","direct",
             "classify","diffuse_or_unified","glossy","second","third","water","accumulate","filter","film","final_post"};
@@ -315,7 +316,11 @@ namespace DxrReflections
             "film_unsafe","film_view_miss","film_invalid","film_world_candidates","film_world_hits",
             "first_diffuse_hit","first_diffuse_miss","first_diffuse_skip",
             "first_glossy_hit","first_glossy_miss","first_glossy_skip",
-            "film_collisions","rain_queries","hiz_candidates","hiz_oversize"};
+            "film_collisions","rain_queries","hiz_candidates","hiz_oversize",
+#define DXR_EVENT_NAME(symbol,index,column) #column,
+            DXR_PT_EVENTS(DXR_EVENT_NAME)
+#undef DXR_EVENT_NAME
+        };
         static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
         std::array<UINT,SamplingCount> samplingEvents{};
         static constexpr const char* DetailNames[]={
@@ -915,6 +920,7 @@ namespace DxrReflections
                 // Each half-resolution GI reservoir occupies eight R32 words. Fall back
                 // to the original cosine estimator independently of direct-light reuse.
                 const bool rasterGi = sceneView && rasterView && frame->Fx.Debug >= 21u &&
+                    !(cameraSampling & Protocol::CameraSampling::NoGiReuse) &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::Reservoirs);
                 if ((rasterGi || (surfaceLighting && previousLighting && (cb.flags & F::DiffuseGI))) && !giFailed)
                 {

@@ -15,6 +15,7 @@
 #include "helper/dxrlighthistory.hpp"
 #include <cmath>
 #include <memory>
+#include <string>
 #ifdef _WIN32
 #include <filesystem>
 #include <process.h>
@@ -839,9 +840,42 @@ TEST(scene_camera_comparison_switches_preserve_interactive_and_reference_masks)
     namespace S = RS::CameraSampling;
     CHECK(S::Interactive==95u);
     CHECK((S::Allowed & S::Reference)==0u);
-    CHECK((S::Allowed & ~(S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
+    CHECK((S::Allowed & ~(S::Diagnostics|S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
         S::LegacySunKeys|S::NoFilmLighting|S::InlineFirst|S::SmallFilmHistory))==S::Interactive);
-    CHECK(S::Allowed==32735u);
+    CHECK((S::Allowed & ~S::Diagnostics)==32735u);
+}
+
+TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
+{
+    uint32_t parsed = 0;
+    for (uint32_t mask : {0u,31u,95u,223u,351u,607u,1119u,2143u,4191u,8287u,9183u,16479u,32735u,
+                          RS::CameraSampling::Allowed})
+    {
+        CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
+        CHECK(parsed == mask);
+    }
+    for (auto invalid : {L"",L"32",L"1048576",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+        CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
+    CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
+    CHECK(parsed == RS::RasterDisable::FilmRate);
+    CHECK(!RS::Archive::ParseMask(L"128",RS::RasterDisable::UserMask,parsed));
+}
+
+TEST(scene_camera_phase_tracks_checkerboard_and_partial_cells)
+{
+    using DxrReflections::CameraPhase;
+    unsigned seen = 0;
+    for (unsigned f = 0; f < 4; ++f)
+    {
+        const unsigned p = CameraPhase(f,false,false);
+        CHECK(p < 4);
+        CHECK(((p ^ (p >> 1)) & 1) == (f & 1));
+        CHECK(CameraPhase(f,true,false) == 2*(f & 1));
+        CHECK(CameraPhase(f,false,true) == (f & 1));
+        CHECK(CameraPhase(f,true,true) == 0);
+        seen |= 1u << p;
+    }
+    CHECK(seen == 15u);
 }
 
 TEST(scene_clearcoat_history_is_bounded_and_disjoint_from_mirrors)

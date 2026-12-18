@@ -625,7 +625,7 @@ namespace SceneReplay
         std::fputc('\n',csv);
         std::array<std::array<double,Samples>,1+Timing::Count> columns{};
         auto prefix = [&](const char* stat, const Timing& t) {
-            std::fprintf(csv,"%s,%u,%u,%u,%u,%u,%u,%u,%u,",stat,source,mode,record.width,record.height,t.options,t.perf,t.giMode,frame.Sampling);
+            std::fprintf(csv,"%s,%u,%u,%u,%u,%u,%u,%u,%u,",stat,source,mode,record.width,record.height,t.options,t.perf,t.giMode,t.sampling);
         };
         for (unsigned i=0; i<Samples; ++i)
         {
@@ -741,18 +741,14 @@ namespace SceneReplay
         Require(last<=reader.Count(),"scene frame out of range");
         Require(!(benchmark || study) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
         const bool overrideSampling = (benchmark || replay) && argc>9;
-        const uint32_t sampling = overrideSampling ? Number(argv[9]) : 0u;
-        Require(!(sampling & ~RS::CameraSampling::Allowed),"invalid camera sampling mask");
+        uint32_t sampling = 0;
+        Require(!overrideSampling || RS::Archive::ParseMask(argv[9],RS::CameraSampling::Allowed,sampling),
+            "invalid camera sampling mask");
         const uint32_t history = !study && !benchmark && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;
-        if (overrideMask)
-        {
-            wchar_t* end=nullptr;
-            const auto bits=std::wcstoull(argv[6],&end,10);
-            Require(end!=argv[6] && !*end && !(bits & ~uint64_t(RS::RasterDisable::UserMask)),"invalid raster disable mask");
-            mask=uint32_t(bits);
-        }
+        Require(!overrideMask || RS::Archive::ParseMask(argv[6],RS::RasterDisable::UserMask,mask),
+            "invalid raster disable mask");
         const uint32_t census=benchmark && argc>7 ? Number(argv[7]) : 0;
         const uint32_t resubmit=benchmark && argc>8 ? Number(argv[8]) : 0;
         Require(census<=1 && resubmit<=1,"census and resubmit must be 0 or 1");

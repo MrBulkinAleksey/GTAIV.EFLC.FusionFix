@@ -20,6 +20,9 @@ static constexpr UINT GroupStart = FrameCounterWords + Protocol::MaxLights*Sourc
 static constexpr UINT GroupWords = 5;
 static_assert(ProfileGroupWords == 6*GroupWords);
 static_assert(HiZCandidatesIndex+1 == HiZOversizeIndex && HiZOversizeIndex < RasterTimings::SamplingCount);
+#define DXR_EVENT_CHECK(symbol,index,column) static_assert(std::string_view(RasterTimings::SamplingNames[symbol]) == #column);
+DXR_PT_EVENTS(DXR_EVENT_CHECK)
+#undef DXR_EVENT_CHECK
 static constexpr UINT SamplingStart = GroupStart + ProfileGroupWords;
 static constexpr UINT FrameCounterBytes = (SamplingStart + UINT(RasterTimings::SamplingCount))*sizeof(UINT);
 static constexpr UINT FrameCounterReadback = FeedbackReadback + FeedbackSize;
@@ -316,6 +319,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.options = sample.options;
     lastTimings.perf = sample.perf;
     lastTimings.giMode = sample.giMode;
+    lastTimings.sampling = sample.hybrid >> HybridSamplingShift;
     lastTimings.independent = sample.cameraRays;
     lastTimings.census = sample.census;
     lastTimings.events = {};

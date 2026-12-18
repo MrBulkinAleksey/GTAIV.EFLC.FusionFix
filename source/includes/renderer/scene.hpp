@@ -820,7 +820,10 @@ namespace RenderScene
         constexpr uint32_t InlineSecond=128u, InlineFilm=256u, InlineSun=512u, AllCascades=1024u;
         constexpr uint32_t LegacySunKeys=2048u, NoFilmLighting=4096u, InlineFirst=8192u;
         constexpr uint32_t SmallFilmHistory=16384u;
-        constexpr uint32_t Allowed=Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades|
+        constexpr uint32_t NoGiReuse=32768u, NoWorldDiffuse=65536u, NoScreenLookup=131072u,
+            NoWorldInterpolation=262144u, ExactReflections=524288u;
+        constexpr uint32_t Diagnostics=NoGiReuse|NoWorldDiffuse|NoScreenLookup|NoWorldInterpolation|ExactReflections;
+        constexpr uint32_t Allowed=Diagnostics|Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades|
             LegacySunKeys|NoFilmLighting|InlineFirst|SmallFilmHistory;
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging
     }

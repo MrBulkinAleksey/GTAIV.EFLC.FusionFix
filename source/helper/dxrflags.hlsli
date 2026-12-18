@@ -56,7 +56,7 @@ DXR_FLAG HybridVolumes = 256u;
 DXR_FLAG HybridDiffuseRate = 512u;
 DXR_FLAG HybridFilmRate = 1024u;
 
-// Bits 11..25 mirror the camera sampling mask. Only some bits are consumed on the GPU.
+// Bits 11..30 mirror the camera sampling mask. Only some bits are consumed on the GPU.
 DXR_FLAG HybridSamplingShift = 11u;
 DXR_FLAG SampleDirect = 1u << HybridSamplingShift;
 DXR_FLAG SampleSecondary = 2u << HybridSamplingShift;
@@ -66,6 +66,48 @@ DXR_FLAG MirrorLayer = 16u << HybridSamplingShift;
 DXR_FLAG ReferenceFrame = 32u << HybridSamplingShift;
 DXR_FLAG SampleDiffuseContinuation = 64u << HybridSamplingShift;
 DXR_FLAG NoFilmLighting = 4096u << HybridSamplingShift;
+
+DXR_FLAG SkipDiffuseCache = 65536u << HybridSamplingShift;
+DXR_FLAG SkipScreenLookup = 131072u << HybridSamplingShift;
+DXR_FLAG SkipWorldInterpolation = 262144u << HybridSamplingShift;
+DXR_FLAG ExactReflectionLights = 524288u << HybridSamplingShift;
+
+// Shared between visibility, GI storage and reprojection. Low bit is X.
+#ifdef __cplusplus
+inline constexpr unsigned CameraPhase(unsigned serial, bool lastX, bool lastY)
+#else
+uint CameraPhase(uint serial, bool lastX, bool lastY)
+#endif
+{
+    if (lastX && lastY) return 0u;
+    if (lastX) return (serial & 1u) << 1u;
+    if (lastY) return serial & 1u;
+    return (serial ^ ((serial >> 1u) & 1u)) & 3u;
+}
+
+// Appended to the existing sampling counters. The C++ CSV schema uses
+// the same list. Each FrameEvent call must use a wave-uniform index.
+#define DXR_PT_EVENTS(X) \
+    X(GiFresh,50,gi_fresh) \
+    X(GiAboveLegacy,51,gi_above_legacy) \
+    X(ZeroHemisphere,52,zero_hemisphere) \
+    X(ZeroThroughput,53,zero_throughput) \
+    X(ZeroFace,54,zero_face) \
+    X(RefreshDiffuse,55,refresh_diffuse) \
+    X(RefreshGlossy,56,refresh_glossy) \
+    X(ReflectedDominant,57,reflected_dominant) \
+    X(ReflectedTail,58,reflected_tail) \
+    X(GlassWater,59,glass_water) \
+    X(WorldEmpty,60,world_empty) \
+    X(WorldOtherKey,61,world_other_key) \
+    X(WorldStale,62,world_stale) \
+    X(ZeroDiffuseAvoided,63,zero_diffuse_avoided)
+#define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
+DXR_PT_EVENTS(DXR_EVENT_ID)
+#undef DXR_EVENT_ID
+#ifndef __cplusplus
+#undef DXR_PT_EVENTS
+#endif
 
 // Visibility receives the byte offset of six five-word groups. The
 // sampling counters directly follow them in the same profiling buffer.
