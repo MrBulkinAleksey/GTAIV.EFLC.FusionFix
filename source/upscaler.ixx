@@ -1970,6 +1970,24 @@ namespace
             RetryGeneration();
     }
 
+    // An epoch change drains the scene fences and retires the old meshes and
+    // textures. Extend only a still-pending reset, once, within the startup
+    // budget. The asynchronous path reserves its last two seconds for recovery.
+    HelperProcess::Answer CollectEvaluation(DWORD& budget, DWORD reserve)
+    {
+        auto answer = helper.Collect(budget - reserve);
+        if (answer == HelperProcess::Answer::None && budget < StartupEvaluateTimeout &&
+            helper.shared->Progress == Protocol::EvaluateStage::SceneReset &&
+            WaitForSingleObject(helper.process, 0) == WAIT_TIMEOUT)
+        {
+            const DWORD remaining = StartupEvaluateTimeout - budget;
+            budget = StartupEvaluateTimeout;
+            Log("Evaluate frame %llu waiting for scene reset, allowing %lu ms", helper.shared->FrameId, budget);
+            return helper.Collect(remaining);
+        }
+        return answer;
+    }
+
     // The request posted last without waiting is answered before anything else is written. The answer came long
     // ago, the helper answers once its GPU work is submitted. False: nothing can be asked of the helper now.
     bool CollectPending()
@@ -1980,8 +1998,11 @@ namespace
             return true;
 
         Timing::Scope timed(Upscaler::TimingPart::Collect);
-        const bool starting = firstEvaluation && pendingCommand == Protocol::Command::Evaluate;
-        auto answer = helper.Collect(starting ? StartupEvaluateTimeout - 2000 : 500);
+        constexpr DWORD recovery = 2000;
+        static_assert(CpuSyncTimeout > recovery && StartupEvaluateTimeout >= CpuSyncTimeout);
+        const bool evaluating = pendingCommand == Protocol::Command::Evaluate;
+        DWORD budget = evaluating && firstEvaluation ? StartupEvaluateTimeout : CpuSyncTimeout;
+        auto answer = evaluating ? CollectEvaluation(budget, recovery) : helper.Collect(budget - recovery);
         if (answer == HelperProcess::Answer::Ok)
         {
             CommandSucceeded();
@@ -2000,6 +2021,7 @@ namespace
             switch (s.Progress)
             {
             case Stage::Scene: stage = "scene update"; break;
+            case Stage::SceneReset: stage = "scene reset"; break;
             case Stage::BeginFrame: stage = "begin frame"; break;
             case Stage::Lighting: stage = "DXR and inputs"; break;
             case Stage::Backend: stage = "upscaler"; break;
@@ -2021,10 +2043,10 @@ namespace
         {
             // The render thread itself can block behind an outstanding output copy, so do not
             // depend on a later frame to retire a producer that never responds.
-            auto late = helper.Collect(2000);
+            auto late = helper.Collect(recovery);
             if (late == HelperProcess::Answer::None)
             {
-                Log("%s timed out after %lu ms", CommandName(pendingCommand), starting ? StartupEvaluateTimeout : 2500ul);
+                Log("%s timed out after %lu ms", CommandName(pendingCommand), budget);
                 if (WaitForSingleObject(helper.process, 0) != WAIT_OBJECT_0)
                     TerminateProcess(helper.process, ERROR_TIMEOUT);
                 state = State::Retiring;
@@ -2631,7 +2653,8 @@ export namespace Upscaler
         auto waitStart = Timing::Start();
         helper.Post(Protocol::Command::Evaluate);
         if (Timing::exchange) posted=Timing::Now();
-        const auto answer = helper.Collect(firstEvaluation ? StartupEvaluateTimeout : CpuSyncTimeout);
+        DWORD budget = firstEvaluation ? StartupEvaluateTimeout : CpuSyncTimeout;
+        const auto answer = CollectEvaluation(budget, 0);
         bool answered = answer == HelperProcess::Answer::Ok;
         Timing::Add(TimingPart::CpuWait, waitStart);
         if (!answered)

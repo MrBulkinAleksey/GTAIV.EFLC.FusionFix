@@ -2481,6 +2481,8 @@ namespace
                     serial=packet->Serial;
                     cameraSerial=packet->FrameSerial;
                     const bool updated = packet->Serial != packet->SeenSerial;
+                    const bool newEpoch = capturedEpoch != packet->Frame.SceneEpoch;
+                    if (newEpoch) shared.Progress = Protocol::EvaluateStage::SceneReset;
                     // Keep Scene::Build on the direct queue so it never contends with asyncFog/clouds
                     // on device.compute.queue or races with single-buffered scene upload heaps.
                     auto* sceneQueue = device.queue.Get();
@@ -2488,9 +2490,10 @@ namespace
                     const uint64_t waitVal = device.cpuSync ? 0ull : device.direct.lastSignal;
                     const bool available = renderer.Update(*packet,device.device.Get(),sceneQueue,Log,
                         dxrStartup == DxrStartup::Compiling,waitFence,waitVal);
+                    if (newEpoch) shared.Progress = Protocol::EvaluateStage::Scene;
                     recorder.Observe(*packet,dynamicResolution ? shared.RenderWidth : width,
                         dynamicResolution ? shared.RenderHeight : height,updated,
-                        capturedEpoch != packet->Frame.SceneEpoch,shared.LogPath,Log);
+                        newEpoch,shared.LogPath,Log);
                     capturedEpoch = packet->Frame.SceneEpoch;
                     if (!available) ReleaseFailedRayTracing();
                 }

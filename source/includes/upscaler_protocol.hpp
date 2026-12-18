@@ -60,7 +60,8 @@ namespace UpscalerProtocol
     // FinishWithoutScene keeps startup protection through pending DXR pipelines and their first GPU completion.
     enum class EvaluateStage : uint32_t
     {
-        Pending, Scene, BeginFrame, Lighting, Backend, Submit, Finish, FinishWithoutScene
+        Pending, Scene, BeginFrame, Lighting, Backend, Submit, Finish, FinishWithoutScene,
+        SceneReset // Replacing the scene epoch can retire thousands of resources.
     };
 
     enum class Backend : uint32_t

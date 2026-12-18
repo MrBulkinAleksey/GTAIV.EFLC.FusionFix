@@ -3040,9 +3040,11 @@ namespace DxrScene
 
         void ResetSceneContents(LogFunction log)
         {
+            const auto start = GetTickCount64();
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
             WaitForSceneFence(fenceValue);
             WaitForCopyFence(copyFenceValue);
+            const auto drained = GetTickCount64();
             pendingCopyWait = 0;
             for (auto& p : spare) p = {};
             singlePacket = false;
@@ -3069,11 +3071,14 @@ namespace DxrScene
             drift = 0;
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
                 bottoms.size(), residentBytes / 1048576.0, residentTextures);
+            const auto detailStart = GetTickCount64();
             ResetDetail();
+            const auto detailDone = GetTickCount64();
             bottoms.clear();
             opacitySlots.clear();
             staging.clear();
             retired.clear();
+            const auto geometryDone = GetTickCount64();
             for (uint32_t bi = 0; bi < Protocol::MaxBindlessTextures; ++bi)
             {
                 bindlessTextures[bi].Reset();
@@ -3084,6 +3089,7 @@ namespace DxrScene
                 ++bindlessSlotVersions[bi];
             }
             textureSlabs.clear();
+            const auto texturesDone = GetTickCount64();
             farHorizonVB.Reset();
             farHorizonIB.Reset();
             horizonVertices.clear();
@@ -3121,6 +3127,10 @@ namespace DxrScene
             fixedReceivers.valid=false;
             gridCached = false;
             residentMeta.clear();
+            const auto done = GetTickCount64();
+            log("DXR scene reset %llu ms (fences %llu, packets %llu, detail %llu, geometry %llu, textures %llu, other %llu)",
+                done-start,drained-start,detailStart-drained,detailDone-detailStart,geometryDone-detailDone,
+                texturesDone-geometryDone,done-texturesDone);
         }
 
         // A static mesh ID identifies immutable local triangles for the
