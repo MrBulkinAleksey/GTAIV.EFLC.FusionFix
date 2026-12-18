@@ -2,6 +2,7 @@
 
 #include "renderer/scene.hpp"
 #include "dxrbuildplan.hpp"
+#include "dxrsuncache.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -23,14 +24,14 @@ namespace DxrReflections
     struct LampShadowCache
     {
         using Light = RenderScene::Light;
-        // Six faces per cube in a 3072-wide atlas, below the two sun maps.
+        // Six faces per cube in the 3072-wide lamp region.
         // Match LampAddress in dxrshadowprojection.hlsli.
-        static constexpr unsigned Static = 64, Dynamic = 8, Width = 3072, Height = 4608;
+        static constexpr unsigned Static = 64, Dynamic = 8, Width = 3072, Height = SunCache::Height;
         struct Rect { unsigned x,y,size; };
         static constexpr Rect Address(unsigned slot, unsigned face)
         {
             const unsigned start = slot<8 ? 0 : slot<32 ? 8 : slot<Static ? 32 : Static;
-            const unsigned top = start==0 ? 1536 : start==8 ? 2560 : start==32 ? 3328 : 3584;
+            const unsigned top = start==0 ? 4096 : start==8 ? 5120 : start==32 ? 5888 : 6144;
             const unsigned size = start==8 ? 128 : start==32 ? 64 : 256;
             const unsigned index = (slot-start)*6+face;
             return {index*size%Width,top+index*size/Width*size,size};

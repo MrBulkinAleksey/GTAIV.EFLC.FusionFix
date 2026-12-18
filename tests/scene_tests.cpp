@@ -749,16 +749,67 @@ TEST(scene_lamp_feedback_survives_reordering_only_within_the_epoch)
     CHECK(info.lights[0]==3u);
 }
 
+TEST(scene_sun_cache_scrolls_only_exposed_strips)
+{
+    using Cache=DxrReflections::SunCache;
+    Cache cache{};
+    float eye[3]{},sun[3]{0,0,1};
+    uint32_t keys[Cache::Count]{};
+    cache.Prepare(eye,sun,1,0,keys,false);
+    CHECK(cache.mask==1023u);
+    for (unsigned i=0;i<10;++i)
+        CHECK(cache.updates[i].pixels==Cache::Address(i).size*Cache::Address(i).size);
+    cache.Prepare(eye,sun,1,1,keys,false);
+    CHECK(cache.mask==((1u<<5)|(1u<<6)|(1u<<8)));
+    const float step=Cache::Extent(0)*2.f/2048.f;
+    eye[0]=64*step;
+    eye[1]=-32*step;
+    cache.Prepare(eye,sun,1,2,keys,false);
+    CHECK(cache.projection[0].wrap[0]==64 && cache.projection[0].wrap[1]==32);
+    CHECK(cache.updates[0].pixels==64*2048+32*(2048-64));
+    CHECK(cache.mask&(1u<<7));
+    eye[0]=eye[1]=0;
+    cache.Prepare(eye,sun,1,3,keys,false);
+    CHECK(!cache.projection[0].wrap[0] && !cache.projection[0].wrap[1]);
+    CHECK(cache.updates[0].pixels==64*2048+32*(2048-64));
+    CHECK(cache.mask&(1u<<9));
+    ++keys[3];
+    cache.Prepare(eye,sun,1,4,keys,false);
+    CHECK((cache.mask&31u)==8u);
+    CHECK(cache.updates[3].pixels==1024*1024);
+    sun[0]=0.6f;
+    sun[2]=0.8f;
+    cache.Prepare(eye,sun,1,5,keys,false);
+    CHECK(cache.mask==1023u);
+    cache.Prepare(eye,sun,2,6,keys,false);
+    CHECK(cache.mask==1023u);
+    cache.Prepare(eye,sun,2,7,keys,true);
+    CHECK(cache.mask==1023u);
+}
+
 TEST(scene_lamp_tiers_are_disjoint_and_hysteretic)
 {
     using Cache=DxrReflections::LampShadowCache;
-    bool used[Cache::Height/64][Cache::Width/64]{};
+    using Sun=DxrReflections::SunCache;
+    bool used[Sun::Height/64][Sun::Width/64]{};
+    for (unsigned i=0;i<2*Sun::Count;++i)
+    {
+        const auto a=Sun::Address(i);
+        CHECK(a.x+a.size<=Sun::Width && a.y+a.size<=Sun::Height);
+        if (a.x+a.size>Sun::Width || a.y+a.size>Sun::Height) continue;
+        for (unsigned y=a.y/64;y<(a.y+a.size)/64;++y)
+            for (unsigned x=a.x/64;x<(a.x+a.size)/64;++x)
+            {
+                CHECK(!used[y][x]);
+                used[y][x]=true;
+            }
+    }
     for (unsigned slot=0;slot<Cache::Static+Cache::Dynamic;++slot)
         for (unsigned face=0;face<6;++face)
         {
             auto a=Cache::Address(slot,face);
             CHECK(a.size==(slot<8 || slot>=64 ? 256u : slot<32 ? 128u : 64u));
-            CHECK(a.y>=1536 && a.x+a.size<=Cache::Width && a.y+a.size<=Cache::Height);
+            CHECK(a.y>=4096 && a.x+a.size<=Cache::Width && a.y+a.size<=Cache::Height);
             if (a.x+a.size>Cache::Width || a.y+a.size>Cache::Height) continue;
             for (unsigned y=a.y/64;y<(a.y+a.size)/64;++y)
                 for (unsigned x=a.x/64;x<(a.x+a.size)/64;++x)

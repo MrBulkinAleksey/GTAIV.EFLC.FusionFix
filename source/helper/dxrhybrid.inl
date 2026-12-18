@@ -1,7 +1,6 @@
 // Private members of Pass. The atlas and indirect scratch remain on the
 // direct queue. No host depth, light matrices or shadow resources are used.
-static constexpr UINT SunSize = 1536;
-static_assert(2*SunSize == LampShadowCache::Width);
+static_assert(SunCache::Count==5);
 
 void CreateHybridMaps()
 {
@@ -27,7 +26,7 @@ void CreateHybridMaps()
     memory.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC d{};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    d.Width = LampShadowCache::Width;
+    d.Width = SunCache::Width;
     d.Height = LampShadowCache::Height;
     d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
     d.Format = p.RTVFormats[0];
@@ -48,14 +47,15 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     auto& r = raster;
     auto& m = r.shadows;
     const UINT disabled = scene.RasterDisabled();
-    // Interactive PT shares lamp visibility. Only Hybrid enables the sun
-    // cascades and material GI. Reference frames always use ray visibility.
+    // Interactive PT uses sun maps only for secondary diffuse lighting.
+    // Reference frames always use ray visibility.
     if (cameraRays && indirect && r.waterArgs && r.waterJobs &&
         !(disabled & Protocol::RasterDisable::HybridFilm)) info.features |= HybridInfo::Film;
     if (active && !(disabled & Protocol::RasterDisable::HybridGI)) info.features |= HybridInfo::GI;
     if (!useMaps || !(cb.giMode & 65536u) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))
     {
         m.lamps = {};
+        m.sun = {};
         return info;
     }
     if (!m.atlas)
@@ -63,8 +63,8 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
         try
         {
             CreateHybridMaps();
-            log("DX12 shadow atlas ready, two %u sun cascades, %u static lamps and %u overlays",
-                SunSize,LampShadowCache::Static,LampShadowCache::Dynamic);
+            log("DX12 shadow atlas ready, %u sun cascades, %u static lamps and %u overlays",
+                SunCache::Count,LampShadowCache::Static,LampShadowCache::Dynamic);
         }
         catch (const std::exception& e)
         {
@@ -75,6 +75,17 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
         }
     }
     info.features |= HybridInfo::Maps;
+    const float sunLength=std::sqrt(SunCache::Dot(cb.sunDirection,cb.sunDirection));
+    if ((active || cb.parity==22u) && cb.sunIntensity>0.f && sunLength>1.e-5f && std::isfinite(sunLength))
+    {
+        uint32_t keys[SunCache::Count]{};
+        scene.SunKeys(cb.eyePosition,keys);
+        float axis[3]{};
+        for (unsigned k=0;k<3;++k) axis[k]=cb.sunDirection[k]/sunLength;
+        m.sun.Prepare(cb.eyePosition,axis,scene.Frame()->SceneEpoch,cb.frame,keys,
+            (cb.flags&Protocol::ReflectionFlags::ResetCache)!=0);
+    }
+    else m.sun={};
     const bool bounded = cb.lightCount && scene.LampCasters(m.casters);
     std::array<float,Protocol::MaxLights> demand{};
     for (UINT i=0;i<cb.lightCount;++i)
@@ -94,8 +105,7 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
 {
     auto& r = raster;
     auto& m = r.shadows;
-    const bool drawSun=cb.parity==21u && cb.sunIntensity>0.f;
-    if (!drawSun && !info.refresh) return;
+    if (!m.sun.mask && !info.refresh) return;
     const UINT64 offset = slot*PacketStride;
     auto* args = r.args.Get();
     const auto color = m.rtv->GetCPUDescriptorHandleForHeapStart();
@@ -119,35 +129,39 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->OMSetRenderTargets(1,&color,FALSE,&depth);
     const bool timeLamps=queryHeap && (info.features & HybridInfo::Census);
     const UINT query=(RasterTicks+ComputeTicks)*FrameSlots+LampTicks*slot;
-    for (UINT tile=0;tile<14;++tile)
+    constexpr UINT solar=2*SunCache::Count;
+    for (UINT tile=0;tile<solar+12;++tile)
     {
-        const bool sun = tile < 2;
-        const UINT lamp = sun ? 0u : (tile-2)/6;
-        if (sun ? !drawSun : !(info.refresh & (1u<<lamp))) continue;
+        const bool sun=tile<solar;
+        const UINT lamp=sun?0:(tile-solar)/6;
+        if (sun ? !(m.sun.mask&(1u<<tile)) : !(info.refresh&(1u<<lamp))) continue;
         const auto job=m.lamps.jobs[lamp];
-        const UINT face=sun ? 0 : (tile-2)%6;
+        const UINT face=sun?0:(tile-solar)%6;
         if (!sun && !(job.faces & (1u<<face))) continue;
-        if (timeLamps && !sun && !(job.faces & ((1u<<face)-1u)))
-            cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+lamp*2);
-        const auto rectAt=LampShadowCache::Address(job.slot,face);
-        const UINT size=sun ? SunSize : rectAt.size;
-        const UINT x=sun ? tile*SunSize : rectAt.x, y=sun ? 0u : rectAt.y;
-        const D3D12_RECT rect{LONG(x),LONG(y),LONG(x+size),LONG(y+size)};
-        const D3D12_VIEWPORT viewport{float(x),float(y),float(size),float(size),0,1};
-        const float clear[4]{1,0,0,0};
-        cmd->ClearRenderTargetView(color,clear,1,&rect);
-        cmd->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,1,0,1,&rect);
-        cmd->RSSetViewports(1,&viewport);
-        cmd->RSSetScissorRects(1,&rect);
-        UINT view[5]{sun ? tile : 2u+job.slot*6u+face};
-        if (!sun)
+        const UINT metric=sun?tile+2:lamp;
+        if (timeLamps && (sun || !(job.faces & ((1u<<face)-1u))))
+            cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+metric*2);
+        UINT view[20]{};
+        SunCache::Rect rectAt{};
+        SunCache::Update lampUpdate{};
+        if (sun)
         {
-            const auto& light = cb.lights[info.lights[lamp]-1];
-            std::memcpy(view+1,light.Position,3*sizeof(float));
-            view[4] = std::bit_cast<UINT>(light.InverseRadius);
+            rectAt=SunCache::Address(tile);
+            view[0]=512u+tile;
+            std::memcpy(view+8,&m.sun.projection[tile%SunCache::Count],12*sizeof(UINT));
         }
-        cmd->SetComputeRoot32BitConstants(9,5,view,0);
-        cmd->SetGraphicsRoot32BitConstants(9,5,view,0);
+        else
+        {
+            const auto a=LampShadowCache::Address(job.slot,face);
+            rectAt={a.x,a.y,a.size};
+            lampUpdate.Add(0,0,int(a.size),int(a.size),int(a.size),0,0);
+            view[0]=2u+job.slot*6u+face;
+            const auto& light=cb.lights[info.lights[lamp]-1];
+            std::memcpy(view+1,light.Position,3*sizeof(float));
+            view[4]=std::bit_cast<UINT>(light.InverseRadius);
+        }
+        cmd->SetComputeRoot32BitConstants(9,20,view,0);
+        cmd->SetGraphicsRoot32BitConstants(9,20,view,0);
         // DrawVisibility resets the full header before the camera pass.
         BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,false);
         cmd->CopyBufferRegion(args,0,r.upload.Get(),offset,4);
@@ -156,17 +170,30 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
         cmd->Dispatch((r.count+63)/64,1,1);
         BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,false);
         cmd->SetPipelineState(m.draw.Get());
-        cmd->ExecuteIndirect(r.draws.Get(),r.count,args,64,args,0);
+        const auto& update=sun?m.sun.updates[tile]:lampUpdate;
+        for (unsigned j=0;j<update.count;++j)
+        {
+            const auto& region=update.regions[j];
+            const LONG x=LONG(rectAt.x),y=LONG(rectAt.y);
+            const D3D12_RECT rect{x+region.left,y+region.top,x+region.right,y+region.bottom};
+            const D3D12_VIEWPORT viewport{float(x+region.dx),float(y+region.dy),float(rectAt.size),float(rectAt.size),0,1};
+            const float clear[4]{1,0,0,0};
+            cmd->ClearRenderTargetView(color,clear,1,&rect);
+            cmd->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,1,0,1,&rect);
+            cmd->RSSetViewports(1,&viewport);
+            cmd->RSSetScissorRects(1,&rect);
+            cmd->ExecuteIndirect(r.draws.Get(),r.count,args,64,args,0);
+        }
         BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
-        if (!sun && !(job.faces>>(face+1)))
+        if (sun || !(job.faces>>(face+1)))
         {
             if (timeLamps)
             {
-                cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+lamp*2+1);
-                cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+lamp*2,2,r.readback.Get(),
-                    RasterReadbackStride*slot+LampReadback+lamp*16u);
+                cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+metric*2+1);
+                cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+metric*2,2,r.readback.Get(),
+                    RasterReadbackStride*slot+LampReadback+metric*16u);
             }
-            m.lamps.Complete(lamp);
+            if (!sun) m.lamps.Complete(lamp);
         }
     }
     cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);

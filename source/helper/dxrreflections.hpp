@@ -306,9 +306,17 @@ namespace DxrReflections
         std::array<UINT,EventCount> events{};
         static constexpr const char* SamplingNames[]={"ris_primary","ris_secondary","tree_receivers",
             "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused",
-            "pt_diffuse_eligible","pt_diffuse_skipped"};
+            "pt_diffuse_eligible","pt_diffuse_skipped",
+            "sun_c0_lookups","sun_c1_lookups","sun_c2_lookups","sun_c3_lookups","sun_c4_lookups",
+            "sun_edge_sigma","sun_pcss","lamp_pcss","probe_visibility","probe_blocked"};
         static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
         std::array<UINT,SamplingCount> samplingEvents{};
+        static constexpr const char* DetailNames[]={
+            "sun_c0_static_ms","sun_c1_static_ms","sun_c2_static_ms","sun_c3_static_ms","sun_c4_static_ms",
+            "sun_c0_moving_ms","sun_c1_moving_ms","sun_c2_moving_ms","sun_c3_moving_ms","sun_c4_moving_ms",
+            "probe_1m_ms","probe_4m_ms","probe_16m_ms","probe_50cm_ms"};
+        static constexpr size_t DetailCount = sizeof(DetailNames)/sizeof(DetailNames[0]);
+        std::array<double,DetailCount> detailMs{};
     };
 
     template <UINT FrameSlots>
@@ -852,8 +860,8 @@ namespace DxrReflections
                         cb.flags &= ~F::Probes;
                         return;
                     }
-                    if (!probes) probes = CreateUavTexture(16 * 9, 16 * 8 * 3, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                    if (!nextProbes) nextProbes = CreateUavTexture(16 * 9, 16 * 8 * 3, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    if (!probes) probes = CreateUavTexture(16 * 9, 16 * 8 * 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    if (!nextProbes) nextProbes = CreateUavTexture(16 * 9, 16 * 8 * 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
                 });
                 prepare(F::Fog, [&]
                 {
@@ -1460,6 +1468,8 @@ namespace DxrReflections
                 }
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HybridOffset,
                     &hybridInfo,sizeof(hybridInfo));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+SunOffset,
+                    raster.shadows.sun.projection,SunBytes);
                 auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
                 std::memcpy(frameBytes,&cb,sizeof(cb));
                 // Only the GPU copy uses the spare static lamp field. Preserve
@@ -1693,6 +1703,7 @@ namespace DxrReflections
                 {
                     target->SetDescriptorHeaps(1, heaps);
                     target->SetComputeRootSignature(rootSig.Get());
+                    target->SetComputeRoot32BitConstant(6,0,0);
                     target->SetComputeRootConstantBufferView(0, address);
                     target->SetComputeRootConstantBufferView(3, address + NeeOffset);
                     target->SetComputeRootConstantBufferView(4, address + EffectsOffset);
@@ -1813,11 +1824,26 @@ namespace DxrReflections
                         // initial UAV -> SRV transition stays on the synchronous path.
                         const bool buildVolume = (cb.giMode & 2097152u) && !raster.cloudVolumeBuilt;
                         const bool probePass = cameraRays && (cb.flags & F::Probes);
+                        const bool timeProbes = probePass && independent && census && queryHeap;
                         auto dispatchProbes = [&](ID3D12GraphicsCommandList* target)
                         {
                             UavBarrier(target,nextProbes.Get());
                             target->SetPipelineState(psoProbes.Get());
-                            target->Dispatch(2,2,independent ? 24 : 8);
+                            if (timeProbes)
+                            {
+                                // Only split on census frames. Each dispatch writes disjoint rows.
+                                const UINT first=(RasterTicks+ComputeTicks+LampTicks)*FrameSlots+ProbeTicks*slot;
+                                target->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first);
+                                for (UINT level=0;level<4;++level)
+                                {
+                                    target->SetComputeRoot32BitConstant(6,level,0);
+                                    target->Dispatch(2,2,8);
+                                    target->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first+level+1);
+                                }
+                                target->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first,ProbeTicks,
+                                    raster.readback.Get(),RasterReadbackStride*slot+ProbeReadback);
+                            }
+                            else target->Dispatch(2,2,independent ? 32 : 8);
                             UavBarrier(target,nextProbes.Get());
                         };
                         const bool wantAsyncRaster = !buildVolume && (probePass || (cb.flags & F::Fog) || asyncCloudLut || needGrid);
@@ -2116,7 +2142,10 @@ namespace DxrReflections
                             hybridInfo.features,maps.mapped,UINT(std::popcount(hybridInfo.refresh)),
                             census,(frame->Flags & F::Profile) != 0,cb.lightCount,scene.PlacedInstances(),raster.billboardCount,
                             maps.tiers[0],maps.tiers[1],maps.tiers[2],maps.overlays,UINT(std::popcount(maps.jobs[0].faces)),
-                            UINT(std::popcount(maps.jobs[1].faces)),maps.fallbackFaces};
+                            UINT(std::popcount(maps.jobs[1].faces)),maps.fallbackFaces,raster.shadows.sun.mask,{},
+                            timeProbes ? (overlapped ? asyncFog->ticksPerMs : double(timestampFreq)/1000.) : 0.};
+                        for (UINT j=0;j<SunCache::Count;++j)
+                            raster.samples[slot].sunPixels[j]=raster.shadows.sun.updates[j].pixels;
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*RasterTicks,
                                 RasterTicks,raster.readback.Get(),RasterReadbackStride*slot+64u);
@@ -2403,7 +2432,7 @@ namespace DxrReflections
         uint32_t uploadedBindlessVersion[FrameSlots]{};
         uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
         bool bindlessInitialized[FrameSlots]{};
-        static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 20, ComputeTicks = 5, LampTicks = 4;
+        static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 20, ComputeTicks = 5, LampTicks = 4+4*SunCache::Count, ProbeTicks = 5;
         RasterTimings lastTimings{};
         static_assert(RasterTicks == 1 + RasterTimings::Count);
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
@@ -2432,8 +2461,11 @@ namespace DxrReflections
         static constexpr UINT64 HeightOffset = IrradianceOffset + sizeof(Protocol::IrradianceGrid);
         static constexpr UINT64 GuideHeightOffset = HeightOffset + sizeof(HeightMasks);
         static constexpr UINT64 ProposalOffset = GuideHeightOffset + 4096;
-        static_assert(ProposalOffset + sizeof(LightProposal) - NeeOffset <= 65536);
-        static constexpr UINT64 EffectsOffset = (ProposalOffset + sizeof(LightProposal) + 255) & ~UINT64(255);
+        static constexpr UINT64 SunOffset = ProposalOffset + sizeof(LightProposal);
+        static constexpr UINT64 SunBytes = SunCache::Count*sizeof(SunProjection);
+        static_assert(SunOffset - NeeOffset == 63088);
+        static_assert(SunOffset + SunBytes - NeeOffset <= 65536);
+        static constexpr UINT64 EffectsOffset = (SunOffset + SunBytes + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 
@@ -2979,7 +3011,7 @@ namespace DxrReflections
             bindlessRange.BaseShaderRegister = 0;
             bindlessRange.RegisterSpace = 1;
 
-            D3D12_ROOT_PARAMETER params[6]{};
+            D3D12_ROOT_PARAMETER params[7]{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             params[0].Descriptor.ShaderRegister = 0;
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -2998,7 +3030,9 @@ namespace DxrReflections
             params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[5].DescriptorTable = { 1, &bindlessRange };
             params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            rsDesc.NumParameters = 6;
+            params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[6].Constants = {3,0,1};
+            rsDesc.NumParameters = 7;
             rsDesc.pParameters = params;
             D3D12_STATIC_SAMPLER_DESC samplers[3]{};
             samplers[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -3090,7 +3124,7 @@ namespace DxrReflections
             {
                 D3D12_QUERY_HEAP_DESC qhDesc{};
                 qhDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-                qhDesc.Count = (RasterTicks + ComputeTicks + LampTicks) * FrameSlots;
+                qhDesc.Count = (RasterTicks + ComputeTicks + LampTicks + ProbeTicks) * FrameSlots;
                 if (SUCCEEDED(device->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(&queryHeap))))
                 {
                     const D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };

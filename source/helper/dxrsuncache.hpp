@@ -1,0 +1,137 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+
+namespace DxrReflections
+{
+    // One projection per cascade, shared by its cached and animated layers.
+    // XY are snapped in the light basis. Keep Z fixed while scrolling so
+    // depths in the old part of a static tile still have the same meaning.
+    struct SunProjection
+    {
+        float right[4]{},up[4]{},axis[4]{};
+        uint32_t wrap[4]{};
+    };
+    static_assert(sizeof(SunProjection)==64);
+
+    struct SunCache
+    {
+        static constexpr unsigned Count=5, Width=4096, Height=7168;
+        struct Rect { unsigned x,y,size; };
+        static constexpr Rect Address(unsigned layer)
+        {
+            // Static 0..4, moving 5..9. Lamps occupy [0,3072) x [4096,7168).
+            constexpr Rect layout[]={
+                {0,0,2048},{2048,0,2048},{0,2048,1536},{3072,2048,1024},{0,3584,512},
+                {1536,2048,1536},{3072,3072,1024},{3072,4096,768},{3072,4864,512},{3072,5376,256}};
+            return layout[layer];
+        }
+        static constexpr float Extent(unsigned i)
+        {
+            // Leave room for filtering and blending at the 12/40/100/250/600 m boundaries.
+            constexpr float extent[]={14,44,110,275,660};
+            return extent[i];
+        }
+        struct Region { int left,top,right,bottom,dx,dy; };
+        struct Update
+        {
+            Region regions[8]{};
+            unsigned count=0, pixels=0;
+            // Cut the exposed logical rectangle at each toroidal seam.
+            // One indirect caster list is reused across all scissor rectangles.
+            void Add(int x0,int y0,int x1,int y1,int size,int ox,int oy)
+            {
+                for (int dy=oy-size;dy<=oy;dy+=size)
+                    for (int dx=ox-size;dx<=ox;dx+=size)
+                    {
+                        const int l=(std::max)(0,x0+dx),t=(std::max)(0,y0+dy);
+                        const int r=(std::min)(size,x1+dx),b=(std::min)(size,y1+dy);
+                        if (r<=l || b<=t) continue;
+                        regions[count++]={l,t,r,b,dx,dy};
+                        pixels+=unsigned((r-l)*(b-t));
+                    }
+            }
+            void Scroll(SunProjection& p,int size,int dx,int dy)
+            {
+                int x=(int(p.wrap[0])+dx+size)%size,y=(int(p.wrap[1])+dy+size)%size;
+                p.wrap[0]=unsigned(x);
+                p.wrap[1]=unsigned(y);
+                if (dx) Add(dx>0?size-dx:0,0,dx>0?size:-dx,size,size,x,y);
+                if (dy) Add((std::max)(0,-dx),dy>0?size-dy:0,(std::min)(size,size-dx),dy>0?size:-dy,size,x,y);
+            }
+        };
+        struct State
+        {
+            uint32_t key=0, last=0;
+            bool valid=false;
+        };
+        SunProjection projection[Count]{};
+        State state[Count]{};
+        Update updates[2*Count]{};
+        uint32_t epoch=0, mask=0;
+        static float Dot(const float* a,const float* b)
+        {
+            return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+        }
+        static void Cross(const float* a,const float* b,float* c)
+        {
+            c[0]=a[1]*b[2]-a[2]*b[1];
+            c[1]=a[2]*b[0]-a[0]*b[2];
+            c[2]=a[0]*b[1]-a[1]*b[0];
+        }
+        void Prepare(const float* eye,const float* sun,uint32_t scene,uint32_t frame,
+            const uint32_t* keys,bool cut)
+        {
+            mask=0;
+            for (auto& u:updates) u={};
+            constexpr unsigned period[]={1,1,2,4,8},phase[]={0,0,0,1,3};
+            for (unsigned i=0;i<Count;++i)
+            {
+                auto& s=state[i];
+                auto& p=projection[i];
+                const int size=int(Address(i).size);
+                const float step=2.f*Extent(i)/float(size);
+                const float angle=(std::min)(0.004f,(std::max)(0.0004f,step/60.f));
+                float motion=0;
+                for (unsigned k=0;k<3;++k) motion+=(p.axis[k]-sun[k])*(p.axis[k]-sun[k]);
+                bool reset=cut || scene!=epoch || !s.valid || s.key!=keys[i] || motion>angle*angle ||
+                    std::abs(Dot(eye,p.axis)-p.axis[3])>256.f || frame-s.last>period[i];
+                const float x=Dot(eye,p.right)-p.right[3], y=Dot(eye,p.up)-p.up[3];
+                if (!reset && frame%period[i]!=phase[i] &&
+                    (std::max)(std::abs(x),std::abs(y))<Extent(i)*0.07f) continue;
+                // Step the window in blocks, not one texel at a time.
+                const int dx=reset?0:int(std::round(x/(step*32.f)))*32;
+                const int dy=reset?0:-int(std::round(y/(step*32.f)))*32;
+                reset|=std::abs(dx)>=size/2 || std::abs(dy)>=size/2;
+                if (reset)
+                {
+                    p={};
+                    const float z[]={0,0,1},yAxis[]={0,1,0};
+                    std::copy_n(sun,3,p.axis);
+                    Cross(std::abs(sun[2])<0.98f?z:yAxis,p.axis,p.right);
+                    const float inv=1.f/std::sqrt((std::max)(1.e-10f,Dot(p.right,p.right)));
+                    for (int k=0;k<3;++k) p.right[k]*=inv;
+                    Cross(p.axis,p.right,p.up);
+                    p.right[3]=std::round(Dot(eye,p.right)/step)*step;
+                    p.up[3]=std::round(Dot(eye,p.up)/step)*step;
+                    p.axis[3]=Dot(eye,p.axis);
+                    updates[i].Add(0,0,size,size,size,0,0);
+                }
+                else if (dx || dy)
+                {
+                    p.right[3]+=float(dx)*step;
+                    p.up[3]-=float(dy)*step;
+                    updates[i].Scroll(p,size,dx,dy);
+                }
+                if (updates[i].count) mask|=1u<<i;
+                const int side=int(Address(i+Count).size);
+                updates[i+Count].Add(0,0,side,side,side,0,0);
+                mask|=1u<<(i+Count);
+                s={keys[i],frame,true};
+            }
+            epoch=scene;
+        }
+    };
+}

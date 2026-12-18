@@ -150,6 +150,7 @@ cbuffer NeeGuides : register(b1)
     uint4 guideBands[256];
     float4 proposalNodes[16];
     uint4 proposalMasks[2];
+    float4 sunTransforms[20];
 };
 
 cbuffer Constants : register(b0)
@@ -3699,13 +3700,13 @@ RWTexture2D<float4> probeAtlas : register(u16);
 RWTexture2D<float4> nextProbeAtlas : register(u34);
 
 // Six directional radiance/depth lobes, two packed second-moment texels and a tag.
-float ProbeSpacing(uint level) { return float(1u << (2u*level)); }
+float ProbeSpacing(uint level) { return level == 3u ? 0.5 : float(1u << (2u*level)); }
 uint ProbeLevel(float3 p)
 {
     if (!(giMode & 64u)) return 1u;
     float3 a = abs(p-EyePosition());
     float extent = max(max(a.x,a.y),2.5*a.z);
-    return extent < 5.0 ? 0u : (extent < 20.0 ? 1u : 2u);
+    return extent < 2.5 ? 3u : (extent < 5.0 ? 0u : (extent < 20.0 ? 1u : 2u));
 }
 int3 ProbeBase(uint level) { return int3(floor(EyePosition()/ProbeSpacing(level))) - int3(8,8,4); }
 uint2 ProbeAddress(int3 cell, uint level)
@@ -3741,7 +3742,7 @@ float3 CachedBounce(float3 pos, float3 n)
     if (!probeHistory || (qualityFlags & 1u)) return 0.0;
     uint level = ProbeLevel(pos);
     float spacing = ProbeSpacing(level);
-    int3 cell = int3(round((pos + n * 0.35) / spacing));
+    int3 cell = int3(round((pos + n * min(0.35,0.35*spacing)) / spacing));
     uint2 base = ProbeAddress(cell,level);
     if (any(probeAtlas[base] != ProbeTag(cell,level))) return 0.0;
     float3 delta = float3(cell) * spacing - pos;
@@ -3861,6 +3862,18 @@ float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist, float minT)
 // Physically-based soft RT sun visibility with contact-hardening penumbra.
 // Uses a 2-tap opposite early-out so ~88% of pixels (fully lit/occluded) trace 2 rays
 // and only penumbra edges trace all 4 rotated Vogel-disk samples.
+// Clear disc half-angle. The wider overcast lobe approximates diffuse cloud light.
+float SunTangent() { return lerp(0.00465,0.036,saturate(gridOrigin.z)); }
+
+// The host supplies falloff range separately. Do not treat it as emitter size.
+float LampRadius(LocalLight light)
+{
+    if (light.flags & LightFlagWindow)
+        return clamp(sqrt(abs(light.halfSpacing*light.pad.x)),0.12,1.5);
+    if (light.flags & LightFlagVehicle) return 0.085;
+    return ((light.flags & LightFlagSpot) || light.outerCos > 0.0) ? 0.14 : 0.22;
+}
+
 float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool primary, bool probePass, float minT = 0.04)
 {
     if (!primary || probePass)
@@ -3868,8 +3881,7 @@ float SunShadowVisibility(float3 origin, float3 sunDir, float maxDist, bool prim
     float3 up = abs(sunDir.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0);
     float3 t = normalize(cross(up, sunDir));
     float3 b = cross(sunDir, t);
-    // Angular radius: ~0.55 deg on clear sky up to ~2.1 deg under cloud cover.
-    float radius = lerp(0.0095, 0.036, saturate(gridOrigin.z));
+    float radius = SunTangent();
     // Per-pixel Interleaved Gradient Noise (eliminates world-space grid squares in sun penumbras).
     float4 cl = mul(worldToClip, float4(origin - EyePosition(), 0.0));
     float2 sp = (cl.xy / max(abs(cl.w), 1e-4) * float2(0.5, -0.5) + 0.5) * float2(renderSize);
@@ -4013,7 +4025,15 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         if (nl > 0.0 || (fine && (hit.family & 1u) && nl > -0.35))
         {
 #ifdef DXR_RASTER
-            float mappedSun = HybridSun(sunOrigin,RayFace(hit),min(maxRayDistance,120.0));
+            // Keep camera and specular visibility ray traced in interactive PT.
+            float mappedSun = -1.0;
+            [branch] if (!probePass && (parity == 21u || (!primary && diffuseBounce)))
+                mappedSun = HybridSun(sunOrigin,RayFace(hit),min(maxRayDistance,120.0));
+            if (nrdSigmaSun && mappedSun > 0.001 && mappedSun < 0.999)
+            {
+                SamplingEvent(15u);
+                mappedSun = -1.0;
+            }
             if (primary)
             {
                 if (mappedSun >= 0.0) ProfileEvent(36u);
@@ -4021,7 +4041,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             }
             [branch] if (mappedSun >= 0.0)
             {
-                // PCF is already filtered. Keep it in direct colour so SIGMA
+                // PCSS is already filtered. Keep it in direct colour so SIGMA
                 // cannot apply a second shadow to this receiver.
                 nrdSigmaSun = false;
                 gDeferredSunHitDist = 65504.0;
@@ -4044,7 +4064,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #ifdef DXR_RASTER
                 ProfileEvent(66u);
 #endif
-                float radius = lerp(0.0095, 0.036, saturate(gridOrigin.z));
+                float radius = SunTangent();
                 float3 up = abs(sunDirection.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0);
                 float3 tAxis = normalize(cross(up, sunDirection));
                 float3 bAxis = cross(sunDirection, tAxis);
@@ -4373,8 +4393,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const LocalLight light = lights[best[rank]];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
-        const float areaRadius = (light.flags & LightFlagWindow) ? 0.55 :
-            (light.outerCos > 0.0 ? 0.14 : 0.22);
+        const float areaRadius = LampRadius(light);
         float3 rad = light.color * bestAtten[rank];
         const bool nrdActive = (giMode & 8388608u) != 0u;
         const bool shadowTest = primary ? (hit.t < 55.0) : (rank == 0u && hit.t < 50.0);
@@ -7587,6 +7606,8 @@ RWTexture2D<uint> oldReservoirs : register(u19);
 
 // Compact the existing update set before tracing. With 75% history reuse,
 // six serial traces per surviving lane would leave most lanes idle.
+cbuffer ProbeDispatch : register(b3) { uint probeFirstLevel; };
+groupshared float probeDepths[64*6];
 groupshared uint probeCount;
 groupshared uint probeJobs[64];
 groupshared float probeMoments[384];
@@ -7596,7 +7617,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     if (lane == 0u) probeCount = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const uint level = (giMode & 64u) ? id.z >> 3u : 1u;
+    const uint level = (giMode & 64u) ? probeFirstLevel+(id.z >> 3u) : 1u;
     id.z &= 7u;
     const float spacing = ProbeSpacing(level);
     const int3 tag = ProbeBase(level) + int3(id);
@@ -7606,11 +7627,13 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // An 11-bit stamp is exact in FP16. A collision only delays refresh.
     float epoch = float(Hash(ScreenSlot(float3(tag)*spacing,0u)) & 2047u);
     float previousEpoch = epoch;
+    float nearest = 0.0;
     if (probeHistory)
     {
         float4 oldTag = probeAtlas[address];
         valid = all(oldTag == tagValue);
         previousEpoch = probeAtlas[address+uint2(7,0)].w;
+        nearest = probeAtlas[address+uint2(8,0)].w;
     }
     bool changed = previousEpoch != epoch;
     uint state = Hash(1u + address.x + address.y * 144u + frame * 0x9e3779b9u);
@@ -7618,10 +7641,12 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // The central 8x8x4 cells are exactly one eighth of the grid.
     bool nearEye = all(id.xy >= 4u) && all(id.xy < 12u) && id.z >= 2u && id.z < 6u;
     float skipRate = (flags & FlagAdaptive) ? (nearEye ? 0.40 : 0.80) : 0.75;
-    // Keep the independent camera's steady-state budget of 512 updates.
-    // Allocate 256 to the near cascade and 128 each to the other two.
+    // At most 512 scheduled cells per frame on average (256/64/64/128).
+    // Empty half-metre cells retain their history four times longer.
     uint phase = id.x*3u + id.y*5u + id.z*7u + frame;
-    bool scheduled = (phase & (level == 0u ? 7u : 15u)) == 0u;
+    bool sparse = level == 3u && valid && nearest > 1.25 && !changed;
+    uint period = level == 0u ? 8u : (level == 3u ? (sparse ? 64u : 16u) : 32u);
+    bool scheduled = (phase & (period-1u)) == 0u;
     bool update = !valid || ((giMode & 64u) ? scheduled : Random(state) >= skipRate * budgetPressure);
     // Transfer slots from unchanged probes to changed neighbours. Keep
     // newly exposed cells and the exact per-wave ray budget even in traffic.
@@ -7696,13 +7721,17 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         }
         nextProbeAtlas[at] = value;
         probeMoments[(item&63u)*6u+k] = moment;
+        probeDepths[(item&63u)*6u+k] = d;
     }
     GroupMemoryBarrierWithGroupSync();
     if (update)
     {
         uint j = lane*6u;
         nextProbeAtlas[address+uint2(7,0)] = float4(probeMoments[j],probeMoments[j+1],probeMoments[j+2],epoch);
-        nextProbeAtlas[address+uint2(8,0)] = float4(probeMoments[j+3],probeMoments[j+4],probeMoments[j+5],0.0);
+        float closest = probeDepths[j];
+        [unroll] for (uint axis=1u;axis<6u;++axis) closest = min(closest,probeDepths[j+axis]);
+        if (valid && !changed) closest = min(closest,nearest+0.25);
+        nextProbeAtlas[address+uint2(8,0)] = float4(probeMoments[j+3],probeMoments[j+4],probeMoments[j+5],closest);
     }
 }
 
@@ -7720,6 +7749,7 @@ float3 ProbeLight(float3 position, float3 normal, bool tetra)
     if (fade <= 0.0) return 0.0;
     float3 sum = 0.0;
     float weights = 0.0;
+    bool checkedSegment = false;
     // The ordered fractions select one of six tetrahedra in this cell.
     // The four weights sum to one and agree on every shared boundary.
     // Probe tags and depth moments are checked for every selected corner.
@@ -7747,8 +7777,23 @@ float3 ProbeLight(float3 position, float3 normal, bool tetra)
         const float facing = probeWeight * saturate(0.35 + dot(dir,normal));
         [branch] if (facing == 0.0) continue;
         if (any(probeAtlas[base] != ProbeTag(cell,level))) continue;
-        const float w = facing * ProbeVisibility(base,face,dist,spacing);
+        float visibility = ProbeVisibility(base,face,dist,spacing);
+        const float w = facing * visibility;
         [branch] if (w == 0.0) continue;
+        // Test at most one ambiguous, significant corner at a nearby wall.
+        [branch] if (level==3u && !checkedSegment && facing>0.20 && visibility>0.02 &&
+            dist>0.12 && (visibility<0.98 || probeAtlas[base+uint2(8,0)].w<dist))
+        {
+            checkedSegment = true;
+            bool building;
+            uint key;
+            SamplingEvent(18u);
+            if (QueryBlocker(position,dir,dist-0.03,building,key,0.035))
+            {
+                SamplingEvent(19u);
+                continue;
+            }
+        }
         const float3 n2 = normal * normal;
         sum += w * (n2.x * probeAtlas[base + uint2(normal.x < 0 ? 2 : 1,0)].rgb +
                     n2.y * probeAtlas[base + uint2(normal.y < 0 ? 4 : 3,0)].rgb +
@@ -8032,7 +8077,7 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
         {
             float3 dir = delta / dist;
             if (flags & FlagLightingHistory)
-                dir = normalize(delta + 0.14 * LightDisk(dir,seed));
+                dir = normalize(delta + LampRadius(lamp) * LightDisk(dir,seed));
             if (TraceShadowAny(origin,dir,dist-0.15))
                 result.shadow += power * ((lamp.flags & LightFlagDxrContact) ? 1.0 : 0.72);
         }
@@ -8168,8 +8213,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
         if (!(qualityFlags & 8u) && (flags & FlagLightingHistory) && d > 0.6 && budgetPressure < 0.85)
         {
             uint diskSeed = Hash(state ^ 0x31a789d5u);
-            float radius = (lamp.flags & LightFlagVehicle) ? 0.085 :
-                clamp(0.009 / max(lamp.inverseRadius,0.001),0.05,0.22);
+            float radius = LampRadius(lamp);
             target += LightDisk(delta/d,diskSeed) * radius;
         }
         blocked = CachedShadow(firstHint, origin, target, powerPair.x);
@@ -8866,7 +8910,7 @@ bool WriteLightingSample(uint3 id)
         const float direct = RadiancePeak(sunColor) * sunIntensity * saturate(dot(n, sunDirection));
         float3 direction = sunDirection;
         if (flags & FlagLightingHistory)
-            direction = normalize(direction + LightDisk(direction, shadowState) * (0.00465 + 0.005 * gridOrigin.z));
+            direction = normalize(direction + LightDisk(direction, shadowState) * SunTangent());
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
         if (!blocked && dot(n, direction) > 0.0)
             blocked = SunShadowSegment(id.xy, origin, direction, min(120.0, maxRayDistance), building);
@@ -9365,7 +9409,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     bool blocked = false;
     if ((waterFlags & (WaterShadow | WaterCaustics)) && sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0)
     {
-        const float3 dir = normalize(sunDirection + LightDisk(sunDirection,state) * (0.00465 + 0.005 * gridOrigin.z));
+        const float3 dir = normalize(sunDirection + LightDisk(sunDirection,state) * SunTangent());
         CountEvent(13);
         blocked = TraceShadowAny(above,dir,min(maxRayDistance,120.0));
         if (blocked && (waterFlags & WaterShadow))

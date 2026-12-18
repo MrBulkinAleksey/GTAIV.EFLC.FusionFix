@@ -15,7 +15,10 @@ cbuffer Camera : register(b0)
     float storefrontRange, nightEmission, glassRoughness;
 };
 cbuffer Draw : register(b1) { uint instance, properties; };
-cbuffer CullPhase : register(b2) { uint phase; float3 shadowLamp; float shadowInvRadius; };
+cbuffer CullPhase : register(b2) { uint phase; float3 shadowLamp; float shadowInvRadius;
+    float3 shadowPadding;
+    float4 shadowRight,shadowUp,shadowAxis;
+};
 ByteAddressBuffer metadata : register(t0);
 ByteAddressBuffer vertices : register(t1);
 ByteAddressBuffer indices : register(t2);
@@ -292,7 +295,8 @@ float4 FarHorizonPS(FarOut i) : SV_Target
 
 float4 CasterClip(float3 world)
 {
-    return ShadowProject(phase,world,eye.xyz,skyLighting[0].xyz,float4(shadowLamp,shadowInvRadius));
+    if (phase>=512u) return SunProject((phase-512u)%5u,world,shadowRight,shadowUp,shadowAxis);
+    return LampProject(phase,world,float4(shadowLamp,shadowInvRadius));
 }
 
 // Camera Hi-Z cannot reject an off-screen caster. Use light-space bounds,
@@ -302,11 +306,20 @@ void CullCasters(uint tid : SV_DispatchThreadID)
 {
     if (tid >= instance) return;
     Packet p = packets[tid];
-    // Sun cascades see both sets. Lamp layers have disjoint caster lists.
-    if (phase>=2u && ((phase>=MovingFaceStart) != ((p.properties&2u)!=0u))) return;
+    bool solar = phase>=512u;
+    bool moving = solar ? phase>=517u : phase>=MovingFaceStart;
+    if (moving != ((p.properties&2u)!=0u)) return;
     if (!(p.properties & 1u))
     {
         float3x4 transform = Transform(p.id);
+        // Respect streamed LOD selection. Ignore subtexel static bounds only
+        // in distant cascades, never posed characters or moving vehicles.
+        [branch] if (solar && !moving && phase>=514u)
+        {
+            float texel = 2.0*SunExtent(phase-512u)/float(SunAddress(phase-512u).z);
+            float3 diameter = mul(abs((float3x3)transform),abs(p.high-p.low));
+            if (dot(diameter,diameter)<0.36*texel*texel) return;
+        }
         // Reject distant casters before projecting eight corners for each
         // cube face. The absolute linear transform also covers shear and
         // nonuniform scale. Keep the full face test for the surviving box.

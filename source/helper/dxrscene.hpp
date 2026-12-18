@@ -549,6 +549,34 @@ namespace DxrScene
             }
         }
 
+        // The 24 m lighting grid cannot cover the far sun cascades. Include
+        // off-screen blockers out to the sun ray limit and a snapped-cell
+        // margin. Hash only when the static packet or the anchor changes.
+        void SunKeys(const float* eye,uint32_t (&keys)[5]) const
+        {
+            float anchor[3]{};
+            for (int k=0;k<3;++k) anchor[k]=std::floor(eye[k]/32.f)*32.f+16.f;
+            if (!sunKeysValid || sunRevision!=fullRevision || std::memcmp(anchor,sunAnchor,sizeof(anchor)))
+            {
+                std::memcpy(sunAnchor,anchor,sizeof(anchor));
+                sunRevision=fullRevision;
+                sunKeysValid=true;
+                std::fill_n(sunKeys,5,0u);
+                for (const auto& box:footprints)
+                {
+                    float d2=0;
+                    for (int k=0;k<3;++k)
+                    {
+                        const float gap=(std::max)({0.f,box.lo[k]-anchor[k],anchor[k]-box.hi[k]});
+                        d2+=gap*gap;
+                    }
+                    constexpr float bounds[]={168,200,270,440,820};
+                    for (unsigned i=0;i<5;++i) if (d2<=bounds[i]*bounds[i]) sunKeys[i]+=box.key;
+                }
+            }
+            std::copy_n(sunKeys,5,keys);
+        }
+
         void StaticKeys(const float* origin, uint32_t (&keys)[256]) const
         {
             if (!gridCached || std::memcmp(gridXY,origin,sizeof(gridXY)))
@@ -736,6 +764,10 @@ namespace DxrScene
         struct Footprint { float lo[3], hi[3]; uint32_t key; };
         mutable DxrReflections::ReceiverVolume fixedReceivers{};
         std::vector<Footprint> footprints;
+        mutable float sunAnchor[3]{};
+        mutable uint32_t sunKeys[5]{};
+        mutable uint64_t sunRevision=0;
+        mutable bool sunKeysValid=false;
         bool canonicalDetail = false;
         struct GroupUpdates { uint32_t instances{},moving{},triangles{},pages{}; };
         std::array<GroupUpdates,5> changedGroups{};
@@ -2946,6 +2978,7 @@ namespace DxrScene
             for (auto& p : spare) p = {};
             singlePacket = false;
             packetIndex = nextPacket = 0;
+            sunKeysValid=false;
             packetDone = revision = currentRevision = fullRevision = 0;
             blockRevision.fill(0);
             tailRevision.fill(0);

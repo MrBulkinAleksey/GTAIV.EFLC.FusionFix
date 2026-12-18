@@ -2974,7 +2974,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                     aux = isfinite(aux) ? clamp(aux,0.0,65504.0) : 0.0;
                 }
                 filterScratch[p] = float4(all(isfinite(gDeferredSunLight)) ? clamp(gDeferredSunLight,0.0,65504.0) : 0.0,aux);
-                float tanSun = lerp(0.0095, 0.036, saturate(gridOrigin.z));
+                float tanSun = SunTangent();
                 float pen = gDeferredSunHitDist >= 65504.0 ? 65504.0 : min(gDeferredSunHitDist * tanSun * 0.5, 32768.0);
                 nrdInPenumbra[p] = pen;
                 // Keep the full direct result available to secondary rays

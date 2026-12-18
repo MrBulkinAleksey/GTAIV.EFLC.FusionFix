@@ -2,7 +2,8 @@
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
 static constexpr UINT RasterSurfaceStride = 10u * sizeof(uint32_t);
 static constexpr UINT LampReadback = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
-static constexpr UINT RasterCountsOffset = LampReadback + LampTicks*sizeof(uint64_t);
+static constexpr UINT ProbeReadback = LampReadback + LampTicks*sizeof(uint64_t);
+static constexpr UINT RasterCountsOffset = ProbeReadback + ProbeTicks*sizeof(uint64_t);
 static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
 static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
@@ -46,6 +47,7 @@ struct RasterState
         ComPtr<ID3D12DescriptorHeap> rtv, dsv;
         ComPtr<ID3D12PipelineState> cull, draw;
         LampShadowCache lamps;
+        SunCache sun;
         std::vector<DxrScene::LampCaster> casters;
         bool failed = false;
     } shadows;
@@ -89,6 +91,8 @@ struct RasterState
         bool census, profile;
         UINT lights, placed, billboards;
         UINT lampNear, lampMedium, lampFar, overlays, staticFaces, movingFaces, fallbackFaces;
+        UINT sunMask, sunPixels[SunCache::Count];
+        double probeTicksPerMs;
     } samples[FrameSlots]{};
     struct SourceFrame
     {
@@ -147,7 +151,7 @@ void CreateRasterRoot()
     params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[8].DescriptorTable = {1,&input};
     params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[9].Constants = {2,0,5};
+    params[9].Constants = {2,0,20};
     rs.NumParameters = 10;
     rs.pParameters = params;
     ComPtr<ID3DBlob> blob;
@@ -301,6 +305,23 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.census = sample.census;
     lastTimings.events = {};
     lastTimings.samplingEvents = {};
+    lastTimings.detailMs = {};
+    if (sample.census)
+    {
+        for (UINT j=0;j<2*SunCache::Count;++j) if (sample.sunMask&(1u<<j))
+        {
+            uint64_t span[2]{};
+            std::memcpy(span,counters+LampReadback/4+4*(j+2),sizeof(span));
+            if (span[1]>span[0]) lastTimings.detailMs[j]=double(span[1]-span[0])*1000./timestampFreq;
+        }
+        if (sample.probeTicksPerMs>0.)
+        {
+            uint64_t span[ProbeTicks]{};
+            std::memcpy(span,counters+ProbeReadback/4,sizeof(span));
+            for (UINT j=0;j+1<ProbeTicks;++j) if (span[j+1]>span[j])
+                lastTimings.detailMs[2*SunCache::Count+j]=double(span[j+1]-span[j])/sample.probeTicksPerMs;
+        }
+    }
     for (UINT i=0; i<RasterTicks-1; ++i)
     {
         lastTimings.ms[i] = double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
@@ -456,6 +477,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 " lamp_64="+std::to_string(sample.lampFar)+" lamp_overlays="+std::to_string(sample.overlays)+
                 " lamp_static_faces="+std::to_string(sample.staticFaces)+" lamp_moving_faces="+std::to_string(sample.movingFaces)+
                 " lamp_fallback_faces="+std::to_string(sample.fallbackFaces);
+            line += " sun_mask="+std::to_string(sample.sunMask);
+            for (UINT j=0;j<SunCache::Count;++j)
+                line+=" sun_c"+std::to_string(j)+"_pixels="+std::to_string(sample.sunPixels[j]);
+            for (size_t j=0;j<RasterTimings::DetailCount;++j)
+                line+=" "+std::string(RasterTimings::DetailNames[j])+"="+std::to_string(lastTimings.detailMs[j]);
             line += " sampling="+std::to_string(sample.hybrid>>11u);
             for (size_t i=0;i<RasterTimings::SamplingCount;++i)
                 line+=" "+std::string(RasterTimings::SamplingNames[i])+"="+std::to_string(lastTimings.samplingEvents[i]);

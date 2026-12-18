@@ -175,9 +175,23 @@ Allow geometry detail to finish streaming before checking the poster. A shallow 
 
 ### Independent Hybrid lighting
 
-View 21 with independent camera inputs and hardware visibility uses two 1536² sun cascades with half extents of 24 and 96 metres. The direct queue draws them from the current scene packets before camera visibility. Four depth comparisons filter each sample. A short ray checks contact within 65 cm on lit primary receivers closer than 14 metres. Cutouts, cube seams, missing streams and points outside coverage use the existing DXR query. A failed atlas allocation or pipeline also keeps traced shadows. View 22 keeps traced sun shadows.
+Independent Hybrid (21) uses the solar atlas for direct visibility. Interactive PT (22) can use it for secondary diffuse lighting while retaining traced camera and specular sun visibility. Reference frames bypass both sun and lamp maps. Each cascade has one stabilized projection and two separate tiles. The last 8% of each inner range blends into the next cascade.
 
-Independent Hybrid and interactive PT with hardware visibility share the stationary lamp atlas. Reference PT bypasses it. Moving lights, paired beams, window panes and emergency lights keep traced visibility. Eligible point fills use the same path as lamps. The helper allocates two 3072 × 4608 surfaces (R32_FLOAT and D32_FLOAT, 108 MiB combined before driver overhead), including the sun region. Each lamp cube has six faces.
+| Distance | Static | Moving | Moving refresh interval |
+| --- | ---: | ---: | ---: |
+| 0–12 m | 2048² | 1536² | 1 frame |
+| 12–40 m | 2048² | 1024² | 1 frame |
+| 40–100 m | 1536² | 768² | 2 frames |
+| 100–250 m | 1024² | 512² | 4 frames |
+| 250–600 m | 512² | 256² | 8 frames |
+
+Static projections scroll in 32-texel increments. Scissored draws fill exposed strips. A changed caster set, sun rotation beyond the per-level threshold, camera cut or discontinuity forces a rebuild. The last three levels drop static bounds under 0.6 texels in diameter and use the game's streamed LODs. Coverage still depends on available geometry and the 120 m blocker search limit.
+
+The PCSS filter estimates blocker distance with up to eight depth samples and uses up to eight extra disk samples for a penumbra up to ten texels in radius. The clear sun half-angle is about 0.266 degrees. Cloud broadening and ordinary lamp radii are approximations. The helper uses radii of 14 cm for spots, 22 cm for points and 8.5 cm for vehicle emitters. Partial primary sun visibility with SIGMA enabled gets a solar disk ray. A short ray checks contact within 65 cm on lit Hybrid primary receivers closer than 14 metres. Cutouts, cube seams, missing streams and points outside coverage use the existing DXR query. A failed atlas allocation or pipeline also keeps traced shadows.
+
+Census frames report per-layer GPU time in `sun_cN_static_ms` and `sun_cN_moving_ms` for N from 0 to 4, plus lookup counts, `sun_edge_sigma`, `sun_pcss` and `lamp_pcss`. The latter two count filter invocations across layers. The frame log also contains a ten-bit refresh mask and static pixel counts. Probe timings split the update dispatch on census frames only. Detailed timings overlap the existing stage totals.
+
+Independent Hybrid and interactive PT with hardware visibility share the stationary lamp atlas. Reference PT bypasses it. Moving lights, paired beams, window panes and emergency lights keep traced visibility. Eligible point fills use the same path as lamps. The helper allocates two 4096 × 7168 surfaces (R32_FLOAT and D32_FLOAT, 224 MiB combined before driver overhead), including the sun region. Each lamp cube has six faces.
 
 | Camera distance on entry | Slots | Pixels per face | Outward transition |
 | --- | ---: | ---: | --- |
@@ -260,7 +274,7 @@ Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**
 | 256 | Stationary history | Restore the strict jitter test even below 0.1 pixel of physical motion |
 | 512 | Tile and multi-segment queues | Keep each secondary path on its original lane within the 16×8 group |
 | 1024 | Endpoint cache | Rebuild terminal diffuse hits and disable filtered film hit reuse |
-| 1048576 | Independent shadow maps | Trace local shadows in Hybrid and PT and sun shadows in Hybrid |
+| 1048576 | Independent shadow maps | Trace local and solar shadows in both independent cameras |
 | 2097152 | Clearcoat queue in both independent cameras and Hybrid hit reuse | Dispatch full-screen clearcoat and shade every hit |
 | 4194304 | Hybrid material lighting | Restore the previous ambient split and stochastic glossy selection on rough materials |
 
@@ -297,7 +311,7 @@ The [CE room and building adapter](ce_interior_portals.md#building-swaps-and-the
 
 Independent Hybrid blends 35% analytic ambient with 65% sampled diffuse continuation outdoors. As the interior blend rises, the analytic share grows to 65% and the sampled share falls to 35% for the camera bounce. It uses directional probe irradiance at matte endpoints and a broad environment reflection on rough uncoated static dielectrics. Wet roads, metals and coated materials retain traced reflections. Legacy Hybrid blends 65% analytic ambient with 35% sampled continuation. Directional lighting and shadow tests retain full weight. Path tracing supplements sampled indirect light with a bounded diffuse contribution from probes and the ambient hemisphere. On static rough opaque surfaces one pixel per 2×2 block always updates. The others can hold the prior signal when motion, depth and jitter keep the same sample valid. Compare `DX12 secondary pixels` held and traced counts with bit 8 on and off.
 
-The independent camera uses three 16×16×8 probe grids at 1, 4 and 16 m. A fixed schedule refreshes 256, 128 and 128 probes per frame respectively, plus newly exposed or invalidated cells. Each directional lobe stores depth and squared depth for visibility. Static geometry changes invalidate nearby cells and dynamic casters affect the local lighting hash. Look for `DX12 GI changed cells` during streaming and camera cuts.
+The independent camera uses four 16×16×8 probe grids at 0.5, 1, 4 and 16 m. The scheduled update budget averages up to 128, 256, 64 and 64 cells per frame respectively, plus newly exposed or invalidated cells. The finest grid slows updates fourfold in unchanged open space. At nearby walls a short ray checks at most one ambiguous contributing corner per interpolation. Compare `probe_visibility`, `probe_blocked` and the four per-grid GPU timings on both sides of a wall. Each directional lobe stores depth and squared depth for visibility. Static geometry changes invalidate nearby cells and dynamic casters affect the local lighting hash. Look for `DX12 GI changed cells` during streaming and camera cuts.
 
 The GI representative visits the four pixels in checkerboard order. Temporal accumulation and RELAX/SIGMA or spatial filtering finish before the camera composites panes, fog, particles and underwater absorption. Rough surfaces use receiver motion. Smooth surfaces can also use the projected motion of a reflected object. RELAX shares one vector between signals, so the object correction is weighted by specular dominance.
 
