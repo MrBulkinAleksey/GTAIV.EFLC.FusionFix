@@ -53,7 +53,7 @@ A checked item means the code is present. Record CI and visual or performance re
 ### 8. Geometry, traversal and scheduling
 
 - [ ] 8a. Profile BLAS reuse, TLAS rebuild versus refit, alpha tests, opaque fast paths, residency and VRAM. Keep mid-stream compaction disabled during normal use given the recorded RDNA3 hangs. Investigate isolated offline/static compaction separately. DXR controls the internal BVH layout.
-- [ ] 8b. Extend per-ray LOD and masks. Preserve primary silhouettes, mirror geometry and nearby shadows. Test simpler geometry for rough hits and later diffuse segments without introducing light leaks.
+- [x] 8b. Extend per-ray LOD and masks. Preserve primary silhouettes, mirror geometry and nearby shadows. Test simpler geometry for rough hits and later diffuse segments without introducing light leaks.
 - [ ] 8c. Measure Wavefront split versus inline traversal, launch padding, VGPR usage, occupancy and spills. Compare sorting by direction, material and lobe. Specialize common matte materials and retain a general fallback. Check multi-batch and high-resolution queues.
 
 ### 9. Path guiding
@@ -98,6 +98,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **4a vector noise** uses a deterministic 32×32×64 RG8 table optimized for both spatial and temporal neighbours, including strides 2, 4 and 8. The offline generator is `tools/make_camera_noise.mjs`. Build from the checked-in table. A single 2 KiB slice occupies the remaining space in the camera constant buffer. Compare 95 (R2), 536871007 (Sobol), 1073741919 (blue noise) and 1610612831 (blue noise on the first segment and solar disk with Sobol on later segments). Inspect tile boundaries, transitions across the 64-frame wrap, motion and filtered energy.
 
+**8b** changes the inline and split first glossy ray masks in `dxrgbuffer.hlsli` when camera-only detail is present. Select the original mesh at a cone spread of at least 0.015 beyond the pixel cone. Displaced pages stay shared by both masks. Later diffuse rays already use the parent when available. Keep primary, sharp film, shadow and reference passes unchanged. Compare 95 against 2147483743 with detail enabled in both split and inline dispatches. If both detail counters are zero the recording did not exercise the change.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -115,5 +117,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 1b scale | Static review and parent eligibility tests added | Pending | Compare 2 m and 4 m use, parent hits and leaks on long walls |
 | 4a Sobol | Static review and stratification tests added | Pending | Compare convergence and temporal noise against R2 at equal ray counts |
 | 4a vector noise | Static review and addressing tests added | Pending | Compare spectra, flicker, tile repetition and GPU time at equal resolution |
+| 8b | Static review and unsigned mask and cone tests added | Pending | Compare silhouettes, reflections, leaks and traversal time with detail pages active |
 
-For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 31 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

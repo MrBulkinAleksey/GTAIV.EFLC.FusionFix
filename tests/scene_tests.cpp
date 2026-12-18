@@ -820,6 +820,18 @@ TEST(scene_camera_blue_noise_slice_and_dimension_addressing)
     }
 }
 
+TEST(scene_glossy_parent_preserves_camera_cone_and_mirrors)
+{
+    using DxrReflections::WideGlossyCone;
+    for (float pixel : {0.00025f,0.001f,0.02f})
+    {
+        CHECK(!WideGlossyCone(pixel,pixel));
+        CHECK(!WideGlossyCone(pixel+0.014f,pixel));
+        CHECK(WideGlossyCone(pixel+0.015f,pixel));
+        CHECK(WideGlossyCone(pixel+0.06f,pixel));
+    }
+}
+
 TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
 {
     using namespace DxrReflections;
@@ -1137,8 +1149,10 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"2147483648",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"2147483680",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
+    CHECK(RS::Archive::ParseMask(L"2147483743",RS::CameraSampling::Allowed,parsed));
+    CHECK(parsed==(RS::CameraSampling::Interactive|RS::CameraSampling::RoughParent));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);
     CHECK(!RS::Archive::ParseMask(L"128",RS::RasterDisable::UserMask,parsed));

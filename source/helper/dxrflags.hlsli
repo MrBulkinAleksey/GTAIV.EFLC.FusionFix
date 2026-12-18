@@ -82,6 +82,7 @@ DXR_FLAG PairedIrradiance = 134217728u;
 DXR_FLAG CoarseIrradiance = 268435456u;
 DXR_FLAG SobolCamera = 536870912u;
 DXR_FLAG BlueCamera = 1073741824u;
+DXR_FLAG RoughParent = 2147483648u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -107,6 +108,17 @@ DXR_FLAG CameraMedium = 9u;
 DXR_FLAG CameraFill = 10u;
 DXR_FLAG CameraMaterial = 11u;
 DXR_FLAG CameraValidity = 12u;
+
+// The sampled glossy cone adds 0.06 * roughness squared to the
+// camera cone. Restrict parent meshes to roughness of at least 0.5.
+#ifdef __cplusplus
+inline constexpr bool WideGlossyCone(float spread, float pixelCone)
+#else
+bool WideGlossyCone(float spread, float pixelCone)
+#endif
+{
+    return spread >= pixelCone+0.015f;
+}
 
 // A diffuse event broadens the incoming footprint. Keep near-delta
 // reflectors and uninterrupted glossy chains at authored roughness.
@@ -196,7 +208,9 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(SobolPath,106,sobol_path) \
     X(SobolSun,107,sobol_sun) \
     X(BluePath,108,blue_path) \
-    X(BlueSun,109,blue_sun)
+    X(BlueSun,109,blue_sun) \
+    X(RoughParentRay,110,rough_parent_ray) \
+    X(DetailedGlossyRay,111,detailed_glossy_ray)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

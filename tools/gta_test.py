@@ -266,7 +266,11 @@ def compare(directory):
     mask = int(setting("RayTracingRasterDisable"))
     if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792 | (2047 << 20)):
         raise RuntimeError("Expected view 0 and a valid user raster disable mask")
-    sampling = int(setting("RayTracingCameraSampling") or "95") & ((1 << 31) - 1 - 32)
+    raw_sampling = (setting("RayTracingCameraSampling") or "95").strip()
+    sampling = int(raw_sampling, 16 if raw_sampling.lower().startswith("0x") else 10)
+    if not 0 <= sampling < (1 << 32):
+        raise RuntimeError("Expected an unsigned camera sampling mask")
+    sampling &= ~32
     experiments = int(setting("RayTracingRasterExperiments") or "114")
     if experiments & ~511:
         raise RuntimeError("Unknown raster experiment")

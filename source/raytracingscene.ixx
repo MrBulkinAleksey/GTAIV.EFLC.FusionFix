@@ -7,6 +7,7 @@ module;
 #include <bit>
 #include <bitset>
 #include <cctype>
+#include <charconv>
 #include <cfloat>
 #include <cmath>
 #include <condition_variable>
@@ -9026,8 +9027,20 @@ namespace
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
                     hybridBudgetMs = std::clamp(reader.ReadInteger("DEBUG","RayTracingHybridBudgetMs",20),0,100);
                     pathBudgetMs = std::clamp(reader.ReadInteger("DEBUG","RayTracingPathBudgetMs",24),0,100);
-                    cameraSampling = uint32_t(reader.ReadInteger("DEBUG","RayTracingCameraSampling",Protocol::CameraSampling::Interactive)) &
-                        Protocol::CameraSampling::Allowed;
+                    // The top comparison bit exceeds the signed INI reader's range.
+                    const std::string mask = reader.ReadString("DEBUG","RayTracingCameraSampling","");
+                    uint32_t sampling = Protocol::CameraSampling::Interactive;
+                    const auto begin = mask.find_first_not_of(" \t");
+                    if (begin != std::string::npos)
+                    {
+                        const char* first = mask.data()+begin;
+                        const char* last = mask.data()+mask.size();
+                        const bool hex = last-first>=2 && first[0]=='0' && (first[1]=='x' || first[1]=='X');
+                        const auto parsed = std::from_chars(first+(hex ? 2 : 0),last,sampling,hex ? 16 : 10);
+                        if (parsed.ec == std::errc::invalid_argument)
+                            sampling = uint32_t(reader.ReadInteger("DEBUG","RayTracingCameraSampling",Protocol::CameraSampling::Interactive));
+                    }
+                    cameraSampling = sampling & Protocol::CameraSampling::Allowed;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     legacyFog = reader.ReadInteger("DEBUG", "RayTracingLegacyFog", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,

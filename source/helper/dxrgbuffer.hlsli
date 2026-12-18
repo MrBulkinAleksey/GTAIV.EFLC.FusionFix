@@ -1845,6 +1845,21 @@ float4 SegmentAir(RayDesc ray, float reach, bool fastDiffuse, bool transmissionO
     return float4(ambientColor*ambientScale*((1.0-ext)*0.45),ext);
 }
 
+// Both traversals see the same unquantized first-segment spread. WorldMask
+// selects the coplanar parent behind camera-only normal detail. Displaced
+// pages replace their parent for both masks and cannot reveal the old mesh.
+uint BounceGeometryMask(bool firstGlossy, float spread)
+{
+    if (!firstGlossy || !(rasterCounts[GeometryHeader]&2u)) return WorldMask;
+    if (CameraExperiment(RoughParent) && WideGlossyCone(spread,PixelCone()))
+    {
+        SamplingEvent(RoughParentRay);
+        return WorldMask;
+    }
+    SamplingEvent(DetailedGlossyRay);
+    return CameraMask;
+}
+
 bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, float spread, inout float width, float confidence,
     bool reuse, uint2 p, float3 relative, float3 n, inout uint seed, inout float3 throughput,
     inout float3 sum, out HitInfo h, out float reach, uint queuedJob = 0u)
@@ -1872,10 +1887,8 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     {
         SurfaceHit endpoint;
         float3x4 transform;
-        // Preserve the full parent scene for indirect light and deep paths.
-        bool detailed = glossy && k==0u && (rasterCounts[GeometryHeader]&2u);
-        found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,glossy && k == 0u,endpoint,transform,
-            detailed ? CameraMask : WorldMask);
+        uint geometryMask = BounceGeometryMask(glossy && k == 0u,spread);
+        found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,glossy && k == 0u,endpoint,transform,geometryMask);
 #endif
         if (found && ((p.x+17u*p.y+frame)&31u)==0u && rasterCounts[GeometryHeader])
             ReportGeometry(instanceMeta.Load(endpoint.instanceId*MetaStride),glossy ? 1u : 2u);
@@ -3042,11 +3055,10 @@ void IntersectFirst(uint3 tid : SV_DispatchThreadID)
         float waterT;
         bool water = IntersectWater(ray,waterT);
         if (water) ray.TMax = waterT;
-        bool detailed = glossy && (rasterCounts[GeometryHeader]&2u);
+        uint geometryMask = BounceGeometryMask(glossy,spread);
         SurfaceHit endpoint;
         float3x4 transform;
-        bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,glossy,endpoint,transform,
-            detailed ? CameraMask : WorldMask);
+        bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,glossy,endpoint,transform,geometryMask);
         packet = PackSurface(record,endpoint,found,water,ray.TMax);
 #if DXR_COMPACT_KIND == 0
         // Only glossy rays can bend through panes. Keep full precision
