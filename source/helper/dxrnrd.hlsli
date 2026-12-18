@@ -60,7 +60,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
             float w = pow(saturate(dot(n, nn)), 8.0) * exp(-zRatio * 12.0);
             if (w > 1e-4)
             {
-                if (missing && nSig.w > 0.0 && neighborLengths.x > 0.0)
+                if (missing && nSig.w > 0.0)
                 {
                     float3 nBase = max(float3(UnpackHalf2(ns.geometry.z), UnpackHalf2(ns.geometry.w).x), 0.04);
                     float3 nRad = demod ? (nSig.rgb / nBase) : nSig.rgb;
@@ -71,7 +71,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
                 if (fillSpec)
                 {
                     float4 nsSig = CurrentSpecSignal(uq);
-                    if (nsSig.w > 0.0 && neighborLengths.y > 0.0)
+                    if (nsSig.w > 0.0)
                     {
                         float alignment = saturate(dot(n,nn));
                         float sw = w*exp2(-(1.0-alignment)*lerp(512.0,16.0,saturate(guideRoughness*3.0)));

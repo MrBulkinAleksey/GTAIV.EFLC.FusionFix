@@ -1776,6 +1776,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
 #include "dxrbsdf.hlsli"
 
 #include "dxrpathqueue.hlsli"
+#include "dxrbouncesignal.hlsli"
 
 float3 WaterInterface(float3 pos, float3 incoming, float3 normal)
 {
@@ -2044,7 +2045,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         incomingSpread = spread;
         bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & RasterCompact),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
             seed,throughput,sum,h,reach,queuedJob);
-        if (!k) firstDistance = min(reach,65472.0);
+        if (!k) firstDistance = reach;
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
         // Mirror the moving endpoint across the receiver plane. The current
         // moment channels are scratch until AccumulateRaster replaces them.
@@ -2128,7 +2129,7 @@ float4 ReadPreviousSignal(uint2 p, RasterSurface s, bool samePixel, out float4 m
         [branch] if (!all(isfinite(old)) || old.w <= 0.0 || abs(old.w-expected) >= max(0.025,expected*0.003)) return 0.0;
         if (HistoryMatches(s,tap,moments))
         {
-            return float4(old.rgb,(giMode & RasterNrd) ? moments.x : 1.0);
+            return FreshSignal(old.rgb,(giMode & RasterNrd) ? moments.x : 1.0);
         }
     }
     return 0.0;
@@ -2537,7 +2538,7 @@ float4 PreviousSpecSignal(uint2 p, RasterSurface s, bool samePixel = false, floa
         float4 old = (frame & 1u) ? rasterSpecHistoryA[tap] : rasterSpecHistoryB[tap];
         [branch] if (!all(isfinite(old)) || old.w <= 0.0 || abs(old.w-expected) >= max(0.025,expected*0.003)) return 0.0;
         if (HistoryMatches(s,tap,moments))
-            return float4(old.rgb,(giMode & RasterNrd) ? moments.y : 1.0);
+            return FreshSignal(old.rgb,(giMode & RasterNrd) ? moments.y : 1.0);
     }
     return 0.0;
 }
@@ -2572,8 +2573,6 @@ float3 RasterSpecHistory(uint2 p, RasterSurface s, float3 light, float z, bool s
 groupshared uint bounceCounts;
 groupshared uint bouncePixels[128];
 #endif
-
-#include "dxrbouncesignal.hlsli"
 
 uint PrepareBounce(uint2 p, out HitInfo hit)
 {

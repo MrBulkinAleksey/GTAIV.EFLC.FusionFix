@@ -11,9 +11,11 @@
 #include "helper/dxrspritegroups.hpp"
 #include "helper/effectorder.hpp"
 #include "helper/dxrhybrid.hpp"
+#include "helper/dxrbouncesignal.hlsli"
 #include "helper/dxrlightbudget.hpp"
 #include "helper/dxrlighthistory.hpp"
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #ifdef _WIN32
@@ -859,6 +861,23 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);
     CHECK(!RS::Archive::ParseMask(L"128",RS::RasterDisable::UserMask,parsed));
+}
+
+TEST(scene_bounce_distance_preserves_black_samples_and_reprojected_zero)
+{
+    using namespace DxrReflections;
+    CHECK(!HasBounce(0.f));
+    CHECK(!HasBounce(-0.f));
+    CHECK(!HasBounce(std::numeric_limits<float>::quiet_NaN()));
+    for (float distance : {0.f, 1.f, 23.5f, 65472.f})
+    {
+        float encoded = EncodeBounce(distance);
+        CHECK(HasBounce(encoded) && HasBounce(-encoded));
+        CHECK(BounceDistance(encoded) == distance);
+        CHECK(BounceDistance(-encoded) == distance);
+        CHECK(EncodeBounce(BounceDistance(-encoded)) == encoded);
+    }
+    CHECK(EncodeBounce(65504.f) != EncodeBounce(0.f));
 }
 
 TEST(scene_hit_batches_cover_partial_rows_and_stay_under_the_scratch_budget)
