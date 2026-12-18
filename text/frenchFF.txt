@@ -397,6 +397,9 @@ Caustiques RT de l’eau
 [RTProbes]
 Sondes DDGI
 
+[RTGeometry]
+RT Geometry Detail
+
 [RTFog]
 Brouillard volumétrique
 

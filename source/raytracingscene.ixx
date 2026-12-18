@@ -7884,15 +7884,18 @@ namespace
         if (matched) ++matchedFrames;
         else ++unmatchedFrames;
         auto snapshot = matched ? renderedScene.snapshot : published.load();
-        // Only indirect draws and recordings need another copy of static
-        // vertices. Ray cameras can keep the live game's resident BLAS.
+        // Refinement also needs the original indexed stream when visibility
+        // falls back to TLAS rays.
         const auto view = currentFrame.Fx.Debug;
         shared.RecordFrames = view >= Protocol::RasterView ? recordFrames.load() : 0u;
-        const bool raster = Protocol::NeedsRasterGeometry(view,currentRasterOptions,shared.RecordFrames != 0);
+        static auto detailPref = FusionFixSettings.GetRef("PREF_RT_GEOMETRY");
+        const bool detail = Protocol::IndependentCamera(view,currentRasterOptions) && (!detailPref || detailPref->get()!=0);
+        const bool raster = detail || Protocol::NeedsRasterGeometry(view,currentRasterOptions,shared.RecordFrames != 0);
         // A recording needs a fresh resource stream, including unchanged textures.
         constexpr uint32_t captureEpoch = 0x40000000u;
         const uint32_t epoch = (snapshot ? snapshot->sceneEpoch : 0) |
-            (raster ? Protocol::RasterEpoch : 0u) | (shared.RecordFrames ? captureEpoch : 0u);
+            (raster ? Protocol::RasterEpoch : 0u) | (detail ? Protocol::DetailEpoch : 0u) |
+            (shared.RecordFrames ? captureEpoch : 0u);
         const bool sceneChanged = epoch != link.sceneEpoch;
         if (sceneChanged)
         {
@@ -8026,7 +8029,9 @@ namespace
         if (sameProperties && !sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
             !link.moreToSend && !costsChanged && !retryTexture)
         {
-            if (const auto bytes = RefreshTextures(shared,now))
+            // Give the helper a chance to publish completed page batches
+            // while the camera and all producer transforms are stationary.
+            if (const auto bytes = RefreshTextures(shared,now); bytes || (detail && !(shared.Frame.FrameIndex&3u)))
             {
                 shared.GeometryBytes = 0;
                 shared.TextureBytes = bytes;

@@ -397,6 +397,9 @@ RT-Wasserkaustiken
 [RTProbes]
 DDGI-Lichtsonden
 
+[RTGeometry]
+RT Geometry Detail
+
 [RTFog]
 Volumetrischer Nebel
 

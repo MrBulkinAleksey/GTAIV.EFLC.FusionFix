@@ -397,6 +397,9 @@ RT 水の集光模様
 [RTProbes]
 DDGI ライトプローブ
 
+[RTGeometry]
+RT Geometry Detail
+
 [RTFog]
 ボリュームフォグ
 

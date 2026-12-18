@@ -397,6 +397,9 @@ Caustiche RT dell’acqua
 [RTProbes]
 Sonde DDGI
 
+[RTGeometry]
+RT Geometry Detail
+
 [RTFog]
 Nebbia volumetrica
 

@@ -397,6 +397,9 @@ RT Water Caustics
 [RTProbes]
 DDGI probes
 
+[RTGeometry]
+RT Geometry Detail
+
 [RTFog]
 Volumetric Fog
 

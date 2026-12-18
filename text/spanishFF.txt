@@ -397,6 +397,9 @@ Cáusticas RT del agua
 [RTProbes]
 Sondas de luz DDGI
 
+[RTGeometry]
+RT Geometry Detail
+
 [RTFog]
 Niebla volumétrica
 
