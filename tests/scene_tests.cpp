@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "vehicle_plates.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/residency.hpp"
 #include "helper/effectstudy.hpp"
@@ -20,6 +21,22 @@ TEST(scene_reflector_optics_keep_flat_defaults_and_pack_clearance)
     CHECK(RS::PackReflectorOptics(1.5f,0.025f) == 0xd1190600u);
     CHECK(!RS::PackReflectorOptics(0.f,0.f));
     CHECK(!RS::PackReflectorOptics(1.f,0.256f));
+}
+
+TEST(plate_capture_checks_the_active_material_independently_of_geometry)
+{
+    const GtaIV::PlateBinding plate{10,20,30,40};
+    CHECK(plate.Matches(10,30,40,20,21));
+    CHECK(plate.Matches(10,30,40,21,20));
+    // A replacement atlas still uses the two backing maps.
+    CHECK(plate.Matches(10,40,30,51,52));
+    CHECK(!plate.Matches(10,30,40,0,0));
+    CHECK(!plate.Matches(10,30,40,51,51));
+    CHECK(!plate.Matches(10,1,2,51,52));
+    CHECK(plate.Matches(11,30,40,20,21));
+    CHECK(!plate.Matches(11,30,40,51,52));
+    CHECK(!plate.Matches(11,1,2,20,21));
+    CHECK(!GtaIV::PlateBinding{}.Matches(0,0,0,0,0));
 }
 
 TEST(scene_instance_visibility_and_colour_options_are_independent)

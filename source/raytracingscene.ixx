@@ -22,6 +22,7 @@ module;
 #include <thread>
 #include <raytracing_scene_protocol.hpp>
 #include <vehicle_lamps.hpp>
+#include <vehicle_plates.hpp>
 #include <ticker_capture.hpp>
 #include <skin_binding.hpp>
 #include <renderer/writer.hpp>
@@ -123,6 +124,7 @@ namespace
         uint32_t albedoRgb8 = 0x00787878u;
         uint32_t pbr = 0;
         uintptr_t normalTexture = 0, specTexture = 0;
+        bool plate = false;
         uintptr_t plateLetters = 0;
         uintptr_t paintShader = 0; // identity only, matched against the current vehicle effect
         uint32_t paintParameter = 0;
@@ -1500,7 +1502,7 @@ namespace
                 mesh.diffuseParameter = params + i * sizeof(uintptr_t);
                 continue;
             case 0xf09feb7fu:
-                if (EffectNamed(shader,"gta_vehicle_licenseplate_ext",true)) mesh.plateLetters = resolved;
+                mesh.plateLetters = resolved;
                 continue;
             case 0x8c5addc7u: mesh.normalTexture = resolved; continue;
             case 0x7ff4975cu: mesh.specTexture = resolved; continue;
@@ -2215,7 +2217,7 @@ namespace
             mesh.surface |= S::Livery;
         mesh.emitterCover = EffectNamed(shader,"gta_vehicle_lights",true);
         const bool wheel = EffectNamed(shader,"gta_vehicle_tire",true);
-        if (wheel || mesh.surface & S::Interior || mesh.plateLetters || EffectNamed(shader,"gta_vehicle_badges",true) ||
+        if (wheel || mesh.surface & S::Interior || mesh.plate || EffectNamed(shader,"gta_vehicle_badges",true) ||
             EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
             mesh.emitterCover || EffectNamed(shader,"gta_vehicle_nosplash",true) ||
             EffectNamed(shader,"gta_vehicle_vehglass",true))
@@ -2345,8 +2347,10 @@ namespace
         if (source.captureNormals) mesh->normals.resize(source.vertexCount);
         if (source.uvType)
             mesh->uvs.resize(source.vertexCount);
-        const bool texturedTrim = source.uvType && !source.emissive && !source.decal &&
-            (EffectNamed(source.shader,"gta_vehicle_mesh",true) || EffectNamed(source.shader,"gta_vehicle_licenseplate_ext",true));
+        mesh->plate = source.uvType && !source.emissive && !source.decal &&
+            EffectNamed(source.shader,"gta_vehicle_licenseplate_ext",true);
+        const bool texturedTrim = mesh->plate || (source.uvType && !source.emissive && !source.decal &&
+            EffectNamed(source.shader,"gta_vehicle_mesh",true));
         const bool secondUV = source.uv1Type && source.uvType && !source.emissive && !source.decal &&
             (EffectNamed(source.shader,"gta_vehicle_paint1",true) || EffectNamed(source.shader,"gta_vehicle_paint2",true) ||
              EffectNamed(source.shader,"gta_vehicle_paint3",true) || texturedTrim);
@@ -7014,29 +7018,58 @@ namespace
     std::array<bool,4096> damageTriangleBuckets{};
     std::vector<DamageDraw> damageDraws;
 
-    struct PlateMaterial
+    // The host and the ray scene can select different LODs in the same
+    // frame. Match the live drawable, independently of mesh residency,
+    // uploaded triangle counts and the helper's diffuse texture budget.
+    struct PlateModel
     {
-        uint32_t triangles;
-        uint16_t model;
-        uintptr_t base, letters;
-        bool operator==(const PlateMaterial&) const = default;
+        uintptr_t group = 0;
+        uint32_t frame = 0;
+        std::vector<GtaIV::PlateBinding> bindings;
     };
-    std::vector<PlateMaterial> plateMaterials;
-    std::array<bool,256> plateBuckets{};
+    std::unordered_map<uint16_t,PlateModel> plateModels;
+    const PlateModel* activePlates = nullptr;
+    uint32_t plateFrame = 0, plateMatches = 0;
 
-    // The plate and grille can use the same VS and PS numbers. Match
-    // both active samplers before replaying the native per-car character
-    // constants and layout into the independent camera's albedo layer.
-    bool IsPlateDraw(IDirect3DDevice9* real, UINT primitives)
+    void BeginPlateModel(EntityClass::Kind kind)
     {
-        if (!plateBuckets[primitives & 255u]) return false;
-        uint16_t model = 0;
+        activePlates = nullptr;
+        if (kind != EntityClass::Kind::Vehicle || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions))
+            return;
+        const auto* target = RenderSkip::CurrentTarget();
+        uint16_t model{};
         const float* place = nullptr;
-        if (!EntityClass::CurrentModel(model,place)) return false;
-        const auto candidate = [&](const PlateMaterial& p) {
-            return p.model == model && p.triangles == primitives;
-        };
-        if (!std::ranges::any_of(plateMaterials,candidate)) return false;
+        if (!target || std::strcmp(target,"_DEFERRED_GBUFFER_0_") || !EntityClass::CurrentModel(model,place)) return;
+        const auto drawable = ReadDrawable(model);
+        const auto group = drawable ? Read<uintptr_t>(drawable+8) : 0;
+        if (!group) return;
+        auto& entry = plateModels[model];
+        const uint32_t frame = FrameHistory::Frame();
+        if (entry.group != group || frame-entry.frame >= 60u)
+        {
+            entry.group = group;
+            entry.frame = frame;
+            entry.bindings.clear();
+            const auto shaders = Read<uintptr_t>(group+8);
+            const auto count = Read<uint16_t>(group+12);
+            for (unsigned i=0; shaders && count<=512 && i<count; ++i)
+            {
+                const auto shader = Read<uintptr_t>(shaders+i*sizeof(uintptr_t));
+                if (!shader || !EffectNamed(shader,"gta_vehicle_licenseplate_ext",true)) continue;
+                Mesh m{};
+                FindMaterialTextures(shader,m);
+                const auto texture = [](uintptr_t tex) { return tex ? Read<uintptr_t>(tex+0x18) : 0; };
+                if (m.grcTexture)
+                    entry.bindings.push_back({texture(m.grcTexture),texture(m.plateLetters),
+                        texture(m.normalTexture),texture(m.specTexture)});
+            }
+        }
+        if (!entry.bindings.empty()) activePlates = &entry;
+    }
+
+    bool IsPlateDraw(IDirect3DDevice9* real)
+    {
+        if (!activePlates) return false;
         const auto sampler = [&](DWORD slot) -> uintptr_t {
             IDirect3DBaseTexture9* texture = nullptr;
             if (FAILED(real->GetTexture(slot,&texture)) || !texture) return 0;
@@ -7044,9 +7077,11 @@ namespace
             texture->Release();
             return key;
         };
-        const auto base = sampler(0), letters = sampler(5);
-        return base && letters && std::ranges::any_of(plateMaterials,[&](const PlateMaterial& p) {
-            return candidate(p) && p.base == base && p.letters == letters;
+        const auto base = sampler(0), s5 = sampler(5), s6 = sampler(6);
+        if (!base || (!s5 && !s6)) return false;
+        const auto s2 = sampler(2), s4 = sampler(4);
+        return std::ranges::any_of(activePlates->bindings,[&](const auto& plate) {
+            return plate.Matches(base,s2,s4,s5,s6);
         });
     }
 
@@ -7319,10 +7354,17 @@ namespace
             if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend))) return;
             if (!blend)
             {
-                if (IsPlateDraw(real,primitives))
+                if (IsPlateDraw(real))
                 {
                     RenderSkip::decalTarget = RenderSkip::pCameraTarget(real,false);
                     RenderSkip::cameraAlbedo = RenderSkip::decalTarget != nullptr;
+                    if (plateFrame != frame)
+                    {
+                        plateFrame = frame;
+                        plateMatches = 0;
+                        RenderSkip::albedoReplays = 0;
+                    }
+                    ++plateMatches;
                 }
                 return;
             }
@@ -7924,8 +7966,8 @@ namespace
             link.ResetTransfers();
             spriteDraws.clear();
             damageOwners.clear();
-            plateMaterials.clear();
-            plateBuckets.fill(false);
+            activePlates = nullptr;
+            plateModels.clear();
             damageDraws.clear();
             lampDraws.clear();
             lampOwners.clear();
@@ -8084,8 +8126,6 @@ namespace
         lampOwners.clear();
         damageOwners.clear();
         damageTriangleBuckets.fill(false);
-        plateMaterials.clear();
-        plateBuckets.fill(false);
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
@@ -8363,7 +8403,7 @@ namespace
                 if (mesh.emitterCover) out.SetEmitterCover(true);
                 if (mesh.reflector) out.SetPlanarReflector(true);
                 if (mesh.vertexTint) out.SetVertexTint(true);
-                if (mesh.plateLetters) out.SetCameraAlbedo(true);
+                if (mesh.plate) out.SetCameraAlbedo(true);
                 out.DiffuseTextureSlot = diffuseSlot;
                 // Transition coverage and seed own the upper sixteen bits.
                 out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?
@@ -8392,16 +8432,6 @@ namespace
                 }
                 if ((out.Flags & Protocol::InstanceFlags::Vehicle) && !mesh.emissive && diffuseSlot)
                 {
-                    if (mesh.plateLetters && mesh.grcTexture)
-                    {
-                        const PlateMaterial plate{uint32_t(mesh.indices.size()/3),instance.modelIndex,
-                            Read<uintptr_t>(mesh.grcTexture+0x18),Read<uintptr_t>(mesh.plateLetters+0x18)};
-                        if (plate.base && plate.letters && std::ranges::find(plateMaterials,plate) == plateMaterials.end())
-                        {
-                            plateMaterials.push_back(plate);
-                            plateBuckets[plate.triangles & 255u] = true;
-                        }
-                    }
                     if ((mesh.surface & Protocol::SurfaceFlags::Livery) && mesh.liveryTexture)
                         out.Layers = PublishTexture(mesh.liveryTexture,instance.detailedTexture,serial,now,decodeBudget,texBytes,false,instance.closeTexture) << 16;
                     if ((out.Flags >> 24) && mesh.dirtTexture && !(mesh.surface & Protocol::SurfaceFlags::Interior))
@@ -8752,6 +8782,7 @@ namespace
                 RenderSkip::pSpriteObserver = &ObserveSprites;
                 if (ini.ReadInteger("REFLECTIONS","RayTracingParticleStreams",1))
                     RenderSkip::pBufferedSpriteObserver = &ObserveBufferedSprites;
+                EntityClass::AddDrawHooks(BeginPlateModel, [](EntityClass::Kind) { activePlates = nullptr; });
                 DrawCapture::AddObserver(&ObserveEmission);
                 Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
@@ -8894,6 +8925,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             if (!(std::abs(m[i][3] - position[i]) <= 0.05f)) return false;
         return true;
     };
+    uint32_t plateReceivers = 0;
     uint32_t lensChannels = 0, atlasSlices = 0, atlasChannels = 0;
     for (size_t i = 0; i < scene.Size(); ++i)
     {
@@ -8931,6 +8963,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
                 lensMaterials += std::format(" tex {} gain {:.2f}", inst.DiffuseTextureSlot,
                     gain < 0 && lampRow <= std::size(packet.Frame.Fx.Dimmers) ? packet.Frame.Fx.Dimmers[lampRow - 1][15] : gain);
             }
+            plateReceivers += inst.CameraAlbedo();
             surfaces |= inst.Surface;
             liveries += (inst.Layers >> 16) != 0;
             dirtMasks += (inst.Layers & 65535u) != 0;
@@ -9019,6 +9052,9 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("siren quads {} transition meshes {} cinematic lights {} ",sirenCount,fades,cinematic) +
+        std::format("plate receivers {} frame plate draws {} replays {} ",plateReceivers,
+            plateFrame == FrameHistory::Frame() ? plateMatches : 0u,
+            plateFrame == FrameHistory::Frame() ? RenderSkip::albedoReplays : 0u) +
         DistantTraffic::Report() +
         std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "

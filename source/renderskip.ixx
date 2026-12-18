@@ -103,7 +103,7 @@ export namespace RenderSkip
     thread_local IDirect3DSurface9* decalTarget = nullptr;
     thread_local bool cameraAlbedo = false;
     thread_local IDirect3DSurface9* effectTarget = nullptr;
-    uint32_t decalReplays = 0, effectReplays = 0;
+    uint32_t decalReplays = 0, effectReplays = 0, albedoReplays = 0;
     bool effectReplayFailed = false;
     thread_local IDirect3DSurface9* glassHistory = nullptr;
     thread_local IDirect3DSurface9* lensHistory = nullptr;
@@ -1131,10 +1131,11 @@ namespace RenderSkip
             const bool effects = effectTarget != nullptr;
             auto* layer = effects ? effectTarget : decalTarget;
             decalTarget = effectTarget = nullptr;
-            const auto before = effectReplays;
+            const auto before = effects ? effectReplays : decalReplays;
             const bool rgbOnly = cameraAlbedo && !effects;
             cameraAlbedo = false;
             ReplayLayer(device,layer,draw,effects ? effectReplays : decalReplays,rgbOnly);
+            if (rgbOnly && before != decalReplays) ++albedoReplays;
             if (effects && before == effectReplays) effectReplayFailed = true;
             return;
         }
