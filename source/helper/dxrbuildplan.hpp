@@ -19,6 +19,14 @@ namespace DxrScene
         static constexpr uint32_t MediumMask = 0x80;
         static constexpr uint32_t WorldMask = 1 | 8 | 16 | 32 | ReflectorMask | MediumMask; // GatherInstances
 
+        // RX 7600M XT on the Windows driver faults in the main TLAS build
+        // after warm-up, including with CPU subset generation. Keep the
+        // exact instance count and restrict refits to motion packets there.
+        static constexpr bool SupportsStableTop(uint32_t vendor, uint32_t device, bool radv)
+        {
+            return radv || vendor != 0x1002u || device != 0x7480u;
+        }
+
         // Only the unpacked world has spare descriptors. Round to two
         // upload blocks so small streaming changes can use PERFORM_UPDATE.
         static constexpr uint32_t Capacity(uint32_t count, bool stable)

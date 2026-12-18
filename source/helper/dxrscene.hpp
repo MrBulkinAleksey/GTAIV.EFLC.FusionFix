@@ -84,6 +84,8 @@ namespace DxrScene
         static_assert(SurfaceAtlas::SliceWords == 87296 && SurfaceAtlas::Count == 4);
         static_assert(Protocol::MaxTextureSlots == 8192); // shader opacity table offset
 
+        explicit Scene(bool allowStableTop = true) : stableTopSupported(allowStableTop) {}
+
         ~Scene()
         {
             if (copyEvent)
@@ -755,6 +757,8 @@ namespace DxrScene
         }
 
     private:
+        const bool stableTopSupported;
+
         struct QueryBox
         {
             float lo[3], hi[3];
@@ -3155,7 +3159,8 @@ namespace DxrScene
             // thread while the driver is still creating the initial DXR PSOs.
             const auto disabled = shared->Frame.Fx.DisabledOptimizations |
                 (warmingUp ? Protocol::PerfDisable::GpuGather : 0u);
-            const auto options = Protocol::AccelerationOptions::Read(shared->Frame);
+            auto options = Protocol::AccelerationOptions::Read(shared->Frame);
+            options.stableTop = options.stableTop && stableTopSupported;
             const bool sparse = !(disabled & Protocol::PerfDisable::SparseUploads);
             if (!sparse) BeginPacket();
             // Read only CPU mirrors until the upload packet is actually needed.

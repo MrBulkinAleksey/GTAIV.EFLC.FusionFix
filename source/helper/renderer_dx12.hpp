@@ -56,10 +56,12 @@ namespace RenderScene::DX12
         ID3D12Device* adapter = nullptr;
         ID3D12CommandQueue* direct = nullptr;
         bool independent = false;
+        bool allowStableTop = true;
 
     public:
         void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder = nullptr)
         {
+            allowStableTop = DxrScene::TopPlan::SupportsStableTop(vendor,id,radv);
             pass.SetAdapter(vendor,id,radv,cacheFolder);
         }
         void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
@@ -98,7 +100,11 @@ namespace RenderScene::DX12
         {
             if (!device || !queue || !log || (direct && (direct!=queue || adapter!=device))) return false;
             if (packet.Signature != Magic) return true; // producer has not published yet
-            if (!scene) scene = std::make_unique<DxrScene::Scene>();
+            if (!scene)
+            {
+                scene = std::make_unique<DxrScene::Scene>(allowStableTop);
+                if (!allowStableTop) log("DXR scene: using exact TLAS counts and motion-only refits on this adapter");
+            }
             adapter = device;
             direct = queue;
             scene->Update(packet,device,queue,log,warmingUp,waitBefore,waitBeforeValue);
