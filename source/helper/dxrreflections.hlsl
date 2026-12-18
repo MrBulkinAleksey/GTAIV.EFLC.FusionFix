@@ -2969,11 +2969,10 @@ float3 GgxHighlight(float3 normal, float3 view, float3 toLight, float3 f0, float
     if (nl <= 0.0 || nv <= 0.0) return 0.0;
     const float nh = saturate(dot(normal, h));
     const float vh = saturate(dot(view, h));
-    const float a = max(roughness * roughness, 0.004);
+    const float a = GgxAlpha(roughness);
     const float a2 = a * a;
-    const float q = nh * nh * (a2 - 1.0) + 1.0;
-    const float d = a2 / (3.14159265 * q * q);
-    const float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
+    const float d = GgxDistribution(a2,nh);
+    const float vis = 0.5 / (nl*GgxSmithRoot(a2,nv)+nv*GgxSmithRoot(a2,nl));
     const float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
     return min(d * vis, 32.0) * fresnel * GgxEnergy(f0,roughness,nv) * nl;
 }

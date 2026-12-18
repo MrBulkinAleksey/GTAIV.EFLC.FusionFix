@@ -1305,6 +1305,32 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     }
 }
 
+TEST(scene_ggx_visible_normals_match_uncapped_direct_transport)
+{
+    using namespace DxrReflections;
+    CHECK(GgxAlpha(0.f)==GgxAlpha(0.05f) && GgxAlpha(0.5f)==0.25f);
+    for (float roughness : {0.f,0.1f,0.5f,1.f})
+    {
+        const float a=GgxAlpha(roughness), a2=a*a;
+        CHECK(std::abs(GgxDistribution(a2,1.f)*3.14159265f*a2-1.f)<1e-5f);
+        for (float nv : {1e-8f,0.001f,0.3f,1.f})
+            for (float nl : {1e-8f,0.005f,0.7f,1.f})
+            {
+                const float v=GgxSmithRoot(a2,nv), l=GgxSmithRoot(a2,nl);
+                const float weight=GgxVisibleWeight(nv,nl,v,l);
+                CHECK(weight>0.f && weight<=1.000001f);
+                for (float nh : {0.01f,0.99f,1.f})
+                {
+                    const float d=GgxDistribution(a2,nh);
+                    const float pdf=GgxVisibleDensity(d,nv,v);
+                    const double direct=0.5*nl*d/(double(nl)*v+double(nv)*l);
+                    CHECK(std::isfinite(pdf) && pdf>0.f);
+                    CHECK(std::abs(pdf*weight-direct)<1e-5*direct);
+                }
+            }
+    }
+}
+
 TEST(scene_emitter_layer_ranges_and_blocker_tolerance)
 {
     using namespace DxrReflections;

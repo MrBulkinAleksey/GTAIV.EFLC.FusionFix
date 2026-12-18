@@ -2,7 +2,7 @@ float3 VisibleGGX(float3 n, float3 v, float alpha, float2 xi)
 {
     float3 t = normalize(cross(abs(n.z)<0.999 ? float3(0,0,1) : float3(0,1,0),n));
     float3 b = cross(n,t);
-    float3 vh = normalize(float3(alpha*dot(v,t),alpha*dot(v,b),max(1e-5,dot(v,n))));
+    float3 vh = normalize(float3(alpha*dot(v,t),alpha*dot(v,b),dot(v,n)));
     float len2 = dot(vh.xy,vh.xy);
     float3 x = len2 > 1e-10 ? float3(-vh.y,vh.x,0)*rsqrt(max(len2,1e-10)) : float3(1,0,0);
     float3 y = cross(vh,x);
@@ -143,13 +143,12 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         // still samples its own GGX distribution, including on rough metals.
         bool mirror = k == 0u && coat && roughness <= 0.065;
         spread = PixelCone() + (mirror ? 0.0 : 0.06*roughness*roughness);
-        float a = mirror ? 0.0 : max(0.002,roughness*roughness);
-        float a2 = a*a;
+        float a = GgxAlpha(roughness);
         [branch] if (mirror && h.t < 35.0 && -dot(ray.Direction,n) > 0.05)
             n = FilmReflectionNormal(pixelIndex,n);
-        float3 m = n;
-        if (!mirror) m = VisibleGGX(n,-ray.Direction,a,xi);
         float nv = saturate(-dot(ray.Direction,n));
+        float3 m = n;
+        if (!mirror && nv > 0.0) m = VisibleGGX(n,-ray.Direction,a,xi);
         float vm = saturate(-dot(ray.Direction,m));
         ray.Direction = reflect(ray.Direction,m);
         float nl = saturate(dot(ray.Direction,n));
@@ -159,24 +158,27 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
             else SamplingEvent(PtEndAngle);
             return false;
         }
-        float visibility = 0.5 / max(1e-6,nl*sqrt(a2+(1.0-a2)*nv*nv)+nv*sqrt(a2+(1.0-a2)*nl*nl));
         float3 spec = lerp(f0,1.0,pow(1.0-vm,5.0));
         if (coated)
         {
             if (coat) spec = CoatFresnel(h,vm)*(1.0-filmShare)/probability;
             else spec *= (1.0-film)*(1.0-CoatFresnel(h,nl))/(1.0-probability);
         }
-        float coatF0 = 0.04*max(1.0,h.coatStrength);
-        if (!mirror) spec *= GgxEnergy(coat ? coatF0.xxx : f0,roughness,nv);
-        float g1 = 2.0*nv/(nv+sqrt(a2+(1.0-a2)*nv*nv));
-        // Density of the sampled VNDF after reflection. Delta events do
-        // not have a solid-angle PDF and must retain sharp highlights.
-        float nm = saturate(dot(n,m));
-        float denom = 1.0-nm*nm*(1.0-a2);
-        float pdf = a2*g1/max(1e-12,12.5663706*nv*denom*denom);
-        float selection = (separate ? 1.0 : chance)*(coat ? probability : 1.0-probability);
-        if (!mirror) confidence *= sqrt(selection*pdf/(pdf+0.025));
-        throughput *= spec*(4.0*visibility*nl*nv/max(1e-6,g1*(separate ? 1.0 : chance)));
+        // The compact first pass reconstructs the lobes independently.
+        // A perfect mirror carries only its Fresnel and discrete weights.
+        float lobe = separate ? 1.0 : chance;
+        if (!mirror)
+        {
+            float a2 = a*a;
+            float rootV = GgxSmithRoot(a2,nv);
+            float rootL = GgxSmithRoot(a2,nl);
+            float pdf = GgxVisibleDensity(GgxDistribution(a2,saturate(dot(n,m))),nv,rootV);
+            float selection = lobe*(coat ? probability : 1.0-probability);
+            confidence *= sqrt(selection*pdf/(pdf+0.025));
+            float coatF0 = 0.04*max(1.0,h.coatStrength);
+            spec *= GgxEnergy(coat ? coatF0.xxx : f0,roughness,nv)*GgxVisibleWeight(nv,nl,rootV,rootL);
+        }
+        throughput *= spec/lobe;
     }
     else
     {

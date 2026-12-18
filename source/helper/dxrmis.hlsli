@@ -1,6 +1,7 @@
 // Directional densities for diffuse transport. All densities are conditional
 // on sampling the diffuse lobe. Its selection probability is in throughput.
 #ifdef __cplusplus
+#include <cmath>
 namespace DxrReflections
 {
 #define DXR_MIS inline constexpr
@@ -13,6 +14,46 @@ namespace DxrReflections
 DXR_MIS float CosineDensity(float nl)
 {
     return nl > 0.0f ? nl*0.31830988618f : 0.0f;
+}
+
+// Non-delta direct and sampled lobes use the same minimum slope.
+DXR_MIS float GgxAlpha(float roughness)
+{
+    float a = roughness*roughness;
+    return a < 0.004f ? 0.004f : a;
+}
+
+DXR_MIS float GgxDistribution(float a2, float nh)
+{
+    float nh2 = nh*nh;
+    float q = (1.0f-nh2) + a2*nh2;
+    return a2 / (3.14159265f*q*q);
+}
+
+#ifdef __cplusplus
+inline float GgxSmithRoot(float a2, float cosine)
+{
+    return std::sqrt(a2+(1.0f-a2)*cosine*cosine);
+}
+#else
+float GgxSmithRoot(float a2, float cosine)
+{
+    return sqrt(a2+(1.0f-a2)*cosine*cosine);
+}
+#endif
+
+// The reflected visible-normal PDF is D*G1(v)/(4*nv). Cancel nv
+// analytically before dividing, including for nearly tangent rays.
+DXR_MIS float GgxVisibleDensity(float distribution, float nv, float rootV)
+{
+    return distribution / (2.0f*(nv+rootV));
+}
+
+// BRDF * nl divided by the conditional PDF, excluding Fresnel and
+// multiple scattering. The remaining Smith ratio G2/G1 is in [0,1].
+DXR_MIS float GgxVisibleWeight(float nv, float nl, float rootV, float rootL)
+{
+    return nl*(nv+rootV) / (nl*rootV+nv*rootL);
 }
 
 // det is the projected parallelogram area. A triangle covers half of it.
