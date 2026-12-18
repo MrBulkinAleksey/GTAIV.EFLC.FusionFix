@@ -7900,7 +7900,13 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         const float2 projected = PreviousReceiver(pixel, prev);
 #endif
 #ifdef DXR_RASTER
-        const int2 center = PreviousRasterCell(projected);
+        // The rotating representative changes corners even with a fixed
+        // camera. Nearest-sample rounding at an exact tie can select the
+        // next cell instead. Remove jitter before testing actual motion.
+        float2 travel = projected-previousJitter+jitter-(float2(pixel)+0.5);
+        bool fixedCell = trackVariation && dot(travel,travel) < 0.0625 &&
+            all(projected >= 0.0) && all(projected < float2(renderSize));
+        const int2 center = fixedCell ? int2(cell) : PreviousRasterCell(projected);
 #else
         const int2 center = PreviousCell(projected);
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
@@ -7981,8 +7987,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
 #ifdef DXR_RASTER
             // Only a live, stamp-checked temporal path can reduce the search.
             // Reprojection across a cell or a discontinuity starts over.
-            if (adaptiveGi && j == 0u && all(center == int2(cell)) &&
-                length(projected-(float2(pixel)+0.5)) < 1.5 &&
+            if (adaptiveGi && j == 0u && fixedCell &&
                 abs(guide.z-prev.w) < max(0.025,0.003*prev.w) &&
                 dot(n,UnpackOctNormal(guide.xy)) > 0.985)
             {
