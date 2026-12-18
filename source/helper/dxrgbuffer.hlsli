@@ -2071,7 +2071,14 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (matte) ProfileEvent(30u);
         else ProfileEvent(31u);
         [branch] if (matte) light = MatteEndpoint(h,at,weight,sky,more,sampleGuide);
-        else light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse,more ? 0.0 : 1.0);
+        else
+        {
+            LightEvalOptions bounce = SurfaceLightOptions(glossy);
+            bounce.directOnly = more;
+            bounce.diffuseBounce = fastDiffuse;
+            bounce.emitterWeight = more ? 0.0 : 1.0;
+            light = RebuiltLight(h,at,view,bounce);
+        }
         if (!eligible) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
@@ -3054,8 +3061,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 }
             }
             float ambient = traceBounce ? CameraAmbientWeight() : 1.0;
-            colour = RebuiltLight(hit,pos,-ray.Direction,false,true,false,false,
-                                  parity == 22u,ambient,false,ambient) + interiorBoost;
+            colour = RebuiltLight(hit,pos,-ray.Direction,PrimaryLightOptions(index,parity == 22u,ambient)) + interiorBoost;
             if (HybridMatte(RasterMaterial(s)))
             {
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
@@ -3277,8 +3283,9 @@ groupshared uint bouncePixels[128];
 // Reserve -65504 for checkerboard holes. Sky misses use the ray limit.
 static const float MissingBounce = -65504.0;
 
-uint PrepareBounce(uint2 p)
+uint PrepareBounce(uint2 p, out HitInfo hit)
 {
+    hit = (HitInfo)0;
     if (any(p >= renderSize)) return 0u;
     uint index = p.y*renderSize.x+p.x;
     RasterSurface s = rasterSurfaces[index];
@@ -3288,7 +3295,7 @@ uint PrepareBounce(uint2 p)
         if (giMode & 32768u) StoreSpecSignal(p,0.0);
         return 0u;
     }
-    HitInfo hit = RasterMaterial(s);
+    hit = RasterMaterial(s);
     bool roughStatic = SurfaceSupportsHistoryReuse(hit);
 
     // Rotate the expensive sample over a static 2x2 cell. Reproject only
@@ -3410,7 +3417,8 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint2 base = group.xy*uint2(16,8);
     uint2 p = base+uint2(lane&15u,lane>>4u);
-    uint steps = PrepareBounce(p);
+    HitInfo hit;
+    uint steps = PrepareBounce(p,hit);
     if (!steps && all(p < renderSize) && (giMode & 3u) && RasterRepresentative(p))
         ClearBounceCell(p);
 
@@ -3473,7 +3481,8 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
     {
         if (frame&1u) momentsB[p] = 0.0;
         else momentsA[p] = 0.0;
-        uint steps = PrepareBounce(p);
+        HitInfo h;
+        uint steps = PrepareBounce(p,h);
         if (!steps)
         {
             if ((giMode & 3u) && RasterRepresentative(p)) ClearBounceCell(p);
@@ -3482,7 +3491,6 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         {
             active = true;
             uint index = p.y*renderSize.x+p.x;
-            HitInfo h = RasterMaterial(rasterSurfaces[index]);
             // Keep both lobes at full rate on sharp and coated surfaces.
             if (!h.coatCode && !h.flakes && h.roughness >= 0.35 && (giMode & 8388608u) && ((p.x ^ p.y ^ frame) & 1u) &&
                 !((giMode & 3u) && RasterRepresentative(p)) && !RefreshShadow(index))
@@ -3889,7 +3897,7 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
         }
     }
 #endif
-    float3 result = RebuiltLight(h,at,view,false,false,true);
+    float3 result = RebuiltLight(h,at,view,SurfaceLightOptions(true));
 #ifdef DXR_SPLIT_FILM
     if (eligible && all(isfinite(result)) && all(abs(result)<=65504.0))
     {
@@ -4188,7 +4196,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 float glassReach = found ? other.t : glassRay.TMax;
                 float3 radiance;
                 if (found)
-                    radiance = RebuiltLight(other,glassRay.Origin+other.paneOffset+other.t*glassRay.Direction,-glassRay.Direction,false,false,true);
+                    radiance = RebuiltLight(other,glassRay.Origin+other.paneOffset+other.t*glassRay.Direction,-glassRay.Direction,SurfaceLightOptions(true));
                 else
                     radiance = SkyRadiance(glassRay.Direction);
                 float gt;
@@ -4381,6 +4389,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         disoccBoost = lerp(2.0, 1.0, saturate(float(uint(mom.w) >> 6u) / 5.0));
     }
 #if defined(DXR_FILTER_WIDE) || defined(DXR_FILTER_FINAL)
+    const float diagonalWeight = 0.55;
 #ifdef DXR_FILTER_FINAL
     const bool finalPass = true;
     static const int2 offsets[8] = {
@@ -4429,79 +4438,17 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             filterScratch[p] = float4(filteredDark, center.w);
         return;
     }
-    float m1 = centerLuma, m2 = centerLuma * centerLuma, mCnt = 1.0;
-    float3 tapVals[8];
-    float tapGeomW[8];
-    [unroll] for (uint j=0u; j<8u; ++j)
-    {
-        tapVals[j] = 0.0;
-        tapGeomW[j] = 0.0;
-        int2 q = int2(p) + offsets[j];
-        if (any(q < 0) || any(q >= int2(renderSize))) continue;
-#ifdef DXR_FILTER_FINAL
-        float4 tap = filterScratch[uint2(q)];
 #else
-        float4 tap = ScratchSignal(uint2(q));
+    const float diagonalWeight = 0.45;
+    const bool finalPass = !twoPass;
+    static const int2 offsets[8] = {
+        int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
+        int2(2,2), int2(-2,2), int2(2,-2), int2(-2,-2)
+    };
 #endif
-        float dz = abs(tap.w-center.w);
-        if (tap.w <= 0.0 || dz >= tolerance) continue;
-        RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
-        if (!CompatibleRasterFilter(s,other)) continue;
-        float2 otherRm = RasterRoughMetal(other);
-        if ((!splitSpec && otherRm.x < 0.15) || otherRm.y >= 0.5) continue;
-        float alignment = dot(n,UnpackOctUint(other.geometry.y));
-        float2 delta = abs(rm-otherRm);
-        float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
-        if (RadiancePeak(albedo) < 0.04) continue;
-        float weight = smoothstep(0.9,0.995,alignment)*(1.0-dz/tolerance)*
-            saturate(1.0-4.0*max(delta.x,delta.y));
-        weight *= (j < 4u ? 0.85 : 0.55)*blur;
-        float3 v = tap.rgb / max(albedo, 0.04);
-        float l = dot(v, float3(0.2126, 0.7152, 0.0722));
-        tapVals[j] = v;
-        tapGeomW[j] = weight;
-        m1 += l; m2 += l * l; mCnt += 1.0;
-    }
-    float meanL = m1 / mCnt;
-    float sigmaL = max(sqrt(max(0.0, m2 / mCnt - meanL * meanL)), tempSigma) * disoccBoost;
-    float invSigma = 1.0 / max(0.22, 3.0 * sigmaL);
-    float minL = max(0.0, meanL - 1.5 * sigmaL);
-    float maxL = meanL + 2.5 * sigmaL + 0.15;
-    if (centerLuma > maxL)
-        sum *= maxL / max(centerLuma, 1e-4);
-    else if (centerLuma < minL && mCnt >= 4.0)
-    {
-        sum *= 0.25;
-        total = 0.25;
-    }
-    float refL = clamp(centerLuma, minL, maxL);
-    [unroll] for (uint j2=0u; j2<8u; ++j2)
-    {
-        if (tapGeomW[j2] <= 0.0) continue;
-        float l = dot(tapVals[j2], float3(0.2126, 0.7152, 0.0722));
-        float w = tapGeomW[j2] * exp(-abs(l - refL) * invSigma);
-        total += w;
-        sum += w * tapVals[j2];
-    }
-    float3 filtered = (sum / total) * baseSafe;
-    if (finalPass)
-    {
-        float3 specAdd = FilterSpecChannel(p,s,n,rm,tolerance,specBlur);
-        float3 direct = litComposite[p].rgb;
-        litComposite[p] = float4(min(direct+filtered+specAdd,65504.0),1.0);
-    }
-    else
-    {
-        filterScratch[p] = float4(min(filtered, 65504.0), center.w);
-    }
-    return;
-#else
+    // Keep moments, outlier rejection and range weights identical at every scale.
     if (demod)
     {
-        static const int2 offsets[8] = {
-            int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
-            int2(2,2), int2(-2,2), int2(2,-2), int2(-2,-2)
-        };
         float m1 = centerLuma, m2 = centerLuma * centerLuma, mCnt = 1.0;
         float3 tapVals[8];
         float tapGeomW[8];
@@ -4511,7 +4458,13 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             tapGeomW[j] = 0.0;
             int2 q = int2(p) + offsets[j];
             if (any(q < 0) || any(q >= int2(renderSize))) continue;
+#ifdef DXR_FILTER_FINAL
+            float4 tap = filterScratch[uint2(q)];
+#elif defined(DXR_FILTER_WIDE)
+            float4 tap = ScratchSignal(uint2(q));
+#else
             float4 tap = CurrentSignal(uint2(q));
+#endif
             float dz = abs(tap.w-center.w);
             if (tap.w <= 0.0 || dz >= tolerance) continue;
             RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
@@ -4524,7 +4477,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             if (RadiancePeak(albedo) < 0.04) continue;
             float weight = smoothstep(0.9,0.995,alignment)*(1.0-dz/tolerance)*
                 saturate(1.0-4.0*max(delta.x,delta.y));
-            weight *= (j < 4u ? 0.85 : 0.45)*blur;
+            weight *= (j < 4u ? 0.85 : diagonalWeight)*blur;
             float3 v = tap.rgb / max(albedo, 0.04);
             float l = dot(v, float3(0.2126, 0.7152, 0.0722));
             tapVals[j] = v;
@@ -4553,14 +4506,19 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
             sum += w * tapVals[j2];
         }
         float3 filtered = (sum/total)*baseSafe;
-        if (twoPass) StoreScratchSignal(p,float4(min(filtered,65504.0),center.w));
-        else
+        if (finalPass)
         {
             float3 direct = litComposite[p].rgb;
             litComposite[p] = float4(min(direct+filtered+FilterSpecChannel(p,s,n,rm,tolerance,specBlur),65504.0),1.0);
         }
+#ifdef DXR_FILTER_WIDE
+        else filterScratch[p] = float4(min(filtered,65504.0),center.w);
+#elif !defined(DXR_FILTER_FINAL)
+        else StoreScratchSignal(p,float4(min(filtered,65504.0),center.w));
+#endif
         return;
     }
+#if !defined(DXR_FILTER_WIDE) && !defined(DXR_FILTER_FINAL)
     float3 neighborSum = 0.0;
     float neighborWeight = 0.0;
     [unroll] for (uint j=0u; j<4u; ++j)
@@ -4865,11 +4823,12 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base, 0.04);
     float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
-    float guideRoughness = FilteredRoughness(RasterMaterial(s));
+    HitInfo receiver = RasterMaterial(s);
+    float guideRoughness = FilteredRoughness(receiver);
     float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
     // Fill only skipped samples. A traced black sample is valid.
     float2 lengths = CurrentMoments(p).xy;
-    bool matte = HybridMatte(RasterMaterial(s));
+    bool matte = HybridMatte(receiver);
     if (matte) specRad = 0.0;
     bool fillSpec = splitSpec && !matte && specSig.w < 0.0;
     if (missing) ProfileEvent(58u);

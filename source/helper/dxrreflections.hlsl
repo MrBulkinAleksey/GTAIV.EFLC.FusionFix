@@ -3964,8 +3964,50 @@ float3 LightTransmission(float3 origin, float3 direction, float minT, float limi
 #include "dxrhybrid.hlsli"
 #endif
 
-float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false, float emitterWeight = 1.0)
+struct LightEvalOptions
 {
+    bool primary;
+    bool reflection;
+    bool storefront;
+    bool probePass;
+    bool directOnly;
+    bool diffuseBounce;
+    float ambientWeight;
+    float emitterWeight;
+    uint pixelIndex;
+};
+
+LightEvalOptions SurfaceLightOptions(bool reflection = false, bool storefront = false)
+{
+    LightEvalOptions o = (LightEvalOptions)0;
+    o.reflection = reflection;
+    o.storefront = storefront;
+    o.ambientWeight = 1.0;
+    o.emitterWeight = 1.0;
+    return o;
+}
+
+LightEvalOptions PrimaryLightOptions(uint pixelIndex, bool directOnly = false, float ambient = 1.0)
+{
+    LightEvalOptions o = SurfaceLightOptions();
+    o.primary = true;
+    o.pixelIndex = pixelIndex;
+    o.directOnly = directOnly;
+    o.ambientWeight = ambient;
+    o.emitterWeight = ambient;
+    return o;
+}
+
+float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptions options)
+{
+    const bool primary = options.primary;
+    const bool reflection = options.reflection;
+    const bool storefront = options.storefront;
+    const bool probePass = options.probePass;
+    const bool directOnly = options.directOnly;
+    const bool diffuseBounce = options.diffuseBounce;
+    const float ambientWeight = options.ambientWeight;
+    const float emitterWeight = options.emitterWeight;
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
     const float3 f0 = lerp(hit.specular.xxx, saturate(albedo), hit.metallic);
@@ -4076,12 +4118,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float3 up = abs(sunDirection.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0);
                 float3 tAxis = normalize(cross(up, sunDirection));
                 float3 bAxis = cross(sunDirection, tAxis);
-                float4 cl = mul(worldToClip, float4(sunOrigin - EyePosition(), 0.0));
-                float2 sp = (cl.xy / max(abs(cl.w), 1e-4) * float2(0.5, -0.5) + 0.5) * float2(renderSize);
-                // Independent rotations for azimuth and area. Complementary
-                // increments put the entire temporal sequence on a spiral.
-                uint2 pixel = uint2(max(0.0,floor(sp)));
-                float2 disk = DiffuseSample((pixel.y*renderSize.x+pixel.x)^0x431d25a9u);
+                // Keep the sampling sequence attached to the receiver pixel.
+                // The normal offset of the shadow ray can cross a pixel boundary.
+                float2 disk = DiffuseSample(options.pixelIndex^0x431d25a9u);
                 float ang = disk.x * 6.2831853;
                 float rDisk = sqrt(disk.y) * radius;
                 float s0, c0;
@@ -4798,7 +4837,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     if (onScreen)
     {
         if (confidence < 1.0)
-            return lerp(RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection), screenLight, confidence);
+            return lerp(RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront)), screenLight, confidence);
         // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
         if (!storefront && !hit.dynamic)
         {
@@ -4898,7 +4937,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         }
     }
     // Share the expensive off-screen traversal across all miss paths.
-    float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, storefront, false, reflection);
+    float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront));
     if (!writeMode) return lerp(rebuilt,cachedLight,cacheBlend);
     float3 irradiance = rebuilt / max(hit.albedo,0.12);
     if (writeMode == 1u) StoreRadiance(writeKey,irradiance);
@@ -6020,7 +6059,7 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
 #endif
     float distanceHit = found ? hit.t : ray.TMax;
     float3 background;
-    if (found) background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,false,false,true);
+    if (found) background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,SurfaceLightOptions(true));
     else background = SkyRadiance(ray.Direction);
     float source;
     uint tag;
@@ -7237,7 +7276,7 @@ void TraceScene(uint3 id : SV_DispatchThreadID)
     {
         const float3 position = ray.Origin + ray.Direction * hit.t;
         if (!ShadeTicker(hit, position, -ray.Direction, colour))
-            colour = RebuiltLight(hit, position, -ray.Direction, false, true);
+            colour = RebuiltLight(hit, position, -ray.Direction, PrimaryLightOptions(id.y*renderSize.x+id.x));
     }
     float t;
     uint tag;
@@ -7716,7 +7755,9 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (TraceMaterial(ray, RAY_FLAG_NONE, true, hit))
         {
             d = hit.t;
-            incident = RebuiltLight(hit, origin + ray.Direction * d, -ray.Direction, false, false, false, true);
+            LightEvalOptions probe = SurfaceLightOptions();
+            probe.probePass = true;
+            incident = RebuiltLight(hit, origin + ray.Direction * d, -ray.Direction, probe);
         }
         else
         {
@@ -9189,7 +9230,7 @@ float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out floa
     travel = hit.t;
     owner = EmitterCoverOwner(hit);
     float3 hitPos = ray.Origin+ray.Direction*travel;
-    float3 radiance = RebuiltLight(hit,hitPos,-ray.Direction,false,false,!bedRay);
+    float3 radiance = RebuiltLight(hit,hitPos,-ray.Direction,SurfaceLightOptions(!bedRay));
     if (!bedRay) return radiance;
 #ifdef DXR_RASTER
     float2 uv = hitPos.xy*1.15+ray.Direction.xy*0.35;
@@ -9507,7 +9548,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
                 ((1.0 - fresnel) * (1.0 - smoothstep(25.0,45.0,dist)));
             if (refracting)
             {
-                const float3 floorLight = RebuiltLight(bottom,ray.Origin + bottom.t * ray.Direction,-ray.Direction,false);
+                const float3 floorLight = RebuiltLight(bottom,ray.Origin + bottom.t * ray.Direction,-ray.Direction,SurfaceLightOptions());
                 delta += (LimitRadiance(floorLight,2.0) - base) * transmission * (0.6 * (1.0 - g.w));
             }
             if (caustics)
