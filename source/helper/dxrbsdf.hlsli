@@ -128,7 +128,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
 #ifdef DXR_COMPACT_KIND
     if (!k) glossy = DXR_COMPACT_KIND != 0;
 #endif
-    float2 xi = DiffuseSample(pixelIndex ^ (k*0x51d7348du),k);
+    float2 xi = CameraPair(pixelIndex,k);
     float3 origin = ray.Origin + ray.Direction*h.t;
     float glossyRange = 64.0;
     if (glossy)

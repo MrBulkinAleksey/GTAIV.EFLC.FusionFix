@@ -205,6 +205,7 @@ def cache_report(rows):
                        "fill_queries", "mesh_nee_trace", "mesh_nee_lit",
                        "world_second_probe", "world_second_hit", "world_second_write", "world_sparse_hit",
                        "world_2m", "world_4m", "world_parent_test", "world_parent_hit",
+                       "sobol_path", "sobol_sun",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)

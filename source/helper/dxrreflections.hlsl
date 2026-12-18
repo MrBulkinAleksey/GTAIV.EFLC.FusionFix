@@ -152,6 +152,7 @@ cbuffer NeeGuides : register(b1)
     uint4 proposalMasks[2];
     float4 sunTransforms[20];
     uint4 splitOptions; // dispatch mask, mirror and clearcoat slots per generation, jobs per batch
+    uint4 cameraSobol[2];
 };
 
 cbuffer Constants : register(b0)
@@ -256,6 +257,7 @@ static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"
 #include "dxrconfidence.hlsli"
+#include "dxrsampling.hlsli"
 #ifdef DXR_RASTER
 bool CameraExperiment(uint bit)
 {
@@ -410,6 +412,25 @@ float2 DiffuseSample(uint key, uint vertex = 0u)
     uint2 shift = uint2(Hash(key),Hash(key^0x2d61abcdu));
     uint2 bits = shift + frame*stepBits;
     return (float2(bits>>9u)+0.5)*(1.0/8388608.0);
+}
+
+// Keep the pixel index intact until all sampling strategies have
+// selected a dimension. Split and inline paths must address the same pair.
+float2 CameraPair(uint pixelIndex, uint pair, bool report = true)
+{
+    uint key = pixelIndex ^ (pair == 3u ? 0x431d25a9u : pair*0x51d7348du);
+#ifdef DXR_RASTER
+    [branch] if (CameraExperiment(SobolCamera))
+    {
+        uint4 row = cameraSobol[pair>>1u];
+        uint2 value = (pair&1u) ? row.zw : row.xy;
+        uint2 bits = uint2(CameraScramble(value.x,Hash(key)),CameraScramble(value.y,Hash(key^0x2d61abcdu)));
+        if (pair == 3u) SamplingEvent(SobolSun);
+        else if (report) SamplingEvent(SobolPath);
+        return (float2(bits>>9u)+0.5)*(1.0/8388608.0);
+    }
+#endif
+    return DiffuseSample(key,pair == 3u ? 0u : pair);
 }
 
 float RadiancePeak(float3 rgb)

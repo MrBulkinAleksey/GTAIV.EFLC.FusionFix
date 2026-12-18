@@ -42,6 +42,7 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 67108864 | Adjust diffuse updates to GI variation on matte receivers. | `rate_full`, `rate_half`, `rate_quarter`, `rate_deferred` |
 | 134217728 | Probe a second irradiance slot on misses within the same memory budget. | `world_second_probe`, `world_second_hit`, `world_second_write`, `world_sparse_hit` |
 | 268435456 | Use larger plane-restricted irradiance cells on broad distant hits. | `world_2m`, `world_4m`, `world_parent_test`, `world_parent_hit` |
+| 536870912 | Use scrambled Sobol pairs for camera path segments and the primary solar disk. | `sobol_path`, `sobol_sun` |
 
 With 1048576 enabled the diffuse world cache tracks zero to seven levels of agreement. A fresh entry starts at one. Strong disagreement replaces the current estimate and forces another evaluation at the next visit. Only scores of two or higher can supply neighbour taps or replace a continuation. Four or higher allows one extra frame up to the seven-frame age limit. `world_trusted` counts exact matches with scores of four or higher, `world_uncertain` counts denied secondary reads and `world_changed` counts strong disagreement on refresh. Use the same camera target and profile flags for both runs.
 
@@ -60,6 +61,8 @@ With 67108864, compact NRD cameras use measured GI variation to schedule full, h
 With 134217728, a diffuse cache miss or an older estimate can probe a second address in the same bank. The seven-frame age bound includes promotions. Compare successful second reads with their additional bandwidth. `world_sparse_hit` counts valid lookups whose most recent write predates the preceding frame.
 
 With 268435456, broad footprints at distance can use 2 m or 4 m cells. Coarse entries include a geometric face and triangle key and always track confidence. Parent hits have their own counters. The existing interpolation bypass also disables parent lookup. Compare `world_2m`, `world_4m`, `world_parent_test` and `world_parent_hit` with illuminated patches on the same large triangle.
+
+With 536870912, camera path segments and primary sun disks use distinct scrambled Sobol pairs. The shot and frame index control the sequence. `sobol_path` counts calls that generate path samples, excluding split shader reconstruction. `sobol_sun` counts primary solar disk samples.
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 

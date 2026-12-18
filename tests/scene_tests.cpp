@@ -13,6 +13,7 @@
 #include "helper/dxrhybrid.hpp"
 #include "helper/dxrbouncesignal.hlsli"
 #include "helper/dxrconfidence.hlsli"
+#include "helper/dxrsampling.hlsli"
 #include "helper/dxrlightbudget.hpp"
 #include "helper/dxrlighthistory.hpp"
 #include <cmath>
@@ -772,6 +773,33 @@ TEST(scene_irradiance_parents_require_width_distance_and_agreement)
     CHECK(ParentTrusted(2u,3u));
 }
 
+TEST(scene_camera_sobol_stratifies_each_dimension_across_aligned_blocks)
+{
+    using namespace DxrReflections;
+    for (uint32_t base : {0u,256u,0xffffff00u})
+    {
+        bool seen[8][256]{};
+        for (unsigned f=0;f<256;++f)
+        {
+            const auto point=CameraSobol(base+f);
+            for (unsigned d=0;d<8;++d)
+            {
+                const auto bin=CameraScramble(point[d],d*0x9e3779b9u)>>24u;
+                CHECK(!seen[d][bin]);
+                seen[d][bin]=true;
+            }
+        }
+    }
+    for (unsigned step : {2u,4u,8u})
+        for (unsigned phase=0;phase<step;++phase)
+        {
+            unsigned halves=0;
+            for (unsigned i=0;i<16;++i)
+                halves |= 1u<<(CameraSobol(phase+i*step)[0]>>31u);
+            CHECK(halves==3u);
+        }
+}
+
 TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
 {
     using namespace DxrReflections;
@@ -1089,7 +1117,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"536870912",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"1073741824",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

@@ -93,6 +93,7 @@ namespace DxrReflections
     static_assert(VariableGiRate == RenderScene::CameraSampling::VariableGiRate);
     static_assert(PairedIrradiance == RenderScene::CameraSampling::PairedIrradiance);
     static_assert(CoarseIrradiance == RenderScene::CameraSampling::CoarseIrradiance);
+    static_assert(SobolCamera == RenderScene::CameraSampling::SobolCamera);
     static_assert(ExactReflectionLights == RenderScene::CameraSampling::ExactReflections);
 
     // Aggregate every fenced census, including lamps that are absent

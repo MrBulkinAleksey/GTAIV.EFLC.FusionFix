@@ -2040,7 +2040,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         glossy = false;
         throughput = splitHits[queuedJob].shift;
         spread = PixelCone()+0.08;
-        ray.Direction = DiffuseDirection(n,DiffuseSample(pixelIndex,0u));
+        ray.Direction = DiffuseDirection(n,CameraPair(pixelIndex,0u,false));
         confidence = DiffuseConfidence(n,ray.Direction,1.0);
         SetBounceSegment(h,camera.Origin+camera.Direction*h.t,RayFace(h),false,0.0,ray);
 #elif defined(DXR_SPLIT_FIRST)

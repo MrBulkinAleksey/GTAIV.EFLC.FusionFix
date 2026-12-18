@@ -80,6 +80,7 @@ DXR_FLAG AdaptiveDi = 33554432u;
 DXR_FLAG VariableGiRate = 67108864u;
 DXR_FLAG PairedIrradiance = 134217728u;
 DXR_FLAG CoarseIrradiance = 268435456u;
+DXR_FLAG SobolCamera = 536870912u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -190,7 +191,9 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(WorldTwoMetres,102,world_2m) \
     X(WorldFourMetres,103,world_4m) \
     X(WorldParentTest,104,world_parent_test) \
-    X(WorldParentHit,105,world_parent_hit)
+    X(WorldParentHit,105,world_parent_hit) \
+    X(SobolPath,106,sobol_path) \
+    X(SobolSun,107,sobol_sun)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

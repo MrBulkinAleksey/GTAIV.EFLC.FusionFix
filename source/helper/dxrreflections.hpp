@@ -14,6 +14,7 @@
 #include <iterator>
 #include "dxrscene.hpp"
 #include "dxrhybrid.hpp"
+#include "dxrsampling.hlsli"
 #include "dxrpipelines.hpp"
 #include "dxrlighthistory.hpp"
 #include "dxrspritegroups.hpp"
@@ -1639,6 +1640,11 @@ namespace DxrReflections
                 const UINT channel = cameraRays && !raster.exportGuides ? cameraDiagnostic : 0u;
                 const UINT splitOptions[4]{splitMask | (channel<<8u),LayerHistoryLayout::Mirrors,filmSlots,batchPixels};
                 std::memcpy(frameBytes+SplitOffset,splitOptions,sizeof(splitOptions));
+                if (cameraSampling & SobolCamera)
+                {
+                    const auto point=CameraSobol(cb.frame);
+                    std::memcpy(frameBytes+SobolOffset,point.data(),sizeof(point));
+                }
                 if (cameraRays && sceneView)
                 {
                     const UINT filmList = UINT((hybridInfo.features & HybridInfo::Film) != 0u);
@@ -2664,8 +2670,8 @@ namespace DxrReflections
         static constexpr UINT64 SunBytes = SunCache::Count*sizeof(SunProjection);
         static_assert(SunOffset - NeeOffset == 63088);
         static constexpr UINT64 SplitOffset = SunOffset + SunBytes;
-        static_assert(SplitOffset + 16 - NeeOffset <= 65536);
-        static constexpr UINT64 EffectsOffset = (SplitOffset + 16 + 255) & ~UINT64(255);
+        static constexpr UINT64 SobolOffset = SplitOffset + 16;
+        static constexpr UINT64 EffectsOffset = (SobolOffset + sizeof(CameraPoint) + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 
