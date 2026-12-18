@@ -72,6 +72,43 @@ namespace RayTracingSceneProtocol
         return count;
     }
 
+    // A native light bar can submit its point light even when the corona
+    // renderer culls the matching quad. Never put a visible bulb at the
+    // elevated light position. Use a current, confirmed emitter instead.
+    inline bool EmergencySprite(const float (&at)[3], std::span<const Light> lights,
+        std::span<const Sprite> submitted, Sprite& out)
+    {
+        const auto d2 = [&](const float* pos) {
+            const float x = at[0]-pos[0], y = at[1]-pos[1], z = at[2]-pos[2];
+            return x*x+y*y+z*z;
+        };
+        for (const auto& s : submitted)
+            if (d2(s.Position) < 0.04f*0.04f) return false;
+        float best = 1.5f*1.5f;
+        const Light* source = nullptr;
+        for (const auto& l : lights)
+        {
+            if (!(l.Flags & LightFlags::Emergency)) continue;
+            const float r = d2(l.Position);
+            if (!(r < best)) continue;
+            source = &l;
+            best = r;
+        }
+        if (!source) return false;
+        const auto& c = source->Color;
+        const float peak = (std::max)({c[0],c[1],c[2]});
+        if (!(peak > 0.f) || !std::isfinite(peak)) return false;
+        out = {};
+        out.Radius = 0.14f;
+        out.Opacity = 1.f;
+        for (unsigned k=0;k<3;++k)
+        {
+            out.Position[k] = at[k];
+            out.Color[k] = c[k]*(std::min)(1.f,8.f/peak);
+        }
+        return true;
+    }
+
     constexpr bool RearLampPair(const Light& light, uint32_t channel)
     {
         // VehicleBeamHistoryKey preserves the exact submission when the

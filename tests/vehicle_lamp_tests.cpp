@@ -181,3 +181,23 @@ TEST(camera_headlights_use_lamp_spacing_direction_and_range)
     CHECK(Adapter::HeadlightSprites(light,eye,sprites) == 1);
     CHECK(sprites[0].Radius > 0.18f && sprites[0].Opacity > 0.f && sprites[0].Opacity < combined);
 }
+
+TEST(emergency_sprite_requires_matching_flash_and_preserves_native_coverage)
+{
+    Adapter::Light l{};
+    l.Flags = Flags::Emergency;
+    l.Position[2] = 2.f;
+    l.Color[2] = 16.f;
+    l.Color[0] = 2.f;
+    const float bulb[3]{0.4f,0.f,1.f};
+    Adapter::Sprite s{};
+    CHECK(!Adapter::EmergencySprite(bulb,{}, {},s));
+    CHECK(Adapter::EmergencySprite(bulb,{&l,1},{},s));
+    CHECK(s.Position[2] == 1.f && s.Color[2] == 8.f && s.Color[0] == 1.f);
+    CHECK(!Adapter::EmergencySprite(bulb,{&l,1},{&s,1},s));
+    l.Position[0] = 5.f;
+    CHECK(!Adapter::EmergencySprite(bulb,{&l,1},{},s));
+    l.Position[0] = 0.f;
+    l.Flags = Flags::Vehicle;
+    CHECK(!Adapter::EmergencySprite(bulb,{&l,1},{},s));
+}

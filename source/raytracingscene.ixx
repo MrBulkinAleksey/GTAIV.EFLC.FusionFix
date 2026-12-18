@@ -404,6 +404,10 @@ namespace
         }
     }
 
+    struct SirenPosition { float xyz[3]; uint32_t frame; };
+    std::mutex sirenLock;
+    std::array<SirenPosition, 256> sirenPositions{};
+    uint32_t sirenCursor = 0;
     struct EmergencyLights
     {
         float positions[128][3];
@@ -417,6 +421,7 @@ namespace
         std::shared_ptr<const Snapshot> snapshot;
         std::vector<rage::CLightSource> lights;
         EmergencyLights flashes{};
+        std::vector<SirenPosition> emitters;
         bool hidePlayerHead = false;
         uint32_t signals = 0;
     };
@@ -4410,6 +4415,14 @@ namespace
             slot.hidePlayerHead = FirstPersonHidesHead();
             slot.signals = SignalRows();
             slot.flashes.count = CopyEmergencyLightPositions(slot.flashes.positions, std::size(slot.flashes.positions));
+            slot.emitters.clear();
+            if (slot.flashes.count && CTimer::m_frameCount)
+            {
+                const auto stamp = *CTimer::m_frameCount;
+                std::lock_guard guard(sirenLock);
+                for (const auto& emitter : sirenPositions)
+                    if (emitter.frame && emitter.frame == stamp) slot.emitters.push_back(emitter);
+            }
             slot.lights.resize(address > 0x10000 && count <= 4096 ? count : 0);
             if (!slot.lights.empty() && !Copy(slot.lights.data(), address, count * sizeof(rage::CLightSource)))
                 slot.lights.clear();
@@ -4550,10 +4563,6 @@ namespace
     // A single vehicle fill can represent many independent rotating lenses.
     // Identify them at the six native corona calls, then take the actual size,
     // intensity and colour from the game's double-buffered render list.
-    struct SirenPosition { float xyz[3]; uint32_t frame; };
-    std::mutex sirenLock;
-    std::array<SirenPosition, 256> sirenPositions{};
-    uint32_t sirenCursor = 0;
     struct SirenQuad { Protocol::Sprite sprite; float toward; };
     std::vector<SirenQuad> sirenQuads;
     uint32_t sirenFrame = 0;
@@ -4572,11 +4581,13 @@ namespace
     void SelectSirens(const uint8_t* list, int32_t count, std::vector<uint32_t>& replay)
     {
         const auto* target = RenderSkip::CurrentTarget();
-        if (!target || std::strcmp(target, "FullScreenCopy") || !CTimer::m_frameCount) return;
-        const bool ssr = RenderSkip::pReflectionHistory && RenderSkip::pReflectionHistory(true);
+        if (!CTimer::m_frameCount) return;
+        const bool main = target && !std::strcmp(target,"FullScreenCopy");
+        const bool ssr = main && RenderSkip::pReflectionHistory && RenderSkip::pReflectionHistory(true);
         if (!ssr && !reflectionsEnabled.load(std::memory_order_relaxed)) return;
-        sirenFrame = FrameHistory::Frame();
-        sirenQuads.clear();
+        const auto serial = FrameHistory::Frame();
+        if (serial != sirenFrame) sirenQuads.clear();
+        sirenFrame = serial;
         const uint32_t frame = *CTimer::m_frameCount;
         std::array<SirenPosition, 256> recent;
         size_t used = 0;
@@ -4596,8 +4607,14 @@ namespace
             if (!(values[3] > 0 && values[3] < 100 && values[4] > 0 && std::isfinite(values[4]))) continue;
             for (size_t j = 0; j < used; ++j)
             {
-                if (std::memcmp(recent[j].xyz, values, 3 * sizeof(float))) continue;
+                const auto* at = recent[j].xyz;
+                const float dx = at[0]-values[0], dy = at[1]-values[1], dz = at[2]-values[2];
+                if (!(dx*dx+dy*dy+dz*dz < 0.005f*0.005f)) continue;
                 if (ssr) replay.push_back(uint32_t(i));
+                if (std::ranges::any_of(sirenQuads,[&](const auto& q) {
+                    return q.toward == values[5] && q.sprite.Radius == values[3] &&
+                        !std::memcmp(q.sprite.Position,values,3*sizeof(float));
+                })) break;
                 SirenQuad quad{};
                 std::copy_n(values, 3, quad.sprite.Position);
                 quad.sprite.Radius = values[3];
@@ -4927,7 +4944,8 @@ namespace
 #include "dxrdistant.inl"
 
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted,
-        std::span<const Protocol::Light> apertures)
+        std::span<const Protocol::Light> apertures, std::span<const Protocol::Light> lights,
+        std::span<const SirenPosition> emitters)
     {
         namespace Sprites = RenderScene::ReflectionSprites;
         auto& fx = out.Fx;
@@ -4951,6 +4969,13 @@ namespace
             }
         }
         sirenQuads.clear();
+        for (const auto& emitter : emitters)
+        {
+            if (fx.Particles >= 56) break;
+            Protocol::Sprite flash{};
+            if (Protocol::EmergencySprite(emitter.xyz,lights,{fx.Particle,fx.Particles},flash))
+                Sprites::Add(out,flash,0.f,0.f,0.12f);
+        }
         std::sort(spriteDraws.begin(),spriteDraws.end(),[&](const auto& a, const auto& b) {
             const auto weight=[&](const auto& s) {
                 return std::abs(s.Opacity)*s.Radius*s.Radius/(1.f+distance2(s.Position,out.EyePosition));
@@ -5272,7 +5297,8 @@ namespace
             for (auto& light : lights)
                 if (light.Flags & Protocol::LightFlags::Vehicle)
                     apertures.push_back(snapshot ? Protocol::BindVehicleLamps(light,snapshot->lamps) : light);
-        FillSprites(out, submitted, apertures);
+        FillSprites(out,submitted,apertures,lights,matched && emergency ?
+            std::span<const SirenPosition>(renderedScene.emitters) : std::span<const SirenPosition>{});
         out.PostFxGrade[3] = screenFadeAlpha.load(std::memory_order_relaxed);
         out.PostFxScreen[3] = damageVignette.load(std::memory_order_relaxed);
         if (const auto key = cinematicKey.load())
