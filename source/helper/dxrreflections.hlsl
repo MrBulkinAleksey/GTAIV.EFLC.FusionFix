@@ -261,6 +261,17 @@ Texture2D<float4> gbufferNormal : register(t3);
 Texture2D<float4> gbufferSpecular : register(t4);
 ByteAddressBuffer surfaceNormals : register(t5);
 ByteAddressBuffer instanceMeta : register(t6);
+#ifdef DXR_RASTER
+RWStructuredBuffer<uint> rasterCounts : register(u37);
+// Above the largest possible pair of indirect command lists. The readback
+// is fenced per slot and never controls visibility or cache validity.
+static const uint GeometryHeader = 655376u;
+void ReportGeometry(uint offset,uint kind)
+{
+    uint bit=(offset*2654435761u)>>18u;
+    InterlockedOr(rasterCounts[GeometryHeader+1u+kind*512u+bit/32u],1u<<(bit%32u));
+}
+#endif
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 SamplerState anisoSampler : register(s1);
@@ -2574,6 +2585,9 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     uint instanceId = masked.CommittedInstanceID();
+#ifdef DXR_RASTER
+    if (WaveIsFirstLane() && rasterCounts[GeometryHeader]) ReportGeometry(instanceMeta.Load(instanceId*MetaStride),3u);
+#endif
     uint info = instanceMeta.Load(instanceId * MetaStride + 88u);
     building = (info & 1u) != 0u;
     if (info >> 1u) key = 1u + 4u*instanceId + (masked.CommittedPrimitiveIndex() & 3u);
@@ -5513,7 +5527,13 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
     }
     else if (!mirror) return false;
     HitInfo hit;
+#ifdef DXR_RASTER
+    bool refineMirror = mirror && (rasterCounts[GeometryHeader]&2u);
+    bool found = TraceMaterial(ray,RAY_FLAG_NONE,false,hit,false,refineMirror ? CameraMask : WorldMask);
+    if (found && mirror && rasterCounts[GeometryHeader] && WaveIsFirstLane()) ReportGeometry(hit.meshKey,1u);
+#else
     bool found = TraceMaterial(ray,RAY_FLAG_NONE,false,hit);
+#endif
     float distanceHit = found ? hit.t : ray.TMax;
     float3 background;
     if (found) background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,false,false,true);

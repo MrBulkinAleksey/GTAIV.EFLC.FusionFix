@@ -20,6 +20,8 @@
 #include <optional>
 #include <unordered_set>
 #include <vector>
+#include <shlobj.h>
+#include "renderer/geometry_stream.hpp"
 #include "renderer/writer.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/acceleration.hpp"
@@ -139,6 +141,10 @@ namespace DxrScene
                 QueryPerformanceCounter(&begin);
                 if (firstBuild) log("DXR opacity maps: %s",hardwareOpacity ? "hardware + shader" : "shader");
                 const auto built = Build(warmingUp);
+                if (detail.stream && DetailEnabled() && buildTick%300u==0)
+                    log("Geometry pages: %u visible, %u waiting, %zu resident, %.1f MiB, %llu generated, %llu from disk",
+                        detail.active,detail.waiting,detail.pages.size(),detail.bytes/1048576.0,
+                        detail.stream->generated.load(),detail.stream->diskHits.load());
                 QueryPerformanceCounter(&end);
                 const unsigned paths = unsigned(gpuLists) | (shadowCount ? 2u : 0u);
                 if (paths != lastSubsetPaths)
@@ -201,6 +207,15 @@ namespace DxrScene
         ID3D12Resource* ShadowTop() const { return shadowCount ? shadowTop.Get() : Top(); }
         ID3D12Resource* PaneTop() const { return subsetCounts[0] ? subsets[0].Get() : Top(); }
         ID3D12Resource* EmitterTop() const { return subsetCounts[1] ? subsets[1].Get() : Top(); }
+        void ReadDetailFeedback(const void* data) const
+        {
+            std::memcpy(&detail.feedback,data,sizeof(detail.feedback));
+        }
+        void DetailViewport(UINT height) const { detail.halfHeight=0.5f*float(height); }
+        bool DetailEnabled() const { return (sceneEpoch & Protocol::DetailEpoch)!=0; }
+        // A primary-only exclusion (for example a first-person head) must
+        // remain visible to reflected rays.
+        bool DetailReflections() const { return detail.active && !detail.hidden; }
         ID3D12Resource* SurfaceNormals() const { return normalBuffer.Get(); }
         uint32_t SurfaceNormalWords() const { return normalWords; }
         ID3D12Resource* SurfaceUvs() const { return normalBuffer.Get(); }
@@ -542,6 +557,8 @@ namespace DxrScene
             float bounds[2][3]{};
             ComPtr<ID3D12Resource> result;
             uint64_t bytes;
+            uint32_t sourceFlags = 0, requestedAt = 0;
+            uint64_t availableAfter = 0;
             uint32_t unusedSince = 0;
             uint32_t instanceMasks = 0; // conservative union for in-place BLAS updates
             std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
@@ -633,6 +650,7 @@ namespace DxrScene
             const uint8_t* data;
             const uint8_t* palette = nullptr;
         };
+#include "dxrdetail.inl"
         std::vector<MeshUpload> meshUploads;
         std::vector<Bottom*> updatedBottoms;
         std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
@@ -1235,7 +1253,7 @@ namespace DxrScene
             if (begin == end) return;
             auto key = [&](uint32_t i)
             {
-                const auto& item = shared->Instances[i];
+                const auto& item = sceneInput[i];
                 uint32_t location = 0;
                 if (fixed)
                     for (auto& row : item.Transform)
@@ -2025,7 +2043,7 @@ namespace DxrScene
         }
 #endif
 
-        bool BuildBottom(const MeshUpload& input, uint32_t& requiredBytes)
+        bool BuildBottom(const MeshUpload& input, uint32_t& requiredBytes, bool detailPage = false)
         {
             const auto& mesh = input.mesh;
             const auto* data = input.data;
@@ -2101,6 +2119,9 @@ namespace DxrScene
             const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
             if (bytes > limit)
                 return false;
+            // Leave room for streaming base meshes, including a teleport burst.
+            if (detailPage && (detail.bytes+bytes>(std::min)(uint64_t(worldBudget)/10,uint64_t(64)<<20) ||
+                taken+bytes>limit*7/10)) return false;
             requiredBytes = static_cast<uint32_t>(bytes);
             if (taken > limit - bytes)
                 return false;
@@ -2261,7 +2282,10 @@ namespace DxrScene
             }
 
             const uint64_t scratchCapacity = bottomScratch ? bottomScratch->GetDesc().Width : 0;
-            if (sizes.ScratchDataSizeInBytes > scratchCapacity)
+            ComPtr<ID3D12Resource> pageScratch;
+            if (detailPage)
+                pageScratch = Buffer(sizes.ScratchDataSizeInBytes,false,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            else if (sizes.ScratchDataSizeInBytes > scratchCapacity)
             {
                 if (bottomScratch)
                     staging.push_back(std::move(bottomScratch));
@@ -2271,9 +2295,15 @@ namespace DxrScene
             auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
             if (result) result->SetName(dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic");
             build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
-            build.ScratchAccelerationStructureData = bottomScratch->GetGPUVirtualAddress();
+            build.ScratchAccelerationStructureData = (detailPage ? pageScratch.Get() : bottomScratch.Get())->GetGPUVirtualAddress();
             const bool emitCompact = false;
-            if (emitCompact)
+            if (detailPage)
+            {
+                detail.batch.list->BuildRaytracingAccelerationStructure(&build,0,nullptr);
+                detail.batch.retained.push_back(std::move(pageScratch));
+                detail.batch.retained.push_back(std::move(upload));
+            }
+            else if (emitCompact)
             {
                 EnsureCompactBuffers();
                 if (compactInfoGpu && compactInfoReadback)
@@ -2290,9 +2320,13 @@ namespace DxrScene
             }
             else
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-            Barrier(bottomScratch.Get());
-            staging.push_back(std::move(upload));
+            if (!detailPage)
+            {
+                Barrier(bottomScratch.Get());
+                staging.push_back(std::move(upload));
+            }
             Bottom entry{};
+            entry.sourceFlags = mesh.Flags;
             entry.result = std::move(result);
             entry.bytes = bytes;
             entry.normals = std::move(normals);
@@ -2370,7 +2404,14 @@ namespace DxrScene
             entry.vertexState = vertexState;
             entry.indexBuffer = std::move(persistentIb);
             entry.updateScratchBytes = (std::max)(sizes.UpdateScratchDataSizeInBytes, UINT64(256));
-            bottoms.emplace(mesh.Id, std::move(entry));
+            if (detailPage)
+            {
+                entry.availableAfter=detail.batch.serial+1;
+                entry.requestedAt=buildTick;
+                detail.pages.emplace(mesh.Id,std::move(entry));
+                detail.bytes+=bytes;
+            }
+            else bottoms.emplace(mesh.Id, std::move(entry));
             residentBytes += bytes;
             if (storefront)
                 residentStorefrontBytes += bytes;
@@ -2493,12 +2534,13 @@ namespace DxrScene
                 normalWords = 0;
                 added.clear();
                 ++repacks;
-                for (auto& [id, mesh] : bottoms)
-                {
-                    mesh.triangleOffset = normalWords;
-                    normalWords += mesh.Words();
-                    added.push_back(&mesh);
-                }
+                for (auto* pool : {&bottoms,&detail.pages})
+                    for (auto& [id, mesh] : *pool)
+                    {
+                        mesh.triangleOffset = normalWords;
+                        normalWords += mesh.Words();
+                        added.push_back(&mesh);
+                    }
                 const uint64_t required = uint64_t(normalWords) * 4;
                 if (required > normalCapacityBytes)
                 {
@@ -2683,6 +2725,7 @@ namespace DxrScene
             drift = 0;
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
                 bottoms.size(), residentBytes / 1048576.0, residentTextures);
+            ResetDetail();
             bottoms.clear();
             opacitySlots.clear();
             staging.clear();
@@ -2916,10 +2959,12 @@ namespace DxrScene
                     }
                     FreeWords(bottom.triangleOffset, bottom.Words());
                     ++evictions;
+                    ForgetDetailAsset(it->first);
                     it = bottoms.erase(it);
                 }
                 evicted = bottoms.size() != beforeEvict;
             }
+            evicted |= TrimDetail();
             Check(allocator->Reset(), "could not reset scene allocator");
             Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
             frameCompactCount = 0;
@@ -3008,6 +3053,9 @@ namespace DxrScene
             if (newBottoms || !updatedBottoms.empty())
                 Barrier(nullptr);
 
+            const size_t baseAdded = added.size();
+            PrepareDetail(added);
+            const bool pageUpload = added.size()!=baseAdded;
             UploadAttributes(added, updatedBottoms);
 
             void* mapped = nullptr;
@@ -3015,21 +3063,27 @@ namespace DxrScene
             const D3D12_RANGE noRead{ 0, 0 };
             // Upload-only requests have no TLAS slot. A pinned static suffix can
             // still be reused if its input is identical and the prefix is dense.
-            const auto dense = [&](const auto& inst) { return !inst.ResidencyOnly() && bottoms.contains(inst.Id); };
-            const auto dynamic = shared->DynamicCount;
-            const auto total = shared->InstanceCount;
-            const auto* prefixBegin = shared->Instances;
+            const auto dynamic = detail.dynamic;
+            const auto total = detail.active ? uint32_t(detail.expanded.size()) : shared->InstanceCount;
+            sceneInput = detail.active ? detail.expanded.data() : shared->Instances;
+            const auto* prefixBegin = sceneInput;
+            const auto dense = [&](const auto& inst) {
+                const bool page = detail.active && detail.roles[&inst-prefixBegin];
+                return !inst.ResidencyOnly() && (page ? detail.pages : bottoms).contains(inst.Id);
+            };
+            // Feedback can change topology even on a producer motion packet.
+            const bool motionPacket = shared->MotionOnly && detail.layout==detail.previousLayout;
             const auto* fixed = prefixBegin + dynamic;
             const bool pinnedTail = previousStaticPins && previousDynamicCount == dynamic &&
                 previousDescs.size() == total && placedInstances + previousStaticPins == total &&
                 staticPacket.size() == total-dynamic &&
-                (shared->MotionOnly || !std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)));
+                (motionPacket || !std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)));
             const bool comparable = previousDescs.size() == total && !residentMeta.empty() &&
                 (placedInstances == total || pinnedTail);
             // Compaction can move a BLAS without changing its mesh ID. A
             // texture delta can invalidate coverage without changing a slot.
             const bool sameOrdering = options.stableSlots == !slotOrder.empty();
-            const bool motion = shared->MotionOnly && sameOrdering && !evicted && !staticDiffuseChanged && !newBottoms &&
+            const bool motion = motionPacket && sameOrdering && !evicted && !staticDiffuseChanged && !newBottoms && !pageUpload &&
                 dynamic <= total && comparable && previousDynamicCount == dynamic &&
                 std::all_of(prefixBegin,fixed,dense);
             const bool ordered = options.stableSlots;
@@ -3045,7 +3099,7 @@ namespace DxrScene
                     (total > dynamic && std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)) != 0);
                 const bool sameTail = ordered && oldSize == total && previousDynamicCount == dynamic &&
                     total > dynamic && !geometryChanged;
-                reuseStatic = sameTail && comparable && !newBottoms && !staticDiffuseChanged && !evicted &&
+                reuseStatic = sameTail && comparable && !newBottoms && !pageUpload && !staticDiffuseChanged && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
                     std::all_of(prefixBegin,fixed,dense);
                 if (ordered)
@@ -3080,8 +3134,8 @@ namespace DxrScene
                 movingGlass = false;
                 fullRevision = revision;
                 previousStaticPins = 0;
-                previousDescs.resize(shared->InstanceCount);
-                previousMeshes.resize(shared->InstanceCount);
+                previousDescs.resize(total);
+                previousMeshes.resize(total);
             }
             uint32_t changed = 0, changedMasks = 0;
             uint32_t poseMasks = 0;
@@ -3095,7 +3149,7 @@ namespace DxrScene
             const bool indexed = !(disabled & Protocol::PerfDisable::InstanceIndex);
             const bool consecutive = lastMotionFrame + 1u == shared->Frame.FrameIndex;
             std::map<TransformKey, size_t> previousSlots;
-            if (!motion && consecutive && shared->DynamicCount)
+            if (!motion && consecutive && dynamic)
             {
                 if (indexed)
                 {
@@ -3112,7 +3166,7 @@ namespace DxrScene
                             previousSlots.emplace(TransformKey{lastTransforms[j].Id, lastTransforms[j].Owner}, j);
             }
             const size_t known = residentMeta.size();
-            if (known < shared->InstanceCount) residentMeta.resize(shared->InstanceCount);
+            if (known < total) residentMeta.resize(total);
             // Merge small holes. Bound the number of copies even on fragmented packets.
             struct Span { uint32_t start, end; };
             Span ranges[24]{};
@@ -3139,14 +3193,16 @@ namespace DxrScene
             for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
             {
                 const uint32_t i = slotOrder.empty() ? slotNumber : slotOrder[slotNumber];
-                const auto& instance = shared->Instances[i];
+                const auto& instance = sceneInput[i];
                 if (instance.ResidencyOnly())
                 {
                     if (i >= dynamic) ++previousStaticPins;
                     continue;
                 }
-                const auto found = bottoms.find(instance.Id);
-                if (found == bottoms.end())
+                const bool page = detail.active && detail.roles[i];
+                auto& pool = page ? detail.pages : bottoms;
+                const auto found = pool.find(instance.Id);
+                if (found == pool.end())
                     continue;
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
@@ -3197,11 +3253,12 @@ namespace DxrScene
                     desc.InstanceMask = instance.CameraVisible() ? TopPlan::MediumMask : 0u;
                     if (desc.InstanceMask) media[i < dynamic] = true;
                 }
+                else if (page && detail.roles[i]==1) desc.InstanceMask = CameraMask;
                 else if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
                 storefronts += storefront;
                 if (storefront)
                 {
-                    if (i < shared->DynamicCount || found->second.dynamic) movingGlass = true;
+                    if (i < dynamic || found->second.dynamic) movingGlass = true;
                     else if (!motion)
                     {
                         auto& box = glassBounds.emplace_back();
@@ -3287,7 +3344,7 @@ namespace DxrScene
                     QueryBox box{};
                     box.kind = (desc.InstanceMask & 10u) ? 0u : 1u;
                     WorldBounds(bottom,desc.Transform,box);
-                    if (i < shared->DynamicCount)
+                    if (i < dynamic)
                         queryBoxes[1].push_back(box);
                     else
                     {
@@ -3310,7 +3367,7 @@ namespace DxrScene
                 const auto tris = static_cast<uint32_t>(bottom.normals.size());
                 // The static tail survives motion packets. Exclude banded emitters and moving lights.
                 const auto band = instance.MaterialSlots & Protocol::EmissionBandMask;
-                if (!motion && i >= shared->DynamicCount && !bottom.dynamic && emissive && texSlot && !storefront &&
+                if (!motion && i >= dynamic && !bottom.dynamic && emissive && texSlot && !storefront &&
                     !(instance.Flags & (Protocol::MaterialTraits::DynamicRigid | Protocol::MaterialTraits::DynamicSkinned |
                         Protocol::MaterialTraits::ControlledEmitter)) &&
                     !(emissiveOnly && band && band <= Protocol::MaxEmissionBands))
@@ -3371,7 +3428,7 @@ namespace DxrScene
                     meta.motionAndNormals = (meta.triangleOffset + tris) << 1;
                 else if (bottom.smoothOffset)
                     meta.motionAndNormals = (meta.uvOffset + bottom.smoothOffset) << 1;
-                if (i < shared->DynamicCount)
+                if (i < dynamic)
                 {
                     // An unkeyed delta retains its packet slot. Do not match
                     // two copies of the same mesh just because their IDs agree.
@@ -3398,7 +3455,7 @@ namespace DxrScene
                 if (instance.VertexTint() && bottom.colors) meta.extraFlags |= 2u;
                 if (instance.CameraAlbedo()) meta.extraFlags |= 4u;
                 if (desc.InstanceMask & TopPlan::MediumMask) meta.extraFlags |= 8u;
-                meta.blockerInfo = i >= shared->DynamicCount && !bottom.dynamic &&
+                meta.blockerInfo = i >= dynamic && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;
                 if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&
                     !(instance.Surface & Protocol::SurfaceFlags::LodTransition))
@@ -3414,7 +3471,7 @@ namespace DxrScene
                 meta.extraFlags |= instance.SpecularWeightExponent() << 5;
                 meta.meshSlot = (coating || maskedFinish || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (8u | TopPlan::MediumMask | TopPlan::ReflectorMask))) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
-                if ((instance.Owner || motion) && i < shared->DynamicCount && consecutive)
+                if ((instance.Owner || motion) && i < dynamic && consecutive)
                 {
                     const auto matches = [&](size_t slotIndex)
                     {
@@ -3507,7 +3564,7 @@ namespace DxrScene
                 queryBoxes[0].resize(staticBoxes);
                 staticGridValid = false;
             }
-            lastTransforms.assign(shared->Instances, shared->Instances + (std::min)(shared->DynamicCount, shared->InstanceCount));
+            lastTransforms.assign(sceneInput, sceneInput + (std::min)(dynamic, total));
             lastMotionFrame = shared->Frame.FrameIndex;
             const uint32_t count = reuseStatic ? placedInstances : placed;
             // Some requested BLAS may not be resident on a full packet.
@@ -3558,7 +3615,7 @@ namespace DxrScene
                     instanceBytes += gpuLists ? 16ull*((count+63)/64) :
                         uint64_t(subsetCounts[0]+subsetCounts[1])*sizeof(*descs);
                 }
-                UploadDescriptors(descs,count,shared->DynamicCount,reuseStatic,
+                UploadDescriptors(descs,count,dynamic,reuseStatic,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
                 instances->Unmap(0, nullptr);
             }
@@ -3721,7 +3778,7 @@ namespace DxrScene
                 list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
             }
             Check(list->Close(), "could not close scene build");
-            if ((placed && dirty) || dirtyBytes || horizonUploaded || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            if (pageUpload || (placed && dirty) || dirtyBytes || horizonUploaded || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
                 if (pendingCopyWait && copyFence)
                 {

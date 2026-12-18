@@ -39,6 +39,10 @@ namespace RenderScene
         if (mode == RenderMode::PathTracing) return 22u;
         return 0u;
     }
+    // Retain indexed streams for optional CPU refinement and GPU page feedback.
+    // Producers change the scene epoch on a toggle so a warm BLAS is never
+    // missing the original indices. No additional packet payload is required.
+    constexpr uint32_t DetailEpoch = 0x20000000u;
     constexpr uint32_t RasterEpoch = 0x80000000u;
     constexpr size_t MaxInstances = 32768;
     constexpr size_t GeometryCapacity = 6u << 20;

@@ -1,0 +1,440 @@
+// Private members of Scene. Page BLAS use a separate ID space and compute
+// queue. Only the scene queue uploads attributes and publishes instances.
+struct DetailBatch
+{
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList4> list;
+    ComPtr<ID3D12Fence> fence;
+    std::vector<ComPtr<ID3D12Resource>> retained;
+    uint64_t serial=0;
+    bool failed=false,opened=false;
+    bool Ready() const { return !serial || (fence && fence->GetCompletedValue()>=serial); }
+    void Drain()
+    {
+        if (!Ready())
+        {
+            HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if (done && SUCCEEDED(fence->SetEventOnCompletion(serial,done)))
+                WaitForSingleObject(done,INFINITE);
+            else while (!Ready()) Sleep(1);
+            if (done) CloseHandle(done);
+        }
+        retained.clear();
+    }
+    bool Begin(ID3D12Device5* dev)
+    {
+        if (opened) return true;
+        if (failed || !Ready()) return false;
+        failed=true;
+        retained.clear();
+        D3D12_COMMAND_QUEUE_DESC desc{};
+        desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        if (!queue && FAILED(dev->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue)))) return false;
+        if (!fence && FAILED(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)))) return false;
+        if (!allocator && FAILED(dev->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&allocator)))) return false;
+        if (FAILED(allocator->Reset())) return false;
+        if (list)
+        {
+            if (FAILED(list->Reset(allocator.Get(),nullptr))) return false;
+        }
+        else if (FAILED(dev->CreateCommandList(0,desc.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list)))) return false;
+        failed=false;
+        opened=true;
+        return true;
+    }
+    void Submit()
+    {
+        if (!opened) return;
+        opened=false;
+        D3D12_RESOURCE_BARRIER ready{};
+        ready.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        list->ResourceBarrier(1,&ready);
+        Check(list->Close(),"close geometry page batch");
+        ID3D12CommandList* batch[]={list.Get()};
+        queue->ExecuteCommandLists(1,batch);
+        Check(queue->Signal(fence.Get(),serial+1),"signal geometry page batch");
+        ++serial;
+    }
+};
+struct PageSlot
+{
+    uint64_t id[3]{};
+    unsigned last=0;
+    uint32_t touched=0;
+    std::shared_ptr<Protocol::Detail::Ticket> pending;
+    unsigned requested=0,failed=0;
+};
+struct DetailAsset
+{
+    std::shared_ptr<Protocol::Detail::Asset> asset;
+    std::vector<PageSlot> slots;
+    uint32_t seen=0;
+};
+struct DetailState
+{
+    DetailBatch batch;
+    std::unordered_map<uint64_t,Bottom> pages;
+    std::unordered_map<uint64_t,DetailAsset> assets;
+    std::unique_ptr<Protocol::Detail::Stream> stream;
+    Protocol::Detail::View view;
+    mutable Protocol::Detail::Feedback feedback;
+    mutable float halfHeight=540.f;
+    std::vector<Protocol::Instance> expanded;
+    std::vector<uint8_t> roles;
+    std::vector<std::pair<unsigned,uint64_t>> layout,previousLayout;
+    uint32_t dynamic=0;
+    uint64_t clock=0,nextId=0,bytes=0,sourceBytes=0;
+    unsigned active=0,waiting=0,tickets=0;
+    bool hidden=false;
+    bool disabled=false;
+    ~DetailState() { batch.Drain(); }
+} detail;
+
+const Protocol::Instance* sceneInput=nullptr;
+
+static bool DetailCandidate(const Protocol::Instance& item)
+{
+    namespace F=Protocol::InstanceFlags;
+    namespace S=Protocol::SurfaceFlags;
+    return item.CameraVisible() && !item.ResidencyOnly() && !item.PlanarReflector() &&
+        !item.EmitterCover() && !Protocol::ClosedMedium(item) &&
+        !(item.Flags&(F::ThinTransmissive|F::ThinGlass|F::Layer|F::Emissive|F::EmissiveOnly|
+            F::DynamicSkinned|F::GroundCover|F::Strands|F::CutoutGrid|F::ThinSubsurface)) &&
+        !(item.Surface&(S::Skin|S::DamageWeights|S::LodTransition|S::PbrMaps));
+}
+
+static float DetailHeight(uint32_t profile,Protocol::Detail::V uv)
+{
+    if (!profile || profile>SurfaceAtlas::Count) return 0.f;
+    // The existing atlas carries normalized contrast, not metric heights.
+    // Use its low-frequency relief with small explicit amplitudes in metres.
+    static const auto atlas=[]{
+        std::vector<uint32_t> data(SurfaceAtlas::SliceWords*SurfaceAtlas::Count);
+        for (unsigned i=0;i<SurfaceAtlas::Count;++i)
+            SurfaceAtlas::Generate(i,data.data()+i*SurfaceAtlas::SliceWords);
+        return data;
+    }();
+    constexpr float amplitude[]={0.003f,0.002f,0.006f,0.004f};
+    const auto x=unsigned(int(std::floor(uv.x*256.f)))&63u;
+    const auto y=unsigned(int(std::floor(uv.y*256.f)))&63u;
+    auto packed=atlas[(profile-1)*SurfaceAtlas::SliceWords+65536+16384+y*64+x];
+    return (float(packed>>24)/127.5f-1.f)*amplitude[profile-1];
+}
+
+bool StartDetail()
+{
+    if (detail.disabled) return false;
+    if (detail.stream) return true;
+    try
+    {
+        std::filesystem::path path;
+        wchar_t folder[MAX_PATH]{};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,SHGFP_TYPE_CURRENT,folder)))
+            path=std::filesystem::path(folder)/L"RenderScene"/L"Geometry-v1";
+        detail.stream=std::make_unique<Protocol::Detail::Stream>(path,DetailHeight);
+        return true;
+    }
+    catch (...) { detail.disabled=true; return false; }
+}
+
+// Reconstruct the original per-vertex streams from retained raster data.
+// This works after the publisher has forgotten the original upload packet.
+static bool DetailSource(const Bottom& b,const Protocol::Instance& item,Protocol::Detail::Source& out)
+{
+    namespace G=Protocol::GeometryFlags;
+    namespace S=Protocol::SurfaceFlags;
+    if (!b.rasterOffset || b.dynamic || b.cutout || b.emissive || b.storefront ||
+        b.indices>3*Protocol::Detail::FacesPerPage*Protocol::Detail::MaxPages || b.vertices>65536) return false;
+    const auto first=b.rasterOffset-b.NormalWords();
+    const auto positionWords=b.vertices*3u;
+    if (size_t(first)+positionWords+b.indices>b.uvs.size()) return false;
+    out.mesh={0,b.vertices,b.indices,b.sourceFlags,0};
+    const uint32_t profile=(item.Surface&S::Pbr) ? (item.Reserved>>24)&7u : 0u;
+    out.profile=profile<=4 ? profile : 0u;
+    if (item.Surface&S::SecondUV)
+        out.auxiliary=item.VertexTint()?Protocol::Detail::Auxiliary::UV10Rgb4:Protocol::Detail::Auxiliary::SecondUV;
+    out.bevel=(item.Flags&Protocol::InstanceFlags::DynamicRigid)?0.002f:
+        (item.Flags&(Protocol::InstanceFlags::Masonry|Protocol::InstanceFlags::Pavement))?0.009f:0.005f;
+    out.words.resize(size_t(Protocol::GeometryPayload(out.mesh)/4));
+    auto* dst=out.words.data();
+    std::copy_n(b.uvs.data()+first,positionWords+b.indices,dst);
+    const auto* indices=dst+positionWords;
+    unsigned base=positionWords+b.indices;
+    auto unpack=[&](uint32_t flag,uint32_t offset){
+        if (!(out.mesh.Flags&flag)) return true;
+        if (size_t(offset)+b.indices>b.uvs.size()) return false;
+        for (uint32_t j=0;j<b.indices;++j)
+        {
+            if (indices[j]>=b.vertices) return false;
+            dst[base+indices[j]]=b.uvs[offset+j];
+        }
+        base+=b.vertices;
+        return true;
+    };
+    const auto uv=b.indices/3;
+    return unpack(G::HasUvs,uv) && unpack(G::HasColors,uv+b.indices) && unpack(G::HasNormals,uv+b.smoothOffset);
+}
+
+void ForgetDetailAsset(uint64_t id)
+{
+    if (auto node=detail.assets.extract(id))
+    {
+        detail.sourceBytes-=node.mapped().asset->src.words.size()*4ull;
+        for (auto& slot:node.mapped().slots) if (slot.pending) --detail.tickets;
+    }
+}
+
+bool TrimDetail()
+{
+    if (detail.pages.empty() && detail.assets.empty()) return false;
+    bool removed=false;
+    auto completed=detail.batch.fence?detail.batch.fence->GetCompletedValue():0;
+    for (auto it=detail.pages.begin();it!=detail.pages.end();)
+    {
+        auto& page=it->second;
+        if (page.availableAfter>completed || (!pressure && buildTick-page.requestedAt<90u)) { ++it; continue; }
+        RetireResource(std::move(page.result));
+        FreeWords(page.triangleOffset,page.Words());
+        detail.bytes-=page.bytes;
+        residentBytes-=page.bytes;
+        it=detail.pages.erase(it);
+        removed=true;
+    }
+    for (auto it=detail.assets.begin();it!=detail.assets.end();)
+    {
+        const auto& asset=it->second;
+        if (buildTick-asset.seen<120u)
+        {
+            for (auto& slot:it->second.slots)
+                if (slot.pending && buildTick-slot.touched>30u)
+                {
+                    slot.pending.reset();
+                    --detail.tickets;
+                }
+            ++it;
+            continue;
+        }
+        auto id=it->first;
+        ++it;
+        ForgetDetailAsset(id);
+    }
+    return removed;
+}
+
+void ResetDetail()
+{
+    detail.batch.Drain();
+    detail.pages.clear();
+    detail.assets.clear();
+    detail.expanded.clear();
+    detail.roles.clear();
+    detail.layout.clear();
+    detail.previousLayout.clear();
+    detail.sourceBytes=detail.bytes=0;
+    detail.view={};
+    detail.feedback={};
+    detail.clock=0;
+    detail.active=detail.waiting=detail.tickets=0;
+    detail.hidden=false;
+}
+
+
+// Schedule only visible, recently hit or predicted regions. A placement
+// switches atomically from its parent to a complete cover of child pages.
+void PrepareDetail(std::vector<Bottom*>& added)
+{
+    namespace D=Protocol::Detail;
+    const auto& frame=shared->Frame;
+    const auto total=shared->InstanceCount;
+    detail.previousLayout.swap(detail.layout);
+    detail.layout.clear();
+    detail.dynamic=shared->DynamicCount;
+    detail.active=detail.waiting=0;
+    detail.hidden=false;
+    detail.expanded.clear();
+    detail.roles.clear();
+    if (!(sceneEpoch&Protocol::DetailEpoch) || pressure || detail.batch.failed ||
+        total>=Protocol::MaxInstances || !StartDetail()) return;
+    auto now=GetTickCount64();
+    const auto* eye=frame.EyePosition;
+    const auto* row=frame.WorldToClip[1];
+    detail.view.Update({eye[0],eye[1],eye[2]},float(now-detail.clock)*0.001f,
+        detail.halfHeight*D::Length({row[0],row[1],row[2]}),(frame.Flags&Protocol::ReflectionFlags::ResetCache)!=0);
+    detail.clock=now;
+    if (!detail.view.valid) return;
+    detail.stream->Predict(D::Cell(detail.view.ahead));
+    const auto cell=D::Cell(detail.view.eye);
+    const auto completed=detail.batch.fence?detail.batch.fence->GetCompletedValue():0;
+    struct Candidate { float rank; unsigned index,feedback; };
+    std::vector<Candidate> candidates;
+    for (unsigned i=0;i<total;++i)
+    {
+        const auto& item=shared->Instances[i];
+        if (!item.CameraVisible() && !item.ResidencyOnly()) detail.hidden=true;
+        if (!DetailCandidate(item)) continue;
+        auto found=bottoms.find(item.Id);
+        if (found==bottoms.end()) continue;
+        const auto& b=found->second;
+        if (!b.rasterOffset || b.dynamic || b.cutout || b.emissive || b.storefront ||
+            b.indices>3*D::FacesPerPage*D::MaxPages || b.vertices>65536) continue;
+        D::V a{b.bounds[0][0],b.bounds[0][1],b.bounds[0][2]};
+        D::V z{b.bounds[1][0],b.bounds[1][1],b.bounds[1][2]};
+        const auto p=D::World(item,(a+z)*0.5f);
+        const auto d=detail.view.Distance(p,D::Length(z-a)*0.5f*D::Scale(item));
+        if (!(d<36.f)) continue;
+        const auto priority=detail.feedback.Priority(b.triangleOffset);
+        candidates.push_back({d-1.5f*float(priority),i,priority});
+    }
+    const size_t count=(std::min)(candidates.size(),size_t(256));
+    std::partial_sort(candidates.begin(),candidates.begin()+count,candidates.end(),[](auto a,auto b){
+        return a.rank!=b.rank ? a.rank<b.rank : a.index<b.index;
+    });
+    unsigned requests=0,builds=0,layouts=0;
+    struct Cover { std::vector<uint64_t> ids; bool displaced; };
+    std::map<unsigned,Cover> covers;
+    const auto room=(std::min)(size_t(1024),Protocol::MaxInstances-total);
+    for (size_t j=0;j<count;++j)
+    {
+        const auto i=candidates[j].index,priority=candidates[j].feedback;
+        const auto& instance=shared->Instances[i];
+        auto found=detail.assets.find(instance.Id);
+        if (found==detail.assets.end())
+        {
+            if (layouts>=6 || detail.sourceBytes>=48ull<<20 || detail.assets.size()>=768) continue;
+            auto asset=std::make_shared<D::Asset>();
+            if (!DetailSource(bottoms.at(instance.Id),instance,asset->src) ||
+                !detail.stream->Request(asset,{},0,0,i>=shared->DynamicCount?cell:0)) continue;
+            ++layouts;
+            detail.sourceBytes+=asset->src.words.size()*4ull;
+            found=detail.assets.emplace(instance.Id,DetailAsset{asset,{},buildTick}).first;
+        }
+        auto& entry=found->second;
+        entry.seen=buildTick;
+        auto& asset=entry.asset;
+        if (!asset->ready.load(std::memory_order_acquire)) { ++detail.waiting; continue; }
+        if (asset->bounds.empty() || detail.active+asset->bounds.size()>room) continue;
+        if (entry.slots.empty()) entry.slots.resize(asset->bounds.size());
+        std::vector<unsigned> levels;
+        bool refine=false;
+        for (unsigned p=0;p<entry.slots.size();++p)
+        {
+            auto& slot=entry.slots[p];
+            unsigned hits=priority;
+            if (auto old=detail.pages.find(slot.id[slot.last]);old!=detail.pages.end())
+                hits=(std::max)(hits,detail.feedback.Priority(old->second.triangleOffset));
+            unsigned level=detail.view.Level(instance,asset->bounds[p],hits,slot.last);
+            while (level && (slot.failed&(1u<<level))) --level;
+            levels.push_back(level);
+            refine|=level!=0;
+        }
+        if (!refine) continue;
+        std::vector<uint64_t> cover;
+        bool useful=false,displaced=false;
+        for (unsigned p=0;p<entry.slots.size();++p)
+        {
+            auto& slot=entry.slots[p];
+            slot.touched=buildTick;
+            const unsigned want=levels[p];
+            if (slot.pending && slot.pending->ready.load(std::memory_order_acquire) && builds<6)
+            {
+                auto& page=slot.pending->page;
+                if (!page.mesh.Vertices)
+                {
+                    slot.failed|=1u<<slot.requested;
+                    --detail.tickets;
+                    slot.pending.reset();
+                }
+                else if (detail.batch.Begin(device.Get()))
+                {
+                    uint32_t bytes=0;
+                    auto& id=slot.id[slot.requested];
+                    if (!id) id=~++detail.nextId;
+                    page.mesh.Id=id;
+                    MeshUpload upload{page.mesh,reinterpret_cast<const uint8_t*>(page.words.data())};
+                    bool built=false;
+                    try { built=BuildBottom(upload,bytes,true); }
+                    catch (const std::runtime_error&)
+                    {
+                        // Allocation of optional scratch or a page failed. The
+                        // original BLAS is still resident and safe to use.
+                        detail.disabled=true;
+                        detail.batch.Submit();
+                        detail.active=0;
+                        return;
+                    }
+                    if (built)
+                    {
+                        added.push_back(&detail.pages.at(id));
+                        --detail.tickets;
+                        slot.pending.reset();
+                        ++builds;
+                    }
+                }
+            }
+            auto resident=[&](unsigned lod) {
+                auto gpu=detail.pages.find(slot.id[lod]);
+                if (gpu==detail.pages.end()) return false;
+                gpu->second.requestedAt=buildTick;
+                return gpu->second.availableAfter<=completed;
+            };
+            unsigned shown=want;
+            if (!resident(want))
+            {
+                ++detail.waiting;
+                if (!slot.pending && detail.tickets<96 && !detail.pages.contains(slot.id[want]) && !(slot.failed&(1u<<want)) && requests<12)
+                {
+                    auto ticket=std::make_shared<D::Ticket>();
+                    if (detail.stream->Request(asset,ticket,p,want,i>=shared->DynamicCount?cell:0))
+                    {
+                        slot.requested=want;
+                        ++detail.tickets;
+                        slot.pending=std::move(ticket);
+                        ++requests;
+                    }
+                }
+                shown=slot.last;
+                if (!resident(shown)) continue;
+            }
+            slot.last=shown;
+            useful|=shown!=0;
+            displaced|=shown==2;
+            cover.push_back(slot.id[shown]);
+        }
+        if (useful && cover.size()==levels.size())
+        {
+            detail.active+=unsigned(cover.size());
+            covers.emplace(i,Cover{std::move(cover),displaced});
+        }
+    }
+    detail.batch.Submit();
+    if (!detail.active) return;
+    detail.expanded.reserve(total+detail.active);
+    detail.roles.reserve(total+detail.active);
+    auto next=covers.begin();
+    for (unsigned i=0;i<total;++i)
+    {
+        const auto& original=shared->Instances[i];
+        const bool covered=next!=covers.end() && next->first==i;
+        // A ray starting on a displaced surface could immediately hit its
+        // old parent. Share its cover with shadow and indirect rays. Normal
+        // bands alone are coplanar and can keep the cheap world parent.
+        if (!covered || !next->second.displaced)
+        {
+            detail.expanded.push_back(original);
+            detail.roles.push_back(0);
+            if (!covered) continue;
+            detail.expanded.back().SetCameraVisible(false);
+        }
+        else if (i<shared->DynamicCount) --detail.dynamic;
+        for (auto id:next->second.ids)
+        {
+            auto& patch=detail.expanded.emplace_back(original);
+            patch.Id=id;
+            detail.roles.push_back(next->second.displaced?2:1);
+            detail.layout.emplace_back(i,id);
+            if (i<shared->DynamicCount) ++detail.dynamic;
+        }
+        ++next;
+    }
+}

@@ -22,7 +22,6 @@ struct RasterSurface
     uint2 panes; // transmission, optional diffuse pigment, oct normal or debug status
 };
 RWStructuredBuffer<RasterSurface> rasterSurfaces : register(u36);
-RWStructuredBuffer<uint> rasterCounts : register(u37);
 RWStructuredBuffer<uint> firstArgs : register(u69);
 RWStructuredBuffer<uint> secondArgs : register(u70);
 RWStructuredBuffer<uint> thirdArgs : register(u71);
@@ -398,6 +397,8 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
             hit.foliage || hit.customPbr || hit.ticker || hit.emissionChanged || (hit.family & 2048u) ||
             hit.roughness < 0.45 || hit.metallic > 0.05 || hit.specular > 0.08) face = 0u;
     }
+    if (solid && ((p.x+17u*p.y+frame)&31u)==0u && rasterCounts[GeometryHeader])
+        ReportGeometry(hit.meshKey,0u);
     // Optional rasterized cutouts supply subpixel detail from the host.
     // Test the same camera segment against opaque geometry and water.
     bool layerHit = false;
@@ -2148,7 +2149,12 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     {
         SurfaceHit endpoint;
         float3x4 transform;
-        found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,glossy && k == 0u,endpoint,transform);
+        // Preserve the full parent scene for indirect light and deep paths.
+        bool detailed = glossy && k==0u && (rasterCounts[GeometryHeader]&2u);
+        found = IntersectMaterial(ray,RAY_FLAG_NONE,k>0u,glossy && k == 0u,endpoint,transform,
+            detailed ? CameraMask : WorldMask);
+        if (found && ((p.x+17u*p.y+frame)&31u)==0u && rasterCounts[GeometryHeader])
+            ReportGeometry(instanceMeta.Load(endpoint.instanceId*MetaStride),glossy ? 1u : 2u);
         if (found) width += spread*endpoint.t;
         if ((giMode & 64u) && (parity == 21u || parity == 22u))
         {

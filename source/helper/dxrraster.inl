@@ -2,7 +2,11 @@
 // direct queue's fenced frame slots. Visibility and history stay on that queue.
 static constexpr UINT RasterSurfaceStride = 10u * sizeof(uint32_t);
 static constexpr UINT RasterCountsOffset = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
-static constexpr UINT RasterReadbackStride = RasterCountsOffset + 16u;
+static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
+static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
+static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
+static constexpr UINT FeedbackReadback = RasterCountsOffset + 16u;
+static constexpr UINT RasterReadbackStride = FeedbackReadback + FeedbackSize;
 struct RasterState
 {
     std::vector<DxrScene::Scene::RasterPacket> uploadedPackets[FrameSlots];
@@ -73,7 +77,8 @@ struct RasterState
 
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT BillboardOffset = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
-static constexpr UINT PacketStride = BillboardOffset + Protocol::MaxBillboards*sizeof(Protocol::Billboard);
+static constexpr UINT FeedbackUpload = BillboardOffset + Protocol::MaxBillboards*sizeof(Protocol::Billboard);
+static constexpr UINT PacketStride = FeedbackUpload + 8 + FeedbackSize;
 
 void CreateRasterRoot()
 {
@@ -177,7 +182,7 @@ void CreateRasterVisibility(LogFunction log)
 void CreateRasterTargets()
 {
     auto& r = raster;
-    r.args = MakeBuffer(64 + 80*Protocol::MaxInstances);
+    r.args = MakeBuffer(FeedbackOffset + 8 + FeedbackSize);
     r.readback = MakeBuffer(RasterReadbackStride*FrameSlots,true);
     D3D12_HEAP_PROPERTIES memory{};
     auto d = r.readback->GetDesc();
@@ -664,6 +669,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         }
         void* data = nullptr;
         r.canReduce = false;
+        scene.DetailViewport(activeHeight);
         if (r.pending[slot])
         {
             D3D12_RANGE read{slot*RasterReadbackStride,(slot+1u)*RasterReadbackStride}, none{};
@@ -678,6 +684,9 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 // counts their resolved solid pixels from the TLAS.
                 // Mode 23 still requires its original depth agreement test.
                 const bool independent = Protocol::IndependentCamera(mode,sample.options);
+                if (independent && scene.DetailEnabled() && sample.epoch==frame->SceneEpoch &&
+                    mode==v[9] && frame->FrameIndex-sample.frame<=FrameSlots)
+                    scene.ReadDetailFeedback(v+FeedbackReadback/4);
                 const bool covered = independent ? v[5] != 0 :
                     mode == Protocol::ReducedRasterView && reference && v[1] >= 0.95 * reference;
                 r.canReduce = covered && v[9] == mode && frame->FrameIndex-sample.frame <= FrameSlots &&
@@ -716,6 +725,9 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         Check(r.upload->Map(0,&none,&data),"raster packet map");
         auto* bytes = static_cast<uint8_t*>(data)+PacketStride*slot;
         std::memset(bytes,0,64);
+        const uint32_t report=cameraRays && scene.DetailEnabled() ? (scene.DetailReflections()?3u:1u) : 0u;
+        std::memcpy(bytes+FeedbackUpload,&report,4);
+        if (report) std::memset(bytes+FeedbackUpload+4,0,FeedbackSize);
         const bool useRasterPackets = (!cameraRays || rasterPrimary) && !r.visibilityFailed && r.visibility && r.draws;
         r.count = useRasterPackets ? scene.RasterPackets(reinterpret_cast<DxrScene::Scene::RasterPacket*>(bytes+PacketHeader),mode==15,r.uploadedPackets[slot]) : 0u;
         // Particles follow the camera frame, even when the mesh serial is unchanged.
@@ -742,6 +754,8 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     auto* args = r.args.Get();
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,false);
     cmd->CopyBufferRegion(args,0,r.upload.Get(),offset,64);
+    cmd->CopyBufferRegion(args,FeedbackOffset,r.upload.Get(),offset+FeedbackUpload,
+        4u+(scene.DetailEnabled()?FeedbackSize:0u));
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,true);
     if (r.billboardCount)
     {

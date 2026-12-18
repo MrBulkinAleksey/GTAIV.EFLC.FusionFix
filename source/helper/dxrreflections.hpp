@@ -1956,6 +1956,9 @@ namespace DxrReflections
                         }
                         if (cameraRays)
                             cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+8,raster.args.Get(),34*4,8);
+                        if (cameraRays && scene.DetailEnabled())
+                            cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot+FeedbackReadback,
+                                raster.args.Get(),FeedbackOffset+4,FeedbackSize);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
                         if (cb.giMode & 3u)
                         {
