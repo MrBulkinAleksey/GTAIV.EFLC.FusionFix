@@ -43,7 +43,7 @@ static const uint CameraSubmerged = 2u;
 static const uint PrimaryWaterJob = 1u << 30;
 static const uint SpecularWaterJob = 1u << 31;
 RWStructuredBuffer<uint4> worldBounce : register(u42);
-static const uint WorldSlots = 1048576u, FilmSlots = 262144u;
+static const uint WorldSlots = 1048576u, FilmLightingSlots = 262144u;
 RWTexture2D<float4> rasterHistoryA : register(u38);
 RWTexture2D<float4> rasterHistoryB : register(u39);
 RWTexture2D<float> rasterDepth : register(u40);
@@ -338,7 +338,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // Age-stamped banks need clearing only across a discontinuity. No
     // readers run until this dispatch completes, including on tiny targets.
     if ((giMode & 1028u) == 1024u)
-        for (uint j = p.y*renderSize.x+p.x; j<2u*(WorldSlots+FilmSlots); j+=renderSize.x*renderSize.y)
+        for (uint j = p.y*renderSize.x+p.x; j<2u*(WorldSlots+FilmLightingSlots); j+=renderSize.x*renderSize.y)
             worldBounce[j].w = frame-8u;
     if ((giMode & 32768u) && p.x == 0u && p.y == 0u)
     {
@@ -3862,7 +3862,7 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
         tag = Hash(CellTag(cell,0u)^Hash(oct.x|(oct.y<<7u))^identity)&65535u;
         if (giMode & 4u)
         {
-            uint4 old = worldBounce[2u*WorldSlots+((frame^1u)&1u)*FilmSlots+(key&(FilmSlots-1u))];
+            uint4 old = worldBounce[2u*WorldSlots+((frame^1u)&1u)*FilmLightingSlots+(key&(FilmLightingSlots-1u))];
             float3 value = float3(UnpackHalf2(old.y),f16tof32(old.z&65535u));
             // No promotion. Every hit has to be shaded again next frame.
             if (frame-old.w==1u && old.x==key && (old.z>>16u)==tag && all(isfinite(value)))
@@ -3877,7 +3877,7 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
 #ifdef DXR_SPLIT_FILM
     if (eligible && all(isfinite(result)) && all(abs(result)<=65504.0))
     {
-        uint slot = 2u*WorldSlots+(frame&1u)*FilmSlots+(key&(FilmSlots-1u));
+        uint slot = 2u*WorldSlots+(frame&1u)*FilmLightingSlots+(key&(FilmLightingSlots-1u));
         uint prior;
         InterlockedExchange(worldBounce[slot].w,frame,prior);
         if (prior!=frame)
