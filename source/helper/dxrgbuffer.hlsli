@@ -1729,7 +1729,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     float3 indirect = ambient*(1.0-weight);
     if (probeHistory && !(qualityFlags & 1u) && surface.t < 36.0 &&
         (parity == 22u || asfloat(s.geometry.x) >= 36.0))
-        indirect += 0.22*(1.0-hit.metallic)*saturate(hit.albedo)*CachedBounce(at,n);
+        indirect += ProbeBounceWeight*(1.0-hit.metallic)*saturate(hit.albedo)*CachedBounce(at,n);
     light = primary.rgb + indirect*(1.0-f0)*(1.0-hit.metallic);
     if (!HybridMatte(candidate)) light += SurfaceSkySpecular(n,-ray.Direction,hit.roughness,f0);
     return true;
@@ -1937,7 +1937,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
         {
             irradiance += 0.5*(min(bounce,2.0*ambient)-ambient);
         }
-        irradiance += 0.22*(1.0-h.metallic)*bounce;
+        irradiance += ProbeBounceWeight*(1.0-h.metallic)*bounce;
     }
     float3 result = weight*irradiance+sky;
     // A guide in the same grid cell need not illuminate this receiver.
@@ -2943,6 +2943,8 @@ void TraceSolarQueue(uint3 tid : SV_DispatchThreadID)
     }
 }
 
+#include "dxrcameradetail.hlsli"
+
 [numthreads(8,8,1)]
 void ShadeRaster(uint3 tid : SV_DispatchThreadID)
 {
@@ -2987,6 +2989,8 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     bool traceBounce = false;
     if (solid && !water)
     {
+        // Classify the original material before applying camera detail.
+        bool matte = HybridMatte(hit);
         if (hybridInfo.x & HybridCensus)
         {
             if (hit.vehicleOwner) FrameEvent(4u);
@@ -2994,77 +2998,17 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             else if (hit.foliage) FrameEvent(6u);
             else if (hit.dynamic) FrameEvent(7u);
             else if (hit.metallic > 0.1 || hit.coatCode || hit.flakes) FrameEvent(8u);
-            else if (HybridMatte(hit)) FrameEvent(9u);
+            else if (matte) FrameEvent(9u);
             else if (OrdinaryDiffuseReceiver(hit)) FrameEvent(10u);
             else FrameEvent(11u);
         }
         float3 pos = ray.Origin+ray.Direction*hit.t;
-        // World-space procedural detail: puddles + rain ripples, near-field micro-detail, and night window interiors.
         float3 interiorBoost = 0.0;
         if (parity >= 21u)
         {
-            float puddleMask = 0.0;
-            if (!hit.dry && wetness > 0.05 && hit.worldNormal.z > 0.90 && hit.staticBuilding && !hit.foliage && hit.metallic < 0.25 && interiorFactor < 0.35)
-            {
-                float2 wp = pos.xy * 0.19;
-                float n1 = sin(wp.x * 1.7 + cos(wp.y * 1.3)) * 0.5 + 0.5;
-                float n2 = sin((wp.x * 2.9 - wp.y * 2.3) * 1.3) * 0.5 + 0.5;
-                float n3 = cos((wp.x * 0.8 + wp.y * 1.1) * 3.7) * 0.5 + 0.5;
-                float hMask = n1 * 0.5 + n2 * 0.3 + n3 * 0.2;
-                puddleMask = smoothstep(0.62 - wetness * 0.34, 0.76 - wetness * 0.28, hMask) * saturate(wetness * 1.25);
-                if (puddleMask > 0.01)
-                {
-                    hit.albedo *= lerp(1.0, 0.58, puddleMask);
-                    hit.roughness = lerp(hit.roughness, 0.035, puddleMask);
-                    hit.specular = max(hit.specular, lerp(hit.specular, 0.045, puddleMask));
-                    float3 flatN = float3(0.0, 0.0, 1.0);
-                    if (surfaceWetness.w > 0.25 && hit.t < 28.0)
-                    {
-                        float2 cell = floor(pos.xy * 1.8);
-                        float2 loc = frac(pos.xy * 1.8) - 0.5;
-                        float hCell = frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
-                        float tR = frac(float(frame) * 0.022 + hCell);
-                        float dR = length(loc);
-                        float ring = sin((dR - tR * 0.48) * 42.0) * exp(-abs(dR - tR * 0.48) * 18.0) * (1.0 - tR);
-                        float2 rGrad = (loc / max(dR, 0.01)) * ring * (0.045 * saturate(surfaceWetness.w) * (1.0 - smoothstep(14.0, 28.0, hit.t)));
-                        flatN = normalize(float3(rGrad.x, rGrad.y, 1.0));
-                    }
-                    hit.worldNormal = normalize(lerp(hit.worldNormal, flatN, puddleMask * 0.92));
-                }
-            }
-            if (!hit.dynamic && !hit.foliage && hit.roughness > 0.2 && hit.t < 20.0 && hit.metallic < 0.25 && puddleMask < 0.5)
-            {
-                float fade = (1.0 - smoothstep(10.0, 20.0, hit.t)) * (1.0 - puddleMask);
-                float3 p3 = pos * 14.0;
-                float g1 = sin(p3.x) * cos(p3.y) * sin(p3.z + p3.x * 0.5);
-                float g2 = cos(p3.x * 2.3 - p3.z * 1.9) * sin(p3.y * 2.1 + p3.x * 1.7);
-                float3 microGrad = float3(g1, g2, g1 - g2) * (0.042 * fade);
-                hit.worldNormal = normalize(hit.worldNormal + microGrad - hit.worldNormal * dot(hit.worldNormal, microGrad));
-                hit.roughness = saturate(hit.roughness + (g1 * 0.5 + g2 * 0.5) * 0.075 * fade);
-            }
-            if (hit.staticBuilding && !hit.dynamic && !hit.foliage && hit.roughness < 0.25 && nightEmission > 0.12 &&
-                abs(hit.worldNormal.z) < 0.35 && hit.t < 180.0 && RadiancePeak(hit.albedo) > 0.25)
-            {
-                float3 roomScale = float3(3.6, 3.6, 3.2);
-                float3 rPos = pos / roomScale;
-                float3 rCell = floor(rPos);
-                float3 rFrac = frac(rPos);
-                float3 rDir = ray.Direction / roomScale;
-                float3 safeRDir = float3(
-                    abs(rDir.x) < 1e-4 ? 1e-4 : rDir.x,
-                    abs(rDir.y) < 1e-4 ? 1e-4 : rDir.y,
-                    abs(rDir.z) < 1e-4 ? 1e-4 : rDir.z);
-                float3 tMax = (step(0.0, rDir) - rFrac) / safeRDir;
-                float tRoom = min(tMax.x, min(tMax.y, tMax.z));
-                float3 hitR = saturate(rFrac + rDir * max(tRoom, 0.0));
-                float roomHash = frac(sin(dot(rCell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
-                float3 roomTint = lerp(float3(1.05, 0.86, 0.62), float3(0.76, 0.88, 1.08), step(0.68, roomHash));
-                float ceilGlow = smoothstep(0.65, 0.98, hitR.z) * 1.35 + 0.35;
-                float wallShade = lerp(0.45, 1.0, 1.0 - abs(hitR.z - 0.5) * 0.8);
-                float depthAtten = exp(-max(tRoom, 0.0) * 0.55);
-                float winFade = (1.0 - smoothstep(110.0, 180.0, hit.t)) * saturate(nightEmission * 1.5);
-                interiorBoost = hit.albedo * roomTint * (ceilGlow * wallShade * depthAtten * 0.55 * winFade);
-            }
+            float puddleMask = ApplyPuddle(hit,pos);
+            ApplyMicroDetail(hit,pos,puddleMask);
+            interiorBoost = WindowInterior(hit,pos,ray.Direction);
         }
         if (!ShadeTicker(hit,pos,-ray.Direction,colour))
         {
@@ -3087,7 +3031,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             }
             float ambient = traceBounce ? CameraAmbientWeight() : 1.0;
             colour = RebuiltLight(hit,pos,-ray.Direction,PrimaryLightOptions(index,parity == 22u,ambient)) + interiorBoost;
-            if (HybridMatte(RasterMaterial(s)))
+            if (matte)
             {
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
                 colour += SurfaceSkySpecular(hit.worldNormal,-ray.Direction,hit.roughness,f0);
@@ -4163,7 +4107,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         float floorScale = lerp(0.20,0.07,saturate(interiorFactor));
         float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
         float3 hemi = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*hit.worldNormal.z));
-        float3 cached = probeHistory ? 0.26*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : 0.0;
+        const float cameraProbeWeight = 0.26;
+        float3 cached = probeHistory ? cameraProbeWeight*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : 0.0;
         float3 multi = max(min(cached,hemi+hit.albedo*0.25),floorScale*(probeHistory ? 0.55 : 1.0)*hemi);
         colour += multi*(1.0-f0)*(1.0-hit.metallic);
     }

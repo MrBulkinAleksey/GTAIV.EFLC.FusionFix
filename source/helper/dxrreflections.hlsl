@@ -3727,6 +3727,9 @@ float ProbeVisibility(uint2 base, uint face, float d, float spacing)
     return p*p*p;
 }
 
+// Match the terminal probe contribution on full and cached receivers.
+static const float ProbeBounceWeight = 0.22;
+
 // Read the last completed world grid. Never sample the atlas being updated.
 // The tag rejects wrapped cells and the stored distance rejects walls.
 float3 CachedBounce(float3 pos, float3 n)
@@ -4047,7 +4050,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         }
         else
             bounce = CachedBounce(worldPos,normal);
-        diffuse += 0.22 * (1.0-hit.metallic) * saturate(albedo) * bounce;
+        diffuse += ProbeBounceWeight * (1.0-hit.metallic) * saturate(albedo) * bounce;
     }
 
     // Sun / moon directional light matching deferred_lighting (albedo * c18.xyz * c18.w * nl, no / PI)
