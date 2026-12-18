@@ -43,6 +43,32 @@ TEST(skin_stale_world_matrices_cannot_stretch_vertices_to_origin)
     CHECK(!SceneSkin::UsableBone(world, root, false));
 }
 
+TEST(skin_vehicle_extras_preserve_the_host_visibility_state)
+{
+    const float root[]{ -908.22852f, 889.34064f, 13.30873f };
+    float world[4][4]{};
+    for (int i=0; i<3; ++i)
+    {
+        world[3][i] = root[i];
+        world[i][3] = -431602080.f; // unused lane in the captured pose
+    }
+    CHECK(!SceneSkin::UsableBone(world,root,true));
+    CHECK(SceneSkin::HiddenVehicleExtra("extra_5",world,root));
+    CHECK(SceneSkin::HiddenVehicleExtra("extra_10",world,root));
+    CHECK(!SceneSkin::HiddenVehicleExtra("chassis",world,root));
+    CHECK(!SceneSkin::HiddenVehicleExtra("extra_",world,root));
+    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5_mount",world,root));
+    world[3][0] = 0.f;
+    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5",world,root));
+    world[3][0] = root[0];
+    world[1][2] = 1.f;
+    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5",world,root));
+    world[1][2] = 0.f;
+    world[0][0] = world[1][1] = world[2][2] = 1.f;
+    CHECK(SceneSkin::UsableBone(world,root,true));
+    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5",world,root));
+}
+
 TEST(skin_cache_keeps_room_for_streamed_attachments)
 {
     SceneSkin::MeshUsage usage;

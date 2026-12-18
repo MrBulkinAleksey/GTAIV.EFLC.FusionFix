@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace SceneSkin
 {
@@ -82,6 +83,22 @@ namespace SceneSkin
             const unsigned bone = remap.empty() ? index : remap[index];
             if (bone >= MaxBones) return false;
             bones[j] = static_cast<uint8_t>(bone);
+        }
+        return true;
+    }
+
+    // RAGE hides an optional vehicle component by collapsing all three
+    // axes onto the chassis. The fourth column is padding in the live pose.
+    inline bool HiddenVehicleExtra(std::string_view name, const float (&world)[4][4], const float (&root)[3])
+    {
+        if (!name.starts_with("extra_") || name.size() == 6) return false;
+        for (char c : name.substr(6))
+            if (c < '0' || c > '9') return false;
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!(std::abs(world[3][i]-root[i]) <= 0.002f)) return false;
+            for (int j = 0; j < 3; ++j)
+                if (world[i][j] != 0.f) return false;
         }
         return true;
     }

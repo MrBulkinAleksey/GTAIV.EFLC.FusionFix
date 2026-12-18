@@ -4050,7 +4050,7 @@ namespace
         // CE 0xA49B40 checks the translation of the live component matrix
         // (0x4D0353). The script native exposes only slots 30..33. The
         // model table also has the front and rear screens at 28 and 29.
-        BoneMask windows, shattered;
+        BoneMask windows, collapsed;
         if (vehicle && vehicleModel && SceneCEBase())
         {
             const auto components = Read<uintptr_t>(vehicleModel + 0xCC);
@@ -4074,21 +4074,28 @@ namespace
             // also describes intact rigid parts. Never collapse the root.
             if (vehicle && b && wm[3][0] == 0.f && wm[3][1] == 0.f && wm[3][2] == 0.f)
             {
-                if (windows[b]) shattered[b] = true;
+                if (windows[b]) collapsed[b] = true;
                 else
                 {
                     const auto name = Read<uintptr_t>(boneData + size_t(b)*0xE0);
                     char bone[24]{};
                     if (name && Copy(bone,name,sizeof(bone)-1))
                         for (const char* pane : {"windscreen","windscreen_r","window_lf","window_rf","window_lr","window_rr"})
-                            if (std::strcmp(bone,pane)==0) shattered[b] = true;
+                            if (std::strcmp(bone,pane)==0) collapsed[b] = true;
                 }
             }
-            // The component table also contains uninitialised slots. Follow
-            // the root for those bones. Broken panes are collapsed separately.
+            // Preserve a hidden extra before applying the ordinary fallback
+            // for uninitialised slots. Multiple parts can share this mesh.
             if (!SceneSkin::UsableBone(wm, root, vehicle))
             {
                 if (!b) return false;
+                if (vehicle && !collapsed[b])
+                {
+                    const auto name = Read<uintptr_t>(boneData + size_t(b)*0xE0);
+                    char bone[24]{};
+                    if (name && Copy(bone,name,sizeof(bone)-1) && SceneSkin::HiddenVehicleExtra(bone,wm,root))
+                        collapsed[b] = true;
+                }
                 out[b] = out.front();
                 continue;
             }
@@ -4139,10 +4146,11 @@ namespace
                             (*movingParts)[b] = true;
                     }
             }
-            // A degenerate pane contributes neither transmission nor reflection.
+            // Send a pose even if the remaining bones are rigid. A zero
+            // matrix leaves these triangles with no area for any ray.
             for (uint32_t b = 1; b < boneCount; ++b)
-                if (shattered[b]) out[b] = {};
-            *movingParts |= shattered;
+                if (collapsed[b]) out[b] = {};
+            *movingParts |= collapsed;
         }
         return true;
     }

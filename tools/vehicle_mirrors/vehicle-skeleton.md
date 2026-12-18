@@ -28,6 +28,12 @@ The file has 56 bones. The running model has 58, including platelight and platel
 
 Channels are model-dependent. FXT has no separate 9/10 pair on LOD 0. Its channels 3 and 4 reached 15 in the live inspector. Channel 11 can feed a centre brake lamp. Some materials also use 0 and 14 for extras. Read all 15 native VS registers from c208 through c222. Multipliers control radiance. Lens geometry, UVs and texture coverage control the shape.
 
+## Hidden vehicle extras
+
+The Cognoscenti (model 100, hash 86FE0B60) has two ribbons crossing the hood and windscreen. In the loose model, 104 triangles in a 2,842-triangle mesh use only `extra_5`. The remaining 2,738 triangles have no weights on that bone. The bone index is 43 on disk and 45 in the captured live skeleton.
+
+On the ordinary traffic vehicle all nine linear coefficients of `extra_5` were zero. Its translation matched the chassis at (-908.22852, 889.34064, 13.30873). Copying the chassis transform onto the extra exposed both ribbons. Preserve that collapsed pose on numbered extras, including when all other parts are rigid. Compare the same camera in views 0, 21 and 22 with a nearby posed vehicle. A valid nonzero transform keeps the accessory visible.
+
 ## Native dimmers and material gain
 
 On Complete Edition (PE timestamp `0x63D3E735`), follow `CVehicle + 0x34` to the draw handler, then `+0x04` to `CCustomShaderEffectVehicle`. The 15 floats at `+0x90..+0xC8` are packed with stride 4. The vertex shader sees the same sequence in the X components of c208 through c222. Copy the full block on the game thread. The effect pointer can change as a pool slot is reused.
