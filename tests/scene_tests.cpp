@@ -6,6 +6,7 @@
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
 #include "helper/effectorder.hpp"
+#include "helper/dxrhybrid.hpp"
 #include <cmath>
 #include <memory>
 #ifdef _WIN32
@@ -472,6 +473,56 @@ TEST(scene_complete_sets_wait_for_residency_and_drop_removed_owners)
     sets.Begin(5);
     sets.Expect(5).Reject(Reason::Source);
     CHECK(commit().kept == 0 && count == 0);
+}
+
+TEST(scene_hybrid_lamp_cache_requires_complete_faces_and_stable_casters)
+{
+    DxrReflections::LampShadowCache cache{};
+    DxrReflections::HybridInfo info{};
+    float eye[3]{}, origin[2]{-192,-192};
+    uint32_t geometry[256]{}, moving[256]{};
+    RS::Light lights[4]{};
+    for (auto& light : lights)
+    {
+        light.Flags = RS::LightFlags::Lamp;
+        light.InverseRadius = 0.125f;
+        light.Color[0] = 1.f;
+    }
+    lights[0].Position[0] = 3.f;
+    lights[1].Position[0] = 30.f;
+    lights[2].Flags |= RS::LightFlags::MovingSource;
+    lights[3].Flags |= RS::LightFlags::Emergency;
+    auto prepare = [&](uint32_t frame, uint32_t epoch = 1u)
+    {
+        cache.Prepare(info,lights,eye,origin,geometry,moving,frame,epoch);
+        return info.refresh;
+    };
+    CHECK(prepare(0) == 3u);
+    CHECK(info.lights[0] == 1u && info.lights[1] == 2u);
+    cache.Complete(0);
+    CHECK(prepare(1) == 2u);
+    cache.Complete(1);
+    std::swap(lights[0],lights[1]);
+    lights[0].Color[0] = 64.f;
+    CHECK(prepare(2) == 0u);
+    CHECK(info.lights[0] == 2u && info.lights[1] == 1u);
+    ++moving[8*16+7];
+    CHECK(prepare(3) == 1u);
+    cache.Complete(0);
+    ++geometry[8*16+9];
+    CHECK(prepare(4) == 2u);
+    cache.Complete(1);
+    lights[1].Position[0] += 0.05f;
+    CHECK(prepare(5) == 1u);
+    cache.Complete(0);
+    CHECK(prepare(6,2) == 3u);
+    cache.Complete(0);
+    cache.Complete(1);
+    CHECK(prepare(10,2) == 3u);
+    lights[0].HalfSpacing = 0.25f;
+    lights[1].Flags |= RS::LightFlags::Fill;
+    CHECK(prepare(11,2) == 0u);
+    CHECK(!info.lights[0] && !info.lights[1]);
 }
 
 TEST(scene_raster_visibility_keeps_geometry_for_both_independent_cameras)

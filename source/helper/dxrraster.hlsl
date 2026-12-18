@@ -15,7 +15,7 @@ cbuffer Camera : register(b0)
     float storefrontRange, nightEmission, glassRoughness;
 };
 cbuffer Draw : register(b1) { uint instance, properties; };
-cbuffer CullPhase : register(b2) { uint phase; };
+cbuffer CullPhase : register(b2) { uint phase; float3 shadowLamp; float shadowInvRadius; };
 ByteAddressBuffer metadata : register(t0);
 ByteAddressBuffer vertices : register(t1);
 ByteAddressBuffer indices : register(t2);
@@ -101,6 +101,23 @@ float4 Project(float3 world)
     return projected;
 }
 
+uint OutsidePlanes(float4 c)
+{
+    return (c.x < -c.w ? 1u : 0u) | (c.x > c.w ? 2u : 0u) |
+           (c.y < -c.w ? 4u : 0u) | (c.y > c.w ? 8u : 0u) |
+           (c.z < 0 ? 16u : 0u) | (c.z > c.w ? 32u : 0u);
+}
+
+void EmitDraw(Packet p, bool second)
+{
+    uint slot;
+    commands.InterlockedAdd(second ? 40u : 0u,1u,slot);
+    uint address = 64u+40u*(slot+(second ? instance : 0u));
+    commands.Store2(address,uint2(p.id,p.properties));
+    commands.Store4(address+8u,uint4(p.vb,p.ib));
+    commands.Store4(address+24u,uint4(p.count,1u,0u,0u));
+}
+
 [numthreads(64,1,1)]
 void CullScene(uint tid : SV_DispatchThreadID)
 {
@@ -121,9 +138,7 @@ void CullScene(uint tid : SV_DispatchThreadID)
             low = min(low,pixel);
             high = max(high,pixel);
             depth = min(depth,c.w);
-            outside &= (c.x < -c.w ? 1u : 0u) | (c.x > c.w ? 2u : 0u) |
-                       (c.y < -c.w ? 4u : 0u) | (c.y > c.w ? 8u : 0u) |
-                       (c.z < 0 ? 16u : 0u) | (c.z > c.w ? 32u : 0u);
+            outside &= OutsidePlanes(c);
         }
         if (outside) return;
         // Only large, static, fully opaque bounds can seed the hierarchy.
@@ -138,12 +153,7 @@ void CullScene(uint tid : SV_DispatchThreadID)
         }
     }
     if ((phase == 1u) != occluder) return;
-    uint slot;
-    commands.InterlockedAdd(phase == 2u ? 40u : 0u,1u,slot);
-    uint address = 64u + 40u*(slot+(phase == 2u ? instance : 0u));
-    commands.Store2(address,uint2(p.id,p.properties));
-    commands.Store4(address+8u,uint4(p.vb,p.ib));
-    commands.Store4(address+24u,uint4(p.count,1u,0u,0u));
+    EmitDraw(p,phase == 2u);
 }
 
 struct Vertex
@@ -243,4 +253,46 @@ float4 FarHorizonPS(FarOut i) : SV_Target
     }
     // Keep actual depth for camera fog and foreground effect occlusion.
     return float4(max(lit, 0.0), clamp(i.viewDist, 1.0, 65504.0));
+}
+
+#include "dxrshadowprojection.hlsli"
+
+float4 CasterClip(float3 world)
+{
+    return ShadowProject(phase,world,eye.xyz,skyLighting[0].xyz,float4(shadowLamp,shadowInvRadius));
+}
+
+// Camera Hi-Z cannot reject an off-screen caster. Use light-space bounds,
+// including the original posed streams when their bind bounds are unsafe.
+[numthreads(64,1,1)]
+void CullCasters(uint tid : SV_DispatchThreadID)
+{
+    if (tid >= instance) return;
+    Packet p = packets[tid];
+    if (!(p.properties & 1u))
+    {
+        float3x4 transform = Transform(p.id);
+        uint outside = 63u;
+        [unroll] for (uint j=0; j<8; ++j)
+        {
+            float3 xyz = lerp(p.low,p.high,float3(j & 1u,(j>>1u)&1u,j>>2u));
+            float4 c = CasterClip(mul(transform,float4(xyz,1)));
+            outside &= OutsidePlanes(c);
+        }
+        if (outside) return;
+    }
+    EmitDraw(p,false);
+}
+
+float4 CasterVS(uint id : SV_VertexID) : SV_Position
+{
+    float3 local = asfloat(vertices.Load3(indices.Load(4u*id)*12u));
+    return CasterClip(mul(Transform(instance),float4(local,1)));
+}
+
+// A negative tag requests alpha-aware ray traversal at the receiver.
+// This prevents fences, foliage and LOD fades from becoming solid cards.
+float CasterPS(float4 position : SV_Position) : SV_Target
+{
+    return (properties & 4u) ? -1.0-position.z : position.z;
 }

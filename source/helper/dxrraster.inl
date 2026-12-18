@@ -29,6 +29,14 @@ struct RasterState
     ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs[3];
     ComPtr<ID3D12PipelineState> shadeWater;
     ComPtr<ID3D12Resource> waterJobs, waterArgs;
+    struct ShadowMaps
+    {
+        ComPtr<ID3D12Resource> atlas, depth;
+        ComPtr<ID3D12DescriptorHeap> rtv, dsv;
+        ComPtr<ID3D12PipelineState> cull, draw;
+        LampShadowCache lamps;
+        bool failed = false;
+    } shadows;
     ComPtr<ID3D12PipelineState> classifyBounce, glossyBounce;
     ComPtr<ID3D12PipelineState> waveGlossy, waveSecond, waveThird, binBillboards;
     struct DiffuseVariant
@@ -61,12 +69,14 @@ struct RasterState
         UINT giMode;
         double computeTicksPerMs;
         bool hemisphere;
+        UINT hybrid, lampMaps, refreshed;
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
         uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
         uint64_t waveFrames, second, third, directFrames, lutFrames, waterJobs, coveredFrames, submergedFrames;
         uint64_t filmRays, filmFallback, filmCamera, filmEnvironment, hemisphereFrames;
+        UINT mapFrames, filmQueueFrames, giFrames, lampMaps, refreshed;
     } secondary{};
     double elapsed[RasterTicks-1]{}, budgetSum = 0;
     std::array<double,ComputeTicks-1> computeMs{};
@@ -103,12 +113,37 @@ void CreateRasterRoot()
     params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[8].DescriptorTable = {1,&input};
     params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[9].Constants = {2,0,1};
+    params[9].Constants = {2,0,5};
     rs.NumParameters = 10;
     rs.pParameters = params;
     ComPtr<ID3DBlob> blob;
     Check(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr),"raster root layout");
     Check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&r.root)),"raster root");
+}
+
+D3D12_GRAPHICS_PIPELINE_STATE_DESC RasterGraphics() const
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
+    p.pRootSignature = raster.root.Get();
+    p.VS = {DxrRasterVSShader,sizeof(DxrRasterVSShader)};
+    p.PS = {DxrRasterPSShader,sizeof(DxrRasterPSShader)};
+    p.SampleMask = UINT_MAX;
+    p.SampleDesc.Count = 1;
+    p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    p.RasterizerState.DepthClipEnable = TRUE;
+    p.DepthStencilState.DepthEnable = TRUE;
+    p.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    p.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+    p.DepthStencilState.FrontFace = p.DepthStencilState.BackFace = {
+        D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+    p.NumRenderTargets = 1;
+    p.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_UINT;
+    p.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    p.BlendState.RenderTarget[0] = {FALSE,FALSE,D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,D3D12_COLOR_WRITE_ENABLE_ALL};
+    return p;
 }
 
 void CreateRasterVisibility(LogFunction log)
@@ -132,26 +167,7 @@ void CreateRasterVisibility(LogFunction log)
     cs.CS = {DxrBuildRasterHiZShader,sizeof(DxrBuildRasterHiZShader)};
     if (FAILED(device->CreateComputePipelineState(&cs,IID_PPV_ARGS(&r.hierarchy))))
         log("DX12 Hi-Z pipeline unavailable, using frustum culling only");
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
-    p.pRootSignature = r.root.Get();
-    p.VS = {DxrRasterVSShader,sizeof(DxrRasterVSShader)};
-    p.PS = {DxrRasterPSShader,sizeof(DxrRasterPSShader)};
-    p.SampleMask = UINT_MAX;
-    p.SampleDesc.Count = 1;
-    p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-    p.RasterizerState.DepthClipEnable = TRUE;
-    p.DepthStencilState.DepthEnable = TRUE;
-    p.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    p.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
-    p.DepthStencilState.FrontFace = p.DepthStencilState.BackFace = {
-        D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
-    p.NumRenderTargets = 1;
-    p.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_UINT;
-    p.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-    p.BlendState.RenderTarget[0] = {FALSE,FALSE,D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,
-        D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,D3D12_COLOR_WRITE_ENABLE_ALL};
+    auto p = RasterGraphics();
     Check(device->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&r.graphics)),"visibility pipeline");
     D3D12_DESCRIPTOR_HEAP_DESC heap{};
     heap.NumDescriptors = 1;
@@ -298,6 +314,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary.filmCamera += counts[6];
         r.secondary.filmEnvironment += counts[7];
         r.secondary.hemisphereFrames += sample.hemisphere;
+        r.secondary.mapFrames += (sample.hybrid & 1u) != 0;
+        r.secondary.filmQueueFrames += (sample.hybrid & 2u) != 0;
+        r.secondary.giFrames += (sample.hybrid & 4u) != 0;
+        r.secondary.lampMaps += sample.lampMaps;
+        r.secondary.refreshed += sample.refreshed;
         if (sample.giMode & RasterWavefront)
         {
             ++r.secondary.waveFrames;
@@ -313,15 +334,16 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (++r.measurements < 60) return;
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
-    const double first = r.elapsed[9]+r.elapsed[10];
+    const double first = r.elapsed[10]+r.elapsed[11];
     log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, water %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
-        mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0],r.elapsed[1],r.elapsed[2]+r.elapsed[3]+r.elapsed[4]+r.elapsed[5]+r.elapsed[6],
-        r.elapsed[7],r.elapsed[8]+first+r.elapsed[11]+r.elapsed[12],r.elapsed[13],r.elapsed[14]+r.elapsed[16],r.elapsed[15],total,r.pressure);
+        mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0]+r.elapsed[1],r.elapsed[2],r.elapsed[3]+r.elapsed[4]+r.elapsed[5]+r.elapsed[6]+r.elapsed[7],
+        r.elapsed[8],r.elapsed[9]+first+r.elapsed[12]+r.elapsed[13],r.elapsed[14],r.elapsed[15]+r.elapsed[17]+r.elapsed[18],r.elapsed[16],total,r.pressure);
     log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, water %.3f, accumulate %.3f, final/post %.3f",
-        r.elapsed[4],r.elapsed[2],r.elapsed[5],r.elapsed[6],r.elapsed[3],r.elapsed[8],first,r.elapsed[11],r.elapsed[12],r.elapsed[13],r.elapsed[14],r.elapsed[16]);
+        r.elapsed[5],r.elapsed[3],r.elapsed[6],r.elapsed[7],r.elapsed[4],r.elapsed[9],first,r.elapsed[12],r.elapsed[13],r.elapsed[14],r.elapsed[15],r.elapsed[18]);
+    log("DX12 shadow maps %.3f ms, clearcoat %.3f ms",r.elapsed[0],r.elapsed[17]);
     if (sample.cameraRays)
         log("DX12 first segment ms: diffuse/unified %.3f, glossy %.3f, primary and secondary water jobs %.0f/frame, water overhead %llu, submerged %llu frames",
-            r.elapsed[9],r.elapsed[10],double(r.secondary.waterJobs)/r.measurements,
+            r.elapsed[10],r.elapsed[11],double(r.secondary.waterJobs)/r.measurements,
             r.secondary.coveredFrames,r.secondary.submergedFrames);
     if (r.computeFrames)
     {
@@ -337,6 +359,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
+        if (mode == 21u)
+            log("DX12 Hybrid: maps %u/60, lamp maps %u (%u refreshed), film queue %u/60, material GI %u/60",
+                t.mapFrames,t.lampMaps,t.refreshed,t.filmQueueFrames,t.giFrames);
         log("DX12 film mode %u (per frame): %.0f rays, sky camera %.0f, hemisphere %.0f, fallback %.0f, hemisphere bound %u/60",
             mode,double(t.filmRays)/r.measurements,double(t.filmCamera)/r.measurements,
             double(t.filmEnvironment)/r.measurements,double(t.filmFallback)/r.measurements,UINT(t.hemisphereFrames));
@@ -408,7 +433,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             const uint64_t pixels = uint64_t(texWidth)*texHeight;
             if (pixels > UINT_MAX/RasterSurfaceStride) throw std::runtime_error("oversized water queue");
             if (!r.waterJobs) r.waterJobs = MakeBuffer(UINT(pixels*4));
-            if (!r.waterArgs) r.waterArgs = MakeBuffer(sizeof(D3D12_DISPATCH_ARGUMENTS));
+            if (!r.waterArgs) r.waterArgs = MakeBuffer(2*sizeof(D3D12_DISPATCH_ARGUMENTS));
             if (cameraRays && !r.pathStates) r.pathStates = MakeBuffer(UINT(pixels*24));
         }
         const auto options = scene.RasterDisabled();
@@ -757,6 +782,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         return false;
     }
 }
+
+#include "dxrhybrid.inl"
 
 void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene, UINT64 camera)
 {

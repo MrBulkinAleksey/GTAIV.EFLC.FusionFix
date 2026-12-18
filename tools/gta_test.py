@@ -229,12 +229,13 @@ def compare(directory):
 
     original = setting("RayTracingIndependentCamera")
     mask = int(setting("RayTracingRasterDisable"))
-    if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792):
+    if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792 | (7 << 20)):
         raise RuntimeError("Expected view 0 and a valid user raster disable mask")
     experiments = int(setting("RayTracingRasterExperiments") or "114")
     if experiments & ~511:
         raise RuntimeError("Unknown raster experiment")
-    options = mask | (experiments << 11)
+    hardware = int(setting("RayTracingHardwarePrimary") or "1") != 0
+    options = mask | ((experiments | (128 if hardware else 0)) << 11)
     debug("scene")
     directory.mkdir(parents=True, exist_ok=False)
     results = {}
@@ -269,6 +270,9 @@ def compare(directory):
             if mode:
                 tag = f"DX12 bounce mode {mode} disable {128 | options} "
                 telemetry = lines[window + 1:]
+                result["hardware_primary"] = hardware
+                result["shadow_film"] = next((x for x in telemetry if "DX12 shadow maps " in x), None)
+                result["hybrid"] = next((x for x in telemetry if "DX12 Hybrid:" in x), None)
                 result["passes"] = next((x for x in telemetry if "DX12 passes ms:" in x), None)
                 result["first_segment"] = next((x for x in telemetry if "DX12 first segment ms:" in x), None)
                 result["bounce"] = next((x for x in telemetry if tag in x), None)

@@ -144,6 +144,7 @@ cbuffer NeeGuides : register(b1)
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
     float4 heightFog;
     uint4 secondaryDistant;
+    uint4 hybridInfo; // feature bits, two one-based light indices, refreshed lamp mask
 };
 
 cbuffer Constants : register(b0)
@@ -3749,6 +3750,10 @@ float3 LightTransmission(float3 origin, float3 direction, float minT, float limi
     return PaneTransmission(segment,limit,(giMode & 64u) ? (8u | StorefrontMask) : 8u);
 }
 
+#ifdef DXR_RASTER
+#include "dxrhybrid.hlsli"
+#endif
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefront, bool primary = false, bool reflection = false, bool probePass = false, bool directOnly = false, float ambientWeight = 1.0, bool diffuseBounce = false, float emitterWeight = 1.0)
 {
     const float3 normal = hit.worldNormal;
@@ -3797,12 +3802,30 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     {
         const float nl = dot(normal, sunDirection);
         float3 sunOrigin = worldPos + lift;
-        const bool nrdSigmaSun = primary && !probePass && !reflection && ((giMode & 8388608u) != 0u);
+        bool nrdSigmaSun = primary && !probePass && !reflection && ((giMode & 8388608u) != 0u);
         float sunVis = 0.0;
         // Keep the skin wrap on the same side of the surface as the
         // diffuse lobe. A second test behind the face leaves a hard seam.
         if (nl > 0.0 || (fine && (hit.family & 1u) && nl > -0.35))
         {
+#ifdef DXR_RASTER
+            float mappedSun = HybridSun(sunOrigin,RayFace(hit),min(maxRayDistance,120.0));
+            [branch] if (mappedSun >= 0.0)
+            {
+                // PCF is already filtered. Keep it in direct colour so SIGMA
+                // cannot apply a second shadow to this receiver.
+                nrdSigmaSun = false;
+                gDeferredSunHitDist = 65504.0;
+                sunVis = mappedSun;
+                if (primary && hit.t < 14.0 && mappedSun > 0.0)
+                {
+                    bool building;
+                    if (QueryBlocker(sunOrigin,sunDirection,min(maxRayDistance,0.65),building,gSunBlocker,shadowMin))
+                        sunVis = 0.0;
+                }
+            }
+            else
+#endif
             if (nrdSigmaSun)
             {
                 float radius = lerp(0.0095, 0.036, saturate(gridOrigin.z));
@@ -4067,7 +4090,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             float3 shadowDir = toSample / max(sampleDist,1e-5);
             float limit = ShadowReach(sampleDist,0.35);
 #ifdef DXR_RASTER
-            if (reuseDirect && !rank && !(light.flags & LightFlagVehicle))
+            float mappedLamp = HybridLamp(best[rank],shadowOrigin,RayFace(hit));
+            [branch] if (mappedLamp >= 0.0)
+            {
+                if (mappedLamp <= 0.0) continue;
+                rad *= mappedLamp;
+            }
+            else if (reuseDirect && !rank && !(light.flags & LightFlagVehicle))
             {
                 if (OccludesSegment(gLampBlocker,shadowOrigin,shadowDir,limit)) continue;
                 bool building;
@@ -4146,10 +4175,15 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         float reach = length(fromSurface);
         float3 shadowDir = fromSurface/max(reach,1e-5);
         float limit = ShadowReach(reach,0.35);
-        if ((!reuseDirect && hit.t >= 35.0) || !SecondaryShadow(worldPos+lift,
-            shadowDir,limit,1u,probePass,shadowMin))
+        float visibility = (!reuseDirect && hit.t >= 35.0) ? 1.0 : -1.0;
+#ifdef DXR_RASTER
+        if (visibility < 0.0) visibility = HybridLamp(chosen,worldPos+lift,RayFace(hit));
+#endif
+        if (visibility < 0.0)
+            visibility = SecondaryShadow(worldPos+lift,shadowDir,limit,1u,probePass,shadowMin) ? 0.0 : 1.0;
+        if (visibility > 0.0)
         {
-            float3 rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
+            float3 rad = light.color * (visibility * chosenAtten * reservoirTotal / chosenScore);
             // A reselected light can be on the other side of a sheet.
             // Apply transmission on the current connection after selection.
             if (reuseDirect && hit.t < 20.0 && reach > 0.4)

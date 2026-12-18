@@ -657,7 +657,9 @@ namespace RenderScene
         constexpr uint32_t Repair = 16u, SkipScreen = 32u, SkipAO = 64u;
         constexpr uint32_t ScreenInputs = 128u;
         constexpr uint32_t StaticHistory = 256u, BounceQueue = 512u, BounceCache = 1024u;
-        constexpr uint32_t UserMask = HiZ | Reservoirs | Spatial | Adaptive | Repair | SkipScreen |
+        // Bits 11..19 are packed raster experiments.
+        constexpr uint32_t HybridMaps = 1u << 20, HybridFilm = 1u << 21, HybridGI = 1u << 22;
+        constexpr uint32_t UserMask = HybridMaps | HybridFilm | HybridGI | HiZ | Reservoirs | Spatial | Adaptive | Repair | SkipScreen |
             SkipAO | StaticHistory | BounceQueue | BounceCache;
     }
 
