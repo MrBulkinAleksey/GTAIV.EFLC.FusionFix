@@ -82,6 +82,19 @@ TEST(scene_deformation_updates_do_not_use_the_bone_mask)
     CHECK(plan.jobs.size() == 1 && plan.uploadBytes == 8*48);
 }
 
+TEST(scene_top_plan_reserves_only_the_unpacked_world_tail)
+{
+    using Plan = DxrScene::TopPlan;
+    CHECK(Plan::Capacity(0,true) == 0);
+    CHECK(Plan::Capacity(511,true) == 511);
+    CHECK(Plan::Capacity(513,false) == 513);
+    CHECK(Plan::Capacity(513,true) == 640);
+    CHECK(Plan::Capacity(640,true) == 640);
+    CHECK(Plan::Capacity(641,true) == 768);
+    CHECK(Plan::Capacity(RenderScene::MaxInstances-1,true) == RenderScene::MaxInstances);
+    CHECK(Plan::Capacity(RenderScene::MaxInstances,true) == RenderScene::MaxInstances);
+}
+
 TEST(scene_top_plan_keeps_special_only_updates_out_of_compact_world)
 {
     using Plan = DxrScene::TopPlan;

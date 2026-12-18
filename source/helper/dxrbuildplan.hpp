@@ -19,6 +19,16 @@ namespace DxrScene
         static constexpr uint32_t MediumMask = 0x80;
         static constexpr uint32_t WorldMask = 1 | 8 | 16 | 32 | ReflectorMask | MediumMask; // GatherInstances
 
+        // Only the unpacked world has spare descriptors. Round to two
+        // upload blocks so small streaming changes can use PERFORM_UPDATE.
+        static constexpr uint32_t Capacity(uint32_t count, bool stable)
+        {
+            constexpr uint32_t block = 128u;
+            static_assert(RenderScene::MaxInstances % block == 0);
+            if (!stable || count < 512u) return count;
+            return (count + block - 1u) & ~(block - 1u);
+        }
+
         static constexpr uint32_t Lists(uint32_t masks)
         {
             return ((masks & 10) ? Panes : 0u) | ((masks & 4) ? Emitters : 0u) |

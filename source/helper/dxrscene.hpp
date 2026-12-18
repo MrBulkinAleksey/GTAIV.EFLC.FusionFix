@@ -3346,6 +3346,17 @@ namespace DxrScene
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
                 // A released allocation may have been reused at the same GPU address.
+                // Count shifted slots even when the logical size changed.
+                // A wholesale reorder should rebuild despite spare capacity.
+                if (!comparable && options.stableTop && placed < placedInstances)
+                {
+                    const auto& old = previousDescs[placed];
+                    bool farMove = false;
+                    for (int axis = 0; axis < 3; ++axis)
+                        farMove |= std::abs(old.Transform[axis][3] - desc.Transform[axis][3]) > 8.f;
+                    replacements += farMove || previousMeshes[placed] != instance.Id ||
+                        old.AccelerationStructure != desc.AccelerationStructure;
+                }
                 const bool replaced = comparable && previousMeshes[placed] != instance.Id;
                 const bool different = !comparable || replaced || std::memcmp(&previousDescs[placed], &desc, sizeof(desc));
                 previousMeshes[placed] = instance.Id;
@@ -3646,7 +3657,7 @@ namespace DxrScene
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
             const auto priorShadowCount = shadowCount;
-            const uint32_t nextPoolSize = count;
+            const uint32_t nextPoolSize = TopPlan::Capacity(count,options.stableTop && !warmingUp);
             // A compact main list and its subsets reside in GPU memory across
             // packet rotation. Pose-only refits do not need the upload heap.
             const bool residentLists = gpuLists && worldCount && !membershipChanged && !changed && !compacted;
@@ -3673,6 +3684,16 @@ namespace DxrScene
                 }
                 UploadDescriptors(descs,count,dynamic,reuseStatic,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
+                if (!worldCount && count < nextPoolSize)
+                {
+                    // Masked descriptors must still refer to a live BLAS:
+                    // inactive (null) entries cannot become active on refit.
+                    // Subsets, shader metadata and draw counts use count.
+                    auto pad = previousDescs[0];
+                    pad.InstanceMask = 0;
+                    std::fill(descs+count,descs+nextPoolSize,pad);
+                    instanceBytes += uint64_t(nextPoolSize-count)*sizeof(pad);
+                }
                 instances->Unmap(0, nullptr);
             }
             uint64_t dirtyBytes = 0;
