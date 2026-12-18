@@ -741,91 +741,147 @@ TEST(scene_lamp_feedback_survives_reordering_only_within_the_epoch)
     float eye[3]{},origin[2]{-192,-192},weights[3]{0.f,feedback.Weight(lights[1],60,0),1.f};
     uint32_t geometry[256]{},moving[256]{};
     cache.Prepare(info,lights,eye,origin,geometry,moving,60,0,{},weights);
-    CHECK(info.lights[0]==2u && info.lights[1]==3u);
+    CHECK(info.lights[0]==2u && info.lights[1]==2u);
+    cache.Complete(0);
+    cache.Complete(1);
+    cache.Prepare(info,lights,eye,origin,geometry,moving,61,0,{},weights);
+    CHECK(!cache.bindings[0] && cache.bindings[1] && cache.bindings[2]);
+    CHECK(info.lights[0]==3u);
 }
 
-TEST(scene_hybrid_lamp_cache_requires_complete_faces_and_stable_casters)
+TEST(scene_lamp_tiers_are_disjoint_and_hysteretic)
+{
+    using Cache=DxrReflections::LampShadowCache;
+    bool used[Cache::Height/64][Cache::Width/64]{};
+    for (unsigned slot=0;slot<Cache::Static+Cache::Dynamic;++slot)
+        for (unsigned face=0;face<6;++face)
+        {
+            auto a=Cache::Address(slot,face);
+            CHECK(a.size==(slot<8 || slot>=64 ? 256u : slot<32 ? 128u : 64u));
+            CHECK(a.y>=1536 && a.x+a.size<=Cache::Width && a.y+a.size<=Cache::Height);
+            if (a.x+a.size>Cache::Width || a.y+a.size>Cache::Height) continue;
+            for (unsigned y=a.y/64;y<(a.y+a.size)/64;++y)
+                for (unsigned x=a.x/64;x<(a.x+a.size)/64;++x)
+                {
+                    CHECK(!used[y][x]);
+                    used[y][x]=true;
+                }
+        }
+    CHECK(Cache::Tier(25.f,0)==0 && Cache::Tier(25.f,1)==1);
+    CHECK(Cache::Tier(27.f,0)==1 && Cache::Tier(23.f,1)==0);
+    CHECK(Cache::Tier(60.f,1)==1 && Cache::Tier(60.f,2)==2);
+    CHECK(Cache::Tier(62.f,1)==2 && Cache::Tier(55.f,2)==1);
+}
+
+TEST(scene_lamp_cache_warms_one_static_cube_per_frame)
 {
     DxrReflections::LampShadowCache cache{};
     DxrReflections::HybridInfo info{};
-    float eye[3]{}, origin[2]{-192,-192};
-    uint32_t geometry[256]{}, moving[256]{};
-    RS::Light lights[4]{};
-    for (auto& light : lights)
+    float eye[3]{},origin[2]{-192,-192};
+    uint32_t geometry[256]{};
+    RS::Light lights[64]{};
+    for (unsigned i=0;i<64;++i)
     {
-        light.Flags = RS::LightFlags::Lamp;
-        light.InverseRadius = 0.125f;
-        light.Color[0] = 1.f;
+        auto& l=lights[i];
+        l.Flags=RS::LightFlags::Lamp;
+        l.Color[0]=1.f;
+        l.InverseRadius=0.125f;
+        l.Position[0]=float(i+(i<8?1:i<32?18:26));
     }
-    lights[0].Position[0] = 3.f;
-    lights[1].Position[0] = 30.f;
-    lights[2].Flags |= RS::LightFlags::MovingSource;
-    lights[3].Flags |= RS::LightFlags::Emergency;
-    auto prepare = [&](uint32_t frame, uint32_t epoch = 1u)
+    for (unsigned f=0;f<=64;++f)
     {
-        cache.Prepare(info,lights,eye,origin,geometry,moving,frame,epoch);
-        return info.refresh;
-    };
-    CHECK(prepare(0) == 3u);
-    CHECK(info.lights[0] == 1u && info.lights[1] == 2u);
-    cache.Complete(0);
-    CHECK(prepare(1) == 2u);
-    cache.Complete(1);
-    std::swap(lights[0],lights[1]);
-    lights[0].Color[0] = 64.f;
-    CHECK(prepare(2) == 0u);
-    CHECK(info.lights[0] == 2u && info.lights[1] == 1u);
-    ++moving[8*16+7];
-    CHECK(prepare(3) == 1u);
-    cache.Complete(0);
-    ++geometry[8*16+9];
-    CHECK(prepare(4) == 2u);
-    cache.Complete(1);
-    lights[1].Position[0] += 0.05f;
-    CHECK(prepare(5) == 1u);
-    cache.Complete(0);
-    CHECK(prepare(6,2) == 3u);
-    cache.Complete(0);
-    cache.Complete(1);
-    CHECK(prepare(10,2) == 1u); // Only the near light has a moving caster.
-    cache.Complete(0);
-    CHECK(prepare(22,2) == 3u);
-    lights[0].HalfSpacing = 0.25f;
-    lights[1].Flags |= RS::LightFlags::Fill;
-    CHECK(prepare(23,2) == 0u);
-    CHECK(!info.lights[0] && !info.lights[1]);
-    lights[1].Flags=RS::LightFlags::Fill|RS::LightFlags::OccludeFill;
-    CHECK(prepare(24,2)==1u && info.lights[0]==2u);
-    lights[1].Flags|=RS::LightFlags::MovingSource;
-    CHECK(prepare(25,2)==0u && !info.lights[0]);
+        cache.Prepare(info,lights,eye,origin,geometry,nullptr,f,1);
+        CHECK(info.refresh==(f<64?1u:0u));
+        CHECK(cache.mapped==(std::min)(f+1,64u));
+        if (info.refresh) cache.Complete(0);
+    }
+    CHECK(cache.tiers[0]==8 && cache.tiers[1]==24 && cache.tiers[2]==32);
+    std::swap(lights[2],lights[42]);
+    auto old=cache.bindings[2];
+    cache.Prepare(info,lights,eye,origin,geometry,nullptr,65,1);
+    CHECK(info.refresh==0 && cache.bindings[42]==old);
+    cache.Prepare(info,lights,eye,origin,geometry,nullptr,66,2);
+    CHECK(cache.mapped==1 && info.refresh==1);
 }
 
-TEST(scene_lamp_tiles_ignore_motion_outside_the_light_cube)
+TEST(scene_lamp_cache_preserves_static_world_when_casters_move)
 {
     DxrReflections::LampShadowCache cache{};
     DxrReflections::HybridInfo info{};
     float eye[3]{}, origin[2]{-192,-192};
     uint32_t geometry[256]{}, coarse[256]{};
     RS::Light lights[1]{};
-    lights[0].Flags = RS::LightFlags::Lamp;
-    lights[0].InverseRadius = 0.125f;
-    lights[0].Color[0] = 1.f;
+    auto& l=lights[0];
+    l.Flags=RS::LightFlags::Lamp;
+    l.InverseRadius=0.125f;
+    l.Color[0]=1.f;
     DxrScene::LampCaster casters[] = {{{9,0,0},{10,1,1},1u},{{0,0,9},{1,1,10},2u}};
-    auto draw = [&](uint32_t frame, bool bounded = true) {
-        cache.Prepare(info,lights,eye,origin,geometry,bounded ? nullptr : coarse,frame,1u,casters);
-        if (info.refresh) cache.Complete(0);
+    auto draw = [&](unsigned f, bool bounded=true, bool complete=true) {
+        cache.Prepare(info,lights,eye,origin,geometry,bounded?nullptr:coarse,f,1u,casters);
+        if (complete)
+            for (unsigned j=0;j<2;++j) if (info.refresh&(1u<<j)) cache.Complete(j);
         return info.refresh;
     };
-    CHECK(draw(1) == 1u);
+    CHECK(draw(0,true,false)==1u);
+    CHECK(draw(1)==1u);
     ++casters[0].key;
     ++casters[1].key;
-    CHECK(draw(2) == 0u);
-    casters[0].low[0] = 8.f;
-    CHECK(draw(3) == 1u);
-    CHECK(draw(4) == 0u);
+    CHECK(draw(2)==0u);
+    casters[0].low[0]=8.f;
+    CHECK(draw(3)==2u && cache.jobs[1].faces==1u);
+    CHECK(draw(4)==0u);
     ++casters[0].key;
-    CHECK(draw(5) == 1u);
-    CHECK(draw(6,false) == 1u);
+    CHECK(draw(5)==2u);
+    CHECK(draw(6,false)==2u && cache.jobs[1].faces==63u);
+    CHECK(draw(7)==2u && cache.jobs[1].faces==1u);
+    CHECK(draw(11)==2u);
+    ++geometry[8*16+7];
+    CHECK(draw(12)==1u);
+    l.Position[0]+=0.05f;
+    CHECK(draw(13)==3u);
+    l.HalfSpacing=0.25f;
+    CHECK(draw(14)==0u && !cache.bindings[0]);
+    l.HalfSpacing=0;
+    for (auto flag:{RS::LightFlags::MovingSource,RS::LightFlags::Emergency,RS::LightFlags::Fill,
+                   RS::LightFlags::Window,RS::LightFlags::FixedSource})
+    {
+        l.Flags=RS::LightFlags::Lamp|flag;
+        CHECK(draw(15)==0u && !cache.bindings[0]);
+    }
+    l.Flags=RS::LightFlags::Fill|RS::LightFlags::OccludeFill;
+    draw(16);
+    CHECK(cache.bindings[0]!=0);
+}
+
+TEST(scene_lamp_unscheduled_motion_requires_rays_only_on_affected_faces)
+{
+    DxrReflections::LampShadowCache cache{};
+    DxrReflections::HybridInfo info{};
+    float eye[3]{},origin[2]{-192,-192};
+    uint32_t geometry[256]{};
+    RS::Light lights[2]{};
+    for (auto& l:lights)
+    {
+        l.Flags=RS::LightFlags::Lamp;
+        l.Color[0]=1;
+        l.InverseRadius=0.125f;
+    }
+    lights[1].Position[0]=1;
+    DxrScene::LampCaster caster[] = {{{4,0,0},{5,1,1},1u}};
+    cache.Prepare(info,lights,eye,origin,geometry,nullptr,0,1,caster);
+    cache.Complete(0);
+    cache.Complete(1);
+    ++caster[0].key;
+    cache.Prepare(info,lights,eye,origin,geometry,nullptr,1,1,caster);
+    CHECK(cache.mapped==2 && cache.overlays==1 && cache.fallbackFaces==1);
+    CHECK((cache.bindings[0]>>11)==1 && ((cache.bindings[0]>>7)&15u)==0);
+    CHECK(info.lights[1]==2);
+    cache.Complete(0);
+    cache.Complete(1);
+    ++caster[0].key;
+    cache.Prepare(info,lights,eye,origin,geometry,nullptr,2,1,caster);
+    CHECK(info.lights[1]==1 && info.refresh==2);
+    CHECK((cache.bindings[1]>>11)==1 && ((cache.bindings[1]>>7)&15u)==0);
 }
 
 TEST(scene_raster_visibility_keeps_geometry_for_both_independent_cameras)

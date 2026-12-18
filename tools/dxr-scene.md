@@ -175,9 +175,19 @@ Allow geometry detail to finish streaming before checking the poster. A shallow 
 
 ### Independent Hybrid lighting
 
-View 21 with independent camera inputs and hardware visibility uses two 1536² sun cascades with half extents of 24 and 96 metres. The direct queue draws them from the current scene packets before camera visibility. Four depth comparisons filter each sample. A short ray checks contact within 65 cm on lit primary receivers closer than 14 metres. Cutouts, cube seams, missing streams and points outside coverage use the existing DXR query. A failed atlas allocation or pipeline also keeps traced shadows. View 22 always uses its traced shadows.
+View 21 with independent camera inputs and hardware visibility uses two 1536² sun cascades with half extents of 24 and 96 metres. The direct queue draws them from the current scene packets before camera visibility. Four depth comparisons filter each sample. A short ray checks contact within 65 cm on lit primary receivers closer than 14 metres. Cutouts, cube seams, missing streams and points outside coverage use the existing DXR query. A failed atlas allocation or pipeline also keeps traced shadows. View 22 keeps traced sun shadows.
 
-Two stationary lamps, including point fills that require occlusion, can use 256² faces in the same atlas. Each map lasts up to four frames around moving casters and sixteen in static regions. Changing the light position, radius, scene epoch or local caster signature forces a refresh. Moving objects use their posed world bounds against the lamp cube. Missing bounds fall back to the coarse movement grid. A pose change with identical root transform can take up to three frames to appear. Moving lamps, paired beams and emergency lights keep traced visibility. Check moving cars under lamps, fences, tree silhouettes and the sun cascade boundary.
+Independent Hybrid and interactive PT with hardware visibility share the stationary lamp atlas. Reference PT bypasses it. Moving lights, paired beams, window panes and emergency lights keep traced visibility. Eligible point fills use the same path as lamps. The helper allocates two 3072 × 4608 surfaces (R32_FLOAT and D32_FLOAT, 108 MiB combined before driver overhead), including the sun region. Each lamp cube has six faces.
+
+| Camera distance on entry | Slots | Pixels per face | Outward transition |
+| --- | ---: | ---: | --- |
+| Below 24 m | 8 | 256 × 256 | 27 m |
+| 24 to below 56 m | 24 | 128 × 128 | 62 m |
+| 56 to below 96 m | 32 | 64 × 64 | 96 m |
+
+Each frame can build one static cube and update one of eight separate 256 × 256 moving overlays. A changed lamp transform, radius, scene epoch, static footprint key, resolution tier or age of 240 frames invalidates a static cube. Posed bounds limit moving overlays to affected faces. Unavailable bounds require all faces. An unchanged moving overlay can last four frames, so a pose change with identical root transform can take up to three frames to appear. A missing static cube or dirty overlay face falls back to a visibility ray. The helper stores the binding in the GPU copy of stationary lights only. Window, cinematic and moving-light metadata stays intact.
+
+For comparisons use the same recording with and without raster disable bit 1048576. Allow enough warmup for one static bake per frame. Check turns at each distance boundary, moving cars, fences, tree silhouettes and the sun cascade boundary. Compare total GPU time including map draws, direct and bounce passes. Inspect `lamp_256`, `lamp_128`, `lamp_64`, `lamp_overlays`, `lamp_static_faces`, `lamp_moving_faces` and `lamp_fallback_faces` in the frame CSV. The last metric counts affected faces without a current overlay. Per-light rows include `face_size`, `overlay` (one-based slot or zero) and `moving_faces`. The update count includes both static and moving jobs, even when they serve the same source.
 
 Both independent cameras queue polished pixels during accumulation and reuse the retired water list. PT evaluates every selected reflection hit. Hybrid can reuse the filtered lighting of a verified static matte triangle. Its projection must match the face, depth and facing, and exclude coated surfaces and refracted paths. Other hits use material evaluation. The full-screen film dispatch remains available without indirect dispatch support.
 
@@ -250,7 +260,7 @@ Set `RayTracingRasterDisable` under `[DEBUG]` and reload with **Ctrl+Shift+F10**
 | 256 | Stationary history | Restore the strict jitter test even below 0.1 pixel of physical motion |
 | 512 | Tile and multi-segment queues | Keep each secondary path on its original lane within the 16×8 group |
 | 1024 | Endpoint cache | Rebuild terminal diffuse hits and disable filtered film hit reuse |
-| 1048576 | Hybrid shadow maps | Use traced visibility for sun and local lights |
+| 1048576 | Independent shadow maps | Trace local shadows in Hybrid and PT and sun shadows in Hybrid |
 | 2097152 | Clearcoat queue in both independent cameras and Hybrid hit reuse | Dispatch full-screen clearcoat and shade every hit |
 | 4194304 | Hybrid material lighting | Restore the previous ambient split and stochastic glossy selection on rough materials |
 

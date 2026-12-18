@@ -1,8 +1,20 @@
 // The first two tiles are nested, texel-stabilised orthographic views.
-// Two six-face local maps occupy the strip below them. The face bases,
+// Static cubes and moving overlays occupy the lower rows. The face bases,
 // clipping convention and atlas addresses are shared by draw and lookup.
 static const uint SunTile = 1536u;
-static const uint LampTile = 256u;
+static const uint MovingLampStart = 64u;
+static const uint MovingFaceStart = 2u+6u*MovingLampStart;
+
+// Match LampShadowCache::Address. XY is the tile origin, Z the face size.
+uint3 LampAddress(uint tile)
+{
+    uint index = tile-2u;
+    uint start = index<48u ? 0u : (index<192u ? 48u : (index<384u ? 192u : 384u));
+    uint top = start==0u ? 1536u : (start==48u ? 2560u : (start==192u ? 3328u : 3584u));
+    uint side = start==48u ? 128u : (start==192u ? 64u : 256u);
+    uint offset = (index-start)*side;
+    return uint3(offset%3072u,top+(offset/3072u)*side,side);
+}
 static const float LampNear = 0.35;
 
 float SunExtent(uint tile)

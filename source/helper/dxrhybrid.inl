@@ -1,7 +1,7 @@
 // Private members of Pass. The atlas and indirect scratch remain on the
 // direct queue. No host depth, light matrices or shadow resources are used.
-static constexpr UINT SunSize = 1536, LampSize = 256;
-static_assert(SunSize == 6*LampSize);
+static constexpr UINT SunSize = 1536;
+static_assert(2*SunSize == LampShadowCache::Width);
 
 void CreateHybridMaps()
 {
@@ -27,8 +27,8 @@ void CreateHybridMaps()
     memory.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC d{};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    d.Width = 2*SunSize;
-    d.Height = SunSize+LampSize;
+    d.Width = LampShadowCache::Width;
+    d.Height = LampShadowCache::Height;
     d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
     d.Format = p.RTVFormats[0];
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -42,18 +42,18 @@ void CreateHybridMaps()
     device->CreateDepthStencilView(m.depth.Get(),nullptr,m.dsv->GetCPUDescriptorHandleForHeapStart());
 }
 
-HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool active, bool cameraRays, LogFunction log)
+HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool active, bool cameraRays, bool useMaps, LogFunction log)
 {
     HybridInfo info{};
     auto& r = raster;
     auto& m = r.shadows;
     const UINT disabled = scene.RasterDisabled();
-    // Either independent camera can compact polished pixels. Only Hybrid
-    // may reuse filtered endpoint radiance or substitute mapped shadows.
+    // Interactive PT shares lamp visibility. Only Hybrid enables the sun
+    // cascades and material GI. Reference frames always use ray visibility.
     if (cameraRays && indirect && r.waterArgs && r.waterJobs &&
         !(disabled & Protocol::RasterDisable::HybridFilm)) info.features |= HybridInfo::Film;
     if (active && !(disabled & Protocol::RasterDisable::HybridGI)) info.features |= HybridInfo::GI;
-    if (!active || !(cb.giMode & 65536u) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))
+    if (!useMaps || !(cb.giMode & 65536u) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))
     {
         m.lamps = {};
         return info;
@@ -63,7 +63,8 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
         try
         {
             CreateHybridMaps();
-            log("DX12 Hybrid shadow atlas ready, two %u sun cascades and two %u cube maps",SunSize,LampSize);
+            log("DX12 shadow atlas ready, two %u sun cascades, %u static lamps and %u overlays",
+                SunSize,LampShadowCache::Static,LampShadowCache::Dynamic);
         }
         catch (const std::exception& e)
         {
@@ -93,7 +94,8 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
 {
     auto& r = raster;
     auto& m = r.shadows;
-    if (cb.sunIntensity <= 0.f && !info.refresh) return;
+    const bool drawSun=cb.parity==21u && cb.sunIntensity>0.f;
+    if (!drawSun && !info.refresh) return;
     const UINT64 offset = slot*PacketStride;
     auto* args = r.args.Get();
     const auto color = m.rtv->GetCPUDescriptorHandleForHeapStart();
@@ -121,11 +123,15 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     {
         const bool sun = tile < 2;
         const UINT lamp = sun ? 0u : (tile-2)/6;
-        if (sun ? cb.sunIntensity <= 0.f : !(info.refresh & (1u<<lamp))) continue;
-        if (timeLamps && !sun && (tile-2)%6==0)
+        if (sun ? !drawSun : !(info.refresh & (1u<<lamp))) continue;
+        const auto job=m.lamps.jobs[lamp];
+        const UINT face=sun ? 0 : (tile-2)%6;
+        if (!sun && !(job.faces & (1u<<face))) continue;
+        if (timeLamps && !sun && !(job.faces & ((1u<<face)-1u)))
             cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,query+lamp*2);
-        const UINT size = sun ? SunSize : LampSize;
-        const UINT x = (sun ? tile : tile-2)*size, y = sun ? 0u : SunSize;
+        const auto rectAt=LampShadowCache::Address(job.slot,face);
+        const UINT size=sun ? SunSize : rectAt.size;
+        const UINT x=sun ? tile*SunSize : rectAt.x, y=sun ? 0u : rectAt.y;
         const D3D12_RECT rect{LONG(x),LONG(y),LONG(x+size),LONG(y+size)};
         const D3D12_VIEWPORT viewport{float(x),float(y),float(size),float(size),0,1};
         const float clear[4]{1,0,0,0};
@@ -133,7 +139,7 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
         cmd->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,1,0,1,&rect);
         cmd->RSSetViewports(1,&viewport);
         cmd->RSSetScissorRects(1,&rect);
-        UINT view[5]{tile};
+        UINT view[5]{sun ? tile : 2u+job.slot*6u+face};
         if (!sun)
         {
             const auto& light = cb.lights[info.lights[lamp]-1];
@@ -152,7 +158,7 @@ void DrawHybridMaps(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
         cmd->SetPipelineState(m.draw.Get());
         cmd->ExecuteIndirect(r.draws.Get(),r.count,args,64,args,0);
         BufferUse(cmd,args,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,true);
-        if (!sun && (tile-2)%6 == 5)
+        if (!sun && !(job.faces>>(face+1)))
         {
             if (timeLamps)
             {

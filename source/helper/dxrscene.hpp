@@ -439,11 +439,13 @@ namespace DxrScene
                 const auto& packet = rasterPackets[i];
                 if (!packet.count || !(packet.flags & 2u)) continue;
                 const auto id = previousMeshes[i];
-                const auto found = bottoms.find(id);
-                if (found == bottoms.end()) return false;
                 const auto& transform = previousDescs[i].Transform;
                 QueryBox box{};
-                WorldBounds(found->second,transform,box);
+                // Refined rigid objects use page IDs in the dynamic prefix.
+                // A missing bound would force every lamp onto all six faces.
+                if (auto base=bottoms.find(id);base!=bottoms.end()) WorldBounds(base->second,transform,box);
+                else if (auto page=detail.pages.find(id);page!=detail.pages.end()) WorldBounds(page->second,transform,box);
+                else return false;
                 if (!box.valid) return false;
                 auto& caster = result.emplace_back();
                 std::copy_n(box.lo,3,caster.low);

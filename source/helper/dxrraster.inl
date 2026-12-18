@@ -88,12 +88,14 @@ struct RasterState
         UINT hybrid, lampMaps, refreshed;
         bool census, profile;
         UINT lights, placed, billboards;
+        UINT lampNear, lampMedium, lampFar, overlays, staticFaces, movingFaces, fallbackFaces;
     } samples[FrameSlots]{};
     struct SourceFrame
     {
         std::vector<Protocol::Light> lamps;
         UINT selected[2]{}, refresh=0, farGuides=0, signGuides=0, windows=0, geometry=0, motion=0;
         std::array<bool,Protocol::MaxLights> reachable{};
+        std::array<uint32_t,Protocol::MaxLights> bindings{};
     } sources[FrameSlots];
     LightDemand demand;
     ReceiverVolume receivers;
@@ -384,18 +386,21 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                             refresh=true;
                             uint64_t stamp[2]{};
                             std::memcpy(stamp,counters+LampReadback/4+4*j,sizeof(stamp));
-                            if (stamp[1]>stamp[0]) refreshMs=double(stamp[1]-stamp[0])*1000./timestampFreq;
+                            if (stamp[1]>stamp[0]) refreshMs+=double(stamp[1]-stamp[0])*1000./timestampFreq;
                         }
                     empty+=!sources.reachable[i];
                     unvisited+=!row[0] && !row[1];
                     unlit+=!row[7];
                     if (lamp.Flags&Protocol::LightFlags::Window) { ++windows; usedWindows+=row[7]!=0; }
-                    if (feedback && mode==21u && (lamp.Flags&(Protocol::LightFlags::Lamp|Protocol::LightFlags::OccludeFill)))
+                    if (feedback && (sample.hybrid&HybridInfo::Maps) && (lamp.Flags&(Protocol::LightFlags::Lamp|Protocol::LightFlags::OccludeFill)))
                         demand.previous.push_back({lamp,LightDemand::Score(row[4],row[5],refresh,float(refreshMs))});
+                    const auto binding=sources.bindings[i];
+                    const UINT resolution=binding ? LampShadowCache::Address((binding&127u)-1u,0).size : 0u;
                     if (sample.profile && (feedback || refresh))
-                        log("DX12 light_frame=%u epoch=%u mode=%u id=%u flags=%u x=%.3f y=%.3f z=%.3f radius=%.3f receiver=%u primary=%u secondary=%u range=%u qualified=%u mapped=%u queries=%u blocked=%u lit=%u refreshed=%u refresh_ms=%.6f",
+                        log("DX12 light_frame=%u epoch=%u mode=%u id=%u flags=%u x=%.3f y=%.3f z=%.3f radius=%.3f receiver=%u primary=%u secondary=%u range=%u qualified=%u mapped=%u queries=%u blocked=%u lit=%u refreshed=%u refresh_ms=%.6f face_size=%u overlay=%u moving_faces=%u",
                             sample.frame,sample.epoch,mode,i,lamp.Flags,lamp.Position[0],lamp.Position[1],lamp.Position[2],
-                            1.f/lamp.InverseRadius,unsigned(sources.reachable[i]),row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],unsigned(refresh),refreshMs);
+                            1.f/lamp.InverseRadius,unsigned(sources.reachable[i]),row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],unsigned(refresh),refreshMs,resolution,
+                            (binding>>7)&15u,unsigned(std::popcount(binding>>11)));
                 }
                 auto& fields=lastTimings.events;
                 fields[106]=sources.farGuides;
@@ -447,6 +452,10 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             line += " gpu_ms="+std::to_string(t.gpu[r.measurements]);
             line += " lamp_maps="+std::to_string(sample.lampMaps);
             line += " lamp_refreshes="+std::to_string(sample.refreshed);
+            line += " lamp_256="+std::to_string(sample.lampNear)+" lamp_128="+std::to_string(sample.lampMedium)+
+                " lamp_64="+std::to_string(sample.lampFar)+" lamp_overlays="+std::to_string(sample.overlays)+
+                " lamp_static_faces="+std::to_string(sample.staticFaces)+" lamp_moving_faces="+std::to_string(sample.movingFaces)+
+                " lamp_fallback_faces="+std::to_string(sample.fallbackFaces);
             line += " sampling="+std::to_string(sample.hybrid>>11u);
             for (size_t i=0;i<RasterTimings::SamplingCount;++i)
                 line+=" "+std::string(RasterTimings::SamplingNames[i])+"="+std::to_string(lastTimings.samplingEvents[i]);
@@ -573,9 +582,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             log("DX12 layers: cutouts %.0f visible %.0f, decals %.0f applied %.0f native colour %.0f, effects %.0f, NRD repaired diffuse/spec %.0f/%.0f",
                 e(88),e(89),e(90),e(91),e(92),e(93),e(94),e(95));
         }
-        if (mode == 21u)
-            log("DX12 Hybrid: maps %u/60, lamp maps %u (%u refreshed), film queue %u/60, material GI %u/60",
-                t.mapFrames,t.lampMaps,t.refreshed,t.filmQueueFrames,t.giFrames);
+        log("DX12 Hybrid: maps %u/60, lamp maps %u (%u update jobs), film queue %u/60, material GI %u/60, mode %u",
+            t.mapFrames,t.lampMaps,t.refreshed,t.filmQueueFrames,t.giFrames,mode);
         log("DX12 film mode %u (per frame): %.0f rays, sky camera %.0f, hemisphere %.0f, fallback %.0f, hemisphere bound %u/60, film queue %u/60",
             mode,double(t.filmRays)/r.measurements,double(t.filmCamera)/r.measurements,
             double(t.filmEnvironment)/r.measurements,double(t.filmFallback)/r.measurements,UINT(t.hemisphereFrames),UINT(t.filmQueueFrames));

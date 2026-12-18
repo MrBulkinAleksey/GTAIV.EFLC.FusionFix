@@ -3,6 +3,7 @@
 #include "renderer/scene.hpp"
 #include "dxrbuildplan.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -10,7 +11,8 @@
 
 namespace DxrReflections
 {
-    // One register before the irradiance grid. Zero IDs leave the ray path active.
+    // One register before the irradiance grid. The two jobs are a static
+    // cube and an optional moving overlay. Shading uses per-light bindings.
     struct HybridInfo
     {
         static constexpr uint32_t Maps = 1u, Film = 2u, GI = 4u, Census = 8u;
@@ -20,113 +22,212 @@ namespace DxrReflections
 
     struct LampShadowCache
     {
+        using Light = RenderScene::Light;
+        // Six faces per cube in a 3072-wide atlas, below the two sun maps.
+        // Match LampAddress in dxrshadowprojection.hlsli.
+        static constexpr unsigned Static = 64, Dynamic = 8, Width = 3072, Height = 4608;
+        struct Rect { unsigned x,y,size; };
+        static constexpr Rect Address(unsigned slot, unsigned face)
+        {
+            const unsigned start = slot<8 ? 0 : slot<32 ? 8 : slot<Static ? 32 : Static;
+            const unsigned top = start==0 ? 1536 : start==8 ? 2560 : start==32 ? 3328 : 3584;
+            const unsigned size = start==8 ? 128 : start==32 ? 64 : 256;
+            const unsigned index = (slot-start)*6+face;
+            return {index*size%Width,top+index*size/Width*size,size};
+        }
         struct Tile
         {
-            float position[3]{};
-            uint32_t frame = 0, epoch = 0, key = 0;
-            bool valid = false;
-
-            bool Matches(const RenderScene::Light& light) const
+            float position[3]{}, inverseRadius=0;
+            uint32_t epoch=0, key=0, frame=0, seen=0, faces=0;
+            bool valid=false;
+            bool Matches(const Light& l,uint32_t scene) const
             {
-                return valid && !std::memcmp(position,light.Position,sizeof(position));
+                return valid && epoch==scene && inverseRadius==l.InverseRadius &&
+                    !std::memcmp(position,l.Position,sizeof(position));
             }
-        } tiles[2];
+        };
+        struct Job { unsigned slot=0, faces=0; };
+        Tile tiles[Static+Dynamic]{};
+        Job jobs[2]{};
+        // Bits 0..6: static slot+1, 7..10: overlay+1, 11..16: moving faces.
+        // A set face without a current overlay must use a visibility ray.
+        std::array<uint32_t,RenderScene::MaxLights> bindings{};
+        unsigned mapped=0, tiers[3]{}, overlays=0, fallbackFaces=0;
 
-        void Prepare(HybridInfo& info, std::span<const RenderScene::Light> lights, const float* eye,
+        static unsigned Tier(float distance,unsigned prior)
+        {
+            if (distance < (prior==0 ? 27.f : 24.f)) return 0;
+            if (distance < (prior==1 ? 62.f : 56.f)) return 1;
+            return 2;
+        }
+
+        static unsigned Faces(const DxrScene::LampCaster& box,const float* pos)
+        {
+            // A face can see the box if its largest forward depth reaches
+            // the minimum absolute distance to each of the other axes.
+            unsigned mask=0;
+            float lo[3],hi[3],gap[3];
+            for (unsigned a=0;a<3;++a)
+            {
+                lo[a]=box.low[a]-pos[a]-0.05f;
+                hi[a]=box.high[a]-pos[a]+0.05f;
+                gap[a]=(std::max)({0.f,lo[a],-hi[a]});
+            }
+            for (unsigned a=0;a<3;++a)
+            {
+                const float edge=(std::max)(gap[(a+1)%3],gap[(a+2)%3]);
+                if (hi[a]>=edge) mask|=1u<<(2*a);
+                if (-lo[a]>=edge) mask|=2u<<(2*a);
+            }
+            return mask;
+        }
+
+        void Prepare(HybridInfo& info, std::span<const Light> lights, const float* eye,
             const float* origin, const uint32_t* geometry, const uint32_t* moving, uint32_t frame, uint32_t epoch,
             std::span<const DxrScene::LampCaster> casters = {}, std::span<const float> demand = {})
         {
             namespace F = RenderScene::LightFlags;
-            info.lights[0] = info.lights[1] = info.refresh = 0;
-            // Keep moving lights, paired beams and area emitters on ray queries.
-            float scores[2]{};
-            for (uint32_t i=0;i<lights.size();++i)
+            info.lights[0]=info.lights[1]=info.refresh=0;
+            bindings.fill(0);
+            mapped=overlays=fallbackFaces=0;
+            tiers[0]=tiers[1]=tiers[2]=0;
+            jobs[0]=jobs[1]={};
+            struct Candidate { float score; unsigned id,tier; };
+            std::array<Candidate,RenderScene::MaxLights> candidates{};
+            unsigned count=0;
+            for (unsigned i=0;i<lights.size() && i<bindings.size();++i)
             {
-                const auto& l = lights[i];
-                // A shadowed stationary fill has the same point visibility
-                // as a fixture. Unshadowed fills must never consume a tile.
-                const bool casts = (l.Flags & F::Fill) ? (l.Flags & F::OccludeFill) != 0 : (l.Flags & F::Lamp) != 0;
-                if (!casts || (l.Flags & (F::MovingSource | F::Emergency | F::Cinematic |
-                    F::Window | F::FixedSource)) || l.HalfSpacing > 0 ||
-                    !(l.InverseRadius >= 1.f/48.f && l.InverseRadius < 1.f)) continue;
-                float d2 = 0;
-                for (int j=0;j<3;++j)
+                const auto& l=lights[i];
+                const bool casts=(l.Flags&F::Fill) ? (l.Flags&F::OccludeFill)!=0 : (l.Flags&F::Lamp)!=0;
+                if (!casts || (l.Flags&(F::MovingSource|F::Emergency|F::Cinematic|F::Window|F::FixedSource)) ||
+                    l.HalfSpacing>0 || !(l.InverseRadius>=1.f/48.f && l.InverseRadius<1.f)) continue;
+                float d2=0;
+                for (int a=0;a<3;++a)
                 {
-                    const float d = l.Position[j]-eye[j];
-                    d2 += d*d;
+                    float d=l.Position[a]-eye[a];
+                    d2+=d*d;
                 }
-                if (!(d2 < 48.f*48.f)) continue;
-                const float factor = i<demand.size() ? demand[i] : 1.f;
-                const float score = factor*(std::max)({l.Color[0],l.Color[1],l.Color[2]})/(1.f+d2*l.InverseRadius*l.InverseRadius);
-                if (score > scores[1])
-                {
-                    scores[1] = score;
-                    info.lights[1] = i+1;
-                    if (scores[1] > scores[0])
-                    {
-                        std::swap(scores[0],scores[1]);
-                        std::swap(info.lights[0],info.lights[1]);
-                    }
-                }
+                if (!(d2<96.f*96.f)) continue;
+                const float factor=i<demand.size()?demand[i]:1.f;
+                const float score=factor*(std::max)({l.Color[0],l.Color[1],l.Color[2]})/(1.f+d2*l.InverseRadius*l.InverseRadius);
+                if (!(score>0)) continue;
+                unsigned prior=3;
+                for (unsigned j=0;j<Static;++j)
+                    if (tiles[j].Matches(l,epoch)) { prior=j<8?0:j<32?1:2; break; }
+                candidates[count++]={score*(prior<3?1.1f:1.f),i,Tier(std::sqrt(d2),prior)};
             }
-            // Ranking or submission order may change without moving a lamp.
-            if ((info.lights[0] && tiles[1].Matches(lights[info.lights[0]-1])) ||
-                (info.lights[1] && tiles[0].Matches(lights[info.lights[1]-1])))
-                std::swap(info.lights[0],info.lights[1]);
-
-            for (unsigned i=0;i<2;++i)
+            std::sort(candidates.begin(),candidates.begin()+count,[](const Candidate& a,const Candidate& b){
+                return a.score!=b.score?a.score>b.score:a.id<b.id;
+            });
+            bool claimed[Static+Dynamic]{};
+            auto reserve=[&](unsigned begin,unsigned end,const Light& l) {
+                unsigned best=end;
+                for (unsigned j=begin;j<end;++j)
+                {
+                    if (claimed[j]) continue;
+                    if (tiles[j].Matches(l,epoch)) return j;
+                    if (best==end || !tiles[j].valid || (tiles[best].valid &&
+                        frame-tiles[j].seen>frame-tiles[best].seen)) best=j;
+                }
+                return best;
+            };
+            auto schedule=[&](unsigned job,unsigned slot,unsigned id,uint32_t key,unsigned faces) {
+                const auto& l=lights[id];
+                auto& tile=tiles[slot];
+                tile.valid=false;
+                std::memcpy(tile.position,l.Position,sizeof(tile.position));
+                tile.inverseRadius=l.InverseRadius;
+                tile.frame=frame;
+                tile.epoch=epoch;
+                tile.key=key;
+                tile.faces=faces;
+                jobs[job]={slot,faces};
+                info.refresh|=1u<<job;
+                info.lights[job]=id+1;
+            };
+            constexpr unsigned ranges[]={0,8,32,Static};
+            unsigned admitted[3]{};
+            struct Pending { unsigned id,slot,faces; uint32_t motion,age; };
+            Pending pending{};
+            // Resolve at most one dirty overlay after ranking. Rotate by
+            // age so continuous movement at the nearest light cannot starve
+            // every other lamp. Unscheduled faces use traced visibility.
+            for (unsigned n=0;n<count;++n)
             {
-                auto& tile = tiles[i];
-                if (!info.lights[i]) { tile.valid = false; continue; }
-                const auto& l = lights[info.lights[i]-1];
-                const float radius = 1.f/l.InverseRadius;
+                const auto i=candidates[n].id,tier=candidates[n].tier;
+                const auto& l=lights[i];
+                const auto begin=ranges[tier],end=ranges[tier+1];
+                if (admitted[tier]>=end-begin) continue;
+                ++admitted[tier];
+                const auto slot=reserve(begin,end,l);
+                if (slot==end) continue;
+                const float radius=1.f/l.InverseRadius;
                 int lo[2],hi[2];
                 for (int a=0;a<2;++a)
                 {
-                    const float pos = l.Position[a]-origin[a];
-                    lo[a] = std::clamp(int(std::floor((pos-radius)/24.f)),0,15);
-                    hi[a] = std::clamp(int(std::floor((pos+radius)/24.f)),0,15);
+                    const float pos=l.Position[a]-origin[a];
+                    lo[a]=std::clamp(int(std::floor((pos-radius)/24.f)),0,15);
+                    hi[a]=std::clamp(int(std::floor((pos+radius)/24.f)),0,15);
                 }
-                bool movingCaster = false;
-                uint32_t key = std::bit_cast<uint32_t>(l.InverseRadius);
+                uint32_t key=0,motion=0,faces=0;
                 for (int y=lo[1];y<=hi[1];++y)
                     for (int x=lo[0];x<=hi[0];++x)
                     {
-                        const int cell = y*16+x;
-                        key = (key ^ geometry[cell])*16777619u;
-                        if (moving)
-                        {
-                            movingCaster |= moving[cell] != 0;
-                            key = (key ^ moving[cell])*16777619u;
-                        }
+                        const int cell=y*16+x;
+                        key=(key^geometry[cell])*16777619u;
+                        if (moving) motion=(motion^moving[cell])*16777619u;
                     }
-                // A missing bound falls back to the full coarse grid. Never
-                // mix exact and coarse movement signatures across frames.
-                if (!moving)
+                auto& base=tiles[slot];
+                if (!base.Matches(l,epoch) || base.key!=key || frame-base.frame>=240u)
                 {
-                    uint32_t local = 0;
-                    for (const auto& caster : casters)
-                        if (caster.Overlaps(l.Position,radius))
-                        {
-                            movingCaster = true;
-                            local += caster.key;
-                        }
-                    key = (key ^ local ^ 0xab2364f1u)*16777619u;
+                    if (info.refresh&1u) continue;
+                    for (unsigned j=0;j<Static;++j)
+                        if (!claimed[j] && tiles[j].Matches(l,epoch)) tiles[j].valid=false;
+                    schedule(0,slot,i,key,63u);
                 }
-                // Keep the short limit around animated geometry. Empty
-                // moving-caster cells can retain the six faces longer.
-                const uint32_t lifetime = movingCaster ? 4u : 16u;
-                if (tile.Matches(l) && tile.epoch == epoch && frame-tile.frame < lifetime && tile.key == key) continue;
-                info.refresh |= 1u<<i;
-                std::memcpy(tile.position,l.Position,sizeof(tile.position));
-                tile.epoch = epoch;
-                tile.frame = frame;
-                tile.key = key;
-                tile.valid = false;
+                claimed[slot]=true;
+                base.seen=frame;
+                ++mapped;
+                ++tiers[tier];
+                bindings[i]=slot+1;
+                // With incomplete bounds never assume an empty face.
+                if (moving) faces=63u;
+                else for (const auto& caster:casters)
+                    if (caster.Overlaps(l.Position,radius+0.05f))
+                    {
+                        faces|=Faces(caster,l.Position);
+                        motion+=caster.key;
+                    }
+                if (!faces) continue;
+                bindings[i]|=faces<<11u;
+                const unsigned layer=reserve(Static,Static+Dynamic,l);
+                if (layer==Static+Dynamic) { fallbackFaces+=std::popcount(faces); continue; }
+                auto& overlay=tiles[layer];
+                const bool update=!overlay.Matches(l,epoch) || overlay.key!=motion ||
+                    faces!=overlay.faces || frame-overlay.frame>=4u || moving;
+                claimed[layer]=true;
+                if (update)
+                {
+                    const uint32_t age=overlay.Matches(l,epoch)?frame-overlay.frame:UINT32_MAX;
+                    if (!pending.faces || age>pending.age) pending={i,layer,faces,motion,age};
+                    fallbackFaces+=std::popcount(faces);
+                    continue;
+                }
+                overlay.seen=frame;
+                bindings[i]|=(layer-Static+1)<<7u;
+                ++overlays;
+            }
+            if (pending.faces)
+            {
+                schedule(1,pending.slot,pending.id,pending.motion,pending.faces);
+                tiles[pending.slot].seen=frame;
+                bindings[pending.id]|=(pending.slot-Static+1)<<7u;
+                fallbackFaces-=std::popcount(pending.faces);
+                ++overlays;
             }
         }
 
-        // Publish only after all six draws have been recorded.
-        void Complete(unsigned index) { tiles[index].valid = true; }
+        // Other frames cannot reuse a scheduled tile until its final draw.
+        void Complete(unsigned job) { tiles[jobs[job].slot].valid=true; }
     };
 }

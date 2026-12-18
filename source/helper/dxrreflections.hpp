@@ -1051,7 +1051,9 @@ namespace DxrReflections
                 const bool limitEmitters = cameraRays && frame->Fx.Debug==21u &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::FarEmitters);
                 const bool census = cameraRays && ((frame->Flags & F::Profile) || cb.frame%60u == 0u);
-                if (volumes && cb.lightCount && (census || frame->Fx.Debug==21u))
+                const bool useLampMaps=rasterPrimary && !(cameraSampling & Protocol::CameraSampling::Reference) &&
+                    !(scene.RasterDisabled() & Protocol::RasterDisable::HybridMaps);
+                if (volumes && cb.lightCount && (census || useLampMaps))
                     scene.Receivers(raster.receivers,cb.eyePosition);
                 else raster.receivers.valid=false;
                 HeightMasks heights{};
@@ -1412,7 +1414,7 @@ namespace DxrReflections
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
-                auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,log);
+                auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,useLampMaps,log);
                 hybridInfo.features |= cameraSampling << 11;
                 if (hybrid && (hybridInfo.features & HybridInfo::GI) && !(scene.RasterDisabled() & Protocol::RasterDisable::DiffuseRate))
                     hybridInfo.features |= 512u;
@@ -1435,6 +1437,7 @@ namespace DxrReflections
                     snapshot.lamps.assign(cb.lights,cb.lights+cb.lightCount);
                     std::copy_n(hybridInfo.lights,2,snapshot.selected);
                     snapshot.refresh=hybridInfo.refresh;
+                    snapshot.bindings=raster.shadows.lamps.bindings;
                     snapshot.farGuides=farGuides;
                     snapshot.signGuides=signGuides;
                     snapshot.windows=windowCount;
@@ -1457,7 +1460,18 @@ namespace DxrReflections
                 }
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HybridOffset,
                     &hybridInfo,sizeof(hybridInfo));
-                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
+                auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
+                std::memcpy(frameBytes,&cb,sizeof(cb));
+                // Only the GPU copy uses the spare static lamp field. Preserve
+                // window dimensions, cinematic IDs and moving beam owners.
+                if (hybridInfo.features & HybridInfo::Maps)
+                {
+                    auto* gpuLights=reinterpret_cast<Protocol::Light*>(frameBytes+offsetof(Constants,lights));
+                    for (UINT i=0;i<cb.lightCount;++i)
+                        if (!(cb.lights[i].Flags&(Protocol::LightFlags::Window|Protocol::LightFlags::MovingSource|
+                            Protocol::LightFlags::Cinematic)))
+                            gpuLights[i].Pad[0]=-float(raster.shadows.lamps.bindings[i]);
+                }
                 if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
                 {
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
@@ -2096,10 +2110,13 @@ namespace DxrReflections
                         // A full camera pass needs a whole-frame target.
                         const float pathTarget = hybrid && requested > 0.f ? (std::max)(requested,1000.f/60.f) :
                             frame->Fx.Debug == 22u ? (std::max)(requested,16.f) : requested;
+                        const auto& maps=raster.shadows.lamps;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode,
                             overlapped && measureCompute ? asyncFog->ticksPerMs : 0.0,cb.environment[3] > 0.f,
-                            hybridInfo.features,UINT(hybridInfo.lights[0] != 0)+UINT(hybridInfo.lights[1] != 0),UINT(std::popcount(hybridInfo.refresh)),
-                            census,(frame->Flags & F::Profile) != 0,cb.lightCount,scene.PlacedInstances(),raster.billboardCount};
+                            hybridInfo.features,maps.mapped,UINT(std::popcount(hybridInfo.refresh)),
+                            census,(frame->Flags & F::Profile) != 0,cb.lightCount,scene.PlacedInstances(),raster.billboardCount,
+                            maps.tiers[0],maps.tiers[1],maps.tiers[2],maps.overlays,UINT(std::popcount(maps.jobs[0].faces)),
+                            UINT(std::popcount(maps.jobs[1].faces)),maps.fallbackFaces};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*RasterTicks,
                                 RasterTicks,raster.readback.Get(),RasterReadbackStride*slot+64u);

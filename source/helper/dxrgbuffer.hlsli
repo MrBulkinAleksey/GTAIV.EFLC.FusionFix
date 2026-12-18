@@ -1803,7 +1803,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
             // mapped lights exact. Sample one remaining shadow by power.
             if ((hybridInfo.x & 4u) && (l.flags & LightFlagOccludeFill) &&
                 !(l.flags & (LightFlagVehicle | LightFlagEmergency | LightFlagWindow | LightFlagFixedSource)) &&
-                all(hybridInfo.yz != id+1u))
+                !LampBinding(id))
             {
                 float power = RadiancePeak(l.color)*FillPower(l,falloff,dot(n,dir));
                 if (power > 0.0)

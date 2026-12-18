@@ -302,6 +302,8 @@ void CullCasters(uint tid : SV_DispatchThreadID)
 {
     if (tid >= instance) return;
     Packet p = packets[tid];
+    // Sun cascades see both sets. Lamp layers have disjoint caster lists.
+    if (phase>=2u && ((phase>=MovingFaceStart) != ((p.properties&2u)!=0u))) return;
     if (!(p.properties & 1u))
     {
         float3x4 transform = Transform(p.id);
