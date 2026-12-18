@@ -60,6 +60,7 @@
 #include "dxr_WaveThird.h"
 #include "dxr_BinBillboards.h"
 #include "dxr_AccumulateRaster.h"
+#include "dxr_ShadeRasterFilm.h"
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 #include "dxr_FilterRasterWide.h"
@@ -1917,6 +1918,12 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nativeOutput);
+                            if (cameraRays)
+                            {
+                                cmd->SetPipelineState(raster.film.Get());
+                                cmd->Dispatch(gx,gy,1);
+                                UavBarrier(cmd,nativeOutput);
+                            }
                             if (layerHistory) UavBarrier(cmd,layerHistory.Get());
                             cmd->SetPipelineState(raster.composite.Get());
                             cmd->Dispatch(gx,gy,1);

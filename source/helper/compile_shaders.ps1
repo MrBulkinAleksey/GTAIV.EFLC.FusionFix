@@ -65,6 +65,7 @@ $shaders = @(
     @("cs_6_5", "TraceContinuation", "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_CONTINUATION=2", "DxrWaveThirdShader", "dxr_WaveThird.h", "dxrreflections.hlsl"),
     @("cs_6_5", "BinBillboards", "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_BIN_BILLBOARDS=1", "DxrBinBillboardsShader", "dxr_BinBillboards.h", "dxrreflections.hlsl"),
     @("cs_6_5", "AccumulateRaster",     "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrAccumulateRasterShader",    "dxr_AccumulateRaster.h",     "dxrreflections.hlsl"),
+    @("cs_6_5", "ShadeRasterFilm",     "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrShadeRasterFilmShader",     "dxr_ShadeRasterFilm.h",      "dxrreflections.hlsl"),
     @("cs_6_5", "CompositeRaster",     "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrCompositeRasterShader",    "dxr_CompositeRaster.h",     "dxrreflections.hlsl"),
     @("cs_6_5", "FilterRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1",          "DxrFilterRasterShader",       "dxr_FilterRaster.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "FilterRaster",        "-O3 -enable-16bit-types -D DXR_RASTER=1 -D DXR_FILTER_WIDE=1",  "DxrFilterRasterWideShader",  "dxr_FilterRasterWide.h",  "dxrreflections.hlsl"),

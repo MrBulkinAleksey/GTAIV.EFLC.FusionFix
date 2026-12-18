@@ -12,7 +12,7 @@ struct RasterState
     std::vector<DxrScene::Scene::RasterPacket> uploadedPackets[FrameSlots];
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, accumulate, composite, filter, filterWide, filterFinal;
+    ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, accumulate, film, composite, filter, filterWide, filterFinal;
     ComPtr<ID3D12Resource> farTarget, farDepth;
     ComPtr<ID3D12DescriptorHeap> farRtv, farDsv;
     bool farFailed = false;
@@ -398,6 +398,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             !Pipeline(r.shade,log,"ShadeRaster",DxrShadeRasterShader)) return false;
         if (mode >= 21u && (!Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
+        if (cameraRays && !Pipeline(r.film,log,"ShadeRasterFilm",DxrShadeRasterFilmShader)) return false;
         if (mode >= 21u && hasWater)
         {
             if (!Pipeline(r.shadeWater,log,"ShadeRasterWater",DxrShadeRasterWaterShader)) return false;

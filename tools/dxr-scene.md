@@ -92,7 +92,7 @@ After the helper confirms independent rendering, the adapter can skip native loc
 
 ### Clearcoat and sky checks
 
-In views 21 and 22 the outer layer of smooth coated materials gets a full-resolution reflection during composition. The base still uses stochastic transport and its usual filter. The independent layer fades into that transport between 30 and 45 metres and between coat roughness 0.065 and 0.10. The first sharp reflection and nearby glass can trace up to 192 metres within the scene range. Missing scene geometry cannot appear in these rays.
+In views 21 and 22 the outer layer of smooth coated materials gets a full-resolution reflection in `ShadeRasterFilm` after denoising and before `CompositeRaster`. On a cold start, check for both pipeline-ready messages in the helper log. If the helper restarts without DXR, inspect `UpscalerHelperPrevious` for the last driver operation and `Upscaler` for the exit code. The base still uses stochastic transport and its usual filter. The independent layer fades into that transport between 30 and 45 metres and between coat roughness 0.065 and 0.10. The first sharp reflection and nearby glass can trace up to 192 metres within the scene range. Missing scene geometry cannot appear in these rays.
 
 Inspect a polished panel facing windows and thin wires, then rotate the camera and move the vehicle. Check for broken lines at silhouettes, duplicate highlights and trails on the moving panel. Compare a dirty panel, a rough finish, foreground glass and water. At the same camera position compare the default experiment mask 114 with 122 (built-in filter instead of NRD). Compare GPU final/post time as well as bounce and frame time.
 

@@ -3253,6 +3253,26 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share)
     return all(isfinite(reflected)) ? max(0.0,reflected)*weight : 0.0;
 }
 
+// Keep the second material and water query trees out of CompositeRaster.
+// The driver compiles these kernels separately. Only the filtered primary
+// radiance is updated here, before foreground glass, fog and optical overrides.
+[numthreads(8,8,1)]
+void ShadeRasterFilm(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    uint index = p.y*renderSize.x+p.x;
+    RasterSurface s = rasterSurfaces[index];
+    const uint mask = (1u<<31u) | (1u<<28u) | 2048u;
+    if ((s.material.y & mask) != 2048u || asfloat(s.geometry.x) <= 0.0) return;
+    HitInfo hit = RasterMaterial(s);
+    float share = SharpFilmShare(hit);
+    if (share <= 0.0) return;
+    float3 film = SharpFilmReflection(index,CameraSegment(p),hit,share);
+    float4 base = litComposite[p];
+    litComposite[p] = float4(min(base.rgb+film,65504.0),base.a);
+}
+
 // Coverage already splits the camera path between pigment and background.
 // Light the pigment at its own depth. A source inside a thin shell lights
 // the reverse face, so offset the visibility ray towards the source.
@@ -3359,11 +3379,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         bool optical = false;
         if ((solid && !water) || (passOptions.w & 4u))
             optical = OpticalPrimary(p,ray.Direction,reach,mirrorLight,imageGuide);
+        // An optical primary replaces both the base and its film.
         if (optical) colour = mirrorLight;
-        // Apply the camera's foreground glass, emission and fog to both layers.
-        float filmShare = solid && !water && !optical ? SharpFilmShare(hit) : 0.0;
-        [branch] if (filmShare > 0.0)
-            colour += SharpFilmReflection(p.y*renderSize.x+p.x,ray,hit,filmShare);
         bool mirror = optical && imageGuide.depth > 0.0;
         float4 emission = ReflectionEmission(ray,reach,t,tag,optical ? 0u : EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
