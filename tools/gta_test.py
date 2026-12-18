@@ -2,6 +2,7 @@
 """Steam/Proton GTA IV test session. See gta-test.md. Python 3.9+, Linux."""
 import argparse
 import base64
+import csv
 import fcntl
 import json
 import os
@@ -181,7 +182,34 @@ def wait_scene(seconds):
 
 
 def helper_tail():
-    return debug("log_tail", feature="UpscalerHelper", lines=400)["lines"]
+    # Full diagnostics can generate six lines per frame plus window summaries.
+    return debug("log_tail", feature="UpscalerHelper", lines=1000)["lines"]
+
+
+def frame_rows(lines):
+    # Build submission precedes the corresponding fenced GPU readback.
+    # A reused scene has no new build. Never carry the previous CPU cost over.
+    builds = {}
+    for line in lines:
+        _, marker, payload = line.partition("DX12 ")
+        if not marker or not payload.startswith(("frame=", "build_frame=")):
+            continue
+        row = dict(field.split("=", 1) for field in payload.split() if "=" in field)
+        if "epoch" not in row:
+            continue
+        if "build_frame" in row:
+            builds[row["epoch"], row.pop("build_frame")] = row
+        elif "frame" in row and "final_post_ms" in row:
+            row.update(builds.pop((row["epoch"], row["frame"]), {}))
+            yield row
+
+
+def write_frames(path, rows):
+    fields = list(dict.fromkeys(key for row in rows for key in row))
+    with path.open("x", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def matching_timing(mode, line, mask):
@@ -194,12 +222,14 @@ def wait_gpu(mode, before, mask):
     # Wait for completed GPU blocks from this run. Initial shader compilation
     # can leave the original image visible long after the mode request.
     deadline = time.monotonic() + 120
+    seen = set()
     while time.monotonic() < deadline:
         time.sleep(2)
         lines = helper_tail()
         recent = [line for line in lines if line not in before]
         blocks = [line for line in recent if matching_timing(mode, line, mask)]
-        if len(blocks) >= (2 if mode else 1):
+        seen.update(blocks)
+        if blocks and len(seen) >= (2 if mode else 1):
             return blocks[-1]
     raise RuntimeError(f"No fresh GPU timing for mode {mode}. Check DXR and the helper log")
 
@@ -276,6 +306,13 @@ def compare(directory):
                 result["passes"] = next((x for x in telemetry if "DX12 passes ms:" in x), None)
                 result["first_segment"] = next((x for x in telemetry if "DX12 first segment ms:" in x), None)
                 result["bounce"] = next((x for x in telemetry if tag in x), None)
+                result["diagnostics"] = [line for line in telemetry if "DX12 " in line and
+                                         "DX12 frame=" not in line and "DX12 build_frame=" not in line]
+                rows = [row for row in frame_rows(line for line in lines if line not in before)
+                        if row.get("mode") == str(mode) and row.get("disable") == str(128 | options)]
+                if rows:
+                    write_frames(folder / "frames.csv", rows)
+                    result["profiled_frames"] = len(rows)
             result["last_gpu_block"] = latest
             result["warmup"] = block
             results[mode] = result
@@ -307,7 +344,17 @@ def main():
     commands.add_parser("wait").add_argument("--seconds", type=int, default=180)
     commands.add_parser("capture").add_argument("directory", type=Path)
     commands.add_parser("compare", help="Freeze the current shot and compare 0, 21 and 22").add_argument("directory", type=Path)
+    export = commands.add_parser("frames", help="Export independent-camera counters from the helper log")
+    export.add_argument("log", type=Path)
+    export.add_argument("output", type=Path)
     args = parser.parse_args()
+    if args.action == "frames":
+        with args.log.open(encoding="utf-8", errors="replace") as file:
+            rows = list(frame_rows(file))
+        if not rows:
+            raise RuntimeError("No complete DX12 frame profiles in the log. Enable RayTracingRayCounters")
+        write_frames(args.output, rows)
+        return
     if args.action == "connect":
         return connect(args)
     if args.action == "bridge":

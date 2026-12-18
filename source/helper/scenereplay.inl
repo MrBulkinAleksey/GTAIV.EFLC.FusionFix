@@ -497,6 +497,8 @@ namespace SceneReplay
         auto* csv = file.get();
         std::fprintf(csv,"stat,source,mode,width,height,disable,perf,gi_mode,frame,total_ms");
         for (auto name : Timing::Names) std::fprintf(csv,",%s_ms",name);
+        std::fprintf(csv,",census");
+        for (auto name : Timing::EventNames) std::fprintf(csv,",%s",name);
         std::fputc('\n',csv);
         std::array<std::array<double,Samples>,1+Timing::Count> columns{};
         auto prefix = [&](const char* stat, const Timing& t) {
@@ -513,12 +515,19 @@ namespace SceneReplay
                 columns[0][i] += t.ms[j];
             }
             for (const auto& values : columns) std::fprintf(csv,",%.6f",values[i]);
+            std::fprintf(csv,",%u",unsigned(t.census));
+            for (size_t j=0;j<t.events.size();++j)
+            {
+                std::fputc(',',csv);
+                if (t.census || (t.independent && j<4)) std::fprintf(csv,"%u",t.events[j]);
+            }
             std::fputc('\n',csv);
         }
         for (auto& values : columns) std::sort(values.begin(),values.end());
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
+            for (size_t j=0;j<=Timing::EventCount;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {

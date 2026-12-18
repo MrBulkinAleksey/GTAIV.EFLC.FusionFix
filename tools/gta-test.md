@@ -51,3 +51,13 @@ The command temporarily updates `RayTracingIndependentCamera` and requests a ret
 ## Access
 
 Start, status and optional stop travel on SSH standard streams through a private socket at ~/.fusionfix-test/control.sock. No TCP launcher port or remote shell on the gaming desktop is required. The agent accepts only these three fixed commands. Use a trusted development host. The separate existing FusionFix debug port forwarded to 127.0.0.1:5051 has no authentication and is accessible to other local processes there. Even with memory writes disabled it supports INI edits, game controls and screenshots. Keep it off public interfaces and disconnect after testing.
+
+## Per-frame diagnostics
+
+Enable `RayTracingRayCounters = 1` under `[DEBUG]` for a short diagnostic run. The compare command writes `frames.csv` in each independent mode folder when the helper tail contains detailed samples. It also includes window summaries in `summary.json`. To extract all recorded rows from a saved helper log without connecting to the game, use a fresh output filename.
+
+```sh
+python3 tools/gta_test.py frames GTAIV.EFLC.FusionFix.UpscalerHelper.log frames.csv
+```
+
+Rows join the CPU scene build with GPU readback by frame number and scene epoch. A missing build or asynchronous timestamp leaves blank fields. GPU intervals may overlap compute work. See [independent frame diagnostics](dxr-scene.md#independent-frame-diagnostics) for sampling and timing limits.

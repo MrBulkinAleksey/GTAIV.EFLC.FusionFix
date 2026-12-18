@@ -63,9 +63,11 @@ Start-Process -FilePath $helper -ArgumentList "--scene-benchmark transmission.ff
 Import-Csv direct.csv,grouped.csv | Where-Object stat -eq p50 | Format-Table source,perf,total_ms,direct_ms,diffuse_or_unified_ms,glossy_ms
 ```
 
-The optional view defaults to 21 and also accepts 22. The frame defaults to the last record. After restoring the archive the player holds geometry, lights, camera and jitter fixed. It advances the frame index and temporal history, discards the initial draw and 12 warmup frames, then collects 60 completed frames. Each CSV contains samples, mean, median and nearest-rank p95 for total time and 17 direct queue intervals in milliseconds. Each percentile is computed independently. Disabled stages can still show timestamp overhead. A unified first bounce appears in `diffuse_or_unified_ms`. Missing or stale timestamps fail the run.
+The optional view defaults to 21 and also accepts 22. The frame defaults to the last record. After restoring the archive the player holds geometry, lights, camera and jitter fixed. It advances the frame index and temporal history, discards the initial draw and 12 warmup frames, then collects 60 completed frames. Each CSV contains samples, mean, median and nearest-rank p95 for total time and 19 direct queue intervals in milliseconds. Each percentile is computed independently. Disabled stages can still show timestamp overhead. A unified first bounce appears in `diffuse_or_unified_ms`. Missing or stale timestamps fail the run.
 
-These GPU intervals cover visibility through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.
+The CSV appends a `census` flag and 96 counters. Detailed events are populated on sampled frames, or every frame with the profile flag. The first four counters are available on every independent frame. A blank cell indicates an uncollected event or a timing summary row. See [independent frame diagnostics](dxr-scene.md#independent-frame-diagnostics) for interpretation.
+
+These GPU intervals cover shadow maps through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.
 
 ## Import a static glTF scene
 

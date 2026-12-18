@@ -81,6 +81,27 @@ Mode 16 also logs the nearest missing and farther samples as normalized screen c
 
 Mode 23 can skip game-side SSR, SSGI, contact shadows, the SSR cloud map and ambient occlusion. The helper confirms a submitted frame only after a recent completed sample at the same resolution and scene epoch matches at least 95% of the game depth samples. Water and sky are excluded. This initial threshold needs in-game calibration. Readback lags by a frame slot. Camera cuts and gaps restore the passes. Base RAGE rendering still supplies comparison depth, the water guide and fallback. The renderer covers the resident DXR scene and does not reproduce every game effect.
 
+### Independent frame diagnostics
+
+Views 21 and 22 collect 19 GPU intervals on the direct queue. Each group of 60 completed frames reports the range of frame numbers, median, nearest-rank p95, maximum and pass breakdown of the single slowest frame. The pass percentiles are independent. GPU time excludes scene submission, external upscaling and presentation. Asynchronous grid, probe, sky and fog intervals can overlap direct work.
+
+In normal play, the renderer counts rays, diffuse endpoints, screen hits and world hits every frame. It enables the detailed census on frame indices divisible by 60. The helper prints separate timing means for instrumented and regular frames when both are available. Earlier builds shared four counter addresses with indirect draw and Hi-Z statistics. Discard those older hit rates and draw counts when comparing raster-primary captures.
+
+Set `RayTracingRayCounters = 1` under `[DEBUG]` for short diagnostic runs. This records the full census on each independent frame, including a `DX12 frame=` line after fence completion and a `DX12 build_frame=` line on scene submissions. Match by scene epoch and frame number. Build time includes allocator wait. A repeated scene may have no build row. Return the switch to 0 for timing comparisons because GPU atomics and flushing the helper log add work.
+
+| Measurement | Interpretation |
+| --- | --- |
+| Visibility | Submitted packets, first and late draws, Hi-Z rejects, solid and water pixels and alpha retraces. A TLAS primary frame can have zero draw packets. |
+| Materials and layers | Solid camera pixels grouped by first matching material, cutout and decal inputs versus depth-tested coverage, native colours and effects. |
+| Lighting | Candidate visits, non-fill and fill flags, sun and lamp maps, contact shadows, ranks, blocker reuse, transmission tests, probe interpolation and weighted fills. Light flags can overlap. |
+| Diffuse cache | Screen rejection tests, eligible endpoints, exact reuse, interpolation, refreshes, writes and rejected table probes. A world hit includes an entry due for refresh. Table probes include neighbours. An occupied slot may be another writer for the same key. |
+| Paths and denoising | Held and traced pixels, diffuse and glossy segments, later queues, water and film work, missing and repaired NRD inputs and invalid outputs. |
+| Geometry | Per-build sample of selection, page requests, builds, LODs and source versus shown triangles in the completed covers. Feedback is the highest sampled use per mesh. Material groups use the first matching flag. The reduced count describes targets before residency and admission checks. |
+
+Hybrid uses 6 m moving-caster tiles for diffuse lighting within the 24 m static geometry and light grid. The log reports changes only for comparable, aligned frames. Direct shadows and PT retain the coarse key. A remote moving shadow can persist in indirect light until refresh. Check moving headlights, dark corners and doorway transitions. Close dry rough receivers can interpolate four probes. Selected diffuse endpoints sample one eligible occluded fill by power. Check for variance with multiple coloured lights and for seams near thin walls. Add `4194304` to `RayTracingRasterDisable` to disable the Hybrid GI group for comparison.
+
+Only distant static Hybrid geometry without recent camera or glossy feedback uses the lower background detail priority and measured displacement. Inspect silhouette stability on turns. During native independent rendering, host depth is copied for imported layers and motion for cutouts. The host reactive mask is skipped. The Upscaler timing log counts these transfers and estimates skipped payload bytes.
+
 ### Independent DX12 camera in GTA IV
 
 Use a matched ASI and helper. Enable DXR reflections and set the following under `[DEBUG]`. Reload with **Ctrl+Shift+F10**.
