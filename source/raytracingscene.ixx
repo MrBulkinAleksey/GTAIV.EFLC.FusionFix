@@ -591,6 +591,7 @@ namespace
         size_t row;
         uint32_t revision;
         GtaIV::ScriptDisplay::Visibility visibility;
+        bool publishedHidden = false;
     };
     struct SignSample
     {
@@ -1177,6 +1178,10 @@ namespace
         // while the GPU is copying a newer one.
         for (auto& display : link.displays)
         {
+            // The opaque depth surface changes membership only on damage
+            // or restoration. Video updates alone stay on the delta path.
+            if (display.visibility.Hidden() != display.publishedHidden)
+                link.moreToSend = true;
             const auto revision = TextureWrites::Revision(display.key.texture);
             if (display.revision == revision) continue;
             display.revision = revision;
@@ -2818,9 +2823,8 @@ namespace
         mesh->emissive = source.emissive;
         mesh->emissiveNight = source.emissiveNight;
         mesh->emissiveOnly = source.emissiveOnly;
-        // The native screen writes opaque RGB and depth before its additive
-        // glow. Replacing the combined layer keeps the damaged backing hidden
-        // even on black frames. The separately modelled glass stays in front.
+        // Until a placement has a live image, keep the overlay opaque.
+        // At publication the intact screen gets both native passes.
         mesh->additiveBlend = mesh->scriptDisplay ? 0u : source.additiveBlend;
         if (source.trafficSignal)
         {
@@ -8759,6 +8763,16 @@ namespace
                         if (auto old = std::ranges::find(previousDisplays,sign,&DisplayBinding::key);
                             old != previousDisplays.end() && old->model == binding.model)
                             binding.visibility = old->visibility;
+                        binding.publishedHidden = binding.visibility.Hidden();
+                        if (!binding.publishedHidden)
+                        {
+                            // Native C1 writes lit video albedo and depth. C0
+                            // adds the authored glow over that same surface.
+                            // The solid layer hides the damaged backing even
+                            // for black frames. Glass remains a separate pane.
+                            out.Flags &= ~Protocol::InstanceFlags::EmissiveOnly;
+                            out.MaterialSlots |= Protocol::Additive;
+                        }
                         link.displays.push_back(binding);
                     }
                     link.signs.push_back({sign, mesh.diffuseParameter, mesh.signMaterial, instance.signTrack, mesh.scriptDisplay});
