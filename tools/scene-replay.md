@@ -86,6 +86,8 @@ python tools/dxr_audit.py --benchmarks before.csv stable.csv repeat.csv
 
 Repeat with mask 536870912 to pin covers and 553648128 to pin covers with page-sensitive keys. Verify comparable page and triangle counts in the helper log. For a night Hybrid run use mode 21 and compare each [camera control](dxr-scene.md#camera-comparison-controls) separately. Keep the final comparison free of full profiling. The audit script separates census frames from regular frames.
 
+The optional sampling argument to both replay and benchmark accepts a decimal mask followed by a colon and a second decimal mask for sampling domains. For example, `536871007:1` uses Sobol on diffuse rays alone. Domain bits 1, 2 and 4 select diffuse, glossy and primary sun samples. The default 7 preserves existing commands. Compare `sampling_domains` in the output CSV. The override belongs to the standalone camera and leaves the scene file unchanged.
+
 The CSV appends a `census` flag and 112 counters. Detailed events are populated on sampled frames, or every frame with the profile flag. The first four counters are available on every independent frame. A blank cell indicates an uncollected event or a timing summary row. See [independent frame diagnostics](dxr-scene.md#independent-frame-diagnostics) for interpretation.
 
 These GPU intervals cover shadow maps through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.

@@ -84,6 +84,13 @@ DXR_FLAG SobolCamera = 536870912u;
 DXR_FLAG BlueCamera = 1073741824u;
 DXR_FLAG RoughParent = 2147483648u;
 
+// hybridInfo.z selects where a replay applies the optional sampler.
+DXR_FLAG DomainDiffuse = 1u;
+DXR_FLAG DomainGlossy = 2u;
+DXR_FLAG DomainSun = 4u;
+DXR_FLAG DefaultDomains = DomainDiffuse | DomainGlossy | DomainSun;
+DXR_FLAG AllowedDomains = DefaultDomains;
+
 // Two generations of uint4 records in a single GPU buffer.
 DXR_FLAG WorldSlots = 1048576u;
 DXR_FLAG FilmLightingSlots = 262144u;

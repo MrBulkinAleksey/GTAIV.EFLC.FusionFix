@@ -191,7 +191,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 float3 bAxis = cross(sunDirection, tAxis);
                 // Keep the sampling sequence attached to the receiver pixel.
                 // The normal offset of the shadow ray can cross a pixel boundary.
-                float2 disk = CameraPair(options.pixelIndex,3u);
+                float2 disk = CameraPair(options.pixelIndex,3u,DomainSun);
                 float ang = disk.x * 6.2831853;
                 float rDisk = sqrt(disk.y) * radius;
                 float s0, c0;

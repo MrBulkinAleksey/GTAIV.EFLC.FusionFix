@@ -74,6 +74,7 @@ namespace RenderScene::DX12
             pass.SetAdapter(vendor,id,radv,cacheFolder);
         }
         void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
+        void SetSamplingDomains(UINT domains) { pass.SetSamplingDomains(domains); }
         void SetCameraDiagnostic(UINT channel) { pass.SetCameraDiagnostic(channel); }
         ID3D12Resource* CameraDiagnostic() const { return pass.CameraDiagnostic(); }
         const RasterTimings& LastRasterTimings() const { return pass.LastRasterTimings(); }

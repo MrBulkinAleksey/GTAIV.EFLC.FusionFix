@@ -144,7 +144,7 @@ cbuffer NeeGuides : register(b1)
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
     float4 heightFog;
     uint4 secondaryDistant;
-    uint4 hybridInfo; // runtime features, camera sampling mask, two reserved words
+    uint4 hybridInfo; // runtime features, camera sampling mask, sampling domains, reserved
     uint4 irradianceCells[1024];
     uint4 heightMasks[192];
     uint4 guideBands[256];
@@ -417,12 +417,13 @@ float2 DiffuseSample(uint key, uint vertex = 0u)
 
 // Keep the pixel index intact until all sampling strategies have
 // selected a dimension. Split and inline paths must address the same pair.
-float2 CameraPair(uint pixelIndex, uint pair, bool report = true)
+float2 CameraPair(uint pixelIndex, uint pair, uint sampleDomain, bool report = true)
 {
     uint key = pixelIndex ^ (pair == 3u ? 0x431d25a9u : pair*0x51d7348du);
 #ifdef DXR_RASTER
-    bool sobol = CameraExperiment(SobolCamera);
-    [branch] if (CameraExperiment(BlueCamera) && (!sobol || pair == 0u || pair == 3u))
+    bool enabled = (hybridInfo.z & sampleDomain) != 0u;
+    bool sobol = enabled && CameraExperiment(SobolCamera);
+    [branch] if (enabled && CameraExperiment(BlueCamera) && (!sobol || pair == 0u || pair == 3u))
     {
         uint2 pixel = uint2(pixelIndex%renderSize.x,pixelIndex/renderSize.x);
         uint address = BluePairIndex(pixel.x,pixel.y,pair);

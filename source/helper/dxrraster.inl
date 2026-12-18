@@ -103,7 +103,7 @@ struct RasterState
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, visibilityFailed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
-    UINT lastQuality = 0, lastPerf = 0;
+    UINT lastQuality = 0, lastPerf = 0, lastDomains = DefaultDomains;
     CameraRoute reportedRoute{};
     UINT count = 0, billboardCount = 0, lastMode = 0, lastGiMode = 0, lastSampling = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
     float lastCameraTarget = 0;
@@ -125,7 +125,7 @@ struct RasterState
         double probeTicksPerMs;
         UINT splitMask, dormant, changedKeys, rebuilt, deferred, lateSun, rotatedSun, filmSlots;
         bool measureThreads;
-        UINT batches, worldCacheBytes;
+        UINT batches, worldCacheBytes, domains;
     } samples[FrameSlots]{};
     struct SourceFrame
     {
@@ -310,7 +310,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         sample.width != activeWidth || sample.height != activeHeight ||
         sample.options != scene.RasterDisabled() || sample.perf != frame->Fx.DisabledOptimizations) return;
     if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
-        r.window.sampling != sample.sampling || r.window.cameraRays != sample.cameraRays ||
+        r.window.domains != sample.domains || r.window.sampling != sample.sampling || r.window.cameraRays != sample.cameraRays ||
         r.window.profile != sample.profile || r.window.options != sample.options ||
         r.window.splitMask != sample.splitMask || r.window.filmSlots != sample.filmSlots ||
         ((r.window.hybrid ^ sample.hybrid) & HybridInfo::Film) ||
@@ -341,6 +341,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.perf = sample.perf;
     lastTimings.giMode = sample.giMode;
     lastTimings.sampling = sample.sampling;
+    lastTimings.domains = sample.domains;
     lastTimings.independent = sample.cameraRays;
     lastTimings.cameraBudgetMs = sample.cameraRays ? UINT(sample.budget) : 0u;
     lastTimings.cameraLevel = (sample.hybrid>>HybridPressureShift)&HybridPressureMask;
@@ -581,7 +582,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 line+=" sun_c"+std::to_string(j)+"_pixels="+std::to_string(sample.sunPixels[j]);
             for (size_t j=0;j<RasterTimings::DetailCount-(sample.batches>1 ? SplitTicks : 0u);++j)
                 line+=" "+std::string(RasterTimings::DetailNames[j])+"="+std::to_string(lastTimings.detailMs[j]);
-            line += " sampling="+std::to_string(sample.sampling);
+            line += " sampling="+std::to_string(sample.sampling)+" sampling_domains="+std::to_string(sample.domains);
             for (size_t i=0;i<RasterTimings::SamplingCount;++i)
                 line+=" "+std::string(RasterTimings::SamplingNames[i])+"="+std::to_string(lastTimings.samplingEvents[i]);
             line += " hit_batches="+std::to_string(sample.batches)+" capacity_width="+std::to_string(texWidth)+

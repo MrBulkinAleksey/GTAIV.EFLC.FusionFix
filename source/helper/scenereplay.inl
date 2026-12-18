@@ -674,7 +674,7 @@ namespace SceneReplay
         for (auto name : Timing::InvocationNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::DetailNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::SamplingNames) std::fprintf(csv,",%s",name);
-        std::fprintf(csv,",camera_budget_ms,camera_level,world_cache_bytes");
+        std::fprintf(csv,",camera_budget_ms,camera_level,world_cache_bytes,sampling_domains");
         using Work = decltype(Timing::shadows);
         for (auto group : Work::Groups)
             for (auto field : Work::Fields)
@@ -720,7 +720,7 @@ namespace SceneReplay
                 std::fputc(',',csv);
                 if (t.census) std::fprintf(csv,"%u",value);
             }
-            std::fprintf(csv,",%u,%u,%u",t.cameraBudgetMs,t.cameraLevel,t.worldCacheBytes);
+            std::fprintf(csv,",%u,%u,%u,%u",t.cameraBudgetMs,t.cameraLevel,t.worldCacheBytes,t.domains);
             for (const auto& group : t.shadows.values)
                 for (auto value : group)
                 {
@@ -733,7 +733,7 @@ namespace SceneReplay
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
-            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+Work::ColumnCount+15;++j) std::fputc(',',csv);
+            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+Work::ColumnCount+16;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {
@@ -810,9 +810,9 @@ namespace SceneReplay
         const uint32_t cameraBudget = overrideBudget ? Number(argv[10]) : 0u;
         Require(cameraBudget<=100u,"camera GPU budget must be 0 to 100 ms");
         const bool overrideSampling = (benchmark || replay) && argc>9;
-        uint32_t sampling = 0;
-        Require(!overrideSampling || RS::Archive::ParseMask(argv[9],RS::CameraSampling::Allowed,sampling),
-            "invalid camera sampling mask");
+        uint32_t sampling = 0, domains = DxrReflections::DefaultDomains;
+        Require(!overrideSampling || RS::Archive::ParseSampling(argv[9],DxrReflections::AllowedDomains,sampling,domains),
+            "invalid camera sampling mask or sampling domains");
         const uint32_t history = !study && !benchmark && !reference && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;
@@ -829,6 +829,7 @@ namespace SceneReplay
         RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
+        player->camera.SetSamplingDomains(domains);
         if ((replay && argc==11) || (reference && argc==7))
         {
             Require(mode==22u && settings.upscale==RS::DX12::UpscalerBackend::None,

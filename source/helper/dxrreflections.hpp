@@ -306,7 +306,7 @@ namespace DxrReflections
             "emitter_height_reject","diffuse_thinned","film_skipped","far_guides","guides","windows","receiver_empty","geometry_changes","motion_changes"};
         static constexpr size_t EventCount = sizeof(EventNames)/sizeof(EventNames[0]);
         bool independent = false, census = false;
-        UINT cameraBudgetMs = 0, cameraLevel = 0, worldCacheBytes = 0;
+        UINT cameraBudgetMs = 0, cameraLevel = 0, worldCacheBytes = 0, domains = DefaultDomains;
         std::array<UINT,EventCount> events{};
         static constexpr const char* SamplingNames[]={"ris_primary","ris_secondary","tree_receivers",
             "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused",
@@ -387,6 +387,7 @@ namespace DxrReflections
         ID3D12Resource* hudOverlay = nullptr;
         void SetHudOverlay(ID3D12Resource* overlay) { hudOverlay = overlay; }
         void SetExportGuides(bool enable) { raster.exportGuides = enable; }
+        void SetSamplingDomains(UINT domains) { samplingDomains = domains & AllowedDomains; }
         void SetCameraDiagnostic(UINT channel) { cameraDiagnostic = channel; }
         ID3D12Resource* CameraDiagnostic() const { return raster.diagnostic.Get(); }
         ID3D12Resource* RasterDiffuseAlbedo() const { return raster.diffuseAlbedo.Get(); }
@@ -1102,14 +1103,15 @@ namespace DxrReflections
                 const bool sameBudget = cameraTarget > 0 && raster.windowMode == frame->Fx.Debug &&
                     raster.window.cameraRays && raster.window.budget == cameraTarget &&
                     raster.window.width == width && raster.window.height == height &&
-                    raster.window.sampling == cameraSampling &&
+                    raster.window.sampling == cameraSampling && raster.window.domains == samplingDomains &&
                     raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
                     raster.window.epoch == frame->SceneEpoch;
                 const UINT cameraLevel = sameBudget ? raster.cameraBudget.level : 0u;
                 const bool rasterConsecutive = sceneView && rasterView && !resetCache && (frame->Flags & F::HistoryValid) &&
                     raster.lastQuality == cb.qualityFlags && raster.lastPerf == disabled &&
                     raster.lastCameraTarget == cameraTarget &&
-                    raster.lastSampling == cameraSampling && raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
+                    raster.lastSampling == cameraSampling && raster.lastDomains == samplingDomains &&
+                    raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
                     raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
                 const bool worldCache = cameraRays && raster.worldCache &&
                     (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache);
@@ -1520,7 +1522,7 @@ namespace DxrReflections
                     static_assert(sizeof(nee.bands)==4096);
                     std::memcpy(bytes+GuideHeightOffset,nee.bands,sizeof(nee.bands));
                 }
-                const UINT cameraOptions[4] = {hybridInfo.features,cameraSampling,0u,0u};
+                const UINT cameraOptions[4] = {hybridInfo.features,cameraSampling,samplingDomains,0u};
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HybridOffset,
                     cameraOptions,sizeof(cameraOptions));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+SunOffset,
@@ -2352,7 +2354,7 @@ namespace DxrReflections
                             splitMask,raster.shadows.sun.dormant,raster.shadows.sun.changedKeys,
                             raster.shadows.sun.rebuilt,raster.shadows.sun.deferred,
                             raster.shadows.sun.late,raster.shadows.sun.rotated,filmSlots,measureThreads,batches,
-                            raster.worldCache ? WorldCacheBytes : 0u};
+                            raster.worldCache ? WorldCacheBytes : 0u,samplingDomains};
                         if (measureThreads)
                             for (UINT j=0;j<SplitTicks;++j) if (splitMask&(1u<<j))
                                 cmd->ResolveQueryData(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
@@ -2400,6 +2402,7 @@ namespace DxrReflections
                         raster.lastMode = frame->Fx.Debug;
                         raster.lastCameraTarget = cameraTarget;
                         raster.lastSampling = cameraSampling;
+                        raster.lastDomains = samplingDomains;
                         raster.lastGiMode = cb.giMode;
                         raster.lastDisabled = scene.RasterDisabled();
                         raster.lastWidth = width;
@@ -2902,7 +2905,7 @@ namespace DxrReflections
         bool fogCacheFailed = false, layerHistoryFailed = false;
         ComPtr<ID3D12Resource> layerHistory, retiredLayers[FrameSlots];
         bool compactLayersOnly = false;
-        UINT filmCapacity = 0, cameraDiagnostic = 0;
+        UINT filmCapacity = 0, cameraDiagnostic = 0, samplingDomains = DefaultDomains;
         float lastFogSlices = 0.f;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog, psoBuildGrid;
         ComPtr<ID3D12Resource> lightGrid;

@@ -1232,6 +1232,21 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
     CHECK(!RS::Archive::ParseMask(L"128",RS::RasterDisable::UserMask,parsed));
 }
 
+TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
+{
+    using namespace DxrReflections;
+    uint32_t mask=0, domains=DefaultDomains;
+    CHECK(RS::Archive::ParseSampling(L"95",AllowedDomains,mask,domains));
+    CHECK(mask==95 && domains==7);
+    CHECK(RS::Archive::ParseSampling(L"2147483743:1",AllowedDomains,mask,domains));
+    CHECK(mask==2147483743u && domains==DomainDiffuse);
+    for (auto bad : {L"95:",L":1",L"1:2:3",L"32:1",L"95:256",L"95:-1",L"95:4294967296"})
+    {
+        CHECK(!RS::Archive::ParseSampling(bad,AllowedDomains,mask,domains));
+        CHECK(mask==2147483743u && domains==DomainDiffuse);
+    }
+}
+
 TEST(scene_bounce_distance_preserves_black_samples_and_reprojected_zero)
 {
     using namespace DxrReflections;

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 // Little-endian, same scene ABI as the recorder. Only producer-owned data
@@ -12,19 +13,37 @@ namespace RenderScene::Archive
 {
     constexpr uint32_t MaxFrames = 600;
     // A replay mask has its own bit domain, independent of the archive length.
-    constexpr bool ParseMask(const wchar_t* text, uint32_t allowed, uint32_t& result)
+    constexpr bool ParseMaskDigits(std::wstring_view text, uint32_t allowed, uint32_t& result)
     {
-        if (!text || !*text) return false;
+        if (text.empty()) return false;
         uint32_t value = 0;
-        for (; *text; ++text)
+        for (auto ch : text)
         {
-            if (*text < L'0' || *text > L'9') return false;
-            const auto digit = uint32_t(*text - L'0');
+            if (ch < L'0' || ch > L'9') return false;
+            const auto digit = uint32_t(ch - L'0');
             if (value > (UINT32_MAX - digit) / 10u) return false;
             value = value * 10u + digit;
         }
         if (value & ~allowed) return false;
         result = value;
+        return true;
+    }
+
+    constexpr bool ParseMask(const wchar_t* text, uint32_t allowed, uint32_t& result)
+    {
+        return text && ParseMaskDigits(text,allowed,result);
+    }
+
+    // A plain mask keeps the client's default domains. Validate both
+    // words before committing either override to the replay.
+    constexpr bool ParseSampling(std::wstring_view text, uint32_t allowedDomains, uint32_t& sampling, uint32_t& domains)
+    {
+        const auto split = text.find(L':');
+        uint32_t mask = 0, selected = domains;
+        if (!ParseMaskDigits(text.substr(0,split),CameraSampling::Allowed,mask)) return false;
+        if (split!=text.npos && !ParseMaskDigits(text.substr(split+1),allowedDomains,selected)) return false;
+        sampling = mask;
+        domains = selected;
         return true;
     }
 
