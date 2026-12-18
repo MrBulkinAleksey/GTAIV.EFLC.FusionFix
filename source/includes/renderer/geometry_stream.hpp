@@ -1,0 +1,380 @@
+#pragma once
+#include "geometry_detail.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+namespace RenderScene::Detail
+{
+    // Feedback collisions only affect priority. The disk and BLAS caches always
+    // verify the complete key. These four bins match ReportGeometry in HLSL.
+    struct Feedback
+    {
+        static constexpr unsigned Words=512;
+        uint32_t bits[4][Words]{};
+        unsigned Priority(uint32_t offset) const
+        {
+            uint32_t bit=(offset*2654435761u)>>18;
+            for (unsigned lane=0;lane<4;++lane)
+                if (bits[lane][bit/32]&(1u<<(bit%32))) return 4-lane;
+            return 0;
+        }
+    };
+    static_assert(sizeof(Feedback)==8192);
+    inline V World(const Instance& inst,V p)
+    {
+        auto row=[&](const float* m){ return m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3]; };
+        return {row(inst.Transform[0]),row(inst.Transform[1]),row(inst.Transform[2])};
+    }
+    inline float Scale(const Instance& inst)
+    {
+        float s=0;
+        for (auto& m:inst.Transform) s=(std::max)(s,Dot({m[0],m[1],m[2]},{m[0],m[1],m[2]}));
+        return std::sqrt(s);
+    }
+    struct View
+    {
+        V eye{},ahead{},velocity{};
+        float focal=540.f;
+        bool valid=false;
+        void Update(V camera,float seconds,float focalPixels,bool cut)
+        {
+            V delta=camera-eye;
+            if (!valid || cut || seconds<=0 || seconds>0.5f || Length(delta)>25.f) velocity={};
+            else
+            {
+                V sample=delta*(1.f/seconds);
+                velocity=velocity*0.7f+sample*0.3f;
+            }
+            eye=camera;
+            ahead=eye+velocity*((std::min)(1.5f,60.f/(0.01f+Length(velocity))));
+            focal=std::clamp(focalPixels,128.f,8192.f);
+            valid=Finite(eye) && Finite(ahead) && std::isfinite(focal);
+        }
+        float Distance(V p,float r) const
+        {
+            const V line=ahead-eye;
+            V d=p-eye;
+            float t=std::clamp(Dot(d,line)/(0.01f+Dot(line,line)),0.f,1.f);
+            return (std::max)(0.f,Length(d-line*t)-r)+t*5.f;
+        }
+        unsigned Level(const Instance& instance,Region bounds,unsigned feedback,unsigned prior) const
+        {
+            float s=Scale(instance);
+            float d=Distance(World(instance,bounds.centre),bounds.radius*s);
+            if (!valid || !(d<36.f) || !(s>0)) return 0;
+            const float pixels=focal*bounds.error*s/(0.25f+d);
+            const float importance=feedback>=3 ? 1.f : (feedback?0.65f:0.5f);
+            if (pixels*importance>(prior==2?0.32f:0.52f)) return 2;
+            if (pixels*importance>(prior?0.09f:0.15f)) return 1;
+            return 0;
+        }
+    };
+
+    inline uint64_t Mix(uint64_t x)
+    {
+        x=(x^(x>>30))*0xbf58476d1ce4e5b9ull;
+        x=(x^(x>>27))*0x94d049bb133111ebull;
+        return x^(x>>31);
+    }
+    inline uint64_t HashWords(uint64_t seed,const std::vector<uint32_t>& data)
+    {
+        for (uint32_t x:data) seed=(seed^x)*1099511628211ull;
+        return Mix(seed);
+    }
+    inline uint64_t ContentKey(const Source& src)
+    {
+        // Exclude the transient mesh ID and any texture addresses.
+        uint64_t layout=(uint64_t(src.mesh.Vertices)<<32)|src.mesh.Indices;
+        uint64_t style=(uint64_t(src.mesh.Flags)<<32)|std::bit_cast<uint32_t>(src.bevel);
+        return HashWords(Mix(layout)^Mix(style)^Mix(src.profile+0x30000u+(uint32_t(src.auxiliary)<<8)),src.words);
+    }
+    inline uint64_t PageKey(uint64_t asset,unsigned part,unsigned level)
+    {
+        return Mix(asset^Mix(part*4u+level));
+    }
+    inline uint64_t Cell(V p)
+    {
+        auto coord=[](float x){ return uint32_t(int32_t(std::floor(std::clamp(x,-1.e7f,1.e7f)/48.f))); };
+        return Mix((uint64_t(coord(p.x))<<32)|coord(p.y))^Mix(uint64_t(coord(p.z))+0x3e6e1d09ull);
+    }
+
+    // Fixed slot counts bound disk usage. Only the worker touches these files.
+    // Slot collisions, truncation and older formats all fall back to regeneration.
+    class Disk
+    {
+        std::filesystem::path root;
+        struct Header { uint64_t key=0,checksum=0; Geometry mesh{}; };
+        struct Sector { uint64_t cell=0; uint64_t keys[64]{},assets[16]{}; };
+        struct SourceHeader
+        {
+            Geometry mesh{};
+            uint32_t profile=0;
+            float radius=0;
+            Auxiliary aux=Auxiliary::Color;
+        };
+        static constexpr size_t SourceLimit=256*1024;
+        std::filesystem::path SourcePath(uint64_t key) const
+        {
+            return root/(std::to_string(key%512u)+".source");
+        }
+        Sector current{};
+        unsigned cursor=0,assetCursor=0;
+        bool open=false,dirty=false;
+        std::filesystem::path Path(uint64_t key,bool sector) const
+        {
+            return root/(std::to_string(key%(sector?512u:4096u))+(sector?".sector":".page"));
+        }
+        void Flush()
+        {
+            if (!dirty) return;
+            std::ofstream out(Path(current.cell,true),std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&current),sizeof(current));
+            dirty=false;
+        }
+        std::unordered_map<uint64_t,Page> prefetched;
+    public:
+        explicit Disk(std::filesystem::path folder):root(std::move(folder))
+        {
+            if (root.empty()) return;
+            std::error_code ec;
+            std::filesystem::create_directories(root,ec);
+            if (ec) root.clear();
+        }
+        ~Disk() { try { Flush(); } catch (...) {} }
+        Page Read(uint64_t key)
+        {
+            if (root.empty()) return {};
+            if (auto node=prefetched.extract(key)) return std::move(node.mapped());
+            Header h{};
+            std::ifstream in(Path(key,false),std::ios::binary);
+            if (!in.read(reinterpret_cast<char*>(&h),sizeof(h)) || key!=h.key ||
+                h.mesh.Id || h.mesh.Vertices>PageBytes/12 || h.mesh.Indices>PageBytes/4 || h.mesh.Reserved) return {};
+            auto n=GeometryPayload(h.mesh);
+            if (!n || n>PageBytes) return {};
+            Page p{h.mesh,{}};
+            p.words.resize(size_t(n/4));
+            if (!in.read(reinterpret_cast<char*>(p.words.data()),std::streamsize(n)) ||
+                !p.Valid() || HashWords(key^h.mesh.Flags^(uint64_t(h.mesh.Vertices)<<32)^h.mesh.Indices,p.words)!=h.checksum)
+                return {};
+            return p;
+        }
+        void Write(uint64_t key,const Page& page)
+        {
+            if (root.empty() || !page.Valid()) return;
+            Header h{key,HashWords(key^page.mesh.Flags^(uint64_t(page.mesh.Vertices)<<32)^page.mesh.Indices,page.words),page.mesh};
+            h.mesh.Id=0;
+            std::ofstream out(Path(key,false),std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&h),sizeof(h));
+            out.write(reinterpret_cast<const char*>(page.words.data()),std::streamsize(page.words.size()*4));
+        }
+        void Select(uint64_t cell)
+        {
+            if (!open || cell!=current.cell)
+            {
+                Flush();
+                std::ifstream in(Path(cell,true),std::ios::binary);
+                if (!in.read(reinterpret_cast<char*>(&current),sizeof(current)) || current.cell!=cell) current={cell};
+                open=true;
+                cursor=assetCursor=0;
+            }
+        }
+        // Positions and material streams only. World transforms, visibility
+        // and material bindings always come from a current placement.
+        void Remember(uint64_t cell,uint64_t key,const Source& src)
+        {
+            if (root.empty() || !key || src.words.size()>SourceLimit/4) return;
+            Select(cell);
+            for (auto old:current.assets) if (old==key) return;
+            SourceHeader h{src.mesh,src.profile,src.bevel,src.auxiliary};
+            h.mesh.Id=0;
+            std::ofstream out(SourcePath(key),std::ios::binary);
+            if (!out.write(reinterpret_cast<const char*>(&h),sizeof(h)) ||
+                !out.write(reinterpret_cast<const char*>(src.words.data()),std::streamsize(src.words.size()*4))) return;
+            current.assets[assetCursor++%16]=key;
+            dirty=true;
+        }
+        bool LoadSource(uint64_t key,Source& src)
+        {
+            if (root.empty() || !key) return false;
+            SourceHeader h{};
+            std::ifstream in(SourcePath(key),std::ios::binary);
+            if (!in.read(reinterpret_cast<char*>(&h),sizeof(h)) || h.mesh.Id || h.mesh.Reserved ||
+                !h.mesh.Vertices || !h.mesh.Indices || h.mesh.Vertices>65536 ||
+                h.mesh.Indices>MaxPages*FacesPerPage*3u || h.profile>4 || !(h.radius>=0 && h.radius<=0.015f) ||
+                uint32_t(h.aux)>uint32_t(Auxiliary::UV10Rgb4)) return false;
+            const auto bytes=GeometryPayload(h.mesh);
+            if (!bytes || bytes>SourceLimit) return false;
+            Source candidate{h.mesh,{},h.profile,h.radius,h.aux};
+            candidate.words.resize(size_t(bytes/4));
+            if (!in.read(reinterpret_cast<char*>(candidate.words.data()),std::streamsize(bytes)) ||
+                ContentKey(candidate)!=key) return false;
+            src=std::move(candidate);
+            return true;
+        }
+        void Record(uint64_t cell,uint64_t key)
+        {
+            if (root.empty()) return;
+            Select(cell);
+            for (auto old:current.keys) if (old==key) return;
+            current.keys[cursor++%64]=key;
+            dirty=true;
+            if (!(cursor%16)) Flush();
+        }
+        template<class Warm>
+        void Predict(uint64_t cell,Warm warm)
+        {
+            if (root.empty()) return;
+            Sector s{};
+            std::ifstream in(Path(cell,true),std::ios::binary);
+            if (!in.read(reinterpret_cast<char*>(&s),sizeof(s)) || cell!=s.cell) return;
+            prefetched.clear();
+            for (auto key:s.assets)
+            {
+                Source src;
+                if (LoadSource(key,src)) warm(key,src);
+            }
+            for (auto key:s.keys)
+                if (key)
+                {
+                    Page p=Read(key);
+                    if (p.mesh.Vertices) prefetched.emplace(key,std::move(p));
+                }
+        }
+    };
+
+    struct Ticket
+    {
+        Page page;
+        std::atomic<bool> ready=false;
+    };
+    struct Asset
+    {
+        Source src;
+        uint64_t key=0;
+        std::vector<Region> bounds;
+        std::atomic<bool> ready=false;
+    };
+
+    class Stream
+    {
+        struct Work
+        {
+            std::shared_ptr<Asset> asset;
+            std::shared_ptr<Ticket> ticket;
+            unsigned part,level;
+            uint64_t cell;
+        };
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<Work> queue;
+        uint64_t forecast=UINT64_MAX;
+        bool predict=false,stop=false;
+        std::thread worker;
+
+        template<class Height>
+        void Run(const std::filesystem::path& path,Height height)
+        {
+            Disk disk(path);
+            std::deque<std::pair<uint64_t,Topology>> recent;
+            auto prepare=[&](uint64_t key,const Source& src)->const Topology* {
+                for (const auto& item:recent) if (item.first==key) return &item.second;
+                Topology graph;
+                if (!graph.Build(src)) return nullptr;
+                if (recent.size()==24) recent.pop_front();
+                recent.emplace_back(key,std::move(graph));
+                return &recent.back().second;
+            };
+            unsigned served=0;
+            for (;;)
+            {
+                Work job{};
+                {
+                    std::unique_lock lock(mutex);
+                    cv.wait(lock,[&]{return stop || predict || !queue.empty();});
+                    if (stop) return;
+                    if (predict && (queue.empty() || served>=32)) { job.cell=forecast; predict=false; served=0; }
+                    else { job=std::move(queue.front()); queue.pop_front(); ++served; }
+                }
+                try
+                {
+                    if (!job.asset) { disk.Predict(job.cell,prepare); continue; }
+                    auto& asset=*job.asset;
+                    auto topology=[&]{ return prepare(asset.key,asset.src); };
+                    if (!job.ticket)
+                    {
+                        asset.key=ContentKey(asset.src);
+                        if (auto* graph=topology())
+                        {
+                            for (auto& group:graph->groups) asset.bounds.push_back(group.region);
+                            if (job.cell) disk.Remember(job.cell,asset.key,asset.src);
+                        }
+                    }
+                    else
+                    {
+                        auto key=PageKey(asset.key,job.part,job.level);
+                        auto& page=job.ticket->page;
+                        page=disk.Read(key);
+                        if (page.mesh.Vertices) ++diskHits;
+                        else if (auto* graph=topology())
+                        {
+                            page=graph->Bake(job.part,job.level,[&](V uv){return height(asset.src.profile,uv);});
+                            if (page.mesh.Vertices) { disk.Write(key,page); ++generated; }
+                        }
+                        if (page.mesh.Vertices && job.cell) disk.Record(job.cell,key);
+                    }
+                }
+                catch (...)
+                {
+                    if (job.ticket) job.ticket->page={};
+                    else if (job.asset) job.asset->bounds.clear();
+                }
+                if (job.ticket) job.ticket->ready.store(true,std::memory_order_release);
+                else if (job.asset) job.asset->ready.store(true,std::memory_order_release);
+            }
+        }
+    public:
+        std::atomic<uint64_t> generated=0,diskHits=0;
+        template<class Height>
+        Stream(std::filesystem::path path,Height height)
+        {
+            worker=std::thread([this,path=std::move(path),height] {
+                try { Run(path,height); }
+                catch (...) { std::lock_guard lock(mutex); stop=true; }
+            });
+        }
+        ~Stream()
+        {
+            { std::lock_guard lock(mutex); stop=true; }
+            cv.notify_one();
+            if (worker.joinable()) worker.join();
+        }
+        bool Request(const std::shared_ptr<Asset>& asset,const std::shared_ptr<Ticket>& ticket={},
+            unsigned part=0,unsigned level=0,uint64_t cell=0)
+        {
+            {
+                std::lock_guard lock(mutex);
+                if (queue.size()>=64 || stop) return false;
+                queue.push_back({asset,ticket,part,level,cell});
+            }
+            cv.notify_one();
+            return true;
+        }
+        void Predict(uint64_t cell)
+        {
+            {
+                std::lock_guard lock(mutex);
+                if (forecast==cell) return;
+                forecast=cell;
+                predict=true;
+            }
+            cv.notify_one();
+        }
+    };
+}

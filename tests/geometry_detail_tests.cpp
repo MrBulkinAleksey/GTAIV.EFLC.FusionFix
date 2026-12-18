@@ -1,0 +1,212 @@
+#include "check.hpp"
+#include "renderer/geometry_stream.hpp"
+#include "helper/dxrbuildplan.hpp"
+#include <chrono>
+#include <limits>
+
+namespace
+{
+    namespace D = RenderScene::Detail;
+    namespace G = RenderScene::GeometryFlags;
+
+    // Two perpendicular triangles, with independent vertices at the UV seam.
+    D::Source Corner()
+    {
+        D::Source s;
+        s.mesh={42,6,6,G::HasUvs|G::Tangents,0};
+        for (auto v:std::array<D::V,6>{{{0,0,0},{1,0,0},{0,1,0},{1,0,0},{0,0,0},{0,0,-1}}})
+            for (float f:{v.x,v.y,v.z}) s.words.push_back(std::bit_cast<uint32_t>(f));
+        s.words.insert(s.words.end(),{0,1,2,3,4,5,0,0x3c00,0x3c000000,0x3c003c00,0x3c000000,0});
+        return s;
+    }
+    float Flat(D::V) { return 0.f; }
+    D::V Position(const D::Page& p,unsigned i)
+    {
+        return {std::bit_cast<float>(p.words[i*3]),std::bit_cast<float>(p.words[i*3+1]),
+            std::bit_cast<float>(p.words[i*3+2])};
+    }
+}
+
+TEST(detail_welds_uv_seams_and_keeps_coplanar_preview)
+{
+    D::Topology t;
+    CHECK(t.Build(Corner()));
+    if (t.faces.size()!=2) return;
+    CHECK(t.faces[0].neighbour[0]==1 && t.faces[1].neighbour[0]==0);
+    CHECK(t.groups.size()==1);
+    auto low=t.Bake(0,0,Flat), preview=t.Bake(0,1,Flat), nearPage=t.Bake(0,2,Flat);
+    CHECK(low.Valid() && preview.Valid() && nearPage.Valid());
+    CHECK(low.mesh.Indices==6 && preview.mesh.Indices>low.mesh.Indices);
+    CHECK(nearPage.mesh.Indices>preview.mesh.Indices);
+    for (unsigned i=0;i<preview.mesh.Vertices;++i)
+    {
+        auto v=Position(preview,i);
+        CHECK(v.y==0.f || v.z==0.f);
+    }
+    unsigned shared=0;
+    for (unsigned i=0;i<nearPage.mesh.Vertices;++i)
+    {
+        auto v=Position(nearPage,i);
+        if (std::abs(v.x-0.5f)<0.00001f && v.y>0.0005f && v.z< -0.0005f)
+        {
+            CHECK(std::abs(v.y+v.z)<0.00001f);
+            ++shared;
+        }
+    }
+    CHECK(shared==2);
+}
+
+TEST(detail_does_not_bridge_unmatched_or_nonmanifold_edges)
+{
+    auto s=Corner();
+    s.words.insert(s.words.begin()+24,{0,1,2});
+    s.mesh.Indices+=3;
+    D::Topology t;
+    CHECK(t.Build(s));
+    for (const auto& face:t.faces) CHECK(face.neighbour[0]<0);
+    if (t.faces.empty()) return;
+    CHECK(t.MakePatch(t.faces[0]).band[0].width==0.f);
+    CHECK(!t.Bake(1,2,Flat).Valid());
+    CHECK(!t.Bake(0,3,Flat).Valid());
+}
+
+TEST(detail_pages_lock_the_boundary_between_independent_lods)
+{
+    D::Topology t;
+    CHECK(t.Build(Corner()));
+    if (t.faces.size()!=2) return;
+    t.faces[1].group=1;
+    t.groups[0].faces.resize(1);
+    t.groups.emplace_back().faces.push_back(1);
+    CHECK(t.MakePatch(t.faces[0]).band[0].width==0.f);
+    auto a=t.Bake(0,2,[](D::V){return 0.003f;});
+    auto b=t.Bake(1,0,Flat);
+    CHECK(a.Valid() && b.Valid());
+    if (!a.Valid() || !b.Valid()) return;
+    CHECK(D::Length(Position(a,0)-Position(b,1))==0.f);
+    CHECK(D::Length(Position(a,1)-Position(b,0))==0.f);
+    bool relief=false;
+    for (unsigned i=0;i<a.mesh.Vertices;++i)
+    {
+        auto p=Position(a,i);
+        CHECK(p.z>=0 && p.z<=0.00301f);
+        relief|=p.z>0.002f;
+    }
+    CHECK(relief);
+}
+
+TEST(detail_payload_rejects_bad_indices_and_dynamic_or_invalid_geometry)
+{
+    auto s=Corner();
+    s.words[18]=6;
+    CHECK(!D::Topology{}.Build(s));
+    s=Corner();
+    s.words[0]=std::bit_cast<uint32_t>((std::numeric_limits<float>::quiet_NaN)());
+    CHECK(!D::Topology{}.Build(s));
+    s=Corner();
+    s.mesh.Flags|=G::Dynamic;
+    CHECK(!D::Topology{}.Build(s));
+    s=Corner();
+    s.mesh.Flags|=G::Cutout;
+    CHECK(!D::Topology{}.Build(s));
+    s=Corner();
+    s.words.pop_back();
+    CHECK(!D::Topology{}.Build(s));
+}
+
+TEST(detail_auxiliary_uv_and_tint_are_interpolated_per_channel)
+{
+    D::V mid{0.5f,0.5f,0.f};
+    auto uv=D::InterpolateAux(D::Auxiliary::SecondUV,mid,0x3c00,0x3c000000,0);
+    CHECK(uv==0x38003800u);
+    auto mix=D::InterpolateAux(D::Auxiliary::UV10Rgb4,mid,0x00f003ffu,0xff0ffc00u,0);
+    CHECK((mix&1023u)==512u && ((mix>>10)&1023u)==512u);
+    CHECK((mix>>20)==0x888u);
+    CHECK(D::InterpolateAux(D::Auxiliary::Color,mid,0xff00ff00u,0x00ff00ffu,0)==0x80808080u);
+}
+
+TEST(detail_cache_excludes_session_handles_but_tracks_material_and_geometry)
+{
+    auto src=Corner();
+    auto key=D::ContentKey(src);
+    src.mesh.Id=1234;
+    CHECK(key==D::ContentKey(src));
+    src.profile=2;
+    CHECK(key!=D::ContentKey(src));
+    src.profile=0;
+    src.words[0]^=1;
+    CHECK(key!=D::ContentKey(src));
+    CHECK(D::PageKey(key,0,1)!=D::PageKey(key,0,2));
+    CHECK(D::PageKey(key,0,1)!=D::PageKey(key,1,1));
+}
+
+TEST(detail_prediction_resets_on_cuts_and_uses_projected_error)
+{
+    D::View view;
+    view.Update({},0.f,540.f,true);
+    view.Update({2,0,0},0.1f,540.f,false);
+    CHECK(view.ahead.x>2.f && view.ahead.x<63.f);
+    view.Update({100,0,0},0.1f,540.f,false);
+    CHECK(view.ahead.x==100.f);
+    RenderScene::Instance inst{};
+    for (unsigned i=0;i<3;++i) inst.Transform[i][i]=1.f;
+    inst.Transform[0][3]=102.f;
+    D::Region r{{},0.25f,0.005f};
+    CHECK(view.Level(inst,r,4,0)==2);
+    inst.Transform[0][3]=107.f;
+    CHECK(view.Level(inst,r,4,0)==1);
+    CHECK(view.Level(inst,r,4,2)==2);
+    inst.Transform[0][3]=160.f;
+    CHECK(view.Level(inst,r,4,2)==0);
+    view.Update({161,0,0},0.1f,540.f,true);
+    CHECK(view.ahead.x==161.f);
+}
+
+TEST(detail_feedback_prioritizes_camera_then_specular_and_preserves_compact_tlas)
+{
+    D::Feedback feedback;
+    CHECK(feedback.Priority(0)==0);
+    feedback.bits[3][0]=1;
+    CHECK(feedback.Priority(0)==1);
+    feedback.bits[1][0]=1;
+    CHECK(feedback.Priority(0)==3);
+    feedback.bits[0][0]=1;
+    CHECK(feedback.Priority(0)==4);
+    using Plan=DxrScene::TopPlan;
+    CHECK(Plan::Lists(32)==Plan::World);
+    CHECK(Plan::Lists(33)==(Plan::World|Plan::Shadows));
+}
+
+TEST(detail_disk_cache_rejects_corruption_and_slot_collisions)
+{
+    namespace fs=std::filesystem;
+    const auto root=fs::temp_directory_path()/("render-page-test-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(root)) { CHECK(false); return; }
+    {
+        D::Topology t;
+        CHECK(t.Build(Corner()));
+        auto page=t.Bake(0,1,Flat);
+        D::Disk disk(root);
+        disk.Write(12,page);
+        CHECK(disk.Read(12).Valid());
+        CHECK(!disk.Read(4108).Valid());
+        fs::resize_file(root/"12.page",10);
+        CHECK(!disk.Read(12).Valid());
+        auto src=Corner();
+        disk.Remember(123,D::ContentKey(src),src);
+    }
+    {
+        D::Disk disk(root);
+        unsigned loaded=0;
+        disk.Predict(123,[&](uint64_t key,const D::Source& src) {
+            CHECK(key==D::ContentKey(Corner()));
+            CHECK(src.mesh.Id==0);
+            CHECK(src.words==Corner().words);
+            ++loaded;
+        });
+        CHECK(loaded==1);
+        disk.Predict(635,[&](auto,auto&){ ++loaded; });
+        CHECK(loaded==1);
+    }
+    fs::remove_all(root);
+}
