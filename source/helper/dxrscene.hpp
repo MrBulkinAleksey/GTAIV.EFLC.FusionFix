@@ -196,10 +196,20 @@ namespace DxrScene
                         detail.levels[0],detail.levels[1],detail.levels[2],detail.original,detail.triangles,
                         detail.shifted,detail.peak*1000.f);
                     const auto& d=detail.distribution;
-                    log("DX12 lod_frame=%u error_scale=%.3f page_bytes=%llu page_budget=%llu occluded=%u outside=%u "
-                        "shared_blas=%u cached_blas=%u coarse_half=%u coarse_quarter=%u coarse_tenth=%u fallback=%u rejected=%u",
-                        shared->Frame.FrameIndex,detail.control.scale,detail.bytes,detail.budget,d.occluded,d.outside,
-                        d.shared,d.cached,detail.levels[3],detail.levels[4],detail.levels[5],d.fallbacks,d.rejected);
+                    log("DX12 lod_frame=%u epoch=%u serial=%u error_scale=%.3f page_bytes=%llu page_budget=%llu occluded=%u outside=%u "
+                        "shared_blas=%u cached_blas=%u coarse_half=%u coarse_quarter=%u coarse_tenth=%u fallback=%u rejected=%u "
+                        "hold=%u candidates=%u ranked=%u requests=%u builds=%u tickets=%u waiting=%u "
+                        "coarse_candidates=%u coarse_ranked=%u coarse_requests=%u coarse_builds=%u coarse_tickets=%u "
+                        "layout_limit=%u source_limit=%u layout_wait=%u source_failed=%u admission_limit=%u "
+                        "request_limit=%u ticket_limit=%u worker_limit=%u memory_limit=%u build_limit=%u fence_wait=%u "
+                        "failed_page=%u deviation=%u exhausted=%u evicted=%u expired=%u reclaim_bytes=%llu",
+                        shared->Frame.FrameIndex,sceneEpoch,shared->Serial,detail.control.scale,detail.bytes,detail.budget,
+                        d.occluded,d.outside,d.shared,d.cached,detail.levels[3],detail.levels[4],detail.levels[5],d.fallbacks,d.rejected,
+                        d.heldScan,d.candidates,d.ranked,d.requests,d.builds,detail.tickets,detail.waiting,
+                        d.coarseCandidates,d.coarseRanked,d.coarseRequests,d.coarseBuilds,detail.coarseTickets,
+                        d.layoutLimit,d.sourceLimit,d.layoutWait,d.sourceFailed,d.admissionLimit,
+                        d.requestLimit,d.ticketLimit,d.workerLimit,d.memoryLimit,d.buildLimit,d.fenceWait,
+                        d.failedPage,d.deviation,d.exhausted,detail.evicted,detail.expired,detail.reclaim);
                     log("Geometry selection frame %u tick %u: candidates %u, ranked %u, requests %u, builds %u, reduced page targets %u, LOD triangles %u/%u/%u",
                         shared->Frame.FrameIndex,unsigned(buildTick),d.candidates,d.ranked,d.requests,d.builds,d.reduced,d.lod[0],d.lod[1],d.lod[2]);
                     log("Geometry feedback (objects: source -> shown triangles): camera %u: %u -> %u, specular %u: %u -> %u, indirect %u: %u -> %u, shadow %u: %u -> %u, no hit %u: %u -> %u",

@@ -9,7 +9,7 @@ from statistics import median
 
 PAIR = re.compile(r"\b([a-z][a-z0-9_]*)=(-?[0-9]+(?:\.[0-9]+)?)\b")
 KEYS = ("game_id", "helper_id", "present_id", "ready_id", "copy_id", "gpu_id",
-        "build_frame", "build_gpu_frame", "group_frame", "light_frame", "pane_frame", "frame")
+        "build_frame", "build_gpu_frame", "group_frame", "lod_frame", "light_frame", "pane_frame", "frame")
 
 
 def write(path, rows):
@@ -83,6 +83,8 @@ def join(data):
         row.update(data["frame"].get(scene, {}))
         for tag in ("build_frame", "group_frame"):
             row.update(data[tag].get(build, {}))
+        row.update({"lod_" + k: v for k, v in data["lod_frame"].get(build, {}).items()
+                    if k not in ("epoch", "serial")})
         row.update(data["ready_id"].get(exchange, {}))
         row.update(data["present_id"].get(exchange, {}))
         if game:

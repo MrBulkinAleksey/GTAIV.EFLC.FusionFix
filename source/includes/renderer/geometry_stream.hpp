@@ -339,8 +339,30 @@ namespace RenderScene::Detail
         }
     };
 
+    // Visit reductions first, then let refinement use unused per-frame work.
+    // Persistent tickets are partitioned because a ready page can wait for
+    // several frames before the GPU admits it.
+    struct PageSchedule
+    {
+        static constexpr unsigned HoldTicks=12;
+        static constexpr unsigned RankLimit=256;
+        static constexpr unsigned CoarseLimit=64;
+        static bool TicketRoom(bool coarse,unsigned pending,unsigned reductions)
+        {
+            return coarse ? reductions<16u : pending-reductions<80u;
+        }
+        static bool CanRequest(bool coarse,unsigned requests) { return requests<(coarse?4u:12u); }
+        static bool CanBuild(bool coarse,unsigned builds) { return builds<(coarse?2u:6u); }
+        static bool CanLayout(bool coarse,unsigned layouts) { return layouts<(coarse?2u:6u); }
+        static bool Stale(unsigned age,bool reclaim)
+        {
+            return age>=90u || (reclaim && age>HoldTicks);
+        }
+    };
+
     struct Ticket
     {
+        bool coarse=false;
         Page page;
         std::atomic<bool> ready=false;
     };
@@ -364,7 +386,7 @@ namespace RenderScene::Detail
         };
         std::mutex mutex;
         std::condition_variable cv;
-        std::deque<Work> queue;
+        std::deque<Work> queue,reductions;
         uint64_t forecast=UINT64_MAX;
         bool predict=false,stop=false;
         std::thread worker;
@@ -382,16 +404,25 @@ namespace RenderScene::Detail
                 recent.emplace_back(key,std::move(graph));
                 return &recent.back().second;
             };
-            unsigned served=0;
+            unsigned served=0,fineStreak=0;
             for (;;)
             {
                 Work job{};
                 {
                     std::unique_lock lock(mutex);
-                    cv.wait(lock,[&]{return stop || predict || !queue.empty();});
+                    cv.wait(lock,[&]{return stop || predict || !queue.empty() || !reductions.empty();});
                     if (stop) return;
-                    if (predict && (queue.empty() || served>=32)) { job.cell=forecast; predict=false; served=0; }
-                    else { job=std::move(queue.front()); queue.pop_front(); ++served; }
+                    if (predict && ((queue.empty() && reductions.empty()) || served>=32))
+                    { job.cell=forecast; predict=false; served=0; }
+                    else
+                    {
+                        const bool coarse=!reductions.empty() && (queue.empty() || fineStreak>=3);
+                        auto& lane=coarse?reductions:queue;
+                        job=std::move(lane.front());
+                        lane.pop_front();
+                        fineStreak=coarse?0u:(std::min)(3u,fineStreak+1);
+                        ++served;
+                    }
                 }
                 // A cancelled request has no remaining consumer.
                 if (job.ticket && job.ticket.use_count()==1) continue;
@@ -454,12 +485,15 @@ namespace RenderScene::Detail
             if (worker.joinable()) worker.join();
         }
         bool Request(const std::shared_ptr<Asset>& asset,const std::shared_ptr<Ticket>& ticket={},
-            unsigned part=0,unsigned level=0,uint64_t cell=0)
+            unsigned part=0,unsigned level=0,uint64_t cell=0,bool coarseLayout=false)
         {
             {
                 std::lock_guard lock(mutex);
-                if (queue.size()>=64 || stop) return false;
-                queue.push_back({asset,ticket,part,level,cell});
+                const bool coarse=coarseLayout || level>=3;
+                auto& lane=coarse?reductions:queue;
+                if (lane.size()>=(coarse?16u:48u) || stop) return false;
+                if (ticket) ticket->coarse=coarse;
+                lane.push_back({asset,ticket,part,level,cell});
             }
             cv.notify_one();
             return true;

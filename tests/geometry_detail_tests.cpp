@@ -392,6 +392,44 @@ TEST(detail_whole_mesh_reduction_locks_open_edges_and_keeps_winding)
     CHECK(D::PageKey(123,0,5)!=D::PageKey(123,0,4));
 }
 
+TEST(detail_schedule_reserves_both_lanes_and_shares_unused_frame_work)
+{
+    using S=D::PageSchedule;
+    CHECK(S::CoarseLimit<S::RankLimit);
+    CHECK(!S::TicketRoom(false,80,0));
+    CHECK(S::TicketRoom(true,80,0));
+    CHECK(!S::TicketRoom(true,16,16));
+    CHECK(S::TicketRoom(false,16,16));
+    CHECK(!S::TicketRoom(true,96,16));
+    CHECK(!S::TicketRoom(false,96,16));
+    for (unsigned available=0;available<=12;++available)
+    {
+        unsigned requests=0,builds=0,layouts=0;
+        for (bool coarse : {true,false})
+        {
+            while (S::CanRequest(coarse,requests) && (!coarse || requests<available)) ++requests;
+            while (S::CanBuild(coarse,builds) && (!coarse || builds<available)) ++builds;
+            while (S::CanLayout(coarse,layouts) && (!coarse || layouts<available)) ++layouts;
+            if (coarse)
+            {
+                CHECK(requests==(std::min)(4u,available));
+                CHECK(builds==(std::min)(2u,available));
+                CHECK(layouts==(std::min)(2u,available));
+            }
+        }
+        CHECK(requests==12 && builds==6 && layouts==6);
+    }
+}
+
+TEST(detail_reclaim_preserves_pages_across_static_selection)
+{
+    using S=D::PageSchedule;
+    CHECK(!S::Stale(S::HoldTicks,true));
+    CHECK(S::Stale(S::HoldTicks+1,true));
+    CHECK(!S::Stale(89,false));
+    CHECK(S::Stale(90,false));
+}
+
 TEST(detail_placement_feedback_and_budget_hysteresis)
 {
     D::Feedback feedback{};
