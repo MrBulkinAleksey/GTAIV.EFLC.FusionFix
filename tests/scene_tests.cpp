@@ -142,6 +142,21 @@ TEST(scene_irradiance_tracks_emitter_frames_next_to_static_lights)
     CHECK(first.cells[7]==off.cells[7]);
 }
 
+TEST(scene_irradiance_caster_covers_long_bounds_and_tracks_pose_changes)
+{
+    RS::IrradianceGrid rigid{}, skinned{}, edge{};
+    rigid.AddCaster(4,13,35,17,13,0);
+    skinned.AddCaster(4,13,35,17,13,2);
+    // Padded footprint spans columns 0..6 and rows 1..3.
+    uint32_t coarse[256]{};
+    CHECK(rigid.cells[64]==13 && rigid.cells[3*64+6]==13);
+    CHECK(!rigid.cells[2*64+7] && !rigid.cells[4*64]);
+    rigid.Combine(coarse);
+    CHECK(skinned.Combine(coarse,&rigid)==21u);
+    edge.AddCaster(-45,388,-5,390,3,0);
+    CHECK(edge.cells[63*64]==3 && !edge.cells[63*64+1]);
+}
+
 TEST(scene_irradiance_refreshes_uncovered_tiles_and_preserves_static_neighbours)
 {
     RS::IrradianceGrid raw[2]{};

@@ -1337,7 +1337,7 @@ namespace DxrReflections
                 if (hashLighting)
                 {
                     scene.StaticKeys(cb.gridOrigin,geometryKeys);
-                    scene.HashCasters(cb.gridOrigin,movingKeys,fine);
+                    scene.HashCasters(cb.gridOrigin,movingKeys,fine,trackIrradiance);
                     const bool compare = cameraRays && !std::memcmp(lastGridXY,cb.gridOrigin,sizeof(lastGridXY));
                     for (UINT i=0;i<256;++i)
                     {

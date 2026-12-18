@@ -23,16 +23,26 @@ namespace RenderScene
                 for (int i=(std::max)(0,cx-1);i<=(std::min)(Side-1,cx+1);++i)
                     cells[j*Side+i] += hash;
         }
-        // Clip the whole influence rectangle, including paired sources.
-        // Quantize only after clipping to avoid out-of-range conversions.
+        // Clip before converting even when a large finite radius overflows
+        // a bound. All callers supply finite positions and nonnegative extents.
+        void AddBounds(float left, float bottom, float right, float top, uint32_t hash)
+        {
+            auto cell=[](float v) { return int(std::clamp(std::floor(v/6.f),-1.f,float(Side))); };
+            const int x0=(std::max)(0,cell(left)), x1=(std::min)(Side-1,cell(right));
+            const int y0=(std::max)(0,cell(bottom)), y1=(std::min)(Side-1,cell(top));
+            for (int j=y0;j<=y1;++j)
+                for (int i=x0;i<=x1;++i) cells[j*Side+i]+=hash;
+        }
         void AddLight(float x, float y, float radius, uint32_t key)
         {
             if (!(radius>0.f && std::isfinite(radius) && std::isfinite(x) && std::isfinite(y))) return;
-            auto cell=[](float v) { return int(std::clamp(std::floor(v/6.f),-1.f,float(Side))); };
-            const int x0=(std::max)(0,cell(x-radius)), x1=(std::min)(Side-1,cell(x+radius));
-            const int y0=(std::max)(0,cell(y-radius)), y1=(std::min)(Side-1,cell(y+radius));
-            for (int j=y0;j<=y1;++j)
-                for (int i=x0;i<=x1;++i) cells[j*Side+i]+=key*0x85ebca6bu;
+            AddBounds(x-radius,y-radius,x+radius,y+radius,key*0x85ebca6bu);
+        }
+        void AddCaster(float left, float bottom, float right, float top, uint32_t key, uint32_t refit)
+        {
+            // Include the same 6 m guard as the origin-only fallback.
+            if (!(std::isfinite(left) && std::isfinite(bottom) && std::isfinite(right) && std::isfinite(top))) return;
+            AddBounds(left-6.f,bottom-6.f,right+6.f,top+6.f,key^(refit*0x85ebca6bu));
         }
         // Match the terminal mesh NEE distance plus the source extent.
         void AddEmitter(float x, float y, float radius, uint32_t phase)

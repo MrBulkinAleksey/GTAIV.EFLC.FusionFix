@@ -647,14 +647,15 @@ namespace DxrScene
 
         // Quantize world transforms independently of the camera grid. Addition
         // keeps the cell key stable when the adapter only reorders instances.
-        void HashCasters(const float* origin, uint32_t (&keys)[256], Protocol::IrradianceGrid* local) const
+        void HashCasters(const float* origin, uint32_t (&keys)[256], Protocol::IrradianceGrid* local, bool trackBounds) const
         {
             for (const auto& inst : lastTransforms)
             {
                 if (inst.ResidencyOnly()) continue;
                 const float x = inst.Transform[0][3], y = inst.Transform[1][3];
                 const float u = (x - origin[0]) / 24.f, v = (y - origin[1]) / 24.f;
-                if (!(u > -1 && v > -1 && u < 17 && v < 17)) continue;
+                const bool nearby = u > -1 && v > -1 && u < 17 && v < 17;
+                if (!nearby && !(local && trackBounds)) continue;
                 auto quantized = [](float v)
                 {
                     return std::bit_cast<uint32_t>(std::floor(v));
@@ -666,7 +667,24 @@ namespace DxrScene
                     for (int k=0;k<3;++k) hash = (hash ^ quantized(row[k]*8.f+0.5f))*16777619u;
                 }
                 hash ^= hash>>16u;
-                if (local) local->Add(x-origin[0],y-origin[1],hash);
+                if (local && trackBounds)
+                {
+                    QueryBox box{};
+                    uint32_t refit = 0;
+                    if (auto b=bottoms.find(inst.Id);b!=bottoms.end())
+                    {
+                        WorldBounds(b->second,inst.Transform,box);
+                        refit=b->second.refitFrame;
+                    }
+                    else if (auto page=detail.pages.find(inst.Id);page!=detail.pages.end())
+                        WorldBounds(page->second,inst.Transform,box);
+                    if (box.valid)
+                        local->AddCaster(box.lo[0]-origin[0],box.lo[1]-origin[1],
+                            box.hi[0]-origin[0],box.hi[1]-origin[1],hash,refit);
+                    else local->AddCaster(x-origin[0],y-origin[1],x-origin[0],y-origin[1],hash,refit);
+                }
+                else if (local) local->Add(x-origin[0],y-origin[1],hash);
+                if (!nearby) continue;
                 for (int j = std::max(0, int(std::floor(v - 0.5f))); j <= std::min(15, int(v + 0.5f)); ++j)
                     for (int i = std::max(0, int(std::floor(u - 0.5f))); i <= std::min(15, int(u + 0.5f)); ++i)
                         keys[j * 16 + i] += hash;
