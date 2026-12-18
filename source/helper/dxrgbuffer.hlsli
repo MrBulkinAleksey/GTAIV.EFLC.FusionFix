@@ -2232,7 +2232,7 @@ uint2 PreviousLamp(RasterSurface s, int2 tap)
     return (frame & 1u) ? directA[index] : directB[index];
 }
 
-uint4 LampCandidates()
+uint3 SpatialLamps()
 {
     if (!gLampHistory.w) return 0u;
     RasterSurface s = rasterSurfaces[gLampHistory.w-1u];
@@ -2240,7 +2240,7 @@ uint4 LampCandidates()
     int d = (frame & 2u) ? -1 : 1;
     int2 axis = (frame & 1u) ? int2(d,0) : int2(0,d);
     int2 side = int2(-axis.y,axis.x);
-    return uint4(gLampHistory.x,PreviousLamp(s,prev+axis).x,PreviousLamp(s,prev+side).x,
+    return uint3(PreviousLamp(s,prev+axis).x,PreviousLamp(s,prev+side).x,
         PreviousLamp(s,prev-axis-side).x);
 }
 
@@ -2363,14 +2363,21 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             gTrackBlockers = (giMode & RasterDirectHistory) && (hybridInfo.y & MovingShadows) && !hit.dynamic;
             if ((giMode & RasterDirectHistory) && (giMode & RasterHistoryValid) && (lightCount || sunIntensity > 0.0) && !hit.dynamic)
             {
-                float2 prev = float2(p)+0.5-jitter+resolvedMotion[p]*float2(renderSize)+previousJitter;
+                float2 travel = resolvedMotion[p]*float2(renderSize);
+                float2 prev = float2(p)+0.5-jitter+travel+previousJitter;
                 if (all(prev >= 0.0) && all(prev < float2(renderSize)))
                 {
                     uint2 old = PreviousLamp(s,int2(prev));
                     gLampBlocker = old.y&65535u;
                     gSunBlocker = old.y>>16u;
                     if (gTrackBlockers) shadowAge = (old.x>>12u)&3u;
-                    if (!shadowAge) gLampHistory = uint4(old.x,uint2(prev),index+1u);
+                    if (!shadowAge)
+                    {
+                        gLampHistory = uint4(old.x,uint2(prev),index+1u);
+                        gStableLampReceiver = gTrackBlockers && dot(travel,travel) < 0.0625 &&
+                            !hit.foliage && !hit.vehicleOwner && !hit.coatCode && hit.roughness >= 0.35 &&
+                            s.panes.x == 0x3fffffffu && RasterPaneDistance(s) == 0.0;
+                    }
                 }
             }
             float ambient = traceBounce ? CameraAmbientWeight(hit) : 1.0;

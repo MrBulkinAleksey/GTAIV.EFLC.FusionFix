@@ -3812,7 +3812,8 @@ uint CurrentLightIndex(uint oldIndex);
 #ifdef DXR_RASTER
 // Per-invocation data. The caller validates reprojection before loading either record.
 static uint4 gLampHistory = 0u; // centre sample, previous pixel XY, one-based current index
-uint4 LampCandidates();
+static bool gStableLampReceiver = false;
+uint3 SpatialLamps();
 static uint gSunBlocker = 0u;
 static uint gLampBlocker = 0u;
 static uint gSelectedLamp = 0u;

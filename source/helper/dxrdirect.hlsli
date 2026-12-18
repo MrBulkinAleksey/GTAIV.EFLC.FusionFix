@@ -629,14 +629,19 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #ifdef DXR_RASTER
     [branch] if (reuseDirect && !gMovingBlocker && reservoirTotal > 0.0)
     {
-        // Only a nonempty light tail can use the three spatial proposals.
-        uint4 candidates = LampCandidates();
+        // Load spatial records only after checking the temporal candidate.
+        // Never skip the final visibility test on the selected connection.
+        uint4 candidates = uint4(gLampHistory.x,0u,0u,0u);
+        uint taps = gLampHistory.w ? 4u : 0u;
+        uint agreement = 0u;
         const float freshTotal = reservoirTotal;
         // Each candidate represents M previous tail estimates. Re-evaluate the
         // selected lamp at this receiver and exclude its exact lights.
         uint count = 1u;
-        [loop] for (uint j=0;j<4u;++j)
+        [loop] for (uint j=0;j<taps;++j)
         {
+            [branch] if (j == 1u) candidates.yzw = SpatialLamps();
+            SamplingEvent(DiTap);
             uint packed = candidates[j];
             uint m = min((packed>>8u)&15u,j ? 2u : 6u);
             if (!m) continue;
@@ -656,6 +661,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             if (proposal < 0.25*freshTotal || proposal > 4.0*freshTotal) continue;
             float w = proposal*m;
             if (!isfinite(w) || w <= 0.0) continue;
+            SamplingEvent(DiAccepted);
+            if (id != (packed&255u)) SamplingEvent(DiRemapped);
+            if (!j && gStableLampReceiver && CameraExperiment(AdaptiveDi) && HintableLamp(l))
+            {
+                agreement = DiAgreement(packed,proposal,freshTotal);
+                taps = DiSearchCount(agreement,frame+Hash(options.pixelIndex));
+                if (taps == 1u) SamplingEvent(DiReduced);
+            }
             reservoirTotal += w;
             count += m;
             if (Random(state)*reservoirTotal < w)
@@ -667,7 +680,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         }
         reservoirTotal /= float(count);
         if (chosenScore > 0.002 && chosen < 256u)
-            gSelectedLamp = chosen | (count<<8u) | (f32tof16(min(65504.0,reservoirTotal/chosenScore))<<16u);
+        {
+            if (agreement && !HintableLamp(lights[chosen])) agreement = 0u;
+            gSelectedLamp = chosen | (count<<8u) | (agreement<<14u) |
+                (f32tof16(min(65504.0,reservoirTotal/chosenScore))<<16u);
+        }
     }
 #endif
     if (emitterWeight > 0.0 && (!diffuseBounce || !directOnly) && (flags & FlagEmissive) && (flags & FlagHasEmissive))

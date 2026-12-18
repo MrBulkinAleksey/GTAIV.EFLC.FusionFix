@@ -94,6 +94,21 @@ DXR_SHARED float LampPairCorrection(bool blocked)
     return 0.5f/LampPairProbability(blocked);
 }
 
+// DI reservoirs have nonzero multiplicity. Bits 14..15 track how
+// often the temporal estimate agreed with the fresh tail at this pixel.
+DXR_SHARED DXR_UINT DiAgreement(DXR_UINT word, float previous, float fresh)
+{
+    if (!(word & 0x0f00u) || (word & 0x3000u) || !(fresh > 0.0f) ||
+        !(previous >= 0.9f*fresh && previous <= 1.1f*fresh)) return 0u;
+    DXR_UINT score = (word>>14u)&3u;
+    return score < 3u ? score+1u : 3u;
+}
+
+DXR_SHARED DXR_UINT DiSearchCount(DXR_UINT score, DXR_UINT phase)
+{
+    return score == 3u && (phase&3u) ? 1u : 4u;
+}
+
 #undef DXR_SHARED
 #undef DXR_UINT
 #ifdef __cplusplus

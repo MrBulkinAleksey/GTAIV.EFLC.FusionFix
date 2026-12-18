@@ -43,7 +43,7 @@ A checked item means the code is present. Record CI and visual or performance re
 ### 6. Adaptive ReSTIR DI and GI
 
 - [x] 6a. Reduce spatial GI candidates on validated, stable cells. Retain the temporal proposal and periodic full searches. Count candidates, reconnections and visibility failures.
-- [ ] 6b. Extend confidence to direct reservoirs, re-evaluate selection weights after light reordering and avoid redundant reconnection tests. Check correlation, ghosting and energy when traffic or emissive signs change.
+- [x] 6b. Extend confidence to direct reservoirs, re-evaluate selection weights after light reordering and avoid redundant reconnection tests. Check correlation, ghosting and energy when traffic or emissive signs change.
 
 ### 7. Importance sampling and MIS
 
@@ -84,6 +84,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **3b** reuses the 3a record independently of the intersection shortcut. `dxrlightsample.hlsli` pairs adjacent active slots within a leaf. A pair with one recently occluded lamp uses probabilities 1/4 and 3/4, corrected by 2 and 2/3. Other pairs and odd tails keep their uniform draw. `dxrdirect.hlsli` discounts only the RIS target during sparse enumeration. Compare 95, 8388703 (3a), 16777311 (3b) and 25165919 (both). Monitor `lamp_pair`, `lamp_retry`, `lamp_discount` and linear local light energy after blocker removal.
 
+**6b** uses two free bits for confidence in nonempty ranked DI reservoirs. `dxrdirect.hlsli` remaps temporal IDs and compares current proposal power to the fresh tail. After three agreements within 10%, `dxrgbuffer.hlsli` can skip spatial reads on stable receivers with motion tracking. Every fourth phase restores them. Visibility is still evaluated for the final connection. Compare 95 against 33554527. Inspect `di_taps`, `di_reduced`, `di_accepted`, `di_remapped` and energy in moving traffic.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -94,5 +96,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 5a | Static review and roughness tests added | Pending | Compare wet pavement, glossy cars, indirect hotspots and total energy |
 | 3a | Static review and history packing tests added | Pending | Check disocclusion, traffic, lamp reorder, windows and thin fence shadows |
 | 3b | Static review and conditional energy tests added | Pending | Compare small and dense clusters, lamp reorder, stale hints and GPU cost |
+| 6b | Static review and DI confidence tests added | Pending | Compare motion, changing light support, correlation and ghosting |
 
-For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 25 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 26 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

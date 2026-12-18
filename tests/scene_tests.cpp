@@ -761,6 +761,24 @@ TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
     CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
 }
 
+TEST(scene_direct_reservoir_confidence_needs_matching_power_and_live_history)
+{
+    using namespace DxrReflections;
+    CHECK(!DiAgreement(0u,1.f,1.f));
+    CHECK(!DiAgreement(LampHintWord(13u,42u,3u),1.f,1.f));
+    unsigned word=0x3c000dffu; // M=13, lamp 255, normalization 1
+    CHECK(!DiAgreement(word|0x3000u,1.f,1.f));
+    for (unsigned i=1;i<=3;++i)
+    {
+        const unsigned score=DiAgreement(word,0.98f,1.f);
+        CHECK(score==i && DiSearchCount(score,1u)==(i==3 ? 1u : 4u));
+        word=(word & ~0xc000u) | (score<<14u);
+        CHECK(!LampHintLife(word) && (word&0xffff3fffu)==0x3c000dffu);
+    }
+    CHECK(DiAgreement(word,1.f,1.f)==3u && DiSearchCount(3u,4u)==4u);
+    CHECK(!DiAgreement(word,1.2f,1.f) && !DiAgreement(word,0.8f,1.f));
+}
+
 TEST(scene_guided_lamp_pair_retains_uniform_energy_with_stale_visibility)
 {
     using namespace DxrReflections;
@@ -993,7 +1011,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"33554432",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"67108864",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);
