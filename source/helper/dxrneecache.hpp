@@ -95,11 +95,11 @@ namespace DxrReflections
             for (const auto& entry : ranked)
             {
                 const auto& b = signs[entry.second];
-                const bool far=limit && std::abs(b.center[2]-z)>24.f+b.radius;
+                const bool distantGuide=limit && std::abs(b.center[2]-z)>24.f+b.radius;
                 for (size_t j = 0; j < b.triangleCount && count < Capacity; ++j)
                 {
-                    if (far && distant>=Capacity/8) break;
-                    distant+=far;
+                    if (distantGuide && distant>=Capacity/8) break;
+                    distant+=distantGuide;
                     const auto& src = geometry[b.firstTriangle + j];
                     auto& dst = triangles[count];
                     dst = { {}, gains[entry.second] / 64.0f, {}, src.Area(), {}, 0 };

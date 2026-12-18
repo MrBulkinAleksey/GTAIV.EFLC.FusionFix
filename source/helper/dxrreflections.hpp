@@ -1123,9 +1123,9 @@ namespace DxrReflections
                     {
                         if (signGuides==32) break;
                         const auto& b = signs[candidate.second];
-                        const bool far=std::abs(b.center[2]-cb.eyePosition[2])>24.f+b.radius;
-                        if (limitEmitters && far && farGuides>=4) continue;
-                        farGuides+=far;
+                        const bool distantGuide=std::abs(b.center[2]-cb.eyePosition[2])>24.f+b.radius;
+                        if (limitEmitters && distantGuide && farGuides>=4) continue;
+                        farGuides+=distantGuide;
                         const UINT j=signGuides++;
                         if (volumes) heights.Add(b.center[2]-cb.eyePosition[2],16.f+b.radius,8,j);
                         std::memcpy(cb.signCenters[j], b.center, sizeof(b.center));
