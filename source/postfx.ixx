@@ -2210,6 +2210,7 @@ private:
     // ambient, 2 the lamps, 3 the light shafts. It only moves on, so a part the game skips leaves
     // the one before running, and 0 closes whatever is open.
     static inline int nLightingStage = 0;
+    static inline uint32_t skippedLampFrame = 0;
     static void SetLightingStage(IDirect3DDevice9* pDevice, int stage)
     {
         static constexpr int kSections[] = { -1, kProfLightSun, kProfLightLocal, kProfLightShafts };
@@ -2217,6 +2218,7 @@ private:
             return;
         if (nLightingStage > 0)
             ProfilerMark(pDevice, kSections[nLightingStage], false);
+        RenderSkip::pSkipLightVolume = nullptr;
         nLightingStage = stage;
         if (stage > 0)
             ProfilerMark(pDevice, kSections[stage], true);
@@ -3081,8 +3083,25 @@ private:
             if (!R.bLocalContactPass)
                 return;
             if (nLightingStage == 1)
+            {
                 SetLightingStage(rage::grcDevice::GetD3DDevice(), 2);
+                // Keep the native light list, including short-lived flashes. Only suppress
+                // its volume draws when both ends of this loop are hooked and DXR is ready.
+                if (shShaftLoopStart && Upscaler::ObserveRayTracingLight && R.SkipReflectionCaptures())
+                {
+                    skippedLampFrame = FrameHistory::Frame();
+                    RenderSkip::pSkipLightVolume = []() -> bool
+                    {
+                        return nLightingStage == 2 && skippedLampFrame == FrameHistory::Frame();
+                    };
+                }
+            }
             const auto& light = *reinterpret_cast<const rage::CLightSource*>(regs.edi - 0x28);
+            if (RenderSkip::pSkipLightVolume && RenderSkip::pSkipLightVolume() && Upscaler::ObserveRayTracingLight)
+            {
+                Upscaler::ObserveRayTracingLight(light, R.fLightsGGXHeadlights);
+                return;
+            }
             SetLightDepthBounds(rage::grcDevice::GetD3DDevice(), light);
             // LightEarlyOut: b5 lets the light shaders leave the shadow map's filter and the GGX lobes out outside the
             // light's sphere (zz_sphere_early_out.patch); no game shader reads b5
@@ -3620,6 +3639,7 @@ public:
     {
         if (auto pDevice = rage::grcDevice::GetD3DDevice(); pDevice && !bDeviceLost)
         {
+            RenderSkip::pSkipLightVolume = nullptr;
             nLightingStage = 0; // a frame that never closed its lighting leaves nothing open here
             ProfilerMark(pDevice, kProfLighting, true);
             BindLightingInputs(pDevice);

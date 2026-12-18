@@ -1124,6 +1124,7 @@ namespace DxrScene
 
         uint64_t metaBytes = 0, metaCopies = 0, instanceBytes = 0;
         uint32_t previousDynamicCount = 0;
+        uint32_t previousStaticPins = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
         std::vector<uint64_t> previousMeshes;
         ComPtr<ID3D12QueryHeap> buildQueries;
@@ -2673,6 +2674,7 @@ namespace DxrScene
             slotKeys.clear();
             staticPacket.clear();
             previousDynamicCount = 0;
+            previousStaticPins = 0;
             staticGridValid = false;
             signs.clear();
             emitterInputs.clear();
@@ -3011,17 +3013,24 @@ namespace DxrScene
             void* mapped = nullptr;
             void* metaMapped = nullptr;
             const D3D12_RANGE noRead{ 0, 0 };
-            // Only reuse a static tail when the dynamic prefix has the same length.
-            const bool comparable = placedInstances == shared->InstanceCount &&
-                previousDescs.size() == placedInstances && !residentMeta.empty();
+            // Upload-only requests have no TLAS slot. A pinned static suffix can
+            // still be reused if its input is identical and the prefix is dense.
+            const auto dense = [&](const auto& inst) { return !inst.ResidencyOnly() && bottoms.contains(inst.Id); };
+            const auto dynamic = shared->DynamicCount;
+            const auto total = shared->InstanceCount;
+            const auto* fixed = shared->Instances + dynamic;
+            const bool pinnedTail = previousStaticPins && previousDynamicCount == dynamic &&
+                previousDescs.size() == total && placedInstances + previousStaticPins == total &&
+                staticPacket.size() == total-dynamic &&
+                (shared->MotionOnly || !std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)));
+            const bool comparable = previousDescs.size() == total && !residentMeta.empty() &&
+                (placedInstances == total || pinnedTail);
             // Compaction can move a BLAS without changing its mesh ID. A
             // texture delta can invalidate coverage without changing a slot.
             const bool sameOrdering = options.stableSlots == !slotOrder.empty();
             const bool motion = shared->MotionOnly && sameOrdering && !evicted && !staticDiffuseChanged && !newBottoms &&
-                shared->DynamicCount <= shared->InstanceCount && comparable && previousDynamicCount == shared->DynamicCount;
-            const auto dynamic = shared->DynamicCount;
-            const auto total = shared->InstanceCount;
-            const auto* fixed = shared->Instances + dynamic;
+                dynamic <= total && comparable && previousDynamicCount == dynamic &&
+                std::all_of(shared->Instances,fixed,dense);
             const bool ordered = options.stableSlots;
             bool reuseStatic = motion;
             bool geometryChanged = false;
@@ -3037,8 +3046,7 @@ namespace DxrScene
                     total > dynamic && !geometryChanged;
                 reuseStatic = sameTail && comparable && !newBottoms && !staticDiffuseChanged && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
-                    std::all_of(shared->Instances,shared->Instances+dynamic,
-                        [&](const auto& inst) { return bottoms.contains(inst.Id); });
+                    std::all_of(shared->Instances,fixed,dense);
                 if (ordered)
                 {
                     slotOrder.resize(total);
@@ -3070,6 +3078,7 @@ namespace DxrScene
                 glassBounds.clear();
                 movingGlass = false;
                 fullRevision = revision;
+                previousStaticPins = 0;
                 previousDescs.resize(shared->InstanceCount);
                 previousMeshes.resize(shared->InstanceCount);
             }
@@ -3130,7 +3139,11 @@ namespace DxrScene
             {
                 const uint32_t i = slotOrder.empty() ? slotNumber : slotOrder[slotNumber];
                 const auto& instance = shared->Instances[i];
-                if (instance.ResidencyOnly()) continue;
+                if (instance.ResidencyOnly())
+                {
+                    if (i >= dynamic) ++previousStaticPins;
+                    continue;
+                }
                 const auto found = bottoms.find(instance.Id);
                 if (found == bottoms.end())
                     continue;
@@ -3428,10 +3441,34 @@ namespace DxrScene
                 if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)
                 {
                     residentMeta[placed] = meta;
-                    if (!rangeCount || (sparse && rangeCount < 24 && placed > ranges[rangeCount-1].end + 32))
+                    if (!rangeCount)
                         ranges[rangeCount++] = {placed,placed+1};
                     else
-                        ranges[rangeCount-1].end = placed+1;
+                    {
+                        // Keep the largest gaps instead of uploading the entire tail
+                        // once a burst of small changes exhausts the copy budget.
+                        const auto gap = placed-ranges[rangeCount-1].end;
+                        if (sparse && gap > 32 && rangeCount == std::size(ranges))
+                        {
+                            unsigned join = rangeCount;
+                            auto smallest = gap;
+                            for (unsigned j = 1; j < rangeCount; ++j)
+                            {
+                                const auto hole = ranges[j].start-ranges[j-1].end;
+                                if (hole < smallest) { smallest = hole; join = j; }
+                            }
+                            if (join < rangeCount)
+                            {
+                                ranges[join-1].end = ranges[join].end;
+                                for (unsigned j = join+1; j < rangeCount; ++j) ranges[j-1] = ranges[j];
+                                --rangeCount;
+                            }
+                        }
+                        if (sparse && gap > 32 && rangeCount < std::size(ranges))
+                            ranges[rangeCount++] = {placed,placed+1};
+                        else
+                            ranges[rangeCount-1].end = placed+1;
+                    }
                 }
                 if (!rasterPackets.empty())
                 {

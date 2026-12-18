@@ -118,6 +118,8 @@ export namespace RenderSkip
     void (*pBeforeEnvironmentUnlock)(IDirect3DTexture9*, const float (*)[4]) = nullptr;
     // Render thread: returns true when an independent DX12 camera owns the frame
     // and RAGE's shadow cascades, lamp shadow maps and reflection maps are unused.
+    // Armed only inside the main view's local light loop.
+    thread_local bool (*pSkipLightVolume)() = nullptr;
     bool (*pSkipIndependentPasses)() = nullptr;
 }
 
@@ -1058,7 +1060,7 @@ namespace RenderSkip
                 }
         }
         if (drop == Drop::Nothing)
-            return false;
+            return pSkipLightVolume && !pAfterDraw && pSkipLightVolume();
         dropped[stack[depth - 1].kind]++;
         return true;
     }
