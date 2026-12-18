@@ -288,7 +288,10 @@ uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
     X(GuideWaterClip,142,guide_water_clip) \
     X(GuideThinBlock,143,guide_thin_block) \
     X(GuideBeyond,144,guide_beyond) \
-    X(CosineBeyond,145,cosine_beyond)
+    X(CosineBeyond,145,cosine_beyond) \
+    X(AreaSamples,146,area_samples) \
+    X(AreaTrace,147,area_trace) \
+    X(AreaLit,148,area_lit)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

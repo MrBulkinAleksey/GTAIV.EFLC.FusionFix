@@ -894,6 +894,41 @@ TEST(scene_camera_auxiliary_sobol_pairs_cover_all_four_quadrants)
         }
 }
 
+TEST(scene_camera_area_emitters_have_separate_scrambles_and_temporal_samples)
+{
+    using namespace DxrReflections;
+    unsigned keys[8]{};
+    for (unsigned j=0;j<8;++j)
+    {
+        const unsigned pair=(j&1u) ? 7u : 4u;
+        const unsigned key=CameraKey(101,pair,AreaStream(j));
+        CHECK(key!=CameraKey(102,pair,AreaStream(j)));
+        for (unsigned rank=0;rank<4;++rank)
+            CHECK(key!=CameraKey(101,(rank&1u) ? 7u : 4u,rank>>1u));
+        for (unsigned prev=0;prev<j;++prev) CHECK(keys[prev]!=key);
+        keys[j]=key;
+        // The default reference advances both coordinates even without Sobol.
+        for (bool y : {false,true})
+        {
+            const unsigned step=CameraStep(pair,y);
+            for (unsigned frame=1;frame<128;++frame)
+            {
+                const unsigned delta=step*frame;
+                CHECK(delta>=512u && (0u-delta)>=512u);
+            }
+        }
+        unsigned quadrants=0;
+        for (unsigned frame=0;frame<4;++frame)
+        {
+            const auto point=CameraSobol(frame);
+            const unsigned x=CameraScramble(point[2*pair],key)>>31u;
+            const unsigned y=CameraScramble(point[2*pair+1],key^0x2d61abcdu)>>31u;
+            quadrants|=1u<<(2*x+y);
+        }
+        CHECK(quadrants==15u);
+    }
+}
+
 TEST(scene_camera_blue_noise_slice_and_dimension_addressing)
 {
     using namespace DxrReflections;

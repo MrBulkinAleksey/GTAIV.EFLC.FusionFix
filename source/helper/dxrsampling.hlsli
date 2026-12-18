@@ -87,6 +87,37 @@ uint BluePairIndex(uint x, uint y, uint pair)
 }
 
 #ifdef __cplusplus
+    inline constexpr unsigned CameraStep(unsigned vertex, bool y)
+#else
+uint CameraStep(uint vertex, bool y)
+#endif
+{
+    if (!vertex) return y ? 0x91e10da7u : 0xc13fa9a9u;
+    if (vertex == 1u) return y ? 0xbb67ae87u : 0x6a09e669u;
+    return y ? 0xa54ff53bu : 0x3c6ef373u;
+}
+
+#ifdef __cplusplus
+    inline constexpr unsigned CameraKey(unsigned pixelIndex, unsigned pair, unsigned streamId)
+#else
+uint CameraKey(uint pixelIndex, uint pair, uint streamId)
+#endif
+{
+    return pixelIndex ^ (pair == 3u ? 0x431d25a9u : pair*0x51d7348du) ^ (streamId*0x7f4a7c15u);
+}
+
+// Pairs 4 and 7 share the auxiliary sequence with lamp shadows. Reserve
+// separate scrambles for the eight finite sources, independent of culling.
+#ifdef __cplusplus
+    inline constexpr unsigned AreaStream(unsigned slot)
+#else
+uint AreaStream(uint slot)
+#endif
+{
+    return 8u+(slot>>1u);
+}
+
+#ifdef __cplusplus
     inline constexpr unsigned CameraScramble(unsigned value, unsigned seed)
 #else
 uint CameraScramble(uint value, uint seed)

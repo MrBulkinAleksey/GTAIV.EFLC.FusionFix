@@ -414,8 +414,7 @@ float Random(inout uint state)
 // together. The first pair is R2, followed by fractional roots of 2,3,5,7.
 float2 DiffuseSample(uint key, uint vertex = 0u)
 {
-    uint2 stepBits = vertex == 0u ? uint2(0xc13fa9a9u,0x91e10da7u) :
-        (vertex == 1u ? uint2(0x6a09e669u,0xbb67ae87u) : uint2(0x3c6ef373u,0xa54ff53bu));
+    uint2 stepBits = uint2(CameraStep(vertex,false),CameraStep(vertex,true));
     uint2 shift = uint2(Hash(key),Hash(key^0x2d61abcdu));
     uint2 bits = shift + frame*stepBits;
     return (float2(bits>>9u)+0.5)*(1.0/8388608.0);
@@ -425,7 +424,7 @@ float2 DiffuseSample(uint key, uint vertex = 0u)
 // selected a dimension. Split and inline paths must address the same pair.
 float2 CameraPair(uint pixelIndex, uint pair, uint sampleDomain, bool report = true, uint streamId = 0u)
 {
-    uint key = pixelIndex ^ (pair == 3u ? 0x431d25a9u : pair*0x51d7348du) ^ (streamId*0x7f4a7c15u);
+    uint key = CameraKey(pixelIndex,pair,streamId);
 #ifdef DXR_RASTER
     bool enabled = (hybridInfo.z & sampleDomain) != 0u;
     bool sobol = enabled && CameraExperiment(SobolCamera);
@@ -3758,20 +3757,38 @@ float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, 
     return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,EmitterReach);
 }
 
-// Pick a point on each bounded editor light. Axis is the outward normal of
-// the panel or the long axis of the tube. Width and height are half extents.
-float3 EditedLight(float3 pos, float3 n, inout uint seed)
+float ShadowReach(float distanceToSource, float gap);
+float3 LightTransmission(float3 origin, float3 direction, float minT, float limit);
+
+// Uniform point on a rectangle, ellipse or lateral cylinder. Colour is
+// the authored total strength, so the uniform area PDF cancels with the
+// reciprocal area in the normalized source. These lights have no hit mesh.
+float3 EditedLight(float3 pos, float3 n, inout uint seed, bool primary = false,
+    uint pixelIndex = 0u, float minT = 0.04)
 {
     float3 result = 0.0;
     [loop] for (uint j = 0; j < areaCount; ++j)
     {
         AreaEmitter source = areaLights[j];
         float3 d = source.center - pos;
-        if (source.shape < 0.5 || dot(d,d) >= source.reach * source.reach) continue;
+        // The near edge can still be in range when the centre falls outside.
+        float bound = source.reach + source.width + source.height;
+        if (source.shape < 0.5 || dot(d,d) >= bound*bound) continue;
         float3 u = normalize(cross(source.axis,abs(source.axis.z) < 0.95 ? float3(0,0,1) : float3(0,1,0)));
         float3 v = cross(source.axis,u);
-        float a = Random(seed);
-        float b = Random(seed);
+        float a, b;
+        if (primary)
+        {
+            float2 uv = CameraPair(pixelIndex,(j&1u) ? 7u : 4u,DomainArea,false,AreaStream(j));
+            a = uv.x;
+            b = uv.y;
+            SamplingEvent(AreaSamples);
+        }
+        else
+        {
+            a = Random(seed);
+            b = Random(seed);
+        }
         float3 outward = source.axis;
         if (source.shape < 1.5)
             d += (2.0*a-1.0)*source.width*u + (2.0*b-1.0)*source.height*v;
@@ -3790,9 +3807,17 @@ float3 EditedLight(float3 pos, float3 n, inout uint seed)
         if (dist < 0.09 || dist >= source.reach) continue;
         float3 dir = d / dist;
         float power = saturate(dot(n,dir))*saturate(dot(outward,-dir));
-        if (power <= 0.0 || TraceShadowAny(pos,dir,dist-0.04)) continue;
+        if (power <= 0.0) continue;
+        float limit = ShadowReach(dist,0.04);
+        bool building;
+        uint key;
+        if (primary) SamplingEvent(AreaTrace);
+        if (QueryBlocker(pos,dir,limit,building,key,minT)) continue;
+        float3 tint = 1.0;
+        if (giMode & RasterIndependent) tint = LightTransmission(pos,dir,minT,limit);
+        if (primary && any(tint > 0.0)) SamplingEvent(AreaLit);
         float fade = 1.0 - dist*dist/(source.reach*source.reach);
-        result += source.color * (power * fade * fade / (1.0 + dist*dist));
+        result += source.color * tint * (power * fade * fade / (1.0 + dist*dist));
     }
     return result;
 }

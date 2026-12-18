@@ -170,7 +170,7 @@ def shadow_work(batch, result):
         result["sun_refresh_ms"] = round(ms, 6)
         result["sun_ns_per_map"] = round(ms * 1e6 / result["sun_served"], 3)
     for count, total in (("lamp_hint_hit", "lamp_hint_test"), ("lamp_retry", "lamp_pair"),
-                         ("mesh_nee_lit", "mesh_nee_trace"), ("di_accepted", "di_taps"),
+                         ("mesh_nee_lit", "mesh_nee_trace"), ("area_lit", "area_trace"), ("di_accepted", "di_taps"),
                          ("gi_failed", "gi_trace")):
         if result.get(total) and count in result:
             result[count + "_pct"] = round(100 * result[count] / result[total], 2)
@@ -268,6 +268,7 @@ def cache_report(rows):
                        "rate_full", "rate_half", "rate_quarter", "rate_deferred",
                        "sun_served", "sun_queries", "primary_queries", "diffuse_queries", "glossy_queries",
                        "fill_queries", "mesh_nee_trace", "mesh_nee_lit",
+                       "area_samples", "area_trace", "area_lit",
                        "guide_water_clip", "guide_thin_block", "guide_beyond", "cosine_beyond",
                        "world_second_probe", "world_second_hit", "world_second_write", "world_sparse_hit", "world_second_tag",
                        "world_2m", "world_4m", "world_parent_test", "world_parent_hit",

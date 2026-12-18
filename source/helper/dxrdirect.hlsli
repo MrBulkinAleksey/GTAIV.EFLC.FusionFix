@@ -793,6 +793,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     }
 #endif
 
+    // Include the sampled finite lights in the local NRD signal.
+    if (areaCount && (flags & FlagEmissive))
+    {
+        uint areaSeed = Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y)) ^ asuint(worldPos.z) ^ frame);
+        diffuse += albedo * EditedLight(worldPos+lift,normal,areaSeed,primary,options.pixelIndex,shadowMin);
+    }
+
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     float specScale = 0.15 / (1.0 + RadiancePeak(highlight) * 0.18);
 #ifndef DXR_COMPACT_TRACE
@@ -803,11 +810,6 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         gSampledLocal = max(0.0, scattered + (highlight - fixedHighlight) * (specScale * broad));
     }
 #endif
-    if (areaCount && (flags & FlagEmissive))
-    {
-        uint areaSeed = primary ? 0x85ebca6bu : Hash(asuint(worldPos.x) ^ asuint(worldPos.y) ^ frame);
-        diffuse += albedo * EditedLight(worldPos + normal*0.04, normal, areaSeed);
-    }
     highlight *= specScale;
 #ifdef DXR_RASTER
     if (primary && (splitOptions.x >> 8u) == CameraLocal)
