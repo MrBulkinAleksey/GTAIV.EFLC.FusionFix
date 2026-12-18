@@ -70,10 +70,13 @@ DXR_SHARED DXR_UINT GiSearchCount(DXR_UINT packed, DXR_UINT loadLevel, DXR_UINT 
 
 // A second independent address in the same power-of-two bank. The
 // nonzero low bit prevents aliasing with this key's primary address.
-DXR_SHARED DXR_UINT AlternateSlot(DXR_UINT key, DXR_UINT mask)
+DXR_SHARED DXR_UINT AlternateSlot(DXR_UINT key, DXR_UINT tag, DXR_UINT mask)
 {
     DXR_UINT mixed = (key^(key>>16u))*0x9e3779b9u;
-    return (key^((mixed>>8u)|1u))&mask;
+    // The finer octahedral normal and side occupy nine low tag bits.
+    // An even stride keeps the alternate disjoint from the primary.
+    DXR_UINT normalOffset = (tag&511u)*0x85ebca6au;
+    return (key^((mixed>>8u)|1u)^normalOffset)&mask;
 }
 
 // Age includes promotions. Eight is the invalid sentinel, also for

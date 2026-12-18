@@ -15,7 +15,7 @@ A checked item means the code is present. Record CI and visual or performance re
 ### 1. Radiance caching and confidence
 
 - [x] 1a. Track agreement between actual irradiance measurements. Bound sample age, accelerate refresh after disagreement and protect early termination from unstable estimates. Separate terminal and direct-only entries. Count reuse, refresh, rejections and collisions.
-- [ ] 1b. Measure retention across sparse visits. Compare associative storage and multiple normal bins with the current hashed 12.5 cm, 25 cm, 50 cm and 1 m levels. Add validated parent fallback and 2–4 m cells for distant, broad footprints. Reject opposite walls, thin partitions and incompatible illumination.
+- [x] 1b. Instrument retention across sparse visits. Provide two-choice storage and multiple normal bins for comparison with the current hashed 12.5 cm, 25 cm, 50 cm and 1 m levels. Add validated parent fallback and 2–4 m cells for distant, broad footprints. Reject opposite walls, thin partitions and incompatible illumination.
 - [ ] 1c. Separate persistent static lighting from moving sources, blockers and animated emissives. Invalidate affected regions, refresh on disocclusion and compare probes, screen hits and world hits per eligible lookup. Track cache memory and GPU time.
 
 ### 2. Adaptive sampling and multi-resolution GI
@@ -90,7 +90,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **3c instrumentation** aggregates every fenced census in `dxrraster.inl` for static lamps, moving and emergency lights, windows and other sources. The camera log and replay CSV include map uses, queries, blocked and lit counts, refresh counts and GPU timestamps. `dxr_audit.py` relates refresh work to served map lookups and reports mesh NEE yield and hint acceptance. Collect matched captures before marking the measurement complete.
 
-**1b storage** adds an optional second address to each one-million-entry irradiance bank. Read only the completed bank. Prefer a valid, younger match and choose the older victim on misses. The existing atomic claim drops concurrent collisions. Compare 95 against 134217823 using `world_second_probe`, `world_second_hit`, `world_second_write`, `world_sparse_hit`, `lookup`, `occupied` and GPU time. A sparse hit measures a gap between visits, independent of sample age.
+**1b storage** adds an optional second address to each one-million-entry irradiance bank. The second address includes the 16×16 octahedral normal bin and side. Count primary tag mismatches recovered in the second slot with `world_second_tag`. Read only the completed bank. Prefer a valid, younger match and choose the older victim on misses. The existing atomic claim drops concurrent collisions. Compare 95 against 134217823 using `world_second_probe`, `world_second_hit`, `world_second_write`, `world_sparse_hit`, `lookup`, `occupied` and GPU time. A sparse hit measures a gap between visits, independent of sample age.
 
 **1b scale** adds 2 m and 4 m cells for static, dry, nearly planar matte hits at distances of at least 12 m and 14 m respectively. Key coarse entries by triangle, oriented face, plane, material, light revision and path type. Refresh until agreement and exclude coarse entries from early termination and neighbourhood blending. A miss can borrow a measured parent at most two frames old with score at least three. Keep the parent read-only. Compare 95, 268435551 and 402653279 (with two-choice placement). Check thin walls and shadow boundaries before adopting either policy.
 

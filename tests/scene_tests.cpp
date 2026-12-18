@@ -748,10 +748,18 @@ TEST(scene_irradiance_alternate_slot_and_sparse_age)
     constexpr unsigned mask=(1u<<20u)-1u;
     for (unsigned key : {0u,1u,mask,mask+1u,0xdeadbeefu,0xffffffffu})
     {
-        const auto other=AlternateSlot(key,mask);
+        const auto other=AlternateSlot(key,0u,mask);
         CHECK(other<=mask && other!=(key&mask));
     }
-    CHECK(AlternateSlot(0u,mask)!=AlternateSlot(mask+1u,mask));
+    CHECK(AlternateSlot(0u,0u,mask)!=AlternateSlot(mask+1u,0u,mask));
+    bool seen[1024]{};
+    for (unsigned normal=0;normal<512;++normal)
+    {
+        const auto address=AlternateSlot(17u,normal,mask);
+        CHECK(address!=17u && !seen[address&1023u]);
+        CHECK(address==AlternateSlot(17u,normal|0x80000200u,mask));
+        seen[address&1023u]=true;
+    }
     CHECK(IrradianceAge(1,6)==7 && IrradianceAge(3,4)==7);
     CHECK(IrradianceAge(0,0)==8 && IrradianceAge(0xffffffffu,3)==8);
     CHECK(IrradianceAge(3,5)==8 && IrradianceAge(8,0)==8);

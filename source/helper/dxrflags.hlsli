@@ -210,7 +210,8 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(BluePath,108,blue_path) \
     X(BlueSun,109,blue_sun) \
     X(RoughParentRay,110,rough_parent_ray) \
-    X(DetailedGlossyRay,111,detailed_glossy_ray)
+    X(DetailedGlossyRay,111,detailed_glossy_ray) \
+    X(WorldSecondTag,112,world_second_tag)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

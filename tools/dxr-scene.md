@@ -40,7 +40,7 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 16777216 | Guide light-tree and sparse primary proposals using blocker history. | `lamp_pair`, `lamp_retry`, `lamp_discount` |
 | 33554432 | Reduce spatial DI reads after repeated agreement with the fresh light tail. | `di_taps`, `di_accepted`, `di_reduced`, `di_remapped` |
 | 67108864 | Adjust diffuse updates to GI variation on matte receivers. | `rate_full`, `rate_half`, `rate_quarter`, `rate_deferred` |
-| 134217728 | Probe a second irradiance slot on misses within the same memory budget. | `world_second_probe`, `world_second_hit`, `world_second_write`, `world_sparse_hit` |
+| 134217728 | Probe a second irradiance slot on misses within the same memory budget. | `world_second_probe`, `world_second_hit`, `world_second_write`, `world_sparse_hit`, `world_second_tag` |
 | 268435456 | Use larger plane-restricted irradiance cells on broad distant hits. | `world_2m`, `world_4m`, `world_parent_test`, `world_parent_hit` |
 | 536870912 | Use scrambled Sobol pairs for camera path segments and the primary solar disk. | `sobol_path`, `sobol_sun` |
 | 1073741824 | Use vector blue noise for camera rays and the solar disk. Combine with Sobol for later segments. | `blue_path`, `blue_sun` |
@@ -60,7 +60,7 @@ With 33554432, the ranked primary light tail can skip three spatial DI reads aft
 
 With 67108864, compact NRD cameras use measured GI variation to schedule full, half or quarter updates on dry static matte geometry. This requires adaptive rays, direct history, moving shadow tracking and GI reservoirs. The experiment collects variation independently of 2097152. At camera load 6 or higher, Hybrid can defer one rotating owner update beyond 20 m only with stable lighting and valid same-pixel history. PT keeps that owner due. `rate_full`, `rate_half` and `rate_quarter` count schedule choices before overrides. `rate_deferred` counts actual owner holds. Compare total GPU cost as noisy areas can gain rays.
 
-With 134217728, a diffuse cache miss or an older estimate can probe a second address in the same bank. The seven-frame age bound includes promotions. Compare successful second reads with their additional bandwidth. `world_sparse_hit` counts valid lookups whose most recent write predates the preceding frame.
+With 134217728, a diffuse cache miss or an older estimate can probe a second address in the same bank. The alternate address includes a finer normal bin and the surface side. `world_second_tag` counts alternate hits when the primary key matched but the tag differed. The seven-frame age bound includes promotions. Compare successful second reads with their additional bandwidth. `world_sparse_hit` counts valid lookups whose most recent write predates the preceding frame.
 
 With 268435456, broad footprints at distance can use 2 m or 4 m cells. Coarse entries include a geometric face and triangle key and always track confidence. Parent hits have their own counters. The existing interpolation bypass also disables parent lookup. Compare `world_2m`, `world_4m`, `world_parent_test` and `world_parent_hit` with illuminated patches on the same large triangle.
 

@@ -203,7 +203,7 @@ def cache_report(rows):
                        "rate_full", "rate_half", "rate_quarter", "rate_deferred",
                        "sun_served", "sun_queries", "primary_queries", "diffuse_queries", "glossy_queries",
                        "fill_queries", "mesh_nee_trace", "mesh_nee_lit",
-                       "world_second_probe", "world_second_hit", "world_second_write", "world_sparse_hit",
+                       "world_second_probe", "world_second_hit", "world_second_write", "world_sparse_hit", "world_second_tag",
                        "world_2m", "world_4m", "world_parent_test", "world_parent_hit",
                        "sobol_path", "sobol_sun",
                        "blue_path", "blue_sun",

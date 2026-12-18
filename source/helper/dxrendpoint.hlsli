@@ -33,7 +33,7 @@ bool ReadIrradiance(uint key, uint tag, out float3 value, out uint age, out uint
     [branch] if (CameraExperiment(PairedIrradiance) && (!match || age>1u))
     {
         SamplingEvent(WorldSecondProbe);
-        uint other = AlternateSlot(key,WorldSlots-1u);
+        uint other = AlternateSlot(key,tag,WorldSlots-1u);
         uint4 alt = worldBounce[bank+other];
         uint altAge = IrradianceAge(frame-alt.w,alt.z>>29u);
         bool altTag = (alt.z&0x1fff0000u)==check;
@@ -43,6 +43,7 @@ bool ReadIrradiance(uint key, uint tag, out float3 value, out uint age, out uint
             slot = other;
             if (altMatch && altAge<8u)
             {
+                if (old.x==key && !matchTag) SamplingEvent(WorldSecondTag);
                 old = alt;
                 age = altAge;
                 matchTag = true;
