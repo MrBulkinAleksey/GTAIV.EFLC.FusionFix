@@ -30,6 +30,16 @@ def measure(path, mask, frame, profile):
     times = sorted(float(r["total_ms"]) for r in rows if int(r["census"]) == profile)
     if len(times) < (60 if profile else 58) or not all(math.isfinite(t) and t > 0 for t in times):
         raise ValueError(f"{path}: missing timings or unexpected census policy")
+    # A faster pass may simply be running at a cheaper camera level.
+    # Older captures lack both columns. Leave those fields blank.
+    metadata["camera_budget_ms"] = metadata["camera_levels"] = ""
+    if "camera_budget_ms" in rows[0] or "camera_level" in rows[0]:
+        budgets = {int(r["camera_budget_ms"]) for r in rows}
+        levels = sorted({int(r["camera_level"]) for r in rows if int(r["census"]) == profile})
+        if len(budgets) != 1 or levels[0] < 0 or levels[-1] > 8:
+            raise ValueError(f"{path}: inconsistent camera budget or invalid level")
+        metadata["camera_budget_ms"] = budgets.pop()
+        metadata["camera_levels"] = " ".join(map(str, levels))
     gi_modes = sorted({int(r["gi_mode"]) for r in rows})
     return dict(file=path.name, **metadata, gi_modes=" ".join(map(str, gi_modes)), census=profile, samples=len(times),
                 p50_ms=median(times), p95_ms=times[math.ceil(0.95 * len(times))-1])

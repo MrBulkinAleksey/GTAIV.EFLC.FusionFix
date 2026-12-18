@@ -1917,10 +1917,11 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
 #else
     bool fastDiffuse = !glossy && ((giMode & RasterFastDiffuse) != 0u);
 #endif
-    bool terminated = false, measuredLight = false;
+    bool terminated = false;
+    float measuredLuma = -1.0;
     [branch] if (found && !cached)
         light = RasterEndpointLight(h,ray.Origin + h.paneOffset + h.t*ray.Direction,-ray.Direction,glossy,
-            k+1u < steps,fastDiffuse,width,k,!reuse && parity == 22u,terminated,measuredLight);
+            k+1u < steps,fastDiffuse,width,k,!reuse && parity == 22u,terminated,measuredLuma);
     if (!found)
     {
         light = 0.0;
@@ -1933,7 +1934,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     if (reuse && !glossy && k == 0u && found && !h.ticker && !h.emissionChanged)
     {
         float fraction;
-        light = ResampleGi(p>>1u,p,relative,ray.Origin,n,ray,h,light,seed,fraction,connection,measuredLight);
+        light = ResampleGi(p>>1u,p,relative,ray.Origin,n,ray,h,light,seed,fraction,connection,measuredLuma);
         if (fraction > 0.0) RasterCount(12u);
     }
     // Keep analytic fog on the fast path. Attenuate the endpoint and any

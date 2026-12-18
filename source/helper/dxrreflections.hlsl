@@ -7842,7 +7842,7 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
 }
 
 float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
-    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction, out float4 connection, bool measuredLight = true)
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction, out float4 connection, float measuredLuma = -1.0)
 {
     connection = 0.0;
     CountEvent(24);
@@ -7862,14 +7862,13 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     // The path integrator already owns the remaining bounces.
     const bool extended = false;
     bool trackVariation = CameraExperiment(AdaptiveGi);
-    bool adaptiveGi = trackVariation && measuredLight;
+    bool adaptiveGi = trackVariation && measuredLuma >= 0.0;
     // Compare fresh observations before reservoir selection. A repeatedly
     // selected old path must never count as a series of stable measurements.
     uint luminanceBin = 0u, variation = 0u;
     if (adaptiveGi)
     {
-        float luma = dot(max(fresh,0.0),float3(0.2126,0.7152,0.0722));
-        luminanceBin = uint(clamp(round(4.0*log2(max(luma,1.0/256.0))+32.0),0.0,63.0));
+        luminanceBin = uint(clamp(round(4.0*log2(max(measuredLuma,1.0/256.0))+32.0),0.0,63.0));
         variation = GiVariation(0u,luminanceBin);
     }
 #else

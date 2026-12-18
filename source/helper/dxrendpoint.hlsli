@@ -254,10 +254,10 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
 }
 
 float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
-    float coneWidth, uint segment, bool allowTermination, out bool terminated, out bool measuredLight)
+    float coneWidth, uint segment, bool allowTermination, out bool terminated, out float measuredLuma)
 {
     terminated = false;
-    measuredLight = false;
+    measuredLuma = -1.0;
     float3 light;
     if (ShadeTicker(h,at,view,light)) return light;
     float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
@@ -389,7 +389,6 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // The rotating refresh prevents promotion from freezing the EMA.
     [branch] if (!valid || refresh)
     {
-        measuredLight = true;
         bool sampleGuide = matte && !more && HasEmitterGuide(at+RayFace(h)*OriginBias(at,h.t));
         if (sampleGuide && !(ordinary || HybridMatte(h)))
         {
@@ -410,6 +409,10 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             bounce.emitterWeight = more ? 0.0 : 1.0;
             light = RebuiltLight(h,at,view,bounce);
         }
+        // A refresh can blend both history and neighbouring irradiance
+        // into the return value. Measure the observation before either.
+        if (segment == 0u && !glossy && CameraExperiment(AdaptiveGi) && all(isfinite(light)))
+            measuredLuma = dot(max(light,0.0),float3(0.2126,0.7152,0.0722));
         if (!eligible || !matte) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
