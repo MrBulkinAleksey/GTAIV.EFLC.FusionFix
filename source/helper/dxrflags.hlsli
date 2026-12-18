@@ -72,6 +72,27 @@ DXR_FLAG SkipScreenLookup = 131072u << HybridSamplingShift;
 DXR_FLAG SkipWorldInterpolation = 262144u << HybridSamplingShift;
 DXR_FLAG ExactReflectionLights = 524288u << HybridSamplingShift;
 
+// One dispatch argument record per batch per queue. The two first-lobe
+// lists and the water/film pair interleave their records.
+DXR_FLAG DispatchRow = 256u;
+DXR_FLAG HitPacketBytes = 48u;
+DXR_FLAG PathStateBytes = 24u;
+DXR_FLAG MaxHitBatches = 8u;
+
+// Standalone linear outputs, packed above the split mask.
+DXR_FLAG CameraSunDiffuse = 1u;
+DXR_FLAG CameraSunSpecular = 2u;
+DXR_FLAG CameraLocal = 3u;
+DXR_FLAG CameraSegmentOne = 4u;
+DXR_FLAG CameraSegmentTwo = 5u;
+DXR_FLAG CameraSegmentThree = 6u;
+DXR_FLAG CameraFilm = 7u;
+DXR_FLAG CameraGlass = 8u;
+DXR_FLAG CameraMedium = 9u;
+DXR_FLAG CameraFill = 10u;
+DXR_FLAG CameraMaterial = 11u;
+DXR_FLAG CameraValidity = 12u;
+
 // Shared between visibility, GI storage and reprojection. Low bit is X.
 #ifdef __cplusplus
 inline constexpr unsigned CameraPhase(unsigned serial, bool lastX, bool lastY)

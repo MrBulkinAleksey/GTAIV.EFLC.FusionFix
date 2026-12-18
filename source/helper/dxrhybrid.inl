@@ -49,7 +49,8 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     const UINT disabled = scene.RasterDisabled();
     // Interactive PT uses sun maps only for secondary diffuse lighting.
     // Reference frames always use ray visibility.
-    if (cameraRays && indirect && r.waterArgs && r.waterJobs &&
+    if (cameraRays && indirect && r.waterArgs && r.waterJobs && !r.filmScratchFailed &&
+        !(scene.Frame()->Sampling & Protocol::CameraSampling::Reference) &&
         !(disabled & Protocol::RasterDisable::HybridFilm)) info.features |= HybridInfo::Film;
     if (active && !(disabled & Protocol::RasterDisable::HybridGI)) info.features |= HybridInfo::GI;
     if (!useMaps || !(cb.giMode & RasterPrimary) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))

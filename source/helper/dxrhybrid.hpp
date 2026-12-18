@@ -13,6 +13,21 @@
 
 namespace DxrReflections
 {
+    struct HitQueueLayout
+    {
+        static constexpr uint32_t Limit = (192u << 20) / HitPacketBytes;
+        static constexpr uint32_t ArgsBytes = MaxHitBatches * 2u * 3u * sizeof(uint32_t);
+        // Keep full rows of 8x8 camera groups together for the solar producer.
+        static constexpr uint32_t BatchSize(uint32_t width, uint32_t height)
+        {
+            if (!width || !height || width > Limit / 8u) return 0;
+            const uint64_t count = uint64_t(width)*height;
+            if (count <= Limit) return uint32_t(count);
+            const uint32_t capacity = Limit / (8u*width) * (8u*width);
+            return count <= uint64_t(capacity)*MaxHitBatches ? capacity : 0u;
+        }
+    };
+
     // A generation occupies a power of two for masked addressing. Keep the
     // old capacity as a fallback and bound the extra allocation to 9 MiB.
     struct LayerHistoryLayout

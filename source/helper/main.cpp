@@ -744,6 +744,15 @@ namespace
             uavs[static_cast<size_t>(index)].Reset();
         }
 
+        void ReportVideoMemory() const
+        {
+            ComPtr<IDXGIAdapter3> memory;
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (adapter && SUCCEEDED(adapter.As(&memory)) &&
+                SUCCEEDED(memory->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
+                Log("DX12 local memory MiB usage %.1f budget %.1f",info.CurrentUsage/1048576.,info.Budget/1048576.);
+        }
+
         uint64_t AllocationSize(Protocol::Texture index)
         {
             auto& resource = textures[static_cast<size_t>(index)].resource;
@@ -2611,6 +2620,8 @@ namespace
                 device.fog.ticksPerMs = device.compute.ticksPerMs;
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     independent ? nullptr : &screen,device.compute.queue ? &device.fog : nullptr);
+                if (independent && (rendered.failed || (!rendered.pending && frame.frameId % 600 == 0)))
+                    device.ReportVideoMemory();
                 frame.litColor = rendered.color;
                 if (targets.coverageLayer) device.Transition(cmd,false,{T::RtNormal});
                 if (targets.decalGloss) device.Transition(cmd,false,{T::RtSpecular});
@@ -2762,6 +2773,7 @@ namespace
                     {
                         dxrStartup = DxrStartup::Ready;
                         Log("DXR startup GPU complete on frame %llu", frame.frameId);
+                        device.ReportVideoMemory();
                     }
                 }
             }

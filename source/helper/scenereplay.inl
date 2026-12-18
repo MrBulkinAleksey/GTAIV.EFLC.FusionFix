@@ -337,13 +337,14 @@ namespace SceneReplay
             if (view==15 || view>=21) v = gain*v/(1.f+gain*v);
             return uint8_t(std::lround(255.f*std::pow((std::min)(1.f,v),1.f/2.2f)));
         };
+        const bool pfm = output.extension() == L".pfm";
         std::vector<uint8_t> lut;
-        if (!average)
+        if (!average && !pfm)
         {
             lut.resize(65536);
             for (unsigned i=0;i<0x7c00u;++i) lut[i]=encode(LinearHalf(uint16_t(i)));
         }
-        else average->rgb.resize(size_t(width)*d.Height*3);
+        if (average) average->rgb.resize(size_t(width)*d.Height*3);
         std::vector<uint32_t> row(width);
         void* mapped = nullptr;
         Require(SUCCEEDED(buffer->Map(0,nullptr,&mapped)),"scene readback map failed");
@@ -364,6 +365,31 @@ namespace SceneReplay
             if (++average->count < samples) return;
         }
         auto file = Open(output,L"wbx");
+        if (pfm)
+        {
+            // RGB float, little endian and bottom row first. No exposure,
+            // display curve or eight-bit quantization.
+            bool ok = std::fprintf(file.get(),"PF\n%u %u\n-1.0\n",width,d.Height) > 0;
+            std::vector<float> scanline(size_t(width)*3);
+            for (UINT y=d.Height; ok && y>0; --y)
+            {
+                if (average)
+                {
+                    const auto* sum = average->rgb.data()+size_t(y-1)*width*3;
+                    for (size_t j=0; j<scanline.size(); ++j) scanline[j]=float(sum[j]/samples);
+                }
+                else
+                {
+                    const auto* srcRow = pixels(y-1);
+                    for (UINT x=0; x<width; ++x)
+                        for (UINT k=0; k<3; ++k) scanline[3*x+k]=LinearHalf(srcRow[4*x+k]);
+                }
+                ok = std::fwrite(scanline.data(),sizeof(float),scanline.size(),file.get()) == scanline.size();
+            }
+            if (!average) buffer->Unmap(0,&none);
+            Require(ok && std::fflush(file.get())==0,"scene PFM write failed");
+            return;
+        }
         bool ok = std::fwrite(&header,sizeof(header),1,file.get())==1 && std::fwrite(&info,sizeof(info),1,file.get())==1;
         for (UINT y=0; ok && y<d.Height; ++y)
         {
@@ -394,12 +420,31 @@ namespace SceneReplay
         return uint32_t(n);
     }
 
+    UINT DiagnosticChannel(std::wstring_view name)
+    {
+        using namespace DxrReflections;
+        if (name == L"sun-diffuse") return CameraSunDiffuse;
+        if (name == L"sun-specular") return CameraSunSpecular;
+        if (name == L"local") return CameraLocal;
+        if (name == L"segment1") return CameraSegmentOne;
+        if (name == L"segment2") return CameraSegmentTwo;
+        if (name == L"segment3") return CameraSegmentThree;
+        if (name == L"film") return CameraFilm;
+        if (name == L"glass") return CameraGlass;
+        if (name == L"medium") return CameraMedium;
+        if (name == L"fill") return CameraFill;
+        if (name == L"material") return CameraMaterial;
+        if (name == L"validity") return CameraValidity;
+        throw std::runtime_error("unknown PT diagnostic channel");
+    }
+
     struct Player
     {
         Device device;
         Camera camera;
         ComPtr<ID3D12Resource> target;
         ComPtr<ID3D12Resource> displayTarget;
+        UINT diagnostic = 0;
         bool upscalerInitTried = false;
         RS::DX12::UpscalerBackend configuredBackend = RS::DX12::UpscalerBackend::None;
         uint32_t configuredRenderW = 0, configuredRenderH = 0;
@@ -414,6 +459,12 @@ namespace SceneReplay
 
         ID3D12Resource* OutputTarget() const
         {
+            if (diagnostic)
+            {
+                auto* image = camera.CameraDiagnostic();
+                Require(image != nullptr,"missing camera diagnostic output");
+                return image;
+            }
             return displayTarget ? displayTarget.Get() : target.Get();
         }
 
@@ -613,12 +664,13 @@ namespace SceneReplay
         }
 
         auto file = Open(output,L"wbx");
+        player.device.ReportVideoMemory();
         auto* csv = file.get();
         std::fprintf(csv,"stat,source,mode,width,height,disable,perf,gi_mode,sampling,frame,total_ms");
         for (auto name : Timing::Names) std::fprintf(csv,",%s_ms",name);
         std::fprintf(csv,",census");
         for (auto name : Timing::EventNames) std::fprintf(csv,",%s",name);
-        std::fprintf(csv,",split_mask,sun_dormant,sun_changed_keys,sun_rebuilt,sun_deferred_mask,sun_late,sun_rotated,film_slots");
+        std::fprintf(csv,",split_mask,sun_dormant,sun_changed_keys,sun_rebuilt,sun_deferred_mask,sun_late,sun_rotated,film_slots,hit_batches,film_queue,capacity_width,capacity_height");
         for (auto name : Timing::InvocationNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::DetailNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::SamplingNames) std::fprintf(csv,",%s",name);
@@ -646,15 +698,17 @@ namespace SceneReplay
             }
             std::fprintf(csv,",%u,%u,%u,%u,%u",t.splitMask,t.dormant,t.changedKeys,t.rebuilt,t.deferred);
             std::fprintf(csv,",%u,%u,%u",t.lateSun,t.rotatedSun,t.filmSlots);
+            std::fprintf(csv,",%u,%u,%u,%u",t.batches,t.filmQueue,t.capacityWidth,t.capacityHeight);
             for (size_t j=0;j<Timing::InvocationCount;++j)
             {
                 std::fputc(',',csv);
                 if (t.measuredMask&(1u<<j)) std::fprintf(csv,"%llu",static_cast<unsigned long long>(t.invocations[j]));
             }
-            for (auto value : t.detailMs)
+            for (size_t j=0;j<Timing::DetailCount;++j)
             {
                 std::fputc(',',csv);
-                if (t.census) std::fprintf(csv,"%.6f",value);
+                if (t.census && (t.batches==1 || j<Timing::DetailCount-Timing::InvocationCount))
+                    std::fprintf(csv,"%.6f",t.detailMs[j]);
             }
             for (auto value : t.samplingEvents)
             {
@@ -667,7 +721,7 @@ namespace SceneReplay
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
-            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+8;++j) std::fputc(',',csv);
+            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+12;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {
@@ -687,7 +741,7 @@ namespace SceneReplay
         const bool replay = argc>=2 && std::wstring_view(argv[1])==L"--scene-replay";
         const bool benchmark = argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark";
         const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
-        Require(argc>=4 && argc<=((benchmark || replay) ? 10 : reference ? 6 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
+        Require(argc>=4 && argc<=(replay ? 11 : benchmark ? 10 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
         if (std::wstring_view(argv[1])==L"--scene-demo")
         {
@@ -744,7 +798,7 @@ namespace SceneReplay
         uint32_t sampling = 0;
         Require(!overrideSampling || RS::Archive::ParseMask(argv[9],RS::CameraSampling::Allowed,sampling),
             "invalid camera sampling mask");
-        const uint32_t history = !study && !benchmark && argc>6 ? Number(argv[6]) : 0;
+        const uint32_t history = !study && !benchmark && !reference && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;
         Require(!overrideMask || RS::Archive::ParseMask(argv[6],RS::RasterDisable::UserMask,mask),
@@ -760,6 +814,13 @@ namespace SceneReplay
         RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
+        if ((replay && argc==11) || (reference && argc==7))
+        {
+            Require(mode==22u && settings.upscale==RS::DX12::UpscalerBackend::None,
+                "diagnostic output needs native PT");
+            player->diagnostic = DiagnosticChannel(argv[argc-1]);
+            player->camera.SetCameraDiagnostic(player->diagnostic);
+        }
         // Retain original camera data for single-frame comparisons. Reapplying
         // controls to already adjusted values would accumulate rotations and gain.
         auto original = std::make_unique<RS::FrameData>();

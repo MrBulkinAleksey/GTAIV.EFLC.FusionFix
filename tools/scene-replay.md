@@ -90,6 +90,15 @@ The CSV appends a `census` flag and 112 counters. Detailed events are populated 
 
 These GPU intervals cover shadow maps through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.
 
+### Repeat a PT comparison
+
+```powershell
+python tools/pt_compare.py $helper street.ffscene run-01 --frame 180 --variants 223 351 607 8287 --label "commit, adapter, driver"
+python tools/pt_compare.py $helper street.ffscene run-02 --frame 180 --variants 32863 --channels beauty segment1 validity
+```
+
+Use a new directory per run. Each variant gets A/B/A then B/A/B against the base (95 by default). The script checks the actual mask, dimensions and queue configuration across 60 samples per run. It excludes periodic census frames from the timing percentiles and collects one fully profiled run per mask separately. Compare the spread of repeated base measurements before interpreting changes in `summary.csv`. Keep `--resubmit 0` and `--resubmit 1` runs separate. Use `tools/dxr_audit.py --benchmarks` on the raw census CSVs for individual queues. Optional image exports use the selected frame with eight preceding frames, and a frozen reference with 128 samples by default.
+
 ## Import a static glTF scene
 
 Choose **Open scene** and select a trusted local `.glb` or `.gltf`. The viewer runs `tools/import_gltf.py` in a separate Python process, then the matching helper writes a temporary archive. Import needs NumPy and Pillow. Existing recordings and **Demo** still work without those Python packages.
@@ -226,6 +235,28 @@ The two replay commands use eight preceding frames, default materials and settin
 The optional reference sample count defaults to 64 and accepts 1 through 600. Frame 0 or an omitted frame selects the last record. Choose a new output file. The helper restores preceding uploads, freezes the selected placements and camera jitter, and advances the path seed per sample. It averages linear HDR values in double precision before applying exposure, tone mapping and gamma once.
 
 This comparison uses the independent mode 22 camera, up to three continuation segments, full local lamp visibility checks, no Russian roulette, no NRD and no reuse of prior camera samples. Each sample needs a GPU readback. The reference keeps the renderer's material approximations, submitted light list, radiance limits and atmosphere. The camera retains the mode 22 ambient floor. Without probe history this floor uses the ambient hemisphere alone, so differences from a warmed interactive frame can include probe lighting. Use it to inspect light leakage, missing shadows and changes in average brightness. Motion artifacts still need a live sequence.
+
+### Linear PT exports
+
+Use a lowercase `.pfm` extension for a linear RGB export from the half-float target. Files use bottom-up rows of little-endian 32-bit floats. The exporter maps negative and nonfinite half values to zero, skips the BMP display transform and averages reference samples before writing. A beauty export includes any camera post effects enabled in the recording. Keep those settings consistent.
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene beauty.pfm 22 180 8 - - 95" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene highlight.pfm 22 180 8 - - 95 sun-specular" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-reference street.ffscene ref-highlight.pfm 256 180 sun-specular" -Wait
+```
+
+An optional final channel selects one diagnostic at native resolution in mode 22. The channel occupies the offline diffuse guide slot. The images represent different stages and cannot be summed to reconstruct beauty.
+
+| Channel | Value |
+| --- | --- |
+| `sun-diffuse`, `sun-specular` | Front-lit primary solar lobes with inline, mapped or resolved SIGMA visibility |
+| `local` | Primary lamp and emitter contribution before denoising |
+| `segment1`, `segment2`, `segment3` | Weighted contribution of each traced segment after its local radiance limit, before separate water shading and temporal filtering |
+| `film`, `glass` | Sharp clearcoat and front glass contributions before final composition |
+| `medium`, `fill` | Camera air in-scattering and PT ambient floor with any probe contribution |
+| `material` | Roughness, metallic, scalar specular in RGB after wet material evaluation |
+| `validity` | Usable diffuse, usable glossy, moving-shadow refresh in RGB. A measured zero counts as usable. Unified shading uses the first channel for both lobes. |
 
 ## Adapter boundary
 

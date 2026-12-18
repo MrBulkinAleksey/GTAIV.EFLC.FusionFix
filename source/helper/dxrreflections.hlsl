@@ -151,7 +151,7 @@ cbuffer NeeGuides : register(b1)
     float4 proposalNodes[16];
     uint4 proposalMasks[2];
     float4 sunTransforms[20];
-    uint4 splitOptions; // dispatch mask, mirror and clearcoat slots per generation, reserved
+    uint4 splitOptions; // dispatch mask, mirror and clearcoat slots per generation, jobs per batch
 };
 
 cbuffer Constants : register(b0)
@@ -3808,6 +3808,7 @@ static float3 gSunOrigin = 0.0, gSunDirection = 0.0;
 static float gSunMinT = 0.0;
 #endif
 static float3 gDeferredSunLight = 0.0;
+static float3 gCameraDirect = 0.0;
 // The randomly sampled local lights share the diffuse denoiser. Keep
 // deterministic lights, emission and sharp highlights in the direct pass.
 static float3 gSampledLocal = 0.0;
@@ -4172,6 +4173,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 // Primary camera sunlight is composed outside the lamp
                 // rolloff with either inline or deferred visibility.
                 float3 solar = sDiff * (1.0 - f0) * (1.0 - hit.metallic) + sSpec;
+#ifdef DXR_RASTER
+                if (primary)
+                {
+                    uint channel = splitOptions.x >> 8u;
+                    if (channel == CameraSunDiffuse) gCameraDirect = sDiff * (1.0-f0) * (1.0-hit.metallic);
+                    if (channel == CameraSunSpecular) gCameraDirect = sSpec;
+                }
+#endif
                 if (nrdSigmaSun) gDeferredSunLight = solar;
                 else if (primary && (giMode & RasterIndependent)) separateLight += solar;
                 else
@@ -4205,6 +4214,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     }
 
 #ifndef DXR_COMPACT_TRACE
+#ifdef DXR_RASTER
+    // Remove the hemisphere, probes and any sun transmission already
+    // present before the local and emissive light loops.
+    if (primary && (splitOptions.x >> 8u) == CameraLocal)
+        gCameraDirect = -diffuse * (1.0-f0) * (1.0-hit.metallic);
+#endif
     // Reserve two exact lights when spatiotemporal resampling is available,
     // four otherwise. Stream displaced ranks into the same fresh reservoir.
     uint4 best = 0xffffffffu;
@@ -4647,6 +4662,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         diffuse += albedo * EditedLight(worldPos + normal*0.04, normal, areaSeed);
     }
     highlight *= specScale;
+#ifdef DXR_RASTER
+    if (primary && (splitOptions.x >> 8u) == CameraLocal)
+        gCameraDirect += diffuse * (1.0-f0) * (1.0-hit.metallic) + highlight;
+#endif
     const float3 ibl = SurfaceSkySpecular(normal,viewDir,hitRoughness,f0);
     // Hybrid camera mode traces glossy reflections directly, so keep analytic
     // environment weight on diffuse ambient only without double-counting sky IBL.
@@ -7695,7 +7714,9 @@ RWTexture2D<uint> oldReservoirs : register(u19);
 
 // Compact the existing update set before tracing. With 75% history reuse,
 // six serial traces per surviving lane would leave most lanes idle.
-cbuffer ProbeDispatch : register(b3) { uint probeFirstLevel; };
+// Shared root constant. Probe updates use a level, queued camera passes
+// use the batch index. Each consumer is bound explicitly by the host.
+cbuffer DispatchIndex : register(b3) { uint dispatchIndex; };
 groupshared float probeDepths[64*6];
 groupshared uint probeCount;
 groupshared uint probeJobs[64];
@@ -7706,7 +7727,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     if (lane == 0u) probeCount = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const uint level = (giMode & RasterIndependent) ? probeFirstLevel+(id.z >> 3u) : 1u;
+    const uint level = (giMode & RasterIndependent) ? dispatchIndex+(id.z >> 3u) : 1u;
     id.z &= 7u;
     const float spacing = ProbeSpacing(level);
     const int3 tag = ProbeBase(level) + int3(id);

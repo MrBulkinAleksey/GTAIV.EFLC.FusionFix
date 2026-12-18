@@ -153,7 +153,8 @@ def read_registers(path):
 
 def cache_report(rows):
     """Keep write contention separate from acceptance on the following frame."""
-    columns = ("mode", "width", "height", "disable", "perf", "sampling", "split_mask", "film_slots")
+    columns = ("mode", "width", "height", "capacity_width", "capacity_height", "disable", "perf",
+               "sampling", "split_mask", "hit_batches", "film_queue", "film_slots")
     groups = defaultdict(list)
     for row in rows:
         if row.get("film_slots") in ("", None) or str(row.get("census", 1)) == "0":
@@ -163,7 +164,10 @@ def cache_report(rows):
         result = dict(zip(columns, key))
         result["frames"] = len(batch)
         for metric in ("film_guides", "film_collisions", "film_reused", "rain_queries",
-                       "hiz_candidates", "hiz_oversize"):
+                       "hiz_candidates", "hiz_oversize", "gi_fresh", "gi_above_legacy", "zero_hemisphere",
+                       "zero_throughput", "zero_face", "zero_diffuse_avoided", "refresh_diffuse", "refresh_glossy",
+                       "reflected_dominant", "reflected_tail", "glass_water", "world_empty", "world_other_key",
+                       "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)
         if result.get("hiz_candidates") and "hiz_oversize" in result:

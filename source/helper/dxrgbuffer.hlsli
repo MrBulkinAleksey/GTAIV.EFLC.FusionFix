@@ -50,6 +50,13 @@ RWTexture2D<float> rasterDepth : register(u40);
 RWTexture2D<float2> rasterMotion : register(u41);
 Texture2D<float2> resolvedMotion : register(t33);
 RWTexture2D<float4> rasterDiffuseAlbedo : register(u44);
+// The offline replay client can use the unused diffuse guide for one
+// linear output. It never replaces a live upscaler guide or final colour.
+uint CameraOutput() { return splitOptions.x >> 8u; }
+void WriteCameraOutput(uint2 p, float3 rgb)
+{
+    rasterDiffuseAlbedo[p] = float4(all(isfinite(rgb)) ? clamp(rgb,0.0,65504.0) : 0.0,1.0);
+}
 RWTexture2D<float4> rasterSpecularAlbedo : register(u45);
 RWTexture2D<float4> rasterNormalRoughness : register(u46);
 RWTexture2D<float4> rasterSpecHistoryA : register(u47);
@@ -348,7 +355,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // readers run until this dispatch completes, including on tiny targets.
     if ((giMode & RasterWorldCache) && !(giMode & RasterHistoryValid))
         for (uint j = p.y*renderSize.x+p.x; j<2u*(WorldSlots+FilmLightingSlots); j+=renderSize.x*renderSize.y)
-            worldBounce[j].w = frame-8u;
+            worldBounce[j] = uint4(0u,0u,0u,frame-8u);
     if ((giMode & RasterCompact) && p.x == 0u && p.y == 0u)
     {
         [unroll] for (uint j=0u;j<3u;++j)
@@ -366,29 +373,50 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     }
     if (parity >= 21u && p.x == 0u && p.y == 0u)
     {
-        if (splitOptions.x & 1u)
+        // Batch zero also serves inline indirect dispatches. Clear the
+        // additional argument records before any producer appends jobs.
+        uint batches = splitOptions.x ? (renderSize.x*renderSize.y-1u)/splitOptions.w+1u : 1u;
+        [loop] for (uint b=0u; b<batches; ++b)
         {
-            rasterCounts[SolarJobs] = 0u;
-            solarArgs[0] = 0u;
-            solarArgs[1] = 1u;
-            solarArgs[2] = 1u;
-        }
-        if (splitOptions.x & 8u)
-        {
-            rasterCounts[FirstDiffuseBins] = 0u;
-            rasterCounts[FirstDiffuseBins+1u] = 0u;
-            rasterCounts[FirstGlossyBins] = 0u;
-            rasterCounts[FirstGlossyBins+1u] = 0u;
-        }
-        if (splitOptions.x & 2u)
-        {
-            rasterCounts[SecondBins] = 0u;
-            rasterCounts[SecondBins+1u] = 0u;
-        }
-        if (splitOptions.x & 4u)
-        {
-            rasterCounts[FilmBins] = 0u;
-            rasterCounts[FilmBins+1u] = 0u;
+            uint cursor = b*HitCounters;
+            if (splitOptions.x & 1u)
+            {
+                rasterCounts[SolarJobs+cursor] = 0u;
+                solarArgs[3u*b] = 0u;
+                solarArgs[3u*b+1u] = 1u;
+                solarArgs[3u*b+2u] = 1u;
+            }
+            if (splitOptions.x & 8u)
+            {
+                rasterCounts[FirstDiffuseBins+cursor] = 0u;
+                rasterCounts[FirstDiffuseBins+cursor+1u] = 0u;
+                rasterCounts[FirstGlossyBins+cursor] = 0u;
+                rasterCounts[FirstGlossyBins+cursor+1u] = 0u;
+                if (b)
+                {
+                    [unroll] for (uint i=0u; i<6u; ++i)
+                        firstArgs[b*6u+i] = (i%3u) ? 1u : 0u;
+                }
+            }
+            if (splitOptions.x & 2u)
+            {
+                rasterCounts[SecondBins+cursor] = 0u;
+                rasterCounts[SecondBins+cursor+1u] = 0u;
+                if (b)
+                {
+                    secondArgs[b*3u] = 0u;
+                    secondArgs[b*3u+1u] = 1u;
+                    secondArgs[b*3u+2u] = 1u;
+                }
+            }
+            if (splitOptions.x & 4u)
+            {
+                rasterCounts[FilmBins+cursor] = 0u;
+                rasterCounts[FilmBins+cursor+1u] = 0u;
+                waterArgs[b*6u+3u] = 0u;
+                waterArgs[b*6u+4u] = 1u;
+                waterArgs[b*6u+5u] = 1u;
+            }
         }
         rasterCounts[WaterJobCount] = 0u;
         rasterCounts[FilmRays] = 0u;
@@ -686,6 +714,9 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         rasterMotion[p] = all(isfinite(gameMotion)) ? clamp(gameMotion,-1.0,1.0) : 0.0;
     }
     rasterSurfaces[p.y*renderSize.x+p.x] = s;
+    if (CameraOutput())
+        WriteCameraOutput(p,CameraOutput() == CameraMaterial && solid ?
+            float3(hit.roughness,hit.metallic,hit.specular) : 0.0);
     if (giMode & RasterExportGuides)
     {
         if (solid || water)
@@ -2224,8 +2255,8 @@ bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, float filmShare, ino
         chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
     // A pure conductor has no diffuse component. Still consume the same
     // dimension so that split and inline RNG streams agree.
-    if (!any(diffuse > 0.0) && specWeight > 0.0) chance = 1.0;
     if (HybridMatte(h)) chance = 0.0;
+    else if (!any(diffuse > 0.0) && specWeight > 0.0) chance = 1.0;
     return Random(seed) < chance;
 }
 
@@ -2361,8 +2392,41 @@ struct PathState
 RWStructuredBuffer<PathState> pathStates : register(u64);
 RWStructuredBuffer<uint> continuations : register(u65);
 
-// Bound the padding in the last indirect row to 1023 groups even at 4K.
-static const uint DispatchRow = 1024u;
+// Glossy producers own their pixel's path slot until shading emits
+// a continuation. Keep the exact sampled direction, RNG and cone.
+// A refracted hit needs all three displacement words. Only that case
+// uses the current (unpublished) specular signal for the BSDF weight.
+void StoreGlossySample(uint index, uint2 p, inout HitPacket packet, RayDesc ray,
+    float3 weight, float spread, float confidence, uint seed)
+{
+    PathState state;
+    if (ray.TMax > 64.0) packet.flags |= PacketLongRange;
+    state.origin = ray.Direction;
+    state.direction = seed;
+    state.weightCone = asuint(float2(spread,confidence));
+    pathStates[index] = state;
+    if ((packet.flags & PacketFound) && any(packet.shift != 0.0))
+    {
+        packet.flags |= PacketBent;
+        float4 value = float4(min(weight,65504.0),0.0);
+        if (frame&1u) rasterSpecHistoryB[p] = value;
+        else rasterSpecHistoryA[p] = value;
+    }
+    else packet.shift = weight;
+}
+
+void LoadGlossySample(uint index, uint2 p, HitPacket packet, inout RayDesc ray,
+    out float3 weight, out float spread, out float confidence, out uint seed)
+{
+    PathState state = pathStates[index];
+    ray.Direction = state.origin;
+    seed = state.direction;
+    spread = asfloat(state.weightCone.x);
+    confidence = asfloat(state.weightCone.y);
+    weight = packet.shift;
+    if (packet.flags & PacketBent)
+        weight = (frame&1u) ? rasterSpecHistoryB[p].rgb : rasterSpecHistoryA[p].rgb;
+}
 
 uint2 DispatchSize(uint count)
 {
@@ -2370,11 +2434,28 @@ uint2 DispatchSize(uint count)
     return uint2(min(groups,DispatchRow),(groups+DispatchRow-1u)/DispatchRow);
 }
 
-void GrowDispatch(uint base, uint count)
+// Only the wave or tile spanning a boundary touches two argument
+// records. Job indices in the persistent lists remain global.
+void GrowDispatch(RWStructuredBuffer<uint> args, uint base, uint stride, uint first, uint count, bool split)
 {
+    uint batch = 0u;
+    if (split && count > splitOptions.w)
+    {
+        batch = (count-1u)/splitOptions.w;
+        uint start = batch*splitOptions.w;
+        count -= start;
+        if (first < start)
+        {
+            uint2 full = DispatchSize(splitOptions.w);
+            uint previous = base+(batch-1u)*stride;
+            InterlockedMax(args[previous],full.x);
+            InterlockedMax(args[previous+1u],full.y);
+        }
+    }
     uint2 size = DispatchSize(count);
-    InterlockedMax(firstArgs[base],size.x);
-    InterlockedMax(firstArgs[base+1u],size.y);
+    base += batch*stride;
+    InterlockedMax(args[base],size.x);
+    InterlockedMax(args[base+1u],size.y);
 }
 
 void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayDesc ray,
@@ -2417,17 +2498,8 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
     if (WaveIsFirstLane())
     {
         InterlockedAdd(rasterCounts[k == 1u ? 29u : 33u],lanes,offset);
-        uint2 size = DispatchSize(offset+lanes);
-        if (k == 1u)
-        {
-            InterlockedMax(secondArgs[0],size.x);
-            InterlockedMax(secondArgs[1],size.y);
-        }
-        else
-        {
-            InterlockedMax(thirdArgs[0],size.x);
-            InterlockedMax(thirdArgs[1],size.y);
-        }
+        if (k == 1u) GrowDispatch(secondArgs,0u,3u,offset,offset+lanes,(splitOptions.x&2u)!=0u);
+        else GrowDispatch(thirdArgs,0u,3u,offset,offset+lanes,false);
     }
     // Stable partition by lobe, material and four direction regions. Each
     // byte holds up to 128 lanes, including waves that all take one path.
@@ -2561,8 +2633,8 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     found = (packet.flags & PacketFound)!=0u;
     if (!found) ray.TMax = packet.distanceHit;
     {
-#if defined(DXR_SPLIT_FIRST) && DXR_COMPACT_KIND == 0
-        packet.shift = 0.0; // IntersectFirst used these words for diffuse throughput.
+#ifdef DXR_SPLIT_FIRST
+        if (!(packet.flags & PacketBent)) packet.shift = 0.0;
 #endif
         SurfaceHit endpoint = UnpackSurface(packet);
         float3x4 transform = (float3x4)0;
@@ -2690,6 +2762,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     // Limit only the new contribution. A rare later event must not
     // attenuate a valid mirror image or earlier direct illumination.
     sum = priorSum + LimitRadiance(max(0.0,sum-priorSum),BounceLimit()*lerp(0.22,1.0,saturate(confidence)));
+    if (CameraOutput() == CameraSegmentOne+k) WriteCameraOutput(p,sum-priorSum);
     throughput *= through*emission.a*air.a;
     if (emission.a == 0.0) return false;
     if (!found)
@@ -2742,6 +2815,11 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         ray.Direction = DiffuseDirection(n,DiffuseSample(pixelIndex,0u));
         confidence = DiffuseConfidence(n,ray.Direction,1.0);
         SetBounceSegment(h,camera.Origin+camera.Direction*h.t,RayFace(h),false,0.0,ray);
+#elif defined(DXR_SPLIT_FIRST)
+        glossy = true;
+        LoadGlossySample(pixelIndex,p,splitHits[queuedJob],ray,throughput,spread,confidence,seed);
+        float range = (splitHits[queuedJob].flags & PacketLongRange) ? SharpReflectionRange : 64.0;
+        SetBounceSegment(h,camera.Origin+camera.Direction*h.t,RayFace(h),true,range,ray);
 #else
         if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence)) break;
 #endif
@@ -2950,7 +3028,7 @@ void StoreLamp(uint index, uint2 value)
 void TraceSolarQueue(uint3 tid : SV_DispatchThreadID)
 {
     uint job = tid.x + tid.y*DispatchRow*64u;
-    if (job >= rasterCounts[SolarJobs]) return;
+    if (job >= rasterCounts[SolarJobs+dispatchIndex*HitCounters]) return;
     HitPacket packet = splitHits[job];
     uint index = packet.record;
     uint2 p = uint2(index%renderSize.x,index/renderSize.x);
@@ -2981,6 +3059,9 @@ void TraceSolarQueue(uint3 tid : SV_DispatchThreadID)
 void ShadeRaster(uint3 tid : SV_DispatchThreadID)
 {
     uint2 p = tid.xy;
+#ifdef DXR_QUEUE_SUN
+    p.y += dispatchIndex*splitOptions.w/renderSize.x;
+#endif
     if (any(p >= renderSize)) return;
     uint index = p.y*renderSize.x+p.x;
     if (giMode & RasterDirectHistory) StoreLamp(index,0u);
@@ -3066,6 +3147,8 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             }
             float ambient = traceBounce ? CameraAmbientWeight() : 1.0;
             colour = RebuiltLight(hit,pos,-ray.Direction,PrimaryLightOptions(index,parity == 22u,ambient)) + interiorBoost;
+            if (CameraOutput() >= CameraSunDiffuse && CameraOutput() <= CameraLocal)
+                WriteCameraOutput(p,gCameraDirect);
             if (matte)
             {
                 float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
@@ -3079,20 +3162,13 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 uint offset = 0u;
                 if (WaveIsFirstLane())
                 {
-                    InterlockedAdd(rasterCounts[SolarJobs],lanes,offset);
-                    uint2 size = DispatchSize(offset+lanes);
-                    InterlockedMax(solarArgs[0],size.x);
-                    InterlockedMax(solarArgs[1],size.y);
+                    InterlockedAdd(rasterCounts[SolarJobs+dispatchIndex*HitCounters],lanes,offset);
+                    GrowDispatch(solarArgs,dispatchIndex*3u,3u,offset,offset+lanes,false);
                 }
-                HitPacket packet = (HitPacket)0;
-                packet.record = index;
-                packet.flags = (gTrackBlockers ? 1u : 0u) |
+                uint jobFlags = (gTrackBlockers ? 1u : 0u) |
                     (hit.dynamic && (hit.family & 1u) ? 2u : 0u) |
                     (hit.dynamic ? 4u : 0u) | (gMovingBlocker ? 8u : 0u);
-                packet.primitiveId = gSunBlocker;
-                packet.local = gSunOrigin;
-                packet.shift = gSunDirection;
-                packet.distanceHit = gSunMinT;
+                HitPacket packet = PackSolar(index,jobFlags,gSunBlocker,gSunOrigin,gSunDirection,gSunMinT);
                 splitHits[WaveReadLaneFirst(offset)+WavePrefixCountBits(true)] = packet;
             }
 #endif
@@ -3537,12 +3613,12 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         if (dSum)
         {
             InterlockedAdd(rasterCounts[22u], dSum, baseD);
-            GrowDispatch(0u,baseD+dSum);
+            GrowDispatch(firstArgs,0u,6u,baseD,baseD+dSum,(splitOptions.x&8u)!=0u);
         }
         if (gSum)
         {
             InterlockedAdd(rasterCounts[23u], gSum, baseG);
-            GrowDispatch(3u,baseG+gSum);
+            GrowDispatch(firstArgs,3u,6u,baseG,baseG+gSum,(splitOptions.x&16u)!=0u);
         }
         classifyBins[0] = dSum;
         classifyBins[1] = gSum;
@@ -3565,15 +3641,16 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
 
 #ifdef DXR_COMPACT_KIND
 #ifdef DXR_SPLIT_FIRST
-// Both passes recover the ray direction from the original pixel and
-// frame. Only the producer traverses the scene. The consumer owns
-// history, reservoir writes and all continuation and water queue slots.
+// Producers own traversal and BSDF sampling. Consumers publish history,
+// reservoir writes and all continuation and water queue slots.
 [numthreads(64,1,1)]
 void IntersectFirst(uint3 tid : SV_DispatchThreadID)
 {
     uint count = rasterCounts[DXR_COMPACT_KIND ? 23u : 22u];
     uint job = tid.x + tid.y*DispatchRow*64u;
+    count = BatchCount(count);
     if (job >= count) return;
+    job += dispatchIndex*splitOptions.w;
     uint record = rasterEndpoints[DXR_COMPACT_KIND ? renderSize.x*renderSize.y-1u-job : job];
     uint index = record & 0x3fffffffu;
     uint2 p = uint2(index%renderSize.x,index/renderSize.x);
@@ -3601,6 +3678,8 @@ void IntersectFirst(uint3 tid : SV_DispatchThreadID)
         // Only glossy rays can bend through panes. Keep full precision
         // and reuse their three displacement words on the diffuse queue.
         packet.shift = throughput;
+#else
+        StoreGlossySample(index,p,packet,ray,throughput,spread,confidence,seed);
 #endif
         if (found) SamplingEvent(DXR_COMPACT_KIND ? 43u : 40u);
         else SamplingEvent(DXR_COMPACT_KIND ? 44u : 41u);
@@ -3615,10 +3694,11 @@ void TraceCompactedBounce(uint3 tid : SV_DispatchThreadID)
 {
     uint count = rasterCounts[DXR_COMPACT_KIND ? 23u : 22u];
     uint job = tid.x + tid.y*DispatchRow*64u;
-    if (job >= count) return;
 #ifdef DXR_SPLIT_FIRST
+    if (job >= BatchCount(count)) return;
     uint packed = splitHits[job].record;
 #else
+    if (job >= count) return;
     uint packed = rasterEndpoints[DXR_COMPACT_KIND ? renderSize.x*renderSize.y-1u-job : job];
 #endif
     uint index = packed & 0x3fffffffu;
@@ -3640,9 +3720,9 @@ RayDesc ContinuationRay(PathState state, bool glossy)
 void IntersectSecond(uint3 tid : SV_DispatchThreadID)
 {
     uint job = tid.x + tid.y*DispatchRow*64u;
-    uint total = rasterCounts[29u];
+    uint total = BatchCount(rasterCounts[29u]);
     if (job >= total) return;
-    uint record = continuations[job];
+    uint record = continuations[dispatchIndex*splitOptions.w+job];
     RayDesc ray = ContinuationRay(pathStates[record & 0x00ffffffu], (record & (1u<<30u))!=0u);
     float waterT;
     bool water = IntersectWater(ray,waterT);
@@ -3661,10 +3741,11 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
 {
     const uint k = DXR_CONTINUATION;
     uint job = tid.x + tid.y*DispatchRow*64u;
-    if (job >= rasterCounts[k == 1u ? 29u : 33u]) return;
 #ifdef DXR_SPLIT_SECOND
+    if (job >= BatchCount(rasterCounts[29u])) return;
     uint record = splitHits[job].record;
 #else
+    if (job >= rasterCounts[k == 1u ? 29u : 33u]) return;
     uint record = k == 1u ? continuations[job] : rasterEndpoints[job];
 #endif
     uint index = record & 0x00ffffffu;
@@ -3722,9 +3803,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
         if (WaveIsFirstLane())
         {
             InterlockedAdd(rasterCounts[FilmJobs],lanes,offset);
-            uint2 groups = DispatchSize(offset+lanes);
-            InterlockedMax(waterArgs[3],groups.x);
-            InterlockedMax(waterArgs[4],groups.y);
+            GrowDispatch(waterArgs,3u,6u,offset,offset+lanes,(splitOptions.x&4u)!=0u);
         }
         waterJobs[WaveReadLaneFirst(offset)+WavePrefixCountBits(true)] = p.y*renderSize.x+p.x;
     }
@@ -3741,6 +3820,9 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     float3 filtered;
     float3 filteredSpec;
     bool refresh = RefreshShadow(p.y*renderSize.x+p.x);
+    if (CameraOutput() == CameraValidity)
+        WriteCameraOutput(p,float3(HasBounce(signal.w) ? 1.0 : 0.0,
+            HasBounce(specSignal.w) ? 1.0 : 0.0,refresh ? 1.0 : 0.0));
     float2 endpointMotion = splitSpec ? CurrentMoments(p).xy : 0.0;
     if (giMode & RasterNrd)
     {
@@ -3856,9 +3938,9 @@ float3 SharpSegment(RayDesc ray, float reach, bool finiteEndpoint, float3 radian
 void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
 {
     uint job = tid.x + tid.y*DispatchRow*64u;
-    uint total = rasterCounts[FilmJobs];
+    uint total = BatchCount(rasterCounts[FilmJobs]);
     if (job >= total) return;
-    uint index = waterJobs[job];
+    uint index = waterJobs[dispatchIndex*splitOptions.w+job];
     HitInfo h = RasterMaterial(rasterSurfaces[index]);
     RayDesc camera = CameraSegment(uint2(index%renderSize.x,index/renderSize.x));
     float3 n = FilmReflectionNormal(index,h.worldNormal);
@@ -4025,11 +4107,12 @@ void ShadeRasterFilm(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, 
     uint job = (group.y*DispatchRow+group.x)*64u+lane;
     if (hybridInfo.x & HybridFilm)
     {
-        if (job >= rasterCounts[FilmJobs]) return;
 #ifdef DXR_SPLIT_FILM
+        if (job >= BatchCount(rasterCounts[FilmJobs])) return;
         if (splitHits[job].flags & PacketSkip) return;
         uint pixel = splitHits[job].record;
 #else
+        if (job >= rasterCounts[FilmJobs]) return;
         uint pixel = waterJobs[job];
 #endif
         p = uint2(pixel%renderSize.x,pixel/renderSize.x);
@@ -4043,6 +4126,7 @@ void ShadeRasterFilm(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, 
     float share = SharpFilmShare(hit);
     if (share <= 0.0) return;
     float3 film = SharpFilmReflection(index,CameraSegment(p),hit,share,job);
+    if (CameraOutput() == CameraFilm) WriteCameraOutput(p,film);
     float4 base = litComposite[p];
     litComposite[p] = float4(min(base.rgb+film,65504.0),base.a);
 }
@@ -4152,7 +4236,9 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         const float cameraProbeWeight = 0.26;
         float3 cached = probeHistory ? cameraProbeWeight*saturate(hit.albedo)*CachedBounce(pos,hit.worldNormal) : 0.0;
         float3 multi = max(min(cached,hemi+hit.albedo*0.25),floorScale*(probeHistory ? 0.55 : 1.0)*hemi);
-        colour += multi*(1.0-f0)*(1.0-hit.metallic);
+        float3 fill = multi*(1.0-f0)*(1.0-hit.metallic);
+        if (CameraOutput() == CameraFill) WriteCameraOutput(p,fill);
+        colour += fill;
     }
     {
         float t;
@@ -4205,6 +4291,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             if (fade > 0.0 && glassRay.Direction.z > 0.0) distant = SkyRadiance(glassRay.Direction);
             if (fade >= 1.0)
             {
+                if (CameraOutput() == CameraGlass) WriteCameraOutput(p,paneWeight*distant);
                 colour += paneWeight * distant;
             }
             else
@@ -4240,7 +4327,9 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                     if (paneWeight > 0.5 && reflected.depth > 0.0) imageGuide = reflected;
                 }
                 radiance = SharpSegment(glassRay,glassReach,found || behindWater,radiance,gEmit,gt,gtag);
-                colour += paneWeight * lerp(radiance,distant,fade);
+                float3 glassReflection = paneWeight * lerp(radiance,distant,fade);
+                if (CameraOutput() == CameraGlass) WriteCameraOutput(p,glassReflection);
+                colour += glassReflection;
             }
         }
         // Replace the primary guides only on reflection-dominated pixels.
@@ -4274,6 +4363,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             colour += emission.rgb*frontAir.a*PaneTransmission(ray,t,8u | StorefrontMask);
             air.rgb = lerp(frontAir.rgb,air.rgb,emission.a);
         }
+        if (CameraOutput() == CameraMedium) WriteCameraOutput(p,air.rgb);
         colour += air.rgb;
         if (any(liveWords))
             RenderBillboards(ray,reach,liveWords,p,colour);
@@ -5002,7 +5092,11 @@ void ResolveNrd(uint3 tid : SV_DispatchThreadID)
     sp = max(sp, 0.0);
     if (HybridMatte(RasterMaterial(s))) sp = 0.0;
     float3 indirect = (demod ? d * baseSafe : d) + sp;
-    float3 sunAdd = filterScratch[p].rgb * (sunS * sunS);
+    float3 solar = filterScratch[p].rgb;
+    float3 sunAdd = solar * (sunS * sunS);
+    // Mapped sunlight already includes visibility and has no deferred term.
+    if ((CameraOutput() == CameraSunDiffuse || CameraOutput() == CameraSunSpecular) && any(solar > 0.0))
+        WriteCameraOutput(p,rasterDiffuseAlbedo[p].rgb * (sunS * sunS));
     if (!all(isfinite(sunAdd))) sunAdd = 0.0;
     float3 direct = litComposite[p].rgb;
 #ifndef DXR_NRD_RAW

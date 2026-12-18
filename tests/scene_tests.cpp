@@ -861,6 +861,23 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
     CHECK(!RS::Archive::ParseMask(L"128",RS::RasterDisable::UserMask,parsed));
 }
 
+TEST(scene_hit_batches_cover_partial_rows_and_stay_under_the_scratch_budget)
+{
+    using Q = DxrReflections::HitQueueLayout;
+    CHECK(Q::BatchSize(0,0) == 0);
+    CHECK(Q::BatchSize(2048,2048) == Q::Limit);
+    CHECK(Q::BatchSize(1919,1079) == 1919u*1079);
+    CHECK(Q::BatchSize(16384,16384) == 0);
+    for (unsigned w : {2049u,3440u,3840u,4095u,7680u})
+    {
+        constexpr unsigned h = 2161;
+        const unsigned n = Q::BatchSize(w,h);
+        CHECK(n && n <= Q::Limit && n % (8u*w) == 0u);
+        CHECK((w*h+n-1)/n <= DxrReflections::MaxHitBatches);
+        CHECK(n*DxrReflections::HitPacketBytes <= (192u<<20));
+    }
+}
+
 TEST(scene_camera_phase_tracks_checkerboard_and_partial_cells)
 {
     using DxrReflections::CameraPhase;

@@ -229,6 +229,17 @@ namespace DxrNrd
             }
         }
 
+        template<class Size>
+        double TextureStorage(Size size) const
+        {
+            double total = size(inMv.resource)+size(inNormalRoughness.resource)+size(inViewZ.resource)+
+                size(inDiffRadHit.resource)+size(inSpecRadHit.resource)+size(inPenumbra.resource)+
+                size(outDiffRadHit.resource)+size(outSpecRadHit.resource)+size(outShadow.resource);
+            for (const auto& t : permanentPool) total += size(t.resource);
+            for (const auto& t : transientPool) total += size(t.resource);
+            return total;
+        }
+
         // Transition an external NRD texture to the desired state (used by PrepareNrd / ResolveNrd).
         void TransitionExternal(ID3D12GraphicsCommandList* cmd, TrackedTexture& tex, D3D12_RESOURCE_STATES target)
         {

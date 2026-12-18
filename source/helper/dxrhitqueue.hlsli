@@ -1,6 +1,6 @@
 // The direct queue retires each producer/consumer pair before reusing
 // this buffer. A packet holds either a SIGMA job or an exact surface hit.
-// The first diffuse queue uses shift for RGB throughput (no pane bending).
+// First rays without pane bending use shift for RGB throughput.
 // No FP16 round-trip for barycentrics, pane shifts or local coordinates.
 struct HitPacket
 {
@@ -15,6 +15,20 @@ static const uint SolarJobs = 42u;
 static const uint PacketFound = 1u<<24u, PacketWater = 1u<<25u;
 static const uint PacketFront = 1u<<26u, PacketMoving = 1u<<27u;
 static const uint PacketSkip = 1u<<28u;
+static const uint PacketBent = 1u<<29u;
+static const uint PacketLongRange = 1u<<30u;
+
+HitPacket PackSolar(uint index, uint flags, uint blocker, float3 origin, float3 direction, float minT)
+{
+    HitPacket packet = (HitPacket)0;
+    packet.record = index;
+    packet.flags = flags;
+    packet.primitiveId = blocker;
+    packet.local = origin;
+    packet.shift = direction;
+    packet.distanceHit = minT;
+    return packet;
+}
 
 HitPacket PackSurface(uint record, SurfaceHit surface, bool found, bool water, float limit)
 {
@@ -49,8 +63,19 @@ SurfaceHit UnpackSurface(HitPacket packed)
 // Only the boundary wave in the consumer needs both lighting paths.
 static const uint SecondBins = 43u, FilmBins = 45u;
 static const uint FirstDiffuseBins = 47u, FirstGlossyBins = 49u;
+// Nine retired draw words per batch. The direct and indirect passes
+// use disjoint cursors while sharing the same bounded packet storage.
+static const uint HitCounters = 9u;
+
+uint BatchCount(uint total)
+{
+    uint first = dispatchIndex*splitOptions.w;
+    return min(total-min(first,total),splitOptions.w);
+}
+
 void PublishHit(uint bins, uint total, HitPacket packed)
 {
+    bins += dispatchIndex*HitCounters;
     uint kind = 0u;
     if (packed.flags & PacketFound)
     {

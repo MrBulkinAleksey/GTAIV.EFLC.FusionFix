@@ -8,6 +8,7 @@ static constexpr UINT InvocationReadback = SplitReadback + SplitTicks*sizeof(uin
 static constexpr UINT RasterCountsOffset = InvocationReadback + SplitTicks*sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
 static_assert(SplitTicks==RasterTimings::InvocationCount);
 static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
+static_assert(42u + 9u*MaxHitBatches <= FeedbackOffset/4); // Retired draw words in dxrhitqueue.hlsli.
 static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
 static constexpr UINT FeedbackReadback = RasterCountsOffset + 32u;
@@ -27,6 +28,12 @@ static constexpr UINT SamplingStart = GroupStart + ProfileGroupWords;
 static constexpr UINT FrameCounterBytes = (SamplingStart + UINT(RasterTimings::SamplingCount))*sizeof(UINT);
 static constexpr UINT FrameCounterReadback = FeedbackReadback + FeedbackSize;
 static constexpr UINT RasterReadbackStride = (FrameCounterReadback + FrameCounterBytes + 7u)&~7u;
+struct CameraRoute
+{
+    UINT width, height, mode, splitMask, filmList, filmSlots, features, sampling;
+    bool operator==(const CameraRoute&) const = default;
+};
+
 struct RasterState
 {
     std::vector<DxrScene::Scene::RasterPacket> uploadedPackets[FrameSlots];
@@ -46,9 +53,11 @@ struct RasterState
     ComPtr<ID3D12Resource> deviceDepth, motion, levels, guide, oldGuide;
     ComPtr<ID3D12Resource> diffuseAlbedo, specularAlbedo, normalRoughness;
     bool exportGuides = false;
+    ComPtr<ID3D12Resource> diagnostic;
     ComPtr<ID3D12Resource> worldCache, endpoints, dispatchArgs[3];
     ComPtr<ID3D12PipelineState> shadeWater;
     ComPtr<ID3D12Resource> waterJobs, waterArgs;
+    bool filmScratchFailed = false;
     struct ShadowMaps
     {
         ComPtr<ID3D12Resource> atlas, depth;
@@ -66,7 +75,7 @@ struct RasterState
         ComPtr<ID3D12Resource> hits,solarArgs;
         ComPtr<ID3D12PipelineState> shade,shadePt,solar,intersectSecond,shadeSecond,intersectFilm,shadeFilm;
         ComPtr<ID3D12PipelineState> intersectDiffuse,shadeDiffuse,intersectGlossy,shadeGlossy;
-        UINT mask=0;
+        UINT mask=0, failedPasses=0;
         bool failed=false;
     } split;
     struct DiffuseVariant
@@ -92,6 +101,8 @@ struct RasterState
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, visibilityFailed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
+    UINT lastQuality = 0, lastPerf = 0;
+    CameraRoute reportedRoute{};
     UINT count = 0, billboardCount = 0, lastMode = 0, lastGiMode = 0, lastSampling = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
     UINT reports = 0, lastDisabled = 0, reportMode = 0;
     bool reportReduced = false;
@@ -111,6 +122,7 @@ struct RasterState
         double probeTicksPerMs;
         UINT splitMask, dormant, changedKeys, rebuilt, deferred, lateSun, rotatedSun, filmSlots;
         bool measureThreads;
+        UINT batches;
     } samples[FrameSlots]{};
     struct SourceFrame
     {
@@ -294,6 +306,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
         (r.window.hybrid>>HybridSamplingShift) != (sample.hybrid>>HybridSamplingShift) || r.window.cameraRays != sample.cameraRays ||
         r.window.profile != sample.profile || r.window.options != sample.options ||
+        r.window.splitMask != sample.splitMask || r.window.filmSlots != sample.filmSlots ||
+        ((r.window.hybrid ^ sample.hybrid) & HybridInfo::Film) ||
         r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
         (r.window.budget > 0) != (sample.budget > 0))
     {
@@ -326,6 +340,10 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.samplingEvents = {};
     lastTimings.detailMs = {};
     lastTimings.splitMask=sample.splitMask;
+    lastTimings.batches=sample.batches;
+    lastTimings.filmQueue=(sample.hybrid & HybridInfo::Film)!=0u;
+    lastTimings.capacityWidth=texWidth;
+    lastTimings.capacityHeight=texHeight;
     lastTimings.dormant=sample.dormant;
     lastTimings.changedKeys=sample.changedKeys;
     lastTimings.rebuilt=sample.rebuilt;
@@ -354,7 +372,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         constexpr UINT begin[]={8,12,17,10,11};
         static_assert(std::size(begin)==SplitTicks);
         static_assert(RasterTimings::DetailCount==2*SunCache::Count+4+SplitTicks);
-        for (UINT j=0;j<SplitTicks;++j) if (sample.splitMask&(1u<<j))
+        for (UINT j=0;j<SplitTicks;++j) if (sample.batches == 1 && (sample.splitMask&(1u<<j)))
         {
             uint64_t stamp=0;
             std::memcpy(&stamp,counters+SplitReadback/4+2*j,sizeof(stamp));
@@ -537,11 +555,13 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 line+=" "+std::string(RasterTimings::InvocationNames[j])+"="+std::to_string(lastTimings.invocations[j]);
             for (UINT j=0;j<SunCache::Count;++j)
                 line+=" sun_c"+std::to_string(j)+"_pixels="+std::to_string(sample.sunPixels[j]);
-            for (size_t j=0;j<RasterTimings::DetailCount;++j)
+            for (size_t j=0;j<RasterTimings::DetailCount-(sample.batches>1 ? SplitTicks : 0u);++j)
                 line+=" "+std::string(RasterTimings::DetailNames[j])+"="+std::to_string(lastTimings.detailMs[j]);
             line += " sampling="+std::to_string(sample.hybrid>>HybridSamplingShift);
             for (size_t i=0;i<RasterTimings::SamplingCount;++i)
                 line+=" "+std::string(RasterTimings::SamplingNames[i])+"="+std::to_string(lastTimings.samplingEvents[i]);
+            line += " hit_batches="+std::to_string(sample.batches)+" capacity_width="+std::to_string(texWidth)+
+                " capacity_height="+std::to_string(texHeight);
             line += " film_queue="+std::to_string((sample.hybrid & HybridInfo::Film) != 0u);
             line += " diffuse_pressure="+std::to_string(float((sample.hybrid>>HybridPressureShift)&HybridPressureMask)*0.125f);
             if (measuredAsync)
@@ -718,6 +738,34 @@ bool PrepareRasterDiffuse(bool wave, LogFunction log)
     return ready;
 }
 
+// Only query allocations on a route change. These subtotals describe
+// committed resources for the named groups, excluding driver residency,
+// the TLAS, scene assets and retired frame slots.
+void ReportCameraStorage(const CameraRoute& route, UINT batches, UINT desiredFilm, LogFunction log)
+{
+    auto& r = raster;
+    auto mib = [&](const ComPtr<ID3D12Resource>& resource) -> double
+    {
+        if (!resource) return 0.;
+        auto desc = resource->GetDesc();
+        return double(device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes)/1048576.;
+    };
+    const double guides = mib(r.gbuffer)+mib(r.motion)+mib(r.deviceDepth)+mib(r.visibility)+mib(r.depth)+
+        mib(r.diffuseAlbedo)+mib(r.specularAlbedo)+mib(r.normalRoughness)+mib(r.diagnostic);
+    const double gi = mib(r.guide)+mib(r.oldGuide)+mib(giReservoirs)+mib(oldGiReservoirs);
+    const double horizon = mib(r.farTarget)+mib(r.farDepth);
+    const double signals = mib(r.history[0])+mib(r.history[1])+mib(r.specHistory[0])+mib(r.specHistory[1])+
+        mib(r.moments[0])+mib(r.moments[1])+mib(r.filterScratch)+mib(r.directHistory[0])+mib(r.directHistory[1]);
+    const double jobs = mib(r.pathStates)+mib(r.continuations)+mib(r.endpoints)+mib(r.waterJobs)+mib(r.waterArgs)+
+        mib(r.split.solarArgs)+mib(r.dispatchArgs[0])+mib(r.dispatchArgs[1])+mib(r.dispatchArgs[2]);
+    log("DX12 camera mode %u active %ux%u capacity %ux%u sampling %u route %u split %u failed_passes %u "
+        "batches %u film_queue %u film_slots %u/%u MiB guides %.2f signals %.2f jobs %.2f hits %.2f layers %.2f "
+        "world %.2f GI %.2f horizon %.2f NRD %.2f",
+        route.mode,route.width,route.height,texWidth,texHeight,route.sampling,route.features,route.splitMask,r.split.failedPasses,
+        batches,route.filmList,route.filmSlots,desiredFilm,guides,signals,jobs,mib(r.split.hits),mib(layerHistory),
+        mib(r.worldCache),gi,horizon,nrd.TextureStorage(mib));
+}
+
 // One shared allocation bounds the additional scratch at 192 MiB. Keep
 // the original single-dispatch shaders for reference, comparison and OOM.
 bool PrepareSplit(const DxrScene::Scene& scene,UINT mode,bool cameraRays,bool compact,LogFunction log)
@@ -727,11 +775,12 @@ bool PrepareSplit(const DxrScene::Scene& scene,UINT mode,bool cameraRays,bool co
     split.mask=0;
     namespace S=Protocol::CameraSampling;
     const UINT sampling=scene.Frame()->Sampling;
-    if (!cameraRays || !indirect || split.failed || (sampling&S::Reference)) return true;
+    if (!cameraRays || !indirect || split.failed || (sampling&S::Reference) ||
+        !HitQueueLayout::BatchSize(activeWidth,activeHeight)) return true;
     const bool sun=!(sampling&S::InlineSun);
     const bool second=mode==22u && compact && !(sampling&S::InlineSecond) &&
         !(scene.RasterDisabled() & Protocol::RasterDisable::BounceQueue);
-    const bool film=r.waterArgs && r.waterJobs && r.pathStates && !(sampling&S::InlineFilm) &&
+    const bool film=r.waterArgs && r.waterJobs && r.pathStates && !r.filmScratchFailed && !(sampling&S::InlineFilm) &&
         !(scene.RasterDisabled() & Protocol::RasterDisable::HybridFilm);
     const bool first=compact && (scene.RasterDisabled() & Protocol::RasterExperiment::FastDiffuse) &&
         !(sampling&S::InlineFirst);
@@ -741,27 +790,53 @@ bool PrepareSplit(const DxrScene::Scene& scene,UINT mode,bool cameraRays,bool co
         static_assert(Protocol::MaxInstances<=0x1000000u);
         if (!split.hits)
         {
-            const uint64_t bytes=uint64_t(texWidth)*texHeight*48u;
-            if (bytes>192ull*1024*1024) throw std::runtime_error("hit buffer exceeds 192 MiB");
+            // Active dimensions can have a different alignment from the
+            // output capacity. Leave room for any legal batch at this size.
+            const uint64_t bytes = (std::min<uint64_t>)(uint64_t(texWidth)*texHeight,HitQueueLayout::Limit)*HitPacketBytes;
             split.hits=MakeBuffer(UINT(bytes));
             log("DX12 shared hit queue %.1f MiB",double(bytes)/1048576.);
         }
-        if (sun)
+        auto preparePass = [&](UINT bits, auto prepare)
         {
-            if (!split.solarArgs) split.solarArgs=MakeBuffer(sizeof(D3D12_DISPATCH_ARGUMENTS));
+            if (split.failedPasses & bits) return true;
+            try
+            {
+                if (!prepare()) return false;
+                split.mask |= bits;
+            }
+            catch (const std::exception& e)
+            {
+                split.failedPasses |= bits;
+                log("DX12 split pass mask %u unavailable, using inline: %s",bits,e.what());
+            }
+            return true;
+        };
+        if (sun && !preparePass(1u,[&] {
+            if (!split.solarArgs) split.solarArgs=MakeBuffer(MaxHitBatches*sizeof(D3D12_DISPATCH_ARGUMENTS));
             const bool ready=mode==22u ? Pipeline(split.shadePt,log,"ShadePtSun",DxrShadePtSunShader) :
                 Pipeline(split.shade,log,"ShadeQueuedSun",DxrShadeQueuedSunShader);
-            if (!ready || !Pipeline(split.solar,log,"TraceSolarQueue",DxrTraceSolarQueueShader)) return false;
-        }
-        if (second && (!Pipeline(split.intersectSecond,log,"IntersectSecond",DxrIntersectSecondShader) ||
-            !Pipeline(split.shadeSecond,log,"ShadeSecond",DxrShadeSecondShader))) return false;
-        if (film && (!Pipeline(split.intersectFilm,log,"IntersectRasterFilm",DxrIntersectRasterFilmShader) ||
-            !Pipeline(split.shadeFilm,log,"ResolveRasterFilm",DxrResolveRasterFilmShader))) return false;
-        if (first && (!Pipeline(split.intersectDiffuse,log,"IntersectFirstDiffuse",DxrIntersectFirstDiffuseShader) ||
-            !Pipeline(split.shadeDiffuse,log,"ShadeFirstDiffuse",DxrShadeFirstDiffuseShader) ||
-            !Pipeline(split.intersectGlossy,log,"IntersectFirstGlossy",DxrIntersectFirstGlossyShader) ||
-            !Pipeline(split.shadeGlossy,log,"ShadeFirstGlossy",DxrShadeFirstGlossyShader))) return false;
-        split.mask=(sun?1u:0u)|(second?2u:0u)|(film?4u:0u)|(first?24u:0u);
+            return ready && Pipeline(split.solar,log,"TraceSolarQueue",DxrTraceSolarQueueShader);
+        })) return false;
+        if (second && !preparePass(2u,[&] {
+            return Pipeline(split.intersectSecond,log,"IntersectSecond",DxrIntersectSecondShader) &&
+                Pipeline(split.shadeSecond,log,"ShadeSecond",DxrShadeSecondShader);
+        })) return false;
+        if (film && !preparePass(4u,[&] {
+            return Pipeline(split.intersectFilm,log,"IntersectRasterFilm",DxrIntersectRasterFilmShader) &&
+                Pipeline(split.shadeFilm,log,"ResolveRasterFilm",DxrResolveRasterFilmShader);
+        })) return false;
+        if (first && !preparePass(24u,[&] {
+            if (!r.pathStates)
+            {
+                const uint64_t bytes = uint64_t(texWidth)*texHeight*PathStateBytes;
+                if (bytes > 384ull*1024*1024) throw std::runtime_error("oversized glossy state");
+                r.pathStates = MakeBuffer(UINT(bytes));
+            }
+            return Pipeline(split.intersectDiffuse,log,"IntersectFirstDiffuse",DxrIntersectFirstDiffuseShader) &&
+                Pipeline(split.shadeDiffuse,log,"ShadeFirstDiffuse",DxrShadeFirstDiffuseShader) &&
+                Pipeline(split.intersectGlossy,log,"IntersectFirstGlossy",DxrIntersectFirstGlossyShader) &&
+                Pipeline(split.shadeGlossy,log,"ShadeFirstGlossy",DxrShadeFirstGlossyShader);
+        })) return false;
     }
     catch (const std::exception& e)
     {
@@ -780,19 +855,30 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader)) return false;
         if (mode >= 21u && (!Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
-        if (mode >= 21u && hasWater)
-        {
-            if (!Pipeline(r.shadeWater,log,"ShadeRasterWater",DxrShadeRasterWaterShader)) return false;
-            // Each pixel contributes at most one water job. Only independent
-            // cameras can hit water on secondary paths. A terminal hit reuses
-            // its wavefront slot, so never replace a buffer still in flight.
-            const uint64_t pixels = uint64_t(texWidth)*texHeight;
-            if (pixels > UINT_MAX/RasterSurfaceStride) throw std::runtime_error("oversized water queue");
-            if (!r.waterJobs) r.waterJobs = MakeBuffer(UINT(pixels*4));
-            if (!r.waterArgs) r.waterArgs = MakeBuffer(2*sizeof(D3D12_DISPATCH_ARGUMENTS));
-            if (cameraRays && !r.pathStates) r.pathStates = MakeBuffer(UINT(pixels*24));
-        }
         const auto options = scene.RasterDisabled();
+        const bool filmList = cameraRays && indirect && !(options & Protocol::RasterDisable::HybridFilm) &&
+            !(scene.Frame()->Sampling & Protocol::CameraSampling::Reference) && !r.filmScratchFailed;
+        if (mode >= 21u && (hasWater || filmList))
+        {
+            if (hasWater && !Pipeline(r.shadeWater,log,"ShadeRasterWater",DxrShadeRasterWaterShader)) return false;
+            // Water and film have disjoint lifetimes. A dry recording must
+            // get the same film queue as one loaded after a water scene.
+            try
+            {
+                const uint64_t count = uint64_t(texWidth)*texHeight;
+                if (count > UINT_MAX/RasterSurfaceStride) throw std::runtime_error("oversized surface queue");
+                if (!r.waterJobs) r.waterJobs = MakeBuffer(UINT(count*4));
+                if (!r.waterArgs) r.waterArgs = MakeBuffer(HitQueueLayout::ArgsBytes);
+                if (cameraRays && !r.pathStates && (hasWater || !(scene.Frame()->Sampling & Protocol::CameraSampling::InlineFilm)))
+                    r.pathStates = MakeBuffer(UINT(count*PathStateBytes));
+            }
+            catch (const std::exception& e)
+            {
+                if (hasWater) throw;
+                r.filmScratchFailed = true;
+                log("DX12 film list unavailable, using full screen: %s",e.what());
+            }
+        }
         const bool compact = mode >= 21u && indirect && (options & Protocol::RasterExperiment::CompactedBounce) &&
             !(options & Protocol::RasterExperiment::ForceQueue);
         if (!PrepareSplit(scene,mode,cameraRays,compact,log)) return false;
@@ -914,6 +1000,13 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             }
             catch (const std::exception& ex)
             {
+                // No descriptors have been published on this first attempt.
+                // Discard the whole resource group, including a partial RTV.
+                r.farTarget.Reset();
+                r.farDepth.Reset();
+                r.farRtv.Reset();
+                r.farDsv.Reset();
+                r.farGraphics.Reset();
                 r.farFailed = true;
                 log("DX12 far horizon raster unavailable: %s", ex.what());
             }
@@ -943,6 +1036,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 (r.specHistory[0] ? 16u : 0u) + (r.filterScratch ? 8u : 0u);
             log("DX12 G-buffer and guides %ux%u, %.1f MiB",texWidth,texHeight,double(texWidth)*texHeight*stride/1048576.0);
         }
+        if (cameraRays && cameraDiagnostic && !r.diagnostic)
+            r.diagnostic = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
         if (r.exportGuides && !r.diffuseAlbedo)
         {
             r.diffuseAlbedo = CreateUavTexture(texWidth,texHeight,DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -981,7 +1076,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                         if (bytes > 160ull*1024*1024) throw std::runtime_error("endpoint buffer above 160 MiB");
                         r.endpoints = MakeBuffer(UINT(bytes));
                     }
-                    for (auto& args : r.dispatchArgs) if (!args) args = MakeBuffer(24);
+                    for (auto& args : r.dispatchArgs) if (!args) args = MakeBuffer(HitQueueLayout::ArgsBytes);
                     diffuse.compactReady = true;
                     log("DX12 compacted diffuse/glossy bounce ready");
                 }
@@ -1017,11 +1112,11 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                     Pipeline(r.waveThird,log,"WaveThird",DxrWaveThirdShader))
                 {
                     const uint64_t pixels = uint64_t(texWidth)*texHeight;
-                    if (pixels > (1ull<<24) || pixels*28 > 384ull*1024*1024) throw std::runtime_error("path buffers above 384 MiB");
-                    if (!r.pathStates) r.pathStates = MakeBuffer(UINT(pixels*24));
+                    if (pixels > (1ull<<24) || pixels*(PathStateBytes+sizeof(UINT)) > 384ull*1024*1024) throw std::runtime_error("path buffers above 384 MiB");
+                    if (!r.pathStates) r.pathStates = MakeBuffer(UINT(pixels*PathStateBytes));
                     if (!r.continuations) r.continuations = MakeBuffer(UINT(pixels*4));
                     diffuse.waveReady = true;
-                    log("DX12 wavefront PT ready, %.1f MiB",double(pixels)*28/1048576);
+                    log("DX12 wavefront PT ready, %.1f MiB",double(pixels)*(PathStateBytes+sizeof(UINT))/1048576);
                 }
             }
             catch (const std::exception& ex)
