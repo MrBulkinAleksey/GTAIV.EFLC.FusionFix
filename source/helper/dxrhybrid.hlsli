@@ -57,7 +57,7 @@ float ReadShadowTile(uint3 rect,uint2 wrap,float4 clip,float texel,float limit,
     if (count==0.0 || count==taps) return core;
     if (refine)
     {
-        if (giMode & 8388608u) SamplingEvent(15u);
+        if (giMode & RasterNrd) SamplingEvent(15u);
         return -1.0;
     }
     float blocker = sum/count;
@@ -116,7 +116,7 @@ float SunLayerPair(uint level,float3 pos,float3 face,float limit,bool refine)
 
 float HybridSun(float3 pos, float3 face, float limit, bool refine=false)
 {
-    if (!(hybridInfo.x & 1u) || sunIntensity<=0.0) return -1.0;
+    if (!(hybridInfo.x & HybridMaps) || sunIntensity<=0.0) return -1.0;
     float range = length(pos-EyePosition());
     if (range>=600.0) return -1.0;
     uint level = range<12.0 ? 0u : (range<40.0 ? 1u : (range<100.0 ? 2u : (range<250.0 ? 3u : 4u)));
@@ -133,7 +133,7 @@ float HybridSun(float3 pos, float3 face, float limit, bool refine=false)
 
 uint LampBinding(uint id)
 {
-    if (!(hybridInfo.x & 1u) || id >= lightCount) return 0u;
+    if (!(hybridInfo.x & HybridMaps) || id >= lightCount) return 0u;
     // The adapter retains the original pad field for windows, moving beams
     // and cinematic lights. Only stationary lamps have a helper binding.
     if (lights[id].flags & (LightFlagWindow | LightFlagVehicle | 64u)) return 0u;

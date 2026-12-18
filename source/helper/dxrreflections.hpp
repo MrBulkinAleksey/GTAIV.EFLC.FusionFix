@@ -274,17 +274,6 @@ namespace DxrReflections
         }
     };
 
-    constexpr uint32_t RasterWavefront = 1u << 24;
-    constexpr uint32_t RasterDirectHistory = 1u << 25;
-    constexpr uint32_t RasterParticleBins = 1u << 26;
-    constexpr uint32_t RasterResetSky = 1u << 27;
-    constexpr uint32_t RasterBackground = 1u << 28;
-    constexpr uint32_t RasterDecalLayer = 1u << 29;
-    constexpr uint32_t RasterCoverageLayer = 1u << 30;
-    constexpr uint32_t RasterLayerMotion = 1u << 11;
-    constexpr uint32_t RasterEffectLayer = 1u << 12;
-    constexpr uint32_t RasterDecalGloss = 1u << 31;
-
     // Completed direct queue intervals, available after the slot fence.
     struct RasterTimings
     {
@@ -962,7 +951,7 @@ namespace DxrReflections
                             log("DX12 raster GI guide fallback: %s",ex.what());
                         }
                     }
-                    if (!rasterGi && giReservoirs) cb.giMode = lastGi ? 2u : 1u;
+                    if (!rasterGi && giReservoirs) cb.giMode = lastGi ? RasterGiReuse : RasterGiSeed;
                 }
                 bool deferred = false;
                 if (cb.giMode && !deferredFailed && !(disabled & Protocol::PerfDisable::Deferred))
@@ -1366,72 +1355,74 @@ namespace DxrReflections
                 {
                     const auto options = scene.RasterDisabled();
                     const bool consecutive = rasterConsecutive;
-                    cb.giMode = consecutive ? 4u : 0u;
+                    cb.giMode = consecutive ? RasterHistoryValid : 0u;
                     if (rasterGi && !giFailed && giReservoirs && raster.guide)
-                        cb.giMode |= consecutive ? 2u : 1u;
-                    if (frame->Fx.Debug >= 21u && raster.filter && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= 8u;
-                    if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= 16u;
-                    if (!(options & Protocol::RasterDisable::StaticHistory)) cb.giMode |= 128u;
+                        cb.giMode |= consecutive ? RasterGiReuse : RasterGiSeed;
+                    if (frame->Fx.Debug >= 21u && raster.filter && !(options & Protocol::RasterDisable::Spatial)) cb.giMode |= RasterSpatial;
+                    if (!(options & Protocol::RasterDisable::Adaptive)) cb.giMode |= RasterAdaptive;
+                    if (!(options & Protocol::RasterDisable::StaticHistory)) cb.giMode |= RasterStaticHistory;
                     // PrepareBounce can produce mixed lengths only in adaptive PT
                     // below the saturation point of its pressure smoothstep.
-                    const bool mixedLengths = !cameraRays && frame->Fx.Debug == 22u && (cb.giMode & 16u) && cb.budgetPressure < 0.95f;
-                    if (!(options & Protocol::RasterDisable::BounceQueue) &&
-                        (mixedLengths || (options & Protocol::RasterExperiment::ForceQueue))) cb.giMode |= 256u;
-                    if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= 512u;
-                    if (worldCache) cb.giMode |= 1024u;
-                    if (raster.fastDiffuse) cb.giMode |= 8192u;
+                    const bool mixedLengths = !cameraRays && frame->Fx.Debug == 22u && (cb.giMode & RasterAdaptive) && cb.budgetPressure < 0.95f;
+                    if (cameraRays && !(options & Protocol::RasterDisable::BounceCache)) cb.giMode |= RasterBounceCache;
+                    if (worldCache) cb.giMode |= RasterWorldCache;
+                    if (raster.fastDiffuse) cb.giMode |= RasterFastDiffuse;
                     if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::DemodFilter))
                     {
-                        cb.giMode |= 16384u;
-                        if ((cb.giMode & 8u) && raster.filterWide)
+                        cb.giMode |= RasterDemod;
+                        if ((cb.giMode & RasterSpatial) && raster.filterWide)
                         {
-                            cb.giMode |= 131072u;
+                            cb.giMode |= RasterWideFilter;
                             if (raster.filterFinal && raster.filterScratch && raster.moments[0])
-                                cb.giMode |= 4194304u;
+                                cb.giMode |= RasterFinalFilter;
                         }
                     }
-                    if (rasterPrimary && raster.count > 0) cb.giMode |= 65536u;
+                    if (rasterPrimary && raster.count > 0) cb.giMode |= RasterPrimary;
                     if (raster.exportGuides && raster.diffuseAlbedo && raster.specularAlbedo && raster.normalRoughness)
-                        cb.giMode |= 262144u;
+                        cb.giMode |= RasterExportGuides;
                     if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::PostFx) &&
                         raster.postFxExtract && raster.postFxCombine)
-                        cb.giMode |= 524288u;
+                        cb.giMode |= RasterPostFx;
                     if (hudOverlay)
-                        cb.giMode |= 1048576u;
+                        cb.giMode |= RasterHud;
                     if (frame->Fx.Debug >= 21u && !(options & Protocol::RasterExperiment::NoClouds) &&
                         raster.cloudVolume && raster.skyCloudLut && raster.renderClouds &&
                         raster.cloudBaseVol && raster.cloudDetailVol && raster.skyCloudLutTex &&
                         raster.skyTransmittanceLut && raster.cloudsHistory[0])
-                        cb.giMode |= 2097152u;
-                    const bool multiple = frame->Fx.Debug == 22u && (cameraRays || mixedLengths || !(cb.giMode & 16u));
+                        cb.giMode |= RasterClouds;
+                    const bool multiple = frame->Fx.Debug == 22u && (cameraRays || mixedLengths || !(cb.giMode & RasterAdaptive));
                     if (multiple ? raster.useWave : raster.useCompact)
                     {
-                        cb.giMode = (cb.giMode & ~256u) | 32768u;
+                        cb.giMode |= RasterCompact;
                         if (multiple) cb.giMode |= RasterWavefront;
                     }
+                    else if (!(options & Protocol::RasterDisable::BounceQueue) &&
+                        (mixedLengths || (options & Protocol::RasterExperiment::ForceQueue)))
+                        cb.giMode |= RasterTileQueue;
                     if (directHistory) cb.giMode |= RasterDirectHistory;
                     if (cameraRays && raster.billboardMasks && extras.billboardCount) cb.giMode |= RasterParticleBins;
-                    if (raster.nrdReady && (cb.giMode & 8u) && (cb.giMode & 32768u))
-                        cb.giMode |= 8388608u;
+                    if (raster.nrdReady && (cb.giMode & RasterSpatial) && (cb.giMode & RasterCompact))
+                        cb.giMode |= RasterNrd;
                     // Optional pipelines may become ready between frames.
                     // Their histories must start with the correct channel layout.
-                    if ((cb.giMode ^ raster.lastGiMode) & (32768u | 2097152u | 8388608u | RasterDirectHistory | 4194304u))
+                    constexpr UINT historyLayout = RasterCompact | RasterClouds | RasterNrd | RasterDirectHistory | RasterFinalFilter;
+                    if ((cb.giMode ^ raster.lastGiMode) & historyLayout)
                     {
-                        cb.giMode &= ~4u;
-                        if (cb.giMode & 2u) cb.giMode ^= 3u;
+                        cb.giMode &= ~RasterHistoryValid;
+                        if (cb.giMode & RasterGiReuse) cb.giMode = (cb.giMode & ~RasterGiMask) | RasterGiSeed;
                     }
-                    if (cb.giMode & 2097152u)
+                    if (cb.giMode & RasterClouds)
                     {
-                        bool resetSky = !(cb.giMode & 4u) || cloudEpoch != raster.cloudEpoch;
+                        bool resetSky = !(cb.giMode & RasterHistoryValid) || cloudEpoch != raster.cloudEpoch;
                         for (UINT axis=0;axis<3;++axis)
                             resetSky |= std::abs(cb.eyePosition[axis]-raster.cloudEye[axis]) > 8.f;
                         if (resetSky) cb.giMode |= RasterResetSky;
                     }
                     if (cameraRays)
                     {
-                        cb.probeHistory = (cb.giMode & 4u) && probeReady && (cb.flags & F::Probes);
+                        cb.probeHistory = (cb.giMode & RasterHistoryValid) && probeReady && (cb.flags & F::Probes);
                         cb.cacheEpoch = cloudEpoch;
-                        raster.resets += !(cb.giMode & 4u);
+                        raster.resets += !(cb.giMode & RasterHistoryValid);
                     }
                     if (cameraRays && color && depth && !(options & Protocol::RasterExperiment::NoClouds))
                         cb.giMode |= RasterBackground;
@@ -1446,23 +1437,23 @@ namespace DxrReflections
                         cb.giMode |= RasterCoverageLayer;
                         if (motion) cb.giMode |= RasterLayerMotion;
                     }
-                    if (independent) cb.giMode |= 64u;
-                    else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
+                    if (independent) cb.giMode |= RasterIndependent;
+                    else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= RasterRepair;
                 }
                 auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,useLampMaps,log);
-                hybridInfo.features |= cameraSampling << 11;
+                hybridInfo.features |= cameraSampling << HybridSamplingShift;
                 if (hybrid && (hybridInfo.features & HybridInfo::GI) && !(scene.RasterDisabled() & Protocol::RasterDisable::DiffuseRate))
-                    hybridInfo.features |= 512u;
+                    hybridInfo.features |= HybridDiffuseRate;
                 if (hybrid && (hybridInfo.features & HybridInfo::Film) && !(scene.RasterDisabled() & Protocol::RasterDisable::FilmRate))
-                    hybridInfo.features |= 1024u;
+                    hybridInfo.features |= HybridFilmRate;
                 // Keep Hybrid feedback out of the global pressure that affects
                 // reflection detail, glass layers, headlights and volumetrics.
-                if (hybrid && requested > 0.f && (cb.giMode & 16u) && (hybridInfo.features & HybridInfo::GI) &&
+                if (hybrid && requested > 0.f && (cb.giMode & RasterAdaptive) && (hybridInfo.features & HybridInfo::GI) &&
                     raster.windowMode == 21u && raster.window.cameraRays && raster.window.budget > 0.f &&
                     raster.window.width == width && raster.window.height == height &&
                     (raster.window.hybrid>>11u) == cameraSampling && raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
                     raster.window.epoch == frame->SceneEpoch)
-                    hybridInfo.features |= UINT(raster.pressure*8.f) << 4;
+                    hybridInfo.features |= UINT(raster.pressure*8.f) << HybridPressureShift;
                 // Collect a complete census once per window in normal play.
                 // Profiling mode counts every frame, including independent PT.
                 if (census)
@@ -1487,7 +1478,7 @@ namespace DxrReflections
                 }
                 if (volumes)
                 {
-                    hybridInfo.features |= 256u;
+                    hybridInfo.features |= HybridVolumes;
                     auto* bytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
                     std::memcpy(bytes+HeightOffset,&heights,sizeof(heights));
                     static_assert(sizeof(nee.bands)==4096);
@@ -1500,7 +1491,7 @@ namespace DxrReflections
                 auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
                 const UINT splitMask = cameraRays && sceneView ? raster.split.mask &
                     (1u |
-                    ((cb.giMode & 32768u) ? 24u : 0u) |
+                    ((cb.giMode & RasterCompact) ? 24u : 0u) |
                     ((cb.giMode & RasterWavefront) ? 2u : 0u) |
                     ((hybridInfo.features & HybridInfo::Film) ? 4u : 0u)) : 0u;
                 std::memcpy(frameBytes,&cb,sizeof(cb));
@@ -1656,7 +1647,7 @@ namespace DxrReflections
                             if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * (2 * 11 + 4) * sizeof(uint32_t));
                             // State 1 clears the two hint words. State 2 keeps only
                             // triangle candidates, never a previous visibility result.
-                            const bool history = rasterLights ? (cb.giMode & 4u) != 0 : (cb.flags & F::HistoryValid) != 0;
+                            const bool history = rasterLights ? (cb.giMode & RasterHistoryValid) != 0 : (cb.flags & F::HistoryValid) != 0;
                             const bool retain = gridReady && !resetCache && history &&
                                 !(disabled & Protocol::PerfDisable::Blockers) &&
                                 gridAnchor[0] == cb.gridOrigin[0] && gridAnchor[1] == cb.gridOrigin[1] &&
@@ -1740,7 +1731,7 @@ namespace DxrReflections
                     }
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TickerOffset, cells, sizeof(cells));
                 }
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput, rasterGi && (cb.giMode & 3u));
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput, rasterGi && (cb.giMode & RasterGiMask));
 
                 if (glass && !traceGlass) ClearOutput(cmd, glass, 7);
                 if (output != nativeOutput && sceneView && (frame->Flags & F::Reflections))
@@ -1882,11 +1873,11 @@ namespace DxrReflections
                         // Only runs asynchronously once cloudVolumeBuilt is true and skyCloudLutTex
                         // is already in UNORDERED_ACCESS from the end of the previous frame.
                         const bool refreshLut = (cb.giMode & RasterResetSky) || !(cb.frame & 3u);
-                        const bool asyncCloudLut = (cb.giMode & 2097152u) && refreshLut && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
+                        const bool asyncCloudLut = (cb.giMode & RasterClouds) && refreshLut && raster.cloudVolumeBuilt && !raster.skyCloudLutSrv;
                         const bool needGrid = changes.gridState && !skipLightGridDispatch;
                         // CloudShadowAt samples the base volume in IntegrateFog. The
                         // initial UAV -> SRV transition stays on the synchronous path.
-                        const bool buildVolume = (cb.giMode & 2097152u) && !raster.cloudVolumeBuilt;
+                        const bool buildVolume = (cb.giMode & RasterClouds) && !raster.cloudVolumeBuilt;
                         const bool probePass = cameraRays && (cb.flags & F::Probes);
                         const bool timeProbes = probePass && independent && census && queryHeap;
                         auto dispatchProbes = [&](ID3D12GraphicsCommandList* target)
@@ -1937,7 +1928,7 @@ namespace DxrReflections
                         TransitionLighting(cmd,raster.motion.Get(),true);
                         UavBarrier(cmd,nullptr);
                         rasterStamp(3);
-                        if (cb.giMode & 2097152u)
+                        if (cb.giMode & RasterClouds)
                         {
                             if (!raster.cloudVolumeBuilt)
                             {
@@ -1979,7 +1970,7 @@ namespace DxrReflections
                         }
                         rasterStamp(5);
                         if (overlapped) joinAsync();
-                        if (cb.giMode & 2097152u)
+                        if (cb.giMode & RasterClouds)
                         {
                             TransitionLighting(cmd,raster.skyCloudLutTex.Get(),true);
                             raster.skyCloudLutSrv = true;
@@ -1993,7 +1984,7 @@ namespace DxrReflections
                         rasterStamp(7);
                         if (!overlapped && probePass) dispatchProbes(cmd);
                         rasterStamp(8);
-                        if (cb.giMode & 8388608u)
+                        if (cb.giMode & RasterNrd)
                         {
                             nrd.TransitionExternal(cmd, nrd.inPenumbra, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                             nrd.TransitionExternal(cmd, nrd.inDiffRadHit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2020,8 +2011,8 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nativeOutput);
-                            if (cb.giMode & 8388608u) UavBarrier(cmd,raster.filterScratch.Get());
-                            if (cb.giMode & 32768u)
+                            if (cb.giMode & RasterNrd) UavBarrier(cmd,raster.filterScratch.Get());
+                            if (cb.giMode & RasterCompact)
                             {
                                 cmd->SetPipelineState(raster.classifyBounce.Get());
                                 cmd->Dispatch(gx,gy,1);
@@ -2126,9 +2117,9 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,raster.history[cb.frame & 1u].Get());
-                            if (cb.giMode & 32768u) UavBarrier(cmd,raster.specHistory[cb.frame & 1u].Get());
-                            if (cb.giMode & 32768u) UavBarrier(cmd,raster.moments[cb.frame & 1u].Get());
-                            if (cb.giMode & 8388608u)
+                            if (cb.giMode & RasterCompact) UavBarrier(cmd,raster.specHistory[cb.frame & 1u].Get());
+                            if (cb.giMode & RasterCompact) UavBarrier(cmd,raster.moments[cb.frame & 1u].Get());
+                            if (cb.giMode & RasterNrd)
                                 nrd.TransitionExternal(cmd,nrd.inMv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                             if (hybridInfo.features & HybridInfo::Film) UavBarrier(cmd,raster.waterJobs.Get());
                             cmd->SetPipelineState(raster.accumulate.Get());
@@ -2137,9 +2128,9 @@ namespace DxrReflections
                         if (frame->Fx.Debug >= 21u)
                             UavBarrier(cmd,raster.moments[cb.frame & 1u].Get());
                         rasterStamp(16);
-                        if (cb.giMode & 8u)
+                        if (cb.giMode & RasterSpatial)
                         {
-                            if (cb.giMode & 8388608u)
+                            if (cb.giMode & RasterNrd)
                             {
                                 UavBarrier(cmd,nativeOutput);
                                 UavBarrier(cmd,raster.history[cb.frame & 1u].Get());
@@ -2155,7 +2146,7 @@ namespace DxrReflections
                                 UavBarrier(cmd,nativeOutput);
                                 const bool denoised = nrd.Denoise(cmd, cb.worldToClip, cb.clipToRelativeWorld, cb.eyePosition,
                                     cb.sunDirection, cb.jitter, cb.previousJitter, width, height, cb.frame, slot,
-                                    !(cb.giMode & 4u), cb.maxRayDistance);
+                                    !(cb.giMode & RasterHistoryValid), cb.maxRayDistance);
                                 ID3D12DescriptorHeap* mainHeaps[] = { srvUavHeap.Get() };
                                 cmd->SetDescriptorHeaps(1, mainHeaps);
                                 bind(cmd);
@@ -2174,15 +2165,15 @@ namespace DxrReflections
                             {
                                 UavBarrier(cmd,nativeOutput);
                                 UavBarrier(cmd,raster.history[cb.frame & 1u].Get());
-                                if (cb.giMode & 32768u) UavBarrier(cmd,raster.specHistory[cb.frame & 1u].Get());
+                                if (cb.giMode & RasterCompact) UavBarrier(cmd,raster.specHistory[cb.frame & 1u].Get());
                                 cmd->SetPipelineState(raster.filter.Get());
                                 cmd->Dispatch(gx,gy,1);
-                                if (cb.giMode & 131072u)
+                                if (cb.giMode & RasterWideFilter)
                                 {
                                     UavBarrier(cmd,raster.history[(cb.frame ^ 1u) & 1u].Get());
                                     cmd->SetPipelineState(raster.filterWide.Get());
                                     cmd->Dispatch(gx,gy,1);
-                                    if (cb.giMode & 4194304u)
+                                    if (cb.giMode & RasterFinalFilter)
                                     {
                                         UavBarrier(cmd,raster.filterScratch.Get());
                                         cmd->SetPipelineState(raster.filterFinal.Get());
@@ -2234,12 +2225,12 @@ namespace DxrReflections
                             cmd->Dispatch(gx,gy,1);
                         }
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
-                        if ((cb.giMode & 2097152u) && raster.skyCloudLutSrv)
+                        if ((cb.giMode & RasterClouds) && raster.skyCloudLutSrv)
                         {
                             TransitionLighting(cmd,raster.skyCloudLutTex.Get(),false);
                             raster.skyCloudLutSrv = false;
                         }
-                        if (cb.giMode & 524288u)
+                        if (cb.giMode & RasterPostFx)
                         {
                             // Finish history reads and the last use of filterScratch.
                             TransitionLighting(cmd,raster.motion.Get(),true);
@@ -2302,7 +2293,7 @@ namespace DxrReflections
                             cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot+FeedbackReadback,
                                 raster.args.Get(),FeedbackOffset+4,FeedbackSize);
                         BufferUse(cmd,raster.args.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true);
-                        if (cb.giMode & 3u)
+                        if (cb.giMode & RasterGiMask)
                         {
                             raster.guide.Swap(raster.oldGuide);
                             giReservoirs.Swap(oldGiReservoirs);

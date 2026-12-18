@@ -52,7 +52,7 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     if (cameraRays && indirect && r.waterArgs && r.waterJobs &&
         !(disabled & Protocol::RasterDisable::HybridFilm)) info.features |= HybridInfo::Film;
     if (active && !(disabled & Protocol::RasterDisable::HybridGI)) info.features |= HybridInfo::GI;
-    if (!useMaps || !(cb.giMode & 65536u) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))
+    if (!useMaps || !(cb.giMode & RasterPrimary) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))
     {
         m.lamps = {};
         m.sun = {};

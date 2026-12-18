@@ -287,7 +287,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         sample.width != activeWidth || sample.height != activeHeight ||
         sample.options != scene.RasterDisabled() || sample.perf != frame->Fx.DisabledOptimizations) return;
     if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
-        (r.window.hybrid>>11u) != (sample.hybrid>>11u) || r.window.cameraRays != sample.cameraRays ||
+        (r.window.hybrid>>HybridSamplingShift) != (sample.hybrid>>HybridSamplingShift) || r.window.cameraRays != sample.cameraRays ||
         r.window.profile != sample.profile || r.window.options != sample.options ||
         r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
         (r.window.budget > 0) != (sample.budget > 0))
@@ -485,17 +485,17 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         const UINT values[] = {sample.lights,sample.placed,sample.billboards,counters[8],counters[0],counters[10],
             counters[11],counters[5],counters[6],counters[7],counters[12],counters[13]};
         for (size_t i=0;i<std::size(values);++i) t.totals[i] += values[i];
-        if (sample.giMode & 1024u)
+        if (sample.giMode & RasterWorldCache)
         {
             r.secondary.worldHits += events[0];
             ++r.secondary.worldFrames;
         }
-        r.secondary.queued += (sample.giMode & 256u) != 0;
-        r.secondary.cloudFrames += (sample.giMode & 2097152u) != 0;
-        r.secondary.nrdFrames += (sample.giMode & 8388608u) != 0;
-        r.secondary.compactFrames += (sample.giMode & 32768u) != 0;
+        r.secondary.queued += (sample.giMode & RasterTileQueue) != 0;
+        r.secondary.cloudFrames += (sample.giMode & RasterClouds) != 0;
+        r.secondary.nrdFrames += (sample.giMode & RasterNrd) != 0;
+        r.secondary.compactFrames += (sample.giMode & RasterCompact) != 0;
         r.secondary.directFrames += (sample.giMode & RasterDirectHistory) != 0;
-        r.secondary.lutFrames += (sample.giMode & 2097152u) && ((sample.giMode & RasterResetSky) || !(sample.frame & 3u));
+        r.secondary.lutFrames += (sample.giMode & RasterClouds) && ((sample.giMode & RasterResetSky) || !(sample.frame & 3u));
         const auto* counts = counters + RasterCountsOffset/sizeof(UINT);
         if (sample.profile)
         {
@@ -533,11 +533,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 line+=" sun_c"+std::to_string(j)+"_pixels="+std::to_string(sample.sunPixels[j]);
             for (size_t j=0;j<RasterTimings::DetailCount;++j)
                 line+=" "+std::string(RasterTimings::DetailNames[j])+"="+std::to_string(lastTimings.detailMs[j]);
-            line += " sampling="+std::to_string(sample.hybrid>>11u);
+            line += " sampling="+std::to_string(sample.hybrid>>HybridSamplingShift);
             for (size_t i=0;i<RasterTimings::SamplingCount;++i)
                 line+=" "+std::string(RasterTimings::SamplingNames[i])+"="+std::to_string(lastTimings.samplingEvents[i]);
             line += " film_queue="+std::to_string((sample.hybrid & HybridInfo::Film) != 0u);
-            line += " diffuse_pressure="+std::to_string(float((sample.hybrid>>4)&15u)*0.125f);
+            line += " diffuse_pressure="+std::to_string(float((sample.hybrid>>HybridPressureShift)&HybridPressureMask)*0.125f);
             if (measuredAsync)
             {
                 line += " async_grid_ms="+std::to_string(asyncMs[0]);
@@ -563,9 +563,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary.filmCamera += counts[6];
         r.secondary.filmEnvironment += counts[7];
         r.secondary.hemisphereFrames += sample.hemisphere;
-        r.secondary.mapFrames += (sample.hybrid & 1u) != 0;
-        r.secondary.filmQueueFrames += (sample.hybrid & 2u) != 0;
-        r.secondary.giFrames += (sample.hybrid & 4u) != 0;
+        r.secondary.mapFrames += (sample.hybrid & HybridMaps) != 0;
+        r.secondary.filmQueueFrames += (sample.hybrid & HybridFilm) != 0;
+        r.secondary.giFrames += (sample.hybrid & HybridGI) != 0;
         r.secondary.lampMaps += sample.lampMaps;
         r.secondary.refreshed += sample.refreshed;
         if (sample.giMode & RasterWavefront)
@@ -1099,7 +1099,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 {
                     r.reportMode = v[9];
                     r.reportReduced = r.canReduce;
-                    const bool rayPrimary = sample.cameraRays && !(sample.giMode & 65536u);
+                    const bool rayPrimary = sample.cameraRays && !(sample.giMode & RasterPrimary);
                     log("DX12 coverage mode %u: draws %u/%u, matched %u, missing %u, farther %u, nearer %u, raster only %u, water %u, alpha retraces %u, Hi-Z rejected %u, GI reused %u, paths shortened %u, match %.1f%%, reduce %u",
                         v[9],rayPrimary ? 0u : v[0]+v[10],rayPrimary ? 0u : v[8],
                         v[1],v[2],v[3],v[4],v[5],v[6],v[7],rayPrimary ? 0u : v[11],

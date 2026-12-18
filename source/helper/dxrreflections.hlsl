@@ -254,6 +254,7 @@ static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
+#include "dxrflags.hlsli"
 static const uint WorldMask = 0x01u;
 static const uint CameraMask = 0x20u; // DxrScene::CameraMask
 static const uint StorefrontMask = 0x02u;
@@ -286,12 +287,12 @@ void FrameEvent(uint id)
 }
 void ProfileEvent(uint id)
 {
-    [branch] if (hybridInfo.x & 8u) FrameEvent(id);
+    [branch] if (hybridInfo.x & HybridCensus) FrameEvent(id);
 }
 // Per-slot rows live after the aggregate counters. No indices cross frames.
 void LightSample(uint id, uint metric)
 {
-    [branch] if ((hybridInfo.x & 8u) && id < lightCount)
+    [branch] if ((hybridInfo.x & HybridCensus) && id < lightCount)
     {
         uint address = FrameCounterBase + 112u + id*8u + metric;
         if (WaveActiveAllEqual(address))
@@ -546,7 +547,6 @@ float3 ReflectionNormal(int2 pixel, float3 centre)
     return lenSq > 1e-6 ? sum * rsqrt(lenSq) : centre;
 }
 
-static const uint RasterBackground = 1u << 28;
 
 // The host hemisphere contains both depth-tested geometry and sky. Only use
 // sky here: the reflected ray has already resolved visibility at its origin.
@@ -597,7 +597,7 @@ bool CameraSkyDirection(float3 dir, out float3 sky)
 uint HostSky(float3 dir, out float3 sky)
 {
     sky = 0.0;
-    if (!(giMode & 64u) || dir.z <= 0.0) return 0u;
+    if (!(giMode & RasterIndependent) || dir.z <= 0.0) return 0u;
     if (CameraSkyDirection(dir,sky))
     {
         sky = clamp(sky,0.0,65504.0);
@@ -611,7 +611,7 @@ float3 SkyRadiance(float3 dir, out uint sourceKind)
     float3 host;
     sourceKind = HostSky(dir,host);
     if (sourceKind) return host;
-    if ((giMode & 2097152u) && dir.z > 0.005)
+    if ((giMode & RasterClouds) && dir.z > 0.005)
     {
         float u = atan2(dir.y, dir.x) * (1.0 / 6.28318530718) + 0.5;
         float v = clamp(sqrt(saturate(dir.z)), 0.5 / 128.0, 1.0 - 0.5 / 128.0);
@@ -891,7 +891,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     }
     uint family = instanceMeta.Load(instanceId * MetaStride + MetaExtraFlags);
     // A base-level opacity cell cannot classify filtered strand coverage.
-    if (!(family & 16384u) || !(giMode & 64u) || rayT <= 0.0)
+    if (!(family & 16384u) || !(giMode & RasterIndependent) || rayT <= 0.0)
     {
         uint2 cell = min(uint2(frac(uv)*8.0),7u);
         uint packedMap = texturePool.Load(8192u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
@@ -908,7 +908,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
             (family & 32768u) ? cutoutReference.z : cutoutReference.x;
         if (cutoff <= 0.0) cutoff = baseCutoff;
         float lod = 0.0;
-        if ((giMode & 64u) && rayT > 0.0)
+        if ((giMode & RasterIndependent) && rayT > 0.0)
         {
             float density = asfloat(surfaceUvs.Load((UVWords(baseUV)-1u-primitiveId)*4u));
             lod = MaterialLod(diffuseSlot,rayT*PixelCone()*density);
@@ -918,7 +918,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         // coverage test fixed across frames and across adjacent triangles.
         if (family & 16384u)
             return coverage >= lerp(cutoff,strandMinified > 0.0 ? strandMinified : cutoff,saturate(lod*0.5));
-        if (cutoutJitter > 0.0 && ((flags & FlagHistoryValid) || (giMode & 4u)) && !(family & 32768u))
+        if (cutoutJitter > 0.0 && ((flags & FlagHistoryValid) || (giMode & RasterHistoryValid)) && !(family & 32768u))
         {
             uint2 texel = uint2(frac(uv) * 256.0);
             uint seed = Hash(texel.x + texel.y*256u + primitiveId*65537u + frame*131u);
@@ -957,7 +957,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
     while (q.Proceed())
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            ((!(giMode & 64u) && q.CandidateTriangleRayT() > 25.0) ||
+            ((!(giMode & RasterIndependent) && q.CandidateTriangleRayT() > 25.0) ||
                 AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection(),q.CandidateTriangleRayT())))
             q.CommitNonOpaqueTriangleHit();
     }
@@ -1681,15 +1681,6 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist);
 
 float FoamNoise(float2 p);
 
-static const uint RasterWavefront = 1u << 24;
-static const uint RasterDirectHistory = 1u << 25;
-static const uint RasterParticleBins = 1u << 26;
-static const uint RasterResetSky = 1u << 27;
-static const uint RasterDecalLayer = 1u << 29;
-static const uint RasterCoverageLayer = 1u << 30;
-static const uint RasterLayerMotion = 1u << 11;
-static const uint RasterEffectLayer = 1u << 12;
-static const uint RasterDecalGloss = 1u << 31;
 
 float PixelCone()
 {
@@ -1815,7 +1806,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         const uint4 material = instanceMeta.Load4(instanceId * MetaStride + MetaUvOffset);
         float2 uv = SurfaceUV(material.x,primitiveId,float3(1.0-bary.x-bary.y,bary));
         float footprint = 0.0;
-        if (giMode & 64u)
+        if (giMode & RasterIndependent)
         {
             float density = asfloat(surfaceUvs.Load((UVWords(material.x)-1u-primitiveId)*4u));
             // Area stretch for mirrored and non-uniform transforms.
@@ -1827,7 +1818,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         float4 gradients = 0.0;
         bool detailSurface = profile >= 1u && profile <= 4u;
-        [branch] if (!coarse && (giMode & 64u) && ((flakeFinish && info.t < 14.0) ||
+        [branch] if (!coarse && (giMode & RasterIndependent) && ((flakeFinish && info.t < 14.0) ||
             (detailSurface && info.t < 28.0) || (isVehicle && (stamp.w & 2u) && info.t < 16.0)))
         {
             float incidence = max(0.15,abs(dot(geometricNormal,ray.Direction)));
@@ -1983,7 +1974,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 #endif
             // The denoised camera resolves direct light on the base normal.
             // Retain small-scale relief and cavity contrast at close range.
-            float nearDetail = (giMode & 64u) ? (1.0-smoothstep(3.0,14.0,info.t)) : 0.0;
+            float nearDetail = (giMode & RasterIndependent) ? (1.0-smoothstep(3.0,14.0,info.t)) : 0.0;
             info.worldNormal = normalize(info.worldNormal + (0.24 + 0.16*nearDetail)*relief);
         }
         float lod = coarse ? coarseLod : (footprint > 0.0 ? MaterialLod(diffuseSlot,footprint) :
@@ -2168,7 +2159,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         // Both paths share the texture detail, so screen hits and the irradiance cache remain usable.
         info.customPbr = false;
-        float cavities = (giMode & 64u) ? saturate(-detail.w)*(1.0-smoothstep(3.0,14.0,info.t)) : 0.0;
+        float cavities = (giMode & RasterIndependent) ? saturate(-detail.w)*(1.0-smoothstep(3.0,14.0,info.t)) : 0.0;
         info.albedo *= (1.0+detail.w*0.22)*(1.0-0.32*cavities);
         info.roughness = saturate(info.roughness + detail.z * 0.16);
         if (meta.w & 0x80000000u)
@@ -2236,7 +2227,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.albedo = lerp(info.albedo, float3(0.13,0.102,0.074), 0.48*mud);
         info.roughness = lerp(info.roughness, 0.34-0.14*damp, mud);
     }
-    if (flakeFinish && !coarse && (giMode & 64u))
+    if (flakeFinish && !coarse && (giMode & RasterIndependent))
     {
         // Keep the clear coat smooth. The grains vary the base pigment and
         // reflected energy, without perturbing the mirror direction.
@@ -2404,7 +2395,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
             }
             continue;
         }
-        if ((!(giMode & 64u) && coarse && query.CandidateTriangleRayT() > 25.0) ||
+        if ((!(giMode & RasterIndependent) && coarse && query.CandidateTriangleRayT() > 25.0) ||
             AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
             query.CommitNonOpaqueTriangleHit();
     }
@@ -2435,7 +2426,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     surfaceHit.bary = query.CommittedTriangleBarycentrics();
     surfaceHit.local = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
     transform = query.CommittedObjectToWorld3x4();
-    if (solidMask == CameraMask && (giMode & 64u)) PreferFacingSide(ray,transform,surfaceHit);
+    if (solidMask == CameraMask && (giMode & RasterIndependent)) PreferFacingSide(ray,transform,surfaceHit);
     return true;
 }
 
@@ -2729,13 +2720,13 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     // Keep one traversal for both flags. Independent cameras always test
     // cutouts, including for distant shadow origins.
     float3 toEye = origin - EyePosition();
-    uint extraFlags = (!(giMode & 64u) && dot(toEye,toEye) > 35.0*35.0) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
+    uint extraFlags = (!(giMode & RasterIndependent) && dot(toEye,toEye) > 35.0*35.0) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> masked;
     masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
     while (masked.Proceed())
     {
         if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            ((!(giMode & 64u) && masked.CandidateTriangleRayT() > 18.0) ||
+            ((!(giMode & RasterIndependent) && masked.CandidateTriangleRayT() > 18.0) ||
                 AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection(),masked.CandidateTriangleRayT())))
             masked.CommitNonOpaqueTriangleHit();
     }
@@ -2965,7 +2956,7 @@ bool ReachesCluster(uint i, float3 center, float3 extent)
     const uint kind = lights[i].flags;
     const bool refine = !(qualityFlags & 67108864u);
     const bool pointFill = refine && (kind & (LightFlagFill | LightFlagWrappedFill | LightFlagSpot |
-        ((hybridInfo.x & 256u) ? 0u : (LightFlagWindow | LightFlagOutdoorFill)))) == LightFlagFill;
+        ((hybridInfo.x & HybridVolumes) ? 0u : (LightFlagWindow | LightFlagOutdoorFill)))) == LightFlagFill;
     float limit = ((kind & LightFlagSpot) || pointFill) ? 0.423 : 1.0001;
     const float nearestSq = dot(d,d);
     if (nearestSq*inv*inv > limit) return false;
@@ -3144,7 +3135,7 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
 void CountShadowQuery(uint sourceId, uint category)
 {
 #ifdef DXR_RASTER
-    if (hybridInfo.x & 8u)
+    if (hybridInfo.x & HybridCensus)
     {
         if (WaveActiveAllEqual(category)) FrameEvent(category);
         else InterlockedAdd(rasterCounts[FrameCounterBase+category],1u);
@@ -3200,7 +3191,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
 // must see blockers only millimetres away from the receiver.
 bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass, uint sourceId)
 {
-    if (!(giMode & 64u) || !(light.flags & LightFlagOccludeFill)) return false;
+    if (!(giMode & RasterIndependent) || !(light.flags & LightFlagOccludeFill)) return false;
     bool moving = (light.flags & LightFlagVehicle) != 0u;
     float bias = moving ? 0.012 : OriginBias(pos,0.0);
     float3 origin = pos+n*bias;
@@ -3215,7 +3206,7 @@ bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass, uint s
 uint HeightWord(float z, uint word)
 {
     int slab = int(floor((z-eyePosition.z)*0.25+32.0));
-    if (!(hybridInfo.x & 256u) || slab < 0 || slab >= 64) return 0xffffffffu;
+    if (!(hybridInfo.x & HybridVolumes) || slab < 0 || slab >= 64) return 0xffffffffu;
     return heightMasks[uint(slab)*3u+(word>>2u)][word&3u];
 }
 
@@ -3224,7 +3215,7 @@ uint4 SpatialGuides(uint index, float z)
     uint4 ids = neeCells[index];
     float anchor = floor(eyePosition.z/16.0)*16.0+8.0;
     int slab = int(floor((z-anchor)*0.125+4.0));
-    if ((hybridInfo.x & 256u) && slab >= 0 && slab < 8)
+    if ((hybridInfo.x & HybridVolumes) && slab >= 0 && slab < 8)
     {
         uint bits = guideBands[index>>2u][index&3u];
         [unroll] for (uint j=0u;j<4u;++j)
@@ -3704,7 +3695,7 @@ RWTexture2D<float4> nextProbeAtlas : register(u34);
 float ProbeSpacing(uint level) { return level == 3u ? 0.5 : float(1u << (2u*level)); }
 uint ProbeLevel(float3 p)
 {
-    if (!(giMode & 64u)) return 1u;
+    if (!(giMode & RasterIndependent)) return 1u;
     float3 a = abs(p-EyePosition());
     float extent = max(max(a.x,a.y),2.5*a.z);
     return extent < 2.5 ? 3u : (extent < 5.0 ? 0u : (extent < 20.0 ? 1u : 2u));
@@ -3779,7 +3770,7 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
 // Transmittance of sunlight through the 3D volumetric cloud layer at worldPos.
 float CloudShadowAt(float3 worldPos)
 {
-    if (!(giMode & 2097152u) || interiorFactor > 0.5 || sunDirection.z < 0.05) return 1.0;
+    if (!(giMode & RasterClouds) || interiorFactor > 0.5 || sunDirection.z < 0.05) return 1.0;
     float rawCover = max(gridOrigin.z, surfaceWetness.w * 0.88);
     if (rawCover <= 0.16) return 1.0;
     float cover = clamp(rawCover, 0.16, 0.95);
@@ -3957,7 +3948,7 @@ float3 LightTransmission(float3 origin, float3 direction, float minT, float limi
     segment.Direction = direction;
     segment.TMin = minT;
     segment.TMax = limit;
-    return PaneTransmission(segment,limit,(giMode & 64u) ? (8u | StorefrontMask) : 8u);
+    return PaneTransmission(segment,limit,(giMode & RasterIndependent) ? (8u | StorefrontMask) : 8u);
 }
 
 #ifdef DXR_RASTER
@@ -4013,7 +4004,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     const float3 f0 = lerp(hit.specular.xxx, saturate(albedo), hit.metallic);
     const float hitRoughness = hit.roughness;
     // Centimetre-scale world biases skip noses, brows and hair cards.
-    const bool fine = primary && (giMode & 64u) && (hit.family & (1u | 16384u));
+    const bool fine = primary && (giMode & RasterIndependent) && (hit.family & (1u | 16384u));
     const float shadowOffset = OriginBias(worldPos,hit.t);
     const float shadowMin = shadowOffset*0.5;
     const float3 lift = RayFace(hit)*shadowOffset;
@@ -4022,7 +4013,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
     float3 highlight = 0.0;
-    const bool nativePaint = !(giMode & 64u) && (reflection || primary) && (hit.family & 2048u) && !hit.customPbr && paintCurve.z > 0.0;
+    const bool nativePaint = !(giMode & RasterIndependent) && (reflection || primary) && (hit.family & 2048u) && !hit.customPbr && paintCurve.z > 0.0;
     float3 paintLight = 0.0;
     if (nativePaint)
     {
@@ -4044,7 +4035,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         {
             bool tetra = false;
 #ifdef DXR_RASTER
-            tetra = (hybridInfo.x & 4u) && primary && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
+            tetra = (hybridInfo.x & HybridGI) && primary && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
                 !hit.ticker && !hit.emissionChanged &&
                 !hit.customPbr && !hit.vehicleOwner && !hit.coatCode && !hit.flakes &&
                 !(hit.family & (1u|2048u|4096u|16384u)) && hit.roughness >= 0.449 &&
@@ -4066,7 +4057,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     {
         const float nl = dot(normal, sunDirection);
         float3 sunOrigin = worldPos + lift;
-        bool nrdSigmaSun = primary && !probePass && !reflection && ((giMode & 8388608u) != 0u);
+        bool nrdSigmaSun = primary && !probePass && !reflection && ((giMode & RasterNrd) != 0u);
         float sunVis = 0.0;
         // Keep the skin wrap on the same side of the surface as the
         // diffuse lobe. A second test behind the face leaves a hard seam.
@@ -4145,7 +4136,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #ifndef DXR_COMPACT_TRACE
             // Independent receivers can sit behind either type of sheet.
             // Limit the sun query to nearby panes around the receiver.
-            bool localPanes = (giMode & 64u) && !probePass && hit.t < 24.0;
+            bool localPanes = (giMode & RasterIndependent) && !probePass && hit.t < 24.0;
             if (!(qualityFlags & 2u) && (localPanes ||
                 (!diffuseBounce && hit.vehicleOwner && !nativePaint && (reflection || primary) && hit.t < 24.0)))
                 sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance));
@@ -4215,7 +4206,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #ifdef DXR_RASTER
     bool reference = (hybridInfo.x & ReferenceFrame) != 0u;
     bool sampled = !probePass && !storefront && !reflection &&
-        (primary ? (hybridInfo.x & SampleDirect) && (giMode & 8388608u) && !hit.dynamic &&
+        (primary ? (hybridInfo.x & SampleDirect) && (giMode & RasterNrd) && !hit.dynamic &&
             !hit.foliage && !hit.vehicleOwner && !hit.coatCode && hitRoughness >= 0.45 && hit.metallic < 0.1 :
             (hybridInfo.x & SampleSecondary) != 0u);
     if (sampled)
@@ -4228,7 +4219,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #endif
     bool reuseDirect = !sampled && !reference && (giMode & RasterDirectHistory) && primary;
     // Dynamic receivers do not read lamp history. Keep their stable ranks.
-    uint lastRank = reuseDirect && (giMode & 4u) && !hit.dynamic && hitRoughness >= 0.35 ? 1u : 3u;
+    uint lastRank = reuseDirect && (giMode & RasterHistoryValid) && !hit.dynamic && hitRoughness >= 0.35 ? 1u : 3u;
     if (reuseDirect || sampled || reference)
         state = Hash(state ^ frame ^ asuint(worldPos.x) ^ Hash(asuint(worldPos.y)));
     // A vertical set of receivers can share the same x,y coordinates.
@@ -4310,7 +4301,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         if (light.flags & LightFlagFill)
         {
 #ifdef DXR_RASTER
-            if (primary && (hybridInfo.x & 8u))
+            if (primary && (hybridInfo.x & HybridCensus))
             {
                 FrameEvent(34u);
                 if (light.flags & LightFlagWindow) FrameEvent(101u);
@@ -4345,7 +4336,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         if (atten <= 0.0) continue;
         if (!probePass) LightSample(i,3u);
 #ifdef DXR_RASTER
-        if (primary && (hybridInfo.x & 8u))
+        if (primary && (hybridInfo.x & HybridCensus))
         {
             FrameEvent(33u);
             if (light.flags & LightFlagEmergency) FrameEvent(67u);
@@ -4363,7 +4354,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         // Small phased sources can sit next to their own housing. Test the
         // centre every frame so neither rank changes nor area jitter blink them.
         if (reference || (light.flags & LightFlagEmergency) ||
-            ((giMode & 64u) && (light.flags & LightFlagFixedSource)) ||
+            ((giMode & RasterIndependent) && (light.flags & LightFlagFixedSource)) ||
             (primary && sampled && (light.flags & LightFlagVehicle)))
         {
             float3 fromSurface = toLight-lift;
@@ -4449,7 +4440,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         const float dist = length(toLight);
         const float areaRadius = LampRadius(light);
         float3 rad = light.color * bestAtten[rank];
-        const bool nrdActive = (giMode & 8388608u) != 0u;
+        const bool nrdActive = (giMode & RasterNrd) != 0u;
         const bool shadowTest = primary ? (hit.t < 55.0) : (rank == 0u && hit.t < 50.0);
         if (shadowTest)
         {
@@ -4499,7 +4490,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 if (!probePass) LightSample(best[rank],6u);
                 continue;
             }
-            bool throughPane = (giMode & 64u) && rank == 0u;
+            bool throughPane = (giMode & RasterIndependent) && rank == 0u;
             if (hit.t < 20.0 && sampleDist > 0.4 && (throughPane ||
                 (!diffuseBounce && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5))))
             {
@@ -4532,7 +4523,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             if (id >= lightCount || id == best[0] || id == best[1] || id == best[2] || id == best[3]) continue;
             LocalLight l = lights[id];
             if ((l.flags & (LightFlagFill | LightFlagEmergency)) ||
-                ((giMode & 64u) && (l.flags & LightFlagFixedSource)) || (l.halfSpacing > 0.0 && (l.flags & LightFlagSpot))) continue;
+                ((giMode & RasterIndependent) && (l.flags & LightFlagFixedSource)) || (l.halfSpacing > 0.0 && (l.flags & LightFlagSpot))) continue;
             float3 delta = l.position-worldPos;
             float d2 = dot(delta,delta);
             float range = 1.0-d2*l.inverseRadius*l.inverseRadius;
@@ -4622,7 +4613,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     float specScale = 0.15 / (1.0 + RadiancePeak(highlight) * 0.18);
 #ifndef DXR_COMPACT_TRACE
-    if (primary && (giMode & 8388608u))
+    if (primary && (giMode & RasterNrd))
     {
         float3 scattered = (diffuse - fixedDiffuse) * (1.0 - f0) * (1.0 - hit.metallic);
         float broad = smoothstep(0.25, 0.55, hitRoughness);
@@ -7671,7 +7662,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     if (lane == 0u) probeCount = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const uint level = (giMode & 64u) ? probeFirstLevel+(id.z >> 3u) : 1u;
+    const uint level = (giMode & RasterIndependent) ? probeFirstLevel+(id.z >> 3u) : 1u;
     id.z &= 7u;
     const float spacing = ProbeSpacing(level);
     const int3 tag = ProbeBase(level) + int3(id);
@@ -7701,7 +7692,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     bool sparse = level == 3u && valid && nearest > 1.25 && !changed;
     uint period = level == 0u ? 8u : (level == 3u ? (sparse ? 64u : 16u) : 32u);
     bool scheduled = (phase & (period-1u)) == 0u;
-    bool update = !valid || ((giMode & 64u) ? scheduled : Random(state) >= skipRate * budgetPressure);
+    bool update = !valid || ((giMode & RasterIndependent) ? scheduled : Random(state) >= skipRate * budgetPressure);
     // Transfer slots from unchanged probes to changed neighbours. Keep
     // newly exposed cells and the exact per-wave ray budget even in traffic.
     if ((flags & FlagAdaptive) && budgetPressure > 0.0)
@@ -8515,11 +8506,11 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     uint samples = 1;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
 #ifdef DXR_RASTER
-    if ((giMode & 3u) == 2u && prev.w > 0.01)
+    if ((giMode & RasterGiMask) == RasterGiReuse && prev.w > 0.01)
     {
         const float2 projected = (prev.xy/prev.w*float2(0.5,-0.5)+0.5)*float2(renderSize)+previousJitter;
 #else
-    if (giMode == 2u && (flags & FlagHistoryValid) && prev.w > 0.01)
+    if (giMode == RasterGiReuse && (flags & FlagHistoryValid) && prev.w > 0.01)
     {
         const float2 projected = PreviousReceiver(pixel, prev);
 #endif

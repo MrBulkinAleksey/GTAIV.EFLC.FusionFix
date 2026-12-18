@@ -60,7 +60,7 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
     uint bank = filmLayer ? 2u*splitOptions.y : 0u;
     uint base = (frame&1u)*slots;
     if (filmLayer) SamplingEvent(6u);
-    bool consecutive = (giMode & 64u) ? (giMode & 4u) != 0u : (flags & FlagHistoryValid) != 0u;
+    bool consecutive = (giMode & RasterIndependent) ? (giMode & RasterHistoryValid) != 0u : (flags & FlagHistoryValid) != 0u;
     float2 previous = oldUV*float2(renderSize)+previousJitter;
     [branch] if (consecutive && prev.w > nearClip && all(previous >= 0.0) && all(previous < float2(renderSize)))
     {

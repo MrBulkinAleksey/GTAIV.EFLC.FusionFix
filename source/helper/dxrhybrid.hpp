@@ -3,6 +3,7 @@
 #include "renderer/scene.hpp"
 #include "dxrbuildplan.hpp"
 #include "dxrsuncache.hpp"
+#include "dxrflags.hlsli"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -29,10 +30,18 @@ namespace DxrReflections
     // cube and an optional moving overlay. Shading uses per-light bindings.
     struct HybridInfo
     {
-        static constexpr uint32_t Maps = 1u, Film = 2u, GI = 4u, Census = 8u;
+        static constexpr uint32_t Maps = HybridMaps, Film = HybridFilm, GI = HybridGI, Census = HybridCensus;
         uint32_t features = 0, lights[2]{}, refresh = 0;
     };
     static_assert(sizeof(HybridInfo) == 16);
+    static_assert(SampleDirect == (RenderScene::CameraSampling::Direct << HybridSamplingShift));
+    static_assert(SampleSecondary == (RenderScene::CameraSampling::Secondary << HybridSamplingShift));
+    static_assert(SampleTree == (RenderScene::CameraSampling::Tree << HybridSamplingShift));
+    static_assert(MovingShadows == (RenderScene::CameraSampling::MovingShadows << HybridSamplingShift));
+    static_assert(MirrorLayer == (RenderScene::CameraSampling::MirrorLayer << HybridSamplingShift));
+    static_assert(ReferenceFrame == (RenderScene::CameraSampling::Reference << HybridSamplingShift));
+    static_assert(SampleDiffuseContinuation == (RenderScene::CameraSampling::DiffuseContinuation << HybridSamplingShift));
+    static_assert(NoFilmLighting == (RenderScene::CameraSampling::NoFilmLighting << HybridSamplingShift));
 
     struct LampShadowCache
     {

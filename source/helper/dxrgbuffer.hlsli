@@ -143,7 +143,7 @@ bool RasterHit(uint4 packed, RayDesc ray, out HitInfo hit, out uint face, out ui
     visible.t = t;
     visible.moving = (packed.x & 0x20000u) != 0u;
     visible.front = (packed.x & 0x80000000u) != 0u;
-    if (giMode & 64u) PreferFacingSide(ray,m,visible);
+    if (giMode & RasterIndependent) PreferFacingSide(ray,m,visible);
     resolvedId = visible.instanceId;
     face = RasterFace(visible);
     return EvaluateSurface(ray,false,visible,m,hit);
@@ -289,7 +289,7 @@ bool WaterColumnCovered(float3 origin, float depth)
 uint ClassifyCameraWater(float3 eye, out float level)
 {
     level = -65504.0;
-    if (!(giMode & 64u) || !waterFlags) return 0u;
+    if (!(giMode & RasterIndependent) || !waterFlags) return 0u;
     level = LocalWater(eye.xy,true);
     float depth = level-eye.z;
     if (!(depth > 0.05)) return 0u;
@@ -312,7 +312,7 @@ uint ClassifyCameraWater(float3 eye, out float level)
 bool IntersectWater(RayDesc ray, out float distanceHit)
 {
     distanceHit = ray.TMax;
-    if (!waterFlags || !(giMode & 64u) || abs(ray.Direction.z)<1e-5) return false;
+    if (!waterFlags || !(giMode & RasterIndependent) || abs(ray.Direction.z)<1e-5) return false;
     bool exiting = ray.Direction.z>0.0;
     float local = exiting ? LocalWater(ray.Origin.xy) : 0.0;
     if (exiting && ray.Origin.z >= local) return false;
@@ -332,7 +332,7 @@ bool IntersectWater(RayDesc ray, out float distanceHit)
 
 bool SupportsFaceCache(HitInfo hit)
 {
-    return (giMode & 512u) && !hit.dynamic && !hit.vehicleOwner && !hit.foliage &&
+    return (giMode & RasterBounceCache) && !hit.dynamic && !hit.vehicleOwner && !hit.foliage &&
         !hit.customPbr && !hit.ticker && !hit.emissionChanged && !(hit.family & 2048u) &&
         hit.roughness >= 0.45 && hit.metallic <= 0.05 && hit.specular <= 0.08;
 }
@@ -344,10 +344,10 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if (any(p >= renderSize)) return;
     // Age-stamped banks need clearing only across a discontinuity. No
     // readers run until this dispatch completes, including on tiny targets.
-    if ((giMode & 1028u) == 1024u)
+    if ((giMode & RasterWorldCache) && !(giMode & RasterHistoryValid))
         for (uint j = p.y*renderSize.x+p.x; j<2u*(WorldSlots+FilmLightingSlots); j+=renderSize.x*renderSize.y)
             worldBounce[j].w = frame-8u;
-    if ((giMode & 32768u) && p.x == 0u && p.y == 0u)
+    if ((giMode & RasterCompact) && p.x == 0u && p.y == 0u)
     {
         [unroll] for (uint j=0u;j<3u;++j)
         {
@@ -393,7 +393,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         rasterCounts[FilmFallback] = 0u;
         rasterCounts[FilmCamera] = 0u;
         rasterCounts[FilmEnvironment] = 0u;
-        if (hybridInfo.x & 2u)
+        if (hybridInfo.x & HybridFilm)
         {
             rasterCounts[FilmJobs] = 0u;
             waterArgs[3] = 0u;
@@ -410,7 +410,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
             waterArgs[2] = 1u;
         }
     }
-    if ((giMode & 524288u) && p.x == 0u && p.y == 0u)
+    if ((giMode & RasterPostFx) && p.x == 0u && p.y == 0u)
     {
         rasterCounts[24u] = 0u;
         rasterCounts[25u] = 0u;
@@ -419,7 +419,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     float4 guide = 0.0;
     float waterT = 0.0;
     bool covered = false;
-    if (giMode & 64u) covered = IntersectWater(ray,waterT);
+    if (giMode & RasterIndependent) covered = IntersectWater(ray,waterT);
     else if (waterFlags && parity != 15u)
     {
         guide = waterGuide[p];
@@ -432,7 +432,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // the same acceleration structure and alpha rules as TraceScene.
     bool solid;
     uint face = 0u, resolvedId = 0u;
-    [branch] if ((giMode & 64u) && !(giMode & 65536u) && (parity == 21u || parity == 22u))
+    [branch] if ((giMode & RasterIndependent) && !(giMode & RasterPrimary) && (parity == 21u || parity == 22u))
     {
         SurfaceHit primary;
         float3x4 transform;
@@ -448,11 +448,11 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     else
     {
         solid = RasterHit(rasterVisibility[p],ray,hit,face,resolvedId);
-        if (!solid || !(giMode & 65536u) || !SupportsFaceCache(hit)) face = 0u;
+        if (!solid || !(giMode & RasterPrimary) || !SupportsFaceCache(hit)) face = 0u;
     }
     // Camera hits before host layers and water. Same groups for ray and
     // raster primaries, including the actual surface behind a cutout.
-    if (solid && (hybridInfo.x & 8u))
+    if (solid && (hybridInfo.x & HybridCensus))
     {
         uint kind=(instanceMeta.Load(resolvedId*MetaStride+MetaAlbedoAndFlags)>>24u)&15u;
         uint groupId=kind ? firstbithigh(kind) : 4u;
@@ -497,7 +497,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     bool water = covered && !solid;
     bool valid = false;
     float reference = 0.0;
-    if (!(giMode & 64u)) reference = length(RelativeWorldAt(int2(p),valid));
+    if (!(giMode & RasterIndependent)) reference = length(RelativeWorldAt(int2(p),valid));
     float tolerance = max(0.05,0.005*reference);
     uint status = water ? 6u : !valid ? (solid ? 5u : 0u) : !solid ? 2u :
         hit.t > reference+tolerance ? 3u : hit.t < reference-tolerance ? 4u : 1u;
@@ -557,7 +557,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         bedRay.TMin = 0.02;
         bedRay.TMax = 0.55;
         float bedDepth;
-        if ((giMode & 64u) && TraceDistance(bedRay,bedDepth))
+        if ((giMode & RasterIndependent) && TraceDistance(bedRay,bedDepth))
         {
             float foamWave = 0.5 + 0.5 * sin(waterPos.x * 2.1 + waterPos.y * 1.7 + waterTime * 2.4);
             float foam = (1.0-smoothstep(0.05,0.55,bedDepth))*(0.28+0.35*foamWave);
@@ -567,7 +567,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         hit.dynamic = true;
     }
     // Keep sheltered surfaces under bridges, roofs and tunnels dry when raining.
-    if ((giMode & 64u) && solid && !water && !hit.dry && wetness > 0.1 && hit.worldNormal.z > 0.65 && !hit.dynamic && hit.roughness < 0.38)
+    if ((giMode & RasterIndependent) && solid && !water && !hit.dry && wetness > 0.1 && hit.worldNormal.z > 0.65 && !hit.dynamic && hit.roughness < 0.38)
     {
         float3 wp = ray.Origin + hit.t * ray.Direction + hit.worldNormal * 0.12;
         if (interiorFactor > 0.5 || TraceShadowAny(wp, float3(0, 0, 1), 45.0))
@@ -637,7 +637,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // Only repair genuinely missing sky/far-distance geometry (status == 2).
     // Repairing status == 3 overlays the host's live dynamic pose on top of the
     // 1-frame-lagged TLAS pose, causing double silhouettes and black dotted trails.
-    bool repair = parity >= 21u && (giMode & 32u) && status == 2u;
+    bool repair = parity >= 21u && (giMode & RasterRepair) && status == 2u;
     if (parity >= 21u && !repair)
     {
         VehiclePane pane;
@@ -677,7 +677,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         rasterMotion[p] = all(isfinite(gameMotion)) ? clamp(gameMotion,-1.0,1.0) : 0.0;
     }
     rasterSurfaces[p.y*renderSize.x+p.x] = s;
-    if (giMode & 262144u)
+    if (giMode & RasterExportGuides)
     {
         if (solid || water)
         {
@@ -742,7 +742,7 @@ bool SurfaceIsStaticMatte(HitInfo h)
 
 bool OrdinaryDiffuseReceiver(HitInfo h)
 {
-    return (hybridInfo.x & 4u) && h.staticBuilding && !h.dynamic && !h.ticker && !h.emissionChanged &&
+    return (hybridInfo.x & HybridGI) && h.staticBuilding && !h.dynamic && !h.ticker && !h.emissionChanged &&
         !h.foliage && !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr &&
         !(h.family & (1u|512u|2048u|4096u|16384u)) && h.roughness >= 0.449 &&
         h.metallic <= 0.01 && h.specular <= 0.05 && (h.dry || wetness <= 0.05);
@@ -759,8 +759,8 @@ bool BroadDielectric(HitInfo h)
 
 bool HybridMatte(HitInfo h)
 {
-    return ((hybridInfo.x & 4u) && BroadDielectric(h)) ||
-        ((hybridInfo.x & 512u) && (hybridInfo.x & 128u) && OrdinaryDiffuseReceiver(h) && h.roughness >= 0.65);
+    return ((hybridInfo.x & HybridGI) && BroadDielectric(h)) ||
+        ((hybridInfo.x & HybridDiffuseRate) && (hybridInfo.x & HybridFullPressure) && OrdinaryDiffuseReceiver(h) && h.roughness >= 0.65);
 }
 
 float CameraAmbientWeight()
@@ -768,7 +768,7 @@ float CameraAmbientWeight()
     if (parity == 22u) return 0.0;
     // The host hemisphere carries baked room light. Use the same split
     // for primary shading, continuation throughput and cache reconstruction.
-    return (hybridInfo.x & 4u) ? lerp(0.35,0.65,saturate(interiorFactor)) : 0.65;
+    return (hybridInfo.x & HybridGI) ? lerp(0.35,0.65,saturate(interiorFactor)) : 0.65;
 }
 
 bool SurfaceSupportsHistoryReuse(HitInfo h)
@@ -1018,7 +1018,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     float3 zenith = max(skyZenithColor, lerp(float3(0.015,0.025,0.05), float3(0.14,0.36,0.82), daylight));
     float3 horizon = max(skyHorizonColor, lerp(float3(0.03,0.04,0.065), float3(0.42,0.56,0.78), daylight));
     float3 sky = lerp(horizon,zenith,pow(up,0.52));
-    if ((giMode & 2097152u) && daylight > 0.02)
+    if ((giMode & RasterClouds) && daylight > 0.02)
     {
         float3 physSky = HillaireSkyScattering(dir, sunDirection);
         float targetScale = max(RadiancePeak(horizon), 0.55) * 3.2;
@@ -1060,7 +1060,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     }
 
     // High-altitude wispy Cirrus layer at 4.5 km (catches warm sunrise/sunset glow above cumulus).
-    if ((giMode & 2097152u) && up > 0.03 && storm < 0.85)
+    if ((giMode & RasterClouds) && up > 0.03 && storm < 0.85)
     {
         float2 cirrusUv = (dir.xy / (up + 0.08)) * 0.35 + float2(0.004, 0.002) * waterTime;
         float4 c1 = cloudDetailVol.SampleLevel(linearSampler, float3(cirrusUv * 1.4, 0.25), 0.0);
@@ -1075,7 +1075,7 @@ float3 EvaluateSkyAndClouds(float3 dir, float jitterPx, uint maxSteps)
     }
 
     // 3D curved-shell volumetric cumulus raymarcher (adaptive empty-space stepping + dual-lobe HG).
-    if ((giMode & 2097152u) && up > 0.015)
+    if ((giMode & RasterClouds) && up > 0.015)
     {
         float cover = clamp(max(gridOrigin.z, surfaceWetness.w * 0.88), 0.40, 0.95);
         float stratus = smoothstep(0.55, 0.92, cover);
@@ -1261,7 +1261,7 @@ void RenderClouds(uint3 tid : SV_DispatchThreadID)
     float jitterPx = frac(SkyHash(float2(hp)) + float(frame & 63u) * 0.61803398875);
     float3 fresh = EvaluateSkyAndClouds(ray.Direction, jitterPx, 24u);
     float3 outCol = fresh;
-    if ((giMode & 4u) && !(giMode & RasterResetSky))
+    if ((giMode & RasterHistoryValid) && !(giMode & RasterResetSky))
     {
         float4 skyPrev = mul(relativeWorldToPreviousClip, float4(ray.Direction, 0.0));
         if (skyPrev.w > 0.01)
@@ -1288,8 +1288,8 @@ float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
 {
     if (HasCameraSky(pixel)) return clamp(sceneColor[pixel].rgb,0.0,65504.0);
     float3 sky;
-    if ((giMode & 64u) && EnvironmentSky(dir,sky)) return sky;
-    if (giMode & 2097152u)
+    if ((giMode & RasterIndependent) && EnvironmentSky(dir,sky)) return sky;
+    if (giMode & RasterClouds)
         return SampleCloudHistory(float2(pixel)+0.5,false).rgb;
     return EvaluateSkyAndClouds(dir, 0.5, 16u);
 }
@@ -1407,7 +1407,7 @@ float4 CameraAir(uint2 pixel, RayDesc ray, float reach, bool surface)
     if (flags & FlagFog)
     {
         air = FogAt(pixel,reach);
-        if ((giMode & 64u) && gridOrigin.z > 0.15 && sunDirection.z > 0.08 && interiorFactor < 0.5)
+        if ((giMode & RasterIndependent) && gridOrigin.z > 0.15 && sunDirection.z > 0.08 && interiorFactor < 0.5)
         {
             float3 samplePos = ray.Origin + ray.Direction * min(reach,70.0) * 0.55;
             air.rgb *= lerp(0.55,1.25,CloudShadowAt(samplePos));
@@ -1643,7 +1643,7 @@ bool HasEmitterGuide(float3 at)
     {
         uint tile = nearCell.y*32+nearCell.x;
         if (any(SpatialGuides(tile,at.z))) return true;
-        if ((hybridInfo.x & 8u) && any(neeCells[tile])) FrameEvent(103u);
+        if ((hybridInfo.x & HybridCensus) && any(neeCells[tile])) FrameEvent(103u);
     }
     int2 farCell = int2(floor(xy/24.0));
     if (any(farCell < 0) || any(farCell >= 16)) return false;
@@ -1711,7 +1711,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     if (primary.a == 0.0) { ProfileEvent(19u); return false; } // ticker or a surface without a continuation
     // SIGMA applies this term after the bounce passes. Cache users need
     // the unfiltered sun visibility at the sampled primary surface now.
-    if (giMode & 8388608u)
+    if (giMode & RasterNrd)
     {
         float4 sun = filterScratch[pixel];
         primary.rgb += sun.rgb*sun.a;
@@ -1739,7 +1739,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
 // away all the lighting in a 24 m cell. Keep a distinct cache domain.
 uint DiffuseSlot(float3 at, uint material)
 {
-    if (!(hybridInfo.x & 4u)) return ScreenSlot(at,material);
+    if (!(hybridInfo.x & HybridGI)) return ScreenSlot(at,material);
     int2 xy = int2(floor((at.xy-gridOrigin.xy)/6.0));
     if (any(xy < 0) || any(xy >= 64)) return ScreenSlot(at,material);
     uint index = uint(xy.y*64+xy.x);
@@ -1764,7 +1764,7 @@ bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
     bool matchTag = ((old.z ^ Hash(tag)) & 0x1fff0000u) == 0u;
     bool recent = elapsed > 0u && elapsed <= 7u && age <= 7u;
     bool finiteValue = all(isfinite(value));
-    if (hybridInfo.x & 8u)
+    if (hybridInfo.x & HybridCensus)
     {
         FrameEvent(80u);
         if (old.x != key) FrameEvent(81u);
@@ -1803,7 +1803,7 @@ bool BracketIrradiance(int3 cell, uint lightingKey, uint normalTag, float3 n, bo
 // Bits 4..7 carry eighths of the Hybrid diffuse budget pressure.
 float DiffusePressure()
 {
-    return float((hybridInfo.x >> 4u) & 15u) * 0.125;
+    return float((hybridInfo.x >> HybridPressureShift) & HybridPressureMask) * 0.125;
 }
 
 // Trace one weighted local shadow for a matte endpoint. A bright occluded
@@ -1846,7 +1846,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
             // Only a diffuse Hybrid endpoint can use this estimator.
             // Keep the primary surface, explicit emitters, moving and
             // mapped lights exact. Sample one remaining shadow by power.
-            if ((hybridInfo.x & 4u) && (l.flags & LightFlagOccludeFill) &&
+            if ((hybridInfo.x & HybridGI) && (l.flags & LightFlagOccludeFill) &&
                 !(l.flags & (LightFlagVehicle | LightFlagEmergency | LightFlagWindow | LightFlagFixedSource)) &&
                 !LampBinding(id))
             {
@@ -1933,7 +1933,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
         float3 bounce = CachedBounce(at,n);
         // Replace some of the uniform terminal ambient with local irradiance.
         // A missing or occluded probe leaves the analytic estimate intact.
-        if ((hybridInfo.x & 4u) && RadiancePeak(bounce) > 0.0)
+        if ((hybridInfo.x & HybridGI) && RadiancePeak(bounce) > 0.0)
         {
             irradiance += 0.5*(min(bounce,2.0*ambient)-ambient);
         }
@@ -1963,14 +1963,14 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // A diffuse ray arriving on ordinary dry concrete or plaster does
     // not need a glossy evaluation. Leave primary and glossy hits intact.
     bool ordinary = !more && !glossy && OrdinaryDiffuseReceiver(h);
-    bool eligible = (giMode & 1024u) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
+    bool eligible = (giMode & RasterWorldCache) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
         !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr && !(h.family & (1u|2048u|16384u)) &&
         dot(h.worldNormal,view) >= 0.25 && all(weight >= (ordinary ? 0.016 : 0.04));
     // Anchor each resolution in world space. A short ray crossing a
     // corner must not inherit illumination from the opposite wall.
     uint level = coneWidth < 0.25 ? 0u : (coneWidth < 0.5 ? 1u : (coneWidth < 1.0 ? 2u : 3u));
     float size = float(1u << level)*0.125;
-    if (!glossy && (giMode & 1024u))
+    if (!glossy && (giMode & RasterWorldCache))
     {
         if (!eligible) ProfileEvent(20u);
         else if (coneWidth < size*0.5 || h.t <= size*1.733) ProfileEvent(21u);
@@ -2002,7 +2002,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Only stable diffuse receivers may retain illumination up to three frames
     // longer. Geometry, light and caster changes still invalidate the key.
     bool relaxed = ordinary && DiffusePressure() >= 0.5;
-    bool stable = relaxed && (hybridInfo.x & 512u) && h.roughness >= 0.65 && coneWidth >= 0.5;
+    bool stable = relaxed && (hybridInfo.x & HybridDiffuseRate) && h.roughness >= 0.65 && coneWidth >= 0.5;
     uint ageLimit = stable ? 7u : (relaxed ? 6u : 4u);
     bool refresh = true;
     [branch] if (eligible)
@@ -2017,7 +2017,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         lightingKey = DiffuseSlot(at,material);
         // Only a recent full endpoint can replace a continuation. Keep
         // the scheduled refresh on the traced path and the two caches disjoint.
-        if (more && allowTermination && (giMode & 4u) && coneWidth >= size)
+        if (more && allowTermination && (giMode & RasterHistoryValid) && coneWidth >= size)
         {
             uint fullKey = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
             if (((fullKey+frame)&3u) != 0u && LoadIrradiance(fullKey,tag,irr,age) && age <= 2u)
@@ -2030,9 +2030,9 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         }
         if (more) lightingKey ^= 0x9e3779b9u;
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
-        if (giMode & 4u) valid = LoadIrradiance(key,tag,irr,age);
+        if (giMode & RasterHistoryValid) valid = LoadIrradiance(key,tag,irr,age);
         else ProfileEvent(24u);
-        [branch] if (!valid && (giMode & 4u) && ((key+frame)&3u) != 0u && coneWidth >= size)
+        [branch] if (!valid && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
         {
             float3 interpolated;
             if (BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,frac(at/size)-0.5,interpolated))
@@ -2054,7 +2054,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             }
             else ProfileEvent(27u);
         }
-        else if (giMode & 4u) ProfileEvent(28u);
+        else if (giMode & RasterHistoryValid) ProfileEvent(28u);
     }
     // The rotating refresh prevents promotion from freezing the EMA.
     [branch] if (!valid || refresh)
@@ -2084,7 +2084,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
         irr = valid ? lerp(irr,fresh,age >= ageLimit ? 0.5 : 0.25) : fresh;
         age = 0u;
-        if (giMode & 4u)
+        if (giMode & RasterHistoryValid)
         {
             float3 delta = frac(at/size)-0.5;
             float3 acc = irr;
@@ -2170,7 +2170,7 @@ float3 FilmReflectionNormal(uint index, float3 n)
 // Both estimators see the same packed primary hit, including dirt and decals.
 float FilmCandidate(HitInfo h)
 {
-    if (!(giMode & 64u) || !(h.family & 2048u) || h.coatStrength <= 0.0 || h.ticker) return 0.0;
+    if (!(giMode & RasterIndependent) || !(h.family & 2048u) || h.coatStrength <= 0.0 || h.ticker) return 0.0;
     return (1.0-smoothstep(0.065,0.10,CoatRoughness(h))) * (1.0-smoothstep(30.0,45.0,h.t));
 }
 
@@ -2179,7 +2179,7 @@ float FilmCandidate(HitInfo h)
 float SharpFilmShare(HitInfo h)
 {
     float share = FilmCandidate(h);
-    if ((hybridInfo.x & 1024u) && h.t > 20.0)
+    if ((hybridInfo.x & HybridFilmRate) && h.t > 20.0)
         share *= lerp(1.0,smoothstep(0.08,0.22,share),smoothstep(20.0,28.0,h.t));
     return share;
 }
@@ -2234,7 +2234,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     float film, specWeight, chance;
     float filmShare = k == 0u ? SharpFilmShare(h) : 0.0;
     glossy = SelectRasterLobe(h,n,ray.Direction,filmShare,seed,f0,diffuse,coated,film,specWeight,chance);
-    bool separate = k == 0u && (giMode & 32768u);
+    bool separate = k == 0u && (giMode & RasterCompact);
 #ifdef DXR_COMPACT_KIND
     if (!k) glossy = DXR_COMPACT_KIND != 0;
 #endif
@@ -2299,7 +2299,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     // reflections intact, and cap the surviving diffuse weight gain at 2x.
     if (k == 1u && parity == 22u && !previousGlossy && !glossy &&
         (hybridInfo.x & SampleDiffuseContinuation) && !(hybridInfo.x & ReferenceFrame) &&
-        (giMode & 8388608u) && (giMode & 4u) && SurfaceIsStaticMatte(h) &&
+        (giMode & RasterNrd) && (giMode & RasterHistoryValid) && SurfaceIsStaticMatte(h) &&
         !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr &&
         (h.dry || wetness <= 0.05) && RadiancePeak(throughput) < 0.25)
     {
@@ -2547,7 +2547,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         if (found && ((p.x+17u*p.y+frame)&31u)==0u && rasterCounts[GeometryHeader])
             ReportGeometry(instanceMeta.Load(endpoint.instanceId*MetaStride),glossy ? 1u : 2u);
         if (found) width += spread*endpoint.t;
-        if ((giMode & 64u) && (parity == 21u || parity == 22u))
+        if ((giMode & RasterIndependent) && (parity == 21u || parity == 22u))
         {
             FrameEvent(1u);
             if (glossy) ProfileEvent(50u);
@@ -2560,7 +2560,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
             if (found && !glossy && k+1u == steps)
             {
                 FrameEvent(3u);
-                if (giMode & 512u) cached = CachedRasterEndpoint(ray,endpoint,h,light);
+                if (giMode & RasterBounceCache) cached = CachedRasterEndpoint(ray,endpoint,h,light);
                 if (cached) FrameEvent(2u);
             }
         }
@@ -2571,7 +2571,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
 #endif
             found = EvaluateSurface(ray,!glossy || k>0u,endpoint,transform,h,width);
         }
-        if (found && (hybridInfo.x & 8u))
+        if (found && (hybridInfo.x & HybridCensus))
         {
             if (h.dynamic) FrameEvent(54u);
             else FrameEvent(55u);
@@ -2582,7 +2582,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     // can change lobes and always use the runtime material path.
     const bool fastDiffuse = true;
 #else
-    bool fastDiffuse = !glossy && ((giMode & 8192u) != 0u);
+    bool fastDiffuse = !glossy && ((giMode & RasterFastDiffuse) != 0u);
 #endif
     bool terminated = false;
     [branch] if (found && !cached)
@@ -2716,7 +2716,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         // incoming cone, including any earlier diffuse scatter.
         spread = max(incomingSpread,spread);
         incomingSpread = spread;
-        bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & 32768u),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
+        bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & RasterCompact),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
             seed,throughput,sum,h,reach,queuedJob);
         if (!k) firstDistance = min(reach,65472.0);
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
@@ -2759,8 +2759,8 @@ float2 HistorySurface(RasterSurface s, float historyLength)
     if (s.material.y & 2048u) identity ^= Hash(s.geometry.w>>29u);
     // NRD stores path lengths in XY and does not use the five history
     // length bits in W. Keep the complete packed value exact in FP16.
-    uint family = Hash(identity) & ((giMode & 8388608u) ? 255u : 7u);
-    if (giMode & 8388608u) historyLength = 1.0;
+    uint family = Hash(identity) & ((giMode & RasterNrd) ? 255u : 7u);
+    if (giMode & RasterNrd) historyLength = 1.0;
     return float2(oct.x | (oct.y << 5u) | (uint(rm.y >= 0.5) << 10u),
         uint(round(saturate(rm.x)*7.0)) | (family << 3u) | (uint(clamp(historyLength,1.0,32.0)-1.0) << 6u));
 }
@@ -2776,7 +2776,7 @@ bool HistoryMatches(RasterSurface s, uint2 tap, out float4 m)
     if (!all(isfinite(m))) return false;
     uint2 key = uint2(HistorySurface(s,1.0));
     uint2 old = uint2(m.zw);
-    if (((old.x ^ key.x) & 1024u) || ((old.y ^ key.y) & ((giMode & 8388608u) ? 2040u : 56u)) ||
+    if (((old.x ^ key.x) & 1024u) || ((old.y ^ key.y) & ((giMode & RasterNrd) ? 2040u : 56u)) ||
         abs(int(old.y & 7u)-int(key.y & 7u)) > 1) return false;
     uint2 q = uint2(old.x & 31u,(old.x >> 5u) & 31u);
     uint2 oct = uint2(round(float2(q)*(65535.0/31.0)));
@@ -2795,14 +2795,14 @@ float4 ReadPreviousSignal(uint2 p, RasterSurface s, bool samePixel, out float4 m
     float2 prev = float2(p)+0.5-jitter+resolvedMotion[p]*float2(renderSize)+previousJitter;
     if (samePixel) prev = float2(p)+0.5;
     float expected = f16tof32(s.material.w & 65535u);
-    if ((giMode & 4u) && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
+    if ((giMode & RasterHistoryValid) && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
     {
         uint2 tap = uint2(prev);
         float4 old = (frame & 1u) ? rasterHistoryA[tap] : rasterHistoryB[tap];
         [branch] if (!all(isfinite(old)) || old.w <= 0.0 || abs(old.w-expected) >= max(0.025,expected*0.003)) return 0.0;
         if (HistoryMatches(s,tap,moments))
         {
-            return float4(old.rgb,(giMode & 8388608u) ? moments.x : 1.0);
+            return float4(old.rgb,(giMode & RasterNrd) ? moments.x : 1.0);
         }
     }
     return 0.0;
@@ -2847,7 +2847,7 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
                 float maxWeight = (s.material.y & (1u<<24u)) ? 0.45 : (parity == 22u ? 0.90 : 0.84);
                 float w = keep*lerp(0.25,maxWeight,confidence);
                 light = lerp(light,old.rgb,w);
-                if (giMode & 4194304u)
+                if (giMode & RasterFinalFilter)
                 {
                     float mw = min(w, 0.85);
                     m1 = lerp(luma, oldM.x, mw);
@@ -2953,7 +2953,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     RasterSurface s = rasterSurfaces[index];
     if (s.material.y & (1u<<31))
     {
-        if (giMode & 8388608u) nrdInPenumbra[p] = 65504.0;
+        if (giMode & RasterNrd) nrdInPenumbra[p] = 65504.0;
         // TraceRasterBounce clears this pixel in the current history.
         litComposite[p] = sceneColor[p];
         return;
@@ -2987,7 +2987,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     bool traceBounce = false;
     if (solid && !water)
     {
-        if (hybridInfo.x & 8u)
+        if (hybridInfo.x & HybridCensus)
         {
             if (hit.vehicleOwner) FrameEvent(4u);
             else if (hit.family & 1u) FrameEvent(5u);
@@ -3073,7 +3073,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
             // continuation replaces a fraction of that estimate, not the sun.
             uint shadowAge = 0u;
             gTrackBlockers = (giMode & RasterDirectHistory) && (hybridInfo.x & MovingShadows) && !hit.dynamic;
-            if ((giMode & RasterDirectHistory) && (giMode & 4u) && (lightCount || sunIntensity > 0.0) && !hit.dynamic)
+            if ((giMode & RasterDirectHistory) && (giMode & RasterHistoryValid) && (lightCount || sunIntensity > 0.0) && !hit.dynamic)
             {
                 float2 prev = float2(p)+0.5-jitter+resolvedMotion[p]*float2(renderSize)+previousJitter;
                 if (all(prev >= 0.0) && all(prev < float2(renderSize)))
@@ -3125,13 +3125,13 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                 StoreLamp(index,uint2(shadowAge ? shadowAge<<12u : gSelectedLamp,
                     (gLampBlocker <= 65535u ? gLampBlocker : 0u) | (gSunBlocker <= 65535u ? gSunBlocker<<16u : 0u)));
             }
-            if (giMode & 8388608u)
+            if (giMode & RasterNrd)
             {
                 // Static bounce reuse reads raw sun visibility from alpha.
                 // Moving skin cannot enter that cache, so retain its local
                 // irradiance here for the post-SIGMA diffusion step instead.
                 float aux = gDeferredSunHitDist >= 65504.0 ? 1.0 : 0.0;
-                if ((giMode & 64u) && hit.dynamic && (hit.family & 1u))
+                if ((giMode & RasterIndependent) && hit.dynamic && (hit.family & 1u))
                 {
                     float3 weights = float3(0.2126,0.7152,0.0722);
                     aux = dot(colour,weights)/max(0.06,dot(hit.albedo,weights));
@@ -3161,7 +3161,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
     }
     else if (parity >= 21u) QueueWater(index | PrimaryWaterJob);
     // Alpha is private to the lighting passes until the final composite.
-    if ((giMode & 8388608u) && !traceBounce) nrdInPenumbra[p] = 65504.0;
+    if ((giMode & RasterNrd) && !traceBounce) nrdInPenumbra[p] = 65504.0;
     litComposite[p] = float4(all(isfinite(colour)) ? clamp(colour,0.0,65504.0) : 0.0,(traceBounce || parity == 15u) ? 1.0 : 0.0);
 }
 
@@ -3261,14 +3261,14 @@ float4 PreviousSpecSignal(uint2 p, RasterSurface s, bool samePixel = false, floa
     float2 prev = float2(p)+0.5-jitter+(resolvedMotion[p]+endpointMotion)*float2(renderSize)+previousJitter;
     if (samePixel) prev = float2(p)+0.5;
     float expected = f16tof32(s.material.w & 65535u);
-    if ((giMode & 4u) && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
+    if ((giMode & RasterHistoryValid) && expected > 0.0 && all(prev >= 0.0) && all(prev < float2(renderSize)))
     {
         uint2 tap = uint2(prev);
         float4 moments;
         float4 old = (frame & 1u) ? rasterSpecHistoryA[tap] : rasterSpecHistoryB[tap];
         [branch] if (!all(isfinite(old)) || old.w <= 0.0 || abs(old.w-expected) >= max(0.025,expected*0.003)) return 0.0;
         if (HistoryMatches(s,tap,moments))
-            return float4(old.rgb,(giMode & 8388608u) ? moments.y : 1.0);
+            return float4(old.rgb,(giMode & RasterNrd) ? moments.y : 1.0);
     }
     return 0.0;
 }
@@ -3317,7 +3317,7 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
     if ((s.material.y & (1u<<31)) || litComposite[p].a == 0.0)
     {
         StoreSignal(p,0.0);
-        if (giMode & 32768u) StoreSpecSignal(p,0.0);
+        if (giMode & RasterCompact) StoreSpecSignal(p,0.0);
         return 0u;
     }
     hit = RasterMaterial(s);
@@ -3330,14 +3330,14 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
     // retain its own previous subpixel sample if depth still agrees. Never
     // chain held samples across pixels as the 2x2 update phase rotates.
     float2 reprojection = motion+previousJitter-jitter;
-    bool samePixel = (giMode & 128u) && dot(motion,motion) < 0.01;
-    bool allowMotionReuse = (giMode & 4194304u) != 0u && hit.roughness >= 0.45 && dot(motion, motion) < 25.0;
+    bool samePixel = (giMode & RasterStaticHistory) && dot(motion,motion) < 0.01;
+    bool allowMotionReuse = (giMode & RasterFinalFilter) != 0u && hit.roughness >= 0.45 && dot(motion, motion) < 25.0;
     bool scheduled = RasterRepresentative(p);
     bool rateLimited = false;
     // Let a distant dry receiver defer at most one scheduled update.
     // Alternate whole four-frame cycles so no pixel can starve. Hold only
     // validated, same-pixel history. Skip neither motion nor disocclusions.
-    bool scalable = (hybridInfo.x & 512u) && OrdinaryDiffuseReceiver(hit) && hit.roughness >= 0.72;
+    bool scalable = (hybridInfo.x & HybridDiffuseRate) && OrdinaryDiffuseReceiver(hit) && hit.roughness >= 0.72;
     if (scheduled && samePixel && hit.staticBuilding && hit.t > (scalable ? 6.0 : 12.0) &&
         DiffusePressure() > 0.0 && HybridMatte(hit))
     {
@@ -3350,7 +3350,7 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
         }
     }
     if (RefreshShadow(index)) { scheduled = true; SamplingEvent(5u); }
-    if ((giMode & 20u) == 20u && roughStatic && !scheduled &&
+    if ((giMode & RasterAdaptive) && (giMode & RasterHistoryValid) && roughStatic && !scheduled &&
         s.panes.x == 0x3fffffffu && RasterPaneDistance(s) == 0.0 &&
         (allowMotionReuse || (dot(motion,motion) < 0.25 && (samePixel || all(abs(reprojection) < 0.5)))))
     {
@@ -3360,7 +3360,7 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
             if (rateLimited) ProfileEvent(104u);
             RasterCount(14u);
             StoreSignal(p,float4(old.rgb,-old.w));
-            if (giMode & 32768u)
+            if (giMode & RasterCompact)
             {
                 float4 oldSpec = PreviousSpecSignal(p,s,samePixel);
                 StoreSpecSignal(p,oldSpec.w > 0.0 ? float4(oldSpec.rgb,-oldSpec.w) : 0.0);
@@ -3374,7 +3374,7 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
     return 1u;
 #else
     uint steps = parity == 22u ? 3u : 1u;
-    if (steps > 1u && (giMode & 16u) && !(giMode & 64u))
+    if (steps > 1u && (giMode & RasterAdaptive) && !(giMode & RasterIndependent))
     {
         RayDesc ray = CameraSegment(p);
         float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
@@ -3406,7 +3406,7 @@ void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
     RasterSurface s = rasterSurfaces[index];
     HitInfo hit = RasterMaterial(s);
     RayDesc ray = CameraSegment(p);
-    bool reuse = (giMode & 3u) && RasterRepresentative(p);
+    bool reuse = (giMode & RasterGiMask) && RasterRepresentative(p);
     if (reuse)
     {
         ClearBounceCell(p);
@@ -3422,7 +3422,7 @@ void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
     float3 clean = all(isfinite(bounce)) ? bounce : 0.0;
 #if defined(DXR_COMPACT_KIND)
     float2 motion = resolvedMotion[p]*float2(renderSize);
-    bool samePixel = (giMode & 128u) && dot(motion,motion) < 0.01;
+    bool samePixel = (giMode & RasterStaticHistory) && dot(motion,motion) < 0.01;
 #if DXR_COMPACT_KIND == 0
     StoreSignal(p,float4(clean,firstDistance));
     float4 oldSpec = HybridMatte(hit) ? 0.0 : PreviousSpecSignal(p,s,samePixel);
@@ -3444,14 +3444,14 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint2 p = base+uint2(lane&15u,lane>>4u);
     HitInfo hit;
     uint steps = PrepareBounce(p,hit);
-    if (!steps && all(p < renderSize) && (giMode & 3u) && RasterRepresentative(p))
+    if (!steps && all(p < renderSize) && (giMode & RasterGiMask) && RasterRepresentative(p))
         ClearBounceCell(p);
 
 #ifdef DXR_SINGLE_BOUNCE
     // The host selects this variant only for uniform one-segment paths.
     if (steps) FinishRasterBounce(p,1u);
 #else
-    [branch] if (giMode & 256u)
+    [branch] if (giMode & RasterTileQueue)
     {
         if (!lane) bounceCounts = 0u;
         GroupMemoryBarrierWithGroupSync();
@@ -3510,15 +3510,15 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         uint steps = PrepareBounce(p,h);
         if (!steps)
         {
-            if ((giMode & 3u) && RasterRepresentative(p)) ClearBounceCell(p);
+            if ((giMode & RasterGiMask) && RasterRepresentative(p)) ClearBounceCell(p);
         }
         else
         {
             active = true;
             uint index = p.y*renderSize.x+p.x;
             // Keep both lobes at full rate on sharp and coated surfaces.
-            if (!h.coatCode && !h.flakes && h.roughness >= 0.35 && (giMode & 8388608u) && ((p.x ^ p.y ^ frame) & 1u) &&
-                !((giMode & 3u) && RasterRepresentative(p)) && !RefreshShadow(index))
+            if (!h.coatCode && !h.flakes && h.roughness >= 0.35 && (giMode & RasterNrd) && ((p.x ^ p.y ^ frame) & 1u) &&
+                !((giMode & RasterGiMask) && RasterRepresentative(p)) && !RefreshShadow(index))
             {
                 active = false;
                 StoreSignal(p, float4(0, 0, 0, MissingBounce));
@@ -3727,12 +3727,12 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     if (s.material.y & (1u<<31)) return;
     // The water dispatch has retired. Share its pixel list with clearcoat,
     // keeping the indirect arguments separate even on frames without water.
-    if ((hybridInfo.x & 1032u) == 1032u && (s.material.y & ((1u<<28u)|2048u)) == 2048u && asfloat(s.geometry.x)>0.0)
+    if ((hybridInfo.x & HybridFilmRate) && (hybridInfo.x & HybridCensus) && (s.material.y & ((1u<<28u)|2048u)) == 2048u && asfloat(s.geometry.x)>0.0)
     {
         float candidate=FilmCandidate(RasterMaterial(s));
         if (candidate>0.0 && candidate<=0.08 && asfloat(s.geometry.x)>=28.0) FrameEvent(105u);
     }
-    if ((hybridInfo.x & 2u) && (s.material.y & ((1u<<28u)|2048u)) == 2048u &&
+    if ((hybridInfo.x & HybridFilm) && (s.material.y & ((1u<<28u)|2048u)) == 2048u &&
         asfloat(s.geometry.x) > 0.0 && SharpFilmShare(RasterMaterial(s)) > 0.0)
     {
         uint lanes = WaveActiveCountBits(true);
@@ -3749,7 +3749,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     RayDesc ray = CameraSegment(p);
     float4 signal = CurrentSignal(p);
     float3 bounce = signal.w < 0.0 ? 0.0 : signal.rgb;
-    bool splitSpec = (giMode & 32768u) != 0u;
+    bool splitSpec = (giMode & RasterCompact) != 0u;
     float4 specSignal = splitSpec ? CurrentSpecSignal(p) : 0.0;
     float3 specBounce = (!splitSpec || specSignal.w < 0.0) ? 0.0 : specSignal.rgb;
     bool stable = litComposite[p].a > 0.0;
@@ -3760,7 +3760,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     float3 filteredSpec;
     bool refresh = RefreshShadow(p.y*renderSize.x+p.x);
     float2 endpointMotion = splitSpec ? CurrentMoments(p).xy : 0.0;
-    if (giMode & 8388608u)
+    if (giMode & RasterNrd)
     {
         // RELAX shares one vector. Only steer it for specular-dominated surfaces.
         float2 rm = RasterRoughMetal(s);
@@ -3790,7 +3790,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
         filtered = RasterHistory(p,s,clamp(bounce,0.0,65504.0),z,stable,signal,refresh);
         filteredSpec = splitSpec ? RasterSpecHistory(p,s,clamp(specBounce,0.0,65504.0),z,stable,specSignal,endpointMotion) : 0.0;
     }
-    if (!(giMode & 8u) && stable)
+    if (!(giMode & RasterSpatial) && stable)
         litComposite[p] = float4(min(litComposite[p].rgb+filtered+filteredSpec,65504.0),1.0);
 }
 
@@ -3894,7 +3894,7 @@ void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
 float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
 {
 #ifdef DXR_SPLIT_FILM
-    bool eligible = (giMode & 1024u) && (giMode & 512u) &&
+    bool eligible = (giMode & RasterWorldCache) && (giMode & RasterBounceCache) &&
         !(hybridInfo.x & (ReferenceFrame|NoFilmLighting)) && BroadDielectric(h) &&
         h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
         !surface.moving && !any(surface.shift!=0.0) && dot(view,h.worldNormal)>0.45 && !areaCount;
@@ -3914,7 +3914,7 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
         key = RadianceKey(cell,DiffuseSlot(at,material),h.worldNormal,h.frontFace);
         uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*127.0));
         tag = Hash(CellTag(cell,0u)^Hash(oct.x|(oct.y<<7u))^identity)&65535u;
-        if (giMode & 4u)
+        if (giMode & RasterHistoryValid)
         {
             uint4 old = worldBounce[2u*WorldSlots+((frame^1u)&1u)*FilmLightingSlots+(key&(FilmLightingSlots-1u))];
             float3 value = float3(UnpackHalf2(old.y),f16tof32(old.z&65535u));
@@ -3972,7 +3972,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
     float3 radiance = 0.0;
     HitInfo other = (HitInfo)0;
     bool cached = false;
-    if (found && allowReuse && (hybridInfo.x & 2u) && (giMode & 512u))
+    if (found && allowReuse && (hybridInfo.x & HybridFilm) && (giMode & RasterBounceCache))
         cached = CachedRasterEndpoint(ray,surface,other,radiance,true);
     if (found && !cached) SamplingEvent(29u);
     [branch] if (found && !cached) found = EvaluateSurface(ray,false,surface,transform,other);
@@ -4037,7 +4037,7 @@ void ShadeRasterFilm(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, 
 {
     uint2 p = tid.xy;
     uint job = (group.y*DispatchRow+group.x)*64u+lane;
-    if (hybridInfo.x & 2u)
+    if (hybridInfo.x & HybridFilm)
     {
         if (job >= rasterCounts[FilmJobs]) return;
 #ifdef DXR_SPLIT_FILM
@@ -4122,7 +4122,7 @@ float3 SheetDirectLight(float3 pos, float3 n, float travel)
 void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint2 liveWords = 0u;
-    if ((giMode & 64u) && billboardCount)
+    if ((giMode & RasterIndependent) && billboardCount)
     {
         RayDesc axis;
         float slope = BillboardCone(gid.xy*8u,8u,axis);
@@ -4255,10 +4255,10 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             rasterMotion[p] = imageGuide.velocity;
             // Keep the physical depth through visibility and composition.
             // Export virtual depth for a fully reflective inset only.
-            if (mirror && paneDist <= 0.0 && (giMode & 64u))
+            if (mirror && paneDist <= 0.0 && (giMode & RasterIndependent))
                 rasterDepth[p] = saturate(farClip*(imageGuide.depth-nearClip) /
                     max(1e-6,imageGuide.depth*(farClip-nearClip)));
-            if (giMode & 262144u)
+            if (giMode & RasterExportGuides)
             {
                 rasterDiffuseAlbedo[p] = float4(imageGuide.diffuse,1.0);
                 rasterSpecularAlbedo[p] = float4(imageGuide.specular,1.0);
@@ -4287,13 +4287,13 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             float4 fx = glassSceneColor[p];
             if (all(isfinite(fx)))
             {
-                if ((hybridInfo.x & 8u) && any(fx > 0.0)) FrameEvent(93u);
+                if ((hybridInfo.x & HybridCensus) && any(fx > 0.0)) FrameEvent(93u);
                 colour = colour*(1.0-saturate(fx.a))+max(0.0,fx.rgb);
             }
         }
         // Visibility classified the camera once, before the UAV barrier.
         uint medium = rasterCounts[CameraWaterState];
-        if ((giMode & 64u) && surfaceWetness.w > 0.35 && !water && medium == 0u)
+        if ((giMode & RasterIndependent) && surfaceWetness.w > 0.35 && !water && medium == 0u)
             colour += RainStreaks(ray,reach);
         // Underwater absorption and animated seabed caustics when camera is submerged.
         [branch] if (medium == CameraSubmerged)
@@ -4321,7 +4321,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             code==15u ? float3(0.75,0.1,1.0) : float3(1.0,lerp(0.9,0.04,saturate((float(code)-2.0)/10.0)),0.02);
         colour = tint*(0.4+0.6*abs(dot(ray.Direction,hit.worldNormal)));
     }
-    if ((giMode & 1048576u) && !(giMode & 524288u))
+    if ((giMode & RasterHud) && !(giMode & RasterPostFx))
     {
         float4 hud = hudOverlayTex[p];
         if (hud.a > 0.01 && any(hud.rgb > 0.002))
@@ -4332,7 +4332,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
 
 float3 FilterSpecChannel(uint2 p, RasterSurface s, float3 n, float2 rm, float tolerance, float blur)
 {
-    if (!(giMode & 32768u)) return 0.0;
+    if (!(giMode & RasterCompact)) return 0.0;
     float4 center = CurrentSpecSignal(p);
     if (!(center.w > 0.0)) return 0.0;
     float3 sum = center.rgb;
@@ -4377,7 +4377,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     if (!(center.w > 0.0)) return;
 #elif defined(DXR_FILTER_WIDE)
     float4 center = ScratchSignal(p);
-    bool threePass = (giMode & 4194304u) != 0u;
+    bool threePass = (giMode & RasterFinalFilter) != 0u;
     if (!(center.w > 0.0))
     {
         if (threePass) filterScratch[p] = 0.0;
@@ -4385,7 +4385,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     }
 #else
     float4 center = CurrentSignal(p);
-    bool twoPass = (giMode & 131072u) != 0u;
+    bool twoPass = (giMode & RasterWideFilter) != 0u;
     if (!(center.w > 0.0))
     {
         if (twoPass) StoreScratchSignal(p,0.0);
@@ -4396,8 +4396,8 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float3 n = UnpackOctUint(s.geometry.y);
     float2 rm = RasterRoughMetal(s);
     float3 base = float3(UnpackHalf2(s.geometry.z),UnpackHalf2(s.geometry.w).x);
-    bool splitSpec = (giMode & 32768u) != 0u;
-    bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    bool splitSpec = (giMode & RasterCompact) != 0u;
+    bool demod = (giMode & RasterDemod) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base,0.04);
     float3 centerDemod = demod ? center.rgb/baseSafe : center.rgb;
     float3 sum = centerDemod;
@@ -4410,7 +4410,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     // automatically receive wider spatial variance tolerance to crush disocclusion noise.
     float tempSigma = 0.0;
     float disoccBoost = 1.0;
-    if (giMode & 4194304u)
+    if (giMode & RasterFinalFilter)
     {
         float4 mom = CurrentMoments(p);
         float baseL = max(dot(baseSafe, float3(0.2126, 0.7152, 0.0722)), 0.04);
@@ -4562,18 +4562,18 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
         RasterSurface other = rasterSurfaces[uint(q.y)*renderSize.x+uint(q.x)];
         if (!CompatibleRasterFilter(s,other)) continue;
         if ((other.material.y ^ s.material.y) & ~0xc0u) continue;
-        if (!(giMode & 512u) && other.material.z != s.material.z) continue;
+        if (!(giMode & RasterBounceCache) && other.material.z != s.material.z) continue;
         float alignment = dot(n,UnpackOctUint(other.geometry.y));
         float2 delta = abs(rm-RasterRoughMetal(other));
         float3 albedo = float3(UnpackHalf2(other.geometry.z),UnpackHalf2(other.geometry.w).x);
-        float alignWeight = (giMode & 16384u) ? smoothstep(0.94,0.99,alignment) : smoothstep(0.95,0.998,alignment);
+        float alignWeight = (giMode & RasterDemod) ? smoothstep(0.94,0.99,alignment) : smoothstep(0.95,0.998,alignment);
         float weight = alignWeight*(1.0-dz/tolerance)*
             saturate(1.0-6.0*max(delta.x,delta.y))*saturate(1.0-4.0*RadiancePeak(abs(base-albedo)));
-        weight *= (giMode & 16384u) ? lerp(0.18,0.7,blur) : lerp(0.04,0.65,blur);
+        weight *= (giMode & RasterDemod) ? lerp(0.18,0.7,blur) : lerp(0.04,0.65,blur);
         neighborWeight += weight;
         neighborSum += weight*tap.rgb;
     }
-    if ((giMode & 16384u) && neighborWeight > 0.25)
+    if ((giMode & RasterDemod) && neighborWeight > 0.25)
     {
         float3 avg = neighborSum/neighborWeight;
         sum = min(sum,max(avg*2.5,0.15));
@@ -4768,7 +4768,7 @@ void PostFxRaster(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         finalRgb = lerp(finalRgb, vigColor * max(luma, 0.15), edge * postFxScreen.w);
     }
     finalRgb *= (1.0 - saturate(postFxGrade.w));
-    if (giMode & 1048576u)
+    if (giMode & RasterHud)
     {
         float4 hud = hudOverlayTex[p];
         if (hud.a > 0.01 && any(hud.rgb > 0.002))
@@ -4834,7 +4834,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     if (any(p >= renderSize)) return;
     RasterSurface s = rasterSurfaces[p.y * renderSize.x + p.x];
     float4 diffSig = CurrentSignal(p);
-    bool splitSpec = (giMode & 32768u) != 0u;
+    bool splitSpec = (giMode & RasterCompact) != 0u;
     float4 specSig = splitSpec ? CurrentSpecSignal(p) : 0.0;
     bool missing = diffSig.w < 0.0;
     diffSig.w = abs(diffSig.w);
@@ -4850,7 +4850,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     float3 n = UnpackOctUint(s.geometry.y);
     float2 rm = RasterRoughMetal(s);
     float3 base = float3(UnpackHalf2(s.geometry.z), UnpackHalf2(s.geometry.w).x);
-    bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    bool demod = (giMode & RasterDemod) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base, 0.04);
     float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
     HitInfo receiver = RasterMaterial(s);
@@ -4987,8 +4987,8 @@ void ResolveNrd(uint3 tid : SV_DispatchThreadID)
     if (isSky) return;
     float2 rm = RasterRoughMetal(s);
     float3 base = float3(UnpackHalf2(s.geometry.z), UnpackHalf2(s.geometry.w).x);
-    bool splitSpec = (giMode & 32768u) != 0u;
-    bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
+    bool splitSpec = (giMode & RasterCompact) != 0u;
+    bool demod = (giMode & RasterDemod) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base, 0.04);
 #ifdef DXR_NRD_RAW
     // Validation failed before dispatch. Prepared inputs are still UAVs
@@ -5011,7 +5011,7 @@ void ResolveNrd(uint3 tid : SV_DispatchThreadID)
     if (!all(isfinite(sunAdd))) sunAdd = 0.0;
     float3 direct = litComposite[p].rgb;
 #ifndef DXR_NRD_RAW
-    [branch] if ((giMode & 64u) && MovingSkin(s))
+    [branch] if ((giMode & RasterIndependent) && MovingSkin(s))
         direct = DiffuseSkinLight(p,s,base,sunAdd,direct);
     else
 #endif
