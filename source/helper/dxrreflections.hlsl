@@ -275,7 +275,7 @@ static const uint GeometryHeader = 655376u;
 // Separate from the two indirect argument lists and their draw counters.
 // Four unconditional totals, then optional diagnostics. Keep in sync with
 // FrameCounterOffset and FrameCounterWords in dxrraster.inl.
-static const uint FrameCounterBase = GeometryHeader + 2050u;
+static const uint FrameCounterBase = GeometryHeader + 2u + 7u*512u;
 void FrameEvent(uint id)
 {
     // One id per call site so that all participating lanes agree.

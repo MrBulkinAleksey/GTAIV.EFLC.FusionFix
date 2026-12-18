@@ -118,6 +118,16 @@ void EmitDraw(Packet p, bool second)
     commands.Store4(address+24u,uint4(p.count,1u,0u,0u));
 }
 
+// A cover may produce many packets. Collect independent bits so a
+// single visible child keeps the entire placement eligible next frame.
+void ReportPlacement(Packet p,uint bin)
+{
+    if (!p.reserved) return;
+    uint bit=p.reserved-1u;
+    uint word=655376u+1u+4u*512u+bin*512u+(bit>>5u);
+    commands.InterlockedOr(word*4u,1u<<(bit&31u));
+}
+
 [numthreads(64,1,1)]
 void CullScene(uint tid : SV_DispatchThreadID)
 {
@@ -152,6 +162,7 @@ void CullScene(uint tid : SV_DispatchThreadID)
         }
         if (outside)
         {
+            if (phase != 2u) ReportPlacement(p,2u);
             if (row && phase != 2u) commands.InterlockedAdd(row+4u,1u);
             return;
         }
@@ -161,6 +172,7 @@ void CullScene(uint tid : SV_DispatchThreadID)
         {
             if (Hidden(low,high,depth))
             {
+                ReportPlacement(p,1u);
                 commands.InterlockedAdd(44u,1u);
                 if (row) commands.InterlockedAdd(row+8u,1u);
                 return;
@@ -173,6 +185,7 @@ void CullScene(uint tid : SV_DispatchThreadID)
         commands.InterlockedAdd(row+12u,1u);
         commands.InterlockedAdd(row+16u,p.count/3u);
     }
+    ReportPlacement(p,0u);
     EmitDraw(p,phase == 2u);
 }
 

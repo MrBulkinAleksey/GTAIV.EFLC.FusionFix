@@ -12,6 +12,7 @@
 #include <bitset>
 #include <cmath>
 #include <climits>
+#include <cstdio>
 #include <map>
 #include <iterator>
 #include <cstring>
@@ -149,6 +150,13 @@ namespace DxrScene
                 changedGroups={};
                 const auto built = Build(warmingUp);
                 QueryPerformanceCounter(&end);
+                detail.tlas=unsigned(rebuilt!=oldRebuild) | (unsigned(updated!=oldUpdate)<<1) | (unsigned(skipped!=oldSkip)<<2);
+                if (DetailEnabled())
+                {
+                    LARGE_INTEGER hz{};
+                    if (QueryPerformanceFrequency(&hz))
+                        detail.control.buildMs=float((end.QuadPart-begin.QuadPart)*1000.0/hz.QuadPart);
+                }
                 const bool profileScene = (shared->Frame.Flags & Protocol::ReflectionFlags::Profile) &&
                     (shared->Frame.Fx.Debug==21u || shared->Frame.Fx.Debug==22u);
                 if (profileScene)
@@ -188,6 +196,10 @@ namespace DxrScene
                         detail.levels[0],detail.levels[1],detail.levels[2],detail.original,detail.triangles,
                         detail.shifted,detail.peak*1000.f);
                     const auto& d=detail.distribution;
+                    log("DX12 lod_frame=%u error_scale=%.3f page_bytes=%llu page_budget=%llu occluded=%u outside=%u "
+                        "shared_blas=%u cached_blas=%u coarse_half=%u coarse_quarter=%u coarse_tenth=%u fallback=%u rejected=%u",
+                        shared->Frame.FrameIndex,detail.control.scale,detail.bytes,detail.budget,d.occluded,d.outside,
+                        d.shared,d.cached,detail.levels[3],detail.levels[4],detail.levels[5],d.fallbacks,d.rejected);
                     log("Geometry selection frame %u tick %u: candidates %u, ranked %u, requests %u, builds %u, reduced page targets %u, LOD triangles %u/%u/%u",
                         shared->Frame.FrameIndex,unsigned(buildTick),d.candidates,d.ranked,d.requests,d.builds,d.reduced,d.lod[0],d.lod[1],d.lod[2]);
                     log("Geometry feedback (objects: source -> shown triangles): camera %u: %u -> %u, specular %u: %u -> %u, indirect %u: %u -> %u, shadow %u: %u -> %u, no hit %u: %u -> %u",
@@ -250,6 +262,76 @@ namespace DxrScene
         {
             return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
         }
+        struct GeometryStats
+        {
+            float buildMs,scale;
+            uint64_t bytes,budget;
+            unsigned placed,active,source,shown,occluded,outside,shared,cached,builds,waiting,deferred,rejected;
+            unsigned halfCount,quarterCount,tenthCount;
+            unsigned tlas;
+        };
+        GeometryStats GeometryTimings() const
+        {
+            const auto& d=detail.distribution;
+            return {detail.control.buildMs,detail.control.scale,detail.bytes,detail.budget,
+                placedInstances,detail.active,detail.original,detail.triangles,d.occluded,d.outside,
+                d.shared,d.cached,d.builds,detail.waiting,detail.deferred,d.rejected,
+                detail.levels[3],detail.levels[4],detail.levels[5],detail.tlas};
+        }
+
+        // Called only during a frozen offline inspection. Keep placement
+        // indices in producer order even when the TLAS is compacted.
+        void InspectGeometry(std::FILE* out) const
+        {
+            std::fprintf(out,"index,mesh,owner,flags,dynamic,camera,x,y,z,source_triangles,source_bytes,channels,texture,"
+                "visibility,hit_priority,shown_triangles,cover_bytes,pages0,pages1,pages2,half,quarter,tenth,"
+                "resident0,resident1,resident2,resident_half,resident_quarter,resident_tenth,pending,max_error_m\n");
+            auto it=detail.layout.begin();
+            for (unsigned i=0;i<shared->InstanceCount;++i)
+            {
+                const auto& item=shared->Instances[i];
+                auto base=bottoms.find(item.Id);
+                unsigned count[6]{},resident[6]{},pending=0,triangles=0,priority=0;
+                uint64_t bytes=0;
+                float error=0;
+                if (auto asset=detail.assets.find(item.Id);asset!=detail.assets.end())
+                {
+                    const auto& slots=asset->second.slots;
+                    for (size_t p=0;p<slots.size();++p)
+                        for (unsigned j=0;j<3;++j)
+                        {
+                            const auto& v=slots[p].variants[j];
+                            pending+=v.pending!=nullptr;
+                            resident[(p+1==slots.size()?3:0)+j]+=detail.pages.contains(v.id);
+                        }
+                }
+                while (it!=detail.layout.end() && it->first==i)
+                {
+                    const auto& page=detail.pages.at(it++->second);
+                    ++count[page.detailLevel];
+                    triangles+=page.indices/3;
+                    bytes+=page.bytes;
+                    error=(std::max)(error,page.deviation*Protocol::Detail::Scale(item));
+                    priority=(std::max)(priority,detail.feedback.Priority(page.triangleOffset));
+                }
+                const auto visibility=detail.feedback.Hidden(unsigned(Protocol::Detail::Placement(item)&16383u));
+                const auto* b=base==bottoms.end()?nullptr:&base->second;
+                if (!triangles && b && !item.ResidencyOnly())
+                {
+                    triangles=b->indices/3;
+                    priority=detail.feedback.Priority(b->triangleOffset);
+                }
+                std::fprintf(out,"%u,%016llx,%u,%u,%u,%u,%.6f,%.6f,%.6f,%u,%llu,%u,%u,%s,%u,%u,%llu",
+                    i,static_cast<unsigned long long>(item.Id),item.Owner,item.Flags,unsigned(i<shared->DynamicCount),
+                    unsigned(item.CameraVisible()),item.Transform[0][3],item.Transform[1][3],item.Transform[2][3],
+                    b?b->indices/3:0u,b?b->bytes:0ull,b?b->sourceFlags:0u,item.DiffuseTextureSlot,
+                    visibility==2?"outside":visibility==1?"occluded":"visible_or_unknown",priority,triangles,bytes);
+                for (auto v:count) std::fprintf(out,",%u",v);
+                for (auto v:resident) std::fprintf(out,",%u",v);
+                std::fprintf(out,",%u,%.7f\n",pending,error);
+            }
+        }
+
         void MarkFailed()
         {
             shared->Result = Protocol::Status::Failed;
@@ -259,9 +341,22 @@ namespace DxrScene
         ID3D12Resource* ShadowTop() const { return shadowCount ? shadowTop.Get() : Top(); }
         ID3D12Resource* PaneTop() const { return subsetCounts[0] ? subsets[0].Get() : Top(); }
         ID3D12Resource* EmitterTop() const { return subsetCounts[1] ? subsets[1].Get() : Top(); }
-        void ReadDetailFeedback(const void* data) const
+        void ReadDetailFeedback(const void* data,uint32_t frame) const
         {
             std::memcpy(&detail.feedback,data,sizeof(detail.feedback));
+            detail.feedbackFrame=frame;
+        }
+        void DetailTiming(float gpuMs,float target) const
+        {
+            detail.control.gpuRatio=target>0.f?gpuMs/target:0.f;
+        }
+        void SetDetailScale(float scale)
+        {
+            if (detail.control.fixed!=scale)
+            {
+                detail.control.fixed=scale;
+                detail.stable.clear();
+            }
         }
         void DetailViewport(UINT height) const { detail.halfHeight=0.5f*float(height); }
         bool DetailEnabled() const { return (sceneEpoch & Protocol::DetailEpoch)!=0; }
@@ -669,6 +764,7 @@ namespace DxrScene
             uint64_t availableAfter = 0;
             bool flatDetail = false;
             unsigned detailLevel = 0;
+            uint64_t pageKey = 0;
             float deviation = 0;
             uint32_t unusedSince = 0;
             uint32_t instanceMasks = 0; // conservative union for in-place BLAS updates
@@ -3605,7 +3701,8 @@ namespace DxrScene
                 {
                     const float millimetres=bottom.deviation*Protocol::Detail::Scale(instance)*1000.f;
                     const uint32_t code=bottom.detailLevel<2 ? bottom.detailLevel :
-                        2u+uint32_t((std::min)(13.f,millimetres*2.f));
+                        bottom.detailLevel>=3 ? 10u+bottom.detailLevel :
+                        2u+uint32_t((std::min)(10.f,millimetres*2.f));
                     meta.poseDeltaOffset=0x80000000u|code;
                 }
                 meta.materialSlots = instance.MaterialSlots;
@@ -3711,6 +3808,11 @@ namespace DxrScene
                     if (desc.InstanceMask & CameraMask)
                     {
                         p.instance = placed;
+                        if (DetailEnabled() && i>=dynamic)
+                        {
+                            const auto key=detail.active?detail.keys[i]:Protocol::Detail::Placement(instance);
+                            p.reserved=1u+uint32_t(key&16383u);
+                        }
                         p.count = bottom.indices;
                         p.flags = (bottom.dynamic ? 1u : 0u) | (bottom.dynamic || i < dynamic ? 2u : 0u) |
                             (bottom.cutout || (meta.surface & Protocol::SurfaceFlags::LodTransition) ? 4u : 0u);

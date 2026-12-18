@@ -64,6 +64,9 @@ namespace RenderScene::DX12
         }
         void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
         const RasterTimings& LastRasterTimings() const { return pass.LastRasterTimings(); }
+        void SetDetailScale(float scale) { if (scene) scene->SetDetailScale(scale); }
+        auto GeometryTimings() const { return scene->GeometryTimings(); }
+        void InspectGeometry(std::FILE* out) const { scene->InspectGeometry(out); }
         bool Ready() const { return Frame() && scene->HasTop(); }
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }
         const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }

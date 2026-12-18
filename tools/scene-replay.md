@@ -200,6 +200,19 @@ texture 67aabbcc00112233 256 256 paint.rgba
 
 Use a filename without spaces for pixel data. Imported mask replacements should use alpha values of 0 or 255. The file must contain exactly width × height × 4 bytes in RGBA order with the original colour-space convention. The replacement preserves slot dimensions and participates in opacity-map generation. Colour and texture keys use the original bytes. Slots can be reused during streaming. A mesh override applies to all its non-emissive instances. Each scalar is in [0,1]. An override replaces any previous procedural material profile. The original archive is never modified.
 
+## Geometry studies
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-lod-sweep street.ffscene lod.csv 22 180 30" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-geometry street.ffscene meshes.csv 22 180 2" -Wait
+```
+
+Both commands restore the archive up to the selected frame and resubmit the same placements and pose. They enable independent camera geometry detail. Mode defaults to 21, frame 0 selects the last frame. Use a fresh CSV path. Both require DXR.
+
+The sweep starts at the original mesh (scale 0), then measures relative error multipliers 1, 2, 4, 8, 16, 32, 16, 8, 4, 2, 1. Each step discards 24 warmup draws. The last argument chooses 1 to 600 measured draws per step, default 30. Group samples by step and compare median and p95 of `camera_gpu_ms` and `build_cpu_ms` separately. The former sums camera GPU intervals. The latter measures CPU scene submission including waits. Neither measures present time. Check pending loads, BLAS builds and TLAS decisions before comparing the two directions. Triangle columns cover placements using page replacements. Scale zero has no replacements.
+
+The inspector's last argument selects a fixed multiplier from 1 to 32, default 1. It writes one row per producer placement after warmup. Mesh ID, owner, transform translation, source channel flags, texture slot, approximate visibility and hit priority identify the instance. Page counts and resident variants are separate. Shared byte sizes repeat across placements. Hit priorities run from 0 for no feedback through shadow, diffuse and glossy to 4 for camera. A missing raster report counts as unknown.
+
 ## Frozen PT reference
 
 ```powershell

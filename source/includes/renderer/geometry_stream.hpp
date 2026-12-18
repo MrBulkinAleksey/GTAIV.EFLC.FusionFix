@@ -1,5 +1,5 @@
 #pragma once
-#include "geometry_detail.hpp"
+#include "geometry_reduce.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -18,15 +18,62 @@ namespace RenderScene::Detail
     {
         static constexpr unsigned Words=512;
         uint32_t bits[4][Words]{};
-        unsigned Priority(uint32_t offset) const
+        // Raster pass bins use placement keys shared by all pages of a
+        // cover. A visible bit wins over any occluded/off-screen siblings.
+        uint32_t raster[3][Words]{};
+        unsigned Hidden(unsigned bit) const
+        {
+            unsigned word=bit/32, flag=1u<<(bit%32);
+            if (raster[0][word]&flag) return 0;
+            if (raster[1][word]&flag) return 1;
+            return (raster[2][word]&flag)?2u:0u;
+        }
+        unsigned Priority(uint32_t offset,bool ignoreCamera=false) const
         {
             uint32_t bit=(offset*2654435761u)>>18;
-            for (unsigned lane=0;lane<4;++lane)
+            for (unsigned lane=ignoreCamera?1u:0u;lane<4;++lane)
                 if (bits[lane][bit/32]&(1u<<(bit%32))) return 4-lane;
             return 0;
         }
     };
-    static_assert(sizeof(Feedback)==8192);
+    static_assert(sizeof(Feedback)==14336);
+
+    inline uint64_t Placement(const Instance& item)
+    {
+        uint64_t hash=item.Id^uint64_t(item.Owner);
+        for (auto& row:item.Transform)
+            for (float v:row) hash=(hash^std::bit_cast<uint32_t>(v))*1099511628211ull;
+        return hash^(hash>>32);
+    }
+
+    struct DetailControl
+    {
+        float scale=1, fixed=0, gpuRatio=0, buildMs=0;
+        unsigned hot=0,cool=0;
+        void Observe(float occupancy,bool backlog)
+        {
+            if (fixed>0) { scale=fixed; return; }
+            // Require repeated pressure. One upload spike or a slow lighting
+            // pass alone must not lower geometry quality.
+            bool busy=backlog || buildMs>2.5f || (gpuRatio>1.15f && buildMs>1.f);
+            hot=(occupancy>0.85f || (busy && occupancy>0.5f))?hot+1:0;
+            cool=occupancy<0.7f && !busy?cool+1:0;
+            if (hot>=6) { scale=(std::min)(4.f,scale*1.08f); hot=0; }
+            if (cool>=20) { scale=(std::max)(1.f,scale*0.96f); cool=0; }
+        }
+        // Coarse targets are whole meshes. Specular feedback protects
+        // reflected objects even when the primary view cannot see them.
+        unsigned Coarse(float diameter,unsigned hidden,unsigned priority) const
+        {
+            float pixels=diameter/scale;
+            if (priority==3 || (priority==4 && pixels>16.f)) return 0;
+            if (!hidden && pixels>32.f) return 0;
+            if (priority==4) return 3u;
+            if (priority==2) return pixels<24.f?4u:3u;
+            if (priority==1) return pixels<12.f?5u:4u;
+            return pixels<16.f?5u:pixels<64.f?4u:3u;
+        }
+    };
     inline V World(const Instance& inst,V p)
     {
         auto row=[&](const float* m){ return m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3]; };
@@ -86,12 +133,12 @@ namespace RenderScene::Detail
             return (std::max)(0.f,Length(d-line*t)-r)+t*5.f;
         }
         unsigned Level(const Instance& instance,Region bounds,unsigned feedback,unsigned prior,
-                       bool hybridStatic=false,float peak=-1.f,unsigned* reduced=nullptr) const
+                       bool hybridStatic=false,float peak=-1.f,unsigned* reduced=nullptr,float errorScale=1.f) const
         {
             float s=Scale(instance);
             float d=Distance(World(instance,bounds.centre),bounds.radius*s);
             if (!valid || !(d<36.f) || !(s>0)) return 0;
-            const float pixels=focal*bounds.error*s/(0.25f+d);
+            const float pixels=focal*bounds.error*s/((0.25f+d)*errorScale);
             float importance=feedback>=3 ? 1.f : (feedback?0.65f:0.5f);
             float displacement=pixels;
             if (hybridStatic && feedback<3 && d>4.f)
@@ -133,7 +180,9 @@ namespace RenderScene::Detail
     }
     inline uint64_t PageKey(uint64_t asset,unsigned part,unsigned level)
     {
-        return Mix(asset^Mix(part*4u+level));
+        // Keep keys for existing fine pages. Coarse BLAS cover the
+        // entire mesh and occupy a disjoint domain.
+        return Mix(asset^Mix(level>=3 ? 0x7265647563650000ull+level : uint64_t(part)*4+level));
     }
     inline uint64_t Cell(V p)
     {
@@ -300,6 +349,7 @@ namespace RenderScene::Detail
         Source src;
         uint64_t key=0;
         std::vector<Region> bounds;
+        bool canRefine=false;
         std::atomic<bool> ready=false;
     };
 
@@ -355,8 +405,9 @@ namespace RenderScene::Detail
                         asset.key=ContentKey(asset.src);
                         if (auto* graph=topology())
                         {
-                            if (std::any_of(graph->groups.begin(),graph->groups.end(),
-                                [](const auto& group){ return group.region.error>0; }))
+                            asset.canRefine=std::any_of(graph->groups.begin(),graph->groups.end(),
+                                [](const auto& group){ return group.region.error>0; });
+                            if (asset.canRefine || graph->faces.size()>=32)
                             {
                                 for (auto& group:graph->groups) asset.bounds.push_back(group.region);
                                 if (job.cell) disk.Remember(job.cell,asset.key,asset.src);
@@ -371,7 +422,7 @@ namespace RenderScene::Detail
                         if (page.mesh.Vertices) ++diskHits;
                         else if (auto* graph=topology())
                         {
-                            page=graph->Bake(job.part,job.level,[&](V uv){return height(asset.src.profile,uv);},asset.src.profile!=0);
+                            page=job.level>=3 ? Reduce(*graph,job.level) : graph->Bake(job.part,job.level,[&](V uv){return height(asset.src.profile,uv);},asset.src.profile!=0);
                             if (page.mesh.Vertices) { disk.Write(key,page); ++generated; }
                         }
                         if (page.mesh.Vertices && job.cell) disk.Record(job.cell,key);

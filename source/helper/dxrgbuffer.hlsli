@@ -3915,7 +3915,8 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     {
         uint code = (s.geometry.y & 3u) | ((s.geometry.y >> 14u) & 12u);
         float3 tint = code == 0u ? float3(0.35,0.35,0.35) : code == 1u ? float3(0.0,0.9,1.0) :
-            float3(1.0,lerp(0.9,0.04,saturate((float(code)-2.0)/13.0)),0.02);
+            code==13u ? float3(0.15,0.95,0.25) : code==14u ? float3(0.05,0.3,1.0) :
+            code==15u ? float3(0.75,0.1,1.0) : float3(1.0,lerp(0.9,0.04,saturate((float(code)-2.0)/10.0)),0.02);
         colour = tint*(0.4+0.6*abs(dot(ray.Direction,hit.worldNormal)));
     }
     if ((giMode & 1048576u) && !(giMode & 524288u))

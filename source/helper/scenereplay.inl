@@ -507,13 +507,8 @@ namespace SceneReplay
         }
     };
 
-    void Benchmark(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
-                   const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit)
+    void FreezeView(RS::FrameData& frame)
     {
-        using Timing = RS::DX12::RasterTimings;
-        constexpr unsigned Warmup = 12, Samples = 60;
-        std::array<Timing,Samples> samples{};
-        auto& frame = packet.Frame;
         // Hold the view still while advancing the random sequence and history.
         for (int i=0; i<4; ++i)
         {
@@ -525,6 +520,70 @@ namespace SceneReplay
         std::memcpy(frame.PreviousJitter,frame.Jitter,sizeof(frame.Jitter));
         frame.Flags &= ~RS::ReflectionFlags::ResetCache;
         frame.Flags |= RS::ReflectionFlags::HistoryValid;
+    }
+
+    void GeometryStudy(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
+        const Settings& settings, const Path& output, bool sweep, unsigned parameter)
+    {
+        auto& frame=packet.Frame;
+        FreezeView(frame);
+        auto file=Open(output,L"wbx");
+        auto* csv=file.get();
+        if (sweep)
+            std::fprintf(csv,"step,scale,frame,build_cpu_ms,camera_gpu_ms,visibility_ms,direct_ms,placed,active_pages,"
+                "source_triangles,shown_triangles,half,quarter,tenth,occluded,outside,shared,cached,builds,waiting,"
+                "deferred,rejected,page_bytes,budget_bytes,tlas_rebuild,tlas_update,tlas_skip\n");
+        // Start with the unmodified source, then traverse both directions
+        // to expose asymmetric cache misses. Keep frame jitter and pose fixed.
+        constexpr int sequence[]={-1,1,2,4,8,16,32,16,8,4,2,1};
+        const unsigned samples=sweep?parameter:1u;
+        packet.GeometryBytes=packet.TextureBytes=0;
+        packet.MotionOnly=1;
+        for (unsigned step=0;step<(sweep?std::size(sequence):1u);++step)
+        {
+            player.camera.SetDetailScale(sweep?float(sequence[step]):float(parameter));
+            auto prior=player.camera.GeometryTimings();
+            // Each query readback is for the preceding submission. Keep its
+            // scene stats and TLAS decisions paired even on the drain draw.
+            constexpr unsigned warmup=24;
+            for (unsigned i=0;i<=warmup+samples;++i)
+            {
+                auto serial=player.camera.LastRasterTimings().sequence;
+                ++frame.FrameIndex;
+                ++packet.FrameSerial;
+                ++packet.Serial;
+                Require(player.camera.Update(packet,player.device.device.Get(),player.device.queue.Get(),Log),
+                    "geometry study scene update failed");
+                Require(player.Draw(record,settings,false),"geometry study draw failed");
+                auto current=player.camera.GeometryTimings();
+                if (sweep && i>warmup)
+                {
+                    const auto& timing=player.camera.LastRasterTimings();
+                    Require(timing.sequence!=serial && timing.frame+1u==frame.FrameIndex && timing.mode==frame.Fx.Debug,
+                        "missing or stale geometry study timings");
+                    double gpu=0;
+                    for (auto ms:timing.ms) gpu+=ms;
+                    std::fprintf(csv,"%u,%.3f,%u,%.6f,%.6f,%.6f,%.6f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u\n",
+                        step,prior.scale,timing.frame,prior.buildMs,gpu,timing.ms[1],timing.ms[8],prior.placed,
+                        prior.active,prior.source,prior.shown,prior.halfCount,prior.quarterCount,prior.tenthCount,
+                        prior.occluded,prior.outside,prior.shared,prior.cached,prior.builds,prior.waiting,prior.deferred,
+                        prior.rejected,prior.bytes,prior.budget,prior.tlas&1u,(prior.tlas>>1u)&1u,(prior.tlas>>2u)&1u);
+                }
+                prior=current;
+            }
+            if (!sweep) player.camera.InspectGeometry(csv);
+            Require(!std::ferror(csv) && std::fflush(csv)==0,"geometry CSV write failed");
+        }
+    }
+
+    void Benchmark(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
+                   const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit)
+    {
+        using Timing = RS::DX12::RasterTimings;
+        constexpr unsigned Warmup = 12, Samples = 60;
+        std::array<Timing,Samples> samples{};
+        auto& frame = packet.Frame;
+        FreezeView(frame);
         // Renderer<1> reads the preceding frame at the next slot reuse.
         // Discard the first draw and the warmup, then drain the last sample.
         for (unsigned i=0; i<=Warmup+Samples; ++i)
@@ -606,6 +665,8 @@ namespace SceneReplay
 
     int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade, uint32_t legacyDisplay)
     {
+        const bool sweep = argc>=2 && std::wstring_view(argv[1])==L"--scene-lod-sweep";
+        const bool study = sweep || (argc>=2 && std::wstring_view(argv[1])==L"--scene-geometry");
         const bool replay = argc>=2 && std::wstring_view(argv[1])==L"--scene-replay";
         const bool benchmark = argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark";
         const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
@@ -651,6 +712,9 @@ namespace SceneReplay
             Inspect(reader,*packet,output);
             return 0;
         }
+        Require(!study || argc<=7,"geometry expects input, CSV, optional mode, frame and samples or scale");
+        const unsigned parameter=study && argc>6?Number(argv[6]):(sweep?30u:1u);
+        Require(!study || (parameter>0 && parameter<=(sweep?600u:32u)),"invalid geometry study setting");
         const uint32_t samples = reference && argc>4 ? Number(argv[4]) : 64u;
         Require(samples>0,"reference needs at least one sample");
         const uint32_t mode = reference ? 22u : argc>4 ? Number(argv[4]) : 21u;
@@ -658,11 +722,11 @@ namespace SceneReplay
         uint32_t last = argc>5 ? Number(argv[5]) : 0;
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
-        Require(!benchmark || mode==21u || mode==22u,"benchmark requires mode 21 or 22");
+        Require(!(benchmark || study) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
         const bool overrideSampling = (benchmark || replay) && argc>9;
         const uint32_t sampling = overrideSampling ? Number(argv[9]) : 0u;
         Require(!(sampling & ~RS::CameraSampling::Interactive),"invalid camera sampling mask");
-        const uint32_t history = !benchmark && argc>6 ? Number(argv[6]) : 0;
+        const uint32_t history = !study && !benchmark && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;
         if (overrideMask)
@@ -696,7 +760,14 @@ namespace SceneReplay
             if (f.Tickers.Count && !(f.Tickers.LensReplayMask & 128u))
                 f.Tickers.LensReplayMask |= legacyDisplay;
             if (preview && i+1==last) *preceding = f;
-            if ((benchmark || reference) && i==last) selected = r;
+            if ((benchmark || reference || study) && i==last) selected = r;
+            if (study)
+            {
+                f.SceneEpoch|=RS::DetailEpoch;
+                packet->RasterDisabled|=RS::RasterDisable::ScreenInputs;
+                packet->RasterDisabled&=~RS::RasterDisable::PinDetail;
+                f.Flags&=~RS::ReflectionFlags::Profile;
+            }
             if (overrideSampling)
             {
                 Require(RS::IndependentCamera(mode,packet->RasterDisabled),"sampling needs an independent camera");
@@ -742,6 +813,11 @@ namespace SceneReplay
             if (i+history>=last) drawn = player->Draw(r,settings,!drawn);
         }
         Require(drawn,"no drawable geometry at selected frame");
+        if (study)
+        {
+            GeometryStudy(*player,*packet,selected,settings,output,sweep,parameter);
+            return 0;
+        }
         if (benchmark)
         {
             Benchmark(*player,*packet,selected,settings,mode,last,output,resubmit!=0);

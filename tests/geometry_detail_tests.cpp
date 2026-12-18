@@ -343,3 +343,84 @@ TEST(detail_disk_cache_rejects_corruption_and_slot_collisions)
     }
     fs::remove_all(root);
 }
+
+TEST(detail_whole_mesh_reduction_locks_open_edges_and_keeps_winding)
+{
+    D::Source source;
+    constexpr unsigned side=13;
+    for (unsigned y=0;y<side;++y)
+        for (unsigned x=0;x<side;++x)
+            for (float v:{float(x),float(y),0.f}) source.words.push_back(std::bit_cast<uint32_t>(v));
+    for (unsigned y=0;y+1<side;++y)
+        for (unsigned x=0;x+1<side;++x)
+        {
+            unsigned i=y*side+x;
+            source.words.insert(source.words.end(),{i,i+1,i+side,i+1,i+1+side,i+side});
+        }
+    source.mesh={45,side*side,6*(side-1)*(side-1),0,0};
+    D::Topology mesh;
+    CHECK(mesh.Build(source));
+    unsigned previous=source.mesh.Indices;
+    for (unsigned level:{3u,4u,5u})
+    {
+        auto page=D::Reduce(mesh,level);
+        CHECK(page.Valid());
+        if (!page.Valid()) return;
+        CHECK(page.mesh.Indices<source.mesh.Indices && page.mesh.Indices<=previous);
+        CHECK(page.deviation==0.f);
+        previous=page.mesh.Indices;
+        unsigned edges=0;
+        for (unsigned i=0;i<page.mesh.Vertices;++i)
+        {
+            auto v=Position(page,i);
+            edges+=v.x==0 || v.y==0 || v.x==side-1 || v.y==side-1;
+        }
+        CHECK(edges==4*(side-1));
+        const auto* indices=page.words.data()+3*page.mesh.Vertices;
+        float area=0;
+        for (unsigned i=0;i<page.mesh.Indices;i+=3)
+        {
+            auto a=Position(page,indices[i]),b=Position(page,indices[i+1]),c=Position(page,indices[i+2]);
+            float twice=D::Cross(b-a,c-a).z;
+            CHECK(twice>0);
+            area+=twice*0.5f;
+        }
+        CHECK(area==float((side-1)*(side-1)));
+    }
+    CHECK(!D::Reduce(mesh,2).Valid());
+    CHECK(D::PageKey(123,0,3)!=D::PageKey(123,1,0));
+    CHECK(D::PageKey(123,0,5)!=D::PageKey(123,0,4));
+}
+
+TEST(detail_placement_feedback_and_budget_hysteresis)
+{
+    D::Feedback feedback{};
+    feedback.raster[2][1]=1;
+    CHECK(feedback.Hidden(32)==2);
+    feedback.raster[1][1]=1;
+    CHECK(feedback.Hidden(32)==1);
+    feedback.raster[0][1]=1;
+    CHECK(feedback.Hidden(32)==0);
+    feedback.bits[0][0]=feedback.bits[1][0]=1;
+    CHECK(feedback.Priority(0,true)==3 && feedback.Priority(0)==4);
+    RenderScene::Instance inst{};
+    inst.Id=38;
+    auto first=D::Placement(inst);
+    inst.Transform[1][3]=10;
+    CHECK(first!=D::Placement(inst));
+    D::DetailControl control;
+    CHECK(control.Coarse(300.f,0,0)==0);
+    CHECK(control.Coarse(300.f,1,0)==3);
+    CHECK(control.Coarse(8.f,1,3)==0);
+    CHECK(control.Coarse(8.f,2,1)==5);
+    for (unsigned i=0;i<5;++i) control.Observe(0.9f,false);
+    CHECK(control.scale==1.f);
+    control.Observe(0.9f,false);
+    float hot=control.scale;
+    CHECK(hot>1.f);
+    for (unsigned i=0;i<20;++i) control.Observe(0.6f,false);
+    CHECK(control.scale<hot && control.scale>=1.f);
+    control.fixed=8.f;
+    control.Observe(0.98f,true);
+    CHECK(control.scale==8.f);
+}

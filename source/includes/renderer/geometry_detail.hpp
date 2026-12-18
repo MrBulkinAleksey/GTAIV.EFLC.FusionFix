@@ -474,6 +474,11 @@ namespace RenderScene::Detail
                 }
             }
             if (!valid) return {};
+            return Encode(points,indices,peak);
+        }
+
+        Page Encode(const std::vector<Vertex>& points,const std::vector<uint32_t>& indices,float peak) const
+        {
             Page out;
             out.deviation=peak;
             out.mesh={0,uint32_t(points.size()),uint32_t(indices.size()),GeometryFlags::HasNormals |

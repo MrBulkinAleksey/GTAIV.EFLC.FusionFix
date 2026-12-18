@@ -57,30 +57,34 @@ struct DetailBatch
         ++serial;
     }
 };
-struct PageSlot
+struct DetailVariant
 {
-    uint64_t id[3]{};
-    uint32_t cost[3]{};
-    unsigned last=0;
-    float peak=-1.f;
+    uint64_t id=0;
+    uint32_t cost=0, touched=0;
+    bool failed=false;
+    std::shared_ptr<Protocol::Detail::Ticket> pending;
     uint64_t Estimate(unsigned level) const
     {
-        // Learn exact adapter-specific BLAS sizes from the prebuild query.
-        return cost[level] ? cost[level] : Protocol::BlasAlignment+(level==2?32768u:8192u);
+        return cost ? cost : Protocol::BlasAlignment+(level>=2?32768u:8192u);
     }
-    uint32_t touched=0;
-    std::shared_ptr<Protocol::Detail::Ticket> pending;
-    unsigned requested=0,failed=0;
+};
+struct PageSlot
+{
+    DetailVariant variants[3];
+    float peak=-1.f;
 };
 struct DetailAsset
 {
     std::shared_ptr<Protocol::Detail::Asset> asset;
-    std::vector<PageSlot> slots;
-    uint32_t seen=0,selected=0;
-    std::vector<unsigned> target;
-    uint32_t feedbackTick=0;
-    unsigned priority=0;
-    uint32_t lastForeground=0;
+    std::vector<PageSlot> slots; // Last slot holds the three whole-mesh reductions.
+    uint32_t seen=0;
+};
+struct DetailHistory
+{
+    uint64_t source=0;
+    std::vector<unsigned> levels;
+    std::vector<uint64_t> ids;
+    uint32_t tick=0,foreground=0;
 };
 struct DetailCover
 {
@@ -89,6 +93,7 @@ struct DetailCover
     uint64_t parent;
     unsigned priority;
     float transform[3][4];
+    unsigned hidden=0;
 };
 struct DetailState
 {
@@ -102,6 +107,14 @@ struct DetailState
     DetailBatch batch;
     std::unordered_map<uint64_t,Bottom> pages;
     std::unordered_map<uint64_t,DetailAsset> assets;
+    std::unordered_map<uint64_t,uint64_t> aliases;
+    std::unordered_map<uint64_t,DetailHistory> history;
+    std::vector<uint64_t> keys;
+    mutable Protocol::Detail::DetailControl control;
+    mutable uint32_t feedbackFrame=0;
+    uint64_t budget=0;
+    unsigned tlas=0;
+    float heldScale=1;
     std::unique_ptr<Protocol::Detail::Stream> stream;
     Protocol::Detail::View view;
     mutable Protocol::Detail::Feedback feedback;
@@ -112,11 +125,12 @@ struct DetailState
     uint32_t dynamic=0;
     uint64_t clock=0,nextId=0,bytes=0,sourceBytes=0;
     unsigned active=0,waiting=0,tickets=0,deferred=0;
-    unsigned levels[3]{},original=0,triangles=0,shifted=0;
+    unsigned levels[6]{},original=0,triangles=0,shifted=0;
     struct Distribution
     {
         unsigned candidates=0, ranked=0, requests=0, builds=0, reduced=0;
-        unsigned objects[5]{}, source[5]{}, shown[5]{}, lod[3]{};
+        unsigned objects[5]{}, source[5]{}, shown[5]{}, lod[6]{};
+        unsigned occluded=0, outside=0, shared=0, cached=0, fallbacks=0, rejected=0;
         unsigned materialIn[8]{}, materialOut[8]{};
     } distribution;
     float peak=0;
@@ -216,7 +230,8 @@ void ForgetDetailAsset(uint64_t id)
     if (auto node=detail.assets.extract(id))
     {
         detail.sourceBytes-=node.mapped().asset->src.words.size()*4ull;
-        for (auto& slot:node.mapped().slots) if (slot.pending) --detail.tickets;
+        for (auto& slot:node.mapped().slots)
+            for (auto& variant:slot.variants) if (variant.pending) --detail.tickets;
     }
 }
 
@@ -245,6 +260,7 @@ bool TrimDetail()
         FreeWords(page.triangleOffset,page.Words());
         detail.bytes-=page.bytes;
         residentBytes-=page.bytes;
+        detail.aliases.erase(page.pageKey);
         detail.pages.erase(it);
         removed=true;
     }
@@ -260,11 +276,12 @@ bool TrimDetail()
         else if (buildTick-asset.seen<120u)
         {
             for (auto& slot:it->second.slots)
-                if (slot.pending && buildTick-slot.touched>1u)
-                {
-                    slot.pending.reset();
-                    --detail.tickets;
-                }
+                for (auto& variant:slot.variants)
+                    if (variant.pending && buildTick-variant.touched>12u)
+                    {
+                        variant.pending.reset();
+                        --detail.tickets;
+                    }
             ++it;
             continue;
         }
@@ -279,6 +296,11 @@ void ResetDetail()
 {
     detail.batch.Drain();
     detail.pages.clear();
+    detail.aliases.clear();
+    detail.history.clear();
+    detail.keys.clear();
+    detail.control={};
+    detail.feedbackFrame=0;
     detail.assets.clear();
     detail.expanded.clear();
     detail.roles.clear();
@@ -308,15 +330,20 @@ void PrepareDetail(std::vector<Bottom*>& added)
     detail.held=0;
     const auto previousPages=detail.active;
     detail.active=detail.waiting=detail.deferred=detail.original=detail.triangles=0;
+    const bool backlog=detail.tickets>=64 || detail.deferred>0;
     auto& distribution=detail.distribution;
     distribution={};
-    detail.levels[0]=detail.levels[1]=detail.levels[2]=0;
+    for (auto& level:detail.levels) level=0;
+    detail.keys.clear();
+    if (!(buildTick%60u))
+        std::erase_if(detail.history,[&](const auto& pair){return buildTick-pair.second.tick>60u;});
     detail.peak=0;
     detail.shifted=0;
     detail.reclaim=0;
     detail.hidden=false;
     detail.expanded.clear();
     detail.roles.clear();
+    if (detail.control.fixed<0) { detail.control.scale=0; return; }
     if (!(sceneEpoch&Protocol::DetailEpoch) || pressure || detail.batch.failed ||
         total>=Protocol::MaxInstances || !StartDetail()) return;
     auto now=GetTickCount64();
@@ -336,11 +363,17 @@ void PrepareDetail(std::vector<Bottom*>& added)
     const auto room=(std::min)(size_t(1024),Protocol::MaxInstances-total);
     const uint64_t world=(uint64_t(blasBudgetMiB)<<20)-Protocol::StorefrontBlasBudgetBytes;
     const uint64_t budget=D::PageBudget(world,residentBytes-residentStorefrontBytes-detail.bytes);
+    detail.budget=budget;
+    detail.control.Observe(budget ? float(detail.bytes)/float(budget) : 1.f,backlog);
+    const float errorScale=detail.control.scale;
+    const bool feedbackValid=detail.feedbackFrame && frame.FrameIndex-detail.feedbackFrame<=8u &&
+        (frame.Flags&Protocol::ReflectionFlags::HistoryValid) && !(frame.Flags&Protocol::ReflectionFlags::ResetCache);
     D::CoverBudget admission{budget,room};
+    std::unordered_set<uint64_t> charged;
     std::map<unsigned,DetailCover> covers;
     // Keep an admitted cover for a short interval. Never extend its lifetime
     // through eviction, a cut, an asset replacement or a visibility change.
-    bool hold=stable && !detail.stable.empty() && detail.mode==frame.Fx.Debug &&
+    bool hold=stable && detail.control.fixed==0 && detail.heldScale==errorScale && !detail.stable.empty() && detail.mode==frame.Fx.Debug &&
         !(frame.Flags&Protocol::ReflectionFlags::ResetCache) &&
         (pin || (previousPages>=64 && buildTick-detail.selectedAt<12u)) && detail.bytes<=budget &&
         D::Length(detail.view.eye-detail.anchor)<0.40f &&
@@ -348,7 +381,6 @@ void PrepareDetail(std::vector<Bottom*>& added)
         std::abs(detail.view.focal-detail.focal)<0.015f*detail.focal;
     if (hold)
     {
-        std::unordered_set<uint64_t> charged;
         for (const auto& [relative,cover]:detail.stable)
         {
             const unsigned i=shared->DynamicCount+relative;
@@ -357,20 +389,24 @@ void PrepareDetail(std::vector<Bottom*>& added)
             if (item.Id!=cover.parent || !DetailCandidate(item) || !bottoms.contains(item.Id) ||
                 std::memcmp(cover.transform,item.Transform,sizeof(cover.transform)))
             { hold=false; break; }
+            if (!pin && cover.hidden && (!feedbackValid ||
+                !detail.feedback.Hidden(unsigned(D::Placement(item)&16383u)))) { hold=false; break; }
             uint64_t bytes=0;
             for (auto id:cover.ids)
             {
                 auto p=detail.pages.find(id);
                 if (p==detail.pages.end() || p->second.availableAfter>completed) { hold=false; break; }
-                if (charged.insert(id).second) bytes+=p->second.bytes;
+                if (charged.insert(p->second.pageKey).second) bytes+=p->second.bytes;
             }
-            if (!hold || !admission.Reserve(bytes,cover.ids.size())) { hold=false; break; }
+            if (!hold || !admission.Reserve(bytes,cover.ids.size()-size_t(cover.displaced))) { hold=false; break; }
             covers.emplace(i,cover);
         }
     }
     if (!hold)
     {
         covers.clear();
+        charged.clear();
+        detail.heldScale=errorScale;
         admission={budget,room};
         detail.stable.clear();
         detail.selectedAt=buildTick;
@@ -388,12 +424,20 @@ void PrepareDetail(std::vector<Bottom*>& added)
             if (a!=detail.assets.end())
             {
                 a->second.seen=buildTick;
-                for (auto& slot:a->second.slots) slot.touched=buildTick;
+                for (auto& slot:a->second.slots) for (auto& variant:slot.variants) variant.touched=buildTick;
             }
+            auto& history=detail.history[D::Placement(shared->Instances[i])];
+            history.tick=buildTick;
             for (auto id:cover.ids) detail.pages.at(id).requestedAt=buildTick;
         }
     }
-    struct Candidate { float rank; unsigned index,feedback; };
+    struct Candidate
+    {
+        float rank;
+        unsigned index,feedback,coarse,hidden;
+        uint64_t placement;
+        float projection;
+    };
     std::vector<Candidate> candidates;
     for (unsigned i=0;i<total;++i)
     {
@@ -410,32 +454,37 @@ void PrepareDetail(std::vector<Bottom*>& added)
         const auto p=D::World(item,(a+z)*0.5f);
         const float radius=D::Length(z-a)*0.5f*D::Scale(item);
         const auto d=detail.view.Distance(p,radius);
-        if (!(d<36.f)) continue;
-        auto priority=detail.feedback.Priority(b.triangleOffset);
-        bool recent=false;
-        if (auto asset=detail.assets.find(item.Id);asset!=detail.assets.end())
-        {
-            auto& entry=asset->second;
-            recent=buildTick-entry.selected==1u;
-            // A covered parent may no longer be present in the camera TLAS.
-            if (entry.feedbackTick!=buildTick)
-            {
-                for (const auto& slot:entry.slots)
-                {
-                    if (priority==4) break;
-                    if (auto old=detail.pages.find(slot.id[slot.last]);old!=detail.pages.end())
-                        priority=(std::max)(priority,detail.feedback.Priority(old->second.triangleOffset));
-                }
-                entry.feedbackTick=buildTick;
-                entry.priority=priority;
-                if (priority>=3) entry.lastForeground=buildTick;
-            }
-            priority=entry.priority;
-        }
+        if (!(d<120.f)) continue;
+        const auto key=D::Placement(item);
         const auto* forward=frame.WorldToClip[3];
         const bool behind=D::Dot(p-detail.view.eye,{forward[0],forward[1],forward[2]}) < -radius;
+        const unsigned hidden=behind ? 2u : feedbackValid && i>=shared->DynamicCount ?
+            detail.feedback.Hidden(unsigned(key&16383u)) : 0u;
+        if (hidden==1) ++distribution.occluded;
+        if (hidden==2) ++distribution.outside;
+        unsigned priority=feedbackValid?detail.feedback.Priority(b.triangleOffset,hidden!=0):0u;
+        bool recent=false;
+        bool retained=false;
+        if (auto old=detail.history.find(key);old!=detail.history.end())
+        {
+            recent=buildTick-old->second.tick<=1u;
+            if (recent && feedbackValid)
+                for (auto id:old->second.ids)
+                    if (auto page=detail.pages.find(id);page!=detail.pages.end())
+                        priority=(std::max)(priority,detail.feedback.Priority(page->second.triangleOffset,hidden!=0));
+            retained=feedbackValid && old->second.foreground && buildTick-old->second.foreground<=4u;
+        }
+        // Never displace skinned, coated or close objects with a proxy. A
+        // hidden placement still participates in all secondary ray types.
+        const float projection=detail.view.focal/(0.25f+d);
+        const bool eligible=i>=shared->DynamicCount && d>4.f && b.indices>=96 &&
+            !(item.Flags&(Protocol::InstanceFlags::DynamicRigid|Protocol::InstanceFlags::Clearcoat));
+        const auto coarse=eligible && !retained?detail.control.Coarse(2.f*radius*projection,hidden,priority):0u;
+        if (!coarse && (d>=36.f || (hidden && priority<3 && !retained))) continue;
         const float sizePenalty=(std::min)(3.f,float(b.indices)/(3.f*D::FacesPerPage*16.f));
-        candidates.push_back({d+(behind?8.f:0.f)+sizePenalty-2.f*float(priority)-(recent?0.75f:0.f),i,priority});
+        const float rank=coarse ? 8.f+0.12f*d-2.f*sizePenalty :
+            d+sizePenalty-2.f*float(priority);
+        candidates.push_back({rank-(recent?0.75f:0.f),i,priority,coarse,hidden,key,projection});
     }
     const size_t count=(std::min)(candidates.size(),size_t(256));
     std::partial_sort(candidates.begin(),candidates.begin()+count,candidates.end(),[](auto a,auto b){
@@ -467,61 +516,88 @@ void PrepareDetail(std::vector<Bottom*>& added)
         auto& asset=entry.asset;
         if (!asset->ready.load(std::memory_order_acquire)) { ++detail.waiting; continue; }
         if (asset->bounds.empty()) continue;
-        if (entry.slots.empty()) entry.slots.resize(asset->bounds.size());
+        const auto& candidate=candidates[j];
+        const auto coarse=candidate.coarse;
+        const unsigned parts=unsigned(asset->bounds.size());
+        if (!coarse && !asset->canRefine) continue;
+        if (entry.slots.empty()) entry.slots.resize(parts+1);
+        auto& history=detail.history[candidate.placement];
+        if (history.source!=asset->key || (history.tick && buildTick-history.tick>12u))
+        {
+            history={};
+            history.source=asset->key;
+        }
+        history.tick=buildTick;
+        if (priority==3 && !candidate.hidden) history.foreground=buildTick;
         std::vector<unsigned> levels;
-        bool refine=false;
-        const bool preserve=priority>=3 || (entry.lastForeground && buildTick-entry.lastForeground<=6);
-        const bool hybridStatic=frame.Fx.Debug==21u && i>=shared->DynamicCount && !preserve &&
+        const bool hybridStatic=frame.Fx.Debug==21u && i>=shared->DynamicCount && priority<3 &&
             !(instance.Flags&(Protocol::InstanceFlags::DynamicRigid|Protocol::InstanceFlags::Clearcoat));
-        for (unsigned p=0;p<entry.slots.size();++p)
+        if (coarse)
         {
-            auto& slot=entry.slots[p];
-            const auto& bounds=asset->bounds[p];
-            unsigned level=detail.view.Level(instance,bounds,priority,slot.last,hybridStatic,slot.peak,&distribution.reduced);
-            while (level && (slot.failed&(1u<<level))) --level;
-            if (level==1 && !bounds.bands) level=0;
-            if (!level && (slot.failed&1u)) { refine=false; break; }
+            unsigned level=coarse;
+            while (level>=3 && entry.slots.back().variants[level-3].failed) --level;
+            if (level<3) { ++distribution.rejected; continue; }
             levels.push_back(level);
-            refine|=level!=0;
         }
-        if (!refine) continue;
-        // The highest ranked placement selects a shared mesh's variants.
-        // Reserve all pages up front, including unchanged parts of the cover.
-        const bool first=entry.selected!=buildTick;
-        uint64_t charge=0;
-        if (first)
-            for (size_t p=0;p<levels.size();++p) charge+=entry.slots[p].Estimate(levels[p]);
-        if (!admission.Reserve(charge,levels.size())) { ++detail.deferred; continue; }
-        if (first)
+        else
         {
-            entry.selected=buildTick;
-            entry.target=std::move(levels);
-        }
-        std::vector<uint64_t> cover;
-        bool useful=false,displaced=false;
-        for (unsigned p=0;p<entry.slots.size();++p)
-        {
-            auto& slot=entry.slots[p];
-            slot.touched=buildTick;
-            const unsigned want=entry.target[p];
-            if (slot.pending && slot.requested!=want)
+            bool refine=false;
+            for (unsigned p=0;p<parts;++p)
             {
-                slot.pending.reset();
-                --detail.tickets;
+                auto& slot=entry.slots[p];
+                const auto& bounds=asset->bounds[p];
+                unsigned prior=history.levels.size()==parts && history.levels[p]<3?history.levels[p]:0;
+                unsigned level=detail.view.Level(instance,bounds,priority,prior,hybridStatic,slot.peak,
+                    &distribution.reduced,errorScale);
+                if (level==1 && !bounds.bands) level=0;
+                while (level && slot.variants[level].failed) --level;
+                if (slot.variants[level].failed) { refine=false; break; }
+                levels.push_back(level);
+                refine|=level!=0;
             }
-            if (first && slot.pending && slot.pending->ready.load(std::memory_order_acquire) && builds<6)
+            if (!refine) continue;
+        }
+        // Charge only new content. The same source can have several live
+        // covers, each selected independently of the other placements.
+        auto variantAt=[&](unsigned p)->DetailVariant& {
+            return entry.slots[coarse?parts:p].variants[levels[p]%3u];
+        };
+        uint64_t charge=0;
+        for (unsigned p=0;p<levels.size();++p)
+        {
+            auto& variant=variantAt(p);
+            auto key=D::PageKey(asset->key,p,levels[p]);
+            if (auto alias=detail.aliases.find(key);alias!=detail.aliases.end())
             {
-                auto& page=slot.pending->page;
+                variant.id=alias->second;
+                variant.cost=uint32_t(detail.pages.at(variant.id).bytes);
+            }
+            if (!charged.contains(key)) charge+=variant.Estimate(levels[p]);
+        }
+        if (!admission.Reserve(charge,coarse?0u:levels.size())) { ++detail.deferred; continue; }
+        std::vector<uint64_t> cover;
+        bool displaced=coarse!=0;
+        for (unsigned p=0;p<levels.size();++p)
+        {
+            const unsigned want=levels[p];
+            const auto key=D::PageKey(asset->key,p,want);
+            const bool first=charged.insert(key).second;
+            auto& variant=variantAt(p);
+            variant.touched=buildTick;
+            if (first && variant.pending && variant.pending->ready.load(std::memory_order_acquire) &&
+                !detail.pages.contains(variant.id) && builds<6)
+            {
+                auto& page=variant.pending->page;
                 if (!page.mesh.Vertices)
                 {
-                    slot.failed|=1u<<slot.requested;
+                    variant.failed=true;
                     --detail.tickets;
-                    slot.pending.reset();
+                    variant.pending.reset();
                 }
                 else if (detail.batch.Begin(device.Get()))
                 {
                     uint32_t bytes=0;
-                    auto& id=slot.id[slot.requested];
+                    auto& id=variant.id;
                     if (!id) id=~++detail.nextId;
                     page.mesh.Id=id;
                     MeshUpload upload{page.mesh,reinterpret_cast<const uint8_t*>(page.words.data())};
@@ -529,67 +605,90 @@ void PrepareDetail(std::vector<Bottom*>& added)
                     try { built=BuildBottom(upload,bytes,true); }
                     catch (const std::runtime_error&)
                     {
-                        // Allocation of optional scratch or a page failed. The
-                        // original BLAS is still resident and safe to use.
                         detail.disabled=true;
                         detail.batch.Submit();
                         detail.active=0;
                         return;
                     }
-                    if (bytes!=UINT32_MAX && bytes) slot.cost[want]=bytes;
+                    if (bytes!=UINT32_MAX && bytes) variant.cost=bytes;
                     if (built)
                     {
                         auto& gpu=detail.pages.at(id);
+                        gpu.pageKey=key;
+                        detail.aliases[key]=id;
                         gpu.detailLevel=want;
                         gpu.deviation=page.deviation;
-                        if (want==2) slot.peak=page.deviation;
+                        if (want==2) entry.slots[p].peak=page.deviation;
                         added.push_back(&gpu);
                     }
-                    else if (!bytes || bytes==UINT32_MAX) slot.failed|=1u<<want;
-                    // Reconsider a rejected cover with the measured cost next packet.
+                    else if (!bytes || bytes==UINT32_MAX) variant.failed=true;
                     --detail.tickets;
-                    slot.pending.reset();
+                    variant.pending.reset();
                     ++builds;
                 }
             }
-            auto resident=[&](unsigned lod) {
-                auto gpu=detail.pages.find(slot.id[lod]);
-                if (gpu==detail.pages.end()) return false;
-                if (lod==want) gpu->second.requestedAt=buildTick;
-                return gpu->second.availableAfter<=completed;
-            };
-            unsigned shown=want;
-            if (!resident(want))
+            auto gpu=detail.pages.find(variant.id);
+            if (gpu!=detail.pages.end())
             {
-                const bool absent=!detail.pages.contains(slot.id[want]);
+                gpu->second.requestedAt=buildTick;
+                if (variant.pending) { variant.pending.reset(); --detail.tickets; }
+            }
+            if (gpu==detail.pages.end() || gpu->second.availableAfter>completed)
+            {
+                const bool absent=gpu==detail.pages.end();
                 if (first)
                 {
                     ++detail.waiting;
-                    if (absent) missing+=slot.Estimate(want);
+                    if (absent) missing+=variant.Estimate(want);
                 }
-                if (first && !slot.pending && detail.tickets<96 && absent && !(slot.failed&(1u<<want)) &&
-                    detail.bytes+slot.Estimate(want)<=budget && requests<12)
+                if (first && !variant.pending && detail.tickets<96 && absent && !variant.failed &&
+                    detail.bytes+variant.Estimate(want)<=budget && requests<12)
                 {
                     auto ticket=std::make_shared<D::Ticket>();
                     if (detail.stream->Request(asset,ticket,p,want,i>=shared->DynamicCount?cell:0))
                     {
-                        slot.requested=want;
                         ++detail.tickets;
-                        slot.pending=std::move(ticket);
+                        variant.pending=std::move(ticket);
                         ++requests;
                     }
                 }
-                shown=slot.last;
-                if (!resident(shown)) continue;
+                continue;
             }
-            slot.last=shown;
-            useful|=shown!=0;
-            displaced|=shown==2 && detail.pages.at(slot.id[shown]).deviation>0.f;
-            cover.push_back(slot.id[shown]);
+            if (coarse && gpu->second.deviation*D::Scale(instance)*candidate.projection >
+                (candidate.hidden?4.f:0.65f)*errorScale)
+            {
+                ++distribution.rejected;
+                continue;
+            }
+            if (!first) ++distribution.shared;
+            else ++distribution.cached;
+            displaced|=want==2 && gpu->second.deviation>0.f;
+            cover.push_back(variant.id);
         }
-        if (useful && cover.size()==entry.slots.size())
+        if (cover.size()!=levels.size())
         {
-            DetailCover selection{std::move(cover),displaced,instance.Id,priority,{}};
+            ++distribution.fallbacks;
+            // Keep a complete fine cover while its replacement is pending.
+            // Never reuse a hidden proxy after a visibility change.
+            if (coarse || history.ids.size()!=parts || history.levels.size()!=parts ||
+                history.levels.front()>=3) continue;
+            bool available=true;
+            displaced=false;
+            for (auto oldId:history.ids)
+            {
+                auto old=detail.pages.find(oldId);
+                if (old==detail.pages.end() || old->second.availableAfter>completed)
+                { available=false; break; }
+                displaced|=old->second.detailLevel==2 && old->second.deviation>0.f;
+            }
+            if (!available) continue;
+            cover=history.ids;
+            levels=history.levels;
+        }
+        {
+            history.ids=cover;
+            history.levels=levels;
+            DetailCover selection{std::move(cover),displaced,instance.Id,priority,{},candidate.hidden};
             std::memcpy(selection.transform,instance.Transform,sizeof(selection.transform));
             if (stable && i>=shared->DynamicCount)
                 detail.stable.emplace(i-shared->DynamicCount,selection);
@@ -631,17 +730,20 @@ void PrepareDetail(std::vector<Bottom*>& added)
     detail.batch.Submit();
     if (!detail.active) return;
     detail.expanded.reserve(total+detail.active);
+    detail.keys.reserve(total+detail.active);
     detail.roles.reserve(total+detail.active);
     auto next=covers.begin();
     for (unsigned i=0;i<total;++i)
     {
         const auto& original=shared->Instances[i];
+        const auto key=D::Placement(original);
         const bool covered=next!=covers.end() && next->first==i;
         // A ray starting on a displaced surface could immediately hit its
         // old parent. Share its cover with shadow and indirect rays. Normal
         // bands alone are coplanar and can keep the cheap world parent.
         if (!covered || !next->second.displaced)
         {
+            detail.keys.push_back(key);
             detail.expanded.push_back(original);
             detail.roles.push_back(0);
             if (!covered) continue;
@@ -651,6 +753,7 @@ void PrepareDetail(std::vector<Bottom*>& added)
         else if (i<shared->DynamicCount) --detail.dynamic;
         for (auto id:next->second.ids)
         {
+            detail.keys.push_back(key);
             auto& patch=detail.expanded.emplace_back(original);
             patch.Id=id;
             detail.roles.push_back(next->second.displaced?2:1);

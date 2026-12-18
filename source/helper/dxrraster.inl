@@ -8,7 +8,7 @@ static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hls
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
 static constexpr UINT FeedbackReadback = RasterCountsOffset + 32u;
 static constexpr UINT FrameCounterOffset = FeedbackOffset + 8 + FeedbackSize;
-static_assert(FrameCounterOffset/4 == 655376+2050);
+static_assert(FrameCounterOffset/4 == 655376+2+7*512);
 static constexpr UINT FrameCounterWords = UINT(RasterTimings::EventCount);
 static_assert(FrameCounterWords == 112);
 static constexpr UINT SourceWords = 8;
@@ -346,6 +346,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         std::copy_n(events+SamplingStart,RasterTimings::SamplingCount,lastTimings.samplingEvents.begin());
         if (!r.measurements) t.firstFrame = sample.frame;
         t.gpu[r.measurements] = double(ticks[RasterTicks-1]-ticks[0])*1000.0/double(timestampFreq);
+        if (scene.DetailEnabled()) scene.DetailTiming(float(t.gpu[r.measurements]),sample.budget);
         for (size_t i=0;i<RasterTimings::Count;++i)
             t.stage[i][r.measurements] = lastTimings.ms[i];
         if (sample.census) t.sampledGpu += t.gpu[r.measurements];
@@ -935,7 +936,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
                 const bool independent = Protocol::IndependentCamera(mode,sample.options);
                 if (independent && scene.DetailEnabled() && sample.epoch==frame->SceneEpoch &&
                     mode==v[9] && frame->FrameIndex-sample.frame<=FrameSlots)
-                    scene.ReadDetailFeedback(v+FeedbackReadback/4);
+                    scene.ReadDetailFeedback(v+FeedbackReadback/4,sample.frame);
                 const bool covered = independent ? v[5] != 0 :
                     mode == Protocol::ReducedRasterView && reference && v[1] >= 0.95 * reference;
                 r.canReduce = covered && v[9] == mode && frame->FrameIndex-sample.frame <= FrameSlots &&
