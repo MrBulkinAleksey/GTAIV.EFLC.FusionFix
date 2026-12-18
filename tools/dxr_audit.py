@@ -229,6 +229,7 @@ def cache_report(rows):
                        "blue_path", "blue_sun",
                        "rough_parent_ray", "detailed_glossy_ray",
                        "screen_attempt", "screen_hits", "endpoint_probe", "endpoint_probe_hit",
+                       "world_transient", "film_transient",
                        "world_hits", "eligible", "refresh", "terminated", "reuse", "interpolated", "lookup",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):

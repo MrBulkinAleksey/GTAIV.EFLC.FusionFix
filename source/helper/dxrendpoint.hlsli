@@ -1,14 +1,17 @@
 // Local movement can invalidate a diffuse endpoint without throwing
 // away all the lighting in a 24 m cell. Keep a distinct cache domain.
-uint DiffuseSlot(float3 at, uint material)
+uint DiffuseRevision(float3 at, out bool changing)
 {
+    changing = false;
     // The confidence experiment keeps the local grid at every PT level.
     bool finePt = parity == 22u && (CameraLoad() > 0u || CameraExperiment(ConfidenceCache));
-    if (!(hybridInfo.x & HybridGI) && !finePt) return ScreenSlot(at,material);
+    if (!(hybridInfo.x & HybridGI) && !finePt) return ScreenSlot(at,0u);
     int2 xy = int2(floor((at.xy-gridOrigin.xy)/6.0));
-    if (any(xy < 0) || any(xy >= 64)) return ScreenSlot(at,material);
+    if (any(xy < 0) || any(xy >= 64)) return ScreenSlot(at,0u);
     uint index = uint(xy.y*64+xy.x);
-    return material ^ cacheEpoch ^ irradianceCells[index>>2u][index&3u] ^ (finePt ? 0x0738f513u : 0xf81e2d03u);
+    uint revision = irradianceCells[index>>2u][index&3u];
+    changing = CameraExperiment(ConfidenceCache) && revision == 0u;
+    return cacheEpoch ^ revision ^ (finePt ? 0x0738f513u : 0xf81e2d03u);
 }
 
 // Full lighting key plus a secondary tag for position and normal collisions.
@@ -280,7 +283,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
 
 // Retain the original key on fine levels. Larger cells additionally
 // separate geometric faces, planes and triangles, even inside one mesh.
-uint EndpointSlot(HitInfo h, float3 at, uint level)
+uint EndpointSlot(HitInfo h, float3 at, uint level, uint revision)
 {
     uint surface = h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family ^ Hash(h.meshKey);
     if (level>=4u)
@@ -288,14 +291,14 @@ uint EndpointSlot(HitInfo h, float3 at, uint level)
         uint plane = asuint(int(round(dot(RayFace(h),at)*32.0)));
         surface ^= Hash(h.triangleKey ^ Hash(h.faceOct) ^ Hash(plane));
     }
-    return DiffuseSlot(at,Hash(surface ^ (level*0xc2b2ae35u)));
+    return revision ^ Hash(surface ^ (level*0xc2b2ae35u));
 }
 
-bool ParentIrradiance(HitInfo h, float3 at, float size, uint level, uint normalTag, bool more, out float3 value)
+bool ParentIrradiance(HitInfo h, float3 at, float size, uint level, uint revision, uint normalTag, bool more, out float3 value)
 {
     SamplingEvent(WorldParentTest);
     int3 cell = int3(floor(at/(2.0*size)));
-    uint lightingKey = EndpointSlot(h,at,level+1u) ^ (more ? 0x9e3779b9u : 0u);
+    uint lightingKey = EndpointSlot(h,at,level+1u,revision) ^ (more ? 0x9e3779b9u : 0u);
     uint key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
     uint age, score, unusedSlot;
     if (!ReadIrradiance(key,CellTag(cell,normalTag),value,age,score,unusedSlot)) return false;
@@ -352,6 +355,19 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         else ProfileEvent(22u);
     }
     eligible = eligible && footprintOk;
+    uint revision = 0u;
+    [branch] if (eligible)
+    {
+        bool changing;
+        revision = DiffuseRevision(at,changing);
+        // Keep the full fresh estimator. Bypass table probes, early exits,
+        // spatial reads and write contention until the region settles.
+        if (changing)
+        {
+            SamplingEvent(WorldTransient);
+            eligible = false;
+        }
+    }
     // Cache misses and uncached hits share one copy of both lighting paths.
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
@@ -375,7 +391,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         tag = CellTag(cell,normalTag);
         // Continuations have direct illumination only. Feeding a terminal
         // estimate into one would count the indirect contribution twice.
-        lightingKey = EndpointSlot(h,at,level);
+        lightingKey = EndpointSlot(h,at,level,revision);
         if (level == 4u) SamplingEvent(WorldTwoMetres);
         if (level == 5u) SamplingEvent(WorldFourMetres);
         // Only a recent full endpoint can replace a continuation. Keep
@@ -421,7 +437,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             // Never promote it, replace a continuation or suppress the refresh phase.
             [branch] if (distant && level < 5u && (level == 3u || h.t>=14.0))
             {
-                if (ParentIrradiance(h,at,size,level,normalTag,more,interpolated))
+                if (ParentIrradiance(h,at,size,level,revision,normalTag,more,interpolated))
                 {
                     FrameEvent(0u);
                     SamplingEvent(WorldParentHit);

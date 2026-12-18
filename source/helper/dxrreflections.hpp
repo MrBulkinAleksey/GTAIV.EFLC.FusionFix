@@ -1115,7 +1115,7 @@ namespace DxrReflections
                     (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache);
                 const bool hybrid = sceneView && cameraRays && frame->Fx.Debug == 21u;
                 const bool hashLighting = hybrid || worldCache || rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
-                // DiffuseSlot also keys the film cache when diffuse reuse is disabled.
+                // DiffuseRevision also keys the film cache when diffuse reuse is disabled.
                 const bool trackIrradiance = (cameraSampling & (ConfidenceCache|ReferenceFrame)) == ConfidenceCache;
                 const bool fineGrid = hybrid ? !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI) :
                     frame->Fx.Debug == 22u && (cameraLevel > 0 || trackIrradiance);

@@ -219,7 +219,9 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(WorldSecondTag,112,world_second_tag) \
     X(ScreenAttempt,113,screen_attempt) \
     X(EndpointProbe,114,endpoint_probe) \
-    X(EndpointProbeHit,115,endpoint_probe_hit)
+    X(EndpointProbeHit,115,endpoint_probe_hit) \
+    X(WorldTransient,116,world_transient) \
+    X(FilmTransient,117,film_transient)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

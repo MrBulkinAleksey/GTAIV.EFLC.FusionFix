@@ -164,19 +164,22 @@ TEST(scene_irradiance_refreshes_uncovered_tiles_and_preserves_static_neighbours)
     const auto initial=history.Update(10,raw,false,0,0).cells[0];
     raw[1].Add(1,1,7);
     const auto& blocked=history.Update(11,raw,true,0,0);
-    CHECK(blocked.cells[0]!=initial && blocked.cells[2]==initial);
+    CHECK(blocked.cells[0]==0u && blocked.cells[2]==initial);
     const auto& exposed=history.Update(12,raw,true,0,0);
-    CHECK(exposed.cells[0]!=initial && exposed.cells[0]!=blocked.cells[0]);
+    CHECK(exposed.cells[0]==0u);
     CHECK(exposed.cells[2]==initial);
     raw[1]={};
-    CHECK(history.Update(13,raw,true,0,0).cells[0]==exposed.cells[0]);
-    CHECK(history.Update(14,raw,false,0,0).cells[2]!=initial);
+    const auto fresh=history.Update(13,raw,true,0,0).cells[0];
+    CHECK(fresh && fresh!=initial);
+    CHECK(history.Update(14,raw,true,0,0).cells[0]==fresh);
+    CHECK(history.Update(15,raw,false,0,0).cells[2]!=initial);
 }
 
 TEST(scene_irradiance_follows_world_tiles_on_camera_grid_shifts)
 {
     RS::IrradianceGrid raw[2]{};
     RS::IrradianceHistory history{};
+    CHECK(history.Update(0,raw,false,0,0).cells[0]!=0u);
     raw[0].cells[4]=73;
     raw[1].cells[4*64]=73;
     const auto& before=history.Update(2,raw,false,0,0);

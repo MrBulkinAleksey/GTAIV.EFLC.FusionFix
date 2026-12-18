@@ -88,8 +88,12 @@ namespace RenderScene
                     const int j=(y+dy)*side+x+dx;
                     const bool overlap = consecutive && unsigned(x+dx)<side && unsigned(y+dy)<side;
                     const uint32_t key = raw[now].cells[i];
-                    out.cells[i] = overlap && raw[old].cells[j]==key ?
-                        keys[old].cells[j] : key^(frame*0x85ebca6bu);
+                    // Zero keeps changing light out of both persistent banks.
+                    // On the first stable frame mint a fresh, nonzero key.
+                    const uint32_t previous = overlap ? keys[old].cells[j] : 0u;
+                    const uint32_t fresh = key^(frame*0x85ebca6bu);
+                    if (overlap && raw[old].cells[j]!=key) out.cells[i]=0u;
+                    else out.cells[i]=previous ? previous : (fresh ? fresh : 1u);
                 }
             return out;
         }

@@ -120,7 +120,17 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
         h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
         !surface.moving && !any(surface.shift!=0.0) && dot(view,h.worldNormal)>0.45 && !areaCount;
     [branch] if (eligible) eligible = !HasEmitterGuide(at+RayFace(h)*OriginBias(at,h.t));
-    uint key=0u, tag=0u;
+    uint key=0u, tag=0u, revision=0u;
+    [branch] if (eligible)
+    {
+        bool changing;
+        revision = DiffuseRevision(at,changing);
+        if (changing)
+        {
+            SamplingEvent(FilmTransient);
+            eligible = false;
+        }
+    }
     [branch] if (eligible)
     {
         SamplingEvent(38u);
@@ -132,7 +142,7 @@ float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
         uint paint = tint.x|(tint.y<<7u)|(tint.z<<14u)|(uint(round(saturate(h.roughness)*31.0))<<21u)|
             (uint(round(saturate(h.specular)*1023.0))<<26u);
         uint material = Hash(identity^Hash(paint)^Hash(dir.x|(dir.y<<6u)));
-        key = RadianceKey(cell,DiffuseSlot(at,material),h.worldNormal,h.frontFace);
+        key = RadianceKey(cell,revision^material,h.worldNormal,h.frontFace);
         uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*127.0));
         tag = Hash(CellTag(cell,0u)^Hash(oct.x|(oct.y<<7u))^identity)&65535u;
         if (giMode & RasterHistoryValid)
