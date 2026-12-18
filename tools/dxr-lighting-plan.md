@@ -20,7 +20,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 ### 2. Adaptive sampling and multi-resolution GI
 
-- [ ] 2a. Estimate temporal variation from fresh observations, validate reprojected depth and normals and reset on motion, cuts and lighting changes. Feed the estimate to the GI candidate budget in stage 6.
+- [x] 2a. Estimate temporal variation from fresh observations, validate reprojected depth and normals and reset on motion, cuts and lighting changes. Feed the estimate to the GI candidate budget in stage 6.
 - [ ] 2b. Use variance, history length and confidence to choose full, half and quarter sampling rates. Protect disocclusions, sharp metals, coating, glass and moving shadows. Test one update per 8–16 pixels only on stable distant matte receivers. Bound the maximum interval between real observations.
 - [ ] 2c. Compare sample rates at equal frame cost, including NRD reconstruction. Allocate saved rays to noisy cells and retain the independent GPU controller as a global limit.
 
@@ -42,7 +42,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 ### 6. Adaptive ReSTIR DI and GI
 
-- [ ] 6a. Reduce spatial GI candidates on validated, stable cells. Retain the temporal proposal and periodic full searches. Count candidates, reconnections and visibility failures.
+- [x] 6a. Reduce spatial GI candidates on validated, stable cells. Retain the temporal proposal and periodic full searches. Count candidates, reconnections and visibility failures.
 - [ ] 6b. Extend confidence to direct reservoirs, re-evaluate selection weights after light reordering and avoid redundant reconnection tests. Check correlation, ghosting and energy when traffic or emissive signs change.
 
 ### 7. Importance sampling and MIS
@@ -76,11 +76,14 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **1a** uses three sign bits in the nonnegative RGB halves of each world record. `dxrconfidence.hlsli` defines the packing, score and refresh policy. `dxrendpoint.hlsli` permits spatial reads and early termination only after agreement. Promotions preserve age and score. Neighbour filtering affects output only in this experiment. Compare sampling masks 95 and 1048671. Inspect `world_trusted`, `world_uncertain`, `world_changed`, `refresh`, `occupied`, `written`, `terminated` and total GPU time. The full sampling word now travels separately from runtime features inside the existing camera constant register. This keeps high bits available in replays, timing history and shaders.
 
+**2a and 6a** use the fourth FP16 component of the independent GI guide. `dxrendpoint.hlsli` identifies fresh samples. `ResampleGi` in `dxrreflections.hlsl` stores a log luminance bin, smoothed squared change and history length only with a valid reservoir. Reprojection, normal, depth and path checks precede any reduction. Compare sampling masks 95, 2097247 and 3145823 (with 1a). Inspect `gi_taps`, `gi_reduced`, `gi_trace`, `gi_failed` and `gi_connected` alongside noise, energy and time. This stage reduces candidate evaluation. Primary ray count is unchanged.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
 | --- | --- | --- | --- |
 | e9b90899 | Baseline recorded | Unverified here | Matched comparison pending |
 | 1a | Static review and packing tests added | Pending | Compare abrupt lamp changes and persistent dark walls |
+| 2a and 6a | Static review and variation tests added | Pending | Check the reduction rate, cuts, flicker, exposure changes and moving shadows |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

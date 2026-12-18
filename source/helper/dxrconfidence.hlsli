@@ -42,6 +42,32 @@ DXR_SHARED DXR_UINT RefreshInterval(DXR_UINT score, DXR_UINT nominal)
     return nominal;
 }
 
+// Exact integers 1..2048 fit in raster guide W (FP16). Zero means
+// unavailable. Bits 0..5 store quarter-stop luminance, 6..8 track a
+// smoothed squared difference, and 9..10 count validated transitions.
+DXR_SHARED DXR_UINT GiVariation(DXR_UINT previous, DXR_UINT luminanceBin)
+{
+    if (!previous || previous > 2048u) return 1u+luminanceBin;
+    DXR_UINT bits = previous-1u;
+    DXR_UINT prior = bits&63u;
+    DXR_UINT delta = prior > luminanceBin ? prior-luminanceBin : luminanceBin-prior;
+    if (delta >= 6u) return 1u+luminanceBin;
+    DXR_UINT variation = (2u*((bits>>6u)&7u)+delta*delta)/3u;
+    DXR_UINT age = bits>>9u;
+    if (age < 3u) ++age;
+    if (variation > 7u) variation = 7u;
+    return 1u + (luminanceBin | (variation<<6u) | (age<<9u));
+}
+
+DXR_SHARED DXR_UINT GiSearchCount(DXR_UINT packed, DXR_UINT loadLevel, DXR_UINT phase)
+{
+    if (!packed || packed > 2048u || (phase&3u)==0u) return 4u;
+    DXR_UINT bits = packed-1u;
+    DXR_UINT variation = (bits>>6u)&7u;
+    if ((bits>>9u)<3u || variation>1u || (bits&63u)==63u) return 4u;
+    return loadLevel>=4u && !variation ? 1u : 2u;
+}
+
 #undef DXR_SHARED
 #undef DXR_UINT
 #ifdef __cplusplus

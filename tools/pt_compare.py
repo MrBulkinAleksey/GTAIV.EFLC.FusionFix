@@ -52,7 +52,7 @@ def main():
     if not 0 <= args.frame <= 600 or not 1 <= args.samples <= 600:
         parser.error("frame must be 0..600 and samples 1..600")
     masks = [args.base, *args.variants]
-    if len(set(masks)) != len(masks) or any(m < 0 or m >= (1 << 21) or m & 32 for m in masks):
+    if len(set(masks)) != len(masks) or any(m < 0 or m >= (1 << 22) or m & 32 for m in masks):
         parser.error("specify distinct interactive or diagnostic masks")
     if len(set(args.channels)) != len(args.channels) or any(
             not c.replace("-", "").isalnum() for c in args.channels):

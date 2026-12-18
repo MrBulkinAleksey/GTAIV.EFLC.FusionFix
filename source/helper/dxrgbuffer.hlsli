@@ -1917,10 +1917,10 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
 #else
     bool fastDiffuse = !glossy && ((giMode & RasterFastDiffuse) != 0u);
 #endif
-    bool terminated = false;
+    bool terminated = false, measuredLight = false;
     [branch] if (found && !cached)
         light = RasterEndpointLight(h,ray.Origin + h.paneOffset + h.t*ray.Direction,-ray.Direction,glossy,
-            k+1u < steps,fastDiffuse,width,k,!reuse && parity == 22u,terminated);
+            k+1u < steps,fastDiffuse,width,k,!reuse && parity == 22u,terminated,measuredLight);
     if (!found)
     {
         light = 0.0;
@@ -1933,7 +1933,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     if (reuse && !glossy && k == 0u && found && !h.ticker && !h.emissionChanged)
     {
         float fraction;
-        light = ResampleGi(p>>1u,p,relative,ray.Origin,n,ray,h,light,seed,fraction,connection);
+        light = ResampleGi(p>>1u,p,relative,ray.Origin,n,ray,h,light,seed,fraction,connection,measuredLight);
         if (fraction > 0.0) RasterCount(12u);
     }
     // Keep analytic fog on the fast path. Attenuate the endpoint and any
@@ -2716,7 +2716,8 @@ void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
         // mix it into a reservoir containing direct-only first vertices.
         reuse = SurfaceSupportsHistoryReuse(hit) && !RefreshShadow(index) &&
             !(parity == 22u && steps == 1u && CameraLoad() > 0u);
-        if (reuse)
+        // Adaptive GI publishes the complete guide with its reservoir.
+        if (reuse && !CameraExperiment(AdaptiveGi))
         {
             float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
             lightingSurface[p>>1u] = float4(PackOctNormal(hit.worldNormal),z,0.0);

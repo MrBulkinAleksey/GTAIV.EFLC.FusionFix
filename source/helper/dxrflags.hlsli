@@ -72,6 +72,7 @@ DXR_FLAG SkipWorldInterpolation = 262144u;
 DXR_FLAG ExactReflectionLights = 524288u;
 
 DXR_FLAG ConfidenceCache = 1048576u;
+DXR_FLAG AdaptiveGi = 2097152u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -137,7 +138,12 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(FarHemisphere,70,far_hemisphere) \
     X(WorldTrusted,71,world_trusted) \
     X(WorldUncertain,72,world_uncertain) \
-    X(WorldChanged,73,world_changed)
+    X(WorldChanged,73,world_changed) \
+    X(GiTap,74,gi_taps) \
+    X(GiReduced,75,gi_reduced) \
+    X(GiTrace,76,gi_trace) \
+    X(GiFailed,77,gi_failed) \
+    X(GiConnected,78,gi_connected)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

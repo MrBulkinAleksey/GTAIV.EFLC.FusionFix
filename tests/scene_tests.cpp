@@ -761,6 +761,29 @@ TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
     CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
 }
 
+TEST(scene_gi_variation_requires_history_and_periodic_full_search)
+{
+    using namespace DxrReflections;
+    unsigned history=0;
+    for (unsigned i=0;i<3;++i)
+    {
+        history=GiVariation(history,24);
+        CHECK(GiSearchCount(history,8,1)==4u);
+    }
+    history=GiVariation(history,24);
+    CHECK(GiSearchCount(history,8,1)==1u && GiSearchCount(history,0,1)==2u);
+    CHECK(GiSearchCount(history,8,4)==4u);
+    CHECK(GiSearchCount(GiVariation(history,29),8,1)==4u);
+    CHECK(GiVariation(history,30)==GiVariation(0,30));
+    CHECK(GiSearchCount(0,8,1)==4u && GiSearchCount(2048,8,1)==4u);
+    for (unsigned old=0;old<=2048;++old)
+        for (unsigned bin=0;bin<64;++bin)
+        {
+            const unsigned next=GiVariation(old,bin);
+            CHECK(next>=1 && next<=2048 && ((next-1)&63u)==bin);
+        }
+}
+
 TEST(scene_camera_budget_limits_spikes_and_recovers_slowly)
 {
     DxrReflections::CameraBudget budget{};
@@ -908,9 +931,9 @@ TEST(scene_camera_comparison_switches_preserve_interactive_and_reference_masks)
     namespace S = RS::CameraSampling;
     CHECK(S::Interactive==95u);
     CHECK((S::Allowed & S::Reference)==0u);
-    CHECK((S::Allowed & ~(S::Diagnostics|S::ConfidenceCache|S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
+    CHECK((S::Allowed & ~(S::Diagnostics|S::Experiments|S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
         S::LegacySunKeys|S::NoFilmLighting|S::InlineFirst|S::SmallFilmHistory))==S::Interactive);
-    CHECK((S::Allowed & ~(S::Diagnostics|S::ConfidenceCache))==32735u);
+    CHECK((S::Allowed & ~(S::Diagnostics|S::Experiments))==32735u);
 }
 
 TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
@@ -922,7 +945,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"2097152",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"4194304",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

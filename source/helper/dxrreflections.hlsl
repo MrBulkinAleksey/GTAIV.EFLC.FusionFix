@@ -255,6 +255,13 @@ static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"
+#include "dxrconfidence.hlsli"
+#ifdef DXR_RASTER
+bool CameraExperiment(uint bit)
+{
+    return (giMode & RasterIndependent) && (hybridInfo.y & (bit | ReferenceFrame)) == bit;
+}
+#endif
 static const uint WorldMask = 0x01u;
 static const uint CameraMask = 0x20u; // DxrScene::CameraMask
 static const uint StorefrontMask = 0x02u;
@@ -7835,7 +7842,7 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
 }
 
 float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
-    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction, out float4 connection)
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction, out float4 connection, bool measuredLight = true)
 {
     connection = 0.0;
     CountEvent(24);
@@ -7854,6 +7861,17 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
 #ifdef DXR_RASTER
     // The path integrator already owns the remaining bounces.
     const bool extended = false;
+    bool trackVariation = CameraExperiment(AdaptiveGi);
+    bool adaptiveGi = trackVariation && measuredLight;
+    // Compare fresh observations before reservoir selection. A repeatedly
+    // selected old path must never count as a series of stable measurements.
+    uint luminanceBin = 0u, variation = 0u;
+    if (adaptiveGi)
+    {
+        float luma = dot(max(fresh,0.0),float3(0.2126,0.7152,0.0722));
+        luminanceBin = uint(clamp(round(4.0*log2(max(luma,1.0/256.0))+32.0),0.0,63.0));
+        variation = GiVariation(0u,luminanceBin);
+    }
 #else
     bool extended = !(qualityFlags & 4096u);
 #endif
@@ -7879,7 +7897,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         const int2 offset = (frame & 2u) ? side : -side;
 #endif
 #ifdef DXR_RASTER
-        // Full spatio-temporal ReSTIR GI in Path Tracing: 1 temporal + 3 rotated-disk spatial neighbors (6..18 px).
+        // Always start with the temporal proposal before the three spatial taps.
         uint candidates = 4u;
         float spAngle = Random(state) * 6.2831853;
 #else
@@ -7903,6 +7921,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         [loop] for (uint j = 0; j < candidates; ++j)
         {
 #ifdef DXR_RASTER
+            SamplingEvent(GiTap);
             int2 spOff = int2(0, 0);
             if (j > 0u)
             {
@@ -7949,6 +7968,19 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
             candidate.age = age + 1u;
             float weight = RadiancePeak(candidate.radiance) * bounce.w * jacobian * count;
             if (!(weight > 0.0) || !isfinite(weight)) continue;
+#ifdef DXR_RASTER
+            // Only a live, stamp-checked temporal path can reduce the search.
+            // Reprojection across a cell or a discontinuity starts over.
+            if (adaptiveGi && j == 0u && all(center == int2(cell)) &&
+                length(projected-(float2(pixel)+0.5)) < 1.5 &&
+                abs(guide.z-prev.w) < max(0.025,0.003*prev.w) &&
+                dot(n,UnpackOctNormal(guide.xy)) > 0.985)
+            {
+                variation = GiVariation(uint(guide.w),luminanceBin);
+                candidates = GiSearchCount(variation,CameraLoad(),frame+Hash(cell.x^Hash(cell.y)));
+                if (candidates < 4u) SamplingEvent(GiReduced);
+            }
+#endif
             CountEvent(25);
             samples += count;
             sum += weight;
@@ -7968,7 +8000,16 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         float tolerance = max(0.001,2.0*OriginBias(chosen.position,distanceToHit));
         testRay.TMax = distanceToHit + tolerance;
         float t;
-        if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > tolerance) return fresh;
+#ifdef DXR_RASTER
+        SamplingEvent(GiTrace);
+#endif
+        if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > tolerance)
+        {
+#ifdef DXR_RASTER
+            SamplingEvent(GiFailed);
+#endif
+            return fresh;
+        }
         if (chosen.tail)
         {
             RayDesc link = GiTailRay(chosen.position,chosen.normal,chosen.tail);
@@ -7977,6 +8018,9 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
                 abs(lengthNow-float(chosen.tail >> 8u)/32.0) > 0.02) return fresh;
             CountEvent(58);
         }
+#ifdef DXR_RASTER
+        SamplingEvent(GiConnected);
+#endif
         connection = float4(testRay.Direction,distanceToHit);
         CountEvent(26);
     }
@@ -7989,6 +8033,8 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     float mean = sum / samples;
 #ifdef DXR_RASTER
     bool pt = parity == 22u && (giMode & RasterIndependent);
+    if (trackVariation)
+        lightingSurface[cell] = float4(PackOctNormal(n),dot(worldToClip[3].xyz,relativePos),float(variation));
     if (pt && samples == 1u) SamplingEvent(GiFresh);
     if (pt && mean > MaxGiBounce) SamplingEvent(GiAboveLegacy);
     if (!pt) mean = min(MaxGiBounce,mean);

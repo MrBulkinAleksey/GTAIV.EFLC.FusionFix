@@ -1,5 +1,3 @@
-#include "dxrconfidence.hlsli"
-
 // Local movement can invalidate a diffuse endpoint without throwing
 // away all the lighting in a 24 m cell. Keep a distinct cache domain.
 uint DiffuseSlot(float3 at, uint material)
@@ -56,7 +54,7 @@ bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
 {
     uint score;
     if (!ReadIrradiance(key,tag,value,age,score)) return false;
-    if ((hybridInfo.y & ConfidenceCache) && score < 2u)
+    if (CameraExperiment(ConfidenceCache) && score < 2u)
     {
         SamplingEvent(WorldUncertain);
         return false;
@@ -256,9 +254,10 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
 }
 
 float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
-    float coneWidth, uint segment, bool allowTermination, out bool terminated)
+    float coneWidth, uint segment, bool allowTermination, out bool terminated, out bool measuredLight)
 {
     terminated = false;
+    measuredLight = false;
     float3 light;
     if (ShadeTicker(h,at,view,light)) return light;
     float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
@@ -304,7 +303,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
     uint age = 0u, score = 0u;
-    bool useAgreement = (hybridInfo.y & ConfidenceCache) != 0u;
+    bool useAgreement = CameraExperiment(ConfidenceCache);
     uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
     float3 sky = 0.0, irr = 0.0;
     if (!more && (eligible || matte)) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
@@ -390,6 +389,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // The rotating refresh prevents promotion from freezing the EMA.
     [branch] if (!valid || refresh)
     {
+        measuredLight = true;
         bool sampleGuide = matte && !more && HasEmitterGuide(at+RayFace(h)*OriginBias(at,h.t));
         if (sampleGuide && !(ordinary || HybridMatte(h)))
         {

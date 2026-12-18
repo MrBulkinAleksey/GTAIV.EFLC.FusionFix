@@ -36,6 +36,9 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 1048576 | Use agreement across measured irradiance samples for world cache refresh and termination. | `world_trusted`, `world_uncertain`, `world_changed` |
 
 With 1048576 enabled the diffuse world cache tracks zero to seven levels of agreement. A fresh entry starts at one. Strong disagreement replaces the current estimate and forces another evaluation at the next visit. Only scores of two or higher can supply neighbour taps or replace a continuation. Four or higher allows one extra frame up to the seven-frame age limit. `world_trusted` counts exact matches with scores of four or higher, `world_uncertain` counts denied secondary reads and `world_changed` counts strong disagreement on refresh. Use the same camera target and profile flags for both runs.
+| 2097152 | Adapt spatial GI candidates using validated temporal variation. | `gi_taps`, `gi_reduced`, `gi_trace`, `gi_failed`, `gi_connected` |
+
+With 2097152, three stable transitions between fresh GI observations allow one temporal and one spatial proposal. At camera load level 4 or higher, a zero variation score allows just the temporal proposal. Every fourth phase restores all four proposals. Missing history, cached lighting, large changes and saturated highlights keep the full search. Compare `gi_reduced` against eligible cells and `gi_failed` against `gi_trace`.
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 

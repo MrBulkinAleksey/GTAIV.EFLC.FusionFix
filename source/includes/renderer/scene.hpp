@@ -824,7 +824,9 @@ namespace RenderScene
             NoWorldInterpolation=262144u, ExactReflections=524288u;
         constexpr uint32_t Diagnostics=NoGiReuse|NoWorldDiffuse|NoScreenLookup|NoWorldInterpolation|ExactReflections;
         constexpr uint32_t ConfidenceCache=1048576u;
-        constexpr uint32_t Allowed=Diagnostics|ConfidenceCache|Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades|
+        constexpr uint32_t AdaptiveGi=2097152u;
+        constexpr uint32_t Experiments=ConfidenceCache|AdaptiveGi;
+        constexpr uint32_t Allowed=Diagnostics|Experiments|Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades|
             LegacySunKeys|NoFilmLighting|InlineFirst|SmallFilmHistory;
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging
     }

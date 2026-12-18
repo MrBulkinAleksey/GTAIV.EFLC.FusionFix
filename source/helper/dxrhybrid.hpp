@@ -84,6 +84,7 @@ namespace DxrReflections
     static_assert(SkipScreenLookup == RenderScene::CameraSampling::NoScreenLookup);
     static_assert(SkipWorldInterpolation == RenderScene::CameraSampling::NoWorldInterpolation);
     static_assert(ConfidenceCache == RenderScene::CameraSampling::ConfidenceCache);
+    static_assert(AdaptiveGi == RenderScene::CameraSampling::AdaptiveGi);
     static_assert(ExactReflectionLights == RenderScene::CameraSampling::ExactReflections);
 
     struct LampShadowCache
