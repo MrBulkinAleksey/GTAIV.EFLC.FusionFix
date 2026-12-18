@@ -96,6 +96,10 @@ In views 21 and 22 the outer layer of smooth coated materials gets a full-resolu
 
 Inspect a polished panel facing windows and thin wires, then rotate the camera and move the vehicle. Check for broken lines at silhouettes, duplicate highlights and trails on the moving panel. Compare a dirty panel, a rough finish, foreground glass and water. At the same camera position compare the default experiment mask 114 with 122 (built-in filter instead of NRD). Compare GPU final/post time as well as bounce and frame time.
 
+For exterior reflections, the adapter draws the game's volumetric cloud field with `RayClouds` over the native sky. The cloud march uses the same hemisphere origin and axes as DXR. Only the march transforms UVs, so half-resolution upsampling still follows the target texels. The HDR map keeps the sky exposure. Water and mirror cameras retain their perspective projection.
+
+In daylight with visible clouds and `CloudReflections = 1`, capture `REFLECTION_MAP_COLOUR` during an update. With half-resolution clouds enabled, check the intermediate cloud target for nonzero radiance and transmission below one, then check the packed sky pixels (alpha −1) at matching directions. Compare the horizon, overhead clouds and a rotating camera. A bound hemisphere alone does not establish that it contains clouds.
+
 In the helper log, `DX12 film` counts rays per frame. Upward misses are grouped by camera sky, hemisphere and procedural fallback. The last field counts frames with a supplied hemisphere in each 60-frame sample. With `RayTracedEnvironment = 0` the hemisphere count must be zero. Camera sky can still be available. Check the first exterior view after a cut and the transition indoors. Standalone replay has no live host layers.
 
 ### Near geometry and streaming

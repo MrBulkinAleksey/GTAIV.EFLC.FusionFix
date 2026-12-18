@@ -1,0 +1,46 @@
+#include "check.hpp"
+#include "exterior_hemisphere.hpp"
+
+TEST(exterior_hemisphere_recovers_the_camera_and_orients_clouds)
+{
+    // Captured exterior view. Its near-plane perspective covers only
+    // a narrow cone, while the reflection target covers the whole sky.
+    const float view[4][4] = {
+        {-1,0,0,0}, {0,1,0,0}, {0,0,-1,0}, {-960.995f,899.562f,-497.006f,1}
+    };
+    GtaIV::ExteriorHemisphere sky;
+    CHECK(sky.Read(view));
+    CHECK(sky.origin[0]==view[3][0] && sky.origin[1]==view[3][1]);
+    CHECK(std::abs(sky.origin[2]-14.994f)<0.0001f);
+    float u=0.5f, v=0.5f;
+    sky.WorldUV(u,v);
+    CHECK(u==0.5f && v==0.5f);
+    u=0.75f;
+    v=0.125f;
+    sky.WorldUV(u,v);
+    CHECK(u==0.25f && v==0.875f);
+}
+
+TEST(exterior_cloud_direction_round_trips_through_the_dxr_capture)
+{
+    float view[4][4] = {
+        {0.6f,0.8f,0,0}, {0.8f,-0.6f,0,0}, {0,0,-1,0}, {0,0,-512,1}
+    };
+    GtaIV::ExteriorHemisphere sky;
+    CHECK(sky.Read(view));
+    // EnvironmentSky projects a world direction into the native map.
+    // The cloud pass must reconstruct that direction at the same texel.
+    constexpr float x=0.48f, y=-0.64f, z=0.6f;
+    float u=0.5f+0.5f*(sky.basis[0]*x+sky.basis[1]*y)/(1.f+z);
+    float v=0.5f+0.5f*(sky.basis[2]*x+sky.basis[3]*y)/(1.f+z);
+    sky.WorldUV(u,v);
+    const float a=2.f*u-1.f, b=2.f*v-1.f, r2=a*a+b*b;
+    CHECK(std::abs(2.f*a/(1.f+r2)-x)<0.00001f);
+    CHECK(std::abs(2.f*b/(1.f+r2)-y)<0.00001f);
+    CHECK(std::abs((1.f-r2)/(1.f+r2)-z)<0.00001f);
+    view[2][2]=1.f;
+    CHECK(!sky.Read(view));
+    view[2][2]=-1.f;
+    view[1][0]=0.f;
+    CHECK(!sky.Read(view));
+}

@@ -18,6 +18,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include "exterior_hemisphere.hpp"
 
 export module ssr;
 
@@ -74,15 +75,8 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
     if (!real) return;
     if (geometryView) std::memcpy(view, geometryView, sizeof(view));
     else if (FAILED(real->GetVertexShaderConstantF(12, view[0], 4))) return;
-    for (const auto& row : view)
-        for (float v : row)
-            if (!std::isfinite(v)) return;
-    if (std::abs(view[2][2] + 1.f) > 0.001f || std::abs(view[0][2]) > 0.001f ||
-        std::abs(view[1][2]) > 0.001f ||
-        std::abs(view[2][0]) > 0.001f || std::abs(view[2][1]) > 0.001f ||
-        std::abs(view[0][0]*view[0][0] + view[0][1]*view[0][1] - 1.f) > 0.002f ||
-        std::abs(view[1][0]*view[1][0] + view[1][1]*view[1][1] - 1.f) > 0.002f ||
-        std::abs(view[0][0]*view[1][0] + view[0][1]*view[1][1]) > 0.002f) return;
+    GtaIV::ExteriorHemisphere hemisphere;
+    if (!hemisphere.Read(view)) return;
 
     IDirect3DSurface9 *target = nullptr, *level = nullptr, *depth = nullptr;
     IDirect3DTexture9* radial = nullptr;
@@ -144,13 +138,8 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
     effect->SetTexture(h.EnvironmentDepthTex2D, nullptr);
     radial->Release();
     if (!ok) return;
-    // Origin is 512 metres above the downward-facing view's eye.
-    for (int i = 0; i < 3; ++i) R.environmentView[i] = view[3][i] - 512.f * view[2][i];
-    for (int i = 0; i < 2; ++i)
-    {
-        R.environmentView[4+i] = view[0][i];
-        R.environmentView[6+i] = -view[1][i]; // D3D texture V grows down
-    }
+    std::memcpy(R.environmentView, hemisphere.origin, sizeof(hemisphere.origin));
+    std::memcpy(R.environmentView + 4, hemisphere.basis, sizeof(hemisphere.basis));
     R.environmentFrame = FrameHistory::Frame();
     SSRTrace::Line("environment: frame %u, %ux%u INTZ, centre %.2f %.2f %.2f", R.environmentFrame,
         c.Width, c.Height, R.environmentView[0], R.environmentView[1], R.environmentView[2]);

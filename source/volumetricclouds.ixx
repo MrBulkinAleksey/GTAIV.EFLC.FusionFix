@@ -18,6 +18,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include "exterior_hemisphere.hpp"
 
 export module volumetricclouds;
 
@@ -171,13 +172,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     float exposure = rage::grmShaderInfo::getShaderParamData(R.CloudExposureIdx)[0] * R.fVolumetricCloudsBrightness;
     if (exposure <= 0.0f)
         return skip("HDRExposure of the sky reads zero");
-    // The reflection map's sky (the sky's 0x40000 branch) takes the timecycle's colours without the
-    // HDR exposure. The water's reflection draws its sky through the main branch, exposed as the
-    // scene's: with the reflection map's exposure its clouds came out some 30 times too dark, black.
-    if (reflection && reflectionSection != kProfCloudReflectionWater)
-        exposure = R.fVolumetricCloudsBrightness * R.fVolumetricCloudsReflectionBrightness;
-    else if (reflection)
-        exposure *= R.fVolumetricCloudsReflectionBrightness;
+    if (reflection) exposure *= R.fVolumetricCloudsReflectionBrightness;
     // The sky's SunDirection is y up; the world is z up.
     D3DXVECTOR4 sun(sunDirection[0], -sunDirection[2], sunDirection[1], 0.0f);
     const float sunLength = std::sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z);
@@ -266,11 +261,21 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     effect->SetFloat(effect->GetParameterByName(nullptr, "fFarDivNear"), vp->mFarClip / vp->mNearClip);
 
     const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;
+    GtaIV::ExteriorHemisphere hemisphere;
+    const bool paraboloid = reflection && reflectionSection == kProfCloudReflectionMap &&
+        !R.bInteriorScene && width == height && hemisphere.Read(viewInv.m);
+    // The floating-point exterior sky already carries HDR exposure. Keep
+    // the original timecycle units on the other reflection map targets.
+    if (reflection && reflectionSection == kProfCloudReflectionMap &&
+        !(paraboloid && desc.Format == D3DFMT_A16B16G16R16F))
+        exposure = R.fVolumetricCloudsBrightness * R.fVolumetricCloudsReflectionBrightness;
+
+    const auto* eye = paraboloid ? hemisphere.origin : viewInv.m[3];
     D3DXVECTOR4 toView[3];
     WorldToViewRows(vp, toView);
-    const D3DXVECTOR4 worldX(toView[0].x, toView[1].x, toView[2].x, viewInv.m[3][0]);
-    const D3DXVECTOR4 worldY(toView[0].y, toView[1].y, toView[2].y, viewInv.m[3][1]);
-    const D3DXVECTOR4 worldZ(toView[0].z, toView[1].z, toView[2].z, viewInv.m[3][2]);
+    const D3DXVECTOR4 worldX(toView[0].x, toView[1].x, toView[2].x, eye[0]);
+    const D3DXVECTOR4 worldY(toView[0].y, toView[1].y, toView[2].y, eye[1]);
+    const D3DXVECTOR4 worldZ(toView[0].z, toView[1].z, toView[2].z, eye[2]);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldX"), &worldX);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldY"), &worldY);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldZ"), &worldZ);
@@ -628,7 +633,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         SetSamplerStateBoth(pDevice, 10, D3DSAMP_SRGBTEXTURE, FALSE);
     };
     // The passes are timed apart only in the scene's clouds, not in the reflection map's.
-    auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile)
+    auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile,
+                        bool projectHemisphere = false)
     {
         // Keep 256x256 new sky directions per steady frame at either size.
         // Cuts, allocation and gaps need a complete world-aligned map.
@@ -651,7 +657,15 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         info.w -= y0 * info.y;
         effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info);
         ScreenQuad screenQuad = ScreenQuad::Rect(x0, y0, w, h, quadZ);
-        if (tile)
+        // Transform only the cloud march. CloudsUpscale samples the resulting
+        // texture in its original target coordinates, with the sky depth test.
+        if (projectHemisphere)
+        {
+            techniqueName = "RayClouds";
+            for (auto& vertex : screenQuad.vertices)
+                hemisphere.WorldUV(vertex.u, vertex.v);
+        }
+        else if (tile)
         {
             for (auto& vertex : screenQuad.vertices)
             {
@@ -749,14 +763,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         D3DSURFACE_DESC halfDesc = {};
         R.CloudReflectionHalfSurf->GetDesc(&halfDesc);
         pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-        drawPass("Clouds", R.CloudReflectionHalfSurf, float(halfDesc.Width), float(halfDesc.Height), false, kProfCloudsMarch);
+        drawPass("Clouds", R.CloudReflectionHalfSurf, float(halfDesc.Width), float(halfDesc.Height), false, kProfCloudsMarch, paraboloid);
         pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         reflectionHalf = R.CloudReflectionHalfTex;
         drawPass("CloudsUpscale", sceneSurface, width, height, true, kProfCloudsComposite);
         reflectionHalf = nullptr;
     }
     else
-        drawPass("Clouds", sceneSurface, width, height, true, kProfCloudsMarch);
+        drawPass("Clouds", sceneSurface, width, height, true, kProfCloudsMarch, paraboloid);
 
     for (size_t i = 0; i < std::size(kCloudRenderStates); ++i)
         pDevice->SetRenderState(kCloudRenderStates[i].state, savedRenderStates[i]);
