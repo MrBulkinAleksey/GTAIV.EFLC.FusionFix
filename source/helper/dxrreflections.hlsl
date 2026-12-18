@@ -1640,6 +1640,18 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint normalOffset = stamp.y >> 1u;
     uint baseNormal = normalOffset;
     if (!baseNormal && pbrMaps) baseNormal = instanceMeta.Load(address + 20u);
+    const uint family = stamp.w & 0x00ffffffu;
+    const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !(stamp.y & 1u) &&
+        !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
+        !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
+    const bool simpleOpaque = !(qualityFlags & 16777216u) && coarse && plainWorld &&
+        (surfaceWetness.x <= 0.0 || (surface.x & 1u));
+#ifdef DXR_CONTINUATION
+    // A broad secondary footprint on distant rough, static geometry uses
+    // the geometric normal. Keep interpolated normals on polished surfaces.
+    if (simpleOpaque && family && !info.dynamic && diffuseSlot && coneWidth >= 0.5 && info.t >= 12.0)
+        baseNormal = 0u;
+#endif
     info.worldNormal = ShadingNormal(baseNormal,primitiveId,bary,objectToWorld,ray.Direction,
         geometricNormal,normalOffset ? 0.0 : -1.0);
     float normalVariance = 0.0;
@@ -1707,12 +1719,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             clamp(log2(max(info.t,1.0)*0.25),2.0,6.0);
         // Dry opaque world hits with no auxiliary maps only need albedo.
         // Match the common family clamps and retain all cache identifiers.
-        const uint family = stamp.w & 0x00ffffffu;
-        const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !(stamp.y & 1u) &&
-            !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
-            !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
-        [branch] if (!(qualityFlags & 16777216u) && coarse && plainWorld &&
-            (surfaceWetness.x <= 0.0 || (surface.x & 1u)))
+        [branch] if (simpleOpaque)
         {
             float3 base = SampleTextureRGBALod(diffuseSlot, uv, coarseLod).rgb;
             if (surface.x & 64u) base *= UnpackRgba8(surface.z).rgb;

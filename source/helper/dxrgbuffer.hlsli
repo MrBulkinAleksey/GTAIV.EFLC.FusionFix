@@ -1610,15 +1610,40 @@ bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
         ((old.z ^ Hash(tag)) & 0x1fff0000u) == 0u && all(isfinite(value));
 }
 
+// Bridge an empty cell only between two recent samples on the same
+// nearly planar receiver. Never promote the interpolated result, so a
+// missed cell cannot propagate stale light beyond its two neighbours.
+bool BracketIrradiance(int3 cell, uint lightingKey, uint normalTag, float3 n, bool front,
+    float3 delta, out float3 value)
+{
+    value = 0.0;
+    float3 slope = abs(n);
+    uint axis = slope.x < slope.y ? 0u : 1u;
+    if (slope.z < slope[axis]) axis = 2u;
+    if (slope[axis] > 0.1) return false;
+    int3 stepCell = 0;
+    stepCell[axis] = 1;
+    int3 a = cell-stepCell, b = cell+stepCell;
+    float3 lo, hi;
+    uint ageA, ageB;
+    [branch] if (!LoadIrradiance(RadianceKey(a,lightingKey,n,front),CellTag(a,normalTag),lo,ageA) || ageA > 2u)
+        return false;
+    if (!LoadIrradiance(RadianceKey(b,lightingKey,n,front),CellTag(b,normalTag),hi,ageB) || ageB > 2u)
+        return false;
+    if (any(abs(lo-hi) > 0.025+0.2*min(lo,hi))) return false;
+    value = lerp(lo,hi,0.5+0.5*delta[axis]);
+    return true;
+}
+
 // Trace one weighted local shadow for a matte endpoint. A bright occluded
 // light must not make all other sources implicitly visible.
-float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
+float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool directOnly)
 {
     float3 n = h.worldNormal;
     float bias = OriginBias(at,h.t);
     float3 lift = RayFace(h)*bias;
     float3 origin = at+lift;
-    float3 irradiance = ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*n.z));
+    float3 irradiance = directOnly ? 0.0 : ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*n.z));
     float nl = saturate(dot(n,sunDirection));
     float3 selected = 0.0, source = 0.0;
     float totalPower = 0.0;
@@ -1662,7 +1687,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky)
             incoming *= LightTransmission(origin,dir,bias*0.5,kind ? limit : min(8.0,limit));
         irradiance += incoming*TerminatorWeight(h,dir);
     }
-    if (probeHistory && !(qualityFlags & 1u) && h.t < 36.0)
+    if (!directOnly && probeHistory && !(qualityFlags & 1u) && h.t < 36.0)
         irradiance += 0.22*(1.0-h.metallic)*CachedBounce(at,n);
     return weight*irradiance+sky;
 }
@@ -1683,7 +1708,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     uint level = coneWidth < 0.25 ? 0u : (coneWidth < 0.5 ? 1u : (coneWidth < 1.0 ? 2u : 3u));
     float size = float(1u << level)*0.125;
     eligible = eligible && coneWidth >= size*0.5 && h.t > size*1.733;
-    bool matte = fastDiffuse && !more && !glossy && SurfaceIsStaticMatte(h) &&
+    // Broad diffuse continuations need only direct illumination. Their
+    // next segment supplies the environment and indirect contribution.
+    bool distantMatte = more && coneWidth >= 0.5 && h.t >= 12.0 && !h.vehicleOwner &&
+        !h.coatCode && !h.flakes && h.roughness >= 0.6 && !h.metallic;
+    bool matte = fastDiffuse && (!more || distantMatte) && !glossy && SurfaceIsStaticMatte(h) &&
         !(h.family & (2048u|1u|512u)) && !h.customPbr && !areaCount;
     // Cache misses and uncached hits share one copy of both lighting paths.
     // Keep the lookup and all writes restricted to eligible receivers.
@@ -1701,7 +1730,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         tag = CellTag(cell,normalTag);
         // Continuations have direct illumination only. Feeding a terminal
         // estimate into one would count the indirect contribution twice.
-        uint material = Hash(h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family ^ (level*0xc2b2ae35u));
+        uint material = Hash(h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family ^ (level*0xc2b2ae35u) ^ Hash(h.meshKey));
         lightingKey = ScreenSlot(at,material);
         // Only a recent full endpoint can replace a continuation. Keep
         // the scheduled refresh on the traced path and the two caches disjoint.
@@ -1718,6 +1747,15 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (more) lightingKey ^= 0x9e3779b9u;
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
         if (giMode & 4u) valid = LoadIrradiance(key,tag,irr,age);
+        [branch] if (!valid && (giMode & 4u) && ((key+frame)&3u) != 0u && coneWidth >= size)
+        {
+            float3 interpolated;
+            if (BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,frac(at/size)-0.5,interpolated))
+            {
+                RasterCount(0u);
+                return interpolated*weight+sky;
+            }
+        }
         if (valid) RasterCount(0u);
     }
     // Refresh a fixed quarter of the cells. Promotion alone would freeze the EMA.
@@ -1725,8 +1763,8 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     {
         // Reuse the full emitter sampler only where a terminal diffuse
         // hit has a local guide. Cache hits need neither table lookup.
-        if (matte && HasEmitterGuide(at+h.worldNormal*0.04)) matte = false;
-        [branch] if (matte) light = MatteEndpoint(h,at,weight,sky);
+        if (matte && !more && HasEmitterGuide(at+h.worldNormal*0.04)) matte = false;
+        [branch] if (matte) light = MatteEndpoint(h,at,weight,sky,more);
         else light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse,more ? 0.0 : 1.0);
         if (!eligible) return light;
         if (!all(isfinite(light))) return 0.0;
@@ -1950,8 +1988,11 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
     {
         uint2 pixel = uint2(index%renderSize.x,index/renderSize.x);
         float2 packedNormal = PackOctNormal(h.worldNormal);
-        if (frame&1u) momentsB[pixel] = float4(momentsB[pixel].xy,packedNormal);
-        else momentsA[pixel] = float4(momentsA[pixel].xy,packedNormal);
+        // Only a glossy first segment can carry virtual motion in XY.
+        float2 motion = 0.0;
+        if (specular) motion = (frame&1u) ? momentsB[pixel].xy : momentsA[pixel].xy;
+        if (frame&1u) momentsB[pixel] = float4(motion,packedNormal);
+        else momentsA[pixel] = float4(motion,packedNormal);
     }
     // The host limits wavefront capacity to 2^24 pixels. The remaining
     // byte carries the two lobe bits, depth and quantized angular spread.
@@ -1976,18 +2017,24 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
             InterlockedMax(thirdArgs[1],size.y);
         }
     }
-    // Stable per-wave partition by lobe, material and hemisphere. At most
-    // 128 active lanes fit in one byte per bin without carrying.
+    // Stable partition by lobe, material and four direction regions. Each
+    // byte holds up to 128 lanes, including waves that all take one path.
     bool smoothMaterial = h.metallic > 0.5 || h.roughness < 0.3 || h.coatCode != 0u;
-    uint bucket = (smoothMaterial ? 2u : 0u) | (ray.Direction.z >= 0.0 ? 1u : 0u);
+    float lateral = abs(ray.Direction.x) > abs(ray.Direction.y) ? ray.Direction.x : ray.Direction.y;
+    uint bucket = (lateral >= 0.0 ? 2u : 0u) | (ray.Direction.z >= 0.0 ? 1u : 0u);
+    uint category = (glossy ? 2u : 0u) | (smoothMaterial ? 1u : 0u);
     uint unit = 1u << (8u*bucket);
-    uint2 bins = glossy ? uint2(0,unit) : uint2(unit,0);
-    uint2 counts = WaveActiveSum(bins);
-    uint2 prefix = WavePrefixSum(bins);
-    uint earlier = (glossy ? counts.y : counts.x) & (unit-1u);
-    uint base = (earlier&255u)+((earlier>>8u)&255u)+((earlier>>16u)&255u);
-    if (glossy) base += (counts.x&255u)+((counts.x>>8u)&255u)+((counts.x>>16u)&255u)+(counts.x>>24u);
-    uint rank = ((glossy ? prefix.y : prefix.x)>>(8u*bucket))&255u;
+    uint4 bins = 0u;
+    bins[category] = unit;
+    uint4 counts = WaveActiveSum(bins);
+    uint4 prefix = WavePrefixSum(bins);
+    // Multiplication sums the lower bytes into the high byte without carries.
+    uint earlier = counts[category] & (unit-1u);
+    if (category >= 1u) earlier += counts.x;
+    if (category >= 2u) earlier += counts.y;
+    if (category >= 3u) earlier += counts.z;
+    uint base = (earlier*0x01010101u)>>24u;
+    uint rank = (prefix[category]>>(8u*bucket))&255u;
     offset = WaveReadLaneFirst(offset)+base+rank;
     if (k == 1u) continuations[offset] = job;
     else rasterEndpoints[offset] = job;
