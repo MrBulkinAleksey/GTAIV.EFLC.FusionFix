@@ -251,6 +251,25 @@ TEST(detail_cache_excludes_session_handles_but_tracks_material_and_geometry)
     CHECK(D::PageKey(key,0,1)!=D::PageKey(key,1,1));
 }
 
+TEST(detail_hybrid_reduces_only_distant_background_displacement)
+{
+    D::View view;
+    view.Update({},0.f,540.f,true);
+    RenderScene::Instance inst{};
+    for (unsigned i=0;i<3;++i) inst.Transform[i][i]=1.f;
+    inst.Transform[0][3]=7.f;
+    D::Region r{{},0.25f,0.012f,true};
+    unsigned reduced=0;
+    CHECK(view.Level(inst,r,2,0)==2u);
+    CHECK(view.Level(inst,r,2,0,true,0.001f,&reduced)==1u);
+    CHECK(reduced==1u);
+    CHECK(view.Level(inst,r,4,0,true,0.001f)==2u);
+    CHECK(view.Level(inst,r,3,0,true,0.001f)==2u);
+    CHECK(view.Level(inst,r,2,0,false,0.001f)==2u);
+    inst.Transform[0][3]=3.f;
+    CHECK(view.Level(inst,r,0,0,true,0.f)==2u);
+}
+
 TEST(detail_prediction_resets_on_cuts_and_uses_projected_error)
 {
     D::View view;

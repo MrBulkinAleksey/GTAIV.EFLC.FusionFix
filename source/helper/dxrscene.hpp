@@ -138,17 +138,48 @@ namespace DxrScene
                 sceneEpoch = shared->Frame.SceneEpoch;
                 const auto buildStart = firstBuild ? GetTickCount64() : 0;
                 LARGE_INTEGER begin{}, end{};
-                QueryPerformanceCounter(&begin);
                 if (firstBuild) log("DXR opacity maps: %s",hardwareOpacity ? "hardware + shader" : "shader");
+                const auto oldWait=waitTicks, oldMeta=metaBytes, oldInstances=instanceBytes;
+                const auto oldRebuild=rebuilt, oldUpdate=updated, oldSkip=skipped;
+                QueryPerformanceCounter(&begin);
                 const auto built = Build(warmingUp);
-                if (detail.stream && DetailEnabled() && buildTick%300u==0)
+                QueryPerformanceCounter(&end);
+                const bool profileScene = (shared->Frame.Flags & Protocol::ReflectionFlags::Profile) &&
+                    (shared->Frame.Fx.Debug==21u || shared->Frame.Fx.Debug==22u);
+                if (profileScene)
+                {
+                    LARGE_INTEGER frequency{};
+                    if (QueryPerformanceFrequency(&frequency))
+                    {
+                        const double ms=1000.0/frequency.QuadPart;
+                        log("DX12 build_frame=%u epoch=%u serial=%u build_ms=%.6f allocator_wait_ms=%.6f submitted=%u dynamic_prefix=%u placed=%u shadow_instances=%u meshes_built=%u rejected=%u geometry_bytes=%u texture_bytes=%u metadata_bytes=%llu instance_bytes=%llu tlas_rebuild=%u tlas_update=%u tlas_skip=%u detail_pages=%u detail_source=%u detail_shown=%u",
+                            shared->Frame.FrameIndex,sceneEpoch,shared->Serial,(end.QuadPart-begin.QuadPart)*ms,(waitTicks-oldWait)*ms,
+                            shared->InstanceCount,shared->DynamicCount,placedInstances,shadowCount,built,rejectedMeshes,
+                            shared->GeometryBytes,shared->TextureBytes,static_cast<unsigned long long>(metaBytes-oldMeta),
+                            static_cast<unsigned long long>(instanceBytes-oldInstances),rebuilt-oldRebuild,updated-oldUpdate,skipped-oldSkip,
+                            detail.active,detail.original,detail.triangles);
+                    }
+                }
+                if (detail.stream && DetailEnabled() &&
+                    (buildTick%60u==0 || profileScene))
+                {
                     log("Geometry pages: %u visible, %u waiting, %zu resident, %.1f MiB, %llu generated, %llu from disk, "
                         "%u deferred objects, %u tickets, LOD 0/1/2 %u/%u/%u, triangles %u -> %u, %u pages >=1 mm, peak %.3f mm",
                         detail.active,detail.waiting,detail.pages.size(),detail.bytes/1048576.0,
                         detail.stream->generated.load(),detail.stream->diskHits.load(),detail.deferred,detail.tickets,
                         detail.levels[0],detail.levels[1],detail.levels[2],detail.original,detail.triangles,
                         detail.shifted,detail.peak*1000.f);
-                QueryPerformanceCounter(&end);
+                    const auto& d=detail.distribution;
+                    log("Geometry selection frame %u tick %u: candidates %u, ranked %u, requests %u, builds %u, reduced page targets %u, LOD triangles %u/%u/%u",
+                        shared->Frame.FrameIndex,unsigned(buildTick),d.candidates,d.ranked,d.requests,d.builds,d.reduced,d.lod[0],d.lod[1],d.lod[2]);
+                    log("Geometry feedback (objects: source -> shown triangles): camera %u: %u -> %u, specular %u: %u -> %u, indirect %u: %u -> %u, shadow %u: %u -> %u, no hit %u: %u -> %u",
+                        d.objects[4],d.source[4],d.shown[4],d.objects[3],d.source[3],d.shown[3],d.objects[2],d.source[2],d.shown[2],
+                        d.objects[1],d.source[1],d.shown[1],d.objects[0],d.source[0],d.shown[0]);
+                    const auto& a=d.materialIn;
+                    const auto& b=d.materialOut;
+                    log("Geometry materials (source -> shown triangles): coat %u -> %u, metal %u -> %u, masonry %u -> %u, pavement %u -> %u, fabric %u -> %u, plastic %u -> %u, other architecture %u -> %u, other %u -> %u",
+                        a[0],b[0],a[1],b[1],a[2],b[2],a[3],b[3],a[4],b[4],a[5],b[5],a[6],b[6],a[7],b[7]);
+                }
                 const unsigned paths = unsigned(gpuLists) | (shadowCount ? 2u : 0u);
                 if (paths != lastSubsetPaths)
                 {

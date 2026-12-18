@@ -85,16 +85,31 @@ namespace RenderScene::Detail
             float t=std::clamp(Dot(d,line)/(0.01f+Dot(line,line)),0.f,1.f);
             return (std::max)(0.f,Length(d-line*t)-r)+t*5.f;
         }
-        unsigned Level(const Instance& instance,Region bounds,unsigned feedback,unsigned prior) const
+        unsigned Level(const Instance& instance,Region bounds,unsigned feedback,unsigned prior,
+                       bool hybridStatic=false,float peak=-1.f,unsigned* reduced=nullptr) const
         {
             float s=Scale(instance);
             float d=Distance(World(instance,bounds.centre),bounds.radius*s);
             if (!valid || !(d<36.f) || !(s>0)) return 0;
             const float pixels=focal*bounds.error*s/(0.25f+d);
-            const float importance=feedback>=3 ? 1.f : (feedback?0.65f:0.5f);
-            if (pixels*importance>(prior==2?0.32f:0.52f)) return 2;
-            if (pixels*importance>(prior?0.09f:0.15f)) return 1;
-            return 0;
+            float importance=feedback>=3 ? 1.f : (feedback?0.65f:0.5f);
+            float displacement=pixels;
+            if (hybridStatic && feedback<3 && d>4.f)
+            {
+                // A baked page measures the actual out-of-plane motion. Keep
+                // the original band test below for changes to shading normals.
+                if (peak>=0.f) displacement=(std::min)(pixels,focal*peak*s/(0.25f+d));
+                importance*=feedback==2 ? 0.75f : 0.5f;
+            }
+            const float high=prior==2?0.32f:0.52f, low=prior?0.09f:0.15f;
+            if (displacement*importance>high) return 2;
+            const unsigned level=pixels*importance>low ? 1u : 0u;
+            if (reduced && hybridStatic && d>4.f)
+            {
+                const float original=pixels*(feedback>=3 ? 1.f : (feedback?0.65f:0.5f));
+                if (original>high || (!level && original>low)) ++*reduced;
+            }
+            return level;
         }
     };
 

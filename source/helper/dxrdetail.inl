@@ -62,6 +62,7 @@ struct PageSlot
     uint64_t id[3]{};
     uint32_t cost[3]{};
     unsigned last=0;
+    float peak=-1.f;
     uint64_t Estimate(unsigned level) const
     {
         // Learn exact adapter-specific BLAS sizes from the prebuild query.
@@ -79,6 +80,7 @@ struct DetailAsset
     std::vector<unsigned> target;
     uint32_t feedbackTick=0;
     unsigned priority=0;
+    uint32_t lastForeground=0;
 };
 struct DetailState
 {
@@ -96,6 +98,12 @@ struct DetailState
     uint64_t clock=0,nextId=0,bytes=0,sourceBytes=0;
     unsigned active=0,waiting=0,tickets=0,deferred=0;
     unsigned levels[3]{},original=0,triangles=0,shifted=0;
+    struct Distribution
+    {
+        unsigned candidates=0, ranked=0, requests=0, builds=0, reduced=0;
+        unsigned objects[5]{}, source[5]{}, shown[5]{}, lod[3]{};
+        unsigned materialIn[8]{}, materialOut[8]{};
+    } distribution;
     float peak=0;
     uint64_t reclaim=0;
     bool hidden=false;
@@ -281,6 +289,8 @@ void PrepareDetail(std::vector<Bottom*>& added)
     detail.layout.clear();
     detail.dynamic=shared->DynamicCount;
     detail.active=detail.waiting=detail.deferred=detail.original=detail.triangles=0;
+    auto& distribution=detail.distribution;
+    distribution={};
     detail.levels[0]=detail.levels[1]=detail.levels[2]=0;
     detail.peak=0;
     detail.shifted=0;
@@ -335,6 +345,7 @@ void PrepareDetail(std::vector<Bottom*>& added)
                 }
                 entry.feedbackTick=buildTick;
                 entry.priority=priority;
+                if (priority>=3) entry.lastForeground=buildTick;
             }
             priority=entry.priority;
         }
@@ -347,7 +358,11 @@ void PrepareDetail(std::vector<Bottom*>& added)
     std::partial_sort(candidates.begin(),candidates.begin()+count,candidates.end(),[](auto a,auto b){
         return a.rank!=b.rank ? a.rank<b.rank : a.index<b.index;
     });
-    unsigned requests=0,builds=0,layouts=0;
+    distribution.candidates=unsigned(candidates.size());
+    distribution.ranked=unsigned(count);
+    auto& requests=distribution.requests;
+    auto& builds=distribution.builds;
+    unsigned layouts=0;
     struct Cover { std::vector<uint64_t> ids; bool displaced; };
     std::map<unsigned,Cover> covers;
     const auto room=(std::min)(size_t(1024),Protocol::MaxInstances-total);
@@ -378,11 +393,14 @@ void PrepareDetail(std::vector<Bottom*>& added)
         if (entry.slots.empty()) entry.slots.resize(asset->bounds.size());
         std::vector<unsigned> levels;
         bool refine=false;
+        const bool preserve=priority>=3 || (entry.lastForeground && buildTick-entry.lastForeground<=6);
+        const bool hybridStatic=frame.Fx.Debug==21u && i>=shared->DynamicCount && !preserve &&
+            !(instance.Flags&(Protocol::InstanceFlags::DynamicRigid|Protocol::InstanceFlags::Clearcoat));
         for (unsigned p=0;p<entry.slots.size();++p)
         {
             auto& slot=entry.slots[p];
             const auto& bounds=asset->bounds[p];
-            unsigned level=detail.view.Level(instance,bounds,priority,slot.last);
+            unsigned level=detail.view.Level(instance,bounds,priority,slot.last,hybridStatic,slot.peak,&distribution.reduced);
             while (level && (slot.failed&(1u<<level))) --level;
             if (level==1 && !bounds.bands) level=0;
             if (!level && (slot.failed&1u)) { refine=false; break; }
@@ -447,6 +465,7 @@ void PrepareDetail(std::vector<Bottom*>& added)
                         auto& gpu=detail.pages.at(id);
                         gpu.detailLevel=want;
                         gpu.deviation=page.deviation;
+                        if (want==2) slot.peak=page.deviation;
                         added.push_back(&gpu);
                     }
                     else if (!bytes || bytes==UINT32_MAX) slot.failed|=1u<<want;
@@ -493,7 +512,16 @@ void PrepareDetail(std::vector<Bottom*>& added)
         }
         if (useful && cover.size()==entry.slots.size())
         {
-            detail.original+=bottoms.at(instance.Id).indices/3;
+            const unsigned sourceTriangles=bottoms.at(instance.Id).indices/3;
+            namespace Flags=Protocol::InstanceFlags;
+            const auto flags=instance.Flags;
+            const unsigned material=flags&Flags::Clearcoat ? 0u : flags&Flags::Metal ? 1u :
+                flags&Flags::Masonry ? 2u : flags&Flags::Pavement ? 3u : flags&Flags::Fabric ? 4u :
+                flags&Flags::Plastic ? 5u : flags&Flags::StaticArchitecture ? 6u : 7u;
+            distribution.materialIn[material]+=sourceTriangles;
+            detail.original+=sourceTriangles;
+            ++distribution.objects[priority];
+            distribution.source[priority]+=sourceTriangles;
             const float scale=D::Scale(instance);
             for (auto id:cover)
             {
@@ -503,6 +531,9 @@ void PrepareDetail(std::vector<Bottom*>& added)
                 detail.peak=(std::max)(detail.peak,deviation);
                 if (deviation>=0.001f) ++detail.shifted;
                 detail.triangles+=gpu.indices/3;
+                distribution.shown[priority]+=gpu.indices/3;
+                distribution.materialOut[material]+=gpu.indices/3;
+                distribution.lod[gpu.detailLevel]+=gpu.indices/3;
             }
             detail.active+=unsigned(cover.size());
             covers.emplace(i,Cover{std::move(cover),displaced});
