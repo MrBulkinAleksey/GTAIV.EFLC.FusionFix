@@ -2278,12 +2278,6 @@ public:
         frame.Color = scene;
         frame.Depth = DepthRT->mD3DTexture;
         frame.Motion = MotionRT->mD3DTexture;
-        // NVIDIA advises against a mask for DLSS
-        if (Upscaler::Profile)
-            Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, true);
-        frame.Reactive = backend != Upscaler::Backend::DLSS ? RenderReactive(device, scene) : nullptr;
-        if (Upscaler::Profile)
-            Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, false);
         frame.Output = output;
         frame.Width = static_cast<uint32_t>(HistoryWidth);
         frame.Height = static_cast<uint32_t>(HistoryHeight);
@@ -2629,6 +2623,13 @@ public:
             if (native) return false;
         }
 
+        // Native independent shading has its own material history. DLSS also skips this mask.
+        if (Upscaler::Profile)
+            Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, true);
+        frame.Reactive = backend != Upscaler::Backend::DLSS && !(native && frame.RtIndependentCamera) ?
+            RenderReactive(device, scene) : nullptr;
+        if (Upscaler::Profile)
+            Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, false);
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, true);
         bool evaluated = Upscaler::Evaluate(backend, frame);

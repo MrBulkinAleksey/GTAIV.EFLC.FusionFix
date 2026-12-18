@@ -136,6 +136,12 @@ namespace
         double maxima[Parts]{};
         uint32_t calls[Parts]{};
         uint32_t frames = 0;
+        struct Transfers
+        {
+            uint32_t independent{}, depth{}, motion{}, sky{}, decals{}, effects{}, cutouts{};
+            uint64_t savedBytes{};
+        };
+        Transfers transfers{};
         double frameSum = 0.0;
         double frameMax = 0.0;
         double intervals[Frames]{};
@@ -159,6 +165,7 @@ namespace
             std::fill(std::begin(maxima), std::end(maxima), 0.0);
             std::fill(std::begin(calls), std::end(calls), 0u);
             frames = 0;
+            transfers = {};
             frameSum = frameMax = 0.0;
         }
 
@@ -204,6 +211,10 @@ namespace
 
             {
                 FusionLog::Block log("Upscaler", "Timing");
+                const auto& x = transfers;
+                if (x.independent)
+                    log.Printf("Native camera inputs over %u submissions: depth %u, motion %u, sky %u, decals %u, effects %u, cutouts %u, skipped depth/motion %.2f MiB/frame (payload)\n",
+                        x.independent,x.depth,x.motion,x.sky,x.decals,x.effects,x.cutouts,x.savedBytes/(1048576.0*x.independent));
                 std::sort(intervals, intervals + frames);
                 log.Printf("Rendered frame interval p95 %.2f ms, p99 %.2f ms (including stalls)\n",
                     intervals[(frames * 95 - 1) / 100], intervals[(frames * 99 - 1) / 100]);
@@ -2391,6 +2402,17 @@ export namespace Upscaler
         if (rtActive && frame.RtHudOverlay &&
             helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtHudOverlay)])
             inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] = frame.RtHudOverlay;
+        // In native mode the HDR copy is the fallback. Only imported layers
+        // read host depth, and only cutouts need the host motion vectors.
+        const bool nativeCamera = rtActive && backend == Backend::Native && frame.RtIndependentCamera;
+        const bool decals = inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] != nullptr;
+        const bool effects = inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] != nullptr;
+        const bool layerDepth = frame.RtBackground || decals || effects || frame.RtCoverageLayer;
+        if (nativeCamera)
+        {
+            if (!layerDepth) inputs[static_cast<size_t>(Protocol::Texture::Depth)] = nullptr;
+            if (!frame.RtCoverageLayer) inputs[static_cast<size_t>(Protocol::Texture::Motion)] = nullptr;
+        }
         const auto inputStart = Timing::Start();
         const bool submittedInputs = bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height);
         Timing::Add(TimingPart::InputCopies, inputStart);
@@ -2407,6 +2429,18 @@ export namespace Upscaler
         auto& shared = *helper.shared;
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
+        if (nativeCamera && Timing::enabled)
+        {
+            auto& x = Timing::transfers;
+            ++x.independent;
+            x.depth += layerDepth;
+            x.motion += frame.RtCoverageLayer != nullptr;
+            x.sky += frame.RtBackground;
+            x.decals += decals;
+            x.effects += effects;
+            x.cutouts += frame.RtCoverageLayer != nullptr;
+            x.savedBytes += uint64_t(frame.Width)*frame.Height*4u*(!layerDepth + !frame.RtCoverageLayer);
+        }
         shared.HasReactive = frame.Reactive != nullptr;
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
         if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
