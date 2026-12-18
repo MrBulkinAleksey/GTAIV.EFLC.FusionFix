@@ -1,6 +1,7 @@
-// Bits 11..16 of hybridInfo.x mirror RenderScene::CameraSampling.
+// Bits 11..17 of hybridInfo.x mirror RenderScene::CameraSampling.
 static const uint SampleDirect = 2048u, SampleSecondary = 4096u, SampleTree = 8192u;
 static const uint MovingShadows = 16384u, MirrorLayer = 32768u, ReferenceFrame = 65536u;
+static const uint SampleDiffuseContinuation = 131072u;
 
 struct LightDraws
 {

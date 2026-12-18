@@ -305,7 +305,8 @@ namespace DxrReflections
         bool independent = false, census = false;
         std::array<UINT,EventCount> events{};
         static constexpr const char* SamplingNames[]={"ris_primary","ris_secondary","tree_receivers",
-            "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused"};
+            "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused",
+            "pt_diffuse_eligible","pt_diffuse_skipped"};
         static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
         std::array<UINT,SamplingCount> samplingEvents{};
     };

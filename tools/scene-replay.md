@@ -67,12 +67,12 @@ Import-Csv direct.csv,grouped.csv | Where-Object stat -eq p50 | Format-Table sou
 
 The optional view defaults to 21 and also accepts 22. The frame defaults to the last record. After restoring the archive the player holds geometry, lights, camera and jitter fixed. It advances the frame index and temporal history, discards the initial draw and 12 warmup frames, then collects 60 completed frames. Each CSV contains samples, mean, median and nearest-rank p95 for total time and 19 direct queue intervals in milliseconds. Each percentile is computed independently. Disabled stages can still show timestamp overhead. A unified first bounce appears in `diffuse_or_unified_ms`. Missing or stale timestamps fail the run.
 
-An optional final sampling mask (0 through 31) overrides the recorded setting for independent cameras. Specify the preceding arguments as well. Compare the same mode, frame and disable mask, first without the new paths, then with all five enabled. Use a separate census run to see how often each path ran.
+An optional final sampling mask (0 through 31, or 64 through 95) overrides the recorded setting for independent cameras. Specify the preceding arguments as well. Compare the same mode, frame and disable mask, first without the new paths, then with all six enabled. Use 31 against 95 to isolate diffuse PT roulette. Use a separate census run to see how often each path ran.
 
 ```powershell
 Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene base.csv 22 180 0 0 1 0" -Wait
-Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene sampled.csv 22 180 0 0 1 31" -Wait
-Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene counts.csv 22 180 0 1 1 31" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene sampled.csv 22 180 0 0 1 95" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene counts.csv 22 180 0 1 1 95" -Wait
 ```
 
 For controlled A/B/A runs append a decimal raster disable mask, a census switch and a resubmission switch after the frame number. The mask replaces user bits while preserving the recorded camera and experiment bits. Supplying the mask defaults the census switch to 0 for normal sampling. Set it to 1 for full diagnostics. Resubmission 1 advances the packet serial with unchanged placements and resident poses, exercising detail selection and static reuse without replaying resource uploads. The benchmark still measures camera passes alone. Offline playback cannot reproduce GTA light admission, camera movement, bridge copies or presentation.

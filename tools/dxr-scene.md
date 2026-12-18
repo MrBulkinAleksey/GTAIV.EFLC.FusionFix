@@ -8,7 +8,7 @@ See the [adapter coverage audit](dxr-adapter-audit.md) for a comparison with the
 
 ## Independent camera sampling
 
-In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22. The default is 31. Zero restores the previous estimators. Changing the mask invalidates camera history and starts a new timing window.
+In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22. The default is 95. Zero restores the previous estimators. Changing the mask invalidates camera history and starts a new timing window.
 
 | Value | Effect | Full census counters |
 | --- | --- | --- |
@@ -17,6 +17,9 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 4 | In dense clusters draw six primary or three secondary candidates for enabled estimators. Sparse clusters keep their existing enumeration. | `tree_receivers`, `tree_draws` |
 | 8 | Detect motion at shadow hits on static receivers. Refresh the affected samples and reject stale denoiser history. Requires direct history buffers. | `shadow_moving`, `shadow_refresh` |
 | 16 | Reproject an opaque reflected endpoint on the sharp clearcoat layer. | `film_guides`, `film_reused` |
+| 64 | With valid PT and NRD history, use Russian roulette for weak diffuse-to-diffuse second segments on static matte surfaces. Keep at least half the eligible samples in expectation and compensate surviving weights. | `pt_diffuse_eligible`, `pt_diffuse_skipped` |
+
+Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 
 Read the mask in `sampling` on a profiled DX12 frame or a benchmark CSV row. The first two counters measure receivers entering each estimator, including those with no surviving lamps. Compare actual visibility queries using `primary_queries`, `diffuse_queries` and `fill_queries`. Inspect night streets with windows, daylight moving shadows, and a rotating vehicle close to a bright sign. Use the [frozen PT reference](scene-replay.md#frozen-pt-reference) for stationary lighting checks.
 

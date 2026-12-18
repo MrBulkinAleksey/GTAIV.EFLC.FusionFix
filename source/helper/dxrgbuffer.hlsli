@@ -2145,7 +2145,7 @@ bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, float filmShare, ino
     return Random(seed) < chance;
 }
 
-bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint seed,
+bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previousGlossy, inout uint seed,
     inout float3 throughput, inout RayDesc ray, out bool glossy, out float spread, inout float confidence)
 {
     spread = PixelCone()+0.08;
@@ -2215,6 +2215,26 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     if (RadiancePeak(throughput) < 0.005 || dot(ray.Direction,n) <= 0.0) return false;
     float3 face = RayFace(h);
     if (dot(face,ray.Direction) <= 0.0) return false;
+    // Roulette after sampling the second lobe, before tracing or queueing it.
+    // The first endpoint has already contributed. Keep bright paths and
+    // reflections intact, and cap the surviving diffuse weight gain at 2x.
+    if (k == 1u && parity == 22u && !previousGlossy && !glossy &&
+        (hybridInfo.x & SampleDiffuseContinuation) && !(hybridInfo.x & ReferenceFrame) &&
+        (giMode & 8388608u) && (giMode & 4u) && SurfaceIsStaticMatte(h) &&
+        !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr &&
+        (h.dry || wetness <= 0.05) && RadiancePeak(throughput) < 0.25)
+    {
+        SamplingEvent(8u);
+        float survive = max(0.5,4.0*RadiancePeak(throughput));
+        // Independent of the BSDF and the random stream for the next vertex.
+        uint roulette = pixelIndex ^ (frame*0x9e3779b9u) ^ 0x7f4a7c15u;
+        if (Random(roulette) >= survive)
+        {
+            SamplingEvent(9u);
+            return false;
+        }
+        throughput /= survive;
+    }
     float bias = OriginBias(origin,h.t);
     ray.Origin = origin+face*bias;
     ray.TMin = 0.5*bias;
@@ -2256,7 +2276,7 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayD
 {
     bool glossy;
     float raySpread;
-    if (!SampleRasterRay(h,h.worldNormal,index,k,seed,throughput,ray,glossy,raySpread,confidence)) return;
+    if (!SampleRasterRay(h,h.worldNormal,index,k,specular,seed,throughput,ray,glossy,raySpread,confidence)) return;
     if (!all(isfinite(throughput)) || any(throughput>65504.0)) return;
     PathState state;
     state.origin = ray.Origin;
@@ -2574,6 +2594,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
     float width = PixelCone()*h.t;
     float incomingSpread = PixelCone();
     float confidence = 1.0;
+    bool previousGlossy = false;
 #ifdef DXR_SINGLE_BOUNCE
     [unroll] for (uint k=0; k<1u; ++k)
 #else
@@ -2583,7 +2604,8 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         float3 n = h.worldNormal;
         bool glossy;
         float reach, spread;
-        if (!SampleRasterRay(h,n,pixelIndex,k,seed,throughput,ray,glossy,spread,confidence)) break;
+        if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence)) break;
+        previousGlossy = glossy;
         // A polished next surface preserves the angular extent of the
         // incoming cone, including any earlier diffuse scatter.
         spread = max(incomingSpread,spread);

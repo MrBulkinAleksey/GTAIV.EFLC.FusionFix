@@ -814,7 +814,8 @@ namespace RenderScene
     namespace CameraSampling
     {
         constexpr uint32_t Direct=1u, Secondary=2u, Tree=4u, MovingShadows=8u, MirrorLayer=16u;
-        constexpr uint32_t Interactive=Direct|Secondary|Tree|MovingShadows|MirrorLayer;
+        constexpr uint32_t DiffuseContinuation=64u;
+        constexpr uint32_t Interactive=Direct|Secondary|Tree|MovingShadows|MirrorLayer|DiffuseContinuation;
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging
     }
 

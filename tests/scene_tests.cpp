@@ -408,6 +408,8 @@ static auto SceneFile()
 
 TEST(scene_fog_and_sampling_round_trip_with_older_frames)
 {
+    CHECK((RS::CameraSampling::Interactive & RS::CameraSampling::Reference)==0u);
+    CHECK((RS::CameraSampling::Interactive & ~RS::CameraSampling::DiffuseContinuation)==31u);
     namespace A = RS::Archive;
     auto packet = std::make_unique<RS::Packet>();
     for (unsigned format : {6u,7u,8u})
