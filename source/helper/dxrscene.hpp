@@ -22,6 +22,7 @@
 #include <vector>
 #include <shlobj.h>
 #include "renderer/geometry_stream.hpp"
+#include "renderer/irradiance_grid.hpp"
 #include "renderer/writer.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/acceleration.hpp"
@@ -399,7 +400,7 @@ namespace DxrScene
 
         // Quantize world transforms independently of the camera grid. Addition
         // keeps the cell key stable when the adapter only reorders instances.
-        void HashCasters(const float* origin, uint32_t (&keys)[256]) const
+        void HashCasters(const float* origin, uint32_t (&keys)[256], Protocol::IrradianceGrid* local) const
         {
             for (const auto& inst : lastTransforms)
             {
@@ -418,6 +419,7 @@ namespace DxrScene
                     for (int k=0;k<3;++k) hash = (hash ^ quantized(row[k]*8.f+0.5f))*16777619u;
                 }
                 hash ^= hash>>16u;
+                if (local) local->Add(x-origin[0],y-origin[1],hash);
                 for (int j = std::max(0, int(std::floor(v - 0.5f))); j <= std::min(15, int(v + 0.5f)); ++j)
                     for (int i = std::max(0, int(std::floor(u - 0.5f))); i <= std::min(15, int(u + 0.5f)); ++i)
                         keys[j * 16 + i] += hash;

@@ -144,7 +144,10 @@ cbuffer NeeGuides : register(b1)
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
     float4 heightFog;
     uint4 secondaryDistant;
-    uint4 hybridInfo; // feature bits, two one-based light indices, refreshed lamp mask
+    uint4 hybridInfo; // features, one-based lights, refresh mask
+#ifdef DXR_RASTER
+    uint4 irradianceCells[1024];
+#endif
 };
 
 cbuffer Constants : register(b0)
@@ -267,6 +270,20 @@ RWStructuredBuffer<uint> rasterCounts : register(u37);
 // Above the largest possible pair of indirect command lists. The readback
 // is fenced per slot and never controls visibility or cache validity.
 static const uint GeometryHeader = 655376u;
+// Separate from the two indirect argument lists and their draw counters.
+// Four unconditional totals, then optional diagnostics. Keep in sync with
+// FrameCounterOffset and FrameCounterWords in dxrraster.inl.
+static const uint FrameCounterBase = GeometryHeader + 2050u;
+void FrameEvent(uint id)
+{
+    // One id per call site so that all participating lanes agree.
+    uint n = WaveActiveCountBits(true);
+    if (WaveIsFirstLane()) InterlockedAdd(rasterCounts[FrameCounterBase+id],n);
+}
+void ProfileEvent(uint id)
+{
+    [branch] if (hybridInfo.x & 8u) FrameEvent(id);
+}
 void ReportGeometry(uint offset,uint kind)
 {
     uint bit=(offset*2654435761u)>>18u;
@@ -3056,6 +3073,9 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
     bool unusedBuilding;
     uint unusedKey;
 #ifdef DXR_DIRECT_TRACE
+#ifdef DXR_RASTER
+    if (!probePass) ProfileEvent(63u);
+#endif
     return QueryBlocker(origin,dir,limit,unusedBuilding,unusedKey,minT);
 #else
     if (probePass) return QueryBlocker(origin,dir,limit,unusedBuilding,unusedKey,minT);
@@ -3070,12 +3090,18 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
         // transform, opaque face and both endpoints before accepting one.
         if (OccludesSegment(key,origin,dir,limit))
         {
+#ifdef DXR_RASTER
+            ProfileEvent(62u);
+#endif
             CountEvent(51);
             return true;
         }
     }
     // Keep a single inline ray query for both grid hits and misses.
     bool building;
+#ifdef DXR_RASTER
+    ProfileEvent(63u);
+#endif
     bool blocked = QueryBlocker(origin,dir,limit,building,key,minT);
     if (offset && key) InterlockedExchange(sharedLightGrid[slot],key,offset);
     return blocked;
@@ -3234,7 +3260,7 @@ float PointFillAttenuation(float range, float cosine)
 float HybridLamp(uint id, float3 pos, float3 face);
 #endif
 
-float VisibleFill(uint id, LocalLight light, float range, float cosine, float3 pos, float3 n, bool probePass)
+float FillPower(LocalLight light, float range, float cosine)
 {
     float fill = PointFillAttenuation(range,cosine);
     if (light.flags & (LightFlagWrappedFill | LightFlagSpot))
@@ -3242,13 +3268,20 @@ float VisibleFill(uint id, LocalLight light, float range, float cosine, float3 p
         float wrap = saturate(cosine * 0.5 + 0.5);
         fill = RangeAttenuation(light,range) * wrap * wrap * 0.5;
     }
+    return fill;
+}
+
+float VisibleFill(uint id, LocalLight light, float range, float cosine, float3 pos, float3 n, bool probePass)
+{
+    float fill = FillPower(light,range,cosine);
     [branch] if (fill > 0.0 && (light.flags & LightFlagOccludeFill))
     {
 #ifdef DXR_RASTER
         if (!probePass)
         {
             float visibility = HybridLamp(id,pos+n*OriginBias(pos,0.0),n);
-            if (visibility >= 0.0) return fill*visibility;
+            if (visibility >= 0.0) { ProfileEvent(39u); return fill*visibility; }
+            ProfileEvent(40u);
         }
 #endif
         if (OccludedFill(light,pos,n,probePass)) return 0.0;
@@ -3591,7 +3624,7 @@ float3 CachedBounce(float3 pos, float3 n)
         w.z * probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)].rgb);
 }
 
-float3 ProbeLight(float3 position, float3 normal);
+float3 ProbeLight(float3 position, float3 normal, bool tetra);
 
 float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, float3 f0)
 {
@@ -3814,7 +3847,19 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     {
         float3 bounce;
         if ((primary || reflection) && hit.t < 10.0 && budgetPressure < 0.5)
-            bounce = ProbeLight(worldPos,normal);
+        {
+            bool tetra = false;
+#ifdef DXR_RASTER
+            tetra = (hybridInfo.x & 4u) && primary && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
+                !hit.ticker && !hit.emissionChanged &&
+                !hit.customPbr && !hit.vehicleOwner && !hit.coatCode && !hit.flakes &&
+                !(hit.family & (1u|2048u|4096u|16384u)) && hit.roughness >= 0.449 &&
+                hit.specular <= 0.06 && hit.metallic <= 0.01 && (hit.dry || wetness <= 0.05);
+            if (tetra) ProfileEvent(46u);
+            else ProfileEvent(47u);
+#endif
+            bounce = ProbeLight(worldPos,normal,tetra);
+        }
         else
             bounce = CachedBounce(worldPos,normal);
         diffuse += 0.22 * (1.0-hit.metallic) * saturate(albedo) * bounce;
@@ -3835,6 +3880,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         {
 #ifdef DXR_RASTER
             float mappedSun = HybridSun(sunOrigin,RayFace(hit),min(maxRayDistance,120.0));
+            if (primary)
+            {
+                if (mappedSun >= 0.0) ProfileEvent(36u);
+                else ProfileEvent(37u);
+            }
             [branch] if (mappedSun >= 0.0)
             {
                 // PCF is already filtered. Keep it in direct colour so SIGMA
@@ -3845,14 +3895,21 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 if (primary && hit.t < 14.0 && mappedSun > 0.0)
                 {
                     bool building;
+                    ProfileEvent(64u);
                     if (QueryBlocker(sunOrigin,sunDirection,min(maxRayDistance,0.65),building,gSunBlocker,shadowMin))
+                    {
+                        ProfileEvent(65u);
                         sunVis = 0.0;
+                    }
                 }
             }
             else
 #endif
             if (nrdSigmaSun)
             {
+#ifdef DXR_RASTER
+                ProfileEvent(66u);
+#endif
                 float radius = lerp(0.0095, 0.036, saturate(gridOrigin.z));
                 float3 up = abs(sunDirection.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0);
                 float3 tAxis = normalize(cross(up, sunDirection));
@@ -3968,6 +4025,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     while (NextLight(iter, i))
     {
         const LocalLight light = lights[i];
+#ifdef DXR_RASTER
+        if (primary) ProfileEvent(32u);
+        else if (!probePass) ProfileEvent(44u);
+#endif
         const float3 toLight = light.position - worldPos;
 #ifndef DXR_COMPACT_TRACE
         // A paired spot is one submitted power split over two apertures.
@@ -3998,11 +4059,30 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float x = distSq * light.inverseRadius * light.inverseRadius;
         if (x >= 1.0 || distSq <= 0.04) continue;
 
+        // PointFillAttenuation reaches zero well before the physical
+        // radius. Wrapped fills and spots have a different falloff.
+        if ((light.flags & (LightFlagFill | LightFlagWrappedFill | LightFlagSpot)) == LightFlagFill &&
+            x >= 0.42265)
+        {
+#ifdef DXR_RASTER
+            if (primary) ProfileEvent(38u);
+#endif
+            continue;
+        }
         const float invDist = rsqrt(distSq);
         const float3 dir = toLight * invDist;
         const float falloff = 1.0 - x;
         if (light.flags & LightFlagFill)
         {
+#ifdef DXR_RASTER
+            if (primary && (hybridInfo.x & 8u))
+            {
+                FrameEvent(34u);
+                if (light.flags & LightFlagOccludeFill) FrameEvent(72u);
+                if (light.flags & LightFlagWrappedFill) FrameEvent(73u);
+                if (light.flags & LightFlagOutdoorFill) FrameEvent(74u);
+            }
+#endif
             diffuse += albedo * light.color * VisibleFill(i,light,falloff,dot(normal,dir),worldPos,normal,probePass);
             continue;
         }
@@ -4011,6 +4091,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 
         const float atten = DirectAttenuation(light, normal, dir, attenDist);
         if (atten <= 0.0) continue;
+#ifdef DXR_RASTER
+        if (primary && (hybridInfo.x & 8u))
+        {
+            FrameEvent(33u);
+            if (light.flags & LightFlagEmergency) FrameEvent(67u);
+            if (light.flags & LightFlagFixedSource) FrameEvent(68u);
+            if (light.flags & LightFlagSpot) FrameEvent(69u);
+            if (light.flags & LightFlagWindow) FrameEvent(70u);
+            if (light.flags & LightFlagVehicle) FrameEvent(71u);
+        }
+#endif
 #ifdef DXR_COMPACT_TRACE
         // Driver fallback. Keep direct lighting without the extra local shadow and sign rays.
         diffuse += albedo * light.color * atten;
@@ -4115,7 +4206,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             float3 shadowDir = toSample / max(sampleDist,1e-5);
             float limit = ShadowReach(sampleDist,0.35);
 #ifdef DXR_RASTER
+            // The loop rank is uniform among the lanes still participating.
+            if (primary) ProfileEvent(75u+rank);
             float mappedLamp = HybridLamp(best[rank],shadowOrigin,RayFace(hit));
+            if (primary)
+            {
+                if (mappedLamp >= 0.0) ProfileEvent(41u);
+                else ProfileEvent(42u);
+            }
             [branch] if (mappedLamp >= 0.0)
             {
                 if (mappedLamp <= 0.0) continue;
@@ -4123,7 +4221,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             }
             else if (reuseDirect && !rank && !(light.flags & LightFlagVehicle))
             {
-                if (OccludesSegment(gLampBlocker,shadowOrigin,shadowDir,limit)) continue;
+                if (OccludesSegment(gLampBlocker,shadowOrigin,shadowDir,limit)) { ProfileEvent(43u); continue; }
                 bool building;
                 if (QueryBlocker(shadowOrigin,shadowDir,limit,building,gLampBlocker,shadowMin)) continue;
             }
@@ -4133,7 +4231,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             bool throughPane = (giMode & 64u) && rank == 0u;
             if (hit.t < 20.0 && sampleDist > 0.4 && (throughPane ||
                 (!diffuseBounce && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5))))
+            {
+#ifdef DXR_RASTER
+                if (primary) ProfileEvent(79u);
+#endif
                 rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit);
+            }
         }
         const float3 lDir = toLight / max(dist, 1e-4);
         float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
@@ -4193,6 +4296,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     }
     if (chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0)
     {
+#ifdef DXR_RASTER
+        if (primary) ProfileEvent(35u);
+#endif
         const LocalLight light = lights[chosen];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
@@ -7377,7 +7483,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
 }
 
-float3 ProbeLight(float3 position, float3 normal)
+float3 ProbeLight(float3 position, float3 normal, bool tetra)
 {
     if (!probeHistory) return 0.0;
     const uint level = ProbeLevel(position);
@@ -7391,12 +7497,22 @@ float3 ProbeLight(float3 position, float3 normal)
     if (fade <= 0.0) return 0.0;
     float3 sum = 0.0;
     float weights = 0.0;
+    // The ordered fractions select one of six tetrahedra in this cell.
+    // The four weights sum to one and agree on every shared boundary.
+    // Probe tags and depth moments are checked for every selected corner.
+    float3 f = fraction;
+    uint3 axes = uint3(1u,2u,4u);
+    if (tetra) SortCacheAxes(f,axes);
+    uint4 simplex = uint4(0u,axes.x,axes.x | axes.y,7u);
+    float4 bary = float4(1.0-f.x,f.x-f.y,f.y-f.z,f.z);
     [loop]
-    for (int k = 0; k < 8; ++k)
+    for (uint k = 0; k < (tetra ? 4u : 8u); ++k)
     {
-        const int3 corner = int3(k & 1, (k >> 1) & 1, k >> 2);
+        uint bits = tetra ? simplex[k&3u] : k;
+        const int3 corner = int3(bits & 1u, (bits >> 1u) & 1u, bits >> 2u);
         const int3 cell = low + corner;
         const float3 tri = lerp(1.0 - fraction, fraction, float3(corner));
+        const float probeWeight = tetra ? bary[k&3u] : tri.x * tri.y * tri.z;
         const float3 delta = float3(cell) * spacing - position;
         const float dist = max(0.01, length(delta));
         const float3 dir = delta / dist;
@@ -7405,7 +7521,7 @@ float3 ProbeLight(float3 position, float3 normal)
         const uint face = a.x > max(a.y,a.z) ? (dir.x > 0 ? 2u : 1u) :
             (a.y > a.z ? (dir.y > 0 ? 4u : 3u) : (dir.z > 0 ? 6u : 5u));
         // Reject only exact zero weights before fetching the directional lobes.
-        const float facing = tri.x * tri.y * tri.z * saturate(0.35 + dot(dir,normal));
+        const float facing = probeWeight * saturate(0.35 + dot(dir,normal));
         [branch] if (facing == 0.0) continue;
         if (any(probeAtlas[base] != ProbeTag(cell,level))) continue;
         const float w = facing * ProbeVisibility(base,face,dist,spacing);
@@ -8636,7 +8752,7 @@ bool WriteLightingSample(uint3 id)
     }
     if (flags & FlagProbes)
     {
-        const float3 probes = ProbeLight(eye + relativePos, n);
+        const float3 probes = ProbeLight(eye + relativePos, n, false);
         // Keep short-range path detail when the per-pixel integrator is also enabled.
         const float screenWeight = (flags & FlagScreenGI) ? saturate(gridOrigin.w) : 0.0;
         const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);

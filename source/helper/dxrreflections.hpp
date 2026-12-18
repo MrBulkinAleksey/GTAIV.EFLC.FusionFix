@@ -9,6 +9,8 @@
 #include <vector>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <iterator>
 #include "dxrscene.hpp"
 #include "dxrhybrid.hpp"
 #include "dxrpipelines.hpp"
@@ -282,6 +284,24 @@ namespace DxrReflections
             "classify","diffuse_or_unified","glossy","second","third","water","accumulate","filter","film","final_post"};
         static constexpr size_t Count = sizeof(Names)/sizeof(Names[0]);
         std::array<double,Count> ms{};
+        // The first four counters are collected on all independent frames.
+        static constexpr const char* EventNames[] = {
+            "world_hits","rays","screen_hits","endpoints",
+            "vehicle","skin","foliage","moving","metal_coat","broad","plain","other",
+            "reject_key","reject_bounds","reject_face","reject_depth","reject_angle","reject_material","reject_emitter","reject_continuation",
+            "deny_material","deny_footprint","eligible","terminated","cold","interpolated","refresh","reuse",
+            "cache_miss","emitter_fallback","matte","full",
+            "primary_candidates","primary_nonfill","primary_fill","primary_reservoir","sun_map","sun_fallback","zero_fill","fill_map",
+            "fill_fallback","lamp_map","lamp_fallback","blocker","secondary_candidates","matte_candidates","probes4","probes8",
+            "weighted_fill","selected_fill","glossy_rays","diffuse_rays","water","miss","moving_hit","static_hit",
+            "film_reuse","occupied","nrd_missing","nrd_spec_fill","invalid_diffuse","invalid_spec","grid_blocker","secondary_queries",
+            "contact_sun","contact_blocked","sun_sigma","emergency","fixed","spot","window","vehicle_light",
+            "shadowed_fill","wrapped_fill","outdoor_fill","rank1","rank2","rank3","rank4","pane_tests",
+            "lookup","key_mismatch","tag_mismatch","expired","nonfinite","refresh_due","refresh_age","written",
+            "cutout_input","cutout_visible","decal_input","decal_applied","native_color","effects","nrd_diff_repaired","nrd_spec_repaired"};
+        static constexpr size_t EventCount = sizeof(EventNames)/sizeof(EventNames[0]);
+        bool independent = false, census = false;
+        std::array<UINT,EventCount> events{};
     };
 
     template <UINT FrameSlots>
@@ -1215,10 +1235,14 @@ namespace DxrReflections
                             cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
                 uint32_t geometryKeys[256]{}, movingKeys[256]{};
+                auto* fine = hybrid && worldCache && !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI)
+                    ? &raster.irradiance[cb.frame&1u] : nullptr;
+                if (!fine) raster.haveIrradiance = false;
+                if (fine) *fine = {};
                 if (hashLighting)
                 {
                     scene.StaticKeys(cb.gridOrigin,geometryKeys);
-                    scene.HashCasters(cb.gridOrigin,movingKeys);
+                    scene.HashCasters(cb.gridOrigin,movingKeys,fine);
                     const bool compare = cameraRays && !std::memcmp(lastGridXY,cb.gridOrigin,sizeof(lastGridXY));
                     for (UINT i=0;i<256;++i)
                     {
@@ -1231,7 +1255,18 @@ namespace DxrReflections
                         raster.geometryKeys[i] = geometryKeys[i];
                         raster.movingKeys[i] = movingKeys[i];
                         raster.lightKeys[i] = cb.cellKeys[i];
-                        cb.cellKeys[i] ^= geometryKeys[i]*0x85ebca6bu ^ movingKeys[i]*0x9e3779b9u;
+                        cb.cellKeys[i] ^= geometryKeys[i]*0x85ebca6bu;
+                        if (fine) raster.baseCells[i] = cb.cellKeys[i];
+                        cb.cellKeys[i] ^= movingKeys[i]*0x9e3779b9u;
+                    }
+                    if (fine)
+                    {
+                        const bool aligned = compare && raster.haveIrradiance && rasterConsecutive;
+                        raster.fineChanges += fine->Combine(raster.baseCells,aligned ? &raster.irradiance[(cb.frame^1u)&1u] : nullptr);
+                        raster.fineFrames += aligned;
+                        raster.haveIrradiance = true;
+                        std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+IrradianceOffset,
+                            fine,sizeof(*fine));
                     }
                 }
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
@@ -1347,7 +1382,11 @@ namespace DxrReflections
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
-                const auto hybridInfo = PrepareHybrid(scene,cb,hybrid,log);
+                auto hybridInfo = PrepareHybrid(scene,cb,hybrid,log);
+                // Collect a complete census once per window in normal play.
+                // Profiling mode counts every frame, including independent PT.
+                const bool census = cameraRays && ((frame->Flags & F::Profile) || cb.frame%60u == 0u);
+                if (census) hybridInfo.features |= HybridInfo::Census;
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HybridOffset,
                     &hybridInfo,sizeof(hybridInfo));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
@@ -1972,7 +2011,8 @@ namespace DxrReflections
                         const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode,
                             overlapped && measureCompute ? asyncFog->ticksPerMs : 0.0,cb.environment[3] > 0.f,
-                            hybridInfo.features,UINT(hybridInfo.lights[0] != 0)+UINT(hybridInfo.lights[1] != 0),UINT(std::popcount(hybridInfo.refresh))};
+                            hybridInfo.features,UINT(hybridInfo.lights[0] != 0)+UINT(hybridInfo.lights[1] != 0),UINT(std::popcount(hybridInfo.refresh)),
+                            census,(frame->Flags & F::Profile) != 0,cb.lightCount,scene.PlacedInstances(),raster.billboardCount};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*RasterTicks,
                                 RasterTicks,raster.readback.Get(),RasterReadbackStride*slot+64u);
@@ -1986,6 +2026,8 @@ namespace DxrReflections
                         }
                         if (cameraRays)
                         {
+                            cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot+FrameCounterReadback,
+                                raster.args.Get(),FrameCounterOffset,FrameCounterBytes);
                             cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+8,raster.args.Get(),34*4,8);
                             cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+16,raster.args.Get(),37*4,16);
                         }
@@ -2281,7 +2323,8 @@ namespace DxrReflections
         static constexpr UINT64 SecondaryDistantOffset = HeightFogOffset + sizeof(Protocol::FrameData::HeightFog);
         static constexpr UINT64 HybridOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
         static_assert(HybridOffset - NeeOffset == 39232);
-        static constexpr UINT64 EffectsOffset = (HybridOffset + 16 + 255) & ~UINT64(255);
+        static constexpr UINT64 IrradianceOffset = HybridOffset + 16;
+        static constexpr UINT64 EffectsOffset = (IrradianceOffset + sizeof(Protocol::IrradianceGrid) + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 

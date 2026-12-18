@@ -9,10 +9,10 @@
 
 namespace DxrReflections
 {
-    // One register at the end of NeeGuides. Zero IDs leave the ray path active.
+    // One register before the irradiance grid. Zero IDs leave the ray path active.
     struct HybridInfo
     {
-        static constexpr uint32_t Maps = 1u, Film = 2u, GI = 4u;
+        static constexpr uint32_t Maps = 1u, Film = 2u, GI = 4u, Census = 8u;
         uint32_t features = 0, lights[2]{}, refresh = 0;
     };
     static_assert(sizeof(HybridInfo) == 16);

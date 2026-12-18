@@ -4,6 +4,7 @@
 #include "interior_visibility.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/residency.hpp"
+#include "renderer/irradiance_grid.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
@@ -17,6 +18,39 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(scene_irradiance_limits_motion_and_keeps_static_changes)
+{
+    uint32_t coarse[256]{};
+    coarse[0]=42;
+    RS::IrradianceGrid stationary{}, moving{}, reordered{};
+    stationary.Combine(coarse);
+    moving.Add(23.f,12.f,37);
+    moving.Add(23.f,12.f,59);
+    CHECK(moving.Combine(coarse,&stationary)==9u);
+    CHECK(moving.cells[2*64+3]!=42u);
+    CHECK(moving.cells[2*64+4]!=0u);
+    CHECK(moving.cells[2*64]==42u);
+    reordered.Add(23.f,12.f,59);
+    reordered.Add(23.f,12.f,37);
+    CHECK(reordered.Combine(coarse,&moving)==0u);
+    RS::IrradianceGrid updated{};
+    coarse[0]=11;
+    CHECK(updated.Combine(coarse,&stationary)==16u);
+}
+
+TEST(scene_irradiance_clips_moving_objects_at_grid_edges)
+{
+    uint32_t coarse[256]{};
+    RS::IrradianceGrid empty{}, grid{};
+    grid.Add(-0.5f,-1.f,1);
+    grid.Add(384.f,384.f,2);
+    grid.Add(-7.f,20.f,4);
+    grid.Add(1.e20f,20.f,8);
+    CHECK(grid.Combine(coarse,&empty)==2u);
+    CHECK(grid.cells[0]!=0u);
+    CHECK(grid.cells[4095]!=0u);
+}
 
 TEST(scene_building_swaps_refresh_on_replacement_and_reversal)
 {
@@ -260,7 +294,9 @@ TEST(scene_update_requires_acknowledged_membership)
     frame.FarClip = 100;
     EffectStudy::Floor(writer);
     EffectStudy::Effects(writer,0);
+    frame.Flags |= RS::ReflectionFlags::Profile;
     CHECK(writer.Publish(21,false));
+    CHECK((frame.Flags & RS::ReflectionFlags::Profile)!=0u);
     packet->Result = RS::Status::Ready;
     CHECK(!writer.BeginUpdate(2));
     packet->SeenSerial = packet->Serial;

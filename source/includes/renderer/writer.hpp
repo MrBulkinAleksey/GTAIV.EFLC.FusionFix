@@ -159,7 +159,7 @@ namespace RenderScene
         f.SceneEpoch |= RasterEpoch;
         f.Fx.Debug = view;
         if (view != 21u && view != 22u) f.Water = 0;
-        f.Flags &= ReflectionFlags::Emissive | ReflectionFlags::Fog | ReflectionFlags::ResetCache;
+        f.Flags &= ReflectionFlags::Emissive | ReflectionFlags::Fog | ReflectionFlags::ResetCache | ReflectionFlags::Profile;
         f.Flags |= ReflectionFlags::Enabled;
         if (history) f.Flags |= ReflectionFlags::HistoryValid;
         return true;

@@ -6,7 +6,13 @@ static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
 static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
 static constexpr UINT FeedbackReadback = RasterCountsOffset + 32u;
-static constexpr UINT RasterReadbackStride = FeedbackReadback + FeedbackSize;
+static constexpr UINT FrameCounterOffset = FeedbackOffset + 8 + FeedbackSize;
+static_assert(FrameCounterOffset/4 == 655376+2050);
+static constexpr UINT FrameCounterWords = UINT(RasterTimings::EventCount);
+static_assert(FrameCounterWords == 96);
+static constexpr UINT FrameCounterBytes = FrameCounterWords*sizeof(UINT);
+static constexpr UINT FrameCounterReadback = FeedbackReadback + FeedbackSize;
+static constexpr UINT RasterReadbackStride = FrameCounterReadback + FrameCounterBytes;
 struct RasterState
 {
     std::vector<DxrScene::Scene::RasterPacket> uploadedPackets[FrameSlots];
@@ -50,6 +56,10 @@ struct RasterState
     uint32_t cloudEpoch = 0;
     uint32_t geometryKeys[256]{}, movingKeys[256]{}, lightKeys[256]{};
     UINT geometryChanges = 0, motionChanges = 0, lightChanges = 0, resets = 0;
+    Protocol::IrradianceGrid irradiance[2]{};
+    bool haveIrradiance = false;
+    UINT fineChanges = 0, fineFrames = 0;
+    uint32_t baseCells[256]{};
     float cloudEye[3]{};
     bool compactFailed = false;
     bool useCompact = false, useWave = false;
@@ -70,6 +80,8 @@ struct RasterState
         double computeTicksPerMs;
         bool hemisphere;
         UINT hybrid, lampMaps, refreshed;
+        bool census, profile;
+        UINT lights, placed, billboards;
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
@@ -77,6 +89,11 @@ struct RasterState
         uint64_t waveFrames, second, third, directFrames, lutFrames, waterJobs, coveredFrames, submergedFrames;
         uint64_t filmRays, filmFallback, filmCamera, filmEnvironment, hemisphereFrames;
         UINT mapFrames, filmQueueFrames, giFrames, lampMaps, refreshed;
+        uint64_t events[FrameCounterWords], totals[12];
+        UINT sampled, firstFrame;
+        double gpu[60], peak, worst[RasterTicks-1], stage[RasterTicks-1][60];
+        double sampledGpu, regularGpu;
+        UINT peakFrame, lastCensus;
     } secondary{};
     double elapsed[RasterTicks-1]{}, budgetSum = 0;
     std::array<double,ComputeTicks-1> computeMs{};
@@ -90,7 +107,8 @@ struct RasterState
 static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT BillboardOffset = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT FeedbackUpload = BillboardOffset + Protocol::MaxBillboards*sizeof(Protocol::Billboard);
-static constexpr UINT PacketStride = FeedbackUpload + 8 + FeedbackSize;
+static constexpr UINT FrameCounterUpload = FeedbackUpload + 8 + FeedbackSize;
+static constexpr UINT PacketStride = FrameCounterUpload + FrameCounterBytes;
 
 void CreateRasterRoot()
 {
@@ -200,7 +218,7 @@ void CreateRasterVisibility(LogFunction log)
 void CreateRasterTargets()
 {
     auto& r = raster;
-    r.args = MakeBuffer(FeedbackOffset + 8 + FeedbackSize);
+    r.args = MakeBuffer(FrameCounterOffset + FrameCounterBytes);
     r.readback = MakeBuffer(RasterReadbackStride*FrameSlots,true);
     D3D12_HEAP_PROPERTIES memory{};
     auto d = r.readback->GetDesc();
@@ -236,13 +254,15 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         sample.width != activeWidth || sample.height != activeHeight ||
         sample.options != scene.RasterDisabled() || sample.perf != frame->Fx.DisabledOptimizations) return;
     if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
-        r.window.cameraRays != sample.cameraRays || r.window.options != sample.options || r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
+        r.window.cameraRays != sample.cameraRays || r.window.profile != sample.profile || r.window.options != sample.options || r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
         (r.window.budget > 0) != (sample.budget > 0))
     {
         r.windowMode = mode;
         r.window = sample;
         r.measurements = r.overBudget = 0;
         r.secondary = {};
+        r.geometryChanges = r.motionChanges = r.lightChanges = r.resets = 0;
+        r.fineChanges = r.fineFrames = 0;
         r.pressure = r.windowPressure = 0;
         r.budgetSum = 0;
         std::fill_n(r.elapsed,RasterTicks-1,0.0);
@@ -259,11 +279,16 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.options = sample.options;
     lastTimings.perf = sample.perf;
     lastTimings.giMode = sample.giMode;
+    lastTimings.independent = sample.cameraRays;
+    lastTimings.census = sample.census;
+    lastTimings.events = {};
     for (UINT i=0; i<RasterTicks-1; ++i)
     {
         lastTimings.ms[i] = double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
         r.elapsed[i] += lastTimings.ms[i];
     }
+    std::array<double,ComputeTicks-1> asyncMs{};
+    bool measuredAsync = false;
     if (sample.computeTicksPerMs > 0)
     {
         uint64_t times[ComputeTicks];
@@ -271,7 +296,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         if (std::is_sorted(times,times+ComputeTicks))
         {
             for (UINT i=0;i<ComputeTicks-1;++i)
-                r.computeMs[i] += double(times[i+1]-times[i])/sample.computeTicksPerMs;
+            {
+                asyncMs[i] = double(times[i+1]-times[i])/sample.computeTicksPerMs;
+                r.computeMs[i] += asyncMs[i];
+            }
+            measuredAsync = true;
             ++r.computeFrames;
         }
     }
@@ -294,9 +323,33 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     }
     if (sample.cameraRays)
     {
+        const auto* events = counters + FrameCounterReadback/sizeof(UINT);
+        auto& t = r.secondary;
+        std::copy_n(events,FrameCounterWords,lastTimings.events.begin());
+        if (!r.measurements) t.firstFrame = sample.frame;
+        t.gpu[r.measurements] = double(ticks[RasterTicks-1]-ticks[0])*1000.0/double(timestampFreq);
+        for (size_t i=0;i<RasterTimings::Count;++i)
+            t.stage[i][r.measurements] = lastTimings.ms[i];
+        if (sample.census) t.sampledGpu += t.gpu[r.measurements];
+        else t.regularGpu += t.gpu[r.measurements];
+        if (t.gpu[r.measurements] > t.peak)
+        {
+            t.peak = t.gpu[r.measurements];
+            t.peakFrame = sample.frame;
+            std::copy_n(lastTimings.ms.data(),RasterTicks-1,t.worst);
+        }
+        if (sample.census)
+        {
+            t.lastCensus = sample.frame;
+            ++t.sampled;
+            for (UINT i=0;i<FrameCounterWords;++i) t.events[i] += events[i];
+        }
+        const UINT values[] = {sample.lights,sample.placed,sample.billboards,counters[8],counters[0],counters[10],
+            counters[11],counters[5],counters[6],counters[7],counters[12],counters[13]};
+        for (size_t i=0;i<std::size(values);++i) t.totals[i] += values[i];
         if (sample.giMode & 1024u)
         {
-            r.secondary.worldHits += counters[0];
+            r.secondary.worldHits += events[0];
             ++r.secondary.worldFrames;
         }
         r.secondary.queued += (sample.giMode & 256u) != 0;
@@ -306,6 +359,30 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary.directFrames += (sample.giMode & RasterDirectHistory) != 0;
         r.secondary.lutFrames += (sample.giMode & 2097152u) && ((sample.giMode & RasterResetSky) || !(sample.frame & 3u));
         const auto* counts = counters + RasterCountsOffset/sizeof(UINT);
+        if (sample.profile)
+        {
+            // Build one line and flush once. Use the fenced frame index,
+            // including for the scene counts and queue lengths.
+            std::string line;
+            line.reserve(2700);
+            line += " gpu_ms="+std::to_string(t.gpu[r.measurements]);
+            if (measuredAsync)
+            {
+                line += " async_grid_ms="+std::to_string(asyncMs[0]);
+                line += " async_probes_ms="+std::to_string(asyncMs[1]);
+                line += " async_sky_ms="+std::to_string(asyncMs[2]);
+                line += " async_fog_ms="+std::to_string(asyncMs[3]);
+            }
+            for (size_t i=0;i<RasterTimings::Count;++i)
+                line += std::string(" ")+RasterTimings::Names[i]+"_ms="+std::to_string(lastTimings.ms[i]);
+            for (size_t i=0;i<FrameCounterWords;++i)
+                line += std::string(" ")+RasterTimings::EventNames[i]+"="+std::to_string(events[i]);
+            log("DX12 frame=%u mode=%u epoch=%u width=%u height=%u gi=%u disable=%u perf=%u lights=%u placed=%u billboards=%u packets=%u first=%u late=%u hiz=%u solid=%u water_pixels=%u alpha_retraces=%u held=%u traced=%u second_jobs=%u third_jobs=%u water_jobs=%u film_rays=%u%s",
+                sample.frame,mode,sample.epoch,sample.width,sample.height,sample.giMode,sample.options,sample.perf,
+                sample.lights,sample.placed,sample.billboards,counters[8],counters[0],counters[10],counters[11],counters[5],counters[6],counters[7],
+                counters[14],counters[15],(sample.giMode & RasterWavefront)?counts[0]:0u,(sample.giMode & RasterWavefront)?counts[1]:0u,
+                counts[2],counts[4],line.c_str());
+        }
         r.secondary.waterJobs += counts[2];
         r.secondary.coveredFrames += counts[3] == 1u;
         r.secondary.submergedFrames += counts[3] == 2u;
@@ -327,9 +404,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         }
         r.secondary.held += counters[14];
         r.secondary.traced += counters[15];
-        r.secondary.rays += counters[8];
-        r.secondary.terminals += counters[11];
-        r.secondary.cached += counters[10];
+        r.secondary.rays += events[1];
+        r.secondary.terminals += events[3];
+        r.secondary.cached += events[2];
     }
     if (++r.measurements < 60) return;
     double total = 0;
@@ -356,9 +433,58 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     log("DX12 GI changed cells: static %u, motion %u, light %u, history resets %u",
         r.geometryChanges,r.motionChanges,r.lightChanges,r.resets);
     r.geometryChanges = r.motionChanges = r.lightChanges = r.resets = 0;
+    if (r.fineFrames)
+        log("DX12 diffuse invalidation: %.1f/4096 tiles per aligned frame (%.2f%% over %u frames)",
+            double(r.fineChanges)/r.fineFrames,100.0*r.fineChanges/(4096.0*r.fineFrames),r.fineFrames);
+    r.fineChanges = r.fineFrames = 0;
     if (sample.cameraRays)
     {
-        const auto& t = r.secondary;
+        auto& t = r.secondary;
+        std::sort(std::begin(t.gpu),std::end(t.gpu));
+        log("DX12 frame window %u..%u mode %u epoch %u GI 0x%08x: GPU min %.3f, p50 %.3f, p95 %.3f, max %.3f ms at %u",
+            t.firstFrame,sample.frame,mode,sample.epoch,sample.giMode,t.gpu[0],(t.gpu[29]+t.gpu[30])*0.5,t.gpu[56],t.gpu[59],t.peakFrame);
+        std::string stages;
+        for (size_t i=0;i<RasterTimings::Count;++i)
+        {
+            auto& stage = t.stage[i];
+            std::sort(std::begin(stage),std::end(stage));
+            stages += std::string(" ")+RasterTimings::Names[i]+"="+std::to_string((stage[29]+stage[30])*0.5)+
+                "/"+std::to_string(stage[56])+"/"+std::to_string(stage[59]);
+        }
+        log("DX12 pass p50/p95/max ms:%s",stages.c_str());
+        if (t.sampled && t.sampled<r.measurements)
+            log("DX12 GPU mean ms by instrumentation: regular %.3f (%u), census %.3f (%u)",
+                t.regularGpu/(r.measurements-t.sampled),r.measurements-t.sampled,t.sampledGpu/t.sampled,t.sampled);
+        const auto* w = t.worst;
+        log("DX12 slowest frame %u (ms): maps %.3f, visibility %.3f, grid/material %.3f, clouds %.3f, bins %.3f, join %.3f, fog %.3f, probes %.3f, direct %.3f, classify %.3f, diffuse/unified %.3f, glossy %.3f, second %.3f, third %.3f, water %.3f, accumulate %.3f, filter %.3f, film %.3f, final %.3f",
+            t.peakFrame,w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7],w[8],w[9],w[10],w[11],w[12],w[13],w[14],w[15],w[16],w[17],w[18]);
+        auto avg = [&](unsigned i){ return double(t.totals[i])/r.measurements; };
+        log("DX12 scene/frame: lights %.1f, instances %.0f, billboards %.0f, packets %.0f, first %.0f, late %.0f, Hi-Z %.0f, solid %.0f, water %.0f, alpha retraces %.0f, GI reused %.0f, shortened %.0f",
+            avg(0),avg(1),avg(2),avg(3),avg(4),avg(5),avg(6),avg(7),avg(8),avg(9),avg(10),avg(11));
+        if (t.sampled)
+        {
+            auto e = [&](unsigned i){ return double(t.events[i])/t.sampled; };
+            log("DX12 census %u frames ending %u, events/sample: world hits %.0f, rays %.0f, screen hits %.0f, endpoints %.0f",
+                t.sampled,t.lastCensus,e(0),e(1),e(2),e(3));
+            log("DX12 materials: vehicle %.0f, skin %.0f, foliage %.0f, other moving %.0f, metal/coat %.0f, broad %.0f, plain %.0f, other %.0f",
+                e(4),e(5),e(6),e(7),e(8),e(9),e(10),e(11));
+            log("DX12 screen rejects: moving/key %.0f, outside %.0f, face/flags %.0f, depth %.0f, angle %.0f, material %.0f, emitter %.0f, no continuation %.0f",
+                e(12),e(13),e(14),e(15),e(16),e(17),e(18),e(19));
+            log("DX12 irradiance: material/view denied %.0f, footprint denied %.0f, eligible %.0f, terminated %.0f, cold %.0f, interpolated %.0f, refreshed %.0f, reused %.0f, missed %.0f, slot occupied %.0f, emitter fallback %.0f, matte %.0f, full %.0f",
+                e(20),e(21),e(22),e(23),e(24),e(25),e(26),e(27),e(28),e(57),e(29),e(30),e(31));
+            log("DX12 primary: candidates %.0f, contributing non-fill %.0f, in-range fills %.0f, reservoir %.0f, sun mapped %.0f, sun fallback %.0f, zero fills %.0f, lamp mapped %.0f, lamp fallback %.0f, blocker reuse %.0f, probes 4/8 taps %.0f/%.0f",
+                e(32),e(33),e(34),e(35),e(36),e(37),e(38),e(41),e(42),e(43),e(46),e(47));
+            log("DX12 local: fill mapped %.0f, fill fallback %.0f, secondary candidates full/matte %.0f/%.0f, weighted fills %.0f, selected %.0f, grid blockers %.0f, secondary shadow queries %.0f",
+                e(39),e(40),e(44),e(45),e(48),e(49),e(62),e(63));
+            log("DX12 paths: glossy %.0f, diffuse %.0f, water %.0f, miss %.0f, moving hit %.0f, static hit %.0f, film reused %.0f, NRD holes diffuse/spec %.0f/%.0f, invalid diffuse/spec %.0f/%.0f",
+                e(50),e(51),e(52),e(53),e(54),e(55),e(56),e(58),e(59),e(60),e(61));
+            log("DX12 direct: sun contact %.0f blocked %.0f SIGMA %.0f, non-fill emergency %.0f fixed %.0f spot %.0f window %.0f vehicle %.0f, fill shadowed %.0f wrapped %.0f outdoor %.0f, shadow ranks %.0f/%.0f/%.0f/%.0f, pane tests %.0f",
+                e(64),e(65),e(66),e(67),e(68),e(69),e(70),e(71),e(72),e(73),e(74),e(75),e(76),e(77),e(78),e(79));
+            log("DX12 world table: probes %.0f, rejected key %.0f tag %.0f age %.0f invalid %.0f, refresh scheduled %.0f age %.0f, written %.0f",
+                e(80),e(81),e(82),e(83),e(84),e(85),e(86),e(87));
+            log("DX12 layers: cutouts %.0f visible %.0f, decals %.0f applied %.0f native colour %.0f, effects %.0f, NRD repaired diffuse/spec %.0f/%.0f",
+                e(88),e(89),e(90),e(91),e(92),e(93),e(94),e(95));
+        }
         if (mode == 21u)
             log("DX12 Hybrid: maps %u/60, lamp maps %u (%u refreshed), film queue %u/60, material GI %u/60",
                 t.mapFrames,t.lampMaps,t.refreshed,t.filmQueueFrames,t.giFrames);
@@ -761,6 +887,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         Check(r.upload->Map(0,&none,&data),"raster packet map");
         auto* bytes = static_cast<uint8_t*>(data)+PacketStride*slot;
         std::memset(bytes,0,64);
+        std::memset(bytes+FrameCounterUpload,0,FrameCounterBytes);
         const uint32_t report=cameraRays && scene.DetailEnabled() ? (scene.DetailReflections()?3u:1u) : 0u;
         std::memcpy(bytes+FeedbackUpload,&report,4);
         if (report) std::memset(bytes+FeedbackUpload+4,0,FeedbackSize);
@@ -792,6 +919,7 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     auto* args = r.args.Get();
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,false);
     cmd->CopyBufferRegion(args,0,r.upload.Get(),offset,64);
+    cmd->CopyBufferRegion(args,FrameCounterOffset,r.upload.Get(),offset+FrameCounterUpload,FrameCounterBytes);
     cmd->CopyBufferRegion(args,FeedbackOffset,r.upload.Get(),offset+FeedbackUpload,
         4u+(scene.DetailEnabled()?FeedbackSize:0u));
     BufferUse(cmd,args,D3D12_RESOURCE_STATE_COPY_DEST,true);
