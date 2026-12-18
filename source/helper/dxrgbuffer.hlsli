@@ -3065,7 +3065,19 @@ uint PrepareBounce(uint2 p)
     float2 reprojection = motion+previousJitter-jitter;
     bool samePixel = (giMode & 128u) && dot(motion,motion) < 0.01;
     bool allowMotionReuse = (giMode & 4194304u) != 0u && hit.roughness >= 0.45 && dot(motion, motion) < 25.0;
-    if ((giMode & 20u) == 20u && roughStatic && !RasterRepresentative(p) &&
+    bool scheduled = RasterRepresentative(p);
+    // Let a distant dry receiver defer at most one scheduled update.
+    // Alternate whole four-frame cycles so no pixel can starve. Hold only
+    // validated, same-pixel history. Skip neither motion nor disocclusions.
+    if (scheduled && samePixel && hit.staticBuilding && hit.t > 12.0 &&
+        DiffusePressure() > 0.0 && HybridMatte(hit))
+    {
+        uint phase = Hash(index);
+        float rate = DiffusePressure()*smoothstep(12.0,40.0,hit.t);
+        if ((((frame>>2u)^phase)&1u) && float((phase>>8u)&65535u) < rate*65536.0)
+            scheduled = false;
+    }
+    if ((giMode & 20u) == 20u && roughStatic && !scheduled &&
         s.panes.x == 0x3fffffffu && RasterPaneDistance(s) == 0.0 &&
         (allowMotionReuse || (dot(motion,motion) < 0.25 && (samePixel || all(abs(reprojection) < 0.5)))))
     {

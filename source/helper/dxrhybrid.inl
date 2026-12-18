@@ -42,7 +42,7 @@ void CreateHybridMaps()
     device->CreateDepthStencilView(m.depth.Get(),nullptr,m.dsv->GetCPUDescriptorHandleForHeapStart());
 }
 
-HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool active, LogFunction log)
+HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool active, bool cameraRays, LogFunction log)
 {
     HybridInfo info{};
     auto& r = raster;
@@ -50,7 +50,7 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     const UINT disabled = scene.RasterDisabled();
     // Either independent camera can compact polished pixels. Only Hybrid
     // may reuse filtered endpoint radiance or substitute mapped shadows.
-    if ((cb.giMode & 64u) && indirect && r.waterArgs && r.waterJobs &&
+    if (cameraRays && indirect && r.waterArgs && r.waterJobs &&
         !(disabled & Protocol::RasterDisable::HybridFilm)) info.features |= HybridInfo::Film;
     if (active && !(disabled & Protocol::RasterDisable::HybridGI)) info.features |= HybridInfo::GI;
     if (!active || !(cb.giMode & 65536u) || !r.count || m.failed || (disabled & Protocol::RasterDisable::HybridMaps))

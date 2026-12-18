@@ -1382,7 +1382,7 @@ namespace DxrReflections
                     if (independent) cb.giMode |= 64u;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
-                auto hybridInfo = PrepareHybrid(scene,cb,hybrid,log);
+                auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,log);
                 // Keep Hybrid feedback out of the global pressure that affects
                 // reflection detail, glass layers, headlights and volumetrics.
                 if (hybrid && requested > 0.f && (cb.giMode & 16u) && (hybridInfo.features & HybridInfo::GI) &&
