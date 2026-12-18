@@ -75,8 +75,16 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     }
     info.features |= HybridInfo::Maps;
     const bool bounded = cb.lightCount && scene.LampCasters(m.casters);
+    std::array<float,Protocol::MaxLights> demand{};
+    for (UINT i=0;i<cb.lightCount;++i)
+    {
+        const auto& light=cb.lights[i];
+        if (!r.receivers.Reaches(light.Position,1.f/light.InverseRadius+std::abs(light.HalfSpacing))) continue;
+        demand[i]=(disabled & Protocol::RasterDisable::LampFeedback) ? 1.f :
+            r.demand.Weight(light,cb.frame,scene.Frame()->SceneEpoch);
+    }
     m.lamps.Prepare(info,{cb.lights,cb.lightCount},cb.eyePosition,cb.gridOrigin,
-        r.geometryKeys,bounded ? nullptr : r.movingKeys,cb.frame,scene.Frame()->SceneEpoch,m.casters);
+        r.geometryKeys,bounded ? nullptr : r.movingKeys,cb.frame,scene.Frame()->SceneEpoch,m.casters,demand);
     return info;
 }
 

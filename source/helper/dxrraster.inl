@@ -9,8 +9,11 @@ static constexpr UINT FeedbackReadback = RasterCountsOffset + 32u;
 static constexpr UINT FrameCounterOffset = FeedbackOffset + 8 + FeedbackSize;
 static_assert(FrameCounterOffset/4 == 655376+2050);
 static constexpr UINT FrameCounterWords = UINT(RasterTimings::EventCount);
-static_assert(FrameCounterWords == 96);
-static constexpr UINT FrameCounterBytes = FrameCounterWords*sizeof(UINT);
+static_assert(FrameCounterWords == 112);
+static constexpr UINT SourceWords = 8;
+static constexpr UINT GroupStart = FrameCounterWords + Protocol::MaxLights*SourceWords;
+static constexpr UINT GroupWords = 5;
+static constexpr UINT FrameCounterBytes = (GroupStart + 6*GroupWords)*sizeof(UINT);
 static constexpr UINT FrameCounterReadback = FeedbackReadback + FeedbackSize;
 static constexpr UINT RasterReadbackStride = FrameCounterReadback + FrameCounterBytes;
 struct RasterState
@@ -84,6 +87,14 @@ struct RasterState
         bool census, profile;
         UINT lights, placed, billboards;
     } samples[FrameSlots]{};
+    struct SourceFrame
+    {
+        std::vector<Protocol::Light> lamps;
+        UINT selected[2]{}, refresh=0, farGuides=0, signGuides=0, windows=0, geometry=0, motion=0;
+        std::array<bool,Protocol::MaxLights> reachable{};
+    } sources[FrameSlots];
+    LightDemand demand;
+    ReceiverVolume receivers;
     struct SecondaryTotals
     {
         uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
@@ -341,9 +352,46 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         }
         if (sample.census)
         {
+            const auto& sources=r.sources[slot];
+            if (sources.lamps.size()==sample.lights)
+            {
+                auto& demand=r.demand;
+                demand.previous.clear();
+                demand.epoch=sample.epoch;
+                demand.frame=sample.frame;
+                UINT empty=0,unvisited=0,unlit=0,windows=0,usedWindows=0;
+                for (UINT i=0;i<sample.lights;++i)
+                {
+                    const auto& lamp=sources.lamps[i];
+                    const auto* row=events+FrameCounterWords+SourceWords*i;
+                    bool refresh=false;
+                    for (unsigned j=0;j<2;++j)
+                        if (sources.selected[j]==i+1) refresh=(sources.refresh&(1u<<j))!=0;
+                    empty+=!sources.reachable[i];
+                    unvisited+=!row[0] && !row[1];
+                    unlit+=!row[7];
+                    if (lamp.Flags&Protocol::LightFlags::Window) { ++windows; usedWindows+=row[7]!=0; }
+                    if (mode==21u && (lamp.Flags&(Protocol::LightFlags::Lamp|Protocol::LightFlags::OccludeFill)))
+                        demand.previous.push_back({lamp,LightDemand::Score(row[4],row[5],refresh)});
+                    if (sample.profile && !(sample.frame%60u))
+                        log("DX12 light_frame=%u epoch=%u mode=%u id=%u flags=%u x=%.3f y=%.3f z=%.3f radius=%.3f receiver=%u primary=%u secondary=%u range=%u qualified=%u mapped=%u queries=%u blocked=%u lit=%u refreshed=%u",
+                            sample.frame,sample.epoch,mode,i,lamp.Flags,lamp.Position[0],lamp.Position[1],lamp.Position[2],
+                            1.f/lamp.InverseRadius,unsigned(sources.reachable[i]),row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],unsigned(refresh));
+                }
+                auto& fields=lastTimings.events;
+                fields[106]=sources.farGuides;
+                fields[107]=sources.signGuides;
+                fields[108]=sources.windows;
+                fields[109]=empty;
+                fields[110]=sources.geometry;
+                fields[111]=sources.motion;
+                if (!(sample.frame%60u))
+                    log("DX12 light census frame %u: %u lights, %u empty bounds, %u unvisited, %u without lit samples, window fills %u of %u lit",
+                        sample.frame,sample.lights,empty,unvisited,unlit,usedWindows,windows);
+            }
             t.lastCensus = sample.frame;
             ++t.sampled;
-            for (UINT i=0;i<FrameCounterWords;++i) t.events[i] += events[i];
+            for (UINT i=0;i<FrameCounterWords;++i) t.events[i] += lastTimings.events[i];
         }
         const UINT values[] = {sample.lights,sample.placed,sample.billboards,counters[8],counters[0],counters[10],
             counters[11],counters[5],counters[6],counters[7],counters[12],counters[13]};
@@ -365,7 +413,15 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             // Build one line and flush once. Use the fenced frame index,
             // including for the scene counts and queue lengths.
             std::string line;
-            line.reserve(2700);
+            line.reserve(3800);
+            if (counters[8])
+            {
+                static constexpr const char* groups[]={"architecture","prop","rigid","skinned","other"};
+                static constexpr const char* metrics[]={"_input","_frustum","_hiz","_draw","_triangles"};
+                for (unsigned g=0;g<std::size(groups);++g)
+                    for (unsigned m=0;m<GroupWords;++m)
+                        line+=" "+std::string(groups[g])+metrics[m]+"="+std::to_string(events[GroupStart+g*GroupWords+m]);
+            }
             line += " gpu_ms="+std::to_string(t.gpu[r.measurements]);
             line += " lamp_maps="+std::to_string(sample.lampMaps);
             line += " lamp_refreshes="+std::to_string(sample.refreshed);
@@ -381,7 +437,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             for (size_t i=0;i<RasterTimings::Count;++i)
                 line += std::string(" ")+RasterTimings::Names[i]+"_ms="+std::to_string(lastTimings.ms[i]);
             for (size_t i=0;i<FrameCounterWords;++i)
-                line += std::string(" ")+RasterTimings::EventNames[i]+"="+std::to_string(events[i]);
+                line += std::string(" ")+RasterTimings::EventNames[i]+"="+std::to_string(lastTimings.events[i]);
             log("DX12 frame=%u mode=%u epoch=%u width=%u height=%u gi=%u disable=%u perf=%u lights=%u placed=%u billboards=%u packets=%u first=%u late=%u hiz=%u solid=%u water_pixels=%u alpha_retraces=%u held=%u traced=%u second_jobs=%u third_jobs=%u water_jobs=%u film_rays=%u%s",
                 sample.frame,mode,sample.epoch,sample.width,sample.height,sample.giMode,sample.options,sample.perf,
                 sample.lights,sample.placed,sample.billboards,counters[8],counters[0],counters[10],counters[11],counters[5],counters[6],counters[7],
@@ -417,7 +473,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
     const double first = r.elapsed[10]+r.elapsed[11];
-    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, fog wait %.3f, direct %.3f, bounce %.3f, water %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
+    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, clouds/bins/join/fog/probes %.3f, direct %.3f, bounce %.3f, water %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
         mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0]+r.elapsed[1],r.elapsed[2],r.elapsed[3]+r.elapsed[4]+r.elapsed[5]+r.elapsed[6]+r.elapsed[7],
         r.elapsed[8],r.elapsed[9]+first+r.elapsed[12]+r.elapsed[13],r.elapsed[14],r.elapsed[15]+r.elapsed[17]+r.elapsed[18],r.elapsed[16],total,r.pressure);
     log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, water %.3f, accumulate %.3f, final/post %.3f",
@@ -479,8 +535,10 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 e(20),e(21),e(22),e(23),e(24),e(25),e(26),e(27),e(28),e(57),e(29),e(30),e(31));
             log("DX12 primary: candidates %.0f, contributing non-fill %.0f, in-range fills %.0f, reservoir %.0f, sun mapped %.0f, sun fallback %.0f, zero fills %.0f, lamp mapped %.0f, lamp fallback %.0f, blocker reuse %.0f, probes 4/8 taps %.0f/%.0f",
                 e(32),e(33),e(34),e(35),e(36),e(37),e(38),e(41),e(42),e(43),e(46),e(47));
-            log("DX12 local: fill mapped %.0f, fill fallback %.0f, secondary candidates full/matte %.0f/%.0f, weighted fills %.0f, selected %.0f, grid blockers %.0f, secondary shadow queries %.0f",
+            log("DX12 local: fill mapped %.0f, fill fallback %.0f, secondary candidates full/matte %.0f/%.0f, weighted fills %.0f, selected %.0f, grid blockers %.0f, shared shadow queries %.0f",
                 e(39),e(40),e(44),e(45),e(48),e(49),e(62),e(63));
+            log("DX12 query paths: sun %.0f, primary local %.0f, diffuse %.0f, glossy %.0f, fill %.0f, window fills in range %.0f positive %.0f",
+                e(96),e(97),e(98),e(99),e(100),e(101),e(102));
             log("DX12 paths: glossy %.0f, diffuse %.0f, water %.0f, miss %.0f, moving hit %.0f, static hit %.0f, film reused %.0f, NRD holes diffuse/spec %.0f/%.0f, invalid diffuse/spec %.0f/%.0f",
                 e(50),e(51),e(52),e(53),e(54),e(55),e(56),e(58),e(59),e(60),e(61));
             log("DX12 direct: sun contact %.0f blocked %.0f SIGMA %.0f, non-fill emergency %.0f fixed %.0f spot %.0f window %.0f vehicle %.0f, fill shadowed %.0f wrapped %.0f outdoor %.0f, shadow ranks %.0f/%.0f/%.0f/%.0f, pane tests %.0f",
@@ -917,7 +975,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
 
 #include "dxrhybrid.inl"
 
-void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene, UINT64 camera)
+void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene, UINT64 camera, bool profile)
 {
     auto& r = raster;
     const UINT64 offset = slot*PacketStride;
@@ -940,6 +998,7 @@ void DrawVisibility(ID3D12GraphicsCommandList* cmd, const DxrScene::Scene& scene
     cmd->SetComputeRootConstantBufferView(0,camera);
     cmd->SetComputeRootShaderResourceView(1,scene.InstanceMetaBuffer()->GetGPUVirtualAddress());
     cmd->SetComputeRoot32BitConstant(4,r.count,0);
+    cmd->SetComputeRoot32BitConstant(4,profile ? FrameCounterOffset+GroupStart*sizeof(UINT) : 0u,1);
     cmd->SetComputeRootShaderResourceView(5,r.upload->GetGPUVirtualAddress()+offset+PacketHeader);
     cmd->SetComputeRootUnorderedAccessView(6,args->GetGPUVirtualAddress());
     cmd->SetComputeRootUnorderedAccessView(7,r.levels->GetGPUVirtualAddress());

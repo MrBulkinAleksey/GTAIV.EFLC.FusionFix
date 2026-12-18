@@ -11,6 +11,7 @@
 #include "helper/dxrspritegroups.hpp"
 #include "helper/effectorder.hpp"
 #include "helper/dxrhybrid.hpp"
+#include "helper/dxrlightbudget.hpp"
 #include <cmath>
 #include <memory>
 #ifdef _WIN32
@@ -662,6 +663,51 @@ TEST(scene_complete_sets_wait_for_residency_and_drop_removed_owners)
     sets.Begin(5);
     sets.Expect(5).Reject(Reason::Source);
     CHECK(commit().kept == 0 && count == 0);
+}
+
+TEST(scene_height_lists_and_receiver_bounds)
+{
+    DxrReflections::HeightMasks masks{};
+    masks.Add(0.f,4.f,0,255);
+    masks.Add(-4.f,0.f,8,2);
+    masks.Add(8.f,1.f,9,15);
+    CHECK(masks.rows[30][7]==0x80000000u && masks.rows[33][7]==0x80000000u);
+    CHECK(masks.rows[34][7]==0 && masks.rows[30][8]==4u && masks.rows[31][8]==4u);
+    CHECK(masks.rows[34][9]==32768u && masks.rows[32][9]==0);
+    DxrReflections::ReceiverVolume volume{};
+    float eye[3]{},low[3]{-1,-1,48},high[3]{1,1,55},outside[3]{0,0,127};
+    CHECK(volume.Reaches(eye,1.f));
+    volume.Begin(eye);
+    volume.Add(low,high);
+    CHECK(!volume.Reaches(eye,8.f) && volume.Reaches(eye,48.f));
+    CHECK(volume.Reaches(outside,8.f));
+    volume.Add(high,low);
+    CHECK(volume.Reaches(eye,1.f));
+}
+
+TEST(scene_lamp_feedback_survives_reordering_only_within_the_epoch)
+{
+    DxrReflections::LightDemand feedback{};
+    RS::Light lights[3]{};
+    for (unsigned i=0;i<3;++i)
+    {
+        lights[i].Position[0]=float(i);
+        lights[i].Flags=RS::LightFlags::Lamp;
+        lights[i].InverseRadius=0.1f;
+        lights[i].Color[0]=1.f;
+    }
+    feedback.previous.push_back({lights[2],feedback.Score(0,200000,false)});
+    std::swap(lights[2],lights[1]);
+    CHECK(feedback.Weight(lights[1],60,0)>1.f);
+    CHECK(feedback.Weight(lights[2],60,0)==1.f && feedback.Weight(lights[1],60,1)==1.f);
+    CHECK(feedback.Weight(lights[1],121,0)==1.f);
+    CHECK(feedback.Score(100000,0,true)<feedback.Score(100000,0,false));
+    DxrReflections::LampShadowCache cache{};
+    DxrReflections::HybridInfo info{};
+    float eye[3]{},origin[2]{-192,-192},weights[3]{0.f,feedback.Weight(lights[1],60,0),1.f};
+    uint32_t geometry[256]{},moving[256]{};
+    cache.Prepare(info,lights,eye,origin,geometry,moving,60,0,{},weights);
+    CHECK(info.lights[0]==2u && info.lights[1]==3u);
 }
 
 TEST(scene_hybrid_lamp_cache_requires_complete_faces_and_stable_casters)

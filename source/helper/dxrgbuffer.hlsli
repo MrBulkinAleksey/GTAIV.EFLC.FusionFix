@@ -714,7 +714,8 @@ bool BroadDielectric(HitInfo h)
 
 bool HybridMatte(HitInfo h)
 {
-    return (hybridInfo.x & 4u) && BroadDielectric(h);
+    return ((hybridInfo.x & 4u) && BroadDielectric(h)) ||
+        ((hybridInfo.x & 512u) && (hybridInfo.x & 128u) && OrdinaryDiffuseReceiver(h) && h.roughness >= 0.65);
 }
 
 float CameraAmbientWeight()
@@ -1586,11 +1587,15 @@ bool HasEmitterGuide(float3 at)
     float2 xy = at.xy-gridOrigin.xy;
     int2 nearCell = int2(floor((xy-64.0)/8.0));
     if (all(nearCell >= 0) && all(nearCell < 32))
-        if (any(neeCells[nearCell.y*32+nearCell.x])) return true;
+    {
+        uint tile = nearCell.y*32+nearCell.x;
+        if (any(SpatialGuides(tile,at.z))) return true;
+        if ((hybridInfo.x & 8u) && any(neeCells[tile])) FrameEvent(103u);
+    }
     int2 farCell = int2(floor(xy/24.0));
     if (any(farCell < 0) || any(farCell >= 16)) return false;
     uint i = uint(farCell.y*16+farCell.x);
-    return signMasks[i>>2u][i&3u] != 0u;
+    return (signMasks[i>>2u][i&3u] & HeightWord(at.z,8u)) != 0u;
 }
 
 // Bounce queries see raw direct light. After filtering the film pass may
@@ -1765,11 +1770,13 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
     [loop] while (NextLight(it,id))
     {
         ProfileEvent(45u);
+        LightSample(id,1u);
         LocalLight l = lights[id];
         float3 delta = l.position-at;
         float d2 = dot(delta,delta);
         float falloff = 1.0-d2*l.inverseRadius*l.inverseRadius;
         if (d2 <= 0.04 || falloff <= 0.0) continue;
+        LightSample(id,2u);
         float3 dir = delta*rsqrt(d2);
         if (l.flags & LightFlagFill)
         {
@@ -1783,6 +1790,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
                 float power = RadiancePeak(l.color)*FillPower(l,falloff,dot(n,dir));
                 if (power > 0.0)
                 {
+                    LightSample(id,3u);
                     ProfileEvent(48u);
                     fillSum += power;
                     const float draw = Random(rng)*fillSum;
@@ -1795,6 +1803,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
         float3 value = l.color*DirectAttenuation(l,n,dir,RangeAttenuation(l,falloff));
         float power = RadiancePeak(value);
         if (power <= 0.0) continue;
+        LightSample(id,3u);
         totalPower += power;
         if (Random(rng)*totalPower < power)
         {
@@ -1807,8 +1816,12 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
     {
         ProfileEvent(49u);
         LocalLight fillLight = lights[fillId];
-        if (!OccludedFill(fillLight,at,n,false))
+        if (!OccludedFill(fillLight,at,n,false,fillId))
+        {
+            LightSample(fillId,7u);
             irradiance += fillLight.color*(fillSum/max(1e-8,RadiancePeak(fillLight.color)));
+        }
+        else LightSample(fillId,6u);
     }
     // Share the visibility and pane traversal code for both light types.
     [loop] for (uint kind=0u; kind<2u; ++kind)
@@ -1823,13 +1836,19 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
         else visibility = HybridSun(origin,RayFace(h),limit);
         if (visibility < 0.0)
         {
-            if (SecondaryShadow(origin,dir,limit,kind,false,bias*0.5)) continue;
+            if (SecondaryShadow(origin,dir,limit,kind,false,bias*0.5,kind ? selectedId : 256u,kind ? 98u : 96u))
+            {
+                if (kind) LightSample(selectedId,6u);
+                continue;
+            }
             visibility = 1.0;
         }
-        if (visibility <= 0.0) continue;
+        else if (kind) LightSample(selectedId,4u);
+        if (visibility <= 0.0) { if (kind) LightSample(selectedId,6u); continue; }
         float3 incoming = visibility*(kind ? selected*totalPower : sunColor*sunIntensity*nl*CloudShadowAt(at));
         if (kind || !(qualityFlags & 2u))
             incoming *= LightTransmission(origin,dir,bias*0.5,kind ? limit : min(8.0,limit));
+        if (kind && any(incoming>0.0)) LightSample(selectedId,7u);
         irradiance += incoming*TerminatorWeight(h,dir);
     }
     if (!directOnly && probeHistory && !(qualityFlags & 1u) && h.t < 36.0)
@@ -1895,10 +1914,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     float3 sky = 0.0, irr = 0.0;
     if (!more && (eligible || matte)) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
     bool valid = false;
-    // Only stable diffuse receivers may retain illumination two frames
+    // Only stable diffuse receivers may retain illumination up to three frames
     // longer. Geometry, light and caster changes still invalidate the key.
     bool relaxed = ordinary && DiffusePressure() >= 0.5;
-    uint ageLimit = relaxed ? 6u : 4u;
+    bool stable = relaxed && (hybridInfo.x & 512u) && h.roughness >= 0.65 && coneWidth >= 0.5;
+    uint ageLimit = stable ? 7u : (relaxed ? 6u : 4u);
     bool refresh = true;
     [branch] if (eligible)
     {
@@ -1937,7 +1957,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
                 return interpolated*weight+sky;
             }
         }
-        refresh = age >= ageLimit || (relaxed ? (key+frame)%6u == 0u : ((key+frame)&3u) == 0u);
+        refresh = age >= ageLimit || (key+frame)%ageLimit == 0u;
         if (valid)
         {
             FrameEvent(0u);
@@ -2053,10 +2073,20 @@ float3 FilmReflectionNormal(uint index, float3 n)
 // Resolve the smooth outer interface at native resolution after denoising.
 // Cross-fade to stochastic transport on rough finishes and distant surfaces.
 // Both estimators see the same packed primary hit, including dirt and decals.
-float SharpFilmShare(HitInfo h)
+float FilmCandidate(HitInfo h)
 {
     if (!(giMode & 64u) || !(h.family & 2048u) || h.coatStrength <= 0.0 || h.ticker) return 0.0;
     return (1.0-smoothstep(0.065,0.10,CoatRoughness(h))) * (1.0-smoothstep(30.0,45.0,h.t));
+}
+
+// Transfer the weak tail to the existing stochastic lobe. Use this same
+// split for dispatch, transport and filtering to conserve the coat energy.
+float SharpFilmShare(HitInfo h)
+{
+    float share = FilmCandidate(h);
+    if ((hybridInfo.x & 1024u) && h.t > 20.0)
+        share *= lerp(1.0,smoothstep(0.08,0.22,share),smoothstep(20.0,28.0,h.t));
+    return share;
 }
 
 float FilteredRoughness(HitInfo h)
@@ -3066,16 +3096,21 @@ uint PrepareBounce(uint2 p)
     bool samePixel = (giMode & 128u) && dot(motion,motion) < 0.01;
     bool allowMotionReuse = (giMode & 4194304u) != 0u && hit.roughness >= 0.45 && dot(motion, motion) < 25.0;
     bool scheduled = RasterRepresentative(p);
+    bool rateLimited = false;
     // Let a distant dry receiver defer at most one scheduled update.
     // Alternate whole four-frame cycles so no pixel can starve. Hold only
     // validated, same-pixel history. Skip neither motion nor disocclusions.
-    if (scheduled && samePixel && hit.staticBuilding && hit.t > 12.0 &&
+    bool scalable = (hybridInfo.x & 512u) && OrdinaryDiffuseReceiver(hit) && hit.roughness >= 0.72;
+    if (scheduled && samePixel && hit.staticBuilding && hit.t > (scalable ? 6.0 : 12.0) &&
         DiffusePressure() > 0.0 && HybridMatte(hit))
     {
         uint phase = Hash(index);
-        float rate = DiffusePressure()*smoothstep(12.0,40.0,hit.t);
+        float rate = DiffusePressure()*(scalable ? smoothstep(6.0,22.0,hit.t) : smoothstep(12.0,40.0,hit.t));
         if ((((frame>>2u)^phase)&1u) && float((phase>>8u)&65535u) < rate*65536.0)
+        {
             scheduled = false;
+            rateLimited = scalable;
+        }
     }
     if ((giMode & 20u) == 20u && roughStatic && !scheduled &&
         s.panes.x == 0x3fffffffu && RasterPaneDistance(s) == 0.0 &&
@@ -3084,6 +3119,7 @@ uint PrepareBounce(uint2 p)
         float4 old = PreviousSignal(p,s,samePixel);
         if (old.w > 0.0)
         {
+            if (rateLimited) ProfileEvent(104u);
             RasterCount(14u);
             StoreSignal(p,float4(old.rgb,-old.w));
             if (giMode & 32768u)
@@ -3373,6 +3409,11 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     if (s.material.y & (1u<<31)) return;
     // The water dispatch has retired. Share its pixel list with clearcoat,
     // keeping the indirect arguments separate even on frames without water.
+    if ((hybridInfo.x & 1032u) == 1032u && (s.material.y & ((1u<<28u)|2048u)) == 2048u && asfloat(s.geometry.x)>0.0)
+    {
+        float candidate=FilmCandidate(RasterMaterial(s));
+        if (candidate>0.0 && candidate<=0.08 && asfloat(s.geometry.x)>=28.0) FrameEvent(105u);
+    }
     if ((hybridInfo.x & 2u) && (s.material.y & ((1u<<28u)|2048u)) == 2048u &&
         asfloat(s.geometry.x) > 0.0 && SharpFilmShare(RasterMaterial(s)) > 0.0)
     {
@@ -3555,10 +3596,12 @@ float3 SheetDirectLight(float3 pos, float3 n, float travel)
     [loop] while (NextLight(it,id))
     {
         LocalLight lamp = lights[id];
+        LightSample(id,1u);
         float3 delta = lamp.position-pos;
         float d2 = dot(delta,delta);
         float range = 1.0-d2*lamp.inverseRadius*lamp.inverseRadius;
         if (range <= 0.0 || d2 <= bias*bias) continue;
+        LightSample(id,2u);
         float3 dir = delta*rsqrt(d2);
         float3 side = dot(n,dir) >= 0.0 ? n : -n;
         if (lamp.flags & LightFlagFill)
@@ -3568,13 +3611,19 @@ float3 SheetDirectLight(float3 pos, float3 n, float travel)
         }
         float power = DirectAttenuation(lamp,side,dir,RangeAttenuation(lamp,range));
         if (power <= 0.0) continue;
+        LightSample(id,3u);
         float3 origin = pos+side*bias;
         delta = lamp.position-origin;
         float dist = length(delta);
         dir = delta/max(dist,1e-6);
         float limit = ShadowReach(dist,0.09);
-        if (!SecondaryShadow(origin,dir,limit,1u,false,bias*0.5))
-            irradiance += lamp.color*power*LightTransmission(origin,dir,bias*0.5,limit);
+        if (!SecondaryShadow(origin,dir,limit,1u,false,bias*0.5,id,98u))
+        {
+            float3 incoming = lamp.color*power*LightTransmission(origin,dir,bias*0.5,limit);
+            if (any(incoming>0.0)) LightSample(id,7u);
+            irradiance += incoming;
+        }
+        else LightSample(id,6u);
     }
     return irradiance;
 }

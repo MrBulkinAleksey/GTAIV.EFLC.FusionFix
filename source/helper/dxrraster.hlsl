@@ -123,6 +123,16 @@ void CullScene(uint tid : SV_DispatchThreadID)
 {
     if (tid >= instance) return;
     Packet p = packets[tid];
+    // b1.y is a byte offset for CullScene only. Each packet enters once
+    // in the first dispatch, then retires in exactly one of the phases.
+    uint row = 0u;
+    if (properties)
+    {
+        uint kind = (metadata.Load(p.id*168u+4u)>>24u)&15u;
+        uint groupId = kind ? firstbithigh(kind) : 4u;
+        row = properties+20u*groupId;
+        if (phase != 2u) commands.InterlockedAdd(row,1u);
+    }
     bool occluder = false;
     if (!(p.properties & 1u))
     {
@@ -140,7 +150,11 @@ void CullScene(uint tid : SV_DispatchThreadID)
             depth = min(depth,c.w);
             outside &= OutsidePlanes(c);
         }
-        if (outside) return;
+        if (outside)
+        {
+            if (row && phase != 2u) commands.InterlockedAdd(row+4u,1u);
+            return;
+        }
         // Only large, static, fully opaque bounds can seed the hierarchy.
         occluder = phase != 0u && !(p.properties & 7u) && all(high-low >= 96.0);
         [branch] if (phase == 2u && !occluder && depth > nearClip)
@@ -148,11 +162,17 @@ void CullScene(uint tid : SV_DispatchThreadID)
             if (Hidden(low,high,depth))
             {
                 commands.InterlockedAdd(44u,1u);
+                if (row) commands.InterlockedAdd(row+8u,1u);
                 return;
             }
         }
     }
     if ((phase == 1u) != occluder) return;
+    if (row)
+    {
+        commands.InterlockedAdd(row+12u,1u);
+        commands.InterlockedAdd(row+16u,p.count/3u);
+    }
     EmitDraw(p,phase == 2u);
 }
 

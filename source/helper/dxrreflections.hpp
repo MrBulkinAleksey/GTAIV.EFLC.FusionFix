@@ -298,7 +298,9 @@ namespace DxrReflections
             "contact_sun","contact_blocked","sun_sigma","emergency","fixed","spot","window","vehicle_light",
             "shadowed_fill","wrapped_fill","outdoor_fill","rank1","rank2","rank3","rank4","pane_tests",
             "lookup","key_mismatch","tag_mismatch","expired","nonfinite","refresh_due","refresh_age","written",
-            "cutout_input","cutout_visible","decal_input","decal_applied","native_color","effects","nrd_diff_repaired","nrd_spec_repaired"};
+            "cutout_input","cutout_visible","decal_input","decal_applied","native_color","effects","nrd_diff_repaired","nrd_spec_repaired",
+            "sun_queries","primary_queries","diffuse_queries","glossy_queries","fill_queries","window_range","window_lit",
+            "emitter_height_reject","diffuse_thinned","film_skipped","far_guides","guides","windows","receiver_empty","geometry_changes","motion_changes"};
         static constexpr size_t EventCount = sizeof(EventNames)/sizeof(EventNames[0]);
         bool independent = false, census = false;
         std::array<UINT,EventCount> events{};
@@ -1038,6 +1040,13 @@ namespace DxrReflections
                 if (simulateWaves)
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         sceneView ? resetCache : !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
+                const bool volumes = cameraRays && !(scene.RasterDisabled() & Protocol::RasterDisable::ReceiverGrid);
+                const bool limitEmitters = cameraRays && frame->Fx.Debug==21u &&
+                    !(scene.RasterDisabled() & Protocol::RasterDisable::FarEmitters);
+                if (volumes && cb.lightCount) scene.Receivers(raster.receivers,cb.eyePosition);
+                else raster.receivers.valid=false;
+                HeightMasks heights{};
+                UINT farGuides=0,signGuides=0,windowCount=0;
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
@@ -1045,6 +1054,8 @@ namespace DxrReflections
                         const auto& w = frame->Windows[j];
                         if (!w.TextureSlot) break;
                         cb.windows[j] = w;
+                        ++windowCount;
+                        if (volumes) heights.Add(w.Center[2]-cb.eyePosition[2],w.HalfHeight+8.f,9,j);
                         auto edge = [&](int axis, float sign) {
                             const float radius = std::abs(w.Axis[axis]) + 8.0f;
                             return int(std::floor((w.Center[axis] + sign*radius - cb.gridOrigin[axis]) / 24.0f));
@@ -1062,7 +1073,7 @@ namespace DxrReflections
                         const auto* draw = b.draw && b.draw <= Protocol::MaxEmissiveDraws ? &cb.emission[b.draw - 1] : nullptr;
                         return (draw && draw->Active ? draw->Strength : b.strength) * (b.night ? cb.nightEmission : 1.0f);
                     };
-                    nee.Prepare(scene, cb.gridOrigin, cb.eyePosition[2], signGain);
+                    nee.Prepare(scene, cb.gridOrigin, cb.eyePosition[2], signGain,limitEmitters);
                     std::vector<std::pair<float, size_t>> ranked;
                     auto visitCells = [&](const auto& b, auto visit) {
                         auto edge = [&](int a, float side) {
@@ -1102,11 +1113,19 @@ namespace DxrReflections
                         }
                         if (phase) visitCells(b, [&](int cell) { cb.cellKeys[cell] += phase; });
                     }
-                    const auto count = std::min<size_t>(32, ranked.size());
-                    std::partial_sort(ranked.begin(), ranked.begin() + count, ranked.end());
-                    for (size_t j = 0; j < count; ++j)
+                    // Preserve surface emission. Bound only explicit proposals,
+                    // separately from the analytic local-light array.
+                    if (limitEmitters) std::sort(ranked.begin(),ranked.end());
+                    else std::partial_sort(ranked.begin(),ranked.begin()+(std::min)(size_t(32),ranked.size()),ranked.end());
+                    for (const auto& candidate:ranked)
                     {
-                        const auto& b = signs[ranked[j].second];
+                        if (signGuides==32) break;
+                        const auto& b = signs[candidate.second];
+                        const bool far=std::abs(b.center[2]-cb.eyePosition[2])>24.f+b.radius;
+                        if (limitEmitters && far && farGuides>=4) continue;
+                        farGuides+=far;
+                        const UINT j=signGuides++;
+                        if (volumes) heights.Add(b.center[2]-cb.eyePosition[2],16.f+b.radius,8,j);
                         std::memcpy(cb.signCenters[j], b.center, sizeof(b.center));
                         std::memcpy(cb.signExtents[j], b.extent, sizeof(b.extent));
                         cb.signCenters[j][3] = b.radius;
@@ -1197,6 +1216,7 @@ namespace DxrReflections
                         lamps[lampCount++] = { (dx*dx + dy*dy + dz*dz) * scale, i };
                     }
                     const float radius = r + ((l.Flags & Protocol::LightFlags::Spot) ? std::max(0.f,l.HalfSpacing) : 0.f);
+                    if (volumes) heights.Add(l.Position[2]-cb.eyePosition[2],radius,0,i);
                     const int x0 = (std::max)(0, cell(l, 0, -radius)), x1 = (std::min)(15, cell(l, 0, radius));
                     const int y0 = (std::max)(0, cell(l, 1, -radius)), y1 = (std::min)(15, cell(l, 1, radius));
                     uint32_t lightKey = quantize(l.InverseRadius) ^ (l.Flags & ~Protocol::LightFlags::VolumeMask) ^ (quantize(l.HalfSpacing)*0x9e3779b9u) ^
@@ -1234,6 +1254,7 @@ namespace DxrReflections
                         for (int x = (std::max)(0, cell(l, 0, -margin)); x <= x1; ++x)
                             cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
+                const UINT beforeGeometry=raster.geometryChanges, beforeMotion=raster.motionChanges;
                 uint32_t geometryKeys[256]{}, movingKeys[256]{};
                 auto* fine = hybrid && worldCache && !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI)
                     ? &raster.irradiance[cb.frame&1u] : nullptr;
@@ -1383,6 +1404,10 @@ namespace DxrReflections
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
                 auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,log);
+                if (hybrid && (hybridInfo.features & HybridInfo::GI) && !(scene.RasterDisabled() & Protocol::RasterDisable::DiffuseRate))
+                    hybridInfo.features |= 512u;
+                if (hybrid && (hybridInfo.features & HybridInfo::Film) && !(scene.RasterDisabled() & Protocol::RasterDisable::FilmRate))
+                    hybridInfo.features |= 1024u;
                 // Keep Hybrid feedback out of the global pressure that affects
                 // reflection detail, glass layers, headlights and volumetrics.
                 if (hybrid && requested > 0.f && (cb.giMode & 16u) && (hybridInfo.features & HybridInfo::GI) &&
@@ -1394,7 +1419,33 @@ namespace DxrReflections
                 // Collect a complete census once per window in normal play.
                 // Profiling mode counts every frame, including independent PT.
                 const bool census = cameraRays && ((frame->Flags & F::Profile) || cb.frame%60u == 0u);
-                if (census) hybridInfo.features |= HybridInfo::Census;
+                if (census)
+                {
+                    hybridInfo.features |= HybridInfo::Census;
+                    auto& snapshot=raster.sources[slot];
+                    snapshot.lamps.assign(cb.lights,cb.lights+cb.lightCount);
+                    std::copy_n(hybridInfo.lights,2,snapshot.selected);
+                    snapshot.refresh=hybridInfo.refresh;
+                    snapshot.farGuides=farGuides;
+                    snapshot.signGuides=signGuides;
+                    snapshot.windows=windowCount;
+                    snapshot.geometry=raster.geometryChanges-beforeGeometry;
+                    snapshot.motion=raster.motionChanges-beforeMotion;
+                    for (UINT i=0;i<cb.lightCount;++i)
+                    {
+                        const auto& light=cb.lights[i];
+                        snapshot.reachable[i]=raster.receivers.Reaches(light.Position,
+                            1.f/light.InverseRadius+std::abs(light.HalfSpacing));
+                    }
+                }
+                if (volumes)
+                {
+                    hybridInfo.features |= 256u;
+                    auto* bytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
+                    std::memcpy(bytes+HeightOffset,&heights,sizeof(heights));
+                    static_assert(sizeof(nee.bands)==4096);
+                    std::memcpy(bytes+GuideHeightOffset,nee.bands,sizeof(nee.bands));
+                }
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HybridOffset,
                     &hybridInfo,sizeof(hybridInfo));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride, &cb, sizeof(cb));
@@ -1527,6 +1578,7 @@ namespace DxrReflections
                                 auto mixGrid = [&](uint32_t word) { curLightGridHash = (curLightGridHash ^ word) * 1099511628211ull; };
                                 mixGrid(cb.qualityFlags & (67108864u | 4194304u));
                                 mixGrid(disabled & Protocol::PerfDisable::SparseLights);
+                                mixGrid(unsigned(volumes));
                                 for (uint32_t li = 0; li < cb.lightCount; ++li)
                                 {
                                     const auto& l = cb.lights[li];
@@ -1704,7 +1756,7 @@ namespace DxrReflections
                     rasterStamp(0);
                     if (hybridInfo.features & HybridInfo::Maps) DrawHybridMaps(cmd,scene,address,cb,hybridInfo);
                     rasterStamp(1);
-                    DrawVisibility(cmd,scene,address);
+                    DrawVisibility(cmd,scene,address,cameraRays && (frame->Flags & F::Profile));
                     if (frame->Fx.Debug >= 21u)
                         DrawFarHorizon(cmd,scene,address);
                     rasterStamp(2);
@@ -2339,7 +2391,9 @@ namespace DxrReflections
         static constexpr UINT64 HybridOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
         static_assert(HybridOffset - NeeOffset == 39232);
         static constexpr UINT64 IrradianceOffset = HybridOffset + 16;
-        static constexpr UINT64 EffectsOffset = (IrradianceOffset + sizeof(Protocol::IrradianceGrid) + 255) & ~UINT64(255);
+        static constexpr UINT64 HeightOffset = IrradianceOffset + sizeof(Protocol::IrradianceGrid);
+        static constexpr UINT64 GuideHeightOffset = HeightOffset + sizeof(HeightMasks);
+        static constexpr UINT64 EffectsOffset = (GuideHeightOffset + 4096 + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 

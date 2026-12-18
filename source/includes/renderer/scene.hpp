@@ -673,7 +673,8 @@ namespace RenderScene
         constexpr uint32_t DetailHold = 1u << 23, DetailKeys = 1u << 24, ReceiverGrid = 1u << 25;
         constexpr uint32_t LampFeedback = 1u << 26, DiffuseRate = 1u << 27, FarEmitters = 1u << 28;
         constexpr uint32_t PinDetail = 1u << 29; // diagnostic, hold until view or content changes
-        constexpr uint32_t UserMask = DetailHold | DetailKeys | ReceiverGrid | LampFeedback | DiffuseRate | FarEmitters | PinDetail |
+        constexpr uint32_t FilmRate = 1u << 30;
+        constexpr uint32_t UserMask = FilmRate | DetailHold | DetailKeys | ReceiverGrid | LampFeedback | DiffuseRate | FarEmitters | PinDetail |
             HybridMaps | HybridFilm | HybridGI | HiZ | Reservoirs | Spatial | Adaptive | Repair | SkipScreen |
             SkipAO | StaticHistory | BounceQueue | BounceCache;
     }

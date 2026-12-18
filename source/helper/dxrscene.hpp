@@ -16,6 +16,7 @@
 #include <iterator>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <optional>
 #include <unordered_set>
@@ -28,6 +29,7 @@
 #include "renderer/acceleration.hpp"
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
+#include "dxrlightbudget.hpp"
 #include "dxremissionhistory.hpp"
 #include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
@@ -143,6 +145,7 @@ namespace DxrScene
                 const auto oldWait=waitTicks, oldMeta=metaBytes, oldInstances=instanceBytes;
                 const auto oldRebuild=rebuilt, oldUpdate=updated, oldSkip=skipped;
                 QueryPerformanceCounter(&begin);
+                changedGroups={};
                 const auto built = Build(warmingUp);
                 QueryPerformanceCounter(&end);
                 const bool profileScene = (shared->Frame.Flags & Protocol::ReflectionFlags::Profile) &&
@@ -159,6 +162,17 @@ namespace DxrScene
                             shared->GeometryBytes,shared->TextureBytes,static_cast<unsigned long long>(metaBytes-oldMeta),
                             static_cast<unsigned long long>(instanceBytes-oldInstances),rebuilt-oldRebuild,updated-oldUpdate,skipped-oldSkip,
                             worldCount ? worldCount : tlasPoolSize,detail.active,detail.original,detail.triangles,detail.held,staticReject);
+                        std::string groups;
+                        static constexpr const char* names[]={"architecture","prop","rigid","skinned","other"};
+                        for (unsigned i=0;i<changedGroups.size();++i)
+                        {
+                            const auto& g=changedGroups[i];
+                            const std::string key=" "+std::string(names[i]);
+                            groups+=key+"_processed="+std::to_string(g.instances)+key+"_moving="+std::to_string(g.moving)+
+                                key+"_processed_triangles="+std::to_string(g.triangles)+key+"_pages="+std::to_string(g.pages);
+                        }
+                        log("DX12 group_frame=%u epoch=%u serial=%u build_start=%lld build_end=%lld%s",
+                            shared->Frame.FrameIndex,sceneEpoch,shared->Serial,begin.QuadPart,end.QuadPart,groups.c_str());
                     }
                 }
                 if (detail.stream && DetailEnabled() &&
@@ -407,6 +421,26 @@ namespace DxrScene
             }
         }
 
+        void Receivers(DxrReflections::ReceiverVolume& volume,const float* eye) const
+        {
+            volume.Begin(eye);
+            if (!fixedReceivers.valid || std::memcmp(volume.origin,fixedReceivers.origin,sizeof(volume.origin)))
+            {
+                fixedReceivers=volume;
+                for (const auto& box:footprints) fixedReceivers.Add(box.lo,box.hi);
+            }
+            volume=fixedReceivers;
+            for (const auto& inst:lastTransforms)
+            {
+                if (inst.ResidencyOnly()) continue;
+                QueryBox box{};
+                if (auto b=bottoms.find(inst.Id);b!=bottoms.end()) WorldBounds(b->second,inst.Transform,box);
+                else if (auto page=detail.pages.find(inst.Id);page!=detail.pages.end()) WorldBounds(page->second,inst.Transform,box);
+                if (!box.valid) { volume.valid=false; return; }
+                volume.Add(box.lo,box.hi);
+            }
+        }
+
         void StaticKeys(const float* origin, uint32_t (&keys)[256]) const
         {
             if (!gridCached || std::memcmp(gridXY,origin,sizeof(gridXY)))
@@ -591,9 +625,12 @@ namespace DxrScene
         }
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         mutable VisibilityGrid staticGrid{};
-        struct Footprint { float lo[2], hi[2]; uint32_t key; };
+        struct Footprint { float lo[3], hi[3]; uint32_t key; };
+        mutable DxrReflections::ReceiverVolume fixedReceivers{};
         std::vector<Footprint> footprints;
         bool canonicalDetail = false;
+        struct GroupUpdates { uint32_t instances{},moving{},triangles{},pages{}; };
+        std::array<GroupUpdates,5> changedGroups{};
         uint32_t staticReject = 0;
         // Only diffuse bindings participate in the static coverage map,
         // opacity micromaps and resident metadata's missing-texture fallback.
@@ -2851,6 +2888,7 @@ namespace DxrScene
             media.fill(false);
             emissionControls.Begin(false);
             footprints.clear();
+            fixedReceivers.valid=false;
             gridCached = false;
             residentMeta.clear();
         }
@@ -3271,6 +3309,7 @@ namespace DxrScene
                 staticStorefronts = staticEmissives = 0;
                 staticDiffuse.reset();
                 footprints.clear();
+                fixedReceivers.valid=false;
                 gridCached = false;
             }
             else movingGlass = false;
@@ -3321,7 +3360,7 @@ namespace DxrScene
                         staticDiffuse.set(instance.DiffuseTextureSlot-1);
                         box.key ^= coverage[instance.DiffuseTextureSlot-1].version * 0x85ebca6bu;
                     }
-                    for (int a=0; a<2; ++a)
+                    for (int a=0; a<3; ++a)
                     {
                         const auto& m = desc.Transform[a];
                         box.lo[a] = box.hi[a] = m[3];
@@ -3670,6 +3709,15 @@ namespace DxrScene
                         std::memcpy(p.low,bottom.bounds[0],sizeof(p.low));
                         std::memcpy(p.high,bottom.bounds[1],sizeof(p.high));
                     }
+                }
+                if (shared->Frame.Flags & Protocol::ReflectionFlags::Profile)
+                {
+                    const uint32_t kind=instance.Flags&15u;
+                    auto& g=changedGroups[kind ? std::bit_width(kind)-1u : 4u];
+                    ++g.instances;
+                    g.triangles+=bottom.indices/3u;
+                    g.moving+=i<dynamic;
+                    g.pages+=page;
                 }
                 ++placed;
             }

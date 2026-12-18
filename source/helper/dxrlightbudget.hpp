@@ -1,0 +1,117 @@
+#pragma once
+
+#include "renderer/scene.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace DxrReflections
+{
+    // One bit per height interval, relative to a snapped origin. An empty
+    // cell can demote a shadow-map request but never suppress a fog light,
+    // a ray hit, a water surface or an imported effect outside the grid.
+    struct ReceiverVolume
+    {
+        float origin[3]{};
+        uint32_t layers[32][32]{};
+        bool valid = false;
+
+        void Begin(const float* eye)
+        {
+            for (int a=0;a<3;++a) origin[a] = std::floor(eye[a]/8.f)*8.f-128.f;
+            std::memset(layers,0,sizeof(layers));
+            valid = true;
+        }
+
+        int Cell(int a,float p) const
+        {
+            return int(std::clamp(std::floor((p-origin[a])/8.f),-1.f,32.f));
+        }
+
+        static uint32_t Range(int lo,int hi)
+        {
+            return (0xffffffffu << lo) & (0xffffffffu >> (31-hi));
+        }
+
+        void Add(const float* low,const float* high)
+        {
+            int lo[3],hi[3];
+            for (int a=0;a<3;++a)
+            {
+                if (!std::isfinite(low[a]) || !std::isfinite(high[a]) || high[a]<low[a])
+                { valid=false; return; }
+                lo[a]=(std::max)(0,Cell(a,low[a]-0.1f));
+                hi[a]=(std::min)(31,Cell(a,high[a]+0.1f));
+                if (lo[a]>hi[a]) return;
+            }
+            const auto mask=Range(lo[2],hi[2]);
+            for (int y=lo[1];y<=hi[1];++y)
+                for (int x=lo[0];x<=hi[0];++x) layers[y][x]|=mask;
+        }
+
+        bool Reaches(const float* pos,float radius) const
+        {
+            if (!valid || !(radius>0.f && radius<128.f)) return true;
+            int lo[3],hi[3];
+            for (int a=0;a<3;++a)
+            {
+                if (!std::isfinite(pos[a])) return true;
+                lo[a]=Cell(a,pos[a]-radius);
+                hi[a]=Cell(a,pos[a]+radius);
+                if (lo[a]<0 || hi[a]>31) return true;
+            }
+            const auto mask=Range(lo[2],hi[2]);
+            for (int y=lo[1];y<=hi[1];++y)
+                for (int x=lo[0];x<=hi[0];++x)
+                    if (layers[y][x]&mask) return true;
+            return false;
+        }
+    };
+
+    // Mirrors the end of b1. Coarse XY tiles use the original light order.
+    struct HeightMasks
+    {
+        uint32_t rows[64][12]{};
+
+        void Add(float relativeZ,float radius,unsigned group,unsigned id)
+        {
+            if (!std::isfinite(relativeZ) || !(radius>=0.f)) return;
+            auto cell=[](float d) { return int(std::clamp(std::floor(d*0.25f+32.f),-1.f,64.f)); };
+            int lo=(std::max)(0,cell(relativeZ-radius-0.1f));
+            int hi=(std::min)(63,cell(relativeZ+radius+0.1f));
+            for (int z=lo;z<=hi;++z) rows[z][group+id/32]|=1u<<(id&31);
+        }
+    };
+    static_assert(sizeof(HeightMasks)==3072);
+
+    struct LightDemand
+    {
+        struct Entry { RenderScene::Light light; float weight; };
+        std::vector<Entry> previous;
+        uint32_t epoch=0,frame=0;
+
+        float Weight(const RenderScene::Light& source,uint32_t current,uint32_t generation) const
+        {
+            if (generation!=epoch || current-frame>120u) return 1.f;
+            for (const auto& entry:previous)
+            {
+                const auto& l=entry.light;
+                if (l.Flags==source.Flags && l.InverseRadius==source.InverseRadius &&
+                    !std::memcmp(l.Position,source.Position,sizeof(l.Position)) &&
+                    !std::memcmp(l.Direction,source.Direction,sizeof(l.Direction))) return entry.weight;
+            }
+            return 1.f;
+        }
+
+        // Bound the influence of prior observations. Unseen lights can still
+        // enter the atlas and all unselected lights retain ray visibility.
+        static float Score(unsigned mapped,unsigned rays,bool refreshed)
+        {
+            const float tests=float(mapped)+float(rays);
+            const float weight=std::sqrt((tests+4096.f)/65536.f);
+            return std::clamp(weight*(refreshed?0.8f:1.f),0.25f,4.f);
+        }
+    };
+}

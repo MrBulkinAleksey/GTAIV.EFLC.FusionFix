@@ -34,7 +34,7 @@ namespace DxrReflections
 
         void Prepare(HybridInfo& info, std::span<const RenderScene::Light> lights, const float* eye,
             const float* origin, const uint32_t* geometry, const uint32_t* moving, uint32_t frame, uint32_t epoch,
-            std::span<const DxrScene::LampCaster> casters = {})
+            std::span<const DxrScene::LampCaster> casters = {}, std::span<const float> demand = {})
         {
             namespace F = RenderScene::LightFlags;
             info.lights[0] = info.lights[1] = info.refresh = 0;
@@ -56,7 +56,8 @@ namespace DxrReflections
                     d2 += d*d;
                 }
                 if (!(d2 < 48.f*48.f)) continue;
-                const float score = (std::max)({l.Color[0],l.Color[1],l.Color[2]})/(1.f+d2*l.InverseRadius*l.InverseRadius);
+                const float factor = i<demand.size() ? demand[i] : 1.f;
+                const float score = factor*(std::max)({l.Color[0],l.Color[1],l.Color[2]})/(1.f+d2*l.InverseRadius*l.InverseRadius);
                 if (score > scores[1])
                 {
                     scores[1] = score;

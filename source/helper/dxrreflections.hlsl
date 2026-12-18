@@ -145,9 +145,9 @@ cbuffer NeeGuides : register(b1)
     float4 heightFog;
     uint4 secondaryDistant;
     uint4 hybridInfo; // features, one-based lights, refresh mask
-#ifdef DXR_RASTER
     uint4 irradianceCells[1024];
-#endif
+    uint4 heightMasks[192];
+    uint4 guideBands[256];
 };
 
 cbuffer Constants : register(b0)
@@ -284,11 +284,27 @@ void ProfileEvent(uint id)
 {
     [branch] if (hybridInfo.x & 8u) FrameEvent(id);
 }
+// Per-slot rows live after the aggregate counters. No indices cross frames.
+void LightSample(uint id, uint metric)
+{
+    [branch] if ((hybridInfo.x & 8u) && id < lightCount)
+    {
+        uint address = FrameCounterBase + 112u + id*8u + metric;
+        if (WaveActiveAllEqual(address))
+        {
+            uint count = WaveActiveCountBits(true);
+            if (WaveIsFirstLane()) InterlockedAdd(rasterCounts[address],count);
+        }
+        else InterlockedAdd(rasterCounts[address],1u);
+    }
+}
 void ReportGeometry(uint offset,uint kind)
 {
     uint bit=(offset*2654435761u)>>18u;
     InterlockedOr(rasterCounts[GeometryHeader+1u+kind*512u+bit/32u],1u<<(bit%32u));
 }
+#else
+void LightSample(uint id, uint metric) {}
 #endif
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
@@ -2915,7 +2931,7 @@ bool ReachesCluster(uint i, float3 center, float3 extent)
     const uint kind = lights[i].flags;
     const bool refine = !(qualityFlags & 67108864u);
     const bool pointFill = refine && (kind & (LightFlagFill | LightFlagWrappedFill | LightFlagSpot |
-        LightFlagWindow | LightFlagOutdoorFill)) == LightFlagFill;
+        ((hybridInfo.x & 256u) ? 0u : (LightFlagWindow | LightFlagOutdoorFill)))) == LightFlagFill;
     float limit = ((kind & LightFlagSpot) || pointFill) ? 0.423 : 1.0001;
     const float nearestSq = dot(d,d);
     if (nearestSq*inv*inv > limit) return false;
@@ -3089,7 +3105,21 @@ uint ClusterOffset(float3 pos)
 
 bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
 
-bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = 0.04)
+// 96 sun, 97 primary local, 98 diffuse, 99 glossy, 100 fill.
+// Count actual inline queries separately from successful blocker reuse.
+void CountShadowQuery(uint sourceId, uint category)
+{
+#ifdef DXR_RASTER
+    if (hybridInfo.x & 8u)
+    {
+        if (WaveActiveAllEqual(category)) FrameEvent(category);
+        else InterlockedAdd(rasterCounts[FrameCounterBase+category],1u);
+        LightSample(sourceId,5u);
+    }
+#endif
+}
+bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = 0.04,
+    uint sourceId = 256u, uint category = 96u)
 {
     if (limit <= minT) return false;
     // Probes may run before the direct queue has populated sharedLightGrid.
@@ -3097,7 +3127,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
     uint unusedKey;
 #ifdef DXR_DIRECT_TRACE
 #ifdef DXR_RASTER
-    if (!probePass) ProfileEvent(63u);
+    if (!probePass) { ProfileEvent(63u); CountShadowQuery(sourceId,category); }
 #endif
     return QueryBlocker(origin,dir,limit,unusedBuilding,unusedKey,minT);
 #else
@@ -3124,6 +3154,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
     bool building;
 #ifdef DXR_RASTER
     ProfileEvent(63u);
+    CountShadowQuery(sourceId,category);
 #endif
     bool blocked = QueryBlocker(origin,dir,limit,building,key,minT);
     if (offset && key) InterlockedExchange(sharedLightGrid[slot],key,offset);
@@ -3133,7 +3164,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
 
 // Moving shells need clearance from the deformed body. Static fixtures
 // must see blockers only millimetres away from the receiver.
-bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass)
+bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass, uint sourceId)
 {
     if (!(giMode & 64u) || !(light.flags & LightFlagOccludeFill)) return false;
     bool moving = (light.flags & LightFlagVehicle) != 0u;
@@ -3142,7 +3173,30 @@ bool OccludedFill(LocalLight light, float3 pos, float3 n, bool probePass)
     float3 delta = light.position-origin;
     float d = length(delta);
     float gap = moving ? 0.09 : min(0.09,0.12*d);
-    return SecondaryShadow(origin,delta/max(d,1e-4),d-gap,1u,probePass,moving ? 0.04 : bias*0.5);
+    return SecondaryShadow(origin,delta/max(d,1e-4),d-gap,1u,probePass,moving ? 0.04 : bias*0.5,sourceId,100u);
+}
+
+// Outside the covered height range use the original XY list. IDs in
+// tree leaves are reordered, so only intersect masks in source order.
+uint HeightWord(float z, uint word)
+{
+    int slab = int(floor((z-eyePosition.z)*0.25+32.0));
+    if (!(hybridInfo.x & 256u) || slab < 0 || slab >= 64) return 0xffffffffu;
+    return heightMasks[uint(slab)*3u+(word>>2u)][word&3u];
+}
+
+uint4 SpatialGuides(uint index, float z)
+{
+    uint4 ids = neeCells[index];
+    float anchor = floor(eyePosition.z/16.0)*16.0+8.0;
+    int slab = int(floor((z-anchor)*0.125+4.0));
+    if ((hybridInfo.x & 256u) && slab >= 0 && slab < 8)
+    {
+        uint bits = guideBands[index>>2u][index&3u];
+        [unroll] for (uint j=0u;j<4u;++j)
+            if (!(bits & (1u<<(j*8u+uint(slab))))) ids[j] = 0u;
+    }
+    return ids;
 }
 
 struct LightIterator
@@ -3261,6 +3315,7 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
         {
             if (iter.word * 32u >= lightCount) return false;
             iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
+            iter.remaining &= HeightWord(iter.position.z,iter.word);
         }
         ++iter.word;
     }
@@ -3304,18 +3359,31 @@ float FillPower(LocalLight light, float range, float cosine)
 float VisibleFill(uint id, LocalLight light, float range, float cosine, float3 pos, float3 n, bool probePass)
 {
     float fill = FillPower(light,range,cosine);
+    if (!probePass && fill>0.0) LightSample(id,3u);
     [branch] if (fill > 0.0 && (light.flags & LightFlagOccludeFill))
     {
 #ifdef DXR_RASTER
         if (!probePass)
         {
             float visibility = HybridLamp(id,pos+n*OriginBias(pos,0.0),n);
-            if (visibility >= 0.0) { ProfileEvent(39u); return fill*visibility; }
+            if (visibility >= 0.0)
+            {
+                ProfileEvent(39u);
+                LightSample(id,4u);
+                if (visibility <= 0.0) LightSample(id,6u);
+                else LightSample(id,7u);
+                return fill*visibility;
+            }
             ProfileEvent(40u);
         }
 #endif
-        if (OccludedFill(light,pos,n,probePass)) return 0.0;
+        if (OccludedFill(light,pos,n,probePass,id))
+        {
+            if (!probePass) LightSample(id,6u);
+            return 0.0;
+        }
     }
+    if (!probePass && fill>0.0) LightSample(id,7u);
     return fill;
 }
 
@@ -3357,7 +3425,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
     if (any(cell < 0) || any(cell >= 16)) return 0.0;
     uint index = cell.y * 16 + cell.x;
-    uint mask = signMasks[index >> 2u][index & 3u];
+    uint mask = signMasks[index >> 2u][index & 3u] & HeightWord(origin.z,8u);
     float best = 0.0;
     uint selected = 0u;
     [loop]
@@ -3446,7 +3514,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy - 64.0) / 8.0));
     uint4 ids = 0;
-    if (all(cell >= 0) && all(cell < 32)) ids = neeCells[cell.y * 32 + cell.x];
+    if (all(cell >= 0) && all(cell < 32)) ids = SpatialGuides(cell.y * 32 + cell.x,origin.z);
     float4 weights = 0.0;
     [unroll] for (uint i = 0; i < 4; ++i)
     {
@@ -4056,6 +4124,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     {
         const LocalLight light = lights[i];
 #ifdef DXR_RASTER
+        if (!probePass) LightSample(i,primary ? 0u : 1u);
         if (primary) ProfileEvent(32u);
         else if (!probePass) ProfileEvent(44u);
 #endif
@@ -4072,13 +4141,16 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 float d2 = dot(d,d);
                 float fall = 1.0-d2*light.inverseRadius*light.inverseRadius;
                 if (d2 <= 0.04 || fall <= 0.0) continue;
+                LightSample(i,2u);
                 float3 l = d*rsqrt(d2);
                 float power = DirectAttenuation(light,normal,l,RangeAttenuation(light,fall));
                 if (power <= 0.0) continue;
+                LightSample(i,3u);
                 float3 fromSurface = d-lift;
                 float reach = length(fromSurface);
                 if (SecondaryShadow(worldPos+lift,fromSurface/max(reach,1e-5),
-                    ShadowReach(reach,0.14),1u,false,shadowMin)) continue;
+                    ShadowReach(reach,0.14),1u,false,shadowMin,i,97u)) { LightSample(i,6u); continue; }
+                LightSample(i,7u);
                 float3 rad = 0.5*power*light.color;
                 ShadeLocalMaterial(hit,worldPos,viewDir,l,rad,f0,hitRoughness,diffuse,highlight);
             }
@@ -4099,6 +4171,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #endif
             continue;
         }
+        if (!probePass) LightSample(i,2u);
         const float invDist = rsqrt(distSq);
         const float3 dir = toLight * invDist;
         const float falloff = 1.0 - x;
@@ -4108,12 +4181,20 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             if (primary && (hybridInfo.x & 8u))
             {
                 FrameEvent(34u);
+                if (light.flags & LightFlagWindow) FrameEvent(101u);
                 if (light.flags & LightFlagOccludeFill) FrameEvent(72u);
                 if (light.flags & LightFlagWrappedFill) FrameEvent(73u);
                 if (light.flags & LightFlagOutdoorFill) FrameEvent(74u);
             }
 #endif
-            diffuse += albedo * light.color * VisibleFill(i,light,falloff,dot(normal,dir),worldPos,normal,probePass);
+            float litFill = VisibleFill(i,light,falloff,dot(normal,dir),worldPos,normal,probePass);
+            if (!probePass && litFill>0.0)
+            {
+#ifdef DXR_RASTER
+                if (primary && (light.flags & LightFlagWindow)) ProfileEvent(102u);
+#endif
+            }
+            diffuse += albedo * light.color * litFill;
             continue;
         }
         const float attenDist = RangeAttenuation(light, falloff);
@@ -4121,6 +4202,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 
         const float atten = DirectAttenuation(light, normal, dir, attenDist);
         if (atten <= 0.0) continue;
+        if (!probePass) LightSample(i,3u);
 #ifdef DXR_RASTER
         if (primary && (hybridInfo.x & 8u))
         {
@@ -4134,6 +4216,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #endif
 #ifdef DXR_COMPACT_TRACE
         // Driver fallback. Keep direct lighting without the extra local shadow and sign rays.
+        if (!probePass) LightSample(i,7u);
         diffuse += albedo * light.color * atten;
 #else
         // Small phased sources can sit next to their own housing. Test the
@@ -4143,11 +4226,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             float3 fromSurface = toLight-lift;
             float reach = length(fromSurface);
             if (!SecondaryShadow(worldPos+lift,fromSurface/max(reach,1e-5),
-                ShadowReach(reach,0.35),1u,probePass,shadowMin))
+                ShadowReach(reach,0.35),1u,probePass,shadowMin,i,primary ? 97u : (diffuseBounce ? 98u : 99u)))
             {
+                if (!probePass) LightSample(i,7u);
                 const float3 rad = light.color * atten;
                 ShadeLocalMaterial(hit,worldPos,viewDir,dir,rad,f0,hitRoughness,diffuse,highlight);
             }
+            else if (!probePass) LightSample(i,6u);
             continue;
         }
         float score = RadiancePeak(light.color) * atten;
@@ -4246,18 +4331,25 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             }
             [branch] if (mappedLamp >= 0.0)
             {
-                if (mappedLamp <= 0.0) continue;
+                if (!probePass) LightSample(best[rank],4u);
+                if (mappedLamp <= 0.0) { if (!probePass) LightSample(best[rank],6u); continue; }
                 rad *= mappedLamp;
             }
             else if (reuseDirect && !rank && !(light.flags & LightFlagVehicle))
             {
-                if (OccludesSegment(gLampBlocker,shadowOrigin,shadowDir,limit)) { ProfileEvent(43u); continue; }
+                if (OccludesSegment(gLampBlocker,shadowOrigin,shadowDir,limit)) { ProfileEvent(43u); LightSample(best[rank],6u); continue; }
                 bool building;
-                if (QueryBlocker(shadowOrigin,shadowDir,limit,building,gLampBlocker,shadowMin)) continue;
+                CountShadowQuery(best[rank],97u);
+                if (QueryBlocker(shadowOrigin,shadowDir,limit,building,gLampBlocker,shadowMin)) { LightSample(best[rank],6u); continue; }
             }
             else
 #endif
-            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin)) continue;
+            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin,best[rank],
+                primary ? 97u : (diffuseBounce ? 98u : 99u)))
+            {
+                if (!probePass) LightSample(best[rank],6u);
+                continue;
+            }
             bool throughPane = (giMode & 64u) && rank == 0u;
             if (hit.t < 20.0 && sampleDist > 0.4 && (throughPane ||
                 (!diffuseBounce && hitRoughness < 0.35 && (primary ? rank < 2u : budgetPressure < 0.5))))
@@ -4270,6 +4362,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         }
         const float3 lDir = toLight / max(dist, 1e-4);
         float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
+        if (!probePass && any(rad>0.0)) LightSample(best[rank],7u);
         ShadeLocalMaterial(hit,worldPos,viewDir,lDir,rad,f0,areaRough,diffuse,highlight);
     }
 #ifdef DXR_RASTER
@@ -4338,10 +4431,16 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         float limit = ShadowReach(reach,0.35);
         float visibility = (!reuseDirect && hit.t >= 35.0) ? 1.0 : -1.0;
 #ifdef DXR_RASTER
-        if (visibility < 0.0) visibility = HybridLamp(chosen,worldPos+lift,RayFace(hit));
+        if (visibility < 0.0)
+        {
+            visibility = HybridLamp(chosen,worldPos+lift,RayFace(hit));
+            if (!probePass && visibility>=0.0) LightSample(chosen,4u);
+        }
 #endif
         if (visibility < 0.0)
-            visibility = SecondaryShadow(worldPos+lift,shadowDir,limit,1u,probePass,shadowMin) ? 0.0 : 1.0;
+            visibility = SecondaryShadow(worldPos+lift,shadowDir,limit,1u,probePass,shadowMin,chosen,
+                primary ? 97u : (diffuseBounce ? 98u : 99u)) ? 0.0 : 1.0;
+        if (!probePass && visibility<=0.0) LightSample(chosen,6u);
         if (visibility > 0.0)
         {
             float3 rad = light.color * (visibility * chosenAtten * reservoirTotal / chosenScore);
@@ -4349,6 +4448,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             // Apply transmission on the current connection after selection.
             if (reuseDirect && hit.t < 20.0 && reach > 0.4)
                 rad *= LightTransmission(worldPos+lift,shadowDir,shadowMin,limit);
+            if (!probePass && any(rad>0.0)) LightSample(chosen,7u);
             ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);
         }
     }
@@ -5121,7 +5221,7 @@ float3 FogSign(float3 p)
     if (!(flags & FlagEmissive) || !(flags & FlagHasEmissive)) return 0.0;
     int2 cell = int2(floor((p.xy - gridOrigin.xy - 64.0) / 8.0));
     if (any(cell < 0) || any(cell >= 32)) return 0.0;
-    uint4 ids = neeCells[cell.y * 32 + cell.x];
+    uint4 ids = SpatialGuides(cell.y * 32 + cell.x,p.z);
     if (!any(ids)) return 0.0;
     float best = 0.0, solidAngle = 0.0;
     float3 delta = 0.0;
@@ -7737,7 +7837,7 @@ float3 WindowLight(float3 origin, float3 n, uint seed, uint covered)
     const int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
     if (any(cell < 0) || any(cell >= 16)) return 0.0;
     const uint index = cell.y * 16 + cell.x;
-    uint mask = windowMasks[index >> 2u][index & 3u] & 0xffffu & ~covered;
+    uint mask = windowMasks[index >> 2u][index & 3u] & 0xffffu & ~covered & HeightWord(origin.z,9u);
     float best = 0.0;
     uint selected = 0u;
     [loop]
