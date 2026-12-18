@@ -1,5 +1,7 @@
 #include "check.hpp"
 #include "vehicle_plates.hpp"
+#include "building_swaps.hpp"
+#include "interior_visibility.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/residency.hpp"
 #include "helper/effectstudy.hpp"
@@ -15,6 +17,57 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(scene_building_swaps_refresh_on_replacement_and_reversal)
+{
+    GtaIV::BuildingSwaps swaps;
+    GtaIV::BuildingSwaps::Table table{};
+    const auto parent=[](uint32_t id) { return id==10 ? 20u : 0u; };
+    const auto original=swaps.Placement(20);
+    const auto unrelated=swaps.Placement(30);
+    table[0]={0,~0u,~0u};
+    CHECK(!swaps.Update(table,parent));
+    table[0]={10,19514,19515};
+    CHECK(swaps.Update(table,parent));
+    const auto burnt=swaps.Placement(20);
+    CHECK(burnt!=original && swaps.Placement(30)==unrelated);
+    CHECK(!swaps.Update(table,parent) && swaps.Placement(20)==burnt);
+    table[1]={20,20934,20935};
+    CHECK(swaps.Update(table,parent));
+    const auto both=swaps.Placement(20);
+    table[0].active=100;
+    CHECK(swaps.Update(table,parent) && swaps.Placement(20)!=both);
+    CHECK(swaps.Update({},parent));
+    CHECK(swaps.Placement(20)==original && swaps.Placement(30)==unrelated);
+}
+
+TEST(scene_closed_room_requires_all_exits_hidden_behind_the_first_door)
+{
+    namespace IV=GtaIV::InteriorVisibility;
+    // Apartment, stairs, limbo. The stairwell exit is one floor lower.
+    const IV::Point eye{888.831f,-500.35f,20.493f};
+    const IV::Quad door{{{891.71f,-501.57f,18.3f},{891.71f,-501.57f,21.f},
+                         {893.41f,-501.57f,21.f},{893.41f,-501.57f,18.3f}}};
+    const IV::Quad outside{{{896.03f,-504.14f,14.03f},{896.03f,-504.14f,16.73f},
+                            {896.03f,-505.84f,16.73f},{896.03f,-505.84f,14.03f}}};
+    IV::Portal portals[]={{2,1,door},{2,0,outside}};
+    CHECK(IV::Enclosed(eye,1,3,portals));
+    CHECK(IV::Enclosed({893.263f,-497.121f,20.388f},1,3,portals));
+    CHECK(!IV::Enclosed(eye,2,3,portals));
+    CHECK(!IV::Enclosed(eye,0,3,portals));
+    CHECK(!IV::Enclosed(eye,1,3,{}));
+    CHECK(!IV::Enclosed(eye,1,3,{portals,1}));
+    portals[1].corners={};
+    CHECK(!IV::Enclosed(eye,1,3,portals));
+    portals[1]={2,3,outside};
+    CHECK(!IV::Enclosed(eye,1,3,portals));
+    portals[1]={2,0,door};
+    for (auto& p:portals[1].corners)
+        p={2*p.x-eye.x,2*p.y-eye.y,2*p.z-eye.z};
+    CHECK(!IV::Enclosed(eye,1,3,portals));
+    IV::Portal multiple[]={{1,2,door},{0,2,outside},portals[1]};
+    CHECK(!IV::Enclosed(eye,1,3,multiple));
+}
 
 TEST(scene_reflector_optics_keep_flat_defaults_and_pack_clearance)
 {
@@ -546,6 +599,10 @@ TEST(scene_hybrid_lamp_cache_requires_complete_faces_and_stable_casters)
     lights[1].Flags |= RS::LightFlags::Fill;
     CHECK(prepare(11,2) == 0u);
     CHECK(!info.lights[0] && !info.lights[1]);
+    lights[1].Flags=RS::LightFlags::Fill|RS::LightFlags::OccludeFill;
+    CHECK(prepare(12,2)==1u && info.lights[0]==2u);
+    lights[1].Flags|=RS::LightFlags::MovingSource;
+    CHECK(prepare(13,2)==0u && !info.lights[0]);
 }
 
 TEST(scene_raster_visibility_keeps_geometry_for_both_independent_cameras)

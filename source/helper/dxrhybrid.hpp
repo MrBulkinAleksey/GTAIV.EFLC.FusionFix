@@ -41,7 +41,10 @@ namespace DxrReflections
             for (uint32_t i=0;i<lights.size();++i)
             {
                 const auto& l = lights[i];
-                if (!(l.Flags & F::Lamp) || (l.Flags & (F::MovingSource | F::Emergency | F::Fill |
+                // A shadowed stationary fill has the same point visibility
+                // as a fixture. Unshadowed fills must never consume a tile.
+                const bool casts = (l.Flags & F::Fill) ? (l.Flags & F::OccludeFill) != 0 : (l.Flags & F::Lamp) != 0;
+                if (!casts || (l.Flags & (F::MovingSource | F::Emergency | F::Cinematic |
                     F::Window | F::FixedSource)) || l.HalfSpacing > 0 ||
                     !(l.InverseRadius >= 1.f/48.f && l.InverseRadius < 1.f)) continue;
                 float d2 = 0;

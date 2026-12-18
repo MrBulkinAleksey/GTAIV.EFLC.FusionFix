@@ -3230,7 +3230,11 @@ float PointFillAttenuation(float range, float cosine)
     return max(0.0, 1.5 * range * range - 0.5) * saturate((cosine - 0.2) * 1.25);
 }
 
-float VisibleFill(LocalLight light, float range, float cosine, float3 pos, float3 n, bool probePass)
+#ifdef DXR_RASTER
+float HybridLamp(uint id, float3 pos, float3 face);
+#endif
+
+float VisibleFill(uint id, LocalLight light, float range, float cosine, float3 pos, float3 n, bool probePass)
 {
     float fill = PointFillAttenuation(range,cosine);
     if (light.flags & (LightFlagWrappedFill | LightFlagSpot))
@@ -3239,7 +3243,16 @@ float VisibleFill(LocalLight light, float range, float cosine, float3 pos, float
         fill = RangeAttenuation(light,range) * wrap * wrap * 0.5;
     }
     [branch] if (fill > 0.0 && (light.flags & LightFlagOccludeFill))
+    {
+#ifdef DXR_RASTER
+        if (!probePass)
+        {
+            float visibility = HybridLamp(id,pos+n*OriginBias(pos,0.0),n);
+            if (visibility >= 0.0) return fill*visibility;
+        }
+#endif
         if (OccludedFill(light,pos,n,probePass)) return 0.0;
+    }
     return fill;
 }
 
@@ -3990,7 +4003,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         const float falloff = 1.0 - x;
         if (light.flags & LightFlagFill)
         {
-            diffuse += albedo * light.color * VisibleFill(light,falloff,dot(normal,dir),worldPos,normal,probePass);
+            diffuse += albedo * light.color * VisibleFill(i,light,falloff,dot(normal,dir),worldPos,normal,probePass);
             continue;
         }
         const float attenDist = RangeAttenuation(light, falloff);

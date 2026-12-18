@@ -23,6 +23,8 @@ module;
 #include <raytracing_scene_protocol.hpp>
 #include <vehicle_lamps.hpp>
 #include <vehicle_plates.hpp>
+#include <interior_visibility.hpp>
+#include <building_swaps.hpp>
 #include <ticker_capture.hpp>
 #include <skin_binding.hpp>
 #include <renderer/writer.hpp>
@@ -235,6 +237,9 @@ namespace
     {
         std::shared_ptr<const std::vector<Instance>> world;
         std::shared_ptr<const WindowList> windows;
+        uint32_t enclosedInterior = 0;
+        int enclosedRoom = 0;
+        uint32_t swapRevision = 0;
         size_t worldCount = 0;
         size_t poseBytes = 0;
         size_t Size() const { return instances.size() + worldCount; }
@@ -343,6 +348,7 @@ namespace
         PriorityFrustum frustum;
         Vector eye{};
         bool independent = false;
+        bool interior = false;
         bool storefronts = false;
         bool adaptive = false;
         float lodPressure = 0.f;
@@ -497,6 +503,8 @@ namespace
         uint32_t dummyObjects = 0;
         uint32_t lodParents = 0;
         uint32_t buildingsReplacedByLod = 0;
+        uint32_t enclosedInterior = 0;
+        GtaIV::BuildingSwaps swaps;
         bool includeBuildings = true;
         bool valid = false;
     };
@@ -1676,6 +1684,7 @@ namespace
         if (!std::isfinite(Dot(camera.eye, camera.eye)))
             return {};
         camera.independent = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
+        camera.interior = frame.InteriorFactor >= 0.99f;
         camera.water = frame.Water != 0;
         camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;
         if (camera.adaptive && !(disabledQuality.load(std::memory_order_relaxed) & 2048u) && std::isfinite(frame.EffectPressure))
@@ -5309,11 +5318,12 @@ namespace
 
     void FillLights(Protocol::FrameData& out, const Snapshot* snapshot)
     {
-        // The CopyLight callbacks left the main view with an empty list. Use the actual drawn lights,
-        // then add independent exterior sources (including vehicles behind the camera).
+        // Preserve the main view's drawn lights before adding off-screen sources.
         if (drawnLightFrame != out.FrameIndex)
             drawnLights.clear();
         const size_t drawn = drawnLights.size();
+        const uint32_t enclosed = snapshot && out.InteriorFactor >= 0.99f &&
+            Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions) ? snapshot->enclosedInterior : 0;
         static std::vector<Protocol::Light> lights;
         lights.assign(drawnLights.begin(), drawnLights.end());
         static const std::vector<rage::CLightSource> empty;
@@ -5360,7 +5370,13 @@ namespace
             if (!(source.mFlags & (rage::LF_MAP | rage::LF_VEHICLE | rage::LF_TRAFFIC)))
                 continue;
             Protocol::Light light{};
-            if (!ConvertLight(&source, light) || (!(source.mFlags & rage::LF_EXTERIOR) && !isFlash(light)) ||
+            // Keep every light actually drawn by the game. In a closed room
+            // supplement that list only from the active room.
+            const bool local = enclosed ?
+                (source.mFlags & rage::LF_INTERIOR) && source.mInteriorIndex == int32_t(enclosed) &&
+                    source.mRoomIndex == snapshot->enclosedRoom :
+                (source.mFlags & rage::LF_EXTERIOR) != 0;
+            if (!ConvertLight(&source, light) || (!local && !isFlash(light)) ||
                 std::ranges::any_of(lights, [&](const auto& existing) { return sameSource(light, existing); }))
                 continue;
             if ((source.mFlags & rage::LF_VEHICLE) && source.mRadius >= 8.0f && source.mProjTexHash)
@@ -5664,6 +5680,54 @@ namespace
         }
     }
 
+    // Complete Edition layouts and the distinction between room zero and
+    // an unloaded interior are documented in tools/ce_interior_portals.md.
+    // Unknown layouts and disagreeing player/camera contexts keep the city.
+    uint32_t EnclosedInterior(const PriorityCamera& camera, uintptr_t ped, int& enclosedRoom)
+    {
+        namespace IV = GtaIV::InteriorVisibility;
+        if (!camera.independent || !camera.interior || !ped || cinematicKey.load()) return 0;
+        const auto base = SceneCEBase();
+        if (!base) return 0;
+        const auto object = Read<uintptr_t>(base+0xeb41a4);
+        const int room = Read<int>(base+0xc3b110);
+        if (!object || room <= 0 || room >= 63 || Read<uintptr_t>(ped+0xb0) != object ||
+            Read<int>(ped+0xb8) != room || !Read<uint8_t>(object+0x73)) return 0;
+
+        const auto pool = Read<uintptr_t>(base+0xefb214);
+        uint32_t layout[4];
+        if (!Copy(layout,pool,sizeof(layout)) || !layout[0] || !layout[1] || layout[3] != 0x160u ||
+            object < layout[0] || (object-layout[0])%layout[3]) return 0;
+        const auto slot = (object-layout[0])/layout[3];
+        uint8_t generation;
+        if (slot >= layout[2] || slot > 0x7fffu || !Copy(&generation,layout[1]+slot,1) || (generation&0x80)) return 0;
+        const uint32_t handle = (slot<<8) | generation;
+        const auto model = Read<uint16_t>(object+0x2e);
+        if (!handle || !model || model >= ModelCount) return 0;
+        const auto info = EntityClass::ModelInfo(model);
+        const auto descriptor = Read<uintptr_t>(info+0x70);
+        const auto rooms = Read<int>(descriptor+8);
+        const auto count = Read<uint32_t>(descriptor+12);
+        const auto world = Read<uintptr_t>(object+0x80);
+        const auto definitions = Read<uintptr_t>(base+0xc4578c);
+        uint32_t first;
+        std::array<IV::Portal,32> portals;
+        if (rooms <= room || rooms > 63 || !count || count > portals.size() ||
+            count != Read<uint16_t>(object+0x84) || !world || !definitions ||
+            !Copy(&first,descriptor+0x1c,sizeof(first)) || first > 65535) return 0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto def = definitions+(first+i)*0x60u;
+            auto& p = portals[i];
+            if (!Copy(&p.a,def+0x40,4) || !Copy(&p.b,def+0x44,4) ||
+                !Copy(&p.corners,world+i*0x60u,sizeof(p.corners))) return 0;
+        }
+        const IV::Point eye{camera.eye.x,camera.eye.y,camera.eye.z};
+        if (!IV::Enclosed(eye,room,rooms,{portals.data(),count})) return 0;
+        enclosedRoom = room;
+        return handle;
+    }
+
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
         static const CpuScopes::Id collectId("DXR.Collect");
@@ -5707,7 +5771,23 @@ namespace
         const bool rulesChanged=previousRules!=rules || (hourNow!=previousHour && rules && !rules->empty());
         previousRules=rules;
         previousHour=hourNow;
-        const bool refreshStatic = rulesChanged || !staticCache.valid ||
+        PriorityCamera camera;
+        std::vector<CasterRegion> casters;
+        {
+            std::lock_guard lock(priorityCameraMutex);
+            camera = priorityCamera;
+            if (camera.adaptive) casters = priorityCasters;
+        }
+        int enclosedRoom = 0;
+        const uint32_t enclosed = includeBuildings ? EnclosedInterior(camera,playerPed,enclosedRoom) : 0;
+        const bool enclosureChanged = staticCache.enclosedInterior != enclosed;
+        const auto game = SceneCEBase();
+        GtaIV::BuildingSwaps::Table swaps{};
+        const bool swapsChanged = includeBuildings && game && Copy(&swaps,game+0xdd9110,sizeof(swaps)) &&
+            staticCache.swaps.Update(swaps,[](uint32_t entity) { return Read<uint32_t>(entity+0x4c); });
+        if (debugSceneLog && swapsChanged)
+            FusionLog::Write("RayTracing","Buildings","Model swap table changed, revision %u\n",staticCache.swaps.revision);
+        const bool refreshStatic = rulesChanged || !staticCache.valid || swapsChanged || enclosureChanged ||
             staticCache.includeBuildings != includeBuildings ||
             (now - staticCache.lastRefresh >= 500) ||
             (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
@@ -5750,13 +5830,6 @@ namespace
         static std::array<Model, ModelCount> models{};
         std::bitset<ModelCount> seenModels;
         const bool independentView = radius > 250.0f;
-        PriorityCamera camera;
-        std::vector<CasterRegion> casters;
-        {
-            std::lock_guard lock(priorityCameraMutex);
-            camera = priorityCamera;
-            if (camera.adaptive) casters = priorityCasters;
-        }
         // Extrapolate the last two camera samples by 0.8 seconds. Ignore
         // teleports and clamp the extra working set on fast vehicles.
         float predicted[] = {centre[0],centre[1],centre[2]};
@@ -5797,6 +5870,7 @@ namespace
             float maxBox[3];
         };
         std::vector<VehicleBounds> vehicleBounds;
+        uint32_t exteriorSkipped = 0;
         auto* buildingPool = CBuilding::GetBuildingPool();
         auto* animatedPool = SceneCEBase() ? CBuilding::AnimatedPool() : nullptr;
         enum class Collection { Dynamic, Static, MovingRoot };
@@ -5805,6 +5879,16 @@ namespace
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
                 return;
+            // The exterior shell can intersect an occupied room, even when
+            // the shell is fully opaque. Keep the entire interior, including
+            // limbo (room zero), animated props and doorways. Test before
+            // ranking, distant skyline selection and parent LOD grouping.
+            if (enclosed && collection == Collection::Static && animatedHandle < 0 &&
+                (flags & Protocol::InstanceFlags::Building) && Read<uint32_t>(entity+0x48) == UINT32_MAX)
+            {
+                ++exteriorSkipped;
+                return;
+            }
             auto& model = models[index];
             if (!seenModels[index])
             {
@@ -6335,7 +6419,7 @@ namespace
                     if (!mesh->storefront && !mesh->buildingBone && (candidate.parent || root != lodGroups.end()))
                     {
                         const auto family = candidate.parent ? candidate.parent : candidate.entity;
-                        instance.placementSet = uint64_t(family) | (1ull << 63);
+                        instance.placementSet = staticCache.swaps.Placement(uint32_t(family));
                         instance.incomplete = stats.incompleteModels.test(candidate.model);
                     }
                     if (!mesh->storefront && !mesh->decal)
@@ -6362,6 +6446,10 @@ namespace
                     }
                 }
             }
+            if (enclosureChanged || (debugSceneLog && enclosed && now >= nextLog))
+                FusionLog::Write("RayTracing","Interior","handle %u, %u exterior buildings skipped, %zu static instances retained\n",
+                    enclosed,exteriorSkipped,staticCache.instances.size());
+            staticCache.enclosedInterior = enclosed;
             staticCache.centre[0] = centre[0];
             staticCache.centre[1] = centre[1];
             staticCache.centre[2] = centre[2];
@@ -6381,7 +6469,7 @@ namespace
                 const float fdx = centre[0] - farHorizonData.centre[0];
                 const float fdy = centre[1] - farHorizonData.centre[1];
                 const float fdz = centre[2] - farHorizonData.centre[2];
-                if (!farHorizonData.serial || now - farHorizonData.lastBuild >= 2500 ||
+                if (enclosureChanged || swapsChanged || !farHorizonData.serial || now - farHorizonData.lastBuild >= 2500 ||
                     fdx * fdx + fdy * fdy + fdz * fdz > 60.0f * 60.0f)
                 {
                     const auto sectorKey = [](const Candidate& c) {
@@ -6529,6 +6617,9 @@ namespace
         }
 
         auto snapshot = std::make_shared<Snapshot>();
+        snapshot->enclosedInterior = enclosed;
+        snapshot->enclosedRoom = enclosedRoom;
+        snapshot->swapRevision = staticCache.swaps.revision;
         snapshot->hidePlayerHead = FirstPersonHidesHead();
         const auto driverCar = FirstPersonInVehicle() && playerPed ? SeatedVehicle(playerPed) : 0;
         snapshot->sceneEpoch = sceneEpoch;
@@ -6904,7 +6995,9 @@ namespace
         }
         const auto previous = published.load();
         const bool geometryChanged = !previous || previous->sceneEpoch != snapshot->sceneEpoch ||
-            previous->includeBuildings != snapshot->includeBuildings || previous->world != snapshot->world ||
+            previous->includeBuildings != snapshot->includeBuildings || previous->enclosedInterior != enclosed ||
+            previous->enclosedRoom != enclosedRoom || previous->swapRevision != snapshot->swapRevision ||
+            previous->world != snapshot->world ||
             previous->worldCount != snapshot->worldCount || previous->missingOwners != snapshot->missingOwners ||
             previous->instances != snapshot->instances;
         if (geometryChanged || previous->hidePlayerHead != snapshot->hidePlayerHead ||
@@ -7787,6 +7880,15 @@ namespace
                 nextEmissionLog = now + 10000;
             }
         }
+        // The exterior fog volume and directional shadows have no receivers
+        // in a closed room. Keep ambient, emissive and local lighting active.
+        if (snapshot && snapshot->enclosedInterior && out.InteriorFactor >= 0.99f &&
+            Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
+        {
+            out.FogDensity = out.FogLightDensity = 0.f;
+            out.Flags &= ~Protocol::ReflectionFlags::Fog;
+            out.SunIntensity = 0.f;
+        }
         FillLights(out,snapshot);
         // Retain off-screen casters of visible lights across the next collection.
         std::lock_guard lock(priorityCameraMutex);
@@ -7826,7 +7928,8 @@ namespace
     {
         const auto& old = *link.sent;
         if (next.missingOwners != old.missingOwners || next.world != old.world || next.instances.size() != old.instances.size() ||
-            next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings)
+            next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings ||
+            next.enclosedInterior != old.enclosedInterior || next.swapRevision != old.swapRevision)
             return false;
         // Preserve admission priority on full packets, but match surviving slots independently of distance.
         auto order = [](const auto& instances)
@@ -8051,7 +8154,9 @@ namespace
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
         shared.RasterDisabled = currentRasterOptions;
-        if (snapshot && link.sent && snapshot->includeBuildings != link.sent->includeBuildings)
+        if (snapshot && link.sent && (snapshot->includeBuildings != link.sent->includeBuildings ||
+            snapshot->enclosedInterior != link.sent->enclosedInterior ||
+            snapshot->swapRevision != link.sent->swapRevision))
         {
             shared.Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
             shared.Frame.Flags &= ~Protocol::ReflectionFlags::HistoryValid;

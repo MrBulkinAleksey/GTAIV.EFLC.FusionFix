@@ -707,7 +707,9 @@ bool HybridMatte(HitInfo h)
 float CameraAmbientWeight()
 {
     if (parity == 22u) return 0.0;
-    return (hybridInfo.x & 4u) ? 0.35 : 0.65;
+    // The host hemisphere carries baked room light. Use the same split
+    // for primary shading, continuation throughput and cache reconstruction.
+    return (hybridInfo.x & 4u) ? lerp(0.35,0.65,saturate(interiorFactor)) : 0.65;
 }
 
 bool SurfaceSupportsHistoryReuse(HitInfo h)
@@ -1608,7 +1610,13 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     {
         // This excludes every possible writer in ShadeRasterFilm. Never
         // sample the foreground film or a surface behind a refracting pane.
-        [branch] if (!BroadDielectric(candidate) || (s.material.y & ((1u<<28u)|2048u)) ||
+        // At nearly coincident view directions a rough paint reflection
+        // can also reuse the filtered receiver. Keep metallic, wet and
+        // grazing surfaces on the full material path.
+        bool aligned = dot(towardEye,-ray.Direction) > 0.98 && dot(n,towardEye) > 0.45 &&
+            candidate.roughness >= 0.6 && candidate.specular <= 0.06 && candidate.metallic <= 0.01 &&
+            !candidate.vehicleOwner && !(candidate.family & 4096u) && (candidate.dry || wetness <= 0.05);
+        [branch] if ((!aligned && !BroadDielectric(candidate)) || (s.material.y & ((1u<<28u)|2048u)) ||
             RasterPaneDistance(s) > 0.0 || abs(asfloat(s.geometry.x)-distanceToEye) > max(0.03,distanceToEye*0.002))
             return false;
         hit = candidate;
@@ -1719,7 +1727,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
         float3 dir = delta*rsqrt(d2);
         if (l.flags & LightFlagFill)
         {
-            irradiance += l.color * VisibleFill(l,falloff,dot(n,dir),at,n,false);
+            irradiance += l.color * VisibleFill(id,l,falloff,dot(n,dir),at,n,false);
             continue;
         }
         float3 value = l.color*DirectAttenuation(l,n,dir,RangeAttenuation(l,falloff));
@@ -3402,7 +3410,7 @@ float3 SheetDirectLight(float3 pos, float3 n, float travel)
         float3 side = dot(n,dir) >= 0.0 ? n : -n;
         if (lamp.flags & LightFlagFill)
         {
-            irradiance += lamp.color*VisibleFill(lamp,range,dot(side,dir),pos,side,false);
+            irradiance += lamp.color*VisibleFill(id,lamp,range,dot(side,dir),pos,side,false);
             continue;
         }
         float power = DirectAttenuation(lamp,side,dir,RangeAttenuation(lamp,range));
