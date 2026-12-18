@@ -1,0 +1,394 @@
+// Local movement can invalidate a diffuse endpoint without throwing
+// away all the lighting in a 24 m cell. Keep a distinct cache domain.
+uint DiffuseSlot(float3 at, uint material)
+{
+    if (!(hybridInfo.x & HybridGI)) return ScreenSlot(at,material);
+    int2 xy = int2(floor((at.xy-gridOrigin.xy)/6.0));
+    if (any(xy < 0) || any(xy >= 64)) return ScreenSlot(at,material);
+    uint index = uint(xy.y*64+xy.x);
+    return material ^ cacheEpoch ^ irradianceCells[index>>2u][index&3u] ^ 0xf81e2d03u;
+}
+
+// Full lighting key plus a secondary tag for position and normal collisions.
+uint CellTag(int3 cell, uint normalTag)
+{
+    return normalTag | (uint(cell.x & 127) << 9u) | (uint(cell.y & 127) << 16u) |
+        (uint(cell.z & 127) << 23u) | 0x80000000u;
+}
+
+bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
+{
+    uint4 old = worldBounce[((frame^1u)&1u)*WorldSlots + (key & (WorldSlots-1u))];
+    value = float3(UnpackHalf2(old.y),f16tof32(old.z & 65535u));
+    // The write stamp arbitrates concurrent writers. Keep the actual age
+    // of the lighting sample separately across buffer promotions.
+    uint elapsed = frame-old.w;
+    age = elapsed + (old.z>>29u);
+    bool matchTag = ((old.z ^ Hash(tag)) & 0x1fff0000u) == 0u;
+    bool recent = elapsed > 0u && elapsed <= 7u && age <= 7u;
+    bool finiteValue = all(isfinite(value));
+    if (hybridInfo.x & HybridCensus)
+    {
+        FrameEvent(80u);
+        if (old.x != key)
+        {
+            FrameEvent(81u);
+            if (!any(old.xyz)) SamplingEvent(WorldEmpty);
+            else if (!recent) SamplingEvent(WorldStale);
+            else SamplingEvent(WorldOtherKey);
+        }
+        else if (!matchTag) FrameEvent(82u);
+        else if (!recent) FrameEvent(83u);
+        else if (!finiteValue) FrameEvent(84u);
+    }
+    return recent && old.x == key && matchTag && finiteValue;
+}
+
+// Bridge an empty cell only between two recent samples on the same
+// nearly planar receiver. Never promote the interpolated result, so a
+// missed cell cannot propagate stale light beyond its two neighbours.
+bool BracketIrradiance(int3 cell, uint lightingKey, uint normalTag, float3 n, bool front,
+    float3 delta, out float3 value)
+{
+    value = 0.0;
+    float3 slope = abs(n);
+    uint axis = slope.x < slope.y ? 0u : 1u;
+    if (slope.z < slope[axis]) axis = 2u;
+    if (slope[axis] > 0.1) return false;
+    int3 stepCell = 0;
+    stepCell[axis] = 1;
+    int3 a = cell-stepCell, b = cell+stepCell;
+    float3 lo, hi;
+    uint ageA, ageB;
+    [branch] if (!LoadIrradiance(RadianceKey(a,lightingKey,n,front),CellTag(a,normalTag),lo,ageA) || ageA > 2u)
+        return false;
+    if (!LoadIrradiance(RadianceKey(b,lightingKey,n,front),CellTag(b,normalTag),hi,ageB) || ageB > 2u)
+        return false;
+    if (any(abs(lo-hi) > 0.025+0.2*min(lo,hi))) return false;
+    value = lerp(lo,hi,0.5+0.5*delta[axis]);
+    return true;
+}
+
+// Bits 4..7 carry eighths of the Hybrid diffuse budget pressure.
+float DiffusePressure()
+{
+    return float((hybridInfo.x >> HybridPressureShift) & HybridPressureMask) * 0.125;
+}
+
+// Trace one weighted local shadow for a matte endpoint. A bright occluded
+// light must not make all other sources implicitly visible.
+float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool directOnly, bool sampleGuide)
+{
+    float3 n = h.worldNormal;
+    float bias = OriginBias(at,h.t);
+    float3 lift = RayFace(h)*bias;
+    float3 origin = at+lift;
+    float3 ambient = ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*n.z));
+    float3 irradiance = directOnly ? 0.0 : ambient;
+    float nl = saturate(dot(n,sunDirection));
+    float3 selected = 0.0, source = 0.0;
+    uint selectedId = lightCount;
+    float totalPower = 0.0;
+    float fillSum = 0.0;
+    uint fillId = lightCount;
+    uint rng = Hash(frame ^ asuint(at.x) ^ Hash(asuint(at.y) ^ asuint(at.z)));
+    LightIterator it = BeginSurfaceLights(at);
+    bool sampled = (hybridInfo.x & SampleSecondary) != 0u;
+    if (sampled) SamplingEvent(1u);
+    LightDraws draws = BeginDraws(it,n,sampled,false,rng);
+    uint id;
+    float correction;
+    [loop] while (NextDraw(it,draws,id,correction))
+    {
+        ProfileEvent(45u);
+        LightSample(id,1u);
+        LocalLight l = lights[id];
+        float3 delta = l.position-at;
+        float d2 = dot(delta,delta);
+        float falloff = 1.0-d2*l.inverseRadius*l.inverseRadius;
+        if (d2 <= 0.04 || falloff <= 0.0) continue;
+        LightSample(id,2u);
+        float3 dir = delta*rsqrt(d2);
+        bool sharedFill = sampled && (l.flags & LightFlagFill) && (l.flags & LightFlagOccludeFill);
+        if (!sharedFill && (l.flags & LightFlagFill))
+        {
+            // Only a diffuse Hybrid endpoint can use this estimator.
+            // Keep the primary surface, explicit emitters, moving and
+            // mapped lights exact. Sample one remaining shadow by power.
+            if ((hybridInfo.x & HybridGI) && (l.flags & LightFlagOccludeFill) &&
+                !(l.flags & (LightFlagVehicle | LightFlagEmergency | LightFlagWindow | LightFlagFixedSource)) &&
+                !LampBinding(id))
+            {
+                float power = RadiancePeak(l.color)*FillPower(l,falloff,dot(n,dir));
+                if (power > 0.0)
+                {
+                    LightSample(id,3u);
+                    ProfileEvent(48u);
+                    fillSum += power;
+                    const float draw = Random(rng)*fillSum;
+                    if (fillId == lightCount || draw < power) fillId = id;
+                }
+            }
+            else irradiance += l.color * VisibleFill(id,l,falloff,dot(n,dir),at,n,false);
+            continue;
+        }
+        float3 value = l.color*(sharedFill ? FillPower(l,falloff,dot(n,dir)) :
+            DirectAttenuation(l,n,dir,RangeAttenuation(l,falloff)));
+        float power = RadiancePeak(value);
+        if (power <= 0.0) continue;
+        LightSample(id,3u);
+        totalPower += power*correction;
+        if (Random(rng)*totalPower < power*correction)
+        {
+            selected = value/power;
+            source = delta;
+            selectedId = id;
+        }
+    }
+    if (sampled && selectedId < lightCount)
+    {
+        LocalLight l = lights[selectedId];
+        if (l.flags & LightFlagFill)
+        {
+            float d2 = dot(source,source);
+            float lit = VisibleFill(selectedId,l,1.0-d2*l.inverseRadius*l.inverseRadius,
+                dot(n,source*rsqrt(d2)),at,n,false);
+            float estimate = FillPower(l,1.0-d2*l.inverseRadius*l.inverseRadius,dot(n,source*rsqrt(d2)));
+            if (estimate > 0.0) irradiance += selected*(totalPower*lit/estimate);
+            totalPower = 0.0;
+        }
+    }
+    if (fillId < lightCount)
+    {
+        ProfileEvent(49u);
+        LocalLight fillLight = lights[fillId];
+        if (!OccludedFill(fillLight,at,n,false,fillId))
+        {
+            LightSample(fillId,7u);
+            irradiance += fillLight.color*(fillSum/max(1e-8,RadiancePeak(fillLight.color)));
+        }
+        else LightSample(fillId,6u);
+    }
+    // Share the visibility and pane traversal code for both light types.
+    [loop] for (uint kind=0u; kind<2u; ++kind)
+    {
+        if (kind ? totalPower <= 0.0 : nl*sunIntensity <= 0.0) continue;
+        float3 delta = source-lift;
+        float reach = length(delta);
+        float3 dir = kind ? delta/max(reach,1e-5) : sunDirection;
+        float limit = kind ? ShadowReach(reach,0.35) : min(maxRayDistance,120.0);
+        float visibility;
+        if (kind) visibility = HybridLamp(selectedId,origin,RayFace(h));
+        else visibility = HybridSun(origin,RayFace(h),limit);
+        if (visibility < 0.0)
+        {
+            if (SecondaryShadow(origin,dir,limit,kind,false,bias*0.5,kind ? selectedId : 256u,kind ? 98u : 96u))
+            {
+                if (kind) LightSample(selectedId,6u);
+                continue;
+            }
+            visibility = 1.0;
+        }
+        else if (kind) LightSample(selectedId,4u);
+        if (visibility <= 0.0) { if (kind) LightSample(selectedId,6u); continue; }
+        float3 incoming = visibility*(kind ? selected*totalPower : sunColor*sunIntensity*nl*CloudShadowAt(at));
+        if (kind || !(qualityFlags & 2u))
+            incoming *= LightTransmission(origin,dir,bias*0.5,kind ? limit : min(8.0,limit));
+        if (kind && any(incoming>0.0)) LightSample(selectedId,7u);
+        irradiance += incoming*TerminatorWeight(h,dir);
+    }
+    if (!directOnly && probeHistory && !(qualityFlags & 1u) && h.t < 36.0)
+    {
+        float3 bounce = CachedBounce(at,n);
+        // Replace some of the uniform terminal ambient with local irradiance.
+        // A missing or occluded probe leaves the analytic estimate intact.
+        if ((hybridInfo.x & HybridGI) && RadiancePeak(bounce) > 0.0)
+        {
+            irradiance += 0.5*(min(bounce,2.0*ambient)-ambient);
+        }
+        irradiance += ProbeBounceWeight*(1.0-h.metallic)*bounce;
+    }
+    float3 result = weight*irradiance+sky;
+    // A guide in the same grid cell need not illuminate this receiver.
+    // Preserve the actual textured emitter and pane visibility without
+    // running the glossy material and primary light ranking a second time.
+    [branch] if (sampleGuide)
+    {
+        float unused, scale;
+        float4 guide;
+        result += h.albedo * SampleEmitter(origin,n,0.0,rng,unused,false,0.0,scale,guide,16.0);
+    }
+    return result;
+}
+
+float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
+    float coneWidth, uint segment, bool allowTermination, out bool terminated)
+{
+    terminated = false;
+    float3 light;
+    if (ShadeTicker(h,at,view,light)) return light;
+    float3 f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
+    float3 weight = h.albedo*(1.0-f0)*(1.0-h.metallic);
+    // A diffuse ray arriving on ordinary dry concrete or plaster does
+    // not need a glossy evaluation. Leave primary and glossy hits intact.
+    bool ordinary = !more && !glossy && OrdinaryDiffuseReceiver(h);
+    bool eligible = (giMode & RasterWorldCache) && !(hybridInfo.x & SkipDiffuseCache) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
+        !h.vehicleOwner && !h.coatCode && !h.flakes && !h.customPbr && !(h.family & (1u|2048u|16384u)) &&
+        dot(h.worldNormal,view) >= 0.25 && all(weight >= (ordinary ? 0.016 : 0.04));
+    // Anchor each resolution in world space. A short ray crossing a
+    // corner must not inherit illumination from the opposite wall.
+    uint level = coneWidth < 0.25 ? 0u : (coneWidth < 0.5 ? 1u : (coneWidth < 1.0 ? 2u : 3u));
+    float size = float(1u << level)*0.125;
+    // Broad diffuse continuations need only direct illumination. Their
+    // next segment supplies the environment and indirect contribution.
+    bool distantMatte = more && coneWidth >= 0.5 && h.t >= 12.0 && !h.vehicleOwner &&
+        !h.coatCode && !h.flakes && h.roughness >= 0.6 && !h.metallic;
+    bool matte = fastDiffuse && (!more || distantMatte) && !glossy && (ordinary || SurfaceIsStaticMatte(h)) &&
+        !(h.family & (2048u|1u|512u)) && !h.customPbr && !areaCount;
+    // Broaden the matte path for dry diffuse receivers. A continuation
+    // supplies indirect light. Terminal hits retain guided emission.
+    bool broad = fastDiffuse && !glossy && BroadDielectric(h) && !areaCount &&
+        h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
+        dot(h.worldNormal,view)>0.4 && coneWidth>=0.25;
+    if (broad && segment == 1u && parity == 22u && (giMode & RasterIndependent)) matte = true;
+    // A view-dependent full BRDF cannot be promoted as irradiance.
+    // Keep the terminal lookup for early termination of a continuation.
+    bool canTerminate = more && allowTermination && (giMode & RasterHistoryValid) && coneWidth >= size;
+    eligible = eligible && (matte || canTerminate);
+    bool footprintOk = coneWidth >= size*0.5 && h.t > size*1.733;
+    if (!glossy && (giMode & RasterWorldCache))
+    {
+        if (!eligible) ProfileEvent(20u);
+        else if (!footprintOk) ProfileEvent(21u);
+        else ProfileEvent(22u);
+    }
+    eligible = eligible && footprintOk;
+    // Cache misses and uncached hits share one copy of both lighting paths.
+    // Keep the lookup and all writes restricted to eligible receivers.
+    int3 cell = 0;
+    uint age = 0u;
+    uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
+    float3 sky = 0.0, irr = 0.0;
+    if (!more && (eligible || matte)) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
+    bool valid = false;
+    // Only stable diffuse receivers may retain illumination up to three frames
+    // longer. Geometry, light and caster changes still invalidate the key.
+    bool relaxed = ordinary && DiffusePressure() >= 0.5;
+    bool stable = relaxed && (hybridInfo.x & HybridDiffuseRate) && h.roughness >= 0.65 && coneWidth >= 0.5;
+    uint ageLimit = stable ? 7u : (relaxed ? 6u : 4u);
+    bool refresh = true;
+    [branch] if (eligible)
+    {
+        cell = int3(floor(at/size));
+        uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*15.0));
+        normalTag = oct.x | (oct.y<<4u) | (h.frontFace ? 256u : 0u);
+        tag = CellTag(cell,normalTag);
+        // Continuations have direct illumination only. Feeding a terminal
+        // estimate into one would count the indirect contribution twice.
+        uint material = Hash(h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family ^ (level*0xc2b2ae35u) ^ Hash(h.meshKey));
+        lightingKey = DiffuseSlot(at,material);
+        // Only a recent full endpoint can replace a continuation. Keep
+        // the scheduled refresh on the traced path and the two caches disjoint.
+        if (canTerminate)
+        {
+            uint fullKey = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
+            if (((fullKey+frame)&3u) != 0u && LoadIrradiance(fullKey,tag,irr,age) && age <= 2u)
+            {
+                terminated = true;
+                ProfileEvent(23u);
+                FrameEvent(0u);
+                return irr*weight + SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
+            }
+        }
+        eligible = matte;
+    }
+    [branch] if (eligible)
+    {
+        if (more) lightingKey ^= 0x9e3779b9u;
+        key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
+        if (giMode & RasterHistoryValid) valid = LoadIrradiance(key,tag,irr,age);
+        else ProfileEvent(24u);
+        [branch] if (!valid && !(hybridInfo.x & SkipWorldInterpolation) && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
+        {
+            float3 interpolated;
+            if (BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,frac(at/size)-0.5,interpolated))
+            {
+                FrameEvent(0u);
+                ProfileEvent(25u);
+                return interpolated*weight+sky;
+            }
+        }
+        refresh = age >= ageLimit || (key+frame)%ageLimit == 0u;
+        if (valid)
+        {
+            FrameEvent(0u);
+            if (refresh)
+            {
+                ProfileEvent(26u);
+                if (age >= ageLimit) ProfileEvent(86u);
+                else ProfileEvent(85u);
+            }
+            else ProfileEvent(27u);
+        }
+        else if (giMode & RasterHistoryValid) ProfileEvent(28u);
+    }
+    // The rotating refresh prevents promotion from freezing the EMA.
+    [branch] if (!valid || refresh)
+    {
+        bool sampleGuide = matte && !more && HasEmitterGuide(at+RayFace(h)*OriginBias(at,h.t));
+        if (sampleGuide && !(ordinary || HybridMatte(h)))
+        {
+            ProfileEvent(29u);
+            matte = false;
+        }
+#ifdef DXR_SPLIT_SECOND
+        if (matte) SamplingEvent(24u);
+#endif
+        if (matte) ProfileEvent(30u);
+        else ProfileEvent(31u);
+        [branch] if (matte) light = MatteEndpoint(h,at,weight,sky,more,sampleGuide);
+        else
+        {
+            LightEvalOptions bounce = SurfaceLightOptions(glossy);
+            bounce.directOnly = more;
+            bounce.diffuseBounce = fastDiffuse;
+            bounce.emitterWeight = more ? 0.0 : 1.0;
+            light = RebuiltLight(h,at,view,bounce);
+        }
+        if (!eligible || !matte) return light;
+        if (!all(isfinite(light))) return 0.0;
+        float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
+        irr = valid ? lerp(irr,fresh,age >= ageLimit ? 0.5 : 0.25) : fresh;
+        age = 0u;
+        if ((giMode & RasterHistoryValid) && !(hybridInfo.x & SkipWorldInterpolation))
+        {
+            float3 delta = frac(at/size)-0.5;
+            float3 acc = irr;
+            float total = 1.0;
+            [unroll] for (uint axis=0;axis<3;++axis)
+            {
+                if (abs(h.worldNormal[axis]) > 0.25) continue;
+                int3 other = cell;
+                other[axis] += delta[axis] < 0.0 ? -1 : 1;
+                float3 adjacent;
+                uint adjacentAge;
+                if (LoadIrradiance(RadianceKey(other,lightingKey,h.worldNormal,h.frontFace),
+                    CellTag(other,normalTag),adjacent,adjacentAge))
+                {
+                    float w = abs(delta[axis])*(0.5-0.0625*float(adjacentAge));
+                    acc += w*clamp(adjacent,irr*0.5,irr*1.5+0.02);
+                    total += w;
+                }
+            }
+            irr = acc/total;
+        }
+    }
+    uint current = (frame&1u)*WorldSlots + (key & (WorldSlots-1u));
+    uint prior;
+    InterlockedExchange(worldBounce[current].w,frame,prior);
+    if (prior == frame) ProfileEvent(57u);
+    else ProfileEvent(87u);
+    if (prior != frame)
+        worldBounce[current].xyz = uint3(key,RasterHalf(irr.rg),(age<<29u)|(Hash(tag)&0x1fff0000u)|f32tof16(irr.b));
+    return irr*weight+sky;
+}

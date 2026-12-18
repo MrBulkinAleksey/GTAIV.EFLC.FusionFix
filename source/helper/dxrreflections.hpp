@@ -2169,7 +2169,7 @@ namespace DxrReflections
                             }
                             else
                             {
-                                // Match DispatchSize in dxrgbuffer.hlsli. Excess lanes
+                                // Match DispatchSize in dxrpathqueue.hlsli. Excess lanes
                                 // exit on the GPU counter without reading a job.
                                 const UINT groups = (width*height+63u)/64u;
                                 cmd->Dispatch((std::min)(groups,DispatchRow),(groups+DispatchRow-1u)/DispatchRow,1);
