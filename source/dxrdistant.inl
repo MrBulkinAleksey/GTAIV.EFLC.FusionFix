@@ -72,7 +72,7 @@ namespace DistantTraffic
         const auto model = Read<uintptr_t>(Read<uintptr_t>(lod));
         const auto geometry = Read<uintptr_t>(Read<uintptr_t>(model+4));
         MeshSource source{};
-        if (!geometry || GetMeshSource(geometry,0,source,false) != MeshStatus::Ready ||
+        if (!geometry || GetMeshSource(geometry,0,source,false,false) != MeshStatus::Ready ||
             source.vertexCount != vertices || source.indexCount != faces*3 || !source.uvType) return {};
         uint16_t indices[64*3];
         static thread_local std::vector<uint8_t> data;
