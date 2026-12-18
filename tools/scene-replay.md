@@ -1,6 +1,8 @@
 # RenderScene with GTA IV
 
-The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 7 with scene protocol 50. The bundled replay command also accepts format 7 with protocol 48 or 49, format 6 with protocol 47, format 5 with protocol 46, format 4 with protocol 44 or 45, format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+The live adapter and the offline player use the same DX12 scene builder and raster camera. Use the same build for recording and playback. New recordings use little-endian FFSC format 8 with scene protocol 51. The bundled replay command also accepts format 7 with protocol 48, 49 or 50, format 6 with protocol 47, format 5 with protocol 46, format 4 with protocol 44 or 45, format 3 with protocol 43 and formats 1 and 2 with protocol 42. Format 1 lacks billboard and horizon data. Formats 1 and 2 lack water grids. Treat archives and material lists as trusted local debugging data. Recordings contain game meshes, textures, scene IDs and camera positions. Keep them local.
+
+Format 8 saves the independent camera sampling mask on each frame. Older archives load with all five switches off. Use the final sampling argument to compare the same archived lights and poses across settings.
 
 ## Start without game assets
 
@@ -64,6 +66,14 @@ Import-Csv direct.csv,grouped.csv | Where-Object stat -eq p50 | Format-Table sou
 ```
 
 The optional view defaults to 21 and also accepts 22. The frame defaults to the last record. After restoring the archive the player holds geometry, lights, camera and jitter fixed. It advances the frame index and temporal history, discards the initial draw and 12 warmup frames, then collects 60 completed frames. Each CSV contains samples, mean, median and nearest-rank p95 for total time and 19 direct queue intervals in milliseconds. Each percentile is computed independently. Disabled stages can still show timestamp overhead. A unified first bounce appears in `diffuse_or_unified_ms`. Missing or stale timestamps fail the run.
+
+An optional final sampling mask (0 through 31) overrides the recorded setting for independent cameras. Specify the preceding arguments as well. Compare the same mode, frame and disable mask, first without the new paths, then with all five enabled. Use a separate census run to see how often each path ran.
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene base.csv 22 180 0 0 1 0" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene sampled.csv 22 180 0 0 1 31" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene counts.csv 22 180 0 1 1 31" -Wait
+```
 
 For controlled A/B/A runs append a decimal raster disable mask, a census switch and a resubmission switch after the frame number. The mask replaces user bits while preserving the recorded camera and experiment bits. Supplying the mask defaults the census switch to 0 for normal sampling. Set it to 1 for full diagnostics. Resubmission 1 advances the packet serial with unchanged placements and resident poses, exercising detail selection and static reuse without replaying resource uploads. The benchmark still measures camera passes alone. Offline playback cannot reproduce GTA light admission, camera movement, bridge copies or presentation.
 
@@ -189,6 +199,20 @@ texture 67aabbcc00112233 256 256 paint.rgba
 ```
 
 Use a filename without spaces for pixel data. Imported mask replacements should use alpha values of 0 or 255. The file must contain exactly width × height × 4 bytes in RGBA order with the original colour-space convention. The replacement preserves slot dimensions and participates in opacity-map generation. Colour and texture keys use the original bytes. Slots can be reused during streaming. A mesh override applies to all its non-emissive instances. Each scalar is in [0,1]. An override replaces any previous procedural material profile. The original archive is never modified.
+
+## Frozen PT reference
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-reference street.ffscene reference.bmp 128 180" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene original.bmp 22 180 8 - - 0" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene sampled.bmp 22 180 8 - - 31" -Wait
+```
+
+The two replay commands use eight preceding frames, default materials and settings, and sampling masks 0 and 31. They require a recorded independent camera.
+
+The optional reference sample count defaults to 64 and accepts 1 through 600. Frame 0 or an omitted frame selects the last record. Choose a new output file. The helper restores preceding uploads, freezes the selected placements and camera jitter, and advances the path seed per sample. It averages linear HDR values in double precision before applying exposure, tone mapping and gamma once.
+
+This comparison uses the independent mode 22 camera, up to three continuation segments, full local lamp visibility checks, no Russian roulette, no NRD and no reuse of prior camera samples. Each sample needs a GPU readback. The reference keeps the renderer's material approximations, submitted light list, radiance limits and atmosphere. Use it to inspect light leakage, missing shadows and changes in average brightness. Motion artifacts still need a live sequence.
 
 ## Adapter boundary
 

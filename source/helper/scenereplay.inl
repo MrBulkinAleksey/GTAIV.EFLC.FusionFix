@@ -266,7 +266,28 @@ namespace SceneReplay
         return result;
     }
 
-    void Save(Device& device, ID3D12Resource* target, const Path& output, UINT view, float exposure)
+    // Decode the positive finite half range. Invalid radiance has
+    // the same black fallback in ordinary exports and reference averages.
+    float LinearHalf(uint16_t bits)
+    {
+        if (bits>=0x7c00u) return 0.f;
+        int e = int(bits>>10);
+        return std::ldexp(float((bits&1023u)+(e ? 1024u : 0u)),e ? e-25 : -24);
+    }
+
+    struct ReferenceImage
+    {
+        std::vector<double> rgb;
+        uint32_t count = 0;
+        std::array<float,65536> linear{};
+        ReferenceImage()
+        {
+            for (unsigned i=0;i<0x7c00u;++i) linear[i]=LinearHalf(uint16_t(i));
+        }
+    };
+
+    void Save(Device& device, ID3D12Resource* target, const Path& output, UINT view, float exposure,
+        ReferenceImage* average = nullptr, uint32_t samples = 1)
     {
         const auto d = target->GetDesc();
         UINT64 bytes = 0;
@@ -312,28 +333,56 @@ namespace SceneReplay
         info.biBitCount = 32;
         info.biCompression = BI_RGB;
         const float gain = std::exp2(exposure);
-        std::vector<uint8_t> lut(65536);
-        for (UINT i=0; i<0x7c00u; ++i)
-        {
-            int e = int(i>>10);
-            float v = std::ldexp(float((i&1023u)+(e ? 1024u : 0u)),e ? e-25 : -24);
+        auto encode = [&](float v) {
             if (view==15 || view>=21) v = gain*v/(1.f+gain*v);
-            lut[i] = uint8_t(std::lround(255.f*std::pow((std::min)(1.f,v),1.f/2.2f)));
+            return uint8_t(std::lround(255.f*std::pow((std::min)(1.f,v),1.f/2.2f)));
+        };
+        std::vector<uint8_t> lut;
+        if (!average)
+        {
+            lut.resize(65536);
+            for (unsigned i=0;i<0x7c00u;++i) lut[i]=encode(LinearHalf(uint16_t(i)));
         }
+        else average->rgb.resize(size_t(width)*d.Height*3);
         std::vector<uint32_t> row(width);
-        auto file = Open(output,L"wbx");
         void* mapped = nullptr;
         Require(SUCCEEDED(buffer->Map(0,nullptr,&mapped)),"scene readback map failed");
+        auto pixels = [&](UINT y) {
+            return reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped)+layout.Offset+size_t(y)*layout.Footprint.RowPitch);
+        };
+        const D3D12_RANGE none{};
+        if (average)
+        {
+            for (UINT y=0;y<d.Height;++y)
+            {
+                auto p = pixels(y);
+                auto sum = average->rgb.data()+size_t(y)*width*3;
+                for (UINT x=0;x<width;++x,p+=4,sum+=3)
+                    for (unsigned k=0;k<3;++k) sum[k]+=average->linear[p[k]];
+            }
+            buffer->Unmap(0,&none);
+            if (++average->count < samples) return;
+        }
+        auto file = Open(output,L"wbx");
         bool ok = std::fwrite(&header,sizeof(header),1,file.get())==1 && std::fwrite(&info,sizeof(info),1,file.get())==1;
         for (UINT y=0; ok && y<d.Height; ++y)
         {
-            auto* p = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped)+layout.Offset+size_t(y)*layout.Footprint.RowPitch);
-            for (UINT x=0; x<width; ++x,p+=4)
-                row[x] = 0xff000000u | (uint32_t(lut[p[0]])<<16) | (uint32_t(lut[p[1]])<<8) | lut[p[2]];
+            if (average)
+            {
+                auto sum = average->rgb.data()+size_t(y)*width*3;
+                for (UINT x=0;x<width;++x,sum+=3)
+                    row[x] = 0xff000000u | (uint32_t(encode(float(sum[0]/samples)))<<16) |
+                        (uint32_t(encode(float(sum[1]/samples)))<<8) | encode(float(sum[2]/samples));
+            }
+            else
+            {
+                auto p = pixels(y);
+                for (UINT x=0; x<width; ++x,p+=4)
+                    row[x] = 0xff000000u | (uint32_t(lut[p[0]])<<16) | (uint32_t(lut[p[1]])<<8) | lut[p[2]];
+            }
             ok = std::fwrite(row.data(),4,width,file.get())==width;
         }
-        const D3D12_RANGE none{};
-        buffer->Unmap(0,&none);
+        if (!average) buffer->Unmap(0,&none);
         Require(ok && std::fflush(file.get())==0,"scene image write failed");
     }
 
@@ -504,14 +553,15 @@ namespace SceneReplay
 
         auto file = Open(output,L"wbx");
         auto* csv = file.get();
-        std::fprintf(csv,"stat,source,mode,width,height,disable,perf,gi_mode,frame,total_ms");
+        std::fprintf(csv,"stat,source,mode,width,height,disable,perf,gi_mode,sampling,frame,total_ms");
         for (auto name : Timing::Names) std::fprintf(csv,",%s_ms",name);
         std::fprintf(csv,",census");
         for (auto name : Timing::EventNames) std::fprintf(csv,",%s",name);
+        for (auto name : Timing::SamplingNames) std::fprintf(csv,",%s",name);
         std::fputc('\n',csv);
         std::array<std::array<double,Samples>,1+Timing::Count> columns{};
         auto prefix = [&](const char* stat, const Timing& t) {
-            std::fprintf(csv,"%s,%u,%u,%u,%u,%u,%u,%u,",stat,source,mode,record.width,record.height,t.options,t.perf,t.giMode);
+            std::fprintf(csv,"%s,%u,%u,%u,%u,%u,%u,%u,%u,",stat,source,mode,record.width,record.height,t.options,t.perf,t.giMode,frame.Sampling);
         };
         for (unsigned i=0; i<Samples; ++i)
         {
@@ -530,13 +580,18 @@ namespace SceneReplay
                 std::fputc(',',csv);
                 if (t.census || (t.independent && j<4)) std::fprintf(csv,"%u",t.events[j]);
             }
+            for (auto value : t.samplingEvents)
+            {
+                std::fputc(',',csv);
+                if (t.census) std::fprintf(csv,"%u",value);
+            }
             std::fputc('\n',csv);
         }
         for (auto& values : columns) std::sort(values.begin(),values.end());
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
-            for (size_t j=0;j<=Timing::EventCount;++j) std::fputc(',',csv);
+            for (size_t j=0;j<=Timing::EventCount+Timing::SamplingCount;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {
@@ -551,7 +606,10 @@ namespace SceneReplay
 
     int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade, uint32_t legacyDisplay)
     {
-        Require(argc>=4 && argc<=9,"expected input, output, optional mode, frame, history, overrides, settings");
+        const bool replay = argc>=2 && std::wstring_view(argv[1])==L"--scene-replay";
+        const bool benchmark = argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark";
+        const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
+        Require(argc>=4 && argc<=((benchmark || replay) ? 10 : reference ? 6 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
         if (std::wstring_view(argv[1])==L"--scene-demo")
         {
@@ -593,13 +651,17 @@ namespace SceneReplay
             Inspect(reader,*packet,output);
             return 0;
         }
-        const uint32_t mode = argc>4 ? Number(argv[4]) : 21u;
+        const uint32_t samples = reference && argc>4 ? Number(argv[4]) : 64u;
+        Require(samples>0,"reference needs at least one sample");
+        const uint32_t mode = reference ? 22u : argc>4 ? Number(argv[4]) : 21u;
         Require(RS::CameraView(mode),"choose view 15 or 17 through 22");
         uint32_t last = argc>5 ? Number(argv[5]) : 0;
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
-        const bool benchmark = std::wstring_view(argv[1])==L"--scene-benchmark";
-        Require(!benchmark || (argc<=9 && (mode==21u || mode==22u)),"benchmark expects input, CSV, optional mode 21 or 22, frame, disable mask, census and resubmit");
+        Require(!benchmark || mode==21u || mode==22u,"benchmark requires mode 21 or 22");
+        const bool overrideSampling = (benchmark || replay) && argc>9;
+        const uint32_t sampling = overrideSampling ? Number(argv[9]) : 0u;
+        Require(!(sampling & ~RS::CameraSampling::Interactive),"invalid camera sampling mask");
         const uint32_t history = !benchmark && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;
@@ -616,7 +678,8 @@ namespace SceneReplay
         const bool preview = std::wstring_view(argv[1])==L"--scene-preview";
         Require(!preview || (!history && argc==9),"preview requires a settings path and zero history");
         auto materials = !benchmark && argc>7 && std::wstring_view(argv[7])!=L"-" ? LoadOverrides(argv[7]) : RS::MaterialLibrary{};
-        const auto settings = !benchmark && argc>8 ? LoadSettings(argv[8]) : Settings{};
+        const auto settings = !benchmark && argc>8 && std::wstring_view(argv[8])!=L"-" ?
+            LoadSettings(argv[8]) : Settings{};
         RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
@@ -633,7 +696,12 @@ namespace SceneReplay
             if (f.Tickers.Count && !(f.Tickers.LensReplayMask & 128u))
                 f.Tickers.LensReplayMask |= legacyDisplay;
             if (preview && i+1==last) *preceding = f;
-            if (benchmark && i==last) selected = r;
+            if ((benchmark || reference) && i==last) selected = r;
+            if (overrideSampling)
+            {
+                Require(RS::IndependentCamera(mode,packet->RasterDisabled),"sampling needs an independent camera");
+                f.Sampling = sampling;
+            }
             if (overrideMask)
             {
                 packet->RasterDisabled=(packet->RasterDisabled & ~RS::RasterDisable::UserMask) | mask;
@@ -658,6 +726,16 @@ namespace SceneReplay
             }
             Require(RS::SelectCamera(f,mode,drawn && (f.Flags & RS::ReflectionFlags::HistoryValid)),
                 "unsupported offline camera");
+            if (reference)
+            {
+                packet->RasterDisabled = RS::RasterDisable::ScreenInputs | RS::RasterDisable::Spatial |
+                    RS::RasterDisable::Adaptive | RS::RasterDisable::StaticHistory | RS::RasterDisable::BounceCache |
+                    RS::RasterDisable::Reservoirs | RS::RasterDisable::BounceQueue | RS::RasterExperiment::NoNrd |
+                    (packet->RasterDisabled & RS::RasterExperiment::NoClouds);
+                f.Sampling = RS::CameraSampling::Reference;
+                f.Flags &= ~(RS::ReflectionFlags::HistoryValid | RS::ReflectionFlags::Adaptive | RS::ReflectionFlags::Reservoirs);
+                f.TargetMs = 0.f;
+            }
             Require(player->camera.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log),
                 "failed to restore scene");
             // Always consume preceding uploads, even for single-frame exports.
@@ -667,6 +745,26 @@ namespace SceneReplay
         if (benchmark)
         {
             Benchmark(*player,*packet,selected,settings,mode,last,output,resubmit!=0);
+            return 0;
+        }
+        if (reference)
+        {
+            auto sum = std::make_unique<ReferenceImage>();
+            auto& f = packet->Frame;
+            for (uint32_t i=0;i<samples;++i)
+            {
+                if (i)
+                {
+                    ++f.FrameIndex;
+                    ++packet->FrameSerial;
+                    f.Flags &= ~(RS::ReflectionFlags::ResetCache | RS::ReflectionFlags::HistoryValid);
+                    Require(player->camera.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log),
+                        "reference scene update failed");
+                    Require(player->Draw(selected,settings,true),"reference draw failed");
+                }
+                Save(player->device,player->OutputTarget(),output,mode,settings.exposure,sum.get(),samples);
+            }
+            Log("Scene reference complete: frame %u, %u samples",last,samples);
             return 0;
         }
         if (!preview)
