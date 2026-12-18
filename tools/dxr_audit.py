@@ -175,6 +175,7 @@ def cache_report(rows):
                        "lamp_hint_test", "lamp_hint_hit", "lamp_hint_store", "lamp_hint_expired",
                        "lamp_pair", "lamp_retry", "lamp_discount",
                        "di_taps", "di_accepted", "di_reduced", "di_remapped",
+                       "rate_full", "rate_half", "rate_quarter", "rate_deferred",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)

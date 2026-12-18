@@ -761,6 +761,36 @@ TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
     CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
 }
 
+TEST(scene_variable_gi_update_period_bounds_rotating_deferrals)
+{
+    using namespace DxrReflections;
+    unsigned history=GiVariation(0,20);
+    CHECK(GiUpdatePeriod(history,8,true)==1u);
+    history=GiVariation(history,20);
+    CHECK(GiUpdatePeriod(history,8,true)==2u);
+    history=GiVariation(GiVariation(history,20),20);
+    CHECK(GiUpdatePeriod(history,5,true)==4u);
+    CHECK(GiUpdatePeriod(history,8,false)==4u);
+    CHECK(GiUpdatePeriod(history,6,true)==8u);
+    CHECK(GiUpdatePeriod(GiVariation(history,25),8,true)==1u);
+    CHECK(GiUpdatePeriod(2048,8,true)==1u);
+    // Every rolling eight-frame window visits all available corners
+    // even on the last row or column of an odd-sized image.
+    for (unsigned edge=0;edge<4;++edge)
+        for (unsigned first=0;first<8;++first)
+            for (unsigned salt=0;salt<2;++salt)
+            {
+                unsigned due=0, available=0;
+                for (unsigned f=first;f<first+8;++f)
+                {
+                    const unsigned bit=1u<<CameraPhase(f,(edge&1u)!=0,(edge&2u)!=0);
+                    available |= bit;
+                    if (!DeferGiOwner(f,salt)) due |= bit;
+                }
+                CHECK(due==available);
+            }
+}
+
 TEST(scene_direct_reservoir_confidence_needs_matching_power_and_live_history)
 {
     using namespace DxrReflections;
@@ -1011,7 +1041,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"67108864",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"134217728",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

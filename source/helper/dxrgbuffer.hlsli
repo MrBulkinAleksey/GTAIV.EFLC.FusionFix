@@ -2594,8 +2594,37 @@ groupshared uint bounceCounts;
 groupshared uint bouncePixels[128];
 #endif
 
-uint PrepareBounce(uint2 p, out HitInfo hit)
+bool QuarterReceiver(HitInfo h);
+
+// Limit the experiment to receivers already eligible for compact quarter
+// sampling. A stationary camera still rotates and jitters the guide pixel.
+uint DiffusePeriod(uint2 p, RasterSurface s, HitInfo h, bool samePixel)
 {
+    if (!CameraExperiment(VariableGiRate) || CameraLoad()<4u ||
+        !(giMode & RasterNrd) || !(giMode & RasterAdaptive) ||
+        !(giMode & RasterDirectHistory) || !(hybridInfo.y & MovingShadows) ||
+        (giMode & RasterGiMask) != RasterGiReuse || !QuarterReceiver(h) ||
+        !h.staticBuilding || !BroadDielectric(h)) return 0u;
+    if (s.panes.x != 0x3fffffffu || RasterPaneDistance(s)>0.0) return 1u;
+    float expected = f16tof32(s.material.w & 65535u);
+    if (!(expected>0.0)) return 1u;
+    // Without a stationary, measured guide retain the normal compact
+    // schedule. A missing endpoint is common for sky and cache hits.
+    // Keep its owner due even after a deferred Hybrid observation.
+    if (!samePixel) return 4u;
+    float4 guide = previousSurface[p>>1u];
+    if (!(guide.z>0.0)) return 4u;
+    if (!(abs(guide.z-expected)<max(0.025,expected*0.003) &&
+        dot(h.worldNormal,UnpackOctNormal(guide.xy))>0.985)) return 1u;
+    // Keep PT's rotating owner fresh. A Hybrid matte receiver has no
+    // glossy job and can defer one update with valid same-pixel history.
+    bool distant = parity == 21u && h.t>20.0 && h.roughness>=0.8;
+    return guide.w>0.0 ? GiUpdatePeriod(uint(guide.w),CameraLoad(),distant) : 4u;
+}
+
+uint PrepareBounce(uint2 p, out HitInfo hit, out uint period)
+{
+    period = 0u;
     hit = (HitInfo)0;
     if (any(p >= renderSize)) return 0u;
     uint index = p.y*renderSize.x+p.x;
@@ -2633,7 +2662,26 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
     // Alternate whole four-frame cycles so no pixel can starve. Hold only
     // validated, same-pixel history. Skip neither motion nor disocclusions.
     bool scalable = (hybridInfo.x & HybridDiffuseRate) && OrdinaryDiffuseReceiver(hit) && hit.roughness >= 0.72;
-    if (scheduled && samePixel && hit.staticBuilding && hit.t > (scalable ? 6.0 : 12.0) &&
+    period = DiffusePeriod(p,s,hit,samePixel);
+    if (period)
+    {
+        if (period == 1u) { scheduled = true; SamplingEvent(RateFull); }
+        else if (period == 2u)
+        {
+            scheduled = ((p.x^p.y^frame)&1u)==0u || scheduled;
+            SamplingEvent(RateHalf);
+        }
+        else
+        {
+            SamplingEvent(RateQuarter);
+            if (period == 8u && scheduled && DeferGiOwner(frame,Hash((p.x>>1u)^Hash(p.y>>1u))))
+            {
+                scheduled = false;
+                rateLimited = true;
+            }
+        }
+    }
+    else if (scheduled && samePixel && hit.staticBuilding && hit.t > (scalable ? 6.0 : 12.0) &&
         DiffusePressure() > 0.0 && HybridMatte(hit))
     {
         uint phase = Hash(index);
@@ -2652,7 +2700,11 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
         float4 old = PreviousSignal(p,s,samePixel);
         if (old.w > 0.0)
         {
-            if (rateLimited) ProfileEvent(104u);
+            if (rateLimited)
+            {
+                ProfileEvent(104u);
+                if (period == 8u) SamplingEvent(RateDeferred);
+            }
             RasterCount(14u);
             StoreSignal(p,HeldSignal(old));
             if (giMode & RasterCompact)
@@ -2725,7 +2777,7 @@ void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
         reuse = SurfaceSupportsHistoryReuse(hit) && !RefreshShadow(index) &&
             !(parity == 22u && steps == 1u && CameraLoad() > 0u);
         // Adaptive GI publishes the complete guide with its reservoir.
-        if (reuse && !CameraExperiment(AdaptiveGi))
+        if (reuse && !TrackGiVariation())
         {
             float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
             lightingSurface[p>>1u] = float4(PackOctNormal(hit.worldNormal),z,0.0);
@@ -2766,7 +2818,8 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint2 base = group.xy*uint2(16,8);
     uint2 p = base+uint2(lane&15u,lane>>4u);
     HitInfo hit;
-    uint steps = PrepareBounce(p,hit);
+    uint unusedPeriod;
+    uint steps = PrepareBounce(p,hit,unusedPeriod);
     if (!steps && all(p < renderSize) && (giMode & RasterGiMask) && RasterRepresentative(p))
         ClearBounceCell(p);
 
@@ -2873,7 +2926,8 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         if (frame&1u) momentsB[p] = 0.0;
         else momentsA[p] = 0.0;
         HitInfo h;
-        uint steps = PrepareBounce(p,h);
+        uint period;
+        uint steps = PrepareBounce(p,h,period);
         if (!steps)
         {
             if ((giMode & RasterGiMask) && RasterRepresentative(p)) ClearBounceCell(p);
@@ -2888,7 +2942,8 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
             if (quarter)
             {
                 uint2 owner = RasterSamplePixel(p);
-                [branch] if (any(p != owner)) skip = SharedDiffuseSample(p,owner,h);
+                bool due = period == 1u || (period == 2u && ((p.x^p.y^frame)&1u)==0u);
+                [branch] if (!due && any(p != owner)) skip = SharedDiffuseSample(p,owner,h);
                 if (skip) SamplingEvent(QuarterSkipped);
             }
             else

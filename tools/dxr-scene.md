@@ -39,6 +39,7 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 8388608 | Retest recent opaque blockers for sampled primary lamps. | `lamp_hint_test`, `lamp_hint_hit`, `lamp_hint_store`, `lamp_hint_expired` |
 | 16777216 | Guide light-tree and sparse primary proposals using blocker history. | `lamp_pair`, `lamp_retry`, `lamp_discount` |
 | 33554432 | Reduce spatial DI reads after repeated agreement with the fresh light tail. | `di_taps`, `di_accepted`, `di_reduced`, `di_remapped` |
+| 67108864 | Adjust diffuse updates to GI variation on matte receivers. | `rate_full`, `rate_half`, `rate_quarter`, `rate_deferred` |
 
 With 1048576 enabled the diffuse world cache tracks zero to seven levels of agreement. A fresh entry starts at one. Strong disagreement replaces the current estimate and forces another evaluation at the next visit. Only scores of two or higher can supply neighbour taps or replace a continuation. Four or higher allows one extra frame up to the seven-frame age limit. `world_trusted` counts exact matches with scores of four or higher, `world_uncertain` counts denied secondary reads and `world_changed` counts strong disagreement on refresh. Use the same camera target and profile flags for both runs.
 
@@ -51,6 +52,8 @@ With 8388608, sampled primary lighting can reuse a recent static opaque blocker 
 With 16777216, the same history guides primary sampling independently of the shadow shortcut. In a tree leaf each pair containing the previous blocked lamp uses probabilities 1/4 and 3/4 with inverse probability correction. Sparse enumeration reduces its RIS target to 1/4 and preserves actual attenuation. All selected lamps still need current visibility. Compare 95, 8388703, 16777311 and 25165919 to isolate both effects. Check `lamp_pair`, `lamp_retry`, `lamp_discount`, linear local lighting and total time.
 
 With 33554432, the ranked primary light tail can skip three spatial DI reads after three temporal estimates agree with current power within 10%. This uses direct history and blocker tracking (bit 8). One quarter of phases always read the neighbours. Inspect `di_reduced`, `di_taps`, `di_accepted` and `di_remapped`. The final selected connection still tests current visibility. Sampled primary RIS has its own blocker history and does not use this DI tail.
+
+With 67108864, compact NRD cameras use measured GI variation to schedule full, half or quarter updates on dry static matte geometry. This requires adaptive rays, direct history, moving shadow tracking and GI reservoirs. The experiment collects variation independently of 2097152. At camera load 6 or higher, Hybrid can defer one rotating owner update beyond 20 m only with stable lighting and valid same-pixel history. PT keeps that owner due. `rate_full`, `rate_half` and `rate_quarter` count schedule choices before overrides. `rate_deferred` counts actual owner holds. Compare total GPU cost as noisy areas can gain rays.
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 

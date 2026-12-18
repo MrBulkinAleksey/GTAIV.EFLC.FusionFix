@@ -261,6 +261,11 @@ bool CameraExperiment(uint bit)
 {
     return (giMode & RasterIndependent) && (hybridInfo.y & (bit | ReferenceFrame)) == bit;
 }
+
+bool TrackGiVariation()
+{
+    return CameraExperiment(AdaptiveGi) || CameraExperiment(VariableGiRate);
+}
 #endif
 static const uint WorldMask = 0x01u;
 static const uint CameraMask = 0x20u; // DxrScene::CameraMask
@@ -7872,7 +7877,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
 #ifdef DXR_RASTER
     // The path integrator already owns the remaining bounces.
     const bool extended = false;
-    bool trackVariation = CameraExperiment(AdaptiveGi);
+    bool trackVariation = TrackGiVariation();
     bool adaptiveGi = trackVariation && measuredLuma >= 0.0;
     // Compare fresh observations before reservoir selection. A repeatedly
     // selected old path must never count as a series of stable measurements.
@@ -7992,7 +7997,8 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
                 dot(n,UnpackOctNormal(guide.xy)) > 0.985)
             {
                 variation = GiVariation(uint(guide.w),luminanceBin);
-                candidates = GiSearchCount(variation,CameraLoad(),frame+Hash(cell.x^Hash(cell.y)));
+                if (CameraExperiment(AdaptiveGi))
+                    candidates = GiSearchCount(variation,CameraLoad(),frame+Hash(cell.x^Hash(cell.y)));
                 if (candidates < 4u) SamplingEvent(GiReduced);
             }
 #endif

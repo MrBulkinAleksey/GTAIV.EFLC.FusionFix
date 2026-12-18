@@ -89,6 +89,7 @@ namespace DxrReflections
     static_assert(LampVisibility == RenderScene::CameraSampling::LampVisibility);
     static_assert(GuideLamps == RenderScene::CameraSampling::GuideLamps);
     static_assert(AdaptiveDi == RenderScene::CameraSampling::AdaptiveDi);
+    static_assert(VariableGiRate == RenderScene::CameraSampling::VariableGiRate);
     static_assert(ExactReflectionLights == RenderScene::CameraSampling::ExactReflections);
 
     struct LampShadowCache

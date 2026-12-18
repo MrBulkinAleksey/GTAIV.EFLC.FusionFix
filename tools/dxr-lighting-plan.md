@@ -21,7 +21,7 @@ A checked item means the code is present. Record CI and visual or performance re
 ### 2. Adaptive sampling and multi-resolution GI
 
 - [x] 2a. Estimate temporal variation from fresh observations, validate reprojected depth and normals and reset on motion, cuts and lighting changes. Feed the estimate to the GI candidate budget in stage 6.
-- [ ] 2b. Use variance, history length and confidence to choose full, half and quarter sampling rates. Protect disocclusions, sharp metals, coating, glass and moving shadows. Test one update per 8–16 pixels only on stable distant matte receivers. Bound the maximum interval between real observations.
+- [x] 2b. Use variance, history length and confidence to choose full, half and quarter sampling rates. Protect disocclusions, sharp metals, coating, glass and moving shadows. Test one update per 8–16 pixels only on stable distant matte receivers. Bound the maximum interval between real observations.
 - [ ] 2c. Compare sample rates at equal frame cost, including NRD reconstruction. Allocate saved rays to noisy cells and retain the independent GPU controller as a global limit.
 
 ### 3. Direct lighting, NEE and visibility
@@ -86,6 +86,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **6b** uses two free bits for confidence in nonempty ranked DI reservoirs. `dxrdirect.hlsli` remaps temporal IDs and compares current proposal power to the fresh tail. After three agreements within 10%, `dxrgbuffer.hlsli` can skip spatial reads on stable receivers with motion tracking. Every fourth phase restores them. Visibility is still evaluated for the final connection. Compare 95 against 33554527. Inspect `di_taps`, `di_reduced`, `di_accepted`, `di_remapped` and energy in moving traffic.
 
+**2b** adds a variable schedule in `dxrgbuffer.hlsli` for compact NRD cameras, using 2a measurements independently of candidate reduction. Keep PT owners due. Hybrid can defer a distant matte owner only after three stable transitions with same-pixel history. The schedule bounds that interval at eight frames and always overrides holds for detected moving shadows. Missing measurements retain the quarter schedule with an owner due. Compare 95 against 67108959 with fixed camera levels. Check `rate_full`, `rate_half`, `rate_quarter`, `rate_deferred`, actual jobs, NRD input validity and total GPU time. This can spend more rays in noisy regions.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -97,5 +99,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 3a | Static review and history packing tests added | Pending | Check disocclusion, traffic, lamp reorder, windows and thin fence shadows |
 | 3b | Static review and conditional energy tests added | Pending | Compare small and dense clusters, lamp reorder, stale hints and GPU cost |
 | 6b | Static review and DI confidence tests added | Pending | Compare motion, changing light support, correlation and ghosting |
+| 2b | Static review and eight-frame coverage tests added | Pending | Check motion, cut edges, odd resolutions, PT glossy coverage and Hybrid holds |
 
-For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 26 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 27 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

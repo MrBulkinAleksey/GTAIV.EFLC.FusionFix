@@ -77,6 +77,7 @@ DXR_FLAG RegularizePaths = 4194304u;
 DXR_FLAG LampVisibility = 8388608u;
 DXR_FLAG GuideLamps = 16777216u;
 DXR_FLAG AdaptiveDi = 33554432u;
+DXR_FLAG VariableGiRate = 67108864u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -172,7 +173,11 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(DiTap,87,di_taps) \
     X(DiAccepted,88,di_accepted) \
     X(DiReduced,89,di_reduced) \
-    X(DiRemapped,90,di_remapped)
+    X(DiRemapped,90,di_remapped) \
+    X(RateFull,91,rate_full) \
+    X(RateHalf,92,rate_half) \
+    X(RateQuarter,93,rate_quarter) \
+    X(RateDeferred,94,rate_deferred)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

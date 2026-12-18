@@ -411,7 +411,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         }
         // A refresh can blend both history and neighbouring irradiance
         // into the return value. Measure the observation before either.
-        if (segment == 0u && !glossy && CameraExperiment(AdaptiveGi) && all(isfinite(light)))
+        if (segment == 0u && !glossy && TrackGiVariation() && all(isfinite(light)))
             measuredLuma = dot(max(light,0.0),float3(0.2126,0.7152,0.0722));
         if (!eligible || !matte) return light;
         if (!all(isfinite(light))) return 0.0;

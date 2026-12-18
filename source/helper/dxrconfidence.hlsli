@@ -109,6 +109,25 @@ DXR_SHARED DXR_UINT DiSearchCount(DXR_UINT score, DXR_UINT phase)
     return score == 3u && (phase&3u) ? 1u : 4u;
 }
 
+// This is an upper bound on the update period. Reprojection failure,
+// disocclusion and moving shadows can always demand a fresh observation.
+DXR_SHARED DXR_UINT GiUpdatePeriod(DXR_UINT packed, DXR_UINT level, bool distantMatte)
+{
+    if (!packed || packed > 2048u) return 1u;
+    DXR_UINT bits = packed-1u;
+    DXR_UINT variation = (bits>>6u)&7u;
+    if ((bits&63u)==63u || variation >= 5u || (bits>>9u)==0u) return 1u;
+    if ((bits>>9u)<3u || variation > 1u) return 2u;
+    return distantMatte && level >= 6u && variation == 0u ? 8u : 4u;
+}
+
+DXR_SHARED bool DeferGiOwner(DXR_UINT serial, DXR_UINT salt)
+{
+    // One of each pair of visits to a given rotating corner. Stagger
+    // adjacent frames and cells instead of skipping a whole four-frame run.
+    return ((serial ^ (serial>>2u) ^ salt)&1u) != 0u;
+}
+
 #undef DXR_SHARED
 #undef DXR_UINT
 #ifdef __cplusplus
