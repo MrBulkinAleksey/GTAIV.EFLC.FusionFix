@@ -53,4 +53,35 @@ namespace RenderScene
         }
     };
     static_assert(sizeof(IrradianceGrid) == 16384);
+
+    // Keep a key only for uninterrupted illumination. A car leaving a tile
+    // must not resurrect a sparse entry from before it entered. Grid origins
+    // move in 24 m steps, so overlapping cells have an exact integer offset.
+    struct IrradianceHistory
+    {
+        IrradianceGrid keys[2]{};
+
+        const IrradianceGrid& Update(uint32_t frame, const IrradianceGrid (&raw)[2],
+            bool consecutive, float deltaX, float deltaY)
+        {
+            constexpr int side = IrradianceGrid::Side;
+            const auto offset = [](float delta) {
+                return std::isfinite(delta) ? int(std::clamp(delta/6.f,-float(side),float(side))) : side;
+            };
+            const int dx = offset(deltaX), dy = offset(deltaY);
+            const unsigned now = frame&1u, old = now^1u;
+            auto& out = keys[now];
+            for (int y=0;y<side;++y)
+                for (int x=0;x<side;++x)
+                {
+                    const int i=y*side+x;
+                    const int j=(y+dy)*side+x+dx;
+                    const bool overlap = consecutive && unsigned(x+dx)<side && unsigned(y+dy)<side;
+                    const uint32_t key = raw[now].cells[i];
+                    out.cells[i] = overlap && raw[old].cells[j]==key ?
+                        keys[old].cells[j] : key^(frame*0x85ebca6bu);
+                }
+            return out;
+        }
+    };
 }

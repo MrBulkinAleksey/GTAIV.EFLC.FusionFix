@@ -2,9 +2,8 @@
 // away all the lighting in a 24 m cell. Keep a distinct cache domain.
 uint DiffuseSlot(float3 at, uint material)
 {
-    // Budgeted PT also uploads the 6 m motion grid. Keep its lighting
-    // separate from Hybrid and from the full-depth 24 m cache.
-    bool finePt = parity == 22u && CameraLoad() > 0u;
+    // The confidence experiment keeps the local grid at every PT level.
+    bool finePt = parity == 22u && (CameraLoad() > 0u || CameraExperiment(ConfidenceCache));
     if (!(hybridInfo.x & HybridGI) && !finePt) return ScreenSlot(at,material);
     int2 xy = int2(floor((at.xy-gridOrigin.xy)/6.0));
     if (any(xy < 0) || any(xy >= 64)) return ScreenSlot(at,material);

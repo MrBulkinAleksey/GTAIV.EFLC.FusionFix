@@ -91,6 +91,7 @@ struct RasterState
     uint32_t geometryKeys[256]{}, movingKeys[256]{}, lightKeys[256]{};
     UINT geometryChanges = 0, motionChanges = 0, lightChanges = 0, resets = 0;
     Protocol::IrradianceGrid irradiance[2]{};
+    Protocol::IrradianceHistory irradianceHistory{};
     bool haveIrradiance = false;
     UINT fineChanges = 0, fineFrames = 0;
     uint32_t baseCells[256]{};

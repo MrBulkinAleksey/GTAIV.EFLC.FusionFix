@@ -142,6 +142,38 @@ TEST(scene_irradiance_tracks_emitter_frames_next_to_static_lights)
     CHECK(first.cells[7]==off.cells[7]);
 }
 
+TEST(scene_irradiance_refreshes_uncovered_tiles_and_preserves_static_neighbours)
+{
+    RS::IrradianceGrid raw[2]{};
+    RS::IrradianceHistory history{};
+    const auto initial=history.Update(10,raw,false,0,0).cells[0];
+    raw[1].Add(1,1,7);
+    const auto& blocked=history.Update(11,raw,true,0,0);
+    CHECK(blocked.cells[0]!=initial && blocked.cells[2]==initial);
+    const auto& exposed=history.Update(12,raw,true,0,0);
+    CHECK(exposed.cells[0]!=initial && exposed.cells[0]!=blocked.cells[0]);
+    CHECK(exposed.cells[2]==initial);
+    raw[1]={};
+    CHECK(history.Update(13,raw,true,0,0).cells[0]==exposed.cells[0]);
+    CHECK(history.Update(14,raw,false,0,0).cells[2]!=initial);
+}
+
+TEST(scene_irradiance_follows_world_tiles_on_camera_grid_shifts)
+{
+    RS::IrradianceGrid raw[2]{};
+    RS::IrradianceHistory history{};
+    raw[0].cells[4]=73;
+    raw[1].cells[4*64]=73;
+    const auto& before=history.Update(2,raw,false,0,0);
+    const auto empty=before.cells[0];
+    const auto& shifted=history.Update(3,raw,true,24,-24);
+    CHECK(shifted.cells[4*64]==before.cells[4]);
+    CHECK(shifted.cells[0]!=before.cells[0]);
+    CHECK(shifted.cells[4*64+60]!=before.cells[64]);
+    CHECK(history.Update(4,raw,true,-24,24).cells[4]==shifted.cells[4*64]);
+    CHECK(history.Update(5,raw,true,384,0).cells[0]!=empty);
+}
+
 TEST(scene_irradiance_clips_moving_objects_at_grid_edges)
 {
     uint32_t coarse[256]{};

@@ -1116,12 +1116,13 @@ namespace DxrReflections
                 const bool hybrid = sceneView && cameraRays && frame->Fx.Debug == 21u;
                 const bool hashLighting = hybrid || worldCache || rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
                 // DiffuseSlot also keys the film cache when diffuse reuse is disabled.
+                const bool trackIrradiance = (cameraSampling & (ConfidenceCache|ReferenceFrame)) == ConfidenceCache;
                 const bool fineGrid = hybrid ? !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI) :
-                    frame->Fx.Debug == 22u && cameraLevel > 0;
+                    frame->Fx.Debug == 22u && (cameraLevel > 0 || trackIrradiance);
                 auto* fine = worldCache && fineGrid ? &raster.irradiance[cb.frame&1u] : nullptr;
                 if (!fine) raster.haveIrradiance = false;
                 if (fine) *fine = {};
-                const bool localLights = fine && cameraLevel > 0;
+                const bool localLights = fine && (cameraLevel > 0 || trackIrradiance);
                 HeightMasks heights{};
                 UINT farGuides=0,signGuides=0,windowCount=0;
                 if (lighting && (cb.flags & F::Emissive))
@@ -1358,9 +1359,13 @@ namespace DxrReflections
                         const bool aligned = compare && raster.haveIrradiance && rasterConsecutive;
                         raster.fineChanges += fine->Combine(raster.baseCells,aligned ? &raster.irradiance[(cb.frame^1u)&1u] : nullptr);
                         raster.fineFrames += aligned;
+                        const auto& upload = trackIrradiance ?
+                            raster.irradianceHistory.Update(cb.frame,raster.irradiance,
+                                raster.haveIrradiance && rasterConsecutive,
+                                cb.gridOrigin[0]-lastGridXY[0],cb.gridOrigin[1]-lastGridXY[1]) : *fine;
                         raster.haveIrradiance = true;
                         std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+IrradianceOffset,
-                            fine,sizeof(*fine));
+                            &upload,sizeof(upload));
                     }
                 }
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,

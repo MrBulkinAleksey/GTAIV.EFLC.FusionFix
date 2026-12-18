@@ -33,7 +33,7 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 131072 | Bypass the screen lookup for both diffuse and clearcoat. | `screen_hits`, `film_reuse` |
 | 262144 | Disable bracketing and neighbour blending in diffuse cache lookups. | `interpolated`, `lookup` |
 | 524288 | Check every ordinary reflected lamp in PT using the reference visibility test. | `glossy_queries`, `reflected_dominant`, `reflected_tail` |
-| 1048576 | Use agreement across measured irradiance samples for world cache refresh and termination. | `world_trusted`, `world_uncertain`, `world_changed` |
+| 1048576 | Use measured irradiance agreement and refresh local keys after interrupted lighting or occlusion. | `world_trusted`, `world_uncertain`, `world_changed` |
 | 2097152 | Adapt spatial GI candidates using validated temporal variation. | `gi_taps`, `gi_reduced`, `gi_trace`, `gi_failed`, `gi_connected` |
 | 4194304 | Broaden secondary PT highlights after a diffuse event. | `regularized_glossy` |
 | 8388608 | Retest recent opaque blockers for sampled primary lamps. | `lamp_hint_test`, `lamp_hint_hit`, `lamp_hint_store`, `lamp_hint_expired` |
@@ -59,6 +59,8 @@ With 16777216, the same history guides primary sampling independently of the sha
 With 33554432, the ranked primary light tail can skip three spatial DI reads after three temporal estimates agree with current power within 10%. This uses direct history and blocker tracking (bit 8). One quarter of phases always read the neighbours. Inspect `di_reduced`, `di_taps`, `di_accepted` and `di_remapped`. The final selected connection still tests current visibility. Sampled primary RIS has its own blocker history and does not use this DI tail.
 
 With 67108864, compact NRD cameras use measured GI variation to schedule full, half or quarter updates on dry static matte geometry. This requires adaptive rays, direct history, moving shadow tracking and GI reservoirs. The experiment collects variation independently of 2097152. At camera load 6 or higher, Hybrid can defer one rotating owner update beyond 20 m only with stable lighting and valid same-pixel history. PT keeps that owner due. `rate_full`, `rate_half` and `rate_quarter` count schedule choices before overrides. `rate_deferred` counts actual owner holds. Compare total GPU cost as noisy areas can gain rays.
+
+With 1048576, the 6 m grid also runs at PT level zero. Every change to a local caster, animated atlas, light or static geometry hash assigns a new tile key. Returning to a previous configuration forces a new observation. Overlapping world tiles retain their keys when the camera grid scrolls.
 
 With 134217728, a diffuse cache miss or an older estimate can probe a second address in the same bank. The alternate address includes a finer normal bin and the surface side. `world_second_tag` counts alternate hits when the primary key matched but the tag differed. The seven-frame age bound includes promotions. Compare successful second reads with their additional bandwidth. `world_sparse_hit` counts valid lookups whose most recent write predates the preceding frame.
 
