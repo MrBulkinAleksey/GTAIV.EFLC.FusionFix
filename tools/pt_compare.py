@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import math
+import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,6 +136,67 @@ def stability_report(path, selection, frame, mode, budget):
     return result
 
 
+def helper_pfm(stream):
+    # Read the helper's exact RGB float format. Check length before allocating a row.
+    if stream.readline(16) != b"PF\n":
+        raise ValueError(f"{stream.name}: expected an RGB PFM")
+    width, height = map(int, stream.readline(64).split())
+    if width <= 0 or height <= 0 or stream.readline(16) != b"-1.0\n":
+        raise ValueError(f"{stream.name}: invalid dimensions or scale")
+    start = stream.tell()
+    if stream.seek(0, 2) != start + width * height * 12:
+        raise ValueError(f"{stream.name}: unexpected PFM payload length")
+    return width, height, start
+
+
+def energy_report(reference, image, region=None):
+    """Compare the same top-left pixel rectangle in two bottom-up linear images."""
+    with reference.open("rb") as ref, image.open("rb") as src:
+        width, height, ref_start = helper_pfm(ref)
+        w, h, start = helper_pfm(src)
+        if (w, h) != (width, height):
+            raise ValueError(f"{image}: reference dimensions differ")
+        x, y, w, h = region if region is not None else (0, 0, width, height)
+        if min(x, y) < 0 or min(w, h) <= 0 or x+w > width or y+h > height:
+            raise ValueError(f"{image}: region outside image")
+        row = struct.Struct(f"<{3*w}f")
+        rgb, target = [0.0]*3, [0.0]*3
+        squared = peak = 0.0
+        for line in range(height-y-h, height-y):
+            offset = (line*width + x)*12
+            src.seek(start + offset)
+            ref.seek(ref_start + offset)
+            values = row.unpack(src.read(row.size))
+            baseline = row.unpack(ref.read(row.size))
+            for i in range(3):
+                rgb[i] += math.fsum(values[i::3])
+                target[i] += math.fsum(baseline[i::3])
+            errors = [abs(a-b) for a, b in zip(values, baseline)]
+            squared += math.fsum(e*e for e in errors)
+            peak = max(peak, max(errors))
+        if not math.isfinite(squared):
+            raise ValueError(f"{image}: non-finite RGB input")
+        pixels = w*h
+        result = dict(file=image.name, reference=reference.name, x=x, y=y, width=w, height=h,
+                      rgb_rmse=math.sqrt(squared / (3*pixels)), max_abs_error=peak)
+        for key, actual, expected in zip("rgb", rgb, target):
+            result["mean_" + key] = actual / pixels
+            result["reference_" + key] = expected / pixels
+            result["delta_" + key] = (actual - expected) / pixels
+            # Differences in channel shares isolate tint from overall exposure.
+            if sum(rgb) > 0 and sum(target) > 0:
+                result["share_delta_" + key] = actual / sum(rgb) - expected / sum(target)
+        return result
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("helper", type=Path)
@@ -142,13 +204,15 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for the raw CSVs and summary")
     parser.add_argument("--frame", type=int, default=0, help="one-based frame number, zero selects the last")
     parser.add_argument("--mode", type=int, choices=(21, 22), default=22)
-    parser.add_argument("--budget", type=int, help="override timing and stability GPU target in ms, zero disables")
+    parser.add_argument("--budget", type=int, help="override timing, stability and replay GPU target in ms, zero disables")
     parser.add_argument("--stability", action="store_true", help="add an untimed 128-frame luminance study")
     parser.add_argument("--base", type=parse_sampling, default=Sampling(95))
     parser.add_argument("--variants", type=parse_sampling, nargs="+", metavar="MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]",
                         default=[Sampling(m) for m in (223, 351, 607, 8287)])
     parser.add_argument("--resubmit", type=int, choices=(0, 1), default=1)
     parser.add_argument("--channels", nargs="+", default=[], help="optional linear outputs, e.g. beauty sun-specular")
+    parser.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"),
+                        help="measure linear RGB in a rectangle, origin at the top left")
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--label", default="", help="commit, adapter and driver for this run")
     args = parser.parse_args()
@@ -164,12 +228,15 @@ def main():
         parser.error("Hybrid exports support only beauty")
     if len(set(masks)) != len(masks):
         parser.error("specify distinct interactive or diagnostic masks")
+    if args.region and (not args.channels or min(args.region[:2]) < 0 or min(args.region[2:]) <= 0):
+        parser.error("--region requires --channels, nonnegative coordinates and positive size")
     if len(set(args.channels)) != len(args.channels) or any(
             not c.replace("-", "").isalnum() for c in args.channels):
         parser.error("specify distinct channel names")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    manifest = dict(helper=str(helper), sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
+    manifest = dict(helper=str(helper), sha256=file_hash(helper), scene_sha256=file_hash(scene),
+                    channels=args.channels, samples=args.samples, region=args.region,
                     scene=str(scene), frame=args.frame, label=args.label, resubmit=args.resubmit,
                     masks=[m.mask if m == Sampling(m.mask) else str(m) for m in masks], mode=args.mode,
                     budget=args.budget, stability=args.stability)
@@ -223,11 +290,16 @@ def main():
                 writer.writerow(result)
                 stream.flush()
 
+    energy = []
     for channel in args.channels:
         suffix = [] if channel == "beauty" else [channel]
-        run("reference", f"reference-{channel}.pfm", args.samples, args.frame, *suffix)
+        reference = run("reference", f"reference-{channel}.pfm", args.samples, args.frame, *suffix)
+        if args.budget is not None:
+            suffix = [channel, args.budget]
         for mask in masks:
-            run("replay", f"{mask.tag}-{channel}.pfm", args.mode, args.frame, 8, "-", "-", mask, *suffix)
+            image = run("replay", f"{mask.tag}-{channel}.pfm", args.mode, args.frame, 8, "-", "-", mask, *suffix)
+            energy.append(dict(channel=channel, selection=str(mask), **energy_report(reference, image, args.region)))
+    write(output / "energy.csv", energy)
 
 
 if __name__ == "__main__":

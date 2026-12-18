@@ -1,12 +1,13 @@
 """Regression cases for camera census reports from logs and replay CSVs."""
 import argparse
 import csv
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
 from tools.dxr_audit import PT_ENDS, cache_report
-from tools.pt_compare import Sampling, parse_sampling, stability_report
+from tools.pt_compare import Sampling, energy_report, parse_sampling, stability_report
 
 
 class EndpointReport(unittest.TestCase):
@@ -38,6 +39,34 @@ class EndpointReport(unittest.TestCase):
         self.assertEqual(enabled["bounce_p50_ms"], 11.5)
         self.assertEqual(enabled["bounce_p95_ms"], 12)
         self.assertEqual(disabled["frames"], 1)
+
+
+class LinearReference(unittest.TestCase):
+    def test_bottom_up_region_and_colour_shift(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ref, src = Path(folder) / "ref.pfm", Path(folder) / "test.pfm"
+            header = b"PF\n2 2\n-1.0\n"
+            ref.write_bytes(header + struct.pack("<12f", *([0]*9), 2, 1, 1))
+            src.write_bytes(header + struct.pack("<12f", *([0]*9), 1, 2, 1))
+            region = energy_report(ref, src, (1, 0, 1, 1))
+            self.assertEqual(region["delta_r"], -1)
+            self.assertEqual(region["share_delta_g"], 0.25)
+            self.assertAlmostEqual(region["rgb_rmse"], (2/3)**0.5)
+            self.assertEqual(energy_report(ref, src)["mean_g"], 0.5)
+            self.assertNotIn("share_delta_b", energy_report(ref, src, (0, 1, 2, 1)))
+            with self.assertRaises(ValueError):
+                energy_report(ref, src, (1, 1, 2, 1))
+
+    def test_reject_incomplete_nonfinite_and_mismatched_images(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ref, src = Path(folder) / "ref.pfm", Path(folder) / "test.pfm"
+            header = b"PF\n1 1\n-1.0\n"
+            ref.write_bytes(header + bytes(12))
+            for data in (header + bytes(11), header + bytes(13), header + struct.pack("<3f", 0, float("nan"), 1),
+                         b"PF\n2 1\n-1.0\n" + bytes(24), b"Pf\n1 1\n-1.0\n" + bytes(4)):
+                src.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    energy_report(ref, src)
 
 
 class PathReport(unittest.TestCase):

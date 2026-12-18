@@ -824,7 +824,7 @@ namespace SceneReplay
         const bool stability = argc>=2 && std::wstring_view(argv[1])==L"--scene-stability";
         const bool benchmark = stability || (argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark");
         const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
-        Require(argc>=4 && argc<=((replay || benchmark) ? 11 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
+        Require(argc>=4 && argc<=(replay ? 12 : benchmark ? 11 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
         if (std::wstring_view(argv[1])==L"--scene-demo")
         {
@@ -877,8 +877,8 @@ namespace SceneReplay
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
         Require(!(benchmark || study) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
-        const bool overrideBudget = benchmark && argc==11;
-        const uint32_t cameraBudget = overrideBudget ? Number(argv[10]) : 0u;
+        const bool overrideBudget = (benchmark && argc==11) || (replay && argc==12);
+        const uint32_t cameraBudget = overrideBudget ? Number(argv[argc-1]) : 0u;
         Require(cameraBudget<=100u,"camera GPU budget must be 0 to 100 ms");
         const bool overrideSampling = (benchmark || replay) && argc>9;
         uint32_t sampling = 0, domains = DxrReflections::DefaultDomains;
@@ -904,11 +904,12 @@ namespace SceneReplay
         SelectDevice(player->device,player->camera);
         player->camera.SetSamplingDomains(domains);
         player->camera.SetPathPolicy(policy);
-        if ((replay && argc==11) || (reference && argc==7))
+        const wchar_t* channel = replay && argc>=11 ? argv[10] : reference && argc==7 ? argv[6] : nullptr;
+        if (channel && std::wstring_view(channel)!=L"beauty")
         {
             Require(mode==22u && settings.upscale==RS::DX12::UpscalerBackend::None,
                 "diagnostic output needs native PT");
-            player->diagnostic = DiagnosticChannel(argv[argc-1]);
+            player->diagnostic = DiagnosticChannel(channel);
             player->camera.SetCameraDiagnostic(player->diagnostic);
         }
         // Retain original camera data for single-frame comparisons. Reapplying
