@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "vehicle_plates.hpp"
+#include "script_display.hpp"
 #include "building_swaps.hpp"
 #include "interior_visibility.hpp"
 #include "renderer/materials.hpp"
@@ -18,6 +19,70 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(scene_script_display_follows_the_current_named_render_target)
+{
+    constexpr uint32_t base = 0x10000u, ref = base+16, target = base+64;
+    uint32_t data[40]{};
+    auto word = [&](uint32_t at) {
+        return at >= base && at-base < sizeof(data) ? data[(at-base)/4] : 0u;
+    };
+    auto named = [](uint32_t address) { return address == 0x40000u; };
+    auto resolve = [&] { return GtaIV::ScriptDisplay::Resolve(base,word,named); };
+    data[0] = ref;
+    data[(ref-base+0x14)/4] = 0x40000u;
+    data[(ref-base+0x18)/4] = target;
+    data[(target-base+0x30)/4] = 0x40000u;
+    auto& texture = data[(target-base+0x34)/4];
+    auto& size = data[(target-base+0x3c)/4];
+    texture = 0x50000u;
+    size = 0x02000200u;
+    auto image = resolve();
+    CHECK(image.d3d == texture && image.width == 512 && image.height == 512);
+    texture = 0x60000u;
+    size = 0x00800100u;
+    image = resolve();
+    CHECK(image.d3d == texture && image.width == 256 && image.height == 128);
+    size = 0x04000200u;
+    CHECK(!resolve().d3d);
+    size = 0x02000200u;
+    data[(target-base+0x30)/4] = 0;
+    CHECK(!resolve().d3d);
+    data[(target-base+0x30)/4] = 0x40000u;
+    data[(ref-base+0x14)/4] = 0;
+    CHECK(!resolve().d3d);
+    data[0] = 0xfffffff0u;
+    CHECK(!resolve().d3d);
+}
+
+TEST(scene_script_display_even_black_pixels_occlude_the_cracked_backing)
+{
+    uint8_t row[]{0,0,0,0, 12,25,100,127, 42};
+    GtaIV::ScriptDisplay::ConvertRow(row,2);
+    CHECK(!row[0] && !row[1] && !row[2] && row[3] == 255);
+    CHECK(row[4] == 100 && row[5] == 25 && row[6] == 12 && row[7] == 255);
+    CHECK(row[8] == 42);
+}
+
+TEST(scene_script_display_requires_distinct_body_draws_to_detect_damage)
+{
+    GtaIV::ScriptDisplay::Visibility screen;
+    screen.Observe(1,false);
+    screen.Observe(2,false);
+    CHECK(!screen.Hidden());
+    screen.Observe(3,true);
+    screen.Observe(3,false);
+    screen.Observe(500,false);
+    screen.Observe(500,false);
+    CHECK(!screen.Hidden());
+    screen.Observe(500,true);
+    screen.Observe(501,false);
+    CHECK(!screen.Hidden());
+    screen.Observe(502,false);
+    CHECK(screen.Hidden());
+    screen.Observe(900,true);
+    CHECK(!screen.Hidden());
+}
 
 TEST(scene_irradiance_limits_motion_and_keeps_static_changes)
 {

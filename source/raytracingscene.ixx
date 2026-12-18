@@ -23,6 +23,7 @@ module;
 #include <raytracing_scene_protocol.hpp>
 #include <vehicle_lamps.hpp>
 #include <vehicle_plates.hpp>
+#include <script_display.hpp>
 #include <interior_visibility.hpp>
 #include <building_swaps.hpp>
 #include <ticker_capture.hpp>
@@ -135,6 +136,7 @@ namespace
         uint32_t surface = 0, tint = 0;
         uintptr_t diffuseParameter = 0; // sampler pointer in the native material parameter array
         uintptr_t grcTexture = 0; // resolved grcTexturePC*, decoded on render thread in Publish()
+        bool scriptDisplay = false;
         bool ticker = false;
         bool cutout = false;
         bool decal = false;
@@ -541,6 +543,7 @@ namespace
         uintptr_t d3d;
         uintptr_t pixels;
         bool lens;
+        bool display = false;
         bool operator==(const TextureKey&) const = default;
     };
 
@@ -548,7 +551,7 @@ namespace
     {
         size_t operator()(const TextureKey& key) const
         {
-            return (key.texture >> 4) ^ (key.d3d * 16777619u) ^ (key.pixels >> 4) ^ size_t(key.lens);
+            return (key.texture >> 4) ^ (key.d3d * 16777619u) ^ (key.pixels >> 4) ^ size_t(key.lens) ^ (size_t(key.display) << 1);
         }
     };
 
@@ -579,6 +582,15 @@ namespace
         uintptr_t parameter;
         SignMaterial material;
         uint16_t track;
+        bool display = false;
+    };
+    struct DisplayBinding
+    {
+        SignKey key;
+        uint16_t model;
+        size_t row;
+        uint32_t revision;
+        GtaIV::ScriptDisplay::Visibility visibility;
     };
     struct SignSample
     {
@@ -631,6 +643,7 @@ namespace
         std::vector<uint32_t> dynamicSlots, remappedSlots;
         DxrScene::InstanceIndex motionIndex, poseIndex;
         std::vector<SignBinding> signs;
+        std::vector<DisplayBinding> displays;
         std::array<uintptr_t, Protocol::MaxEmissiveDraws> signTextures{};
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
         uint64_t fastPackets = 0, fullPackets = 0, remapAttempts = 0, remapSuccesses = 0;
@@ -650,6 +663,7 @@ namespace
         std::array<TextureTier, Protocol::TextureTierCount> textures;
         std::unordered_map<TextureKey, uint64_t, TextureKeyHash> failedTextures;
         size_t textureBytes = 0;
+        uint32_t displayUploads = 0, lastDisplayUpload = 0;
         uint64_t nextTextureRetry = 0;
         std::unordered_map<uint64_t, MeshCost> meshCosts;
         std::unordered_map<uint64_t, uint32_t> windowSlots;
@@ -671,6 +685,7 @@ namespace
             sent.reset();
             dynamicSlots.clear();
             signs.clear();
+            displays.clear();
             signTextures.fill(0);
             windowSlots.clear();
             signSamples.clear();
@@ -684,6 +699,7 @@ namespace
             for (auto& tier : textures) tier = {};
             failedTextures.clear();
             textureBytes = 0;
+            displayUploads = lastDisplayUpload = 0;
             nextTextureRetry = 0;
             meshCosts.clear();
             nextCacheSweep = 0;
@@ -810,6 +826,22 @@ namespace
         if (LooksLikeGrcTexturePC(ref))
             return ref;
         return 0;
+    }
+
+    bool ScriptTextureName(uintptr_t name)
+    {
+        char text[sizeof("script_rt")]{};
+        return Copy(text,name,sizeof(text)) && !text[sizeof(text)-1] && !_stricmp(text,"script_rt");
+    }
+
+    // CE links script_rt through a grcTextureReference to grcRenderTargetPC.
+    // Its +0x18 is not a D3D texture. Validate the reference and the current
+    // target independently so a recycled material cannot redirect a read.
+    TextureHeader DisplayHeader(uintptr_t parameter)
+    {
+        const auto target = GtaIV::ScriptDisplay::Resolve(uint32_t(parameter),Read<uint32_t>,ScriptTextureName);
+        if (!target.d3d) return {};
+        return {target.d3d,target.width,target.height,FmtA8R8G8B8};
     }
 
     void DecodeRgb565(uint16_t c, uint8_t out[3])
@@ -971,7 +1003,7 @@ namespace
 #include "dxrtargetreads.inl"
 
     bool TryDecodeD3DTexture(IDirect3DTexture9* d3dTex, uint32_t width, uint32_t height, uint32_t format,
-        uint32_t outW, uint32_t outH, uint8_t* dstRgba, bool lens, uint64_t now, bool& deferred)
+        uint32_t outW, uint32_t outH, uint8_t* dstRgba, bool lens, uint64_t now, bool& deferred, bool display)
     {
         if (!d3dTex)
             return false;
@@ -988,13 +1020,15 @@ namespace
                     (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8) &&
                     desc.Width == width && desc.Height == height && width <= 512 && height <= 512)
                 {
-                    const auto status = TargetReads::Read(d3dTex,desc,outW,outH,dstRgba,lens,now);
+                    const auto status = TargetReads::Read(d3dTex,desc,outW,outH,dstRgba,lens,now,display);
                     if (status == TargetReads::Result::Ready) return true;
                     if (status == TargetReads::Result::Pending)
                     {
                         deferred = true;
                         return false;
                     }
+                    // A video must never stall the render thread on a synchronous copy.
+                    if (display) return false;
                     // Older device implementations can reject lockable targets.
                     ++TargetReads::fallback;
                     IDirect3DDevice9* dev = nullptr;
@@ -1021,7 +1055,7 @@ namespace
                 }
                 return false;
             }
-            if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format))
+            if (display || desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format))
                 return false;
             TextureWrites::ObserveLocks(d3dTex);
             // Use the game's filtered mip instead of decimating level zero. Lens atlases
@@ -1123,7 +1157,7 @@ namespace
 
     uint32_t Signature(const TextureKey& key)
     {
-        if (!key.texture) return static_cast<uint32_t>(key.d3d ^ (uint64_t(key.d3d) >> 32));
+        if (key.display || !key.texture) return static_cast<uint32_t>(key.d3d ^ (uint64_t(key.d3d) >> 32));
         const auto size = Read<uint32_t>(key.texture + 0x1c);
         const auto format = Read<uint32_t>(key.texture + 0x20);
         uint32_t hash = size * 16777619u ^ format;
@@ -1138,6 +1172,23 @@ namespace
 
     void ConsumeTextureWrites(uint64_t now)
     {
+        // Video should advance between ordinary 100 ms texture sweeps. Look
+        // up only active display slots and retain the previous completed frame
+        // while the GPU is copying a newer one.
+        for (auto& display : link.displays)
+        {
+            const auto revision = TextureWrites::Revision(display.key.texture);
+            if (display.revision == revision) continue;
+            display.revision = revision;
+            const auto& sign = link.signs[display.row];
+            constexpr auto level = Protocol::TextureTier::Close;
+            auto& tier = link.textures[uint32_t(level)];
+            const TextureKey key{sign.parameter,sign.key.texture,0,false,true};
+            const auto it = tier.slots.find(key);
+            if (it == tier.slots.end() || it->second.lastUsedSerial != tier.lastFull || it->second.dirty) continue;
+            it->second.dirty = true;
+            link.refresh.push_back({key,level});
+        }
         static std::unordered_set<uintptr_t> changed;
         if (!TextureWrites::Drain(now,changed)) return;
         for (auto& tier : link.textures)
@@ -1161,6 +1212,11 @@ namespace
             {
                 const auto& key = it->first;
                 if (!key.texture || it->second.lastUsedSerial != tier.lastFull) continue;
+                if (key.display)
+                {
+                    if (DisplayHeader(key.texture).d3d!=key.d3d) return true;
+                    continue;
+                }
                 if (Read<uintptr_t>(key.texture + 0x48) != key.pixels || Read<uintptr_t>(key.texture + 0x18) != key.d3d)
                     return true;
                 if (!link.failedTextures.contains(key) && Signature(key) != it->second.signature) return true;
@@ -1229,7 +1285,7 @@ namespace
             link.failedTextures.erase(failed);
         }
 
-        uint32_t format = key.texture ? Read<uint32_t>(key.texture + 0x20) : 0u;
+        uint32_t format = key.display ? FmtA8R8G8B8 : key.texture ? Read<uint32_t>(key.texture + 0x20) : 0u;
         if (!format && key.d3d)
             format = SafeGetD3DFormat(reinterpret_cast<IDirect3DTexture9*>(key.d3d));
         if (!format) return previousSlot;
@@ -1349,7 +1405,7 @@ namespace
             else
             {
                 decoded = TryDecodeD3DTexture(reinterpret_cast<IDirect3DTexture9*>(key.d3d),
-                    width,height,format,outW,outH,rgba,key.lens,now,deferred);
+                    width,height,format,outW,outH,rgba,key.lens,now,deferred,key.display);
                 if (deferred) pending.push_back(key.d3d);
             }
         }
@@ -1374,13 +1430,18 @@ namespace
         {
             // Back off permanent failures. An existing image can become readable
             // again on the next pass, so retry its slot sooner.
-            const uint64_t retryAt = now + (updating ? 1000 : 30000);
+            const uint64_t retryAt = now + ((updating || key.display) ? 1000 : 30000);
             link.failedTextures.emplace(key, retryAt);
             scheduleRetry(retryAt);
             return previousSlot;
         }
 
         const auto slot = commit(pixelBytes,false);
+        if (key.display)
+        {
+            ++link.displayUploads;
+            link.lastDisplayUpload = FrameHistory::Frame();
+        }
         // The game's G-buffer albedo is used directly by deferred_lighting, so no sRGB decode here.
         const Protocol::TextureRecord record{ slot, outW, outH, 0u };
         std::memcpy(dst, &record, sizeof(record));
@@ -1497,10 +1558,20 @@ namespace
             const auto tex = Read<uintptr_t>(params + i * sizeof(uintptr_t));
             if (!tex)
                 continue;
-            const auto resolved = ResolveGrcTexture(tex);
-            if (!resolved) continue;
             // Lowercase Jenkins hashes use the same parameter order as emissiveMultiplier.
             const auto hash = hashes ? Read<uint32_t>(hashes + size_t(i) * 4) : 0u;
+            const auto resolved = ResolveGrcTexture(tex);
+            if (!resolved)
+            {
+                if ((hash==0x2b5170fdu || hash==0xf1fe2b71u) && ScriptTextureName(Read<uintptr_t>(tex+0x14)) &&
+                    EffectNamed(shader,"gta_emissivestrong",true))
+                {
+                    mesh.scriptDisplay = true;
+                    mesh.diffuseParameter = params + i * sizeof(uintptr_t);
+                    return;
+                }
+                continue;
+            }
             switch (hash)
             {
             // The extended plate has two sets of maps. Never use the
@@ -2747,7 +2818,10 @@ namespace
         mesh->emissive = source.emissive;
         mesh->emissiveNight = source.emissiveNight;
         mesh->emissiveOnly = source.emissiveOnly;
-        mesh->additiveBlend = source.additiveBlend;
+        // The native screen writes opaque RGB and depth before its additive
+        // glow. Replacing the combined layer keeps the damaged backing hidden
+        // even on black frames. The separately modelled glass stays in front.
+        mesh->additiveBlend = mesh->scriptDisplay ? 0u : source.additiveBlend;
         if (source.trafficSignal)
         {
             mesh->signalAxis = { 1, 0, 0 };
@@ -4810,8 +4884,8 @@ namespace
             const auto it = tier.slots.find(key);
             if (it == tier.slots.end() || !it->second.dirty || it->second.lastUsedSerial != tier.lastFull) return true;
             const auto& slot = it->second;
-            const auto header = Read<TextureHeader>(key.texture+0x18);
-            if (!header.Valid() || header.d3d != key.d3d || Read<uintptr_t>(key.texture+0x48) != key.pixels ||
+            const auto header = key.display ? DisplayHeader(key.texture) : Read<TextureHeader>(key.texture+0x18);
+            if (!header.Valid() || header.d3d != key.d3d || (!key.display && Read<uintptr_t>(key.texture+0x48) != key.pixels) ||
                 (uint32_t(header.width) | (uint32_t(header.height)<<16)) != slot.dimensions || header.format != slot.format)
             {
                 link.moreToSend = true;
@@ -7074,8 +7148,15 @@ namespace
     {
         const auto& m = sign.material;
         if (!LiveSignMaterial(m, sign.parameter)) return false;
-        const auto texture = ResolveGrcTexture(Read<uintptr_t>(sign.parameter));
-        if (!texture || Read<uintptr_t>(texture + 0x18) != sign.key.texture) return false;
+        if (sign.display)
+        {
+            if (DisplayHeader(sign.parameter).d3d!=sign.key.texture) return false;
+        }
+        else
+        {
+            const auto texture = ResolveGrcTexture(Read<uintptr_t>(sign.parameter));
+            if (!texture || Read<uintptr_t>(texture + 0x18) != sign.key.texture) return false;
+        }
         auto value = [&](uint8_t slot) { return Read<uintptr_t>(m.params + slot * sizeof(uintptr_t)); };
         Protocol::EmissiveDraw draw{};
         if (!Copy(draw.U, value(m.u), sizeof(draw.U)) || !Copy(draw.V, value(m.v), sizeof(draw.V)) ||
@@ -7466,7 +7547,8 @@ namespace
             auto& texture = link.signTextures[j];
             const bool swapped = texture && texture != sign.key.texture;
             texture = sign.key.texture;
-            if (swapped || (captured && it->second.changed && frame - it->second.changed <= 2u) ||
+            if ((sign.display && frame - link.lastDisplayUpload <= 2u) || swapped ||
+                (captured && it->second.changed && frame - it->second.changed <= 2u) ||
                 std::memcmp(&previous, &out, offsetof(Protocol::EmissiveDraw, Active)) != 0)
             {
                 out.Active = 2.f;
@@ -7474,6 +7556,13 @@ namespace
             }
             if (out.U[0] != 1.f || out.U[1] || out.U[2] || out.V[0] || out.V[1] != 1.f || out.V[2])
                 ++transformed;
+        }
+        for (const auto& display : link.displays)
+        {
+            if (!display.visibility.Hidden()) continue;
+            auto& out = shared.Emission[display.row];
+            out.Strength = 0.f;
+            out.Active = 2.f;
         }
         static uint32_t lastSweep = 0;
         if (frame - lastSweep >= 120u)
@@ -7483,6 +7572,27 @@ namespace
                 FusionLog::Write("RayTracing", "Signs", "%u of %zu matched, %u with UV transforms, %u changing, %u offscreen tracks, %u window emitters\n",
                     matched, link.signs.size(), transformed, changed, offscreenTracks, windows);
             lastSweep = frame;
+        }
+    }
+
+    // A breakable prop keeps the damaged backing under the live display.
+    // Observe the deferred depth pass per placement. An omitted entity (a
+    // reflection-only view, for example) does not imply a destroyed screen.
+    void ObserveDisplay(IDirect3DDevice9* real, uint32_t frame, UINT primitives)
+    {
+        uint16_t model{};
+        const float* place = nullptr;
+        if (!EntityClass::CurrentModel(model,place) || !place) return;
+        for (auto& display : link.displays)
+        {
+            if (display.model != model) continue;
+            const auto& key = display.key;
+            if (MakeSignKey(key.texture,key.primitives,place[0],place[1],place[2]) != key) continue;
+            IDirect3DBaseTexture9* sampler = nullptr;
+            if (FAILED(real->GetTexture(0,&sampler)) || !sampler) continue;
+            const bool surface = primitives == key.primitives && reinterpret_cast<uintptr_t>(sampler) == key.texture;
+            sampler->Release();
+            display.visibility.Observe(frame,surface);
         }
     }
 
@@ -7504,6 +7614,7 @@ namespace
             auto* real = RageDirect3DDevice9::RealDevice(device);
             if (!real) return;
             if (!damageOwners.empty()) CaptureDamage(real,frame,primitives);
+            if (!link.displays.empty()) ObserveDisplay(real,frame,primitives);
             if (!RenderSkip::pCameraTarget || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions)) return;
             DWORD blend=0, src=0, dst=0;
             if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend))) return;
@@ -8224,6 +8335,7 @@ namespace
         // A sampler swap needs a new texture assignment. Ordinary UV animation keeps
         // using the no-upload and motion-only paths.
         if (!sceneChanged && !link.moreToSend && std::ranges::any_of(link.signs, [](const SignBinding& sign) {
+                if (sign.display) return DisplayHeader(sign.parameter).d3d!=sign.key.texture;
                 const auto texture = SignTexture(sign.key, sign.parameter, sign.material);
                 if (!texture) return false;
                 auto current = sign.key;
@@ -8293,6 +8405,8 @@ namespace
         lampOwners.clear();
         damageOwners.clear();
         damageTriangleBuckets.fill(false);
+        auto previousDisplays = std::move(link.displays);
+        link.displays.clear();
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
@@ -8521,7 +8635,28 @@ namespace
                         sign.texture = Read<uintptr_t>(current + 0x18);
                     }
                 }
-                if (!mesh.storefront && !mesh.uvs.empty())
+                if (mesh.scriptDisplay && !mesh.uvs.empty())
+                {
+                    const auto header = DisplayHeader(mesh.diffuseParameter);
+                    if (!header.d3d)
+                    {
+                        // Scripts can allocate the target after streaming in the prop.
+                        if (!link.nextTextureRetry || link.nextTextureRetry > now+1000)
+                            link.nextTextureRetry = now+1000;
+                    }
+                    else
+                    {
+                        const TextureKey key{mesh.diffuseParameter,header.d3d,0,false,true};
+                        diffuseSlot = PublishTextureTier(key,header.width,header.height,Protocol::TextureTier::Close,
+                            serial,now,decodeBudget,texBytes);
+                        if (diffuseSlot && link.signs.size() < Protocol::MaxEmissiveDraws)
+                        {
+                            const auto& m = instance.objectToWorld;
+                            sign = MakeSignKey(header.d3d,uint32_t(mesh.indices.size()/3),m[0][3],m[1][3],m[2][3]);
+                        }
+                    }
+                }
+                else if (!mesh.storefront && !mesh.uvs.empty())
                 {
                     const bool lens = instance.lensGlass || (mesh.materialFlags & Protocol::InstanceFlags::VehicleLamp) != 0;
                     const bool detailed = lens || instance.detailedTexture || (mesh.cutout && !mesh.decal);
@@ -8611,7 +8746,15 @@ namespace
                 out.MaterialSlots |= mesh.additiveBlend;
                 if (diffuseSlot && sign.texture)
                 {
-                    link.signs.push_back({sign, mesh.diffuseParameter, mesh.signMaterial, instance.signTrack});
+                    if (mesh.scriptDisplay)
+                    {
+                        DisplayBinding binding{sign,instance.modelIndex,link.signs.size(),TextureWrites::Revision(sign.texture),{}};
+                        if (auto old = std::ranges::find(previousDisplays,sign,&DisplayBinding::key);
+                            old != previousDisplays.end() && old->model == binding.model)
+                            binding.visibility = old->visibility;
+                        link.displays.push_back(binding);
+                    }
+                    link.signs.push_back({sign, mesh.diffuseParameter, mesh.signMaterial, instance.signTrack, mesh.scriptDisplay});
                     out.MaterialSlots |= static_cast<uint32_t>(link.signs.size()) << 16;
                 }
                 if (diffuseSlot && !mesh.emissive && instance.detailedTexture)
@@ -9092,6 +9235,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
             if (!(std::abs(m[i][3] - position[i]) <= 0.05f)) return false;
         return true;
     };
+    uint64_t displayMesh = 0;
+    uint32_t displaySlot = 0;
     uint32_t plateReceivers = 0;
     uint32_t lensChannels = 0, atlasSlices = 0, atlasChannels = 0;
     for (size_t i = 0; i < scene.Size(); ++i)
@@ -9099,6 +9244,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         const auto& inst = scene.At(i);
         if (inst.modelIndex != model || !nearOrigin(inst.objectToWorld)) continue;
         meshes.insert(inst.mesh->id);
+        if (inst.mesh->scriptDisplay) displayMesh = inst.mesh->id;
         const auto slice = (inst.mesh->pbr >> 24) & 7u;
         if (slice && slice <= SurfaceAtlas::Count)
         {
@@ -9122,6 +9268,7 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         if (meshes.contains(inst.Id) && nearOrigin(inst.Transform))
         {
             ++matches;
+            if (displayMesh && inst.Id == displayMesh) displaySlot = inst.DiffuseTextureSlot;
             flags |= inst.Flags;
             if ((inst.Flags & RayTracingSceneProtocol::InstanceFlags::VehicleLamp) && (inst.Flags >> 24))
             {
@@ -9190,6 +9337,16 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         if (d2 < nearest) { nearest = d2; gain = pane.Strength; }
     }
     std::string families;
+    if (displayMesh)
+    {
+        families += std::format(" script_rt slot {} total video uploads {}",displaySlot,link.displayUploads);
+        for (const auto& screen : link.displays)
+        {
+            const auto& key = screen.key;
+            if (screen.model == model && MakeSignKey(key.texture,key.primitives,position[0],position[1],position[2]) == key)
+                families += screen.visibility.Hidden() ? " hidden" : screen.visibility.confirmed ? " visible" : " unconfirmed";
+        }
+    }
     namespace I = RayTracingSceneProtocol::InstanceFlags;
     auto family = [&](uint32_t flag, const char* text) { if (flags & flag) families += text; };
     family(I::Foliage," leaf"); family(I::Grass," grass"); family(I::Hair," hair"); family(I::ThinGlass," glass");

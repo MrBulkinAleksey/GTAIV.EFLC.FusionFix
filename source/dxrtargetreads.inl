@@ -34,7 +34,7 @@ namespace TargetReads
     }
 
     Result Read(IDirect3DTexture9* texture, const D3DSURFACE_DESC& desc,
-        uint32_t outW, uint32_t outH, uint8_t* pixels, bool lens, uint64_t now)
+        uint32_t outW, uint32_t outH, uint8_t* pixels, bool lens, uint64_t now, bool display)
     {
         static constexpr GUID identity{0x5fa6ab2c,0xa9d2,0x4bd4,{0xb7,0xf5,0xa3,0xbe,0x7d,0xac,0x03,0x81}};
         DWORD token = 0, bytes = sizeof(token);
@@ -72,8 +72,21 @@ namespace TargetReads
                 const auto hr = s.staging->LockRect(&lock,nullptr,D3DLOCK_READONLY|D3DLOCK_DONOTWAIT);
                 if (hr == D3DERR_WASSTILLDRAWING) return Result::Pending;
                 if (FAILED(hr)) { s.Reset(); return Result::Unsupported; }
-                const bool ok = lock.pBits && lock.Pitch >= int(desc.Width*4) &&
-                    DecodeRawPixels(static_cast<const uint8_t*>(lock.pBits),uint32_t(lock.Pitch),desc.Width,
+                bool ok = lock.pBits && lock.Pitch >= int(desc.Width*4);
+                if (ok && display)
+                {
+                    // The screen writes depth even where the video is black.
+                    // Copy entire rows, respecting the staging surface pitch.
+                    ok = outW==desc.Width && outH==desc.Height;
+                    for (uint32_t y=0;ok && y<outH;++y)
+                    {
+                        auto* row = pixels+size_t(y)*outW*4;
+                        ok = Copy(row,reinterpret_cast<uintptr_t>(lock.pBits)+size_t(y)*lock.Pitch,outW*4);
+                        if (ok) GtaIV::ScriptDisplay::ConvertRow(row,outW);
+                    }
+                }
+                else if (ok)
+                    ok = DecodeRawPixels(static_cast<const uint8_t*>(lock.pBits),uint32_t(lock.Pitch),desc.Width,
                         desc.Height,uint32_t(desc.Format),outW,outH,pixels,lens);
                 s.staging->UnlockRect();
                 if (!ok) { s.Reset(); return Result::Unsupported; }
