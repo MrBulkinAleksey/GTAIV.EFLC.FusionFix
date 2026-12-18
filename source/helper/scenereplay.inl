@@ -674,7 +674,7 @@ namespace SceneReplay
         for (auto name : Timing::InvocationNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::DetailNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::SamplingNames) std::fprintf(csv,",%s",name);
-        std::fprintf(csv,",camera_budget_ms,camera_level");
+        std::fprintf(csv,",camera_budget_ms,camera_level,world_cache_bytes");
         using Work = decltype(Timing::shadows);
         for (auto group : Work::Groups)
             for (auto field : Work::Fields)
@@ -720,7 +720,7 @@ namespace SceneReplay
                 std::fputc(',',csv);
                 if (t.census) std::fprintf(csv,"%u",value);
             }
-            std::fprintf(csv,",%u,%u",t.cameraBudgetMs,t.cameraLevel);
+            std::fprintf(csv,",%u,%u,%u",t.cameraBudgetMs,t.cameraLevel,t.worldCacheBytes);
             for (const auto& group : t.shadows.values)
                 for (auto value : group)
                 {
@@ -733,7 +733,7 @@ namespace SceneReplay
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
-            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+Work::ColumnCount+14;++j) std::fputc(',',csv);
+            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+Work::ColumnCount+15;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {

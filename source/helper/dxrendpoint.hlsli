@@ -256,7 +256,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
     }
     if (!directOnly && probeHistory && !(qualityFlags & 1u) && h.t < 36.0)
     {
-        float3 bounce = CachedBounce(at,n);
+        float3 bounce = CachedBounce(at,n,true);
         // Replace some of the uniform terminal ambient with local irradiance.
         // A missing or occluded probe leaves the analytic estimate intact.
         if ((hybridInfo.x & HybridGI) && RadiancePeak(bounce) > 0.0)

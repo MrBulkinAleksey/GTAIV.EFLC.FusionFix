@@ -170,6 +170,9 @@ jobs:
         ./build/tests/Release/GTAIV.EFLC.FusionFix.Tests.exe
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    - name: Check camera census reports
+      run: python -m unittest discover -s tests -p test_dxr_audit.py
+
     - name: Upload plugin binaries
       uses: actions/upload-artifact@v7
       with:

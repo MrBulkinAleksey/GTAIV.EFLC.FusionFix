@@ -78,6 +78,10 @@ Read the mask in `sampling` on a profiled DX12 frame or a benchmark CSV row. The
 
 ### Measuring shadow work
 
+In `caches.csv`, `world_hits_pct` includes hits scheduled for a fresh measurement. `world_saved_pct` subtracts those refreshes from hits before dividing by eligible diffuse endpoints. `screen_hits_pct` uses actual unfiltered terminal screen attempts. `endpoint_probe_hit_pct` counts visible matching probe addresses for matte and screen-reused endpoints, including black probes. These percentages have different denominators. Missing or zero denominators leave the rate blank.
+
+`world_cache_bytes` records the allocated two-generation buffer (32 MiB diffuse plus 8 MiB film), even if a camera bypasses it. `bounce_p50_ms` and `bounce_p95_ms` cover first diffuse or unified, glossy, second and third passes together. Compare with and without reuse at matching settings to estimate savings. Probe updates on the direct and async queues can overlap. Keep those timings separate.
+
 Use full census frames for work counts and separate unprofiled runs for frame time. `tools/dxr_audit.py` groups `caches.csv` by camera settings and load level. It also prints these groups for `--benchmarks`. Each source belongs to one of `static_lamp`, `moving_light` (including emergency lights), `window_light` or `other_light`. Counts cover all sources in each profiled frame, including lamps omitted from the periodic per-source log.
 
 The `*_ns_per_map` columns divide summed refresh GPU time by all served lookups in that group. A lookup can resolve as blocked. This is amortized refresh work. It excludes sampling cost and cannot establish the cost of a ray. Lamp ratios require complete refresh timestamps and at least one map use. Check refresh counts and compare long recordings covering full refresh cycles. A short run can reuse a map entirely populated during warmup. Sun totals cover both static and moving cascades, including secondary lookups. Contact queries can still follow a successful sun lookup. `mesh_nee_lit_pct` counts usable emissive samples per traced triangle or rectangle proposal and excludes the sign-bounds fallback.

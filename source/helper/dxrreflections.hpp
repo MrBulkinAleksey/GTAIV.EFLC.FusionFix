@@ -306,7 +306,7 @@ namespace DxrReflections
             "emitter_height_reject","diffuse_thinned","film_skipped","far_guides","guides","windows","receiver_empty","geometry_changes","motion_changes"};
         static constexpr size_t EventCount = sizeof(EventNames)/sizeof(EventNames[0]);
         bool independent = false, census = false;
-        UINT cameraBudgetMs = 0, cameraLevel = 0;
+        UINT cameraBudgetMs = 0, cameraLevel = 0, worldCacheBytes = 0;
         std::array<UINT,EventCount> events{};
         static constexpr const char* SamplingNames[]={"ris_primary","ris_secondary","tree_receivers",
             "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused",
@@ -2351,7 +2351,8 @@ namespace DxrReflections
                             timeProbes ? (overlapped ? asyncFog->ticksPerMs : double(timestampFreq)/1000.) : 0.,
                             splitMask,raster.shadows.sun.dormant,raster.shadows.sun.changedKeys,
                             raster.shadows.sun.rebuilt,raster.shadows.sun.deferred,
-                            raster.shadows.sun.late,raster.shadows.sun.rotated,filmSlots,measureThreads,batches};
+                            raster.shadows.sun.late,raster.shadows.sun.rotated,filmSlots,measureThreads,batches,
+                            raster.worldCache ? WorldCacheBytes : 0u};
                         if (measureThreads)
                             for (UINT j=0;j<SplitTicks;++j) if (splitMask&(1u<<j))
                                 cmd->ResolveQueryData(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,

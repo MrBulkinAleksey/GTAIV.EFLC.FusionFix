@@ -176,10 +176,30 @@ def shadow_work(batch, result):
             result[count + "_pct"] = round(100 * result[count] / result[total], 2)
 
 
+def endpoint_work(batch, result):
+    """Count accepted endpoint estimates separately from hits requiring fresh lighting."""
+    if "world_hits" in result and "refresh" in result:
+        result["world_saved"] = result["world_hits"] - result["refresh"]
+    for count, total in (("world_hits", "eligible"), ("world_saved", "eligible"),
+                         ("screen_hits", "screen_attempt"), ("endpoint_probe_hit", "endpoint_probe")):
+        if result.get(total) and count in result:
+            result[count + "_pct"] = round(100 * result[count] / result[total], 2)
+
+    # These are inclusive pass times on census frames. The world cache is
+    # queried inside the bounce passes and has no separate timestamp pair.
+    for name, fields in (("bounce", ("diffuse_or_unified_ms", "glossy_ms", "second_ms", "third_ms")),
+                         ("probes", ("probes_ms",)), ("async_probes", ("async_probes_ms",))):
+        if all(r.get(k) not in ("", None) for r in batch for k in fields):
+            values = sorted(sum(float(r[k]) for k in fields) for r in batch)
+            result[name + "_p50_ms"] = round(median(values), 6)
+            result[name + "_p95_ms"] = round(values[math.ceil(0.95 * len(values))-1], 6)
+
+
 def cache_report(rows):
     """Keep write contention separate from acceptance on the following frame."""
     columns = ("mode", "width", "height", "capacity_width", "capacity_height", "disable", "perf",
-               "sampling", "split_mask", "hit_batches", "film_queue", "film_slots", "camera_budget_ms", "camera_level")
+               "sampling", "split_mask", "hit_batches", "film_queue", "film_slots", "world_cache_bytes",
+               "camera_budget_ms", "camera_level")
     groups = defaultdict(list)
     for row in rows:
         if row.get("film_slots") in ("", None) or str(row.get("census", 1)) == "0":
@@ -208,9 +228,12 @@ def cache_report(rows):
                        "sobol_path", "sobol_sun",
                        "blue_path", "blue_sun",
                        "rough_parent_ray", "detailed_glossy_ray",
+                       "screen_attempt", "screen_hits", "endpoint_probe", "endpoint_probe_hit",
+                       "world_hits", "eligible", "refresh", "terminated", "reuse", "interpolated", "lookup",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)
+        endpoint_work(batch, result)
         shadow_work(batch, result)
         if result.get("hiz_candidates") and "hiz_oversize" in result:
             result["hiz_oversize_pct"] = round(100 * result["hiz_oversize"] / result["hiz_candidates"], 2)

@@ -80,6 +80,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **1c history** extends the confidence comparison (1048671) to retain a 6 m tile key only across consecutive matching source, geometry and caster hashes. The CPU tracks two generations (32 KiB). Reuse the same 16 KiB GPU constant slice and preserve overlapping tiles during camera grid shifts. Compare traffic emerging from shadow and intermittent headlamps at a fixed camera level.
 
+**1c diagnostics** report `world_saved_pct` excluding refreshes, `screen_hits_pct` and `endpoint_probe_hit_pct` over their own attempts in `dxr_audit.py`. Track allocated `world_cache_bytes`, inclusive bounce p50 and p95 and separate probe pass times. Use matched regular frames for final timing comparisons.
+
 **2a and 6a** use the fourth FP16 component of the independent GI guide. `dxrendpoint.hlsli` measures fresh luminance before the world cache blends history and neighbours. A negative sentinel excludes cache-only results while retaining true black. `ResampleGi` in `dxrreflections.hlsl` stores a log luminance bin, smoothed squared change and history length only with a valid reservoir. Reprojection, normal, depth and path checks precede any reduction. Compare unjittered motion against a quarter pixel and keep the same cell across rotating corner ties. Compare sampling masks 95, 2097247 and 3145823 (with 1a). Inspect `gi_taps`, `gi_reduced`, `gi_trace`, `gi_failed` and `gi_connected` alongside noise, energy and time. This stage reduces candidate evaluation. Primary ray count is unchanged.
 
 **5a** uses `PathRoughness` in `dxrflags.hlsli` before lobe selection in `dxrbsdf.hlsli`. `dxrpathqueue.hlsli` separates the output lobe from the preceding event for the third segment. Sampling mask 4194399 enables only this experiment on top of 95. Mask 7340127 combines 1a, 2a, 5a and 6a. Compare split and inline PT using `regularized_glossy`, second and third segment linear outputs and the high-sample reference. This trades highlight sharpness for reduced variance and can bias glossy transport.
@@ -117,6 +119,7 @@ A checked item means the code is present. Record CI and visual or performance re
 | 6b | Static review and DI confidence tests added | Pending | Compare motion, changing light support, correlation and ghosting |
 | 2b | Static review and eight-frame coverage tests added | Pending | Check motion, cut edges, odd resolutions, PT glossy coverage and Hybrid holds |
 | 3c instrumentation | Static review and shadow aggregation tests added | Pending | Map refresh cost and matched scene comparisons outstanding |
+| 1c diagnostics | Census aggregation tests added to CI | Pending | Compare saved evaluations, pass cost and allocated memory |
 | 1c history | Static review and re-entry and scrolling tests added | Pending | Measure sparse hits, disocclusion and camera grid boundaries |
 | 1c emitters | Static review and atlas transition tests added | Pending | Check signage and reflected light at positive and zero camera levels |
 | 1b storage | Static review and placement tests added | Pending | Compare retention, contention and memory traffic at equal capacity |

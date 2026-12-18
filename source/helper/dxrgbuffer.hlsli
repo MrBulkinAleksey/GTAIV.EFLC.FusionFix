@@ -43,7 +43,6 @@ static const uint CameraSubmerged = 2u;
 static const uint PrimaryWaterJob = 1u << 30;
 static const uint SpecularWaterJob = 1u << 31;
 RWStructuredBuffer<uint4> worldBounce : register(u42);
-static const uint WorldSlots = 1048576u, FilmLightingSlots = 262144u;
 RWTexture2D<float4> rasterHistoryA : register(u38);
 RWTexture2D<float4> rasterHistoryB : register(u39);
 RWTexture2D<float> rasterDepth : register(u40);
@@ -1705,6 +1704,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     hit = (HitInfo)0;
     light = 0.0;
     if (hybridInfo.y & SkipScreenLookup) return false;
+    if (!filtered) SamplingEvent(ScreenAttempt);
     uint face = (surface.moving || any(surface.shift != 0.0)) ? 0u : RasterFace(surface);
     if (!face) { if (filtered) SamplingEvent(30u); else ProfileEvent(12u); return false; }
     float3 relative = (ray.Origin-EyePosition())+surface.t*ray.Direction;
@@ -1777,7 +1777,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     float3 indirect = ambient*(1.0-weight);
     if (probeHistory && !(qualityFlags & 1u) && surface.t < 36.0 &&
         (parity == 22u || asfloat(s.geometry.x) >= 36.0))
-        indirect += ProbeBounceWeight*(1.0-hit.metallic)*saturate(hit.albedo)*CachedBounce(at,n);
+        indirect += ProbeBounceWeight*(1.0-hit.metallic)*saturate(hit.albedo)*CachedBounce(at,n,true);
     light = primary.rgb + indirect*(1.0-f0)*(1.0-hit.metallic);
     if (!HybridMatte(candidate)) light += SurfaceSkySpecular(n,-ray.Direction,hit.roughness,f0);
     return true;

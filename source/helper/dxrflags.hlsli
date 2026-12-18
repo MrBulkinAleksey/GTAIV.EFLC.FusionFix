@@ -84,6 +84,11 @@ DXR_FLAG SobolCamera = 536870912u;
 DXR_FLAG BlueCamera = 1073741824u;
 DXR_FLAG RoughParent = 2147483648u;
 
+// Two generations of uint4 records in a single GPU buffer.
+DXR_FLAG WorldSlots = 1048576u;
+DXR_FLAG FilmLightingSlots = 262144u;
+DXR_FLAG WorldCacheBytes = 2u*(WorldSlots+FilmLightingSlots)*16u;
+
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
 DXR_FLAG RasterDrawBytes = 40u;
@@ -211,7 +216,10 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(BlueSun,109,blue_sun) \
     X(RoughParentRay,110,rough_parent_ray) \
     X(DetailedGlossyRay,111,detailed_glossy_ray) \
-    X(WorldSecondTag,112,world_second_tag)
+    X(WorldSecondTag,112,world_second_tag) \
+    X(ScreenAttempt,113,screen_attempt) \
+    X(EndpointProbe,114,endpoint_probe) \
+    X(EndpointProbeHit,115,endpoint_probe_hit)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

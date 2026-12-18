@@ -125,7 +125,7 @@ struct RasterState
         double probeTicksPerMs;
         UINT splitMask, dormant, changedKeys, rebuilt, deferred, lateSun, rotatedSun, filmSlots;
         bool measureThreads;
-        UINT batches;
+        UINT batches, worldCacheBytes;
     } samples[FrameSlots]{};
     struct SourceFrame
     {
@@ -344,6 +344,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.independent = sample.cameraRays;
     lastTimings.cameraBudgetMs = sample.cameraRays ? UINT(sample.budget) : 0u;
     lastTimings.cameraLevel = (sample.hybrid>>HybridPressureShift)&HybridPressureMask;
+    lastTimings.worldCacheBytes = sample.worldCacheBytes;
     lastTimings.census = sample.census;
     lastTimings.events = {};
     lastTimings.samplingEvents = {};
@@ -570,6 +571,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             line += " sun_mask="+std::to_string(sample.sunMask);
             line += " sun_late="+std::to_string(sample.lateSun)+" sun_rotated="+std::to_string(sample.rotatedSun);
             line += " film_slots="+std::to_string(sample.filmSlots);
+            line += " world_cache_bytes="+std::to_string(sample.worldCacheBytes);
             line += " sun_changed_keys="+std::to_string(sample.changedKeys)+" sun_rebuilt="+
                 std::to_string(sample.rebuilt)+" sun_deferred_mask="+std::to_string(sample.deferred);
             line += " sun_dormant="+std::to_string(sample.dormant)+" split_mask="+std::to_string(sample.splitMask);
@@ -1076,7 +1078,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache) &&
             !r.worldCache && !r.worldFailed)
         {
-            try { r.worldCache = MakeBuffer(2u * (1048576u + 262144u) * 16u); }
+            try { r.worldCache = MakeBuffer(WorldCacheBytes); }
             catch (const std::exception& ex)
             {
                 r.worldFailed = true;

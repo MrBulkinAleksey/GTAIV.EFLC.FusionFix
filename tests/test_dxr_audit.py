@@ -1,0 +1,35 @@
+"""Regression cases for camera census reports from logs and replay CSVs."""
+import unittest
+
+from tools.dxr_audit import cache_report
+
+
+class EndpointReport(unittest.TestCase):
+    def test_weight_by_attempts_and_exclude_refreshes(self):
+        rows = [dict(film_slots="0", world_hits="4", eligible="5", refresh="2",
+                     screen_hits="1", screen_attempt="1", endpoint_probe_hit="0", endpoint_probe="0"),
+                dict(film_slots="0", world_hits="2", eligible="10", refresh="1",
+                     screen_hits="0", screen_attempt="3", endpoint_probe_hit="1", endpoint_probe="2")]
+        report, = cache_report(rows)
+        self.assertEqual(report["world_saved"], 3)
+        self.assertEqual(report["world_hits_pct"], 40)
+        self.assertEqual(report["world_saved_pct"], 20)
+        self.assertEqual(report["screen_hits_pct"], 25)
+        self.assertEqual(report["endpoint_probe_hit_pct"], 50)
+
+    def test_skip_missing_counters_and_zero_work(self):
+        report, = cache_report([dict(film_slots=0, eligible=0, world_hits=0, screen_hits=0),
+                                dict(film_slots=0, eligible=0, world_hits=0, refresh=0, screen_attempt=0)])
+        for metric in ("world_saved", "world_saved_pct", "world_hits_pct", "screen_hits_pct", "bounce_p50_ms"):
+            self.assertNotIn(metric, report)
+
+    def test_separate_allocations_and_sum_passes_before_percentiles(self):
+        rows = [dict(film_slots=0, world_cache_bytes=41943040, diffuse_or_unified_ms=a,
+                     glossy_ms=b, second_ms=1, third_ms=2) for a, b in ((8, 1), (1, 7))]
+        rows.append(dict(film_slots=0, world_cache_bytes=0))
+        rows.append(dict(film_slots=0, world_cache_bytes=41943040, census=0))
+        enabled, disabled = cache_report(rows)
+        self.assertEqual(enabled["frames"], 2)
+        self.assertEqual(enabled["bounce_p50_ms"], 11.5)
+        self.assertEqual(enabled["bounce_p95_ms"], 12)
+        self.assertEqual(disabled["frames"], 1)
