@@ -105,6 +105,7 @@ struct RasterState
     UINT lastQuality = 0, lastPerf = 0;
     CameraRoute reportedRoute{};
     UINT count = 0, billboardCount = 0, lastMode = 0, lastGiMode = 0, lastSampling = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
+    float lastCameraTarget = 0;
     UINT reports = 0, lastDisabled = 0, reportMode = 0;
     bool reportReduced = false;
     struct Sample
@@ -150,6 +151,7 @@ struct RasterState
     std::array<double,ComputeTicks-1> computeMs{};
     UINT computeFrames = 0;
     UINT measurements = 0, overBudget = 0;
+    CameraBudget cameraBudget{};
     float pressure = 0, windowPressure = 0;
     Sample window{};
     UINT windowMode = 0;
@@ -312,7 +314,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.window.splitMask != sample.splitMask || r.window.filmSlots != sample.filmSlots ||
         ((r.window.hybrid ^ sample.hybrid) & HybridInfo::Film) ||
         r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
-        (r.window.budget > 0) != (sample.budget > 0))
+        (sample.cameraRays ? r.window.budget != sample.budget : (r.window.budget > 0) != (sample.budget > 0)))
     {
         r.windowMode = mode;
         r.window = sample;
@@ -320,6 +322,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary = {};
         r.geometryChanges = r.motionChanges = r.lightChanges = r.resets = 0;
         r.fineChanges = r.fineFrames = 0;
+        r.cameraBudget = {};
         r.pressure = r.windowPressure = 0;
         r.budgetSum = 0;
         std::fill_n(r.elapsed,RasterTicks-1,0.0);
@@ -338,6 +341,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.giMode = sample.giMode;
     lastTimings.sampling = sample.hybrid >> HybridSamplingShift;
     lastTimings.independent = sample.cameraRays;
+    lastTimings.cameraBudgetMs = sample.cameraRays ? UINT(sample.budget) : 0u;
+    lastTimings.cameraLevel = (sample.hybrid>>HybridPressureShift)&HybridPressureMask;
     lastTimings.census = sample.census;
     lastTimings.events = {};
     lastTimings.samplingEvents = {};
@@ -415,19 +420,27 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     }
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
-    const bool adaptive = sample.budget > 0 && (sample.cameraRays ? mode == 21u : mode == 22u) &&
+    const bool adaptive = sample.budget > 0 && (mode == 22u || (sample.cameraRays && mode == 21u)) &&
         !(sample.options & Protocol::RasterDisable::Adaptive);
     if (adaptive)
     {
         const double ratio = double(ticks[RasterTicks-1]-ticks[0])*1000.0/(double(timestampFreq)*sample.budget);
-        r.budgetSum += ratio;
-        // A 60-frame feedback interval lasts 12 s at 5 FPS. React to
-        // sustained severe overruns early, ignoring isolated driver stalls.
-        r.overBudget = ratio > 2.0 ? r.overBudget+1u : 0u;
-        if (r.overBudget >= 6u)
+        if (sample.cameraRays)
         {
-            r.pressure = (std::min)(1.f,r.pressure+0.125f);
-            r.overBudget = 0;
+            r.cameraBudget.Observe(ratio);
+            r.pressure = r.cameraBudget.Pressure();
+        }
+        else
+        {
+            r.budgetSum += ratio;
+            // A 60-frame feedback interval lasts 12 s at 5 FPS. React to
+            // sustained severe overruns early, ignoring isolated driver stalls.
+            r.overBudget = ratio > 2.0 ? r.overBudget+1u : 0u;
+            if (r.overBudget >= 6u)
+            {
+                r.pressure = (std::min)(1.f,r.pressure+0.125f);
+                r.overBudget = 0;
+            }
         }
     }
     if (sample.cameraRays)
@@ -462,6 +475,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 if (feedback)
                 {
                     demand.previous.clear();
+                    demand.mode=mode;
                     demand.epoch=sample.epoch;
                     demand.frame=sample.frame;
                 }
@@ -485,7 +499,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                     unlit+=!row[7];
                     if (lamp.Flags&Protocol::LightFlags::Window) { ++windows; usedWindows+=row[7]!=0; }
                     if (feedback && (sample.hybrid&HybridInfo::Maps) && (lamp.Flags&(Protocol::LightFlags::Lamp|Protocol::LightFlags::OccludeFill)))
-                        demand.previous.push_back({lamp,LightDemand::Score(row[4],row[5],refresh,float(refreshMs))});
+                        demand.previous.push_back({lamp,LightDemand::Score(row[4],row[5],refresh,float(refreshMs)),row[4]+row[5]});
                     const auto binding=sources.bindings[i];
                     const UINT resolution=binding ? LampShadowCache::Address((binding&127u)-1u,0).size : 0u;
                     if (sample.profile && (feedback || refresh))
@@ -566,6 +580,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             line += " hit_batches="+std::to_string(sample.batches)+" capacity_width="+std::to_string(texWidth)+
                 " capacity_height="+std::to_string(texHeight);
             line += " film_queue="+std::to_string((sample.hybrid & HybridInfo::Film) != 0u);
+            line += " camera_budget_ms="+std::to_string(lastTimings.cameraBudgetMs);
+            line += " camera_level="+std::to_string(lastTimings.cameraLevel);
             line += " diffuse_pressure="+std::to_string(float((sample.hybrid>>HybridPressureShift)&HybridPressureMask)*0.125f);
             if (measuredAsync)
             {
@@ -613,9 +629,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     double total = 0;
     for (auto& ms : r.elapsed) { ms /= r.measurements; total += ms; }
     const double first = r.elapsed[10]+r.elapsed[11];
-    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, clouds/bins/join/fog/probes %.3f, direct %.3f, bounce %.3f, water %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f",
+    log("DX12 GPU mode %u %ux%u disable %u perf %u (60 samples): visibility %.3f, grid/material %.3f, clouds/bins/join/fog/probes %.3f, direct %.3f, bounce %.3f, water %.3f, composite %.3f, filter %.3f, total %.3f ms, pressure %.2f, target %.2f ms",
         mode,sample.width,sample.height,sample.options,sample.perf,r.elapsed[0]+r.elapsed[1],r.elapsed[2],r.elapsed[3]+r.elapsed[4]+r.elapsed[5]+r.elapsed[6]+r.elapsed[7],
-        r.elapsed[8],r.elapsed[9]+first+r.elapsed[12]+r.elapsed[13],r.elapsed[14],r.elapsed[15]+r.elapsed[17]+r.elapsed[18],r.elapsed[16],total,r.pressure);
+        r.elapsed[8],r.elapsed[9]+first+r.elapsed[12]+r.elapsed[13],r.elapsed[14],r.elapsed[15]+r.elapsed[17]+r.elapsed[18],r.elapsed[16],total,r.pressure,sample.budget);
     log("DX12 passes ms: join %.3f, clouds %.3f, fog %.3f, probes %.3f, bins %.3f, classify %.3f, first/unified %.3f, second %.3f, third %.3f, water %.3f, accumulate %.3f, final/post %.3f",
         r.elapsed[5],r.elapsed[3],r.elapsed[6],r.elapsed[7],r.elapsed[4],r.elapsed[9],first,r.elapsed[12],r.elapsed[13],r.elapsed[14],r.elapsed[15],r.elapsed[18]);
     log("DX12 shadow maps %.3f ms, clearcoat %.3f ms",r.elapsed[0],r.elapsed[17]);
@@ -701,7 +717,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             UINT(t.waveFrames),double(t.second)/r.measurements,double(t.third)/r.measurements,UINT(t.directFrames),UINT(t.lutFrames));
         r.secondary = {};
     }
-    if (adaptive)
+    if (adaptive && !sample.cameraRays)
     {
         const double ratio = r.budgetSum/r.measurements;
         if (ratio < 0.86) r.pressure = (std::max)(0.f,r.pressure-0.125f);

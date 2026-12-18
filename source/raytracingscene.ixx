@@ -315,6 +315,7 @@ namespace
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
     std::atomic<bool> profileRays{ false };
+    std::atomic<uint32_t> hybridBudgetMs{20}, pathBudgetMs{24};
     std::atomic<uint32_t> cameraSampling{Protocol::CameraSampling::Interactive};
     std::atomic<uint32_t> recordFrames{0};
     std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 }, disabledRaster{ 0 };
@@ -8287,9 +8288,10 @@ namespace
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
-        shared.Frame.Sampling = Protocol::IndependentCamera(view,currentRasterOptions) ? cameraSampling.load() : 0u;
-        if ((shared.Frame.Flags & Protocol::ReflectionFlags::Profile) && shared.Frame.FrameIndex%60u==0u &&
-            Protocol::IndependentCamera(view,currentRasterOptions))
+        const bool standaloneCamera = Protocol::IndependentCamera(view,currentRasterOptions);
+        shared.Frame.Sampling = standaloneCamera ? cameraSampling.load() : 0u;
+        shared.Frame.CameraBudgetMs = standaloneCamera ? (view == 21u ? hybridBudgetMs.load() : pathBudgetMs.load()) : 0u;
+        if ((shared.Frame.Flags & Protocol::ReflectionFlags::Profile) && shared.Frame.FrameIndex%60u==0u && standaloneCamera)
         {
             // BindWindowLights clears provisional outdoor fills that cannot
             // be associated with a pane. Retain the source mask for analysis
@@ -9022,6 +9024,8 @@ namespace
                         (independent ? Protocol::RasterDisable::ScreenInputs : 0u);
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
+                    hybridBudgetMs = std::clamp(reader.ReadInteger("DEBUG","RayTracingHybridBudgetMs",20),0,100);
+                    pathBudgetMs = std::clamp(reader.ReadInteger("DEBUG","RayTracingPathBudgetMs",24),0,100);
                     cameraSampling = uint32_t(reader.ReadInteger("DEBUG","RayTracingCameraSampling",Protocol::CameraSampling::Interactive)) &
                         Protocol::CameraSampling::Allowed;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;

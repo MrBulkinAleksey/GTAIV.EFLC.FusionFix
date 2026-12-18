@@ -2,11 +2,14 @@
 // away all the lighting in a 24 m cell. Keep a distinct cache domain.
 uint DiffuseSlot(float3 at, uint material)
 {
-    if (!(hybridInfo.x & HybridGI)) return ScreenSlot(at,material);
+    // Budgeted PT also uploads the 6 m motion grid. Keep its lighting
+    // separate from Hybrid and from the full-depth 24 m cache.
+    bool finePt = parity == 22u && CameraLoad() > 0u;
+    if (!(hybridInfo.x & HybridGI) && !finePt) return ScreenSlot(at,material);
     int2 xy = int2(floor((at.xy-gridOrigin.xy)/6.0));
     if (any(xy < 0) || any(xy >= 64)) return ScreenSlot(at,material);
     uint index = uint(xy.y*64+xy.x);
-    return material ^ cacheEpoch ^ irradianceCells[index>>2u][index&3u] ^ 0xf81e2d03u;
+    return material ^ cacheEpoch ^ irradianceCells[index>>2u][index&3u] ^ (finePt ? 0x0738f513u : 0xf81e2d03u);
 }
 
 // Full lighting key plus a secondary tag for position and normal collisions.
@@ -47,14 +50,11 @@ bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
 // Bridge an empty cell only between two recent samples on the same
 // nearly planar receiver. Never promote the interpolated result, so a
 // missed cell cannot propagate stale light beyond its two neighbours.
-bool BracketIrradiance(int3 cell, uint lightingKey, uint normalTag, float3 n, bool front,
-    float3 delta, out float3 value)
+bool BracketAxis(int3 cell, uint lightingKey, uint normalTag, float3 n, bool front,
+    float3 delta, uint axis, out float3 value)
 {
     value = 0.0;
-    float3 slope = abs(n);
-    uint axis = slope.x < slope.y ? 0u : 1u;
-    if (slope.z < slope[axis]) axis = 2u;
-    if (slope[axis] > 0.1) return false;
+    if (abs(n[axis]) > 0.1) return false;
     int3 stepCell = 0;
     stepCell[axis] = 1;
     int3 a = cell-stepCell, b = cell+stepCell;
@@ -69,10 +69,27 @@ bool BracketIrradiance(int3 cell, uint lightingKey, uint normalTag, float3 n, bo
     return true;
 }
 
-// Bits 4..7 carry eighths of the Hybrid diffuse budget pressure.
+bool BracketIrradiance(int3 cell, uint lightingKey, uint normalTag, float3 n, bool front,
+    float3 delta, out float3 value)
+{
+    float3 slope = abs(n);
+    uint axis = slope.x < slope.y ? 0u : 1u;
+    if (slope.z < slope[axis]) axis = 2u;
+    if (BracketAxis(cell,lightingKey,normalTag,n,front,delta,axis,value)) return true;
+    // A horizontal floor or vertical wall offers another tangent pair.
+    // Avoid the second pair on low-load or strongly tilted surfaces.
+    if (CameraLoad() < 4u) return false;
+    uint a = (axis+1u)%3u, b = (axis+2u)%3u;
+    axis = slope[a] < slope[b] ? a : b;
+    if (!BracketAxis(cell,lightingKey,normalTag,n,front,delta,axis,value)) return false;
+    SamplingEvent(SpatialIrradiance);
+    return true;
+}
+
+// Keep ray-range heuristics separate from the global effects budget.
 float DiffusePressure()
 {
-    return float((hybridInfo.x >> HybridPressureShift) & HybridPressureMask) * 0.125;
+    return float(CameraLoad()) * 0.125;
 }
 
 // Trace one weighted local shadow for a matte endpoint. A bright occluded
@@ -251,6 +268,9 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
         dot(h.worldNormal,view)>0.4 && coneWidth>=0.25;
     if (broad && segment == 1u && parity == 22u && (giMode & RasterIndependent)) matte = true;
+    // Only cache direct illumination for a continuing diffuse path. This
+    // expands reuse on dry masonry without caching view-dependent lobes.
+    if (more && broad && CameraLoad() >= 4u && coneWidth >= 0.5) matte = true;
     // A view-dependent full BRDF cannot be promoted as irradiance.
     // Keep the terminal lookup for early termination of a continuation.
     bool canTerminate = more && allowTermination && (giMode & RasterHistoryValid) && coneWidth >= size;
@@ -292,7 +312,18 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (canTerminate)
         {
             uint fullKey = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
-            if (((fullKey+frame)&3u) != 0u && LoadIrradiance(fullKey,tag,irr,age) && age <= 2u)
+            bool reuseFull = false;
+            if (((fullKey+frame)&3u) != 0u)
+            {
+                reuseFull = LoadIrradiance(fullKey,tag,irr,age) && age <= 2u;
+                // Two agreeing terminal samples may also replace a path.
+                // Keep the 1-in-4 refresh and never promote spatial estimates.
+                [branch] if (!reuseFull && CameraLoad() >= 5u && broad &&
+                    !(hybridInfo.x & SkipWorldInterpolation))
+                    reuseFull = BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,
+                        frac(at/size)-0.5,irr);
+            }
+            if (reuseFull)
             {
                 terminated = true;
                 ProfileEvent(23u);

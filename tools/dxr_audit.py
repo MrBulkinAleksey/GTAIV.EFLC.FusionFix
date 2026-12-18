@@ -154,7 +154,7 @@ def read_registers(path):
 def cache_report(rows):
     """Keep write contention separate from acceptance on the following frame."""
     columns = ("mode", "width", "height", "capacity_width", "capacity_height", "disable", "perf",
-               "sampling", "split_mask", "hit_batches", "film_queue", "film_slots")
+               "sampling", "split_mask", "hit_batches", "film_queue", "film_slots", "camera_budget_ms", "camera_level")
     groups = defaultdict(list)
     for row in rows:
         if row.get("film_slots") in ("", None) or str(row.get("census", 1)) == "0":
@@ -167,6 +167,8 @@ def cache_report(rows):
                        "hiz_candidates", "hiz_oversize", "gi_fresh", "gi_above_legacy", "zero_hemisphere",
                        "zero_throughput", "zero_face", "zero_diffuse_avoided", "refresh_diffuse", "refresh_glossy",
                        "reflected_dominant", "reflected_tail", "glass_water", "world_empty", "world_other_key",
+                       "quarter_skipped", "quarter_repaired", "short_path_one", "short_path_two",
+                       "spatial_irradiance", "reduced_draws", "far_hemisphere",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)
@@ -188,9 +190,10 @@ def queue_report(rows, registers):
     for row in rows:
         if row.get("split_mask") in ("", None) or str(row.get("census", 1)) == "0":
             continue
-        key = tuple(row.get(k, "") for k in ("mode", "width", "height", "disable", "perf", "sampling", "split_mask"))
+        key = tuple(row.get(k, "") for k in ("mode", "width", "height", "disable", "perf", "sampling",
+                                             "split_mask", "camera_budget_ms", "camera_level"))
         groups[key].append(row)
-    for (mode, width, height, disable, perf, sampling, mask), batch in groups.items():
+    for (mode, width, height, disable, perf, sampling, mask, budget, level), batch in groups.items():
         for flag, pipeline, companion, threads, counters, part, total in QUEUES:
             if not int(mask) & flag:
                 continue
@@ -214,7 +217,7 @@ def queue_report(rows, registers):
                 companion = "ShadePtSun"
             for name in (pipeline, companion):
                 result = dict(mode=mode, width=width, height=height, disable=disable, perf=perf,
-                              sampling=sampling, split_mask=mask,
+                              sampling=sampling, split_mask=mask, camera_budget_ms=budget, camera_level=level,
                               pipeline=name, frames=len(valid), timed=len(timed))
                 if timed:
                     values = [float(r[part]) if name == pipeline else float(r[total])-float(r[part])
@@ -255,6 +258,9 @@ def main():
                 if not batch:
                     continue
                 print("census", flag)
+                if "camera_level" in batch[0]:
+                    print("target ms", batch[0]["camera_budget_ms"], "levels",
+                          sorted({int(r["camera_level"]) for r in batch}))
                 for r in batch:
                     r["lighting_ms"] = sum(float(r[k + "_ms"]) for k in
                                            ("shadow_maps", "direct", "diffuse_or_unified", "glossy", "second", "third"))

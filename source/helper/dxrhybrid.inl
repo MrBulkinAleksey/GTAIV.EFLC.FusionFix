@@ -41,7 +41,7 @@ void CreateHybridMaps()
     device->CreateDepthStencilView(m.depth.Get(),nullptr,m.dsv->GetCPUDescriptorHandleForHeapStart());
 }
 
-HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool active, bool cameraRays, bool useMaps, LogFunction log)
+HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool active, bool cameraRays, bool useMaps, UINT level, LogFunction log)
 {
     HybridInfo info{};
     auto& r = raster;
@@ -77,7 +77,12 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     }
     info.features |= HybridInfo::Maps;
     const float sunLength=std::sqrt(SunCache::Dot(cb.sunDirection,cb.sunDirection));
-    if ((active || cb.parity==22u) && cb.sunIntensity>0.f && sunLength>1.e-5f && std::isfinite(sunLength))
+    // Camera PT already traces primary sunlight. Trade cascade rebuilds
+    // for additional diffuse visibility queries under sustained load.
+    const bool allCascades = (scene.Frame()->Sampling & Protocol::CameraSampling::AllCascades)!=0;
+    const unsigned levels = allCascades || level<3 ? SunCache::Count :
+        active ? (level<6 ? 3u : 2u) : (level<5 ? 2u : 0u);
+    if (levels && (active || cb.parity==22u) && cb.sunIntensity>0.f && sunLength>1.e-5f && std::isfinite(sunLength))
     {
         uint32_t keys[SunCache::Count]{};
         float axis[3]{};
@@ -85,7 +90,7 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
         scene.SunKeys(cb.eyePosition,axis,(scene.Frame()->Sampling & Protocol::CameraSampling::LegacySunKeys)!=0,keys);
         m.sun.Prepare(cb.eyePosition,axis,scene.Frame()->SceneEpoch,cb.frame,keys,
             (cb.flags&Protocol::ReflectionFlags::ResetCache)!=0,cb.parity,
-            !(scene.Frame()->Sampling & Protocol::CameraSampling::AllCascades));
+            !allCascades,levels);
     }
     else m.sun={};
     const bool bounded = cb.lightCount && scene.LampCasters(m.casters);
@@ -94,11 +99,11 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     {
         const auto& light=cb.lights[i];
         if (!r.receivers.Reaches(light.Position,1.f/light.InverseRadius+std::abs(light.HalfSpacing))) continue;
-        demand[i]=(disabled & Protocol::RasterDisable::LampFeedback) ? 1.f :
-            r.demand.Weight(light,cb.frame,scene.Frame()->SceneEpoch);
+        demand[i]=((disabled & Protocol::RasterDisable::LampFeedback) || r.demand.mode!=cb.parity) ? 1.f :
+            r.demand.Weight(light,cb.frame,scene.Frame()->SceneEpoch,level);
     }
     m.lamps.Prepare(info,{cb.lights,cb.lightCount},cb.eyePosition,cb.gridOrigin,
-        r.geometryKeys,bounded ? nullptr : r.movingKeys,cb.frame,scene.Frame()->SceneEpoch,m.casters,demand);
+        r.geometryKeys,bounded ? nullptr : r.movingKeys,cb.frame,scene.Frame()->SceneEpoch,m.casters,demand,level);
     return info;
 }
 

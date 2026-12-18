@@ -144,7 +144,7 @@ namespace DxrReflections
             c[2]=a[0]*b[1]-a[1]*b[0];
         }
         void Prepare(const float* eye,const float* sun,uint32_t scene,uint32_t frame,
-            const uint32_t* keys,bool cut,uint32_t mode=0,bool adaptive=false)
+            const uint32_t* keys,bool cut,uint32_t mode=0,bool adaptive=false,unsigned levels=Count)
         {
             const bool fresh=cut || epoch!=scene || mode!=demandMode;
             if (fresh || !adaptive)
@@ -163,7 +163,8 @@ namespace DxrReflections
                 const unsigned i=n<2?n:2+(n-2+frame%3)%3;
                 auto& s=state[i];
                 auto& p=projection[i];
-                if (dormant&(1u<<i))
+                // No transform means ray visibility, even during a blend.
+                if (i>=levels || (dormant&(1u<<i)))
                 {
                     s.valid=false;
                     p={};

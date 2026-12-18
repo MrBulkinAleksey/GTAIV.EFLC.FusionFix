@@ -115,11 +115,11 @@ namespace DxrReflections
 
     struct LightDemand
     {
-        struct Entry { RenderScene::Light light; float weight; };
+        struct Entry { RenderScene::Light light; float weight; uint32_t tests=0; };
         std::vector<Entry> previous;
-        uint32_t epoch=0,frame=0;
+        uint32_t epoch=0,frame=0,mode=0;
 
-        float Weight(const RenderScene::Light& source,uint32_t current,uint32_t generation) const
+        float Weight(const RenderScene::Light& source,uint32_t current,uint32_t generation,unsigned level=0) const
         {
             if (generation!=epoch || current-frame>120u) return 1.f;
             for (const auto& entry:previous)
@@ -127,7 +127,13 @@ namespace DxrReflections
                 const auto& l=entry.light;
                 if (l.Flags==source.Flags && l.InverseRadius==source.InverseRadius &&
                     !std::memcmp(l.Position,source.Position,sizeof(l.Position)) &&
-                    !std::memcmp(l.Direction,source.Direction,sizeof(l.Direction))) return entry.weight;
+                    !std::memcmp(l.Direction,source.Direction,sizeof(l.Direction)))
+                {
+                    // Include ray fallbacks in demand so an evicted source can
+                    // return at the next census without requiring a map hit.
+                    if (level>=3 && entry.tests < (level>=6 ? 2048u : 512u)) return 0.f;
+                    return entry.weight;
+                }
             }
             return 1.f;
         }

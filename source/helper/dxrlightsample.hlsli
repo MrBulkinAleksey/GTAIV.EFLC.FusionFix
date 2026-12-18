@@ -1,3 +1,8 @@
+uint CameraLoad()
+{
+    return (hybridInfo.x >> HybridPressureShift) & HybridPressureMask;
+}
+
 struct LightDraws
 {
     float4 low, high;
@@ -28,13 +33,22 @@ LightDraws BeginDraws(inout LightIterator it, float3 n, bool enabled, bool prima
         if (w<4u) { d.low[w&3u]=mass; lowCount[w&3u]=count; }
         else { d.high[w&3u]=mass; highCount[w&3u]=count; }
     }
+    // Change the draw count before building the proposal. NextDraw uses
+    // this same count for stratification and inverse-probability weights.
+    uint level = CameraLoad();
     uint budget = primary ? 6u : 3u;
+    if (level >= 3u)
+    {
+        if (primary) budget = level >= 6u && parity == 21u ? 3u : 4u;
+        else budget = level >= 7u && parity == 21u ? 1u : 2u;
+    }
     if (candidates < 2u*budget) return d;
     // One quarter uniform by light count keeps every nonempty leaf reachable.
     float floorMass = max(1e-8,dot(d.low+d.high,float4(1,1,1,1))/(3.0*candidates));
     d.low += lowCount*floorMass;
     d.high += highCount*floorMass;
     SamplingEvent(2u);
+    if (level >= 3u) SamplingEvent(ReducedDraws);
     it.sampleTree = true;
     d.count = budget;
     d.remaining = budget;

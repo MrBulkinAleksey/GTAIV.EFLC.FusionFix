@@ -44,7 +44,7 @@ DXR_FLAG RasterCoverageLayer = 1u << 30;
 DXR_FLAG RasterDecalGloss = 1u << 31;
 DXR_FLAG RasterGiMask = RasterGiSeed | RasterGiReuse;
 
-// hybridInfo.x. Bits 4..7 contain diffuse pressure in eighths.
+// hybridInfo.x. Bits 4..7 contain independent camera pressure in eighths.
 DXR_FLAG HybridPressureShift = 4u;
 DXR_FLAG HybridPressureMask = 15u;
 DXR_FLAG HybridMaps = 1u;
@@ -126,7 +126,14 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(WorldEmpty,60,world_empty) \
     X(WorldOtherKey,61,world_other_key) \
     X(WorldStale,62,world_stale) \
-    X(ZeroDiffuseAvoided,63,zero_diffuse_avoided)
+    X(ZeroDiffuseAvoided,63,zero_diffuse_avoided) \
+    X(QuarterSkipped,64,quarter_skipped) \
+    X(QuarterRepaired,65,quarter_repaired) \
+    X(ShortPathOne,66,short_path_one) \
+    X(ShortPathTwo,67,short_path_two) \
+    X(SpatialIrradiance,68,spatial_irradiance) \
+    X(ReducedDraws,69,reduced_draws) \
+    X(FarHemisphere,70,far_hemisphere)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

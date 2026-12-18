@@ -13,6 +13,29 @@
 
 namespace DxrReflections
 {
+    // Consume fenced GPU samples only. Require sustained load before changing
+    // the sampling rate, and restore detail more slowly than we remove it.
+    struct CameraBudget
+    {
+        unsigned level=0, over=0, under=0;
+        void Observe(double ratio)
+        {
+            over = ratio > 1.08 ? over+1 : 0;
+            under = ratio < 0.86 ? under+1 : 0;
+            if (over >= (ratio > 1.5 ? 6u : 12u))
+            {
+                level=(std::min)(8u,level+1);
+                over=0;
+            }
+            if (under >= 24)
+            {
+                if (level) --level;
+                under=0;
+            }
+        }
+        float Pressure() const { return float(level)*0.125f; }
+    };
+
     struct HitQueueLayout
     {
         static constexpr uint32_t Limit = (192u << 20) / HitPacketBytes;
@@ -73,10 +96,13 @@ namespace DxrReflections
         {
             return ShadowLayout::LampAddress(2u+6u*slot+face);
         }
+        using FaceKeys = std::array<uint32_t,6>;
         struct Tile
         {
             float position[3]{}, inverseRadius=0;
             uint32_t epoch=0, key=0, frame=0, seen=0, faces=0;
+            FaceKeys keys{};
+            bool bounded=false;
             bool valid=false;
             bool Matches(const Light& l,uint32_t scene) const
             {
@@ -122,7 +148,7 @@ namespace DxrReflections
 
         void Prepare(HybridInfo& info, std::span<const Light> lights, const float* eye,
             const float* origin, const uint32_t* geometry, const uint32_t* moving, uint32_t frame, uint32_t epoch,
-            std::span<const DxrScene::LampCaster> casters = {}, std::span<const float> demand = {})
+            std::span<const DxrScene::LampCaster> casters = {}, std::span<const float> demand = {}, unsigned level=0)
         {
             namespace F = RenderScene::LightFlags;
             info.lights[0]=info.lights[1]=info.refresh=0;
@@ -185,7 +211,10 @@ namespace DxrReflections
             };
             constexpr unsigned ranges[]={0,8,32,Static};
             unsigned admitted[3]{};
-            struct Pending { unsigned id,slot,faces; uint32_t motion,age; };
+            // Reserve alternating slots for cube bakes and moving casters.
+            // Deferred static cubes stay unbound until the draw completes.
+            const unsigned period = level>=6 ? 4u : level>=3 ? 2u : 1u;
+            struct Pending { unsigned id,slot,faces,dirty; uint32_t age; FaceKeys keys; };
             Pending pending{};
             // Resolve at most one dirty overlay after ranking. Rotate by
             // age so continuous movement at the nearest light cannot starve
@@ -207,18 +236,17 @@ namespace DxrReflections
                     lo[a]=std::clamp(int(std::floor((pos-radius)/24.f)),0,15);
                     hi[a]=std::clamp(int(std::floor((pos+radius)/24.f)),0,15);
                 }
-                uint32_t key=0,motion=0,faces=0;
+                uint32_t key=0,faces=0;
                 for (int y=lo[1];y<=hi[1];++y)
                     for (int x=lo[0];x<=hi[0];++x)
                     {
                         const int cell=y*16+x;
                         key=(key^geometry[cell])*16777619u;
-                        if (moving) motion=(motion^moving[cell])*16777619u;
                     }
                 auto& base=tiles[slot];
                 if (!base.Matches(l,epoch) || base.key!=key || frame-base.frame>=240u)
                 {
-                    if (info.refresh&1u) continue;
+                    if ((info.refresh&1u) || frame%period) continue;
                     for (unsigned j=0;j<Static;++j)
                         if (!claimed[j] && tiles[j].Matches(l,epoch)) tiles[j].valid=false;
                     schedule(0,slot,i,key,63u);
@@ -229,25 +257,32 @@ namespace DxrReflections
                 ++tiers[tier];
                 bindings[i]=slot+1;
                 // With incomplete bounds never assume an empty face.
+                FaceKeys keys{};
                 if (moving) faces=63u;
                 else for (const auto& caster:casters)
                     if (caster.Overlaps(l.Position,radius+0.05f))
                     {
-                        faces|=Faces(caster,l.Position);
-                        motion+=caster.key;
+                        const unsigned affected=Faces(caster,l.Position);
+                        faces|=affected;
+                        for (unsigned f=0;f<6;++f)
+                            if (affected&(1u<<f)) keys[f]=(keys[f]^caster.key)*16777619u;
                     }
                 if (!faces) continue;
                 bindings[i]|=faces<<11u;
                 const unsigned layer=reserve(Static,Static+Dynamic,l);
                 if (layer==Static+Dynamic) { fallbackFaces+=std::popcount(faces); continue; }
                 auto& overlay=tiles[layer];
-                const bool update=!overlay.Matches(l,epoch) || overlay.key!=motion ||
-                    faces!=overlay.faces || frame-overlay.frame>=4u || moving;
+                // Keep untouched faces only for the same projection. Expire
+                // the entire overlay periodically for deforming casters.
+                unsigned dirty=faces;
+                if (!moving && overlay.bounded && overlay.Matches(l,epoch) && frame-overlay.frame<4u)
+                    for (unsigned f=0;f<6;++f)
+                        if ((overlay.faces&(1u<<f)) && overlay.keys[f]==keys[f]) dirty&=~(1u<<f);
                 claimed[layer]=true;
-                if (update)
+                if (dirty)
                 {
                     const uint32_t age=overlay.Matches(l,epoch)?frame-overlay.frame:UINT32_MAX;
-                    if (!pending.faces || age>pending.age) pending={i,layer,faces,motion,age};
+                    if (!pending.faces || age>pending.age) pending={i,layer,faces,dirty,age,keys};
                     fallbackFaces+=std::popcount(faces);
                     continue;
                 }
@@ -255,10 +290,16 @@ namespace DxrReflections
                 bindings[i]|=(layer-Static+1)<<7u;
                 ++overlays;
             }
-            if (pending.faces)
+            if (pending.faces && (period==1 || (frame&1u)))
             {
-                schedule(1,pending.slot,pending.id,pending.motion,pending.faces);
-                tiles[pending.slot].seen=frame;
+                auto& tile=tiles[pending.slot];
+                const uint32_t lastFull = tile.frame;
+                schedule(1,pending.slot,pending.id,0,pending.dirty);
+                if (pending.dirty!=pending.faces) tile.frame=lastFull;
+                tile.faces=pending.faces;
+                tile.bounded=!moving;
+                tile.keys=pending.keys;
+                tile.seen=frame;
                 bindings[pending.id]|=(pending.slot-Static+1)<<7u;
                 fallbackFaces-=std::popcount(pending.faces);
                 ++overlays;

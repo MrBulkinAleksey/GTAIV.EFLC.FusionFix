@@ -803,12 +803,19 @@ bool HybridMatte(HitInfo h)
         ((hybridInfo.x & HybridDiffuseRate) && (hybridInfo.x & HybridFullPressure) && OrdinaryDiffuseReceiver(h) && h.roughness >= 0.65);
 }
 
-float CameraAmbientWeight()
+float CameraAmbientWeight(HitInfo h)
 {
     if (parity == 22u) return 0.0;
-    // The host hemisphere carries baked room light. Use the same split
-    // for primary shading, continuation throughput and cache reconstruction.
-    return (hybridInfo.x & HybridGI) ? lerp(0.35,0.65,saturate(interiorFactor)) : 0.65;
+    // The host hemisphere carries baked room light. Fade distant matte
+    // surfaces into that estimate before removing their continuation.
+    // Use this same split at the primary, the BSDF and the screen cache.
+    float weight = (hybridInfo.x & HybridGI) ? lerp(0.35,0.65,saturate(interiorFactor)) : 0.65;
+    if (CameraLoad() >= 5u && (hybridInfo.x & HybridDiffuseRate) && HybridMatte(h))
+    {
+        float endDistance = 84.0 - 12.0*float(CameraLoad()-5u);
+        weight = lerp(weight,1.0,smoothstep(0.6*endDistance,endDistance,h.t));
+    }
+    return weight;
 }
 
 bool SurfaceSupportsHistoryReuse(HitInfo h)
@@ -1662,10 +1669,15 @@ void RenderBillboards(RayDesc ray, float reach, uint2 wordsLeft, uint2 pixel, in
 
 // The primary hit comes from the G-buffer. Sample one continuation per
 // vertex, alternating glossy and cosine lobes with probability compensation.
-bool RasterRepresentative(uint2 p)
+uint2 RasterSamplePixel(uint2 p)
 {
     uint2 base = p & ~1u;
-    return all(p == base + RasterPhaseOffset(frame,base));
+    return base + RasterPhaseOffset(frame,base);
+}
+
+bool RasterRepresentative(uint2 p)
+{
+    return all(p == RasterSamplePixel(p));
 }
 
 // Only receivers with a guide can sample a mesh emitter explicitly.
@@ -1759,7 +1771,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     hit.t = surface.t;
     float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
     float3 ambient = hit.albedo*ambientColor*ambientScale*lerp(1.0,0.85,saturate(0.5-0.5*n.z));
-    float weight = CameraAmbientWeight();
+    float weight = CameraAmbientWeight(candidate);
     // Hybrid already includes the probe term for nearby primary hits.
     // The matte path already carries its broad environment lobe.
     float3 indirect = ambient*(1.0-weight);
@@ -2360,7 +2372,7 @@ void ShadeRaster(uint3 tid : SV_DispatchThreadID)
                     if (!shadowAge) gLampHistory = uint4(old.x,uint2(prev),index+1u);
                 }
             }
-            float ambient = traceBounce ? CameraAmbientWeight() : 1.0;
+            float ambient = traceBounce ? CameraAmbientWeight(hit) : 1.0;
             colour = RebuiltLight(hit,pos,-ray.Direction,PrimaryLightOptions(index,parity == 22u,ambient)) + interiorBoost;
             if (CameraOutput() >= CameraSunDiffuse && CameraOutput() <= CameraLocal)
                 WriteCameraOutput(p,gCameraDirect);
@@ -2587,6 +2599,15 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
         return 0u;
     }
     hit = RasterMaterial(s);
+    if (parity == 21u && CameraLoad() >= 5u && CameraAmbientWeight(hit) >= 1.0)
+    {
+        // Keep the receiver valid for direct lighting, SIGMA and the
+        // motion guides. Zero indirect energy is a measured value here.
+        StoreSignal(p,FreshSignal(0.0,0.0));
+        if (giMode & RasterCompact) StoreSpecSignal(p,FreshSignal(0.0,0.0));
+        SamplingEvent(FarHemisphere);
+        return 0u;
+    }
     bool roughStatic = SurfaceSupportsHistoryReuse(hit);
 
     // Rotate the expensive sample over a static 2x2 cell. Reproject only
@@ -2640,7 +2661,22 @@ uint PrepareBounce(uint2 p, out HitInfo hit)
     return 1u;
 #else
     uint steps = parity == 22u ? 3u : 1u;
-    if (steps > 1u && (giMode & RasterAdaptive) && !(giMode & RasterIndependent))
+    if (steps > 1u && (giMode & RasterIndependent) && CameraLoad() > 0u &&
+        (giMode & RasterHistoryValid) && !(hybridInfo.x & ReferenceFrame))
+    {
+        // Select the terminal vertex before shading so it receives full
+        // lighting. Never drop already weighted continuation jobs.
+        float demand = DiffusePressure();
+        bool broad = BroadDielectric(hit) && hit.t > 4.0 && !RefreshShadow(index);
+        float reduction = broad ? demand * lerp(1.0,1.9,smoothstep(4.0,24.0,hit.t)) :
+            demand * smoothstep(0.25,0.65,hit.roughness);
+        if (hit.coatCode || hit.flakes || hit.vehicleOwner || hit.metallic >= 0.5 || hit.customPbr)
+            reduction = 0.0;
+        float phase = float(Hash(index ^ (frame*0x3c6ef35fu)) & 65535u)/65536.0;
+        steps -= uint(floor(reduction+phase));
+        if (steps < 3u) RasterCount(13u);
+    }
+    else if (steps > 1u && (giMode & RasterAdaptive) && !(giMode & RasterIndependent))
     {
         RayDesc ray = CameraSegment(p);
         float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
@@ -2676,12 +2712,20 @@ void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
     if (reuse)
     {
         ClearBounceCell(p);
-        reuse = SurfaceSupportsHistoryReuse(hit) && !RefreshShadow(index);
+        // A terminal estimate includes ambient and guided emission. Never
+        // mix it into a reservoir containing direct-only first vertices.
+        reuse = SurfaceSupportsHistoryReuse(hit) && !RefreshShadow(index) &&
+            !(parity == 22u && steps == 1u && CameraLoad() > 0u);
         if (reuse)
         {
             float z = hit.t*dot(worldToClip[3].xyz,ray.Direction);
             lightingSurface[p>>1u] = float4(PackOctNormal(hit.worldNormal),z,0.0);
         }
+    }
+    if (parity == 22u && CameraLoad() > 0u)
+    {
+        if (steps == 1u) SamplingEvent(ShortPathOne);
+        else if (steps == 2u) SamplingEvent(ShortPathTwo);
     }
     float firstDistance;
     float3 bounce = RasterTransport(ray,hit,index,p,reuse,steps,firstDistance,queuedJob);
@@ -2755,6 +2799,49 @@ void TraceRasterBounce(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 #endif
 }
 
+// Shade a rotating quarter of smooth diffuse regions. The compact queues
+// still carry full-resolution pixel indices, keeping depth, direct light,
+// motion, and the denoiser guides at camera resolution.
+bool QuarterReceiver(HitInfo h)
+{
+    if (parity == 21u)
+        return (hybridInfo.x & HybridDiffuseRate) && HybridMatte(h);
+    return parity == 22u && CameraLoad() >= 6u && BroadDielectric(h) && h.t > 8.0;
+}
+
+bool ClassifyGlossy(uint index, HitInfo h, float3 direction, out float chance)
+{
+    uint seed = Hash(index ^ (frame*0x85ebca6bu));
+    float3 f0, diffuse;
+    bool coated;
+    float film, specWeight;
+    return SelectRasterLobe(h,h.worldNormal,direction,SharpFilmShare(h),seed,f0,diffuse,coated,film,specWeight,chance);
+}
+
+bool SharedDiffuseSample(uint2 p, uint2 owner, HitInfo h)
+{
+    uint i = owner.y*renderSize.x+owner.x;
+    RasterSurface s = rasterSurfaces[p.y*renderSize.x+p.x];
+    RasterSurface other = rasterSurfaces[i];
+    if ((other.material.y & (1u<<31u)) || litComposite[owner].a <= 0.0 ||
+        s.panes.x != 0x3fffffffu || other.panes.x != 0x3fffffffu ||
+        RasterPaneDistance(s) > 0.0 || RasterPaneDistance(other) > 0.0 ||
+        !CompatibleRasterFilter(s,other) || RefreshShadow(i)) return false;
+    HitInfo neighbor = RasterMaterial(other);
+    if (!QuarterReceiver(neighbor) || abs(neighbor.t-h.t) > max(0.025,0.008*h.t) ||
+        dot(h.worldNormal,neighbor.worldNormal) < 0.97 || abs(h.roughness-neighbor.roughness) > 0.15)
+        return false;
+    // A PT representative may have selected a glossy job. Keep an
+    // independent diffuse sample in that case, using the classifier RNG.
+    if (parity == 22u)
+    {
+        RayDesc camera = CameraSegment(owner);
+        float chance;
+        if (ClassifyGlossy(i,neighbor,camera.Direction,chance)) return false;
+    }
+    return true;
+}
+
 // One job per pixel. Each tile groups both lobes by material and lobe
 // axis octant. The two queues grow from opposite ends of one buffer.
 groupshared uint classifyBins[32];
@@ -2786,9 +2873,22 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         {
             active = true;
             uint index = p.y*renderSize.x+p.x;
-            // Keep both lobes at full rate on sharp and coated surfaces.
-            if (!h.coatCode && !h.flakes && h.roughness >= 0.35 && (giMode & RasterNrd) && ((p.x ^ p.y ^ frame) & 1u) &&
-                !((giMode & RasterGiMask) && RasterRepresentative(p)) && !RefreshShadow(index))
+            bool quarter = CameraLoad() >= 4u && (giMode & RasterNrd) && (giMode & RasterHistoryValid) &&
+                QuarterReceiver(h) && !RefreshShadow(index);
+            bool skip = false;
+            if (quarter)
+            {
+                uint2 owner = RasterSamplePixel(p);
+                [branch] if (any(p != owner)) skip = SharedDiffuseSample(p,owner,h);
+                if (skip) SamplingEvent(QuarterSkipped);
+            }
+            else
+            {
+                // Keep both lobes at full rate on sharp and coated surfaces.
+                skip = !h.coatCode && !h.flakes && h.roughness >= 0.35 && (giMode & RasterNrd) && ((p.x ^ p.y ^ frame) & 1u) &&
+                    !((giMode & RasterGiMask) && RasterRepresentative(p)) && !RefreshShadow(index);
+            }
+            if (skip)
             {
                 active = false;
                 StoreSignal(p, float4(0, 0, 0, MissingBounce));
@@ -2798,11 +2898,8 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
             {
                 RayDesc ray = CameraSegment(p);
                 packed = index | (steps<<30u);
-                uint seed = Hash(index ^ (frame*0x85ebca6bu));
-                float3 f0, diffuse;
-                bool coated;
-                float film, specWeight, chance;
-                glossy = SelectRasterLobe(h,h.worldNormal,ray.Direction,SharpFilmShare(h),seed,f0,diffuse,coated,film,specWeight,chance);
+                float chance;
+                glossy = ClassifyGlossy(index,h,ray.Direction,chance);
                 if (chance == 1.0) SamplingEvent(ZeroDiffuseAvoided);
                 // Sort by the lobe axis. Only the consuming shader samples the actual direction.
                 float3 d = glossy ? reflect(ray.Direction,h.worldNormal) : h.worldNormal;

@@ -41,9 +41,14 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
         float sumWD = 0.0, sumWS = 0.0;
         float2 sumLengths = 0.0;
         static const int2 offs[4] = { int2(-1,0), int2(1,0), int2(0,-1), int2(0,1) };
-        [unroll] for (uint k = 0u; k < 4u; ++k)
+        // The opposite corner of a 2x2 cell cannot reach its sample with
+        // four axial taps. Add exactly that tap for quarter-rate receivers.
+        bool diagonal = CameraLoad() >= 4u && QuarterReceiver(receiver) &&
+            all(RasterSamplePixel(p) != p);
+        [unroll] for (uint k = 0u; k < 5u; ++k)
         {
-            int2 q = int2(p) + offs[k];
+            if (k == 4u && !diagonal) continue;
+            int2 q = k == 4u ? int2(RasterSamplePixel(p)) : int2(p) + offs[k & 3u];
             if (any(q < 0) || any(q >= int2(renderSize))) continue;
             uint2 uq = uint2(q);
             float4 nSig = CurrentSignal(uq);
@@ -64,6 +69,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
                 {
                     float3 nBase = max(float3(UnpackHalf2(ns.geometry.z), UnpackHalf2(ns.geometry.w).x), 0.04);
                     float3 nRad = demod ? (nSig.rgb / nBase) : nSig.rgb;
+                    if (k == 4u) SamplingEvent(QuarterRepaired);
                     sumLengths.x += neighborLengths.x * w;
                     sumD += nRad * w;
                     sumWD += w;

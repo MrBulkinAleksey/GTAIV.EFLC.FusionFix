@@ -175,7 +175,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         ray.Direction = DiffuseDirection(n,xi);
         confidence *= DiffuseConfidence(n,ray.Direction,separate ? 1.0 : 1.0-chance);
         // Match the analytic fraction in ShadeRaster for both Hybrid profiles.
-        float diffuseScale = (parity == 21u && k == 0u) ? 1.0-CameraAmbientWeight() : 1.0;
+        float diffuseScale = (parity == 21u && k == 0u) ? 1.0-CameraAmbientWeight(h) : 1.0;
         if (coated) diffuse *= (1.0-film)*(1.0-CoatFresnel(h,dot(n,ray.Direction)));
         throughput *= diffuse*(diffuseScale/(separate ? 1.0 : 1.0-chance));
     }

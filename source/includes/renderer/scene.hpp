@@ -886,7 +886,7 @@ namespace RenderScene
         float HeightFog[4];
         uint32_t SecondaryDistant[4]; // bit per Far sprite replaced by a camera billboard
         uint32_t Sampling; // CameraSampling flags, zero retains the previous estimator
-        uint32_t SamplingReserved;
+        uint32_t CameraBudgetMs; // Independent camera GPU target. Zero disables feedback.
     };
     static_assert(offsetof(FrameData, Sampling) + 8 == sizeof(FrameData));
 

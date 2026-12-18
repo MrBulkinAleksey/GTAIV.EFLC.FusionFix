@@ -674,6 +674,7 @@ namespace SceneReplay
         for (auto name : Timing::InvocationNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::DetailNames) std::fprintf(csv,",%s",name);
         for (auto name : Timing::SamplingNames) std::fprintf(csv,",%s",name);
+        std::fprintf(csv,",camera_budget_ms,camera_level");
         std::fputc('\n',csv);
         std::array<std::array<double,Samples>,1+Timing::Count> columns{};
         auto prefix = [&](const char* stat, const Timing& t) {
@@ -715,13 +716,14 @@ namespace SceneReplay
                 std::fputc(',',csv);
                 if (t.census) std::fprintf(csv,"%u",value);
             }
+            std::fprintf(csv,",%u,%u",t.cameraBudgetMs,t.cameraLevel);
             std::fputc('\n',csv);
         }
         for (auto& values : columns) std::sort(values.begin(),values.end());
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
             for (const auto& values : columns) std::fprintf(csv,",%.6f",reduce(values));
-            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+12;++j) std::fputc(',',csv);
+            for (size_t j=0;j<=Timing::EventCount+Timing::DetailCount+Timing::SamplingCount+Timing::InvocationCount+14;++j) std::fputc(',',csv);
             std::fputc('\n',csv);
         };
         summary("mean",[](const auto& values) {
@@ -741,7 +743,7 @@ namespace SceneReplay
         const bool replay = argc>=2 && std::wstring_view(argv[1])==L"--scene-replay";
         const bool benchmark = argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark";
         const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
-        Require(argc>=4 && argc<=(replay ? 11 : benchmark ? 10 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
+        Require(argc>=4 && argc<=((replay || benchmark) ? 11 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
         if (std::wstring_view(argv[1])==L"--scene-demo")
         {
@@ -794,6 +796,9 @@ namespace SceneReplay
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
         Require(!(benchmark || study) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
+        const bool overrideBudget = benchmark && argc==11;
+        const uint32_t cameraBudget = overrideBudget ? Number(argv[10]) : 0u;
+        Require(cameraBudget<=100u,"camera GPU budget must be 0 to 100 ms");
         const bool overrideSampling = (benchmark || replay) && argc>9;
         uint32_t sampling = 0;
         Require(!overrideSampling || RS::Archive::ParseMask(argv[9],RS::CameraSampling::Allowed,sampling),
@@ -846,6 +851,7 @@ namespace SceneReplay
             {
                 Require(RS::IndependentCamera(mode,packet->RasterDisabled),"sampling needs an independent camera");
                 f.Sampling = sampling;
+                if (overrideBudget) f.CameraBudgetMs = cameraBudget;
             }
             if (overrideMask)
             {
@@ -879,6 +885,7 @@ namespace SceneReplay
                     (packet->RasterDisabled & RS::RasterExperiment::NoClouds);
                 f.Sampling = RS::CameraSampling::Reference;
                 f.Flags &= ~(RS::ReflectionFlags::HistoryValid | RS::ReflectionFlags::Adaptive | RS::ReflectionFlags::Reservoirs);
+                f.CameraBudgetMs = 0;
                 f.TargetMs = 0.f;
             }
             Require(player->camera.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log),

@@ -304,6 +304,7 @@ namespace DxrReflections
             "emitter_height_reject","diffuse_thinned","film_skipped","far_guides","guides","windows","receiver_empty","geometry_changes","motion_changes"};
         static constexpr size_t EventCount = sizeof(EventNames)/sizeof(EventNames[0]);
         bool independent = false, census = false;
+        UINT cameraBudgetMs = 0, cameraLevel = 0;
         std::array<UINT,EventCount> events{};
         static constexpr const char* SamplingNames[]={"ris_primary","ris_secondary","tree_receivers",
             "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused",
@@ -1204,10 +1205,21 @@ namespace DxrReflections
                         fog.cloud.InvStep[0] = -1.f;
                     }
                 }
-                // Independent cameras have their own history. They never
-                // inherit the combined pass's reflection history bit.
+                // Keep independent camera feedback separate from the reflection
+                // allowance that also controls glass layers and volumetrics.
+                const float cameraTarget = cameraRays && !(cameraSampling & Protocol::CameraSampling::Reference) &&
+                    !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) && frame->CameraBudgetMs <= 100u ?
+                    float(frame->CameraBudgetMs) : 0.f;
+                const bool sameBudget = cameraTarget > 0 && raster.windowMode == frame->Fx.Debug &&
+                    raster.window.cameraRays && raster.window.budget == cameraTarget &&
+                    raster.window.width == width && raster.window.height == height &&
+                    (raster.window.hybrid>>HybridSamplingShift) == cameraSampling &&
+                    raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
+                    raster.window.epoch == frame->SceneEpoch;
+                const UINT cameraLevel = sameBudget ? raster.cameraBudget.level : 0u;
                 const bool rasterConsecutive = sceneView && rasterView && !resetCache && (frame->Flags & F::HistoryValid) &&
                     raster.lastQuality == cb.qualityFlags && raster.lastPerf == disabled &&
+                    raster.lastCameraTarget == cameraTarget &&
                     raster.lastSampling == cameraSampling && raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
                     raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
                 if (fog.cache && (rasterConsecutive || (cb.flags & F::HistoryValid)) && lastFogSlices > 0.f)
@@ -1225,6 +1237,13 @@ namespace DxrReflections
                     (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache);
                 const bool hybrid = sceneView && cameraRays && frame->Fx.Debug == 21u;
                 const bool hashLighting = hybrid || worldCache || rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
+                // DiffuseSlot also keys the film cache when diffuse reuse is disabled.
+                const bool fineGrid = hybrid ? !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI) :
+                    frame->Fx.Debug == 22u && cameraLevel > 0;
+                auto* fine = worldCache && fineGrid ? &raster.irradiance[cb.frame&1u] : nullptr;
+                if (!fine) raster.haveIrradiance = false;
+                if (fine) *fine = {};
+                const bool localLights = fine && cameraLevel > 0;
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
@@ -1271,6 +1290,8 @@ namespace DxrReflections
                         for (int j = 0; j < 3; ++j)
                             lightKey = lightKey * 16777619u + quantize(l.Position[j]) + quantize(l.Color[j]) * 257u +
                                 quantize(l.Direction[j]) * 65537u;
+                    if (localLights)
+                        fine->AddLight(l.Position[0]-cb.gridOrigin[0],l.Position[1]-cb.gridOrigin[1],radius,lightKey);
                     for (int y = y0; y <= y1; ++y)
                         for (int x = x0; x <= x1; ++x)
                         {
@@ -1302,10 +1323,6 @@ namespace DxrReflections
                 }
                 const UINT beforeGeometry=raster.geometryChanges, beforeMotion=raster.motionChanges;
                 uint32_t geometryKeys[256]{}, movingKeys[256]{};
-                auto* fine = hybrid && worldCache && !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI)
-                    ? &raster.irradiance[cb.frame&1u] : nullptr;
-                if (!fine) raster.haveIrradiance = false;
-                if (fine) *fine = {};
                 if (hashLighting)
                 {
                     scene.StaticKeys(cb.gridOrigin,geometryKeys);
@@ -1323,7 +1340,7 @@ namespace DxrReflections
                         raster.movingKeys[i] = movingKeys[i];
                         raster.lightKeys[i] = cb.cellKeys[i];
                         cb.cellKeys[i] ^= geometryKeys[i]*0x85ebca6bu;
-                        if (fine) raster.baseCells[i] = cb.cellKeys[i];
+                        if (fine) raster.baseCells[i] = localLights ? geometryKeys[i]*0x85ebca6bu : cb.cellKeys[i];
                         cb.cellKeys[i] ^= movingKeys[i]*0x9e3779b9u;
                     }
                     if (fine)
@@ -1452,20 +1469,13 @@ namespace DxrReflections
                     if (independent) cb.giMode |= RasterIndependent;
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= RasterRepair;
                 }
-                auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,useLampMaps,log);
+                auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,useLampMaps,cameraLevel,log);
                 hybridInfo.features |= cameraSampling << HybridSamplingShift;
                 if (hybrid && (hybridInfo.features & HybridInfo::GI) && !(scene.RasterDisabled() & Protocol::RasterDisable::DiffuseRate))
                     hybridInfo.features |= HybridDiffuseRate;
                 if (hybrid && (hybridInfo.features & HybridInfo::Film) && !(scene.RasterDisabled() & Protocol::RasterDisable::FilmRate))
                     hybridInfo.features |= HybridFilmRate;
-                // Keep Hybrid feedback out of the global pressure that affects
-                // reflection detail, glass layers, headlights and volumetrics.
-                if (hybrid && requested > 0.f && (cb.giMode & RasterAdaptive) && (hybridInfo.features & HybridInfo::GI) &&
-                    raster.windowMode == 21u && raster.window.cameraRays && raster.window.budget > 0.f &&
-                    raster.window.width == width && raster.window.height == height &&
-                    (raster.window.hybrid>>HybridSamplingShift) == cameraSampling && raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
-                    raster.window.epoch == frame->SceneEpoch)
-                    hybridInfo.features |= UINT(raster.pressure*8.f) << HybridPressureShift;
+                hybridInfo.features |= cameraLevel << HybridPressureShift;
                 // Collect a complete census once per window in normal play.
                 // Profiling mode counts every frame, including independent PT.
                 if (census)
@@ -2307,7 +2317,7 @@ namespace DxrReflections
                         rememberGrid();
                         // The legacy reflection allowance can be as low as 3 ms.
                         // A full camera pass needs a whole-frame target.
-                        const float pathTarget = hybrid && requested > 0.f ? (std::max)(requested,1000.f/60.f) :
+                        const float pathTarget = cameraRays ? cameraTarget :
                             frame->Fx.Debug == 22u ? (std::max)(requested,16.f) : requested;
                         const auto& maps=raster.shadows.lamps;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode,
@@ -2365,6 +2375,7 @@ namespace DxrReflections
                         raster.lastQuality = cb.qualityFlags;
                         raster.lastPerf = disabled;
                         raster.lastMode = frame->Fx.Debug;
+                        raster.lastCameraTarget = cameraTarget;
                         raster.lastSampling = cameraSampling;
                         raster.lastGiMode = cb.giMode;
                         raster.lastDisabled = scene.RasterDisabled();

@@ -6,8 +6,8 @@
 namespace RenderScene
 {
     // One 6 m key per tile inside the 384 m light grid. The coarse grid
-    // remains authoritative for direct shadows and path tracing. Only the
-    // short-lived diffuse cache uses this finer moving-caster footprint.
+    // remains authoritative for direct shadows. Only short-lived diffuse
+    // lighting uses this finer footprint for lights and moving casters.
     struct IrradianceGrid
     {
         static constexpr int Side = 64;
@@ -22,6 +22,17 @@ namespace RenderScene
             for (int j=(std::max)(0,cy-1);j<=(std::min)(Side-1,cy+1);++j)
                 for (int i=(std::max)(0,cx-1);i<=(std::min)(Side-1,cx+1);++i)
                     cells[j*Side+i] += hash;
+        }
+        // Clip the whole influence rectangle, including paired sources.
+        // Quantize only after clipping to avoid out-of-range conversions.
+        void AddLight(float x, float y, float radius, uint32_t key)
+        {
+            if (!(radius>0.f && std::isfinite(radius) && std::isfinite(x) && std::isfinite(y))) return;
+            auto cell=[](float v) { return int(std::clamp(std::floor(v/6.f),-1.f,float(Side))); };
+            const int x0=(std::max)(0,cell(x-radius)), x1=(std::min)(Side-1,cell(x+radius));
+            const int y0=(std::max)(0,cell(y-radius)), y1=(std::min)(Side-1,cell(y+radius));
+            for (int j=y0;j<=y1;++j)
+                for (int i=x0;i<=x1;++i) cells[j*Side+i]+=key*0x85ebca6bu;
         }
         uint32_t Combine(const uint32_t (&coarse)[256], const IrradianceGrid* previous=nullptr)
         {

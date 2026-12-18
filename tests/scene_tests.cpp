@@ -109,6 +109,21 @@ TEST(scene_irradiance_limits_motion_and_keeps_static_changes)
     CHECK(updated.Combine(coarse,&stationary)==16u);
 }
 
+TEST(scene_irradiance_limits_light_invalidation_to_reachable_tiles)
+{
+    RS::IrradianceGrid grid{}, reverse{};
+    grid.AddLight(5,5,2,7);
+    grid.AddLight(387,382,4,11);
+    grid.AddLight(-100,0,1,13);
+    CHECK(grid.cells[0] && grid.cells[1] && grid.cells[64] && grid.cells[65]);
+    CHECK(!grid.cells[2] && !grid.cells[128] && grid.cells[4095]);
+    reverse.AddLight(387,382,4,11);
+    reverse.AddLight(5,5,2,7);
+    uint32_t base[256]{};
+    grid.Combine(base);
+    CHECK(reverse.Combine(base,&grid)==0);
+}
+
 TEST(scene_irradiance_clips_moving_objects_at_grid_edges)
 {
     uint32_t coarse[256]{};
@@ -426,6 +441,7 @@ TEST(scene_fog_and_sampling_round_trip_with_older_frames)
         frame.NearClip = 0.05f;
         frame.FarClip = 4500.f;
         frame.Sampling = RS::CameraSampling::Interactive;
+        frame.CameraBudgetMs = 24u;
         frame.HeightFog[0] = 0.002f;
         frame.HeightFog[1] = 0.01f;
         frame.HeightFog[2] = 1.2f;
@@ -456,6 +472,7 @@ TEST(scene_fog_and_sampling_round_trip_with_older_frames)
         A::Reader reader(file.get());
         reader.Next(*packet);
         CHECK(frame.Sampling == (format<8 ? 0u : RS::CameraSampling::Interactive));
+        CHECK(frame.CameraBudgetMs == (format<8 ? 0u : 24u));
         CHECK(frame.HeightFog[0] == (format==6 ? 0.f : 0.002f));
         CHECK(frame.HeightFog[3] == (format==6 ? 0.f : 0.7f));
         CHECK(frame.SecondaryDistant[3] == (format==6 ? 0u : (1u << 31)));
@@ -723,6 +740,31 @@ TEST(scene_height_lists_and_receiver_bounds)
     CHECK(volume.Reaches(eye,1.f));
 }
 
+TEST(scene_camera_budget_limits_spikes_and_recovers_slowly)
+{
+    DxrReflections::CameraBudget budget{};
+    auto feed=[&](unsigned n, double ratio) {
+        for (unsigned i=0;i<n;++i) budget.Observe(ratio);
+    };
+    feed(5,3.0);
+    feed(1,1.0);
+    feed(11,1.15);
+    CHECK(!budget.level);
+    feed(1,1.15);
+    CHECK(budget.level==1);
+    feed(6,2.0);
+    CHECK(budget.level==2);
+    feed(90,2.0);
+    CHECK(budget.level==8 && budget.Pressure()==1.f);
+    feed(23,0.5);
+    feed(2,0.95);
+    CHECK(budget.level==8);
+    feed(24,0.8);
+    CHECK(budget.level==7);
+    feed(240,0.5);
+    CHECK(!budget.level);
+}
+
 TEST(scene_lamp_feedback_survives_reordering_only_within_the_epoch)
 {
     DxrReflections::LightDemand feedback{};
@@ -737,6 +779,9 @@ TEST(scene_lamp_feedback_survives_reordering_only_within_the_epoch)
     feedback.previous.push_back({lights[2],feedback.Score(0,200000,false)});
     std::swap(lights[2],lights[1]);
     CHECK(feedback.Weight(lights[1],60,0)>1.f);
+    CHECK(feedback.Weight(lights[1],60,0,8)==0.f);
+    feedback.previous.front().tests=2048u;
+    CHECK(feedback.Weight(lights[1],60,0,8)>1.f);
     CHECK(feedback.Weight(lights[2],60,0)==1.f && feedback.Weight(lights[1],60,1)==1.f);
     CHECK(feedback.Weight(lights[1],121,0)==1.f);
     CHECK(feedback.Score(100000,0,true)<feedback.Score(100000,0,false));
@@ -950,6 +995,19 @@ TEST(scene_sun_keys_track_only_depth_casters_in_light_space)
     CHECK(tiny[0] && tiny[1] && !tiny[2] && !tiny[3] && !tiny[4]);
 }
 
+TEST(scene_sun_budget_unbinds_disabled_cascades_and_rebuilds_on_return)
+{
+    DxrReflections::SunCache cache{};
+    float eye[3]{},sun[3]{0,0,1};
+    uint32_t keys[5]{};
+    cache.Prepare(eye,sun,1,1,keys,false,21,true);
+    cache.Prepare(eye,sun,1,2,keys,false,21,true,2);
+    CHECK(!(cache.mask & (28u | (28u<<5))));
+    CHECK(!cache.projection[2].axis[2] && !cache.state[4].valid);
+    cache.Prepare(eye,sun,1,3,keys,false,21,true,3);
+    CHECK(cache.state[2].valid && (cache.rebuilt&4u));
+}
+
 TEST(scene_sun_feedback_sleeps_and_rebuilds_without_stale_depth)
 {
     using Cache=DxrReflections::SunCache;
@@ -1104,6 +1162,32 @@ TEST(scene_lamp_cache_preserves_static_world_when_casters_move)
     l.Flags=RS::LightFlags::Fill|RS::LightFlags::OccludeFill;
     draw(16);
     CHECK(cache.bindings[0]!=0);
+}
+
+TEST(scene_lamp_budget_defers_updates_and_preserves_unchanged_faces)
+{
+    DxrReflections::LampShadowCache cache{};
+    DxrReflections::HybridInfo info{};
+    float eye[3]{}, origin[2]{-192,-192};
+    uint32_t geometry[256]{};
+    RS::Light lights[1]{};
+    lights[0].Flags=RS::LightFlags::Lamp;
+    lights[0].Color[0]=1;
+    lights[0].InverseRadius=0.125f;
+    DxrScene::LampCaster casters[] = {{{4,0,0},{5,1,1},1u},{{0,0,4},{1,1,5},2u}};
+    auto draw=[&](unsigned frame) {
+        cache.Prepare(info,lights,eye,origin,geometry,nullptr,frame,1,casters,{},8);
+        for (unsigned j=0;j<2;++j) if (info.refresh&(1u<<j)) cache.Complete(j);
+        return info.refresh;
+    };
+    CHECK(!draw(3) && !cache.bindings[0]);
+    CHECK(draw(4)==1 && cache.fallbackFaces==2);
+    CHECK(draw(5)==2 && cache.jobs[1].faces==17u);
+    ++casters[1].key;
+    CHECK(!draw(6) && cache.fallbackFaces==2 && !cache.overlays);
+    CHECK(draw(7)==2 && cache.jobs[1].faces==16u && cache.overlays==1);
+    CHECK(!draw(8) && !cache.fallbackFaces);
+    CHECK(draw(9)==2 && cache.jobs[1].faces==17u);
 }
 
 TEST(scene_lamp_unscheduled_motion_requires_rays_only_on_affected_faces)

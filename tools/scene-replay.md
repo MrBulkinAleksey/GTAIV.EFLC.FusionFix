@@ -67,7 +67,7 @@ Import-Csv direct.csv,grouped.csv | Where-Object stat -eq p50 | Format-Table sou
 
 The optional view defaults to 21 and also accepts 22. The frame defaults to the last record. After restoring the archive the player holds geometry, lights, camera and jitter fixed. It advances the frame index and temporal history, discards the initial draw and 128 warmup frames to populate the stationary lamp cache and collect two solar cascade demand samples, then collects 60 completed frames. Each CSV contains samples, mean, median and nearest-rank p95 for total time and 19 direct queue intervals in milliseconds. Each percentile is computed independently. Disabled stages can still show timestamp overhead. A unified first bounce appears in `diffuse_or_unified_ms`. Missing or stale timestamps fail the run.
 
-An optional final sampling mask (any sum of distinct flags 1, 2, 4, 8, 16, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144 and 524288) overrides the recorded setting for independent cameras. Specify the preceding arguments as well. Compare the same mode, frame and disable mask, first without the new paths, then with all six enabled. Use 31 against 95 to isolate diffuse PT roulette. Use a separate census run to see how often each path ran. For [split dispatch comparisons](dxr-scene.md#measuring-split-dispatches) compare 95 with 223, 351, 607, 1119, 2143, 4191, 8287 and 16479 separately. Use 32735 to activate the original comparison switches. The five cache and lighting diagnostics are independent. The frame limit does not apply to masks.
+An optional sampling mask (any sum of distinct flags 1, 2, 4, 8, 16, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144 and 524288) overrides the recorded setting for independent cameras. Specify the preceding arguments as well. Compare the same mode, frame and disable mask, first without the new paths, then with all six enabled. Use 31 against 95 to isolate diffuse PT roulette. Use a separate census run to see how often each path ran. For [split dispatch comparisons](dxr-scene.md#measuring-split-dispatches) compare 95 with 223, 351, 607, 1119, 2143, 4191, 8287 and 16479 separately. Use 32735 to activate the original comparison switches. The five cache and lighting diagnostics are independent. The frame limit does not apply to masks.
 
 ```powershell
 Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene base.csv 22 180 0 0 1 0" -Wait
@@ -89,6 +89,20 @@ Repeat with mask 536870912 to pin covers and 553648128 to pin covers with page-s
 The CSV appends a `census` flag and 112 counters. Detailed events are populated on sampled frames, or every frame with the profile flag. The first four counters are available on every independent frame. A blank cell indicates an uncollected event or a timing summary row. See [independent frame diagnostics](dxr-scene.md#independent-frame-diagnostics) for interpretation.
 
 These GPU intervals cover shadow maps through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.
+
+### Compare camera budgets
+
+For an independent camera, append a GPU target in milliseconds after the sampling mask on `--scene-benchmark`. Omitting the argument retains the recorded target. Zero disables the controller. Use the same recording and frame to compare [camera load levels](dxr-scene.md#independent-camera-gpu-targets).
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene hybrid-base.csv 21 180 0 0 1 95 0" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene hybrid-budget.csv 21 180 0 0 1 95 20" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene pt-base.csv 22 180 0 0 1 95 0" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-benchmark street.ffscene pt-budget.csv 22 180 0 0 1 95 24" -Wait
+python tools/dxr_audit.py --benchmarks hybrid-base.csv hybrid-budget.csv pt-base.csv pt-budget.csv
+```
+
+Check `camera_budget_ms` and `camera_level` on individual samples. A changing level means the window includes adaptation. Use another full census run for event counts. Compare both median and p95 GPU times with the budget off and on. Verify frame pacing separately in the game.
 
 ### Repeat a PT comparison
 
