@@ -315,6 +315,7 @@ namespace
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
     std::atomic<bool> profileRays{ false };
+    std::atomic<uint32_t> cameraSampling{Protocol::CameraSampling::Interactive};
     std::atomic<uint32_t> recordFrames{0};
     std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 }, disabledRaster{ 0 };
     std::atomic<bool> legacyFog{ false };
@@ -8286,6 +8287,7 @@ namespace
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
+        shared.Frame.Sampling = Protocol::IndependentCamera(view,currentRasterOptions) ? cameraSampling.load() : 0u;
         if ((shared.Frame.Flags & Protocol::ReflectionFlags::Profile) && shared.Frame.FrameIndex%60u==0u &&
             Protocol::IndependentCamera(view,currentRasterOptions))
         {
@@ -9020,6 +9022,8 @@ namespace
                         (independent ? Protocol::RasterDisable::ScreenInputs : 0u);
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
+                    cameraSampling = uint32_t(reader.ReadInteger("DEBUG","RayTracingCameraSampling",Protocol::CameraSampling::Interactive)) &
+                        Protocol::CameraSampling::Interactive;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     legacyFog = reader.ReadInteger("DEBUG", "RayTracingLegacyFog", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,

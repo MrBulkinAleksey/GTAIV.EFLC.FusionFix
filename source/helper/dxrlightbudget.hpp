@@ -9,6 +9,33 @@
 
 namespace DxrReflections
 {
+    // Eight leaves in the same order as the dense cluster masks. Keep
+    // special emitters outside the proposal so they are visited exactly once.
+    struct LightProposal
+    {
+        struct Node { float lo[3], power, hi[3], inverseRadius; };
+        Node nodes[8]{};
+        uint32_t masks[8]{};
+
+        void Add(uint32_t slot, const RenderScene::Light& l)
+        {
+            using namespace RenderScene::LightFlags;
+            if ((l.Flags & (Fill | MovingSource | Emergency | FixedSource)) ||
+                (l.HalfSpacing > 0.f && (l.Flags & Spot))) return;
+            auto& mask = masks[slot/32];
+            auto& box = nodes[slot/32];
+            for (unsigned k=0; k<3; ++k)
+            {
+                box.lo[k] = mask ? (std::min)(box.lo[k],l.Position[k]) : l.Position[k];
+                box.hi[k] = mask ? (std::max)(box.hi[k],l.Position[k]) : l.Position[k];
+            }
+            box.power += (std::max)({0.f,l.Color[0],l.Color[1],l.Color[2]});
+            box.inverseRadius = mask ? (std::min)(box.inverseRadius,l.InverseRadius) : l.InverseRadius;
+            mask |= 1u << (slot%32);
+        }
+    };
+    static_assert(sizeof(LightProposal) == 288);
+
     // One bit per height interval, relative to a snapped origin. An empty
     // cell can demote a shadow-map request but never suppress a fog light,
     // a ray hit, a water surface or an imported effect outside the grid.

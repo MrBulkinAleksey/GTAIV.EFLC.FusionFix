@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 50;
+    constexpr uint32_t Version = 51;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -811,6 +811,13 @@ namespace RenderScene
     static_assert(offsetof(MaterialInputs, Normals) == 512 && offsetof(MaterialInputs, FractionScale) == 640);
     static_assert(offsetof(MaterialInputs, CoverageFamily) == 672 && offsetof(MaterialInputs, CutoutReference) == 688);
 
+    namespace CameraSampling
+    {
+        constexpr uint32_t Direct=1u, Secondary=2u, Tree=4u, MovingShadows=8u, MirrorLayer=16u;
+        constexpr uint32_t Interactive=Direct|Secondary|Tree|MovingShadows|MirrorLayer;
+        constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging
+    }
+
     struct FrameData
     {
         // Row-major 4x4 matrices (column-vector convention: clip = mul(WorldToClip, float4(world, 1)))
@@ -868,8 +875,10 @@ namespace RenderScene
         // exponential height falloff, opacity exponent, eye altitude scale.
         float HeightFog[4];
         uint32_t SecondaryDistant[4]; // bit per Far sprite replaced by a camera billboard
+        uint32_t Sampling; // CameraSampling flags, zero retains the previous estimator
+        uint32_t SamplingReserved;
     };
-    static_assert(offsetof(FrameData, SecondaryDistant) + sizeof(FrameData::SecondaryDistant) == sizeof(FrameData));
+    static_assert(offsetof(FrameData, Sampling) + 8 == sizeof(FrameData));
 
     enum class Status : uint32_t { Waiting, Ready, Unsupported, Failed };
     struct MeshResult

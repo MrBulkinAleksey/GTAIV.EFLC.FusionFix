@@ -14,7 +14,8 @@ static_assert(FrameCounterWords == 112);
 static constexpr UINT SourceWords = 8;
 static constexpr UINT GroupStart = FrameCounterWords + Protocol::MaxLights*SourceWords;
 static constexpr UINT GroupWords = 5;
-static constexpr UINT FrameCounterBytes = (GroupStart + 6*GroupWords)*sizeof(UINT);
+static constexpr UINT SamplingStart = GroupStart + 6*GroupWords;
+static constexpr UINT FrameCounterBytes = (SamplingStart + UINT(RasterTimings::SamplingCount))*sizeof(UINT);
 static constexpr UINT FrameCounterReadback = FeedbackReadback + FeedbackSize;
 static constexpr UINT RasterReadbackStride = FrameCounterReadback + FrameCounterBytes;
 struct RasterState
@@ -73,7 +74,7 @@ struct RasterState
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
     bool failed = false, visibilityFailed = false, filterFailed = false, canReduce = false, pending[FrameSlots]{};
-    UINT count = 0, billboardCount = 0, lastMode = 0, lastGiMode = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
+    UINT count = 0, billboardCount = 0, lastMode = 0, lastGiMode = 0, lastSampling = 0, lastFrame = 0, lastWidth = 0, lastHeight = 0;
     UINT reports = 0, lastDisabled = 0, reportMode = 0;
     bool reportReduced = false;
     struct Sample
@@ -267,7 +268,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         sample.width != activeWidth || sample.height != activeHeight ||
         sample.options != scene.RasterDisabled() || sample.perf != frame->Fx.DisabledOptimizations) return;
     if (r.windowMode != mode || r.window.width != sample.width || r.window.height != sample.height ||
-        r.window.cameraRays != sample.cameraRays || r.window.profile != sample.profile || r.window.options != sample.options || r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
+        (r.window.hybrid>>11u) != (sample.hybrid>>11u) || r.window.cameraRays != sample.cameraRays ||
+        r.window.profile != sample.profile || r.window.options != sample.options ||
+        r.window.perf != sample.perf || r.window.epoch != sample.epoch ||
         (r.window.budget > 0) != (sample.budget > 0))
     {
         r.windowMode = mode;
@@ -295,6 +298,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.independent = sample.cameraRays;
     lastTimings.census = sample.census;
     lastTimings.events = {};
+    lastTimings.samplingEvents = {};
     for (UINT i=0; i<RasterTicks-1; ++i)
     {
         lastTimings.ms[i] = double(ticks[i+1]-ticks[i])*1000.0/double(timestampFreq);
@@ -339,6 +343,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         const auto* events = counters + FrameCounterReadback/sizeof(UINT);
         auto& t = r.secondary;
         std::copy_n(events,FrameCounterWords,lastTimings.events.begin());
+        std::copy_n(events+SamplingStart,RasterTimings::SamplingCount,lastTimings.samplingEvents.begin());
         if (!r.measurements) t.firstFrame = sample.frame;
         t.gpu[r.measurements] = double(ticks[RasterTicks-1]-ticks[0])*1000.0/double(timestampFreq);
         for (size_t i=0;i<RasterTimings::Count;++i)
@@ -441,6 +446,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             line += " gpu_ms="+std::to_string(t.gpu[r.measurements]);
             line += " lamp_maps="+std::to_string(sample.lampMaps);
             line += " lamp_refreshes="+std::to_string(sample.refreshed);
+            line += " sampling="+std::to_string(sample.hybrid>>11u);
+            for (size_t i=0;i<RasterTimings::SamplingCount;++i)
+                line+=" "+std::string(RasterTimings::SamplingNames[i])+"="+std::to_string(lastTimings.samplingEvents[i]);
             line += " film_queue="+std::to_string((sample.hybrid & HybridInfo::Film) != 0u);
             line += " diffuse_pressure="+std::to_string(float((sample.hybrid>>4)&15u)*0.125f);
             if (measuredAsync)

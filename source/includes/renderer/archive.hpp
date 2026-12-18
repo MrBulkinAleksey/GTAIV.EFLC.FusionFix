@@ -15,7 +15,7 @@ namespace RenderScene::Archive
     struct Header
     {
         uint32_t magic = 0x43534646u; // FFSC
-        uint32_t format = 7, protocol = Version, frameBytes = sizeof(FrameData);
+        uint32_t format = 8, protocol = Version, frameBytes = sizeof(FrameData);
         uint32_t instanceBytes = sizeof(Instance), count = 0;
     };
     struct Record
@@ -243,8 +243,10 @@ namespace RenderScene::Archive
                  (h.format == 4 && (h.protocol == 44 || h.protocol == 45)) ||
                  (h.format == 5 && h.protocol == 46) ||
                  (h.format == 6 && h.protocol == 47) ||
-                 (h.format == expected.format && (h.protocol == 48 || h.protocol == 49 || h.protocol == Version))) &&
-                h.frameBytes == (h.format < 5 ? LegacyFrameBytes : h.format < 7 ? MaterialFrameBytes : sizeof(FrameData)) &&
+                 (h.format == 7 && (h.protocol == 48 || h.protocol == 49 || h.protocol == 50)) ||
+                 (h.format == expected.format && h.protocol == Version)) &&
+                h.frameBytes == (h.format < 5 ? LegacyFrameBytes : h.format < 7 ? MaterialFrameBytes :
+                    h.format == 7 ? offsetof(FrameData,Sampling) : sizeof(FrameData)) &&
                 h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");
             Require(h.format >= 5 || upgrade, "legacy scene archive requires an adapter");

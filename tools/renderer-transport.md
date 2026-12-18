@@ -6,10 +6,16 @@ This review uses [RTXPT at 303b408](https://github.com/NVIDIA-RTX/RTXPT/tree/303
 
 RTXPT [follows delta paths before shading](https://github.com/NVIDIA-RTX/RTXPT/blob/303b408ab81790a5051abd7573830b7a4112eb8e/Docs/Design.md#L62-L92) and can give each layer its own NRD instance. RenderScene keeps one primary ReLAX/SIGMA pass. A planar inset resolves a single reflected endpoint after primary denoising. The physical receiver controls occlusion. The reflected endpoint supplies virtual guides for the final consumer on valid mirror pixels. This does not replace the first hit used by the main path integrator.
 
-- `dxrlayers.hlsli` uses current and previous reflector planes and endpoint motion. Two 262144-entry tables of 24-byte records cost 12 MiB when allocated. Collisions discard history. The current frame remains visible if allocation fails.
+- `dxrlayers.hlsli` uses current and previous reflector planes and endpoint motion. Two 262144-entry tables of 24-byte records and two independent 65536-entry clearcoat tables cost 15 MiB in total. Clearcoat uses the local tangent plane and previous contact position. It rejects large translations and checks virtual depth, normal, owner and radiance before blending. Collisions discard history. The current frame remains visible if allocation fails.
 - Independent camera modes keep the transmitted background and reflected sheet image separate. A moving sheet without a previous plane retains mixed motion. An opaque mirror can replace exported depth. Sheet reflections retain receiver depth. The combined camera keeps its host depth.
 - SIGMA receives a disk sample with separate temporal increments for angle and squared radius. The shader keeps one solar visibility query. ReLAX continues to receive raw radiance and hit distances.
 - `dxrmedia.hlsli` tracks four overlapping closed instances and up to twelve boundary hits. Each camera or planar reflection ray starts outside the media. The dominant priority controls refraction and per-metre attenuation. Total internal reflection keeps the current medium. The other Fresnel branch uses sky radiance. Stack overflow or an unresolved exit falls back to the original view. General diffuse, glossy and shadow paths do not carry the stack. A scene containing visible closed boundaries enables an extra camera query. Existing thin sheets remain on their original path.
+
+## Camera light sampling
+
+The dense light grid stores live bits in tree order. `dxrlightsample.hlsli` groups them into eight leaves of up to 32 lights. It weights each group by power, estimated reach, facing and active fraction, then mixes in a uniform component. A stratified descent through the three binary levels chooses a leaf. Drawing a live bit uniformly within the leaf gives the light probability. Each draw contributes target power divided by draw count and probability to the reservoir. The selected visibility contribution uses the original target power for normalization.
+
+The tree omits fills, vehicle lights, paired spots and fixed or emergency sources from subsampling. The shader visits them individually. Shadowed fills can compete in the same reservoir as ordinary lights. Unshadowed fills, the sun and emissive geometry keep their own evaluations. Primary vehicle lamps and phased sources keep explicit visibility checks. Sharp reflections use their own lighting path.
 
 ## Transport decisions
 

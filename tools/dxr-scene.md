@@ -1,10 +1,24 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 50). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 51). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 See [RenderScene recording and offline replay](scene-replay.md) for recording a GTA IV sequence, opening it without the game and comparing material overrides.
 
 See the [adapter coverage audit](dxr-adapter-audit.md) for a comparison with the GTA IV RTX Remix bridge, outstanding gaps and validation scenes.
+
+## Independent camera sampling
+
+In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22. The default is 31. Zero restores the previous estimators. Changing the mask invalidates camera history and starts a new timing window.
+
+| Value | Effect | Full census counters |
+| --- | --- | --- |
+| 1 | Resample local lights on static rough nonmetallic receivers with NRD. Moving, glossy and foliage receivers retain their ranked lights. | `ris_primary` |
+| 2 | Sample one ordinary light or shadowed fill on a diffuse continuation. Glossy paths retain their existing lighting. | `ris_secondary` |
+| 4 | In dense clusters draw six primary or three secondary candidates for enabled estimators. Sparse clusters keep their existing enumeration. | `tree_receivers`, `tree_draws` |
+| 8 | Detect motion at shadow hits on static receivers. Refresh the affected samples and reject stale denoiser history. Requires direct history buffers. | `shadow_moving`, `shadow_refresh` |
+| 16 | Reproject an opaque reflected endpoint on the sharp clearcoat layer. | `film_guides`, `film_reused` |
+
+Read the mask in `sampling` on a profiled DX12 frame or a benchmark CSV row. The first two counters measure receivers entering each estimator, including those with no surviving lamps. Compare actual visibility queries using `primary_queries`, `diffuse_queries` and `fill_queries`. Inspect night streets with windows, daylight moving shadows, and a rotating vehicle close to a bright sign. Use the [frozen PT reference](scene-replay.md#frozen-pt-reference) for stationary lighting checks.
 
 ## Live GTA IV geometry and material coverage
 

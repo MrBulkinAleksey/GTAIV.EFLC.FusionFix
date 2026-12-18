@@ -304,6 +304,10 @@ namespace DxrReflections
         static constexpr size_t EventCount = sizeof(EventNames)/sizeof(EventNames[0]);
         bool independent = false, census = false;
         std::array<UINT,EventCount> events{};
+        static constexpr const char* SamplingNames[]={"ris_primary","ris_secondary","tree_receivers",
+            "tree_draws","shadow_moving","shadow_refresh","film_guides","film_reused"};
+        static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
+        std::array<UINT,SamplingCount> samplingEvents{};
     };
 
     template <UINT FrameSlots>
@@ -495,6 +499,8 @@ namespace DxrReflections
                 bool sceneView = false;
                 const bool rasterView = frame->Fx.Debug >= Protocol::RasterView;
                 const bool cameraRays = independent && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u);
+                const UINT cameraSampling = cameraRays ?
+                    frame->Sampling & (Protocol::CameraSampling::Interactive | Protocol::CameraSampling::Reference) : 0u;
                 const bool rasterPrimary = cameraRays && (frame->Fx.Debug == 21u || frame->Fx.Debug == 22u) &&
                     (scene.RasterDisabled() & Protocol::RasterExperiment::RasterPrimary) &&
                     (frame->SceneEpoch & Protocol::RasterEpoch);
@@ -1164,7 +1170,7 @@ namespace DxrReflections
                 // Independent cameras have their own history. They never
                 // inherit the combined pass's reflection history bit.
                 const bool rasterConsecutive = sceneView && rasterView && !resetCache && (frame->Flags & F::HistoryValid) &&
-                    raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
+                    raster.lastSampling == cameraSampling && raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
                     raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
                 if (fog.cache && (rasterConsecutive || (cb.flags & F::HistoryValid)) && lastFogSlices > 0.f)
                 {
@@ -1406,6 +1412,7 @@ namespace DxrReflections
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
                 auto hybridInfo = PrepareHybrid(scene,cb,hybrid,cameraRays,log);
+                hybridInfo.features |= cameraSampling << 11;
                 if (hybrid && (hybridInfo.features & HybridInfo::GI) && !(scene.RasterDisabled() & Protocol::RasterDisable::DiffuseRate))
                     hybridInfo.features |= 512u;
                 if (hybrid && (hybridInfo.features & HybridInfo::Film) && !(scene.RasterDisabled() & Protocol::RasterDisable::FilmRate))
@@ -1415,7 +1422,7 @@ namespace DxrReflections
                 if (hybrid && requested > 0.f && (cb.giMode & 16u) && (hybridInfo.features & HybridInfo::GI) &&
                     raster.windowMode == 21u && raster.window.cameraRays && raster.window.budget > 0.f &&
                     raster.window.width == width && raster.window.height == height &&
-                    raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
+                    (raster.window.hybrid>>11u) == cameraSampling && raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
                     raster.window.epoch == frame->SceneEpoch)
                     hybridInfo.features |= UINT(raster.pressure*8.f) << 4;
                 // Collect a complete census once per window in normal play.
@@ -1500,6 +1507,13 @@ namespace DxrReflections
                 {
                     LightTree tree{};
                     tree.Build(cb);
+                    if (cameraSampling & Protocol::CameraSampling::Tree)
+                    {
+                        LightProposal proposal{};
+                        for (UINT j=0; j<cb.lightCount; ++j) proposal.Add(j,cb.lights[tree.ids[j]]);
+                        std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+ProposalOffset,
+                            &proposal,sizeof(proposal));
+                    }
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
                 }
                 // Two generations of hashed reflection history, independent
@@ -1508,7 +1522,7 @@ namespace DxrReflections
                     (lighting && std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t m){ return m != 0; }));
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
-                    try { layerHistory = MakeBuffer(2u*262144u*24u); }
+                    try { layerHistory = MakeBuffer(2u*(262144u+65536u)*24u); }
                     catch (const std::exception& e)
                     {
                         layerHistoryFailed = true;
@@ -1882,6 +1896,8 @@ namespace DxrReflections
                         cmd->SetPipelineState(raster.shade.Get());
                         cmd->Dispatch(gx,gy,1);
                         rasterStamp(9);
+                        if (directHistory && (cameraSampling & Protocol::CameraSampling::MovingShadows))
+                            UavBarrier(cmd,raster.directHistory[cb.frame & 1u].Get());
                         if (frame->Fx.Debug >= 21u)
                         {
                             UavBarrier(cmd,nativeOutput);
@@ -2035,6 +2051,8 @@ namespace DxrReflections
                             UavBarrier(cmd,nativeOutput);
                             if (cameraRays)
                             {
+                                if (layerHistory && (cameraSampling & Protocol::CameraSampling::MirrorLayer))
+                                    UavBarrier(cmd,layerHistory.Get());
                                 cmd->SetPipelineState(raster.film.Get());
                                 if (hybridInfo.features & HybridInfo::Film)
                                 {
@@ -2113,6 +2131,7 @@ namespace DxrReflections
                         probeReady = cameraRays && (cb.flags & F::Probes);
                         if (probeReady) probes.Swap(nextProbes);
                         raster.lastMode = frame->Fx.Debug;
+                        raster.lastSampling = cameraSampling;
                         raster.lastGiMode = cb.giMode;
                         raster.lastDisabled = scene.RasterDisabled();
                         raster.lastWidth = width;
@@ -2394,7 +2413,9 @@ namespace DxrReflections
         static constexpr UINT64 IrradianceOffset = HybridOffset + 16;
         static constexpr UINT64 HeightOffset = IrradianceOffset + sizeof(Protocol::IrradianceGrid);
         static constexpr UINT64 GuideHeightOffset = HeightOffset + sizeof(HeightMasks);
-        static constexpr UINT64 EffectsOffset = (GuideHeightOffset + 4096 + 255) & ~UINT64(255);
+        static constexpr UINT64 ProposalOffset = GuideHeightOffset + 4096;
+        static_assert(ProposalOffset + sizeof(LightProposal) - NeeOffset <= 65536);
+        static constexpr UINT64 EffectsOffset = (ProposalOffset + sizeof(LightProposal) + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 

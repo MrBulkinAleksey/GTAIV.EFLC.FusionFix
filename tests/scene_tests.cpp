@@ -406,11 +406,11 @@ static auto SceneFile()
     return std::unique_ptr<std::FILE,decltype(&std::fclose)>(stream,std::fclose);
 }
 
-TEST(scene_height_fog_round_trip_and_protocol_47_default)
+TEST(scene_fog_and_sampling_round_trip_with_older_frames)
 {
     namespace A = RS::Archive;
     auto packet = std::make_unique<RS::Packet>();
-    for (bool legacy : {false,true})
+    for (unsigned format : {6u,7u,8u})
     {
         auto file = SceneFile();
         CHECK(file);
@@ -419,6 +419,7 @@ TEST(scene_height_fog_round_trip_and_protocol_47_default)
         frame.BlasBudgetMiB = RS::MinBlasBudgetMiB;
         frame.NearClip = 0.05f;
         frame.FarClip = 4500.f;
+        frame.Sampling = RS::CameraSampling::Interactive;
         frame.HeightFog[0] = 0.002f;
         frame.HeightFog[1] = 0.01f;
         frame.HeightFog[2] = 1.2f;
@@ -430,11 +431,11 @@ TEST(scene_height_fog_round_trip_and_protocol_47_default)
         auto data = A::Encode(*packet,1920,1080,0,true);
         A::Header header{};
         header.count = 1;
-        if (legacy)
+        if (format<8)
         {
-            header.format = 6;
-            header.protocol = 47;
-            header.frameBytes = A::MaterialFrameBytes;
+            header.format = format;
+            header.protocol = format==6 ? 47u : 50u;
+            header.frameBytes = format==6 ? A::MaterialFrameBytes : offsetof(RS::FrameData,Sampling);
             auto at = data.begin()+sizeof(A::Record)+sizeof(A::FrameExtras)+header.frameBytes;
             data.erase(at,at+(sizeof(frame)-header.frameBytes));
         }
@@ -448,9 +449,10 @@ TEST(scene_height_fog_round_trip_and_protocol_47_default)
         packet->Billboards[0] = {};
         A::Reader reader(file.get());
         reader.Next(*packet);
-        CHECK(frame.HeightFog[0] == (legacy ? 0.f : 0.002f));
-        CHECK(frame.HeightFog[3] == (legacy ? 0.f : 0.7f));
-        CHECK(frame.SecondaryDistant[3] == (legacy ? 0u : (1u << 31)));
+        CHECK(frame.Sampling == (format<8 ? 0u : RS::CameraSampling::Interactive));
+        CHECK(frame.HeightFog[0] == (format==6 ? 0.f : 0.002f));
+        CHECK(frame.HeightFog[3] == (format==6 ? 0.f : 0.7f));
+        CHECK(frame.SecondaryDistant[3] == (format==6 ? 0u : (1u << 31)));
         CHECK(frame.Materials.CutoutReference[3] == 0.25f);
         CHECK(packet->Billboards[0].Rotation == 0.75f);
     }
@@ -663,6 +665,36 @@ TEST(scene_complete_sets_wait_for_residency_and_drop_removed_owners)
     sets.Begin(5);
     sets.Expect(5).Reject(Reason::Source);
     CHECK(commit().kept == 0 && count == 0);
+}
+
+TEST(scene_light_proposal_keeps_dense_order_and_excludes_special_sources)
+{
+    DxrReflections::LightProposal proposal{};
+    RS::Light light{};
+    light.Position[0] = 15.f;
+    light.InverseRadius = 0.25f;
+    light.Color[1] = 5.f;
+    proposal.Add(31,light);
+    proposal.Add(32,light);
+    light.Position[0] = -3.f;
+    light.InverseRadius = 0.125f;
+    light.Color[2] = 7.f;
+    proposal.Add(0,light);
+    proposal.Add(255,light);
+    for (auto flag : {RS::LightFlags::Fill,RS::LightFlags::MovingSource,
+        RS::LightFlags::Emergency,RS::LightFlags::FixedSource})
+    {
+        light.Flags = flag;
+        proposal.Add(1,light);
+    }
+    light.Flags = RS::LightFlags::Spot;
+    light.HalfSpacing = 0.5f;
+    proposal.Add(2,light);
+    CHECK(proposal.masks[0]==0x80000001u && proposal.masks[1]==1u);
+    CHECK(proposal.masks[7]==0x80000000u && !proposal.masks[6]);
+    CHECK(proposal.nodes[0].lo[0]==-3.f && proposal.nodes[0].hi[0]==15.f);
+    CHECK(proposal.nodes[0].power==12.f && proposal.nodes[0].inverseRadius==0.125f);
+    CHECK(proposal.nodes[1].lo[0]==15.f && proposal.nodes[1].power==5.f);
 }
 
 TEST(scene_height_lists_and_receiver_bounds)

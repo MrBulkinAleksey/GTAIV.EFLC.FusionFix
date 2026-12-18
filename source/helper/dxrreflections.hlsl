@@ -148,6 +148,8 @@ cbuffer NeeGuides : register(b1)
     uint4 irradianceCells[1024];
     uint4 heightMasks[192];
     uint4 guideBands[256];
+    float4 proposalNodes[16];
+    uint4 proposalMasks[2];
 };
 
 cbuffer Constants : register(b0)
@@ -298,6 +300,7 @@ void LightSample(uint id, uint metric)
         else InterlockedAdd(rasterCounts[address],1u);
     }
 }
+void SamplingEvent(uint id) { ProfileEvent(112u+256u*8u+30u+id); }
 void ReportGeometry(uint offset,uint kind)
 {
     uint bit=(offset*2654435761u)>>18u;
@@ -305,6 +308,7 @@ void ReportGeometry(uint offset,uint kind)
 }
 #else
 void LightSample(uint id, uint metric) {}
+void SamplingEvent(uint id) {}
 #endif
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
@@ -2682,6 +2686,33 @@ float3 InspectHit(HitInfo hit, float3 shaded)
     return shaded;
 }
 
+// Only track the direct lighting of the current primary receiver. Do not
+// propagate a change seen by a probe, fog ray or distant reflection.
+static bool gTrackBlockers = false, gMovingBlocker = false;
+void TrackBlocker(uint id, uint primitiveId = 0u, float2 bary = float2(0,0), bool queryHit = false)
+{
+    if (!gTrackBlockers || gMovingBlocker) return;
+    uint address = id*MetaStride;
+    uint2 stamp = instanceMeta.Load2(address+80u);
+    if (stamp.x != frame || !(stamp.y & 1u)) return;
+    if (queryHit)
+    {
+        uint pose = instanceMeta.Load(address+164u);
+        if (pose && !(pose & 0x80000000u))
+        {
+            float3 delta = PreviousPose(float3(0,0,0),pose,primitiveId,bary);
+            if (dot(delta,delta)>1e-8) { gMovingBlocker = true; return; }
+        }
+    }
+    [unroll] for (uint row=0u;row<3u;++row)
+    {
+        float4 old = asfloat(instanceMeta.Load4(address+32u+16u*row));
+        float4 current = asfloat(instanceMeta.Load4(address+112u+16u*row));
+        float4 delta = old-current;
+        if (dot(delta,delta)>1e-8) gMovingBlocker = true;
+    }
+}
+
 bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, out uint key, float minT = 0.04)
 {
     key = 0u;
@@ -2708,6 +2739,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     uint instanceId = masked.CommittedInstanceID();
+    TrackBlocker(instanceId,masked.CommittedPrimitiveIndex(),masked.CommittedTriangleBarycentrics(),true);
 #ifdef DXR_RASTER
     if (WaveIsFirstLane() && rasterCounts[GeometryHeader]) ReportGeometry(instanceMeta.Load(instanceId*MetaStride),3u);
 #endif
@@ -3207,7 +3239,7 @@ struct LightIterator
     uint remaining;
     uint word;
     bool inGrid;
-    bool tree;
+    bool tree, sampleTree;
     uint node;
     float3 position;
 };
@@ -3310,6 +3342,7 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
             iter.word = firstbitlow(iter.pendingWords);
             iter.pendingWords &= iter.pendingWords-1u;
             iter.remaining = sharedLightGrid[iter.cluster-1u+iter.word];
+            if (iter.sampleTree) iter.remaining &= ~proposalMasks[iter.word>>2u][iter.word&3u];
         }
         else
         {
@@ -3324,6 +3357,8 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
     if (iter.tree) index = lightOrder[index >> 2u][index & 3u];
     return index < lightCount;
 }
+
+#include "dxrlightsample.hlsli"
 
 // The game's deferred spot pass subtracts 1/3 from the squared range term
 // and scales by 1.5. Light beyond about 0.65 of the radius contributes nothing.
@@ -3816,6 +3851,7 @@ float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist, float minT)
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return upper;
 #ifdef DXR_RASTER
     uint id = query.CommittedInstanceID();
+    TrackBlocker(id,query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics(),true);
     if (instanceMeta.Load(id*MetaStride+88u)>>1u)
         gSunBlocker = 1u+4u*id+(query.CommittedPrimitiveIndex()&3u);
 #endif
@@ -4102,10 +4138,27 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     uint state = (primary && !directOnly) ? 0x9e3779b9u :
         primary ? Hash(asuint(floor(worldPos.x * 8.0)) ^ Hash(asuint(floor(worldPos.y * 8.0))) ^ asuint(floor(worldPos.z * 8.0))) :
         Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
-    bool reuseDirect = (giMode & RasterDirectHistory) && primary;
+#ifdef DXR_RASTER
+    bool reference = (hybridInfo.x & ReferenceFrame) != 0u;
+    bool sampled = !probePass && !storefront && !reflection &&
+        (primary ? (hybridInfo.x & SampleDirect) && (giMode & 8388608u) && !hit.dynamic &&
+            !hit.foliage && !hit.vehicleOwner && !hit.coatCode && hitRoughness >= 0.45 && hit.metallic < 0.1 :
+            (hybridInfo.x & SampleSecondary) != 0u);
+    if (sampled)
+    {
+        if (primary) SamplingEvent(0u);
+        else SamplingEvent(1u);
+    }
+#else
+    const bool reference = false, sampled = false;
+#endif
+    bool reuseDirect = !sampled && !reference && (giMode & RasterDirectHistory) && primary;
     // Dynamic receivers do not read lamp history. Keep their stable ranks.
     uint lastRank = reuseDirect && (giMode & 4u) && !hit.dynamic && hitRoughness >= 0.35 ? 1u : 3u;
-    if (reuseDirect) state = Hash(state ^ frame ^ asuint(worldPos.x) ^ Hash(asuint(worldPos.y)));
+    if (reuseDirect || sampled || reference)
+        state = Hash(state ^ frame ^ asuint(worldPos.x) ^ Hash(asuint(worldPos.y)));
+    // A vertical set of receivers can share the same x,y coordinates.
+    if (sampled || reference) state = Hash(state ^ asuint(worldPos.z) ^ 0x377c92bdu);
     float reservoirTotal = 0.0;
     float chosenScore = 0.0;
     float chosenAtten = 0.0;
@@ -4119,8 +4172,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
     if (!probePass) iter = BeginSurfaceLights(worldPos);
 #endif
     uint i;
-    [loop]
-    while (NextLight(iter, i))
+#ifdef DXR_COMPACT_TRACE
+    [loop] while (NextLight(iter,i))
+#else
+    LightDraws draws = BeginDraws(iter,normal,sampled,primary,state);
+    float correction;
+    [loop] while (NextDraw(iter,draws,i,correction))
+#endif
     {
         const LocalLight light = lights[i];
 #ifdef DXR_RASTER
@@ -4187,6 +4245,15 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 if (light.flags & LightFlagOutdoorFill) FrameEvent(74u);
             }
 #endif
+#ifndef DXR_COMPACT_TRACE
+            if (sampled && (light.flags & LightFlagOccludeFill))
+            {
+                float power = FillPower(light,falloff,dot(normal,dir));
+                OfferLight(state,i,RadiancePeak(light.color)*power,power,correction,
+                    reservoirTotal,chosen,chosenScore,chosenAtten);
+                continue;
+            }
+#endif
             float litFill = VisibleFill(i,light,falloff,dot(normal,dir),worldPos,normal,probePass);
             if (!probePass && litFill>0.0)
             {
@@ -4221,7 +4288,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
 #else
         // Small phased sources can sit next to their own housing. Test the
         // centre every frame so neither rank changes nor area jitter blink them.
-        if ((light.flags & LightFlagEmergency) || ((giMode & 64u) && (light.flags & LightFlagFixedSource)))
+        if (reference || (light.flags & LightFlagEmergency) ||
+            ((giMode & 64u) && (light.flags & LightFlagFixedSource)) ||
+            (primary && sampled && (light.flags & LightFlagVehicle)))
         {
             float3 fromSurface = toLight-lift;
             float reach = length(fromSurface);
@@ -4229,13 +4298,20 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
                 ShadowReach(reach,0.35),1u,probePass,shadowMin,i,primary ? 97u : (diffuseBounce ? 98u : 99u)))
             {
                 if (!probePass) LightSample(i,7u);
-                const float3 rad = light.color * atten;
+                float3 rad = light.color * atten;
+                if (reference && hit.t < 20.0 && reach > 0.4)
+                    rad *= LightTransmission(worldPos+lift,fromSurface/reach,shadowMin,ShadowReach(reach,0.35));
                 ShadeLocalMaterial(hit,worldPos,viewDir,dir,rad,f0,hitRoughness,diffuse,highlight);
             }
             else if (!probePass) LightSample(i,6u);
             continue;
         }
         float score = RadiancePeak(light.color) * atten;
+        if (sampled)
+        {
+            OfferLight(state,i,score,atten,correction,reservoirTotal,chosen,chosenScore,chosenAtten);
+            continue;
+        }
         uint idx = i;
         float aVal = atten;
         if (score > bestScore[lastRank])
@@ -4366,7 +4442,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         ShadeLocalMaterial(hit,worldPos,viewDir,lDir,rad,f0,areaRough,diffuse,highlight);
     }
 #ifdef DXR_RASTER
-    [branch] if (reuseDirect && reservoirTotal > 0.0)
+    [branch] if (reuseDirect && !gMovingBlocker && reservoirTotal > 0.0)
     {
         // Only a nonempty light tail can use the three spatial proposals.
         uint4 candidates = LampCandidates();
@@ -4377,7 +4453,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         [loop] for (uint j=0;j<4u;++j)
         {
             uint packed = candidates[j];
-            uint m = min((packed>>8u)&255u,j ? 2u : 6u);
+            uint m = min((packed>>8u)&15u,j ? 2u : 6u);
             if (!m) continue;
             uint id = CurrentLightIndex(packed & 255u);
             if (id >= lightCount || id == best[0] || id == best[1] || id == best[2] || id == best[3]) continue;
@@ -4417,7 +4493,23 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             reuseDirect && chosenScore > 0.002 ? reservoirTotal : 0.0,scale,guide,16.0);
         reservoirTotal *= scale;
     }
-    if (chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0)
+    if (sampled && chosen != 0xffffffffu)
+    {
+        const LocalLight fillLight = lights[chosen];
+        if (fillLight.flags & LightFlagFill)
+        {
+            float3 delta = fillLight.position-worldPos;
+            float d2 = dot(delta,delta);
+            float falloff = 1.0-d2*fillLight.inverseRadius*fillLight.inverseRadius;
+            float lit = VisibleFill(chosen,fillLight,falloff,dot(normal,delta*rsqrt(d2)),worldPos,normal,false);
+            diffuse += albedo*fillLight.color*(lit*reservoirTotal/chosenScore);
+#ifdef DXR_RASTER
+            if (primary && lit>0.0 && (fillLight.flags & LightFlagWindow)) ProfileEvent(102u);
+#endif
+            chosen = 0xffffffffu;
+        }
+    }
+    if (chosen != 0xffffffffu && chosenScore > (sampled ? 0.0 : 0.002) && reservoirTotal > 0.0)
     {
 #ifdef DXR_RASTER
         if (primary) ProfileEvent(35u);
@@ -4429,7 +4521,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
         float reach = length(fromSurface);
         float3 shadowDir = fromSurface/max(reach,1e-5);
         float limit = ShadowReach(reach,0.35);
-        float visibility = (!reuseDirect && hit.t >= 35.0) ? 1.0 : -1.0;
+        float visibility = (!sampled && !reuseDirect && hit.t >= 35.0) ? 1.0 : -1.0;
 #ifdef DXR_RASTER
         if (visibility < 0.0)
         {
@@ -4446,7 +4538,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, bool storefron
             float3 rad = light.color * (visibility * chosenAtten * reservoirTotal / chosenScore);
             // A reselected light can be on the other side of a sheet.
             // Apply transmission on the current connection after selection.
-            if (reuseDirect && hit.t < 20.0 && reach > 0.4)
+            if ((sampled || reuseDirect) && hit.t < 20.0 && reach > 0.4)
                 rad *= LightTransmission(worldPos+lift,shadowDir,shadowMin,limit);
             if (!probePass && any(rad>0.0)) LightSample(chosen,7u);
             ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);
@@ -7344,6 +7436,7 @@ bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
     float3 vertex = mul(m,float4(a,1));
     if (!InsideShadowFace(origin-vertex,e1,e2,q,dir,det,limit,distanceHit)) return false;
     float unused;
+    TrackBlocker((key-1u)/4u);
     if (checkEnd) coversSpan = InsideShadowFace(endOrigin-vertex,e1,e2,q,dir,det,limit,unused);
     return true;
 }
