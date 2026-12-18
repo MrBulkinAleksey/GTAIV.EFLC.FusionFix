@@ -7,6 +7,7 @@
 #include "renderer/residency.hpp"
 #include "renderer/irradiance_grid.hpp"
 #include "helper/effectstudy.hpp"
+#include "helper/camera_stability.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
 #include "helper/effectorder.hpp"
@@ -910,6 +911,23 @@ TEST(scene_camera_blue_noise_slice_and_dimension_addressing)
                 CHECK((i>>3u)<128u);
             }
     }
+}
+
+TEST(scene_camera_stability_tracks_lags_across_wrap_and_clips_edge_blocks)
+{
+    RS::CameraStability study;
+    for (unsigned frame=0;frame<130;++frame)
+    {
+        const auto sample=study.Observe(9,7,[&](unsigned x,unsigned y) {
+            CHECK(x<9 && y<7);
+            return (frame&64u) ? 3.f : 0.f;
+        });
+        CHECK(sample.samples==6 && sample.mean==((frame&64u) ? 3.0 : 0.0));
+        CHECK(sample.rms[0]==((frame && !(frame&63u)) ? 2.0 : 0.0));
+        CHECK(sample.rms[3]==(frame>=64 ? 2.0 : 0.0));
+    }
+    const auto reset=study.Observe(1,1,[](unsigned,unsigned){return 1.f;});
+    CHECK(reset.samples==1 && reset.rms[0]==0.0 && reset.rms[3]==0.0);
 }
 
 TEST(scene_camera_alternate_checker_keeps_edges_and_temporal_parity)

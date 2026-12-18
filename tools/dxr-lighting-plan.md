@@ -112,6 +112,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **4b sequences** extend the point to 16 dimensions (64 bytes). Additional domain bits select primary local shadow disks (8), DI quadrants (16), GI spatial angles (32), both compensated roulette draws (64) and reversed checker traversal (128). The checker keeps coverage and parity independently of sampler choice. Sampled GI rotation stays anchored to the reservoir cell. The old RNG still advances for all replaced draws. Inspect sequence counters separately and compare over several 64-frame noise cycles. Measurement and visual review remain open.
 
+**4b stability** adds a separate frozen-view run. After 128 warmup frames collect 128 linear luminance observations at one fixed pixel per 4×4 block. Check mean energy and RMS log-luminance differences at lags 1, 4, 8 and 64. Readback frames are excluded from GPU comparisons. A live camera sequence is still needed for ghosting and disocclusion.
+
 **8b** changes the inline and split first glossy ray masks in `dxrgbuffer.hlsli` when camera-only detail is present. Select the original mesh at a cone spread of at least 0.015 beyond the pixel cone. Displaced pages stay shared by both masks. Later diffuse rays already use the parent when available. Keep primary, sharp film, shadow and reference passes unchanged. Compare 95 against 2147483743 with detail enabled in both split and inline dispatches. If both detail counters are zero the recording did not exercise the change.
 
 ## Validation log
@@ -138,6 +140,7 @@ A checked item means the code is present. Record CI and visual or performance re
 | 4a vector noise | Static review and addressing tests added | Pending | Compare spectra, flicker, tile repetition and GPU time at equal resolution |
 | 4b controls | Mask parsing and rollback tests added | Pending | Compare isolated domains with identical recordings |
 | 4b sequences | Extended stratification, address and checker tests | Pending | Inspect temporal stability, area shadows, GI and survival rates |
+| 4b stability | Added lag, ring wrap, edge and reset tests | Pending | Compare static output and inspect recordings in motion |
 | 8b | Static review and unsigned mask and cone tests added | Pending | Compare silhouettes, reflections, leaks and traversal time with detail pages active |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

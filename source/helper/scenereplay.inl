@@ -286,12 +286,11 @@ namespace SceneReplay
         }
     };
 
-    void Save(Device& device, ID3D12Resource* target, const Path& output, UINT view, float exposure,
-        ReferenceImage* average = nullptr, uint32_t samples = 1)
+    void ReadTarget(Device& device, ID3D12Resource* target, ComPtr<ID3D12Resource>& buffer,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT& layout)
     {
         const auto d = target->GetDesc();
         UINT64 bytes = 0;
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
         device.device->GetCopyableFootprints(&d,0,1,0,&layout,nullptr,nullptr,&bytes);
         D3D12_RESOURCE_DESC b{};
         b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -300,9 +299,12 @@ namespace SceneReplay
         b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_READBACK;
-        ComPtr<ID3D12Resource> buffer;
-        Require(SUCCEEDED(device.device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&b,
-            D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&buffer))),"scene readback allocation failed");
+        if (!buffer || buffer->GetDesc().Width<bytes)
+        {
+            buffer.Reset();
+            Require(SUCCEEDED(device.device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&b,
+                D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&buffer))),"scene readback allocation failed");
+        }
         auto* cmd = device.BeginImmediate();
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -320,6 +322,15 @@ namespace SceneReplay
         std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
         cmd->ResourceBarrier(1,&barrier);
         RequireGpu(device.SubmitImmediate(),"scene readback");
+    }
+
+    void Save(Device& device, ID3D12Resource* target, const Path& output, UINT view, float exposure,
+        ReferenceImage* average = nullptr, uint32_t samples = 1)
+    {
+        const auto d = target->GetDesc();
+        ComPtr<ID3D12Resource> buffer;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+        ReadTarget(device,target,buffer,layout);
         const auto width = UINT(d.Width);
         BITMAPFILEHEADER header{};
         BITMAPINFOHEADER info{};
@@ -627,6 +638,76 @@ namespace SceneReplay
         }
     }
 
+    void AdvanceFrozen(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
+        const Settings& settings, bool resubmit)
+    {
+        auto& frame = packet.Frame;
+        ++frame.FrameIndex;
+        ++packet.FrameSerial;
+        // Keep the original placements and resident poses. Advance the
+        // producer serial to exercise detail admission and static reuse
+        // without re-sending the last archive record's resource deltas.
+        if (resubmit)
+        {
+            packet.GeometryBytes=packet.TextureBytes=0;
+            packet.MotionOnly=1;
+            ++packet.Serial;
+        }
+        Require(player.camera.Update(packet,player.device.device.Get(),player.device.queue.Get(),Log),
+            "frozen scene update failed");
+        Require(player.Draw(record,settings,false),"frozen draw failed");
+    }
+
+    // Readback stalls the CPU. Measure output stability in its own run
+    // and join each observation with the timing metadata one draw later.
+    void StabilityStudy(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
+        const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit)
+    {
+        constexpr unsigned Warmup=128, Samples=128;
+        FreezeView(packet.Frame);
+        auto file=Open(output,L"wbx");
+        auto* csv=file.get();
+        std::fprintf(csv,"source,mode,width,height,sampling,sampling_domains,camera_budget_ms,camera_level,frame,pixels,mean_luma");
+        for (auto lag : RS::CameraStability::Lags) std::fprintf(csv,",log_rms_%u",lag);
+        std::fputc('\n',csv);
+        ComPtr<ID3D12Resource> buffer;
+        RS::CameraStability study;
+        RS::CameraStability::Result previous{};
+        for (unsigned i=0;i<=Warmup+Samples;++i)
+        {
+            const auto sequence=player.camera.LastRasterTimings().sequence;
+            AdvanceFrozen(player,packet,record,settings,resubmit);
+            if (i<Warmup) continue;
+            if (i>Warmup)
+            {
+                const auto& t=player.camera.LastRasterTimings();
+                Require(t.sequence!=sequence && t.frame+1u==packet.Frame.FrameIndex && t.mode==mode,
+                    "stale camera state for temporal measurement");
+                std::fprintf(csv,"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.9g",source,mode,record.width,record.height,
+                    t.sampling,t.domains,t.cameraBudgetMs,t.cameraLevel,t.frame,previous.samples,previous.mean);
+                for (size_t j=0;j<previous.rms.size();++j)
+                {
+                    std::fputc(',',csv);
+                    if (i-Warmup>RS::CameraStability::Lags[j]) std::fprintf(csv,"%.9g",previous.rms[j]);
+                }
+                std::fputc('\n',csv);
+            }
+            if (i==Warmup+Samples) break;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+            ReadTarget(player.device,player.OutputTarget(),buffer,layout);
+            void* mapped=nullptr;
+            Require(SUCCEEDED(buffer->Map(0,nullptr,&mapped)),"temporal readback map failed");
+            previous=study.Observe(record.width,record.height,[&](unsigned x,unsigned y) {
+                const auto* row=static_cast<const uint8_t*>(mapped)+layout.Offset+size_t(y)*layout.Footprint.RowPitch;
+                const auto* rgb=reinterpret_cast<const uint16_t*>(row)+4u*x;
+                return 0.2126f*LinearHalf(rgb[0])+0.7152f*LinearHalf(rgb[1])+0.0722f*LinearHalf(rgb[2]);
+            });
+            const D3D12_RANGE none{};
+            buffer->Unmap(0,&none);
+        }
+        Require(!std::ferror(csv) && std::fclose(file.release())==0,"cannot write temporal CSV");
+    }
+
     void Benchmark(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
                    const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit)
     {
@@ -642,20 +723,7 @@ namespace SceneReplay
         for (unsigned i=0; i<=Warmup+Samples; ++i)
         {
             const auto sequence = player.camera.LastRasterTimings().sequence;
-            ++frame.FrameIndex;
-            ++packet.FrameSerial;
-            // Keep the original placements and resident poses. Advance the
-            // producer serial to exercise detail admission and static reuse
-            // without re-sending the last archive record's resource deltas.
-            if (resubmit)
-            {
-                packet.GeometryBytes=packet.TextureBytes=0;
-                packet.MotionOnly=1;
-                ++packet.Serial;
-            }
-            Require(player.camera.Update(packet,player.device.device.Get(),player.device.queue.Get(),Log),
-                "benchmark scene update failed");
-            Require(player.Draw(record,settings,false),"benchmark draw failed");
+            AdvanceFrozen(player,packet,record,settings,resubmit);
             if (i <= Warmup) continue;
             const auto& timing = player.camera.LastRasterTimings();
             Require(timing.sequence != sequence && timing.frame+1u == frame.FrameIndex && timing.mode == mode,
@@ -751,7 +819,8 @@ namespace SceneReplay
         const bool sweep = argc>=2 && std::wstring_view(argv[1])==L"--scene-lod-sweep";
         const bool study = sweep || (argc>=2 && std::wstring_view(argv[1])==L"--scene-geometry");
         const bool replay = argc>=2 && std::wstring_view(argv[1])==L"--scene-replay";
-        const bool benchmark = argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark";
+        const bool stability = argc>=2 && std::wstring_view(argv[1])==L"--scene-stability";
+        const bool benchmark = stability || (argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark");
         const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
         Require(argc>=4 && argc<=((replay || benchmark) ? 11 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
@@ -912,7 +981,8 @@ namespace SceneReplay
         }
         if (benchmark)
         {
-            Benchmark(*player,*packet,selected,settings,mode,last,output,resubmit!=0);
+            if (stability) StabilityStudy(*player,*packet,selected,settings,mode,last,output,resubmit!=0);
+            else Benchmark(*player,*packet,selected,settings,mode,last,output,resubmit!=0);
             return 0;
         }
         if (reference)

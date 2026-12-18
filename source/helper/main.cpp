@@ -56,6 +56,7 @@
 #include "transmissionstudy.hpp"
 #include "sceneimport.hpp"
 #include "renderer_dx12.hpp"
+#include "camera_stability.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace Protocol = UpscalerProtocol;
@@ -3135,6 +3136,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     if (!argv) return 1;
     if (argc >= 2 && (std::wstring_view(argv[1]) == L"--scene-replay" ||
                       std::wstring_view(argv[1]) == L"--scene-benchmark" ||
+                      std::wstring_view(argv[1]) == L"--scene-stability" ||
                       std::wstring_view(argv[1]) == L"--scene-reference" ||
                       std::wstring_view(argv[1]) == L"--scene-lod-sweep" ||
                       std::wstring_view(argv[1]) == L"--scene-geometry" ||

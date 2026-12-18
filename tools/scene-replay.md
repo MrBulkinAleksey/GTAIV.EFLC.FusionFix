@@ -94,6 +94,10 @@ The CSV appends a `census` flag and 112 counters. Detailed events are populated 
 
 These GPU intervals cover shadow maps through final postprocessing. They exclude scene uploads, CPU submission, presentation and external upscaling. This measures a stationary view. Use animated replay for motion quality. Integrations can read `Renderer::LastRasterTimings()` after fenced slot reuse. Check the sequence and source frame before accepting a new sample.
 
+### Measure temporal stability
+
+Use the benchmark arguments with `--scene-stability` for a separate, untimed readback run. For example, `--scene-stability street.ffscene stable.csv 22 180 0 0 1 536871007:1 0` freezes frame 180 and disables budget feedback. The helper holds camera jitter fixed, warms up for 128 frames, then samples the final native image for 128 frames. It measures one fixed position per 4×4 block including partial edges. `mean_luma` uses linear RGB. `log_rms_N` is the per-frame root mean square change in log2(1 + luminance) over N frames. Blank cells lack an earlier observation. Compare lags 1, 4, 8 and 64 together. A periodic artifact can produce an artificially low score at its own period. Stable brightness alone cannot establish accuracy. Use reference images and motion captures as well.
+
 ### Compare camera budgets
 
 For an independent camera, append a GPU target in milliseconds after the sampling mask on `--scene-benchmark`. Omitting the argument retains the recorded target. Zero disables the controller. Use the same recording and frame to compare [camera load levels](dxr-scene.md#independent-camera-gpu-targets).
