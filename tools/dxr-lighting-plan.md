@@ -122,6 +122,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **5b colour** uses `pt_compare.py --budget 0 --channels beauty segment1 segment2 segment3` on a fixed replay frame. Use [a region on a nearby neutral receiver](scene-replay.md#repeat-a-pt-or-hybrid-comparison) to check RGB means and channel shares in `energy.csv`. The reference keeps its full path depth. `scenereplay.inl` now applies the requested GPU target to image exports too. A matched scene sweep and visual review remain open.
 
+**7a densities** in `dxrmis.hlsli` share the cosine and guide balance for sign rectangles and overlapping mesh proposals. Test the integrated contribution as p times the cosine weight plus q times the guide factor. Terminal estimates retain their bounded single-proposal weight. In `dxrendpoint.hlsli` the matte terminal guide now uses the same diffuse reflectance as the full shader and the cache writer. Inspect a lit matte wall with and without a nearby guide, and compare the energy of the first and last segment.
+
 **8b** changes the inline and split first glossy ray masks in `dxrgbuffer.hlsli` when camera-only detail is present. Select the original mesh at a cone spread of at least 0.015 beyond the pixel cone. Displaced pages stay shared by both masks. Later diffuse rays already use the parent when available. Keep primary, sharp film, shadow and reference passes unchanged. Compare 95 against 2147483743 with detail enabled in both split and inline dispatches. If both detail counters are zero the recording did not exercise the change.
 
 ## Validation log
@@ -153,6 +155,7 @@ A checked item means the code is present. Record CI and visual or performance re
 | 5b controls | Added parsing, default probability, compensation and report isolation cases | Pending | Sweep depth and thresholds at fixed budget |
 | 5b census | Added weighted pass costs, exit balance, partial and inline report tests | Pending | Check queue counts, exits and clipping against the reference |
 | 5b colour | Added PFM orientation, tint, black region, size and invalid sample tests | Pending | Compare neutral walls, tunnel exits, shop lights and wet cars |
+| 7a densities | Added triangle, rectangle, grazing, overlap and single-proposal tests | Pending | Compare matte terminal emission and coloured bounce energy |
 | 8b | Static review and unsigned mask and cone tests added | Pending | Compare silhouettes, reflections, leaks and traversal time with detail pages active |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

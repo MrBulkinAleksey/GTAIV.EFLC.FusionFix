@@ -14,6 +14,7 @@
 #include "helper/dxrhybrid.hpp"
 #include "helper/dxrbouncesignal.hlsli"
 #include "helper/dxrconfidence.hlsli"
+#include "helper/dxrmis.hlsli"
 #include "helper/dxrsampling.hlsli"
 #include "helper/dxrlightbudget.hpp"
 #include "helper/dxrlighthistory.hpp"
@@ -1302,6 +1303,27 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
         CHECK(!RS::Archive::ParseSampling(bad,AllowedDomains,mask,domains,policy));
         CHECK(mask==2147483743u && domains==DomainDiffuse);
     }
+}
+
+TEST(scene_emitter_balance_preserves_overlapping_proposals)
+{
+    using namespace DxrReflections;
+    // A perpendicular rectangle of area 4 at 2 m and two equiprobable
+    // triangles spanning that rectangle give the same density per sr.
+    CHECK(MeshDensity(1,true,2,4)==1.f);
+    CHECK(MeshDensity(0.5f,false,2,4)==1.f);
+    CHECK(SignDensity(1,1)==1.f && SignDensity(1,0.5f)==8.f);
+    CHECK(CosineDensity(-1)==0.f && std::abs(CosineDensity(1)*3.14159265f-1)<1e-6f);
+    CHECK(EmitterBalance(1e-10f,0)==1.f && GuideFactor(0.1f,0,true)==0.f);
+    CHECK(GuideFactor(0.2f,0.1f,false)==1.f && GuideFactor(0.1f,0.2f,false)==0.5f);
+    const float overlap=MeshDensity(0.75f,true,2,4)+MeshDensity(0.25f,false,1,2);
+    for (float q : {overlap,0.00001f,0.05f,10000.f})
+        for (float nl : {1e-8f,0.01f,0.35f,1.f})
+        {
+            const float p=CosineDensity(nl);
+            const float expected=p*EmitterBalance(p,q)+q*GuideFactor(p,q,true);
+            CHECK(std::abs(expected-p)<1e-6f*p);
+        }
 }
 
 TEST(scene_pt_depth_and_roulette_are_atomic_and_compensated)

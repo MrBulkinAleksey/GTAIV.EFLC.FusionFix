@@ -105,7 +105,7 @@ void SetBounceSegment(HitInfo h, float3 origin, float3 face, bool glossy, float 
 
 float DiffuseConfidence(float3 n, float3 direction, float selection)
 {
-    float pdf = saturate(dot(n,direction))*0.31830989;
+    float pdf = CosineDensity(saturate(dot(n,direction)));
     return sqrt(selection*pdf/(pdf+0.025));
 }
 

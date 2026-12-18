@@ -257,6 +257,7 @@ static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"
+#include "dxrmis.hlsli"
 #include "dxrconfidence.hlsli"
 #include "dxrsampling.hlsli"
 #ifdef DXR_RASTER
@@ -3558,8 +3559,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     float cosD = dot(diffuseDir, axis);
     if (needWeight && cosD > 0.0 && all(abs(float2(dot(diffuseDir,u), dot(diffuseDir,v))) <= halfSize * cosD))
     {
-        float ratio = saturate(dot(diffuseDir,n)) * area * cosD*cosD*cosD / 3.14159265;
-        diffuseWeight = ratio / (1.0 + ratio);
+        diffuseWeight = EmitterBalance(CosineDensity(saturate(dot(diffuseDir,n))),SignDensity(area,cosD));
     }
     float x = Random(state);
     float y = Random(state);
@@ -3577,11 +3577,8 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     if (t < 0.0) return 0.0;
     if (any(emitted > 0.0)) CountEvent(23);
     float c = saturate(dot(ray.Direction,axis));
-    float ratio = nl * area * c*c*c / 3.14159265;
-    // Secondary hits have no companion cosine ray. Bound their grazing weights.
     guide = float4(ray.Direction,t);
-    float weight = any(diffuseDir != 0.0) && t <= cosineReach ? ratio / (1.0 + ratio) : min(1.0, ratio);
-    return emitted * weight;
+    return emitted * GuideFactor(CosineDensity(saturate(nl)),SignDensity(area,c),any(diffuseDir != 0.0) && t <= cosineReach);
 }
 
 // Convert the area density to solid angle for every proposal covering this
@@ -3602,7 +3599,7 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
         bool rect = tri.radius < 0.0;
         float bound = rect ? max(uvt.x,uvt.y) : uvt.x+uvt.y;
         if (all(uvt.xy >= -1e-6) && bound <= 1.000001 && uvt.z > 0.0)
-            pdf += probabilities[i] * (rect ? 1.0 : 2.0) * uvt.z * uvt.z / abs(det);
+            pdf += MeshDensity(probabilities[i],rect,uvt.z,abs(det));
     }
     return pdf;
 }
@@ -3665,8 +3662,8 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     // reciprocal weight for the diffuse contribution can be skipped.
     [branch] if (companion && needWeight)
     {
-        float cosine = saturate(dot(n,diffuseDir)) / 3.14159265;
-        diffuseWeight = cosine / max(1e-8, cosine + NeePdf(ids, weights, origin, diffuseDir));
+        float cosine = CosineDensity(saturate(dot(n,diffuseDir)));
+        diffuseWeight = EmitterBalance(cosine,NeePdf(ids,weights,origin,diffuseDir));
     }
 
     if (dot(n,delta) <= 0.0) return 0.0;
@@ -3683,10 +3680,10 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     CountEvent(21);
     float density = NeePdf(ids, weights, origin, ray.Direction);
     if (density <= 0.0) return 0.0;
-    float cosine = saturate(dot(n,ray.Direction)) / 3.14159265;
+    float cosine = CosineDensity(saturate(dot(n,ray.Direction)));
     guide = float4(ray.Direction,t);
     SamplingEvent(MeshNeeLit);
-    return emitted * (emitterScale*min(1.0, cosine / (density + (companion && t <= cosineReach ? cosine : 0.0))));
+    return emitted * (emitterScale*GuideFactor(cosine,density,companion && t <= cosineReach));
 }
 
 float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight = true)
