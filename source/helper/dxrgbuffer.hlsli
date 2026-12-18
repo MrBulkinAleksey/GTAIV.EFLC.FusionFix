@@ -330,6 +330,13 @@ bool IntersectWater(RayDesc ray, out float distanceHit)
     return distanceHit < ray.TMax;
 }
 
+bool SupportsFaceCache(HitInfo hit)
+{
+    return (giMode & 512u) && !hit.dynamic && !hit.vehicleOwner && !hit.foliage &&
+        !hit.customPbr && !hit.ticker && !hit.emissionChanged && !(hit.family & 2048u) &&
+        hit.roughness >= 0.45 && hit.metallic <= 0.05 && hit.specular <= 0.08;
+}
+
 [numthreads(8,8,1)]
 void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
 {
@@ -410,10 +417,15 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     }
     RayDesc ray = CameraSegment(p);
     float4 guide = 0.0;
-    if (waterFlags && parity != 15u && !(giMode & 64u)) guide = waterGuide[p];
-    float waterT = guide.z/max(1e-6,dot(worldToClip[3].xyz,ray.Direction));
-    bool covered = waterT > ray.TMin && waterT < ray.TMax && all(isfinite(guide));
+    float waterT = 0.0;
+    bool covered = false;
     if (giMode & 64u) covered = IntersectWater(ray,waterT);
+    else if (waterFlags && parity != 15u)
+    {
+        guide = waterGuide[p];
+        waterT = guide.z/max(1e-6,dot(worldToClip[3].xyz,ray.Direction));
+        covered = waterT > ray.TMin && waterT < ray.TMax && all(isfinite(guide));
+    }
     if (covered) ray.TMax = waterT;
     HitInfo hit;
     // Independent cameras have no game depth to repair visibility. Query
@@ -430,18 +442,13 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
         {
             resolvedId = primary.instanceId;
             solid = EvaluateSurface(ray,false,primary,transform,hit);
-            if ((giMode & 512u) && !hit.dynamic && !hit.vehicleOwner && !hit.foliage &&
-                !hit.customPbr && !hit.ticker && !hit.emissionChanged && !(hit.family & 2048u) &&
-                hit.roughness >= 0.45 && hit.metallic <= 0.05 && hit.specular <= 0.08)
-                face = RasterFace(primary);
+            if (solid && SupportsFaceCache(hit)) face = RasterFace(primary);
         }
     }
     else
     {
         solid = RasterHit(rasterVisibility[p],ray,hit,face,resolvedId);
-        if (!solid || !(giMode & 65536u) || !(giMode & 512u) || hit.dynamic || hit.vehicleOwner ||
-            hit.foliage || hit.customPbr || hit.ticker || hit.emissionChanged || (hit.family & 2048u) ||
-            hit.roughness < 0.45 || hit.metallic > 0.05 || hit.specular > 0.08) face = 0u;
+        if (!solid || !(giMode & 65536u) || !SupportsFaceCache(hit)) face = 0u;
     }
     // Camera hits before host layers and water. Same groups for ray and
     // raster primaries, including the actual surface behind a cutout.
@@ -1201,6 +1208,32 @@ bool HasCameraSky(uint2 p)
     return depthTex[p] >= 0.99999 && all(isfinite(sceneColor[p].rgb));
 }
 
+float4 CloudTap(uint2 p, bool bankB)
+{
+    float4 value;
+    [branch] if (bankB) value = cloudsHistoryB[p];
+    else value = cloudsHistoryA[p];
+    return value.a > 0.5 && all(isfinite(value.rgb)) ? value : 0.0;
+}
+
+// Pixel coordinates include the half-pixel center. RenderClouds traces
+// pixel 2*h+1, clamped to the last pixel for an odd viewport dimension.
+float4 SampleCloudHistory(float2 pixel, bool previous)
+{
+    uint2 last = (renderSize-1u) >> 1u;
+    float2 hf = (pixel-1.5)*0.5;
+    float2 edge = pixel-(float2(renderSize)-0.5)+float2(last);
+    hf = clamp(max(hf,edge),0.0,float2(last));
+    uint2 a = uint2(hf), b = min(a+1u,last);
+    float2 f = hf-float2(a);
+    bool bankB = ((frame & 1u) != 0u) != previous;
+    float4 row0 = lerp(CloudTap(a,bankB),CloudTap(uint2(b.x,a.y),bankB),f.x);
+    float4 row1 = lerp(CloudTap(uint2(a.x,b.y),bankB),CloudTap(b,bankB),f.x);
+    float4 value = lerp(row0,row1,f.y);
+    // Geometry tiles have zero coverage. Keep the sky bright at silhouettes.
+    return value.a > 1e-4 ? float4(value.rgb/value.a,value.a) : 0.0;
+}
+
 // Half-res temporally accumulated 24-step volumetric cloud pass (sky pixels only).
 [numthreads(8,8,1)]
 void RenderClouds(uint3 tid : SV_DispatchThreadID)
@@ -1236,9 +1269,8 @@ void RenderClouds(uint3 tid : SV_DispatchThreadID)
             float2 prevUv = skyPrev.xy / skyPrev.w * float2(0.5, -0.5) + 0.5;
             if (all(prevUv >= 0.0) && all(prevUv < 1.0))
             {
-                uint2 prevHp = min(uint2(prevUv * float2(halfSize)), halfSize - 1u);
-                float4 prev = (frame & 1u) ? cloudsHistoryA[prevHp] : cloudsHistoryB[prevHp];
-                if (prev.a > 0.5 && all(isfinite(prev.rgb)))
+                float4 prev = SampleCloudHistory(prevUv*float2(renderSize)+previousJitter,true);
+                if (prev.a > 0.5)
                 {
                     float diff = RadiancePeak(abs(prev.rgb - fresh)) / max(RadiancePeak(fresh), 0.15);
                     float w = lerp(0.84, 0.25, saturate(diff * 1.5));
@@ -1252,34 +1284,13 @@ void RenderClouds(uint3 tid : SV_DispatchThreadID)
     else cloudsHistoryA[hp] = packed;
 }
 
-float3 SampleCloudsHalfRes(uint2 p)
-{
-    uint2 halfSize = (renderSize + 1u) >> 1u;
-    float2 hf = (float2(p) + 0.5) * 0.5 - 0.5;
-    int2 c0 = clamp(int2(floor(hf)), int2(0, 0), int2(halfSize) - 1);
-    int2 c1 = min(c0 + 1, int2(halfSize) - 1);
-    float2 f = saturate(hf - float2(c0));
-    float4 t00 = (frame & 1u) ? cloudsHistoryB[uint2(c0)] : cloudsHistoryA[uint2(c0)];
-    float4 t10 = (frame & 1u) ? cloudsHistoryB[uint2(c1.x, c0.y)] : cloudsHistoryA[uint2(c1.x, c0.y)];
-    float4 t01 = (frame & 1u) ? cloudsHistoryB[uint2(c0.x, c1.y)] : cloudsHistoryA[uint2(c0.x, c1.y)];
-    float4 t11 = (frame & 1u) ? cloudsHistoryB[uint2(c1)] : cloudsHistoryA[uint2(c1)];
-    float w00 = (1.0 - f.x) * (1.0 - f.y) * t00.a;
-    float w10 = f.x * (1.0 - f.y) * t10.a;
-    float w01 = (1.0 - f.x) * f.y * t01.a;
-    float w11 = f.x * f.y * t11.a;
-    float wSum = w00 + w10 + w01 + w11;
-    if (wSum > 1e-4)
-        return (t00.rgb * w00 + t10.rgb * w10 + t01.rgb * w01 + t11.rgb * w11) / wSum;
-    return 0.0;
-}
-
 float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
 {
     if (HasCameraSky(pixel)) return clamp(sceneColor[pixel].rgb,0.0,65504.0);
     float3 sky;
     if ((giMode & 64u) && EnvironmentSky(dir,sky)) return sky;
     if (giMode & 2097152u)
-        return SampleCloudsHalfRes(pixel);
+        return SampleCloudHistory(float2(pixel)+0.5,false).rgb;
     return EvaluateSkyAndClouds(dir, 0.5, 16u);
 }
 
@@ -1694,7 +1705,8 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     }
     // Guided camera lighting is paired with its own continuation. A
     // terminal cache lookup has no such ray and needs the full estimator.
-    if (HasEmitterGuide(ray.Origin+surface.t*ray.Direction+n*0.04)) { ProfileEvent(18u); return false; }
+    float3 at = ray.Origin+surface.t*ray.Direction;
+    if (HasEmitterGuide(at+RayFace(candidate)*OriginBias(at,surface.t))) { ProfileEvent(18u); return false; }
     float4 primary = litComposite[pixel];
     if (primary.a == 0.0) { ProfileEvent(19u); return false; } // ticker or a surface without a continuation
     // SIGMA applies this term after the bounce passes. Cache users need
@@ -1717,7 +1729,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     float3 indirect = ambient*(1.0-weight);
     if (probeHistory && !(qualityFlags & 1u) && surface.t < 36.0 &&
         (parity == 22u || asfloat(s.geometry.x) >= 36.0))
-        indirect += 0.22*(1.0-hit.metallic)*saturate(hit.albedo)*CachedBounce(ray.Origin+surface.t*ray.Direction,n);
+        indirect += 0.22*(1.0-hit.metallic)*saturate(hit.albedo)*CachedBounce(at,n);
     light = primary.rgb + indirect*(1.0-f0)*(1.0-hit.metallic);
     if (!HybridMatte(candidate)) light += SurfaceSkySpecular(n,-ray.Direction,hit.roughness,f0);
     return true;

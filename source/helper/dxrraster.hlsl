@@ -131,6 +131,11 @@ void ReportPlacement(Packet p,uint bin)
     commands.InterlockedOr(word*4u,1u<<(bit&31u));
 }
 
+float GroundCoverGust()
+{
+    return lerp(0.035, 0.11, saturate(wetness));
+}
+
 [numthreads(64,1,1)]
 void CullScene(uint tid : SV_DispatchThreadID)
 {
@@ -150,12 +155,23 @@ void CullScene(uint tid : SV_DispatchThreadID)
     if (!(p.properties & 1u))
     {
         float3x4 transform = Transform(p.id);
+        float3 boxMin = p.low, boxMax = p.high;
+        if (metadata.Load(p.id * 168u + 92u) & 65536u)
+        {
+            // RasterVS bends in world XY, even for rotated and scaled instances.
+            float3 center = mul(transform,float4((p.low+p.high)*0.5,1.0));
+            float3 radius = mul(abs((float3x3)transform),abs(p.high-p.low)*0.5);
+            radius.xy += GroundCoverGust();
+            boxMin = center-radius;
+            boxMax = center+radius;
+            transform = float3x4(1,0,0,0, 0,1,0,0, 0,0,1,0);
+        }
         uint outside = 63u;
         float2 low = 1e20, high = -1e20;
         float depth = 1e20;
         [unroll] for (uint j=0; j<8; ++j)
         {
-            float3 xyz = lerp(p.low,p.high,float3(j & 1u,(j>>1u)&1u,j>>2u));
+            float3 xyz = lerp(boxMin,boxMax,float3(j & 1u,(j>>1u)&1u,j>>2u));
             float4 c = Project(mul(transform,float4(xyz,1)));
             float2 pixel = (c.xy/max(c.w,nearClip)*float2(0.5,-0.5)+0.5)*float2(size);
             low = min(low,pixel);
@@ -209,8 +225,7 @@ Vertex RasterVS(uint id : SV_VertexID)
     if (extraFlags & 65536u)
     {
         float t = float(frame) * 0.032;
-        float gust = lerp(0.035, 0.11, saturate(wetness));
-        float bend = saturate(local.z * 2.2) * gust;
+        float bend = saturate(local.z * 2.2) * GroundCoverGust();
         float phase = world.x * 0.37 + world.y * 0.29 + t;
         world.xy += float2(sin(phase), cos(phase * 0.83 + 1.1)) * bend;
     }
@@ -282,7 +297,8 @@ float4 FarHorizonPS(FarOut i) : SV_Target
     // Subtle procedural lit skyscraper windows at night on vertical distant facades.
     if (nightEmission > 0.15 && abs(n.z) < 0.45)
     {
-        float2 cell = floor(float2(i.worldPos.x + i.worldPos.y, i.worldPos.z) * float2(0.18, 0.24));
+        float across = abs(n.x) > abs(n.y) ? i.worldPos.y : i.worldPos.x;
+        float2 cell = floor(float2(across, i.worldPos.z) * float2(0.18, 0.24));
         float h = frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
         if (h > 0.72)
             lit += float3(1.0, 0.82, 0.55) * (0.45 * nightEmission * (h - 0.72) * 3.5);
