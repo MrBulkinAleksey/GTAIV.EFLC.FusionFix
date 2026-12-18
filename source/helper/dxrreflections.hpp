@@ -212,13 +212,14 @@ namespace DxrReflections
     struct AsyncFog
     {
         ComPtr<ID3D12CommandAllocator> computeAlloc[FrameSlots], tailAlloc[FrameSlots];
-        ComPtr<ID3D12GraphicsCommandList> integrate, tail;
-        ComPtr<ID3D12Fence> ready, done;
+        ComPtr<ID3D12CommandAllocator> inputAlloc[FrameSlots], shadeAlloc[FrameSlots];
+        ComPtr<ID3D12GraphicsCommandList> integrate, tail, lightingInputs, shade;
+        ComPtr<ID3D12Fence> ready, done, lightingReady;
         uint64_t serial = 0;
         double ticksPerMs = 0;
-        bool pending = false, failed = false;
+        bool pending = false, failed = false, split = false;
 
-        bool Prepare(ID3D12Device* dev, UINT slot)
+        bool Prepare(ID3D12Device* dev, UINT slot, bool splitFog)
         {
             if (failed) return false;
             failed = true;
@@ -236,6 +237,19 @@ namespace DxrReflections
             {
                 integrate->Close();
                 return false;
+            }
+            split = splitFog;
+            if (split)
+            {
+                const bool inputsOpen = (lightingReady || SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&lightingReady)))) &&
+                    open(inputAlloc[slot], lightingInputs, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+                if (!inputsOpen || !open(shadeAlloc[slot], shade, D3D12_COMMAND_LIST_TYPE_DIRECT))
+                {
+                    if (inputsOpen) lightingInputs->Close();
+                    integrate->Close();
+                    tail->Close();
+                    return false;
+                }
             }
             failed = false;
             return true;
@@ -1577,12 +1591,26 @@ namespace DxrReflections
                 };
                 auto startAsync = [&](auto prepareVolume)
                 {
+                    const bool split = sceneView && rasterView && cameraRays && (cb.flags & F::Fog);
                     if (!asyncFog || profile || (disabled & Protocol::PerfDisable::AsyncFog) ||
-                        !asyncFog->Prepare(device, slot)) return false;
-                    auto* target = asyncFog->integrate.Get();
+                        !asyncFog->Prepare(device, slot, split)) return false;
+                    auto* target = split ? asyncFog->lightingInputs.Get() : asyncFog->integrate.Get();
                     bind(target);
                     computeStamp(target,0);
                     prepareVolume(target);
+                    if (split)
+                    {
+                        if (FAILED(target->Close()))
+                        {
+                            asyncFog->integrate->Close();
+                            asyncFog->shade->Close();
+                            asyncFog->tail->Close();
+                            asyncFog->failed = true;
+                            return false;
+                        }
+                        target = asyncFog->integrate.Get();
+                        bind(target);
+                    }
                     integrate(target);
                     if (measureCompute)
                     {
@@ -1591,6 +1619,7 @@ namespace DxrReflections
                             raster.readback.Get(),RasterReadbackStride*slot+64u+8u*RasterTicks);
                     }
                     if (SUCCEEDED(target->Close())) return true;
+                    if (split) asyncFog->shade->Close();
                     asyncFog->tail->Close();
                     asyncFog->failed = true;
                     return false;
@@ -1599,7 +1628,7 @@ namespace DxrReflections
                 {
                     Check(cmd->Close(), "DXR pre-resolve list");
                     asyncFog->pending = true;
-                    cmd = asyncFog->tail.Get();
+                    cmd = asyncFog->split ? asyncFog->shade.Get() : asyncFog->tail.Get();
                     bind(cmd);
                 };
                 UINT nextStamp = 0;
@@ -1723,7 +1752,7 @@ namespace DxrReflections
                         if (cb.flags & F::Fog)
                         {
                             if (!overlapped) integrate(cmd);
-                            TransitionLighting(cmd,froxels.Get(),true);
+                            if (!overlapped || !asyncFog->split) TransitionLighting(cmd,froxels.Get(),true);
                         }
                         rasterStamp(6);
                         if (!overlapped && probePass) dispatchProbes(cmd);
@@ -1780,6 +1809,15 @@ namespace DxrReflections
                         }
                         rasterStamp(11);
                         rasterStamp(13);
+                        if (overlapped && asyncFog->split)
+                        {
+                            // Reflected segments read the previous fog history. Only
+                            // the final layers need this frame's integrated volume.
+                            Check(cmd->Close(), "DXR lighting before fog resolve");
+                            cmd = asyncFog->tail.Get();
+                            bind(cmd);
+                            TransitionLighting(cmd,froxels.Get(),true);
+                        }
                         if (frame->Fx.Debug >= 21u && cb.waterFlags)
                         {
                             // The direct, compact and continuation passes append to one

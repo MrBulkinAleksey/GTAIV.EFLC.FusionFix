@@ -528,10 +528,22 @@ namespace
             const auto serial = ++fog.serial;
             RequireGpu(SUCCEEDED(r.queue->Signal(fog.ready.Get(), serial)), "fog inputs");
             RequireGpu(SUCCEEDED(compute.queue->Wait(fog.ready.Get(), serial)), "fog input wait");
+            if (fog.split)
+            {
+                ID3D12CommandList* inputs[] = { fog.lightingInputs.Get() };
+                compute.queue->ExecuteCommandLists(1, inputs);
+                RequireGpu(SUCCEEDED(compute.queue->Signal(fog.lightingReady.Get(), serial)), "lighting inputs");
+            }
             ID3D12CommandList* volume[] = { fog.integrate.Get() };
             compute.queue->ExecuteCommandLists(1, volume);
             RequireGpu(SUCCEEDED(compute.queue->Signal(fog.done.Get(), serial)), "fog complete");
             r.queue->ExecuteCommandLists(1, prefix);
+            if (fog.split)
+            {
+                RequireGpu(SUCCEEDED(r.queue->Wait(fog.lightingReady.Get(), serial)), "lighting input wait");
+                ID3D12CommandList* lighting[] = { fog.shade.Get() };
+                r.queue->ExecuteCommandLists(1, lighting);
+            }
             RequireGpu(SUCCEEDED(r.queue->Wait(fog.done.Get(), serial)), "fog resolve wait");
             ID3D12CommandList* tail[] = { fog.tail.Get() };
             r.queue->ExecuteCommandLists(1, tail);
