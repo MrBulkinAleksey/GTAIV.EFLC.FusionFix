@@ -761,6 +761,18 @@ TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
     CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
 }
 
+TEST(scene_path_roughness_protects_primary_and_glossy_chains)
+{
+    using DxrReflections::PathRoughness;
+    CHECK(PathRoughness(0.1f,0,false)==0.1f);
+    CHECK(PathRoughness(0.065f,1,false)==0.065f);
+    CHECK(PathRoughness(0.1f,1,true)==0.1f);
+    CHECK(PathRoughness(0.1f,2,true)==0.1f);
+    CHECK(PathRoughness(0.1f,1,false)==0.18f);
+    CHECK(PathRoughness(0.2f,2,false)==0.28f);
+    CHECK(PathRoughness(0.5f,2,false)==0.5f);
+}
+
 TEST(scene_gi_variation_requires_history_and_periodic_full_search)
 {
     using namespace DxrReflections;
@@ -945,7 +957,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"4194304",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"8388608",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

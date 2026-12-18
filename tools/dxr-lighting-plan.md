@@ -37,7 +37,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 ### 5. Path length, Russian roulette and regularization
 
-- [ ] 5a. Introduce optional secondary roughness regularization after diffuse scattering. Preserve primary detail, smooth reflection chains and reference paths. Match BSDF sampling, evaluation and weights.
+- [x] 5a. Introduce optional secondary roughness regularization after diffuse scattering. Preserve primary detail, smooth reflection chains and reference paths. Match BSDF sampling, evaluation and weights.
 - [ ] 5b. Sweep compensated roulette thresholds and one-to-three segment budgets. Compare path throughput, termination reason, outliers, colour bleed and cost per surviving segment. Keep terminal illumination separate from direct-only continuation estimates.
 
 ### 6. Adaptive ReSTIR DI and GI
@@ -78,6 +78,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **2a and 6a** use the fourth FP16 component of the independent GI guide. `dxrendpoint.hlsli` identifies fresh samples. `ResampleGi` in `dxrreflections.hlsl` stores a log luminance bin, smoothed squared change and history length only with a valid reservoir. Reprojection, normal, depth and path checks precede any reduction. Compare sampling masks 95, 2097247 and 3145823 (with 1a). Inspect `gi_taps`, `gi_reduced`, `gi_trace`, `gi_failed` and `gi_connected` alongside noise, energy and time. This stage reduces candidate evaluation. Primary ray count is unchanged.
 
+**5a** uses `PathRoughness` in `dxrflags.hlsli` before lobe selection in `dxrbsdf.hlsli`. `dxrpathqueue.hlsli` separates the output lobe from the preceding event for the third segment. Sampling mask 4194399 enables only this experiment on top of 95. Mask 7340127 combines 1a, 2a, 5a and 6a. Compare split and inline PT using `regularized_glossy`, second and third segment linear outputs and the high-sample reference. This trades highlight sharpness for reduced variance and can bias glossy transport.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -85,5 +87,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | e9b90899 | Baseline recorded | Unverified here | Matched comparison pending |
 | 1a | Static review and packing tests added | Pending | Compare abrupt lamp changes and persistent dark walls |
 | 2a and 6a | Static review and variation tests added | Pending | Check the reduction rate, cuts, flicker, exposure changes and moving shadows |
+| 5a | Static review and roughness tests added | Pending | Compare wet pavement, glossy cars, indirect hotspots and total energy |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

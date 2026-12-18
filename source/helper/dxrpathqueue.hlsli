@@ -74,12 +74,14 @@ void GrowDispatch(RWStructuredBuffer<uint> args, uint base, uint stride, uint fi
     InterlockedMax(args[base+1u],size.y);
 }
 
-void QueueSegment(uint index, uint k, uint steps, bool specular, HitInfo h, RayDesc ray,
+// The first lobe selects the output channel. Only the immediately
+// preceding lobe determines how the next vertex is sampled.
+void QueueSegment(uint index, uint k, uint steps, bool specular, bool previousGlossy, HitInfo h, RayDesc ray,
     float3 throughput, float width, float incomingSpread, uint seed, float confidence)
 {
     bool glossy;
     float raySpread;
-    if (!SampleRasterRay(h,h.worldNormal,index,k,specular,seed,throughput,ray,glossy,raySpread,confidence)) return;
+    if (!SampleRasterRay(h,h.worldNormal,index,k,previousGlossy,seed,throughput,ray,glossy,raySpread,confidence)) return;
     if (!all(isfinite(throughput)) || any(throughput>65504.0)) return;
     PathState state;
     state.origin = ray.Origin;

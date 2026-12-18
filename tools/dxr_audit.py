@@ -171,6 +171,7 @@ def cache_report(rows):
                        "spatial_irradiance", "reduced_draws", "far_hemisphere",
                        "world_trusted", "world_uncertain", "world_changed",
                        "gi_taps", "gi_reduced", "gi_trace", "gi_failed", "gi_connected",
+                       "regularized_glossy",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)

@@ -116,6 +116,12 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     float3 f0, diffuse;
     bool coated;
     float film, specWeight, chance;
+    // Change the local BSDF before computing selection probabilities.
+    // The endpoint material and the direct lighting pass stay untouched.
+    float authored = h.roughness;
+    if (k && parity == 22u && CameraExperiment(RegularizePaths) &&
+        !(h.family & 2048u) && !h.coatCode && !h.flakes && !h.vehicleOwner)
+        h.roughness = PathRoughness(authored,k,previousGlossy);
     float filmShare = k == 0u ? SharpFilmShare(h) : 0.0;
     glossy = SelectRasterLobe(h,n,ray.Direction,filmShare,seed,f0,diffuse,coated,film,specWeight,chance);
     bool separate = k == 0u && (giMode & RasterCompact);
@@ -127,6 +133,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     float glossyRange = 64.0;
     if (glossy)
     {
+        if (h.roughness > authored) SamplingEvent(RegularizedGlossy);
         float remainingFilm = film*(1.0-filmShare);
         float probability = remainingFilm > 0.0 ? clamp(remainingFilm/max(1e-5,specWeight),0.05,0.95) : 0.0;
         bool coat = probability > 0.0 && Random(seed) < probability;

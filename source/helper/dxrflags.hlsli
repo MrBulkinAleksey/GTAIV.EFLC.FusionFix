@@ -73,6 +73,7 @@ DXR_FLAG ExactReflectionLights = 524288u;
 
 DXR_FLAG ConfidenceCache = 1048576u;
 DXR_FLAG AdaptiveGi = 2097152u;
+DXR_FLAG RegularizePaths = 4194304u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -98,6 +99,19 @@ DXR_FLAG CameraMedium = 9u;
 DXR_FLAG CameraFill = 10u;
 DXR_FLAG CameraMaterial = 11u;
 DXR_FLAG CameraValidity = 12u;
+
+// A diffuse event broadens the incoming footprint. Keep near-delta
+// reflectors and uninterrupted glossy chains at authored roughness.
+#ifdef __cplusplus
+inline constexpr float PathRoughness(float authored, unsigned segment, bool previousGlossy)
+#else
+float PathRoughness(float authored, uint segment, bool previousGlossy)
+#endif
+{
+    if (!segment || previousGlossy || authored <= 0.065f) return authored;
+    float minimum = segment == 1u ? 0.18f : 0.28f;
+    return authored < minimum ? minimum : authored;
+}
 
 // Shared between visibility, GI storage and reprojection. Low bit is X.
 #ifdef __cplusplus
@@ -143,7 +157,8 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(GiReduced,75,gi_reduced) \
     X(GiTrace,76,gi_trace) \
     X(GiFailed,77,gi_failed) \
-    X(GiConnected,78,gi_connected)
+    X(GiConnected,78,gi_connected) \
+    X(RegularizedGlossy,79,regularized_glossy)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

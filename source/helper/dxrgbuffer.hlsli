@@ -2081,7 +2081,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         ray.Origin += h.paneOffset;
 #if defined(DXR_WAVEFRONT) || defined(DXR_SPLIT_FIRST)
         if (giMode & RasterWavefront)
-            QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,spread,seed,confidence);
+            QueueSegment(pixelIndex,1u,steps,glossy,glossy,h,ray,throughput,width,spread,seed,confidence);
 #endif
     }
     return LimitRadiance(max(0.0,sum),BounceLimit());
@@ -3086,7 +3086,7 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     signal.rgb = LimitRadiance(max(0.0,sum),BounceLimit());
     if (specular) StoreSpecSignal(p,signal);
     else StoreSignal(p,signal);
-    if (k == 1u && more) QueueSegment(index,2u,steps,specular,hit,ray,throughput,width,spread,seed,confidence);
+    if (k == 1u && more) QueueSegment(index,2u,steps,specular,glossy,hit,ray,throughput,width,spread,seed,confidence);
 }
 #endif
 
