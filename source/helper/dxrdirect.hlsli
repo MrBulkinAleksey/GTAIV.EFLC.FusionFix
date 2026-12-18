@@ -32,6 +32,42 @@ LightEvalOptions PrimaryLightOptions(uint pixelIndex, bool directOnly = false, f
     return o;
 }
 
+#if defined(DXR_RASTER) && !defined(DXR_COMPACT_TRACE)
+bool HintableLamp(LocalLight l)
+{
+    return !(l.flags & (LightFlagFill | LightFlagVehicle | LightFlagWindow | LightFlagEmergency | LightFlagFixedSource))
+        && l.halfSpacing == 0.0;
+}
+
+uint LampHintStamp(LocalLight l, float3 receiver)
+{
+    // PreviousLamp already checks depth, surface class and normal. Bound
+    // motion in world space too. The stamp is a filter, never proof of a hit.
+    uint3 cell = asuint(int3(floor(receiver*4.0)));
+    uint3 pos = asuint(l.position);
+    return Hash(cell.x ^ Hash(cell.y ^ Hash(cell.z)) ^ pos.x ^ Hash(pos.y ^ Hash(pos.z)) ^
+        asuint(l.inverseRadius) ^ uint(l.pad.y)) & 65535u;
+}
+
+uint PreviousBlockedLamp(float3 receiver)
+{
+    uint word = gLampHistory.x;
+    if (!LampHintLife(word) || !gLampBlocker || gMovingBlocker) return 256u;
+    uint id = CurrentLightIndex(word&255u);
+    if (id >= lightCount) return 256u;
+    LocalLight l = lights[id];
+    if (!HintableLamp(l) || LampHintStamp(l,receiver) != (word>>16u)) return 256u;
+    return id;
+}
+
+bool StaticLampFace(uint key)
+{
+    if (!key || key > 65535u || (key-1u)/4u >= sceneInstanceCount) return false;
+    uint info = instanceMeta.Load(((key-1u)/4u)*MetaStride+MetaBlockerInfo);
+    return (info & 1u) && (info >> 1u);
+}
+#endif
+
 float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptions options)
 {
     const bool primary = options.primary;
@@ -269,6 +305,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         (primary ? (hybridInfo.y & SampleDirect) && (giMode & RasterNrd) && !hit.dynamic &&
             !hit.foliage && !hit.vehicleOwner && !hit.coatCode && hitRoughness >= 0.45 && hit.metallic < 0.1 :
             (hybridInfo.y & SampleSecondary) != 0u);
+    bool cacheLamp = sampled && primary && (giMode & RasterDirectHistory) && CameraExperiment(LampVisibility);
+    uint blockedLamp = 256u;
+    [branch] if (cacheLamp) blockedLamp = PreviousBlockedLamp(worldPos);
     if (sampled)
     {
         if (primary) SamplingEvent(0u);
@@ -663,10 +702,41 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             visibility = HybridLamp(chosen,worldPos+lift,RayFace(hit));
             if (!probePass && visibility>=0.0) LightSample(chosen,4u);
         }
+        // Restrict shortcuts to proven occlusion. Re-intersect a current
+        // static opaque face against both ends of this exact shadow ray.
+        // A visible result always needs a map or the normal traversal.
+        [branch] if (visibility < 0.0 && chosen == blockedLamp)
+        {
+            SamplingEvent(LampHintTest);
+            bool unusedSpan;
+            float t;
+            if (StaticLampFace(gLampBlocker) &&
+                OccludesSpan(gLampBlocker,worldPos+lift,shadowDir,limit,false,worldPos+lift,unusedSpan,t) &&
+                t > shadowMin && !gMovingBlocker)
+            {
+                visibility = 0.0;
+                SamplingEvent(LampHintHit);
+                uint life = LampHintLife(gLampHistory.x)-1u;
+                gSelectedLamp = LampHintWord(chosen,gLampHistory.x>>16u,life);
+                if (!life) SamplingEvent(LampHintExpired);
+            }
+        }
 #endif
         if (visibility < 0.0)
-            visibility = SecondaryShadow(worldPos+lift,shadowDir,limit,1u,probePass,shadowMin,chosen,
-                primary ? 97u : (diffuseBounce ? 98u : 99u)) ? 0.0 : 1.0;
+        {
+            uint blocker;
+            bool blocked = TraceSecondaryShadow(worldPos+lift,shadowDir,limit,1u,probePass,shadowMin,chosen,
+                primary ? 97u : (diffuseBounce ? 98u : 99u),blocker);
+            visibility = blocked ? 0.0 : 1.0;
+#ifdef DXR_RASTER
+            [branch] if (cacheLamp && blocked && !gMovingBlocker && HintableLamp(light) && StaticLampFace(blocker))
+            {
+                gLampBlocker = blocker;
+                gSelectedLamp = LampHintWord(chosen,LampHintStamp(light,worldPos),3u);
+                SamplingEvent(LampHintStore);
+            }
+#endif
+        }
         if (!probePass && visibility<=0.0) LightSample(chosen,6u);
         if (visibility > 0.0)
         {

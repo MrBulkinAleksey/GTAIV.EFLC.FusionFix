@@ -3154,9 +3154,10 @@ void CountShadowQuery(uint sourceId, uint category)
     }
 #endif
 }
-bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = 0.04,
-    uint sourceId = 256u, uint category = 96u)
+bool TraceSecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT,
+    uint sourceId, uint category, out uint blocker)
 {
+    blocker = 0u;
     if (limit <= minT) return false;
     // Probes may run before the direct queue has populated sharedLightGrid.
     bool unusedBuilding;
@@ -3183,6 +3184,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
             ProfileEvent(62u);
 #endif
             CountEvent(51);
+            blocker = key;
             return true;
         }
     }
@@ -3193,9 +3195,17 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
     CountShadowQuery(sourceId,category);
 #endif
     bool blocked = QueryBlocker(origin,dir,limit,building,key,minT);
+    blocker = key;
     if (offset && key) InterlockedExchange(sharedLightGrid[slot],key,offset);
     return blocked;
 #endif
+}
+
+bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = 0.04,
+    uint sourceId = 256u, uint category = 96u)
+{
+    uint unused;
+    return TraceSecondaryShadow(origin,dir,limit,kind,probePass,minT,sourceId,category,unused);
 }
 
 // Moving shells need clearance from the deformed body. Static fixtures

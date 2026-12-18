@@ -68,6 +68,20 @@ DXR_SHARED DXR_UINT GiSearchCount(DXR_UINT packed, DXR_UINT loadLevel, DXR_UINT 
     return loadLevel>=4u && !variation ? 1u : 2u;
 }
 
+// Primary RIS has no DI reservoir. M=0 (bits 8..11) keeps this
+// record out of spatial DI. Bits 12..13 remain the moving-shadow age.
+// The blocker itself lives in the low half of the second history word.
+DXR_SHARED DXR_UINT LampHintWord(DXR_UINT id, DXR_UINT stamp, DXR_UINT life)
+{
+    if (id > 255u || !life || life > 3u) return 0u;
+    return (stamp<<16u) | (life<<14u) | id;
+}
+
+DXR_SHARED DXR_UINT LampHintLife(DXR_UINT word)
+{
+    return (word & 0x3f00u) ? 0u : (word>>14u)&3u;
+}
+
 #undef DXR_SHARED
 #undef DXR_UINT
 #ifdef __cplusplus

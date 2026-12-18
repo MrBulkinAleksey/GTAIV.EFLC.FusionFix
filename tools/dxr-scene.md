@@ -36,12 +36,15 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 1048576 | Use agreement across measured irradiance samples for world cache refresh and termination. | `world_trusted`, `world_uncertain`, `world_changed` |
 | 2097152 | Adapt spatial GI candidates using validated temporal variation. | `gi_taps`, `gi_reduced`, `gi_trace`, `gi_failed`, `gi_connected` |
 | 4194304 | Broaden secondary PT highlights after a diffuse event. | `regularized_glossy` |
+| 8388608 | Retest recent opaque blockers for sampled primary lamps. | `lamp_hint_test`, `lamp_hint_hit`, `lamp_hint_store`, `lamp_hint_expired` |
 
 With 1048576 enabled the diffuse world cache tracks zero to seven levels of agreement. A fresh entry starts at one. Strong disagreement replaces the current estimate and forces another evaluation at the next visit. Only scores of two or higher can supply neighbour taps or replace a continuation. Four or higher allows one extra frame up to the seven-frame age limit. `world_trusted` counts exact matches with scores of four or higher, `world_uncertain` counts denied secondary reads and `world_changed` counts strong disagreement on refresh. Use the same camera target and profile flags for both runs.
 
 With 2097152, three stable transitions between fresh GI observations allow one temporal and one spatial proposal. At camera load level 4 or higher, a zero variation score allows just the temporal proposal. Every fourth phase restores all four proposals. Missing history, cached lighting, large changes and saturated highlights keep the full search. Compare `gi_reduced` against eligible cells and `gi_failed` against `gi_trace`.
 
 With 4194304, PT raises base roughness to at least 0.18 on segment two and 0.28 on segment three immediately after diffuse scattering. It preserves roughness up to 0.065, vehicle surfaces, flakes and coatings. The change is deliberately biased. Keep it off for reference renders.
+
+With 8388608, sampled primary lighting can reuse a recent static opaque blocker for up to three subsequent frames. It requires direct history, NRD and direct sampling (bit 1). The shader intersects the current triangle with the current ray after reprojection and lamp remapping. It never caches a clear path. Maps keep priority. Compare `lamp_hint_hit` with `lamp_hint_test`, `primary_queries` and direct GPU time.
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 

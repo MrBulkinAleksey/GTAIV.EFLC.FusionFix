@@ -761,6 +761,26 @@ TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
     CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
 }
 
+TEST(scene_sampled_lamp_hint_excludes_reservoirs_and_motion)
+{
+    using namespace DxrReflections;
+    CHECK(!LampHintLife(0u));
+    CHECK(!LampHintWord(256u,42u,3u));
+    CHECK(!LampHintWord(42u,42u,4u));
+    for (unsigned id=0;id<256;++id)
+    {
+        unsigned word=LampHintWord(id,0xffffu,3u);
+        for (unsigned life=3;life;--life)
+        {
+            CHECK(LampHintLife(word)==life && (word&255u)==id);
+            CHECK((word>>16u)==0xffffu && (word&0x3f00u)==0u);
+            CHECK(!LampHintLife(word|0x100u) && !LampHintLife(word|0x1000u));
+            word=LampHintWord(id,word>>16u,LampHintLife(word)-1u);
+        }
+        CHECK(word==0u);
+    }
+}
+
 TEST(scene_path_roughness_protects_primary_and_glossy_chains)
 {
     using DxrReflections::PathRoughness;
@@ -957,7 +977,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"8388608",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"16777216",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);
