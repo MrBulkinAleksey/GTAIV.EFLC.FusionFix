@@ -59,6 +59,12 @@ Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`
 
 Read the mask in `sampling` on a profiled DX12 frame or a benchmark CSV row. The first two counters measure receivers entering each estimator, including those with no surviving lamps. Compare actual visibility queries using `primary_queries`, `diffuse_queries` and `fill_queries`. Inspect night streets with windows, daylight moving shadows, and a rotating vehicle close to a bright sign. Use the [frozen PT reference](scene-replay.md#frozen-pt-reference) for stationary lighting checks.
 
+### Measuring shadow work
+
+Use full census frames for work counts and separate unprofiled runs for frame time. `tools/dxr_audit.py` groups `caches.csv` by camera settings and load level. It also prints these groups for `--benchmarks`. Each source belongs to one of `static_lamp`, `moving_light` (including emergency lights), `window_light` or `other_light`. Counts cover all sources in each profiled frame, including lamps omitted from the periodic per-source log.
+
+The `*_ns_per_map` columns divide summed refresh GPU time by all served lookups in that group. A lookup can resolve as blocked. This is amortized refresh work. It excludes sampling cost and cannot establish the cost of a ray. Lamp ratios require complete refresh timestamps and at least one map use. Check refresh counts and compare long recordings covering full refresh cycles. A short run can reuse a map entirely populated during warmup. Sun totals cover both static and moving cascades, including secondary lookups. Contact queries can still follow a successful sun lookup. `mesh_nee_lit_pct` counts usable emissive samples per traced triangle or rectangle proposal and excludes the sign-bounds fallback.
+
 ### Measuring split dispatches
 
 Use the same recording and compare 95 with 223 for PT continuation, 351 for clearcoat, 607 for solar visibility and 1119 for cascade scheduling. Compare 2143 for the old caster keys, 4191 without the reflected lighting cache and 8287 with inline first bounces. Use 9183 to keep all traces inline or 32735 to set the original comparison flags. Compare 32863, 65631, 131167, 262239 and 524383 separately to isolate the five diagnostics. Both inline and split second segments use the same broad matte rule. Both clearcoat shaders can reuse lighting on a queued film pass. Judge frame time on unprofiled runs and collect counters separately.

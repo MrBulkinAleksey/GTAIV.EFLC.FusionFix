@@ -151,6 +151,31 @@ def read_registers(path):
     return result
 
 
+def shadow_work(batch, result):
+    """Report refresh cost per served map lookup, including zero-cost reuse frames."""
+    for group in ("static_lamp", "moving_light", "window_light", "other_light"):
+        fields = [group + "_" + suffix for suffix in
+                  ("mapped", "queries", "blocked", "lit", "refreshes", "timed", "refresh_ns")]
+        if not all(row.get(field) not in ("", None) for row in batch for field in fields):
+            continue
+        totals = {field: sum(int(row[field]) for row in batch) for field in fields}
+        result.update(totals)
+        mapped = totals[group + "_mapped"]
+        if mapped and totals[group + "_timed"] == totals[group + "_refreshes"]:
+            result[group + "_ns_per_map"] = round(totals[group + "_refresh_ns"] / mapped, 3)
+
+    phases = [f"sun_c{i}_{kind}_ms" for kind in ("static", "moving") for i in range(5)]
+    if result.get("sun_served") and all(r.get(k) not in ("", None) for r in batch for k in phases):
+        ms = sum(float(r[k]) for r in batch for k in phases)
+        result["sun_refresh_ms"] = round(ms, 6)
+        result["sun_ns_per_map"] = round(ms * 1e6 / result["sun_served"], 3)
+    for count, total in (("lamp_hint_hit", "lamp_hint_test"), ("lamp_retry", "lamp_pair"),
+                         ("mesh_nee_lit", "mesh_nee_trace"), ("di_accepted", "di_taps"),
+                         ("gi_failed", "gi_trace")):
+        if result.get(total) and count in result:
+            result[count + "_pct"] = round(100 * result[count] / result[total], 2)
+
+
 def cache_report(rows):
     """Keep write contention separate from acceptance on the following frame."""
     columns = ("mode", "width", "height", "capacity_width", "capacity_height", "disable", "perf",
@@ -176,9 +201,12 @@ def cache_report(rows):
                        "lamp_pair", "lamp_retry", "lamp_discount",
                        "di_taps", "di_accepted", "di_reduced", "di_remapped",
                        "rate_full", "rate_half", "rate_quarter", "rate_deferred",
+                       "sun_served", "sun_queries", "primary_queries", "diffuse_queries", "glossy_queries",
+                       "fill_queries", "mesh_nee_trace", "mesh_nee_lit",
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)
+        shadow_work(batch, result)
         if result.get("hiz_candidates") and "hiz_oversize" in result:
             result["hiz_oversize_pct"] = round(100 * result["hiz_oversize"] / result["hiz_candidates"], 2)
         if result.get("film_guides"):

@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <span>
 
 namespace DxrReflections
@@ -91,6 +92,34 @@ namespace DxrReflections
     static_assert(AdaptiveDi == RenderScene::CameraSampling::AdaptiveDi);
     static_assert(VariableGiRate == RenderScene::CameraSampling::VariableGiRate);
     static_assert(ExactReflectionLights == RenderScene::CameraSampling::ExactReflections);
+
+    // Aggregate every fenced census, including lamps that are absent
+    // from the per-source log between periodic full snapshots.
+    struct ShadowWork
+    {
+        static constexpr const char* Groups[]={"static_lamp","moving_light","window_light","other_light"};
+        static constexpr const char* Fields[]={"mapped","queries","blocked","lit","refreshes","timed","refresh_ns"};
+        static constexpr size_t ColumnCount=std::size(Groups)*std::size(Fields);
+        std::array<std::array<uint64_t,std::size(Fields)>,std::size(Groups)> values{};
+        bool valid=false;
+
+        void Add(uint32_t flags, const uint32_t* row, bool refresh, double refreshMs)
+        {
+            namespace F=RenderScene::LightFlags;
+            const size_t group=(flags & F::Window) ? 2 :
+                (flags & (F::MovingSource|F::Emergency)) ? 1 : (flags & F::Lamp) ? 0 : 3;
+            auto& counters=values[group];
+            // Map hits include both lit and occluded results.
+            for (size_t j=0;j<4;++j) counters[j]+=row[j+4];
+            if (!refresh) return;
+            ++counters[4];
+            if (refreshMs>0.0 && std::isfinite(refreshMs))
+            {
+                ++counters[5];
+                counters[6]+=uint64_t(refreshMs*1e6+0.5);
+            }
+        }
+    };
 
     struct LampShadowCache
     {

@@ -761,6 +761,23 @@ TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
     CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
 }
 
+TEST(scene_shadow_census_groups_current_sources_and_missing_timestamps)
+{
+    namespace F=RS::LightFlags;
+    DxrReflections::ShadowWork work{};
+    const uint32_t row[]={1,2,3,4,0xffffffffu,6,7,8};
+    work.Add(F::Lamp,row,true,0.125);
+    work.Add(F::Lamp,row,false,0.0);
+    work.Add(F::MovingSource|F::Lamp,row,true,0.0);
+    work.Add(F::Window|F::Fill,row,false,0.0);
+    work.Add(F::Fill,row,true,0.25);
+    CHECK(work.values[0][0]==2ull*0xffffffffu && work.values[0][1]==12u);
+    CHECK(work.values[0][4]==1 && work.values[0][5]==1 && work.values[0][6]==125000u);
+    CHECK(work.values[1][4]==1 && work.values[1][5]==0);
+    CHECK(work.values[2][2]==7 && work.values[2][3]==8);
+    CHECK(work.values[3][6]==250000u);
+}
+
 TEST(scene_variable_gi_update_period_bounds_rotating_deferrals)
 {
     using namespace DxrReflections;

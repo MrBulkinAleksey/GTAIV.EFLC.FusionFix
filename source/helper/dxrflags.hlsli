@@ -177,7 +177,10 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(RateFull,91,rate_full) \
     X(RateHalf,92,rate_half) \
     X(RateQuarter,93,rate_quarter) \
-    X(RateDeferred,94,rate_deferred)
+    X(RateDeferred,94,rate_deferred) \
+    X(MeshNeeTrace,95,mesh_nee_trace) \
+    X(MeshNeeLit,96,mesh_nee_lit) \
+    X(SunServed,97,sun_served)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

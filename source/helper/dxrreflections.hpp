@@ -324,6 +324,7 @@ namespace DxrReflections
         };
         static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
         std::array<UINT,SamplingCount> samplingEvents{};
+        ShadowWork shadows{};
         static constexpr const char* DetailNames[]={
             "sun_c0_static_ms","sun_c1_static_ms","sun_c2_static_ms","sun_c3_static_ms","sun_c4_static_ms",
             "sun_c0_moving_ms","sun_c1_moving_ms","sun_c2_moving_ms","sun_c3_moving_ms","sun_c4_moving_ms",

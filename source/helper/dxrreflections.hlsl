@@ -3630,6 +3630,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     ray.TMax = 16.0;
     CountEvent(20);
     float t;
+    SamplingEvent(MeshNeeTrace);
     float3 emitted = TraceLightingEmission(ray,ray.TMax,t,true).rgb;
     if (t < 0.0 || !any(emitted > 0.0)) return 0.0;
     CountEvent(21);
@@ -3637,6 +3638,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     if (density <= 0.0) return 0.0;
     float cosine = saturate(dot(n,ray.Direction)) / 3.14159265;
     guide = float4(ray.Direction,t);
+    SamplingEvent(MeshNeeLit);
     return emitted * (emitterScale*min(1.0, cosine / (density + (companion && t <= cosineReach ? cosine : 0.0))));
 }
 

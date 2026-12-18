@@ -346,6 +346,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.census = sample.census;
     lastTimings.events = {};
     lastTimings.samplingEvents = {};
+    lastTimings.shadows = {};
     lastTimings.detailMs = {};
     lastTimings.splitMask=sample.splitMask;
     lastTimings.batches=sample.batches;
@@ -469,6 +470,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             const auto& sources=r.sources[slot];
             if (sources.lamps.size()==sample.lights)
             {
+                lastTimings.shadows.valid=true;
                 auto& demand=r.demand;
                 // Profiling must not accelerate adaptation.
                 const bool feedback=sample.frame%60u==0u;
@@ -484,7 +486,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 {
                     const auto& lamp=sources.lamps[i];
                     const auto* row=events+FrameCounterWords+SourceWords*i;
-                    bool refresh=false;
+                    bool refresh=false, complete=true;
                     double refreshMs=0;
                     for (unsigned j=0;j<2;++j)
                         if (sources.selected[j]==i+1 && (sources.refresh&(1u<<j)))
@@ -493,7 +495,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                             uint64_t stamp[2]{};
                             std::memcpy(stamp,counters+LampReadback/4+4*j,sizeof(stamp));
                             if (stamp[1]>stamp[0]) refreshMs+=double(stamp[1]-stamp[0])*1000./timestampFreq;
+                            else complete=false;
                         }
+                    lastTimings.shadows.Add(lamp.Flags,row,refresh,complete ? refreshMs : 0.0);
                     empty+=!sources.reachable[i];
                     unvisited+=!row[0] && !row[1];
                     unlit+=!row[7];
@@ -543,7 +547,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             // Build one line and flush once. Use the fenced frame index,
             // including for the scene counts and queue lengths.
             std::string line;
-            line.reserve(3800);
+            line.reserve(6400);
             {
                 static constexpr const char* groups[]={"architecture","prop","rigid","skinned","other"};
                 static constexpr const char* metrics[]={"_input","_frustum","_hiz","_draw","_triangles"};
@@ -580,6 +584,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             line += " hit_batches="+std::to_string(sample.batches)+" capacity_width="+std::to_string(texWidth)+
                 " capacity_height="+std::to_string(texHeight);
             line += " film_queue="+std::to_string((sample.hybrid & HybridInfo::Film) != 0u);
+            if (lastTimings.shadows.valid)
+                for (size_t g=0;g<std::size(ShadowWork::Groups);++g)
+                    for (size_t j=0;j<std::size(ShadowWork::Fields);++j)
+                        line+=" "+std::string(ShadowWork::Groups[g])+"_"+ShadowWork::Fields[j]+"="+
+                            std::to_string(lastTimings.shadows.values[g][j]);
             line += " camera_budget_ms="+std::to_string(lastTimings.cameraBudgetMs);
             line += " camera_level="+std::to_string(lastTimings.cameraLevel);
             line += " diffuse_pressure="+std::to_string(float((sample.hybrid>>HybridPressureShift)&HybridPressureMask)*0.125f);

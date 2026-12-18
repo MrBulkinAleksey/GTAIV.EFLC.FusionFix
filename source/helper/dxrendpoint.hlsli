@@ -222,6 +222,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
             visibility = 1.0;
         }
         else if (kind) LightSample(selectedId,4u);
+        else SamplingEvent(SunServed);
         if (visibility <= 0.0) { if (kind) LightSample(selectedId,6u); continue; }
         float3 incoming = visibility*(kind ? selected*totalPower : sunColor*sunIntensity*nl*CloudShadowAt(at));
         if (kind || !(qualityFlags & 2u))

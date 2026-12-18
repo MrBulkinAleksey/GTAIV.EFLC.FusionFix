@@ -159,6 +159,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             }
             [branch] if (mappedSun >= 0.0)
             {
+                SamplingEvent(SunServed);
                 // PCSS is already filtered. Keep it in direct colour so SIGMA
                 // cannot apply a second shadow to this receiver.
                 nrdSigmaSun = false;
