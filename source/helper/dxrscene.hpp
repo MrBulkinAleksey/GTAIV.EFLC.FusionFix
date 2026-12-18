@@ -3470,7 +3470,9 @@ namespace DxrScene
                 static_assert(coverBit == Protocol::InstanceFlags::ArticulatedPart);
                 meta.extraFlags = instance.Flags & ~(0xffu | coverBit);
                 if (instance.EmitterCover()) meta.extraFlags |= coverBit;
-                if (instance.VertexTint() && bottom.colors) meta.extraFlags |= 2u;
+                // Keep masked layers identifiable even without a colour stream.
+                if (instance.VertexTint() && (bottom.colors || (instance.Flags & Protocol::InstanceFlags::Layer)))
+                    meta.extraFlags |= 2u;
                 if (instance.CameraAlbedo()) meta.extraFlags |= 4u;
                 if (desc.InstanceMask & TopPlan::MediumMask) meta.extraFlags |= 8u;
                 meta.blockerInfo = i >= dynamic && !bottom.dynamic &&

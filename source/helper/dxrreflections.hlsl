@@ -1576,6 +1576,8 @@ float2 OverlayUV(uint c, bool packedUV)
     return packedUV ? (float2(c&1023u,(c>>10u)&1023u)-512.0)/256.0 : UnpackHalf2(c);
 }
 
+#include "dxrdecal.hlsli"
+
 float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
 {
     // A decal floating a few cm above a road spans much more ray distance at
@@ -1595,16 +1597,26 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
         uint address = q.CandidateInstanceID() * MetaStride;
         uint slot = instanceMeta.Load(address + 8u);
         if (!slot) continue;
-        uint offset = instanceMeta.Load(address + 16u);
+        uint2 streams = instanceMeta.Load2(address + 16u);
+        uint2 flags = instanceMeta.Load2(address + 92u);
+        bool masked = (flags.x & 2u) != 0u;
+        if ((masked && !streams.y) || !AcceptDecalDepth(masked,depth,q.CandidateTriangleRayT())) continue;
         float2 b = q.CandidateTriangleBarycentrics();
-        float4 tint = SampleTextureRGBA(slot, SurfaceUV(offset,q.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
-        if (instanceMeta.Load(address + 96u) & 2u) tint.a = 1.0;
-        uint colors = instanceMeta.Load(address + 20u);
-        if (colors)
+        float3 bary = float3(1.0-b.x-b.y,b);
+        uint tri = q.CandidatePrimitiveIndex();
+        float4 tint = SampleTextureRGBA(slot,SurfaceUV(streams.x,tri,bary));
+        if (flags.y & 2u) tint.a = 1.0;
+        if (streams.y)
         {
-            uint3 rgba = surfaceUvs.Load3(colors*4u + q.CandidatePrimitiveIndex()*12u);
-            float3 alpha = float3(rgba >> 24u) / 255.0;
-            tint.a *= dot(alpha,float3(1.0-b.x-b.y,b));
+            uint3 rgba = surfaceUvs.Load3(streams.y*4u + tri*12u);
+            if (masked)
+            {
+                float4 vertex = UnpackRgba8(rgba.x)*bary.x + UnpackRgba8(rgba.y)*bary.y + UnpackRgba8(rgba.z)*bary.z;
+                uint weights = instanceMeta.Load(address + 104u);
+                tint = float4(vertex.rgb,DecalMaskCoverage(weights,tint.r,tint.g,tint.b,vertex.a));
+            }
+            else
+                tint.a *= dot(float3(rgba >> 24u)/255.0,bary);
         }
         if (tint.a < 0.02) continue;
         q.CommitNonOpaqueTriangleHit();

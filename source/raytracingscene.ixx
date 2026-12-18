@@ -1946,6 +1946,26 @@ namespace
             EffectNamed(shader,"gta_spec_decal",true) || EffectNamed(shader,"gta_normal_spec_decal",true);
     }
 
+    uint32_t ReadDirtDecalMask(uintptr_t shader)
+    {
+        // The deferred pass uses dot(TextureSampler.rgb, dirtDecalMask)
+        // for coverage. A missing parameter must never expose the atlas.
+        const auto hashes = Read<uintptr_t>(shader + 0x34);
+        const auto params = Read<uintptr_t>(shader + 0x14);
+        const auto types = Read<uintptr_t>(shader + 0x24);
+        const auto count = Read<uint8_t>(shader + 0x1c);
+        for (unsigned j = 0; hashes && params && types && j < count && j < 32; ++j)
+        {
+            if (Read<uint32_t>(hashes + j*4) != 0x3e95fa90u || !Read<uint8_t>(types + j)) continue;
+            float mask[3];
+            if (Copy(mask,Read<uintptr_t>(params + j*4),sizeof(mask)) &&
+                std::ranges::all_of(mask,[](float v){ return std::isfinite(v) && v >= 0.f; }))
+                return Protocol::PackLayerMask(mask[0],mask[1],mask[2]);
+            break;
+        }
+        return 0;
+    }
+
     bool AlphaPreset(uintptr_t shader)
     {
         return EffectNamed(shader,"gta_alpha",false) || EffectNamed(shader,"gta_normal_alpha",false) ||
@@ -2703,7 +2723,14 @@ namespace
         if (!source.emissive && !source.storefront && source.shader) SurfaceProperties(source.shader,*mesh);
         if (source.decal && !source.emissive && source.uvType && source.shader &&
             (LayerPreset(source.shader) || AlphaPreset(source.shader)))
+        {
             mesh->materialFlags |= Protocol::InstanceFlags::Layer;
+            if (EffectNamed(source.shader,"gta_decal_dirt",true))
+            {
+                mesh->vertexTint = true;
+                mesh->tint = ReadDirtDecalMask(source.shader);
+            }
+        }
         if (mesh->materialFlags & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair |
             Protocol::InstanceFlags::Grass | Protocol::InstanceFlags::Foliage | Protocol::InstanceFlags::Fence)) mesh->cutout = true;
         mesh->decal = source.decal;

@@ -267,13 +267,13 @@ namespace RenderScene
         }
     }
 
-    // Shared RGB exponent for specular masks whose weights exceed one.
+    // Shared RGB exponent for channel masks whose weights exceed one.
     // Code zero retains the original UNORM8 encoding.
-    struct SpecularWeights
+    struct ChannelWeights
     {
         uint32_t rgb, exponent;
 
-        static constexpr SpecularWeights Pack(float r, float g, float b)
+        static constexpr ChannelWeights Pack(float r, float g, float b)
         {
             uint32_t e = 0;
             while (e < 3 && (r > float(1u<<e) || g > float(1u<<e) || b > float(1u<<e))) ++e;
@@ -283,6 +283,16 @@ namespace RenderScene
             return {code(r) | (code(g)<<8) | (code(b)<<16),e};
         }
     };
+
+    using SpecularWeights = ChannelWeights;
+
+    // Vertex-coloured layers use the texture as a coverage mask. Store the
+    // shared exponent in the unused high byte of the layer's Tint word.
+    constexpr uint32_t PackLayerMask(float r, float g, float b)
+    {
+        const auto weights = ChannelWeights::Pack(r,g,b);
+        return weights.rgb | (weights.exponent << 24);
+    }
 
     struct Instance
     {
@@ -332,7 +342,8 @@ namespace RenderScene
         }
         constexpr bool PlanarReflector() const { return (AlbedoRgb8 & (1u << 26)) != 0; }
 
-        // HasColors modulates base colour. With SecondUV, retain the two
+        // On Layer, HasColors supplies RGBA and Tint holds PackLayerMask.
+        // Otherwise HasColors modulates base colour. With SecondUV, retain the two
         // overlay coordinates as signed fixed point and tint as RGB444.
         constexpr void SetVertexTint(bool enabled)
         {

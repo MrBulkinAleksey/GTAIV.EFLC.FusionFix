@@ -61,6 +61,29 @@ TEST(scene_instance_visibility_and_colour_options_are_independent)
     CHECK(item.AlbedoRgb8 == 0x007fa5bcu);
 }
 
+namespace Decal
+{
+    using uint = uint32_t;
+    #include "helper/dxrdecal.hlsli"
+}
+
+TEST(scene_masked_decals_respect_receiver_depth_and_texture_channels)
+{
+    // Behind the poster and rug, respectively. Leave the existing search
+    // band intact for ordinary projected markings.
+    CHECK(!Decal::AcceptDecalDepth(true,5.00855f,5.01686f));
+    CHECK(!Decal::AcceptDecalDepth(true,5.35639f,5.38036f));
+    CHECK(Decal::AcceptDecalDepth(false,5.35639f,5.38036f));
+    CHECK(Decal::AcceptDecalDepth(true,5.03f,5.01686f));
+    CHECK(Decal::AcceptDecalDepth(true,5.f,5.0001f));
+    const auto green = RS::PackLayerMask(0.f,1.f,0.f);
+    CHECK(Decal::DecalMaskCoverage(green,1.f,0.f,1.f,1.f) == 0.f);
+    CHECK(std::abs(Decal::DecalMaskCoverage(green,0.f,0.5f,0.f,0.25f)-0.125f) < 1e-5f);
+    CHECK(Decal::DecalMaskCoverage(0u,1.f,1.f,1.f,1.f) == 0.f);
+    const auto mixed = RS::PackLayerMask(0.5f,0.f,2.f);
+    CHECK(std::abs(Decal::DecalMaskCoverage(mixed,0.5f,0.f,0.25f,1.f)-0.75f) < 0.003f);
+}
+
 TEST(scene_specular_weights_keep_gloss_and_scale_only_the_rgb_mask)
 {
     const auto normal = RS::SpecularWeights::Pack(1.f,0.f,0.5f);
