@@ -2906,9 +2906,11 @@ float3 ClusterOrigin()
 
 // Only surface lighting uses this grid. Spot attenuation reaches zero
 // at squared normalized distance 1 - sqrt(1/3). Leave a rounding margin.
-bool ReachesCluster(uint i, float3 center)
+bool ReachesCluster(uint i, float3 center, float3 extent)
 {
-    float3 d = max(0.0,abs(lights[i].position-center)-float3(6.02,6.02,4.02));
+    // A paired beam can reach the receiver from either aperture.
+    extent.xy += abs(lights[i].halfSpacing);
+    float3 d = max(0.0,abs(lights[i].position-center)-extent);
     float inv = lights[i].inverseRadius;
     const uint kind = lights[i].flags;
     const bool refine = !(qualityFlags & 67108864u);
@@ -2923,10 +2925,31 @@ bool ReachesCluster(uint i, float3 center)
         lights[i].outerCos >= 0.0)
     {
         float3 axis = lights[i].direction;
-        float axial = dot(center-lights[i].position,axis) + dot(abs(axis),float3(6.02,6.02,4.02)) + 0.002;
+        float axial = dot(center-lights[i].position,axis) + dot(abs(axis),extent) + 0.002;
         if (axial < 0.0 || axial*axial < nearestSq * lights[i].outerCos * lights[i].outerCos) return false;
     }
     return true;
+}
+
+// The inner 48 m spans the entire camera tile and a 12 m border.
+// Its 1.5 m cells divide each 24 m light mask exactly. Keep the same
+// submission/tree order and conservative falloff tests at both resolutions.
+uint ClusterTile(uint3 cell)
+{
+    uint2 xy = cell.z >= 8u ? (cell.xy+120u)/16u : cell.xy/2u;
+    return xy.y*16u+xy.x;
+}
+
+float3 ClusterCenter(uint3 cell)
+{
+    if (cell.z < 8u) return ClusterOrigin() + (float3(cell)+0.5)*float3(12,12,8);
+    return float3(gridOrigin.xy+180.0,eyePosition.z-8.0) +
+        (float3(cell.xy,cell.z-8u)+0.5)*float3(1.5,1.5,2.0);
+}
+
+float3 ClusterExtent(uint3 cell)
+{
+    return cell.z < 8u ? float3(6.02,6.02,4.02) : float3(0.77,0.77,1.02);
 }
 
 uint ClusterLightMask(uint3 cell, uint word)
@@ -2934,9 +2957,9 @@ uint ClusterLightMask(uint3 cell, uint word)
     uint mask = 0u;
     if (word*32u < lightCount)
     {
-        uint coarse = (cell.y / 2u * 16u + cell.x / 2u) * 2u;
+        uint coarse = ClusterTile(cell) * 2u;
         uint bits = lightMasks[coarse + (word >> 2u)][word & 3u];
-        float3 center = ClusterOrigin() + (float3(cell)+0.5)*float3(12,12,8);
+        float3 center = ClusterCenter(cell);
         [loop]
         while (bits)
         {
@@ -2944,7 +2967,7 @@ uint ClusterLightMask(uint3 cell, uint word)
             bits &= bits-1u;
             uint i = word*32u + bit;
             if (i >= lightCount) break;
-            if (ReachesCluster(i,center)) mask |= 1u << bit;
+            if (ReachesCluster(i,center,ClusterExtent(cell))) mask |= 1u << bit;
         }
     }
     return mask;
@@ -2957,10 +2980,10 @@ bool DenseLightCell(uint key)
 
 // Both headers select nonempty lamp words. Dense bits address positions
 // in depth-first tree order, sparse bits address submission indices.
-static const uint ClusterHeaders = 32u*32u*8u*10u;
+static const uint ClusterHeaders = 32u*32u*16u*10u;
 // Four extra words per cluster form a world-aligned 64 x 64 x 8
 // ring of 4 m cells. Aliases only replace hints, never visibility.
-static const uint SunHints = 32u*32u*8u*11u;
+static const uint SunHints = 32u*32u*16u*11u;
 uint SunHintIndex(float3 origin)
 {
     uint3 xyz = uint3(int3(floor(origin / 4.0))) & uint3(63,63,7);
@@ -3010,9 +3033,9 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
         sharedLightGrid[base+8u] = 0u;
         sharedLightGrid[base+9u] = 0u;
     }
-    if (passOptions.z && DenseLightCell(id.y / 2u * 16u + id.x / 2u))
+    if (passOptions.z && DenseLightCell(ClusterTile(id)))
     {
-        float3 center = ClusterOrigin() + (float3(id)+0.5)*float3(12,12,8);
+        float3 center = ClusterCenter(id);
         // Expand each surviving leaf once per cluster. Preserve tree order
         // for reservoir sampling and never touch the two shadow hints.
         uint header = DenseCluster;
@@ -3028,7 +3051,7 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
                 [loop] for (uint j = leaf * lightCount / 64u; j < end; ++j)
                 {
                     uint i = lightOrder[j >> 2u][j & 3u];
-                    if (!ReachesCluster(i,center)) continue;
+                    if (!ReachesCluster(i,center,ClusterExtent(id))) continue;
                     if ((j >> 5u) != word)
                     {
                         if (mask) sharedLightGrid[base+word] = mask;
@@ -3155,6 +3178,13 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
     if (!iter.inGrid || (legacy && (primary || iter.tree))) return iter;
     uint offset = ClusterOffset(pos);
     if (!offset) return iter;
+    if (!legacy && lightCount >= 16u)
+    {
+        float3 relative = pos - float3(gridOrigin.xy+180.0,eyePosition.z-8.0);
+        int3 fine = int3(floor(relative/float3(1.5,1.5,2.0)));
+        if (all(fine >= 0) && all(fine < int3(32,32,8)))
+            offset = ClusterBase(uint3(fine.xy,fine.z+8))+1u;
+    }
     uint base = offset - 1u;
     if (legacy)
         iter.pendingWords = (1u << ((lightCount+31u)/32u))-1u;

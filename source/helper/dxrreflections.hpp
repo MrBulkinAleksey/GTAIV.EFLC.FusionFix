@@ -1490,6 +1490,10 @@ namespace DxrReflections
                 const bool sunGrid = surfaceLighting && blockers && (cb.flags & F::SunShadows) && cb.sunIntensity > 0 &&
                     !(cb.qualityFlags & 4194304u) && !(disabled & Protocol::PerfDisable::Blockers);
                 const bool rasterLights = sceneView && rasterView && frame->Fx.Debug >= 21u;
+                // Each resolution has ten words per cluster plus a header.
+                // Only the outer level owns the separate four-word sun hints.
+                const UINT lightGridSlices = (disabled & Protocol::PerfDisable::SparseLights) ? 64u :
+                    (cb.lightCount >= 16u ? 16u : 8u);
                 bool skipLightGridDispatch = false;
                 uint64_t curLightGridHash = 0;
                 if (!gridFailed && (!sceneView || rasterLights) &&
@@ -1500,7 +1504,7 @@ namespace DxrReflections
                     {
                         if (Pipeline(psoBuildGrid, log, "BuildLightGrid", DxrBuildLightGridShader))
                         {
-                            if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * 15 * sizeof(uint32_t));
+                            if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * (2 * 11 + 4) * sizeof(uint32_t));
                             // State 1 clears the two hint words. State 2 keeps only
                             // triangle candidates, never a previous visibility result.
                             const bool history = rasterLights ? (cb.giMode & 4u) != 0 : (cb.flags & F::HistoryValid) != 0;
@@ -1621,7 +1625,7 @@ namespace DxrReflections
                     if (!changes.gridState || skipLightGridDispatch) return;
                     UavBarrier(cmd, lightGrid.Get());
                     cmd->SetPipelineState(psoBuildGrid.Get());
-                    cmd->Dispatch(4, 4, (disabled & Protocol::PerfDisable::SparseLights) ? 64 : 8);
+                    cmd->Dispatch(4, 4, lightGridSlices);
                     UavBarrier(cmd, lightGrid.Get());
                 };
                 auto integrate = [&](ID3D12GraphicsCommandList* target)
@@ -1733,7 +1737,7 @@ namespace DxrReflections
                             {
                                 UavBarrier(target, lightGrid.Get());
                                 target->SetPipelineState(psoBuildGrid.Get());
-                                target->Dispatch(4, 4, (disabled & Protocol::PerfDisable::SparseLights) ? 64 : 8);
+                                target->Dispatch(4, 4, lightGridSlices);
                                 UavBarrier(target, lightGrid.Get());
                             }
                             computeStamp(target,1);
