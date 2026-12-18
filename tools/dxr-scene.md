@@ -1,5 +1,7 @@
 # DXR scene editing and validation
 
+See the [independent camera lighting plan](dxr-lighting-plan.md) for implementation progress and validation.
+
 Use the ASI and helper from the same package (scene protocol 51). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 See [RenderScene recording and offline replay](scene-replay.md) for recording a GTA IV sequence, opening it without the game and comparing material overrides.

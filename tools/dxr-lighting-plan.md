@@ -1,0 +1,81 @@
+# Independent camera lighting plan
+
+Branch `dxr-independent-gbuffer` starts this work at `e9b90899`. Track Hybrid (21) and PT (22) separately. Keep the RenderScene core usable by standalone DX12 clients. Put game settings and data extraction in the adapter. Retain the AMD path and offline reference output.
+
+## Progress and evidence
+
+A checked item means the code is present. Record CI and visual or performance results in the validation log separately. Each implementation commit should update this file with the files, controls and measurements needed to resume the work. Keep unmeasured changes reversible.
+
+- [x] **Baseline** at `e9b90899`. Separate GPU targets, rotating 2×2 diffuse sampling on compatible receivers, adaptive PT depth, light-tree budgets, partial moving shadow updates and local light invalidation. See [camera budgets](dxr-scene.md#independent-camera-gpu-targets).
+- [x] **Measurement infrastructure** at the baseline. Fenced GPU pass times, census counters, linear channel exports, [standalone comparisons](scene-replay.md#compare-camera-budgets) and in-game logs.
+- [ ] **Baseline validation** on a matched build. Record the adapter, driver, resolution, upscaler, scene hash, settings and camera path. The earlier `994b4cf5` captures describe other code and different views.
+
+## Implementation queue
+
+### 1. Radiance caching and confidence
+
+- [ ] 1a. Track agreement between actual irradiance measurements. Bound sample age, accelerate refresh after disagreement and protect early termination from unstable estimates. Separate terminal and direct-only entries. Count reuse, refresh, rejections and collisions.
+- [ ] 1b. Measure retention across sparse visits. Compare associative storage and multiple normal bins with the current hashed 12.5 cm, 25 cm, 50 cm and 1 m levels. Add validated parent fallback and 2–4 m cells for distant, broad footprints. Reject opposite walls, thin partitions and incompatible illumination.
+- [ ] 1c. Separate persistent static lighting from moving sources, blockers and animated emissives. Invalidate affected regions, refresh on disocclusion and compare probes, screen hits and world hits per eligible lookup. Track cache memory and GPU time.
+
+### 2. Adaptive sampling and multi-resolution GI
+
+- [ ] 2a. Estimate temporal variation from fresh observations, validate reprojected depth and normals and reset on motion, cuts and lighting changes. Feed the estimate to the GI candidate budget in stage 6.
+- [ ] 2b. Use variance, history length and confidence to choose full, half and quarter sampling rates. Protect disocclusions, sharp metals, coating, glass and moving shadows. Test one update per 8–16 pixels only on stable distant matte receivers. Bound the maximum interval between real observations.
+- [ ] 2c. Compare sample rates at equal frame cost, including NRD reconstruction. Allocate saved rays to noisy cells and retain the independent GPU controller as a global limit.
+
+### 3. Direct lighting, NEE and visibility
+
+- [ ] 3a. Extend blocker history into a bounded visibility cache with stable lamp identity, receiver position and normal, caster and light revisions and explicit expiry. Retest moving shadows, panes, thin geometry and lights with changing footprints.
+- [ ] 3b. Use observed visibility in the existing light tree and NEE proposals. Retain a uniform probability floor, compensate proposal probabilities and test previously hidden lights after motion.
+- [ ] 3c. Measure shadow work per useful map lookup. Compare direct shadow rays, temporal reuse and map refresh costs separately for the sun, static lamps, vehicle lights, windows and emissive triangles.
+
+### 4. QMC and spatiotemporal blue noise
+
+- [ ] 4a. Compare current per-vertex R2 rotations with scrambled Sobol and vector STBN. Keep camera jitter independent. Match split, inline and replay dimensions.
+- [ ] 4b. Evaluate diffuse directions, sun disks, area samples, ReSTIR neighbour offsets, roulette and checker phases independently. Check motion, static convergence and visible repetition after filtering.
+
+### 5. Path length, Russian roulette and regularization
+
+- [ ] 5a. Introduce optional secondary roughness regularization after diffuse scattering. Preserve primary detail, smooth reflection chains and reference paths. Match BSDF sampling, evaluation and weights.
+- [ ] 5b. Sweep compensated roulette thresholds and one-to-three segment budgets. Compare path throughput, termination reason, outliers, colour bleed and cost per surviving segment. Keep terminal illumination separate from direct-only continuation estimates.
+
+### 6. Adaptive ReSTIR DI and GI
+
+- [ ] 6a. Reduce spatial GI candidates on validated, stable cells. Retain the temporal proposal and periodic full searches. Count candidates, reconnections and visibility failures.
+- [ ] 6b. Extend confidence to direct reservoirs, re-evaluate selection weights after light reordering and avoid redundant reconnection tests. Check correlation, ghosting and energy when traffic or emissive signs change.
+
+### 7. Importance sampling and MIS
+
+- [ ] 7a. Audit cosine, GGX VNDF, finite emitters and mesh NEE for matching PDFs, visibility range, lobe probabilities and delta cases. Include reflected emitters, glass, thin signs and tiny lamps. Compare integrated linear energy with a high-sample reference.
+- [ ] 7b. Evaluate additional BSDF and light proposals with compatible MIS weights. Check tree selection and reservoir normalization independently. Record fireflies and variance per millisecond.
+
+### 8. Geometry, traversal and scheduling
+
+- [ ] 8a. Profile BLAS reuse, TLAS rebuild versus refit, alpha tests, opaque fast paths, residency and VRAM. Keep mid-stream compaction disabled during normal use given the recorded RDNA3 hangs. Investigate isolated offline/static compaction separately. DXR controls the internal BVH layout.
+- [ ] 8b. Extend per-ray LOD and masks. Preserve primary silhouettes, mirror geometry and nearby shadows. Test simpler geometry for rough hits and later diffuse segments without introducing light leaks.
+- [ ] 8c. Measure Wavefront split versus inline traversal, launch padding, VGPR usage, occupancy and spills. Compare sorting by direction, material and lobe. Specialize common matte materials and retain a general fallback. Check multi-batch and high-resolution queues.
+
+### 9. Path guiding
+
+- [ ] 9a. Prototype directional distributions in static diffuse cells with 8–16 sectors, confidence, ageing and invalidation. Mix with BSDF sampling using the combined PDF. Preserve exploration of dark directions.
+- [ ] 9b. Evaluate narrow windows, tunnels, garages, underpasses, shop fronts and changing vehicle lights. Compare training time, memory, variance and response to lighting changes.
+
+### 10. Multi-bounce ReSTIR PT
+
+- [ ] 10a. Store a bounded second diffuse vertex and validate complete connections, visibility, geometry factors and weights. Reject invalid tails after motion. Compare against fresh paths and existing single-vertex GI.
+- [ ] 10b. Extend to rough glossy paths after measuring diffuse reuse. Evaluate memory, temporal correlation, bias and cost per accepted path. Keep a direct path to the existing integrator.
+
+### 11. Reconstruction and optional neural methods
+
+- [ ] 11a. Tune RELAX diffuse/specular, SIGMA, fallback filtering and FSR inputs. Validate hit distances, reflected motion, roughness, demodulation, disocclusion and black versus missing samples.
+- [ ] 11b. Compare optional ray reconstruction backends with NRD using the same exported guides. Retain portable fallback and isolate backend-specific dependencies.
+- [ ] 11c. Evaluate neural radiance caching against the classical cache at equal memory and frame cost. Account for training, inference, resets, startup, portability and reference error before enabling any backend.
+
+## Validation log
+
+| Revision or stage | Code review | CI | In-game and replay |
+| --- | --- | --- | --- |
+| e9b90899 | Baseline recorded | Unverified here | Matched comparison pending |
+
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
