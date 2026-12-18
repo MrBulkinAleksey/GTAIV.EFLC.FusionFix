@@ -18,7 +18,9 @@ static_assert(FrameCounterWords == 112);
 static constexpr UINT SourceWords = 8;
 static constexpr UINT GroupStart = FrameCounterWords + Protocol::MaxLights*SourceWords;
 static constexpr UINT GroupWords = 5;
-static constexpr UINT SamplingStart = GroupStart + 6*GroupWords;
+static_assert(ProfileGroupWords == 6*GroupWords);
+static_assert(HiZCandidatesIndex+1 == HiZOversizeIndex && HiZOversizeIndex < RasterTimings::SamplingCount);
+static constexpr UINT SamplingStart = GroupStart + ProfileGroupWords;
 static constexpr UINT FrameCounterBytes = (SamplingStart + UINT(RasterTimings::SamplingCount))*sizeof(UINT);
 static constexpr UINT FrameCounterReadback = FeedbackReadback + FeedbackSize;
 static constexpr UINT RasterReadbackStride = (FrameCounterReadback + FrameCounterBytes + 7u)&~7u;
@@ -141,7 +143,7 @@ static constexpr UINT PacketHeader = 2*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT BillboardOffset = PacketHeader + Protocol::MaxInstances*sizeof(DxrScene::Scene::RasterPacket);
 static constexpr UINT FeedbackUpload = BillboardOffset + Protocol::MaxBillboards*sizeof(Protocol::Billboard);
 static constexpr UINT FrameCounterUpload = FeedbackUpload + 8 + FeedbackSize;
-static constexpr UINT PacketStride = FrameCounterUpload + FrameCounterBytes;
+static constexpr UINT PacketStride = (FrameCounterUpload + FrameCounterBytes + 15u)&~15u;
 
 void CreateRasterRoot()
 {

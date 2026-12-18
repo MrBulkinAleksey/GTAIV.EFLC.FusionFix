@@ -1,4 +1,5 @@
 #include "dxrinstance.hlsli"
+#include "dxrflags.hlsli"
 
 // Constants prefix shared with dxrreflections.hlsl.
 cbuffer Camera : register(b0)
@@ -79,7 +80,13 @@ bool Hidden(float2 low, float2 high, float depth)
     uint shift = coarse ? 5u : 3u;
     a >>= shift;
     b >>= shift;
-    if (any(b-a > 5u)) return false;
+    bool oversized = any(b-a > 5u);
+    if (properties)
+    {
+        commands.InterlockedAdd(properties+4u*(ProfileGroupWords+HiZCandidatesIndex),1u);
+        if (oversized) commands.InterlockedAdd(properties+4u*(ProfileGroupWords+HiZOversizeIndex),1u);
+    }
+    if (oversized) return false;
     float limit = depth-max(0.08,depth*0.002);
     [loop] for (uint y=a.y; y<=b.y; ++y)
     [loop] for (uint x=a.x; x<=b.x; ++x)

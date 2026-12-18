@@ -67,6 +67,12 @@ DXR_FLAG ReferenceFrame = 32u << HybridSamplingShift;
 DXR_FLAG SampleDiffuseContinuation = 64u << HybridSamplingShift;
 DXR_FLAG NoFilmLighting = 4096u << HybridSamplingShift;
 
+// Visibility receives the byte offset of six five-word groups. The
+// sampling counters directly follow them in the same profiling buffer.
+DXR_FLAG ProfileGroupWords = 6u*5u;
+DXR_FLAG HiZCandidatesIndex = 48u;
+DXR_FLAG HiZOversizeIndex = 49u;
+
 #undef DXR_FLAG
 #ifdef __cplusplus
 }

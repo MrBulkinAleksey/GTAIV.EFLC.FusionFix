@@ -303,7 +303,7 @@ void LightSample(uint id, uint metric)
         else InterlockedAdd(rasterCounts[address],1u);
     }
 }
-void SamplingEvent(uint id) { ProfileEvent(112u+256u*8u+30u+id); }
+void SamplingEvent(uint id) { ProfileEvent(112u+256u*8u+ProfileGroupWords+id); }
 void ReportGeometry(uint offset,uint kind)
 {
     uint bit=(offset*2654435761u)>>18u;

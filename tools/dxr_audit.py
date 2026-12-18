@@ -162,9 +162,12 @@ def cache_report(rows):
     for key, batch in groups.items():
         result = dict(zip(columns, key))
         result["frames"] = len(batch)
-        for metric in ("film_guides", "film_collisions", "film_reused", "rain_queries"):
+        for metric in ("film_guides", "film_collisions", "film_reused", "rain_queries",
+                       "hiz_candidates", "hiz_oversize"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)
+        if result.get("hiz_candidates") and "hiz_oversize" in result:
+            result["hiz_oversize_pct"] = round(100 * result["hiz_oversize"] / result["hiz_candidates"], 2)
         if result.get("film_guides"):
             for count in ("film_collisions", "film_reused"):
                 if count in result:

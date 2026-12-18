@@ -315,7 +315,7 @@ namespace DxrReflections
             "film_unsafe","film_view_miss","film_invalid","film_world_candidates","film_world_hits",
             "first_diffuse_hit","first_diffuse_miss","first_diffuse_skip",
             "first_glossy_hit","first_glossy_miss","first_glossy_skip",
-            "film_collisions","rain_queries"};
+            "film_collisions","rain_queries","hiz_candidates","hiz_oversize"};
         static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
         std::array<UINT,SamplingCount> samplingEvents{};
         static constexpr const char* DetailNames[]={
@@ -1451,7 +1451,7 @@ namespace DxrReflections
                 if (hybrid && requested > 0.f && (cb.giMode & RasterAdaptive) && (hybridInfo.features & HybridInfo::GI) &&
                     raster.windowMode == 21u && raster.window.cameraRays && raster.window.budget > 0.f &&
                     raster.window.width == width && raster.window.height == height &&
-                    (raster.window.hybrid>>11u) == cameraSampling && raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
+                    (raster.window.hybrid>>HybridSamplingShift) == cameraSampling && raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
                     raster.window.epoch == frame->SceneEpoch)
                     hybridInfo.features |= UINT(raster.pressure*8.f) << HybridPressureShift;
                 // Collect a complete census once per window in normal play.
@@ -1570,7 +1570,7 @@ namespace DxrReflections
                     (lighting && std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t m){ return m != 0; }));
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
-                    filmCapacity = LayerHistoryLayout::Film(texWidth,texHeight);
+                    filmCapacity = cameraRays ? LayerHistoryLayout::Film(texWidth,texHeight) : LayerHistoryLayout::Small;
                     for (;;)
                     {
                         try
@@ -3298,6 +3298,7 @@ namespace DxrReflections
             probeReady = false;
             froxels.Reset();
             layerHistory.Reset();
+            filmCapacity = 0;
             layerHistoryFailed = false;
             fogCells.Reset();
             oldFogCells.Reset();
