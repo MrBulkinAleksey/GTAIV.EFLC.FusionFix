@@ -57,7 +57,7 @@ LightDraws BeginDraws(inout LightIterator it, float3 n, bool enabled, bool prima
     return d;
 }
 
-bool NextDraw(inout LightIterator it, inout LightDraws d, out uint id, out float correction)
+bool NextDraw(inout LightIterator it, inout LightDraws d, out uint id, out float correction, uint blockedLamp = 256u)
 {
     correction = 1.0;
     if (NextLight(it,id)) return true;
@@ -79,11 +79,30 @@ bool NextDraw(inout LightIterator it, inout LightDraws d, out uint id, out float
     uint bits = sharedLightGrid[it.cluster-1u+w] & proposalMasks[w>>2u][w&3u];
     uint count = countbits(bits);
     if (!count) return false;
-    uint k = min(count-1u,uint(Random(d.seed)*count));
+    float draw = Random(d.seed)*count;
+    uint k = min(count-1u,uint(draw));
+    // Keep the leaf mass and number of draws. Pair consecutive live slots
+    // inside it. The odd final slot and all unrelated pairs stay uniform.
+    bool paired = blockedLamp < 256u && (k^1u) < count;
+    if (paired) k &= ~1u;
+    float within = (draw-float(k))*0.5;
     [loop] while (k>0u) { bits &= bits-1u; --k; }
     uint slot = 32u*w+firstbitlow(bits);
     id = lightOrder[slot>>2u][slot&3u];
     correction = (total/m[w&3u])*float(count)/float(d.count);
+    [branch] if (paired)
+    {
+        uint nextSlot = 32u*w+firstbitlow(bits & (bits-1u));
+        uint other = lightOrder[nextSlot>>2u][nextSlot&3u];
+        if (id == blockedLamp || other == blockedLamp)
+        {
+            SamplingEvent(LampPair);
+            if (within >= LampPairProbability(id == blockedLamp)) id = other;
+            correction *= LampPairCorrection(id == blockedLamp);
+            if (id == blockedLamp) SamplingEvent(LampRetry);
+        }
+        else if (within >= 0.5) id = other;
+    }
     return true;
 }
 

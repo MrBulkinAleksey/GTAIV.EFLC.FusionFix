@@ -27,7 +27,7 @@ A checked item means the code is present. Record CI and visual or performance re
 ### 3. Direct lighting, NEE and visibility
 
 - [x] 3a. Extend blocker history into a bounded visibility cache with stable lamp identity, receiver position and normal, caster and light revisions and explicit expiry. Retest moving shadows, panes, thin geometry and lights with changing footprints.
-- [ ] 3b. Use observed visibility in the existing light tree and NEE proposals. Retain a uniform probability floor, compensate proposal probabilities and test previously hidden lights after motion.
+- [x] 3b. Use observed visibility in the existing light tree and NEE proposals. Retain a uniform probability floor, compensate proposal probabilities and test previously hidden lights after motion.
 - [ ] 3c. Measure shadow work per useful map lookup. Compare direct shadow rays, temporal reuse and map refresh costs separately for the sun, static lamps, vehicle lights, windows and emissive triangles.
 
 ### 4. QMC and spatiotemporal blue noise
@@ -82,6 +82,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **3a** covers sampled primary lamps in Hybrid and PT. `dxrdirect.hlsli` uses the empty direct reservoir slot (zero multiplicity) and the existing blocker key. Validate receiver history and the current lamp mapping, position and radius. Retest the current opaque triangle and transform on the exact finite segment. Clear paths, dynamic blockers, cutouts, panes and unsupported lamps fall back to normal shading. A cached hit expires after three reuses. Compare masks 95 and 8388703 with NRD, maps and a separate census. Check `lamp_hint_test`, `lamp_hint_hit`, `lamp_hint_store`, `lamp_hint_expired`, `primary_queries` and direct GPU time.
 
+**3b** reuses the 3a record independently of the intersection shortcut. `dxrlightsample.hlsli` pairs adjacent active slots within a leaf. A pair with one recently occluded lamp uses probabilities 1/4 and 3/4, corrected by 2 and 2/3. Other pairs and odd tails keep their uniform draw. `dxrdirect.hlsli` discounts only the RIS target during sparse enumeration. Compare 95, 8388703 (3a), 16777311 (3b) and 25165919 (both). Monitor `lamp_pair`, `lamp_retry`, `lamp_discount` and linear local light energy after blocker removal.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -91,5 +93,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 2a and 6a | Static review and variation tests added | Pending | Check the reduction rate, cuts, flicker, exposure changes and moving shadows |
 | 5a | Static review and roughness tests added | Pending | Compare wet pavement, glossy cars, indirect hotspots and total energy |
 | 3a | Static review and history packing tests added | Pending | Check disocclusion, traffic, lamp reorder, windows and thin fence shadows |
+| 3b | Static review and conditional energy tests added | Pending | Compare small and dense clusters, lamp reorder, stale hints and GPU cost |
 
-For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 24 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 25 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

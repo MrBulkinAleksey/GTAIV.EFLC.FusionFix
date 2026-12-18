@@ -827,7 +827,8 @@ namespace RenderScene
         constexpr uint32_t AdaptiveGi=2097152u;
         constexpr uint32_t RegularizePaths=4194304u;
         constexpr uint32_t LampVisibility=8388608u;
-        constexpr uint32_t Experiments=ConfidenceCache|LampVisibility|AdaptiveGi|RegularizePaths;
+        constexpr uint32_t GuideLamps=16777216u;
+        constexpr uint32_t Experiments=ConfidenceCache|GuideLamps|LampVisibility|AdaptiveGi|RegularizePaths;
         constexpr uint32_t Allowed=Diagnostics|Experiments|Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades|
             LegacySunKeys|NoFilmLighting|InlineFirst|SmallFilmHistory;
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging

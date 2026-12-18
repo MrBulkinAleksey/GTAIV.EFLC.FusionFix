@@ -82,6 +82,18 @@ DXR_SHARED DXR_UINT LampHintLife(DXR_UINT word)
     return (word & 0x3f00u) ? 0u : (word>>14u)&3u;
 }
 
+// Conditional distribution inside an equiprobable pair of tree slots.
+// The estimator still represents the original uniform average.
+DXR_SHARED float LampPairProbability(bool blocked)
+{
+    return blocked ? 0.25f : 0.75f;
+}
+
+DXR_SHARED float LampPairCorrection(bool blocked)
+{
+    return 0.5f/LampPairProbability(blocked);
+}
+
 #undef DXR_SHARED
 #undef DXR_UINT
 #ifdef __cplusplus

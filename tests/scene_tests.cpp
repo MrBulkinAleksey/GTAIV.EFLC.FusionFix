@@ -761,6 +761,22 @@ TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
     CHECK(RefreshInterval(2,4)==4 && RefreshInterval(4,4)==5 && RefreshInterval(7,7)==7);
 }
 
+TEST(scene_guided_lamp_pair_retains_uniform_energy_with_stale_visibility)
+{
+    using namespace DxrReflections;
+    // Include a previously blocked lamp becoming the only bright source.
+    for (bool firstBlocked : {false,true})
+        for (float a : {0.f,1.f,64.f})
+            for (float b : {0.f,1.f,64.f})
+            {
+                const float p=LampPairProbability(firstBlocked);
+                CHECK(p>=0.25f && p+LampPairProbability(!firstBlocked)==1.f);
+                const float mean=p*a*LampPairCorrection(firstBlocked)+
+                    (1.f-p)*b*LampPairCorrection(!firstBlocked);
+                CHECK(std::abs(mean-0.5f*(a+b))<0.00001f);
+            }
+}
+
 TEST(scene_sampled_lamp_hint_excludes_reservoirs_and_motion)
 {
     using namespace DxrReflections;
@@ -977,7 +993,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"16777216",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"33554432",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

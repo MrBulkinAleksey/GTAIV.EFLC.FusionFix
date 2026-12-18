@@ -37,6 +37,7 @@ In `[DEBUG]`, add these values for `RayTracingCameraSampling` in modes 21 and 22
 | 2097152 | Adapt spatial GI candidates using validated temporal variation. | `gi_taps`, `gi_reduced`, `gi_trace`, `gi_failed`, `gi_connected` |
 | 4194304 | Broaden secondary PT highlights after a diffuse event. | `regularized_glossy` |
 | 8388608 | Retest recent opaque blockers for sampled primary lamps. | `lamp_hint_test`, `lamp_hint_hit`, `lamp_hint_store`, `lamp_hint_expired` |
+| 16777216 | Guide light-tree and sparse primary proposals using blocker history. | `lamp_pair`, `lamp_retry`, `lamp_discount` |
 
 With 1048576 enabled the diffuse world cache tracks zero to seven levels of agreement. A fresh entry starts at one. Strong disagreement replaces the current estimate and forces another evaluation at the next visit. Only scores of two or higher can supply neighbour taps or replace a continuation. Four or higher allows one extra frame up to the seven-frame age limit. `world_trusted` counts exact matches with scores of four or higher, `world_uncertain` counts denied secondary reads and `world_changed` counts strong disagreement on refresh. Use the same camera target and profile flags for both runs.
 
@@ -45,6 +46,8 @@ With 2097152, three stable transitions between fresh GI observations allow one t
 With 4194304, PT raises base roughness to at least 0.18 on segment two and 0.28 on segment three immediately after diffuse scattering. It preserves roughness up to 0.065, vehicle surfaces, flakes and coatings. The change is deliberately biased. Keep it off for reference renders.
 
 With 8388608, sampled primary lighting can reuse a recent static opaque blocker for up to three subsequent frames. It requires direct history, NRD and direct sampling (bit 1). The shader intersects the current triangle with the current ray after reprojection and lamp remapping. It never caches a clear path. Maps keep priority. Compare `lamp_hint_hit` with `lamp_hint_test`, `primary_queries` and direct GPU time.
+
+With 16777216, the same history guides primary sampling independently of the shadow shortcut. In a tree leaf each pair containing the previous blocked lamp uses probabilities 1/4 and 3/4 with inverse probability correction. Sparse enumeration reduces its RIS target to 1/4 and preserves actual attenuation. All selected lamps still need current visibility. Compare 95, 8388703, 16777311 and 25165919 to isolate both effects. Check `lamp_pair`, `lamp_retry`, `lamp_discount`, linear local lighting and total time.
 
 Compare 31 against 95 in the same PT recording. Check `second_jobs`, `second_ms`, total GPU time and temporal noise in indirect shadows. The first hit and glossy paths keep their original sampling. Bit 32 is reserved for offline reference frames.
 

@@ -305,9 +305,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         (primary ? (hybridInfo.y & SampleDirect) && (giMode & RasterNrd) && !hit.dynamic &&
             !hit.foliage && !hit.vehicleOwner && !hit.coatCode && hitRoughness >= 0.45 && hit.metallic < 0.1 :
             (hybridInfo.y & SampleSecondary) != 0u);
-    bool cacheLamp = sampled && primary && (giMode & RasterDirectHistory) && CameraExperiment(LampVisibility);
+    bool reuseBlocker = CameraExperiment(LampVisibility);
+    bool guideLamps = CameraExperiment(GuideLamps);
+    bool cacheLamp = sampled && primary && (giMode & RasterDirectHistory) && (reuseBlocker || guideLamps);
     uint blockedLamp = 256u;
     [branch] if (cacheLamp) blockedLamp = PreviousBlockedLamp(worldPos);
+    uint guidedLamp = guideLamps ? blockedLamp : 256u;
     if (sampled)
     {
         if (primary) SamplingEvent(0u);
@@ -315,6 +318,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     }
 #else
     const bool reference = false, sampled = false;
+    const uint guidedLamp = 256u;
 #endif
     bool reuseDirect = !sampled && !reference && (giMode & RasterDirectHistory) && primary;
     // Reflections keep the dominant lamp and draw one visibility-tested
@@ -350,7 +354,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #else
     LightDraws draws = BeginDraws(iter,normal,sampled,primary,state);
     float correction;
-    [loop] while (NextDraw(iter,draws,i,correction))
+    [loop] while (NextDraw(iter,draws,i,correction,guidedLamp))
 #endif
     {
         const LocalLight light = lights[i];
@@ -482,6 +486,14 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         float score = RadiancePeak(light.color) * atten;
         if (sampled)
         {
+            // Enumerated lights have no tree PDF. Change the RIS target
+            // only. The final estimator divides by that same target and
+            // still uses the original attenuation and current visibility.
+            if (!iter.sampleTree && i == guidedLamp)
+            {
+                score *= 0.25;
+                SamplingEvent(LampDiscount);
+            }
             OfferLight(state,i,score,atten,correction,reservoirTotal,chosen,chosenScore,chosenAtten);
             continue;
         }
@@ -705,7 +717,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         // Restrict shortcuts to proven occlusion. Re-intersect a current
         // static opaque face against both ends of this exact shadow ray.
         // A visible result always needs a map or the normal traversal.
-        [branch] if (visibility < 0.0 && chosen == blockedLamp)
+        [branch] if (reuseBlocker && visibility < 0.0 && chosen == blockedLamp)
         {
             SamplingEvent(LampHintTest);
             bool unusedSpan;
