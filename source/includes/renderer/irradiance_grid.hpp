@@ -34,6 +34,11 @@ namespace RenderScene
             for (int j=y0;j<=y1;++j)
                 for (int i=x0;i<=x1;++i) cells[j*Side+i]+=key*0x85ebca6bu;
         }
+        // Match the terminal mesh NEE distance plus the source extent.
+        void AddEmitter(float x, float y, float radius, uint32_t phase)
+        {
+            AddLight(x,y,16.f+radius,phase);
+        }
         uint32_t Combine(const uint32_t (&coarse)[256], const IrradianceGrid* previous=nullptr)
         {
             uint32_t changed = 0;

@@ -1094,6 +1094,34 @@ namespace DxrReflections
                 if (volumes && cb.lightCount && (census || useLampMaps))
                     scene.Receivers(raster.receivers,cb.eyePosition);
                 else raster.receivers.valid=false;
+                // Keep independent camera feedback separate from the reflection
+                // allowance that also controls glass layers and volumetrics.
+                const float cameraTarget = cameraRays && !(cameraSampling & Protocol::CameraSampling::Reference) &&
+                    !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) && frame->CameraBudgetMs <= 100u ?
+                    float(frame->CameraBudgetMs) : 0.f;
+                const bool sameBudget = cameraTarget > 0 && raster.windowMode == frame->Fx.Debug &&
+                    raster.window.cameraRays && raster.window.budget == cameraTarget &&
+                    raster.window.width == width && raster.window.height == height &&
+                    raster.window.sampling == cameraSampling &&
+                    raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
+                    raster.window.epoch == frame->SceneEpoch;
+                const UINT cameraLevel = sameBudget ? raster.cameraBudget.level : 0u;
+                const bool rasterConsecutive = sceneView && rasterView && !resetCache && (frame->Flags & F::HistoryValid) &&
+                    raster.lastQuality == cb.qualityFlags && raster.lastPerf == disabled &&
+                    raster.lastCameraTarget == cameraTarget &&
+                    raster.lastSampling == cameraSampling && raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
+                    raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
+                const bool worldCache = cameraRays && raster.worldCache &&
+                    (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache);
+                const bool hybrid = sceneView && cameraRays && frame->Fx.Debug == 21u;
+                const bool hashLighting = hybrid || worldCache || rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
+                // DiffuseSlot also keys the film cache when diffuse reuse is disabled.
+                const bool fineGrid = hybrid ? !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI) :
+                    frame->Fx.Debug == 22u && cameraLevel > 0;
+                auto* fine = worldCache && fineGrid ? &raster.irradiance[cb.frame&1u] : nullptr;
+                if (!fine) raster.haveIrradiance = false;
+                if (fine) *fine = {};
+                const bool localLights = fine && cameraLevel > 0;
                 HeightMasks heights{};
                 UINT farGuides=0,signGuides=0,windowCount=0;
                 if (lighting && (cb.flags & F::Emissive))
@@ -1160,7 +1188,14 @@ namespace DxrReflections
                             for (float f : draw.V) hash(f);
                             hash(draw.Strength);
                         }
-                        if (phase) visitCells(b, [&](int cell) { cb.cellKeys[cell] += phase; });
+                        if (phase)
+                        {
+                            visitCells(b, [&](int cell) { cb.cellKeys[cell] += phase; });
+                            // Budgeted cameras replace the coarse lighting hash with
+                            // local sources. Include the atlas phase before that split.
+                            if (localLights)
+                                fine->AddEmitter(b.center[0]-cb.gridOrigin[0],b.center[1]-cb.gridOrigin[1],b.radius,phase);
+                        }
                     }
                     // Preserve surface emission. Bound only explicit proposals,
                     // separately from the analytic local-light array.
@@ -1208,23 +1243,6 @@ namespace DxrReflections
                         fog.cloud.InvStep[0] = -1.f;
                     }
                 }
-                // Keep independent camera feedback separate from the reflection
-                // allowance that also controls glass layers and volumetrics.
-                const float cameraTarget = cameraRays && !(cameraSampling & Protocol::CameraSampling::Reference) &&
-                    !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) && frame->CameraBudgetMs <= 100u ?
-                    float(frame->CameraBudgetMs) : 0.f;
-                const bool sameBudget = cameraTarget > 0 && raster.windowMode == frame->Fx.Debug &&
-                    raster.window.cameraRays && raster.window.budget == cameraTarget &&
-                    raster.window.width == width && raster.window.height == height &&
-                    raster.window.sampling == cameraSampling &&
-                    raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
-                    raster.window.epoch == frame->SceneEpoch;
-                const UINT cameraLevel = sameBudget ? raster.cameraBudget.level : 0u;
-                const bool rasterConsecutive = sceneView && rasterView && !resetCache && (frame->Flags & F::HistoryValid) &&
-                    raster.lastQuality == cb.qualityFlags && raster.lastPerf == disabled &&
-                    raster.lastCameraTarget == cameraTarget &&
-                    raster.lastSampling == cameraSampling && raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
-                    raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
                 if (fog.cache && (rasterConsecutive || (cb.flags & F::HistoryValid)) && lastFogSlices > 0.f)
                 {
                     std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
@@ -1236,17 +1254,6 @@ namespace DxrReflections
                     lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
                     std::memcpy(waterEye, cb.eyePosition, sizeof(waterEye));
                 };
-                const bool worldCache = cameraRays && raster.worldCache &&
-                    (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache);
-                const bool hybrid = sceneView && cameraRays && frame->Fx.Debug == 21u;
-                const bool hashLighting = hybrid || worldCache || rasterGi || reuse || reflections || cb.giMode || (cb.flags & F::Probes);
-                // DiffuseSlot also keys the film cache when diffuse reuse is disabled.
-                const bool fineGrid = hybrid ? !(scene.RasterDisabled() & Protocol::RasterDisable::HybridGI) :
-                    frame->Fx.Debug == 22u && cameraLevel > 0;
-                auto* fine = worldCache && fineGrid ? &raster.irradiance[cb.frame&1u] : nullptr;
-                if (!fine) raster.haveIrradiance = false;
-                if (fine) *fine = {};
-                const bool localLights = fine && cameraLevel > 0;
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {

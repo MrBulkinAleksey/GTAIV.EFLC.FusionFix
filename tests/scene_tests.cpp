@@ -126,6 +126,22 @@ TEST(scene_irradiance_limits_light_invalidation_to_reachable_tiles)
     CHECK(reverse.Combine(base,&grid)==0);
 }
 
+TEST(scene_irradiance_tracks_emitter_frames_next_to_static_lights)
+{
+    uint32_t coarse[256]{};
+    coarse[0]=91;
+    RS::IrradianceGrid first{}, changed{}, off{};
+    first.AddEmitter(21.f,21.f,2.f,17);
+    changed.AddEmitter(21.f,21.f,2.f,19);
+    for (auto* grid : {&first,&changed,&off}) grid->AddLight(21.f,21.f,30.f,23);
+    first.Combine(coarse);
+    // The sign reaches [3,39] on both axes, including the next coarse cell.
+    CHECK(changed.Combine(coarse,&first)==49u);
+    CHECK(off.Combine(coarse,&changed)==49u);
+    CHECK(first.cells[6*64+6]!=changed.cells[6*64+6]);
+    CHECK(first.cells[7]==off.cells[7]);
+}
+
 TEST(scene_irradiance_clips_moving_objects_at_grid_edges)
 {
     uint32_t coarse[256]{};
