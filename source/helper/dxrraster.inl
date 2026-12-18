@@ -60,6 +60,7 @@ struct RasterState
     {
         ComPtr<ID3D12Resource> hits,solarArgs;
         ComPtr<ID3D12PipelineState> shade,shadePt,solar,intersectSecond,shadeSecond,intersectFilm,shadeFilm;
+        ComPtr<ID3D12PipelineState> intersectDiffuse,shadeDiffuse,intersectGlossy,shadeGlossy;
         UINT mask=0;
         bool failed=false;
     } split;
@@ -67,7 +68,7 @@ struct RasterState
     {
         ComPtr<ID3D12PipelineState> first, wave;
         bool compactReady = false, waveReady = false;
-    } diffuse[2];
+    } diffuse[2], queuedFirst;
     bool fastDiffuse = false, fastDiffuseFailed = false;
     ComPtr<ID3D12Resource> pathStates, continuations, directHistory[2], billboardMasks;
     bool waveFailed = false, binFailed = false, directFailed = false;
@@ -103,7 +104,7 @@ struct RasterState
         UINT lampNear, lampMedium, lampFar, overlays, staticFaces, movingFaces, fallbackFaces;
         UINT sunMask, sunPixels[SunCache::Count];
         double probeTicksPerMs;
-        UINT splitMask, dormant;
+        UINT splitMask, dormant, changedKeys, rebuilt, deferred;
         bool measureThreads;
     } samples[FrameSlots]{};
     struct SourceFrame
@@ -320,6 +321,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.detailMs = {};
     lastTimings.splitMask=sample.splitMask;
     lastTimings.dormant=sample.dormant;
+    lastTimings.changedKeys=sample.changedKeys;
+    lastTimings.rebuilt=sample.rebuilt;
+    lastTimings.deferred=sample.deferred;
     lastTimings.measuredMask=sample.measureThreads ? sample.splitMask : 0u;
     lastTimings.invocations={};
     for (UINT j=0;j<SplitTicks;++j) if (lastTimings.measuredMask&(1u<<j))
@@ -337,8 +341,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             if (span[1]>span[0]) lastTimings.detailMs[j]=double(span[1]-span[0])*1000./timestampFreq;
         }
         // Solar traversal is the tail of direct. The other traces are
-        // prefixes of second and film. Never add nested times to the total.
-        constexpr UINT begin[]={8,12,17};
+        // prefixes of their parents. Never add nested times to the total.
+        constexpr UINT begin[]={8,12,17,10,11};
+        static_assert(std::size(begin)==SplitTicks);
         static_assert(RasterTimings::DetailCount==2*SunCache::Count+4+SplitTicks);
         for (UINT j=0;j<SplitTicks;++j) if (sample.splitMask&(1u<<j))
         {
@@ -514,6 +519,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 " lamp_static_faces="+std::to_string(sample.staticFaces)+" lamp_moving_faces="+std::to_string(sample.movingFaces)+
                 " lamp_fallback_faces="+std::to_string(sample.fallbackFaces);
             line += " sun_mask="+std::to_string(sample.sunMask);
+            line += " sun_changed_keys="+std::to_string(sample.changedKeys)+" sun_rebuilt="+
+                std::to_string(sample.rebuilt)+" sun_deferred_mask="+std::to_string(sample.deferred);
             line += " sun_dormant="+std::to_string(sample.dormant)+" split_mask="+std::to_string(sample.splitMask);
             for (UINT j=0;j<SplitTicks;++j) if (lastTimings.measuredMask&(1u<<j))
                 line+=" "+std::string(RasterTimings::InvocationNames[j])+"="+std::to_string(lastTimings.invocations[j]);
@@ -715,7 +722,9 @@ bool PrepareSplit(const DxrScene::Scene& scene,UINT mode,bool cameraRays,bool co
         !(scene.RasterDisabled() & Protocol::RasterDisable::BounceQueue);
     const bool film=r.waterArgs && r.waterJobs && r.pathStates && !(sampling&S::InlineFilm) &&
         !(scene.RasterDisabled() & Protocol::RasterDisable::HybridFilm);
-    if (!sun && !second && !film) return true;
+    const bool first=compact && (scene.RasterDisabled() & Protocol::RasterExperiment::FastDiffuse) &&
+        !(sampling&S::InlineFirst);
+    if (!sun && !second && !film && !first) return true;
     try
     {
         static_assert(Protocol::MaxInstances<=0x1000000u);
@@ -737,7 +746,11 @@ bool PrepareSplit(const DxrScene::Scene& scene,UINT mode,bool cameraRays,bool co
             !Pipeline(split.shadeSecond,log,"ShadeSecond",DxrShadeSecondShader))) return false;
         if (film && (!Pipeline(split.intersectFilm,log,"IntersectRasterFilm",DxrIntersectRasterFilmShader) ||
             !Pipeline(split.shadeFilm,log,"ResolveRasterFilm",DxrResolveRasterFilmShader))) return false;
-        split.mask=(sun?1u:0u)|(second?2u:0u)|(film?4u:0u);
+        if (first && (!Pipeline(split.intersectDiffuse,log,"IntersectFirstDiffuse",DxrIntersectFirstDiffuseShader) ||
+            !Pipeline(split.shadeDiffuse,log,"ShadeFirstDiffuse",DxrShadeFirstDiffuseShader) ||
+            !Pipeline(split.intersectGlossy,log,"IntersectFirstGlossy",DxrIntersectFirstGlossyShader) ||
+            !Pipeline(split.shadeGlossy,log,"ShadeFirstGlossy",DxrShadeFirstGlossyShader))) return false;
+        split.mask=(sun?1u:0u)|(second?2u:0u)|(film?4u:0u)|(first?24u:0u);
     }
     catch (const std::exception& e)
     {
@@ -928,7 +941,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache) &&
             !r.worldCache && !r.worldFailed)
         {
-            try { r.worldCache = MakeBuffer(2u * 1048576u * 16u); }
+            try { r.worldCache = MakeBuffer(2u * (1048576u + 262144u) * 16u); }
             catch (const std::exception& ex)
             {
                 r.worldFailed = true;
@@ -937,7 +950,10 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         }
         // Retain both variants when the host changes the light transport mask.
         r.fastDiffuse = cameraRays && (options & Protocol::RasterExperiment::FastDiffuse);
-        auto& diffuse = r.diffuse[r.fastDiffuse];
+        // Keep readiness separate so an A/B switch cannot bind an
+        // uncompiled inline pipeline after warming up split transport.
+        const bool splitFirst=(r.split.mask&8u)!=0u;
+        auto& diffuse = splitFirst ? r.queuedFirst : r.diffuse[r.fastDiffuse];
         // Wait for the selected shaders before compiling a fallback. An existing
         // unified pipeline can still render during a live switch to compact queues.
         if (compact && !diffuse.compactReady && !r.compactFailed)
@@ -945,8 +961,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             try
             {
                 if (Pipeline(r.classifyBounce,log,"ClassifyRasterBounce",DxrClassifyRasterBounceShader) &&
-                    PrepareRasterDiffuse(false,log) &&
-                    Pipeline(r.glossyBounce,log,"GlossyRasterBounce",DxrGlossyRasterBounceShader))
+                    (splitFirst || (PrepareRasterDiffuse(false,log) &&
+                        Pipeline(r.glossyBounce,log,"GlossyRasterBounce",DxrGlossyRasterBounceShader))))
                 {
                     if (!r.endpoints)
                     {
@@ -985,8 +1001,8 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         {
             try
             {
-                if (PrepareRasterDiffuse(true,log) &&
-                    Pipeline(r.waveGlossy,log,"WaveGlossy",DxrWaveGlossyShader) &&
+                if ((splitFirst || (PrepareRasterDiffuse(true,log) &&
+                    Pipeline(r.waveGlossy,log,"WaveGlossy",DxrWaveGlossyShader))) &&
                     Pipeline(r.waveThird,log,"WaveThird",DxrWaveThirdShader))
                 {
                     const uint64_t pixels = uint64_t(texWidth)*texHeight;

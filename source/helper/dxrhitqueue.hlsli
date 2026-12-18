@@ -47,6 +47,7 @@ SurfaceHit UnpackSurface(HitPacket packed)
 // grow from the front and misses from the back of the exact job range.
 // Only the boundary wave in the consumer needs both lighting paths.
 static const uint SecondBins = 43u, FilmBins = 45u;
+static const uint FirstDiffuseBins = 47u, FirstGlossyBins = 49u;
 void PublishHit(uint bins, uint total, HitPacket packed)
 {
     uint kind = 0u;

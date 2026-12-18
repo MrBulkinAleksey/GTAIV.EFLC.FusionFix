@@ -79,9 +79,9 @@ HybridInfo PrepareHybrid(const DxrScene::Scene& scene, const Constants& cb, bool
     if ((active || cb.parity==22u) && cb.sunIntensity>0.f && sunLength>1.e-5f && std::isfinite(sunLength))
     {
         uint32_t keys[SunCache::Count]{};
-        scene.SunKeys(cb.eyePosition,keys);
         float axis[3]{};
         for (unsigned k=0;k<3;++k) axis[k]=cb.sunDirection[k]/sunLength;
+        scene.SunKeys(cb.eyePosition,axis,(scene.Frame()->Sampling & Protocol::CameraSampling::LegacySunKeys)!=0,keys);
         m.sun.Prepare(cb.eyePosition,axis,scene.Frame()->SceneEpoch,cb.frame,keys,
             (cb.flags&Protocol::ReflectionFlags::ResetCache)!=0,cb.parity,
             !(scene.Frame()->Sampling & Protocol::CameraSampling::AllCascades));

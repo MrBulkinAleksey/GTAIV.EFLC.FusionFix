@@ -792,8 +792,34 @@ TEST(scene_camera_comparison_switches_preserve_interactive_and_reference_masks)
     namespace S = RS::CameraSampling;
     CHECK(S::Interactive==95u);
     CHECK((S::Allowed & S::Reference)==0u);
-    CHECK((S::Allowed & ~(S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades))==S::Interactive);
-    CHECK(S::Allowed==2015u);
+    CHECK((S::Allowed & ~(S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
+        S::LegacySunKeys|S::NoFilmLighting|S::InlineFirst))==S::Interactive);
+    CHECK(S::Allowed==16351u);
+}
+
+TEST(scene_sun_keys_track_only_depth_casters_in_light_space)
+{
+    using Cache=DxrReflections::SunCache;
+    float eye[3]{},sun[3]{0,0,1},low[3]{-1,-1,-1},high[3]{1,1,1};
+    float m[3][4]={{1,0,0,0},{0,1,0,0},{0,0,1,200}};
+    auto keys=[&](uint64_t id,bool cutout) {
+        Cache::Caster caster(id,36,cutout,m,low,high);
+        std::array<uint32_t,Cache::Count> k{};
+        caster.Accumulate(eye,sun,k.data());
+        return k;
+    };
+    const auto base=keys(1,false);
+    CHECK(base[0] && base[4]);
+    CHECK(base!=keys(1,true) && base!=keys(2,false));
+    m[2][3]+=1;
+    CHECK(base!=keys(1,false));
+    m[0][3]=150;
+    const auto offset=keys(1,false);
+    CHECK(!offset[0] && !offset[1] && offset[2]);
+    m[0][3]=0;
+    m[0][0]=m[1][1]=m[2][2]=0.001f;
+    const auto tiny=keys(1,false);
+    CHECK(tiny[0] && tiny[1] && !tiny[2] && !tiny[3] && !tiny[4]);
 }
 
 TEST(scene_sun_feedback_sleeps_and_rebuilds_without_stale_depth)
@@ -811,10 +837,10 @@ TEST(scene_sun_feedback_sleeps_and_rebuilds_without_stale_depth)
     cache.Prepare(eye,sun,1,2,keys,false,22,true);
     CHECK(cache.dormant==16u && !cache.state[4].valid);
     CHECK(!cache.projection[4].axis[2] && !(cache.mask&528u));
-    hits[4]=100;
+    hits[4]=2000;
     cache.Observe(hits,1,22);
     CHECK(cache.dormant==16u);
-    hits[4]=256;
+    hits[4]=4096;
     cache.Observe(hits,1,22);
     cache.Prepare(eye,sun,1,3,keys,false,22,true);
     CHECK(!cache.dormant && (cache.mask&528u)==528u);
@@ -825,6 +851,8 @@ TEST(scene_sun_feedback_sleeps_and_rebuilds_without_stale_depth)
         cache.Prepare(eye,sun,1,frame,keys,false,22,true);
         const auto refreshed=cache.mask&28u;
         CHECK(refreshed && !(refreshed&(refreshed-1)));
+        CHECK(cache.rebuilt==refreshed && !(cache.deferred & refreshed));
+        if (frame==4) CHECK(cache.changedKeys==28u && (cache.deferred|refreshed)==28u);
         for (unsigned i=2;i<5;++i)
             CHECK(cache.state[i].valid==(cache.projection[i].axis[2]!=0.f));
     }

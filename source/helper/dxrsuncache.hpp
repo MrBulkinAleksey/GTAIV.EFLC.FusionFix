@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -34,6 +35,56 @@ namespace DxrReflections
             constexpr float extent[]={14,44,110,275,660};
             return extent[i];
         }
+        // The depth pass consumes only positions, indices and a negative
+        // depth tag for cutouts. A material or coverage upload cannot move
+        // the silhouette. Match the raster packet, including detail pages.
+        struct Caster
+        {
+            float center[3]{}, radius2=0;
+            uint32_t key=0;
+            Caster(uint64_t mesh,uint32_t indices,bool cutout,const float (&matrix)[3][4],
+                const float* low,const float* high)
+            {
+                key=2166136261u;
+                auto add=[&](uint32_t x){ key=(key^x)*16777619u; };
+                add(uint32_t(mesh)); add(uint32_t(mesh>>32)); add(indices); add(uint32_t(cutout));
+                for (int i=0;i<3;++i)
+                {
+                    float halfSize=0;
+                    center[i]=matrix[i][3];
+                    for (int j=0;j<3;++j)
+                    {
+                        center[i]+=matrix[i][j]*(low[j]+high[j])*0.5f;
+                        halfSize+=std::abs(matrix[i][j]*(high[j]-low[j]))*0.5f;
+                    }
+                    radius2+=halfSize*halfSize;
+                    for (float v:matrix[i]) add(std::bit_cast<uint32_t>(v));
+                    add(std::bit_cast<uint32_t>(low[i]));
+                    add(std::bit_cast<uint32_t>(high[i]));
+                }
+            }
+            void Accumulate(const float* anchor,const float* sun,uint32_t* keys) const
+            {
+                float d2=0,z=0;
+                for (int i=0;i<3;++i)
+                {
+                    float d=center[i]-anchor[i];
+                    d2+=d*d;
+                    z+=d*sun[i];
+                }
+                // Circumscribe the square plus scroll slack, a 16 m cell
+                // and axis drift. Preserve distant casters along the light.
+                const float radial2=d2-z*z;
+                const float radius=std::sqrt(radius2);
+                for (unsigned i=0;i<Count;++i)
+                {
+                    const float texel=2.f*Extent(i)/float(Address(i).size);
+                    if (i>=2 && radius2<0.09f*texel*texel) continue;
+                    const float reach=1.6f*Extent(i)+32.f+radius;
+                    if (radial2<=reach*reach) keys[i]+=key;
+                }
+            }
+        };
         struct Region { int left,top,right,bottom,dx,dy; };
         struct Update
         {
@@ -70,7 +121,7 @@ namespace DxrReflections
         SunProjection projection[Count]{};
         State state[Count]{};
         Update updates[2*Count]{};
-        uint32_t epoch=0, mask=0;
+        uint32_t epoch=0, mask=0, changedKeys=0, rebuilt=0, deferred=0;
         // Lookups are counted before testing residency, including blend taps.
         // Dormant levels stay fully ray traced until demand returns.
         uint32_t dormant=0, demandMode=0;
@@ -80,8 +131,11 @@ namespace DxrReflections
             if (scene!=epoch || mode!=demandMode) return;
             for (unsigned i=2;i<Count;++i)
             {
-                if (lookups[i]>=256u) { quiet[i]=0; dormant&=~(1u<<i); }
-                else if (lookups[i]<64u)
+                // The outermost level can cost a complete static bake for
+                // just a few hundred distant receivers. Keep tracing those.
+                const uint32_t minimum=i==4 ? 1024u : 64u;
+                if (lookups[i]>=4u*minimum) { quiet[i]=0; dormant&=~(1u<<i); }
+                else if (lookups[i]<minimum)
                 {
                     if (quiet[i]<2) ++quiet[i];
                     if (quiet[i]==2) dormant|=1u<<i;
@@ -109,7 +163,7 @@ namespace DxrReflections
                 std::fill_n(quiet,Count,0u);
             }
             demandMode=mode;
-            mask=0;
+            mask=changedKeys=rebuilt=deferred=0;
             bool rebuiltFar=false;
             for (auto& u:updates) u={};
             constexpr unsigned period[]={1,1,2,4,8},phase[]={0,0,0,1,3};
@@ -130,6 +184,7 @@ namespace DxrReflections
                 const float angle=(std::min)(0.004f,(std::max)(0.0004f,step/60.f));
                 float motion=0;
                 for (unsigned k=0;k<3;++k) motion+=(p.axis[k]-sun[k])*(p.axis[k]-sun[k]);
+                if (s.valid && s.key!=keys[i]) changedKeys|=1u<<i;
                 bool reset=cut || scene!=epoch || !s.valid || s.key!=keys[i] || motion>angle*angle ||
                     std::abs(Dot(eye,p.axis)-p.axis[3])>256.f || frame-s.last>period[i];
                 const float x=Dot(eye,p.right)-p.right[3], y=Dot(eye,p.up)-p.up[3];
@@ -145,10 +200,12 @@ namespace DxrReflections
                     // previous depth with a new transform or a missing caster.
                     if (adaptive && !fresh && i>=2 && rebuiltFar)
                     {
+                        deferred|=1u<<i;
                         s.valid=false;
                         p={};
                         continue;
                     }
+                    rebuilt|=1u<<i;
                     if (i>=2) rebuiltFar=true;
                     p={};
                     const float z[]={0,0,1},yAxis[]={0,1,0};

@@ -43,7 +43,7 @@ static const uint CameraSubmerged = 2u;
 static const uint PrimaryWaterJob = 1u << 30;
 static const uint SpecularWaterJob = 1u << 31;
 RWStructuredBuffer<uint4> worldBounce : register(u42);
-static const uint WorldSlots = 1048576u;
+static const uint WorldSlots = 1048576u, FilmSlots = 262144u;
 RWTexture2D<float4> rasterHistoryA : register(u38);
 RWTexture2D<float4> rasterHistoryB : register(u39);
 RWTexture2D<float> rasterDepth : register(u40);
@@ -338,7 +338,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // Age-stamped banks need clearing only across a discontinuity. No
     // readers run until this dispatch completes, including on tiny targets.
     if ((giMode & 1028u) == 1024u)
-        for (uint j = p.y*renderSize.x+p.x; j<2u*WorldSlots; j+=renderSize.x*renderSize.y)
+        for (uint j = p.y*renderSize.x+p.x; j<2u*(WorldSlots+FilmSlots); j+=renderSize.x*renderSize.y)
             worldBounce[j].w = frame-8u;
     if ((giMode & 32768u) && p.x == 0u && p.y == 0u)
     {
@@ -363,6 +363,13 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
             solarArgs[0] = 0u;
             solarArgs[1] = 1u;
             solarArgs[2] = 1u;
+        }
+        if (splitOptions.x & 8u)
+        {
+            rasterCounts[FirstDiffuseBins] = 0u;
+            rasterCounts[FirstDiffuseBins+1u] = 0u;
+            rasterCounts[FirstGlossyBins] = 0u;
+            rasterCounts[FirstGlossyBins+1u] = 0u;
         }
         if (splitOptions.x & 2u)
         {
@@ -1636,27 +1643,27 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
     hit = (HitInfo)0;
     light = 0.0;
     uint face = RasterFace(surface);
-    if (!face || surface.moving || any(surface.shift != 0.0)) { if (!filtered) ProfileEvent(12u); return false; }
+    if (!face || surface.moving || any(surface.shift != 0.0)) { if (filtered) SamplingEvent(30u); else ProfileEvent(12u); return false; }
     float3 relative = (ray.Origin-EyePosition())+surface.t*ray.Direction;
     float4 clip = mul(worldToClip,float4(relative,0.0));
-    if (!(clip.w > nearClip)) { if (!filtered) ProfileEvent(13u); return false; }
+    if (!(clip.w > nearClip)) { if (filtered) SamplingEvent(31u); else ProfileEvent(13u); return false; }
     float2 xy = (clip.xy/clip.w*float2(0.5,-0.5)+0.5)*float2(renderSize)+jitter;
-    if (any(xy < 0.0) || any(xy >= float2(renderSize))) { if (!filtered) ProfileEvent(13u); return false; }
+    if (any(xy < 0.0) || any(xy >= float2(renderSize))) { if (filtered) SamplingEvent(31u); else ProfileEvent(13u); return false; }
     uint2 pixel = uint2(xy);
     RasterSurface s = rasterSurfaces[pixel.y*renderSize.x+pixel.x];
-    if (s.material.z != face || (s.material.y & ((1u<<24u)|(1u<<31u)))) { if (!filtered) ProfileEvent(14u); return false; }
+    if (s.material.z != face || (s.material.y & ((1u<<24u)|(1u<<31u)))) { if (filtered) SamplingEvent(32u); else ProfileEvent(14u); return false; }
     float distanceToEye = length(relative);
     float tolerance = max(0.08, 0.012 * distanceToEye);
-    if (abs(asfloat(s.geometry.x)-distanceToEye) > tolerance) { if (!filtered) ProfileEvent(15u); return false; }
+    if (abs(asfloat(s.geometry.x)-distanceToEye) > tolerance) { if (filtered) SamplingEvent(33u); else ProfileEvent(15u); return false; }
     float3 n = UnpackOctUint(s.geometry.y);
     float3 towardEye = -relative/max(distanceToEye,1e-5);
-    if (dot(n,-ray.Direction) < 0.15 || dot(n,towardEye) < 0.15) { if (!filtered) ProfileEvent(16u); return false; }
+    if (dot(n,-ray.Direction) < 0.15 || dot(n,towardEye) < 0.15) { if (filtered) SamplingEvent(34u); else ProfileEvent(16u); return false; }
     HitInfo candidate = RasterMaterial(s);
     bool plain = !filtered && OrdinaryDiffuseReceiver(candidate) && dot(n,towardEye) >= 0.45 &&
         dot(n,-ray.Direction) >= 0.35 && abs(asfloat(s.geometry.x)-distanceToEye) < max(0.02,distanceToEye*0.002);
     if ((!plain && !SurfaceIsStaticMatte(candidate)) || candidate.frontFace != surface.front ||
         candidate.flakes || candidate.coatCode || candidate.customPbr ||
-        (candidate.family & (1u|2048u|16384u))) { if (!filtered) ProfileEvent(17u); return false; }
+        (candidate.family & (1u|2048u|16384u))) { if (filtered) SamplingEvent(35u); else ProfileEvent(17u); return false; }
     if (filtered)
     {
         // This excludes every possible writer in ShadeRasterFilm. Never
@@ -1669,15 +1676,16 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
             !candidate.vehicleOwner && !(candidate.family & 4096u) && (candidate.dry || wetness <= 0.05);
         [branch] if ((!aligned && !BroadDielectric(candidate)) || (s.material.y & ((1u<<28u)|2048u)) ||
             RasterPaneDistance(s) > 0.0 || abs(asfloat(s.geometry.x)-distanceToEye) > max(0.03,distanceToEye*0.002))
-            return false;
+        { SamplingEvent(36u); return false; }
         // Interactive PT admits only nearly coincident view directions on
         // dry, uncoated, broad dielectrics. Reference frames stay inline.
-        if (parity==22u && (!aligned || !BroadDielectric(candidate))) return false;
+        if (parity==22u && (!aligned || !BroadDielectric(candidate))) { SamplingEvent(36u); return false; }
         hit = candidate;
         hit.t = surface.t;
         hit.meshKey = instanceMeta.Load(surface.instanceId*MetaStride);
         light = litComposite[pixel].rgb;
         if (all(isfinite(light))) { ProfileEvent(56u); return true; }
+        SamplingEvent(37u);
         return false;
     }
     // Guided camera lighting is paired with its own continuation. A
@@ -2480,7 +2488,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     bool found, cached = false;
     float3 light = 0.0;
     h = (HitInfo)0;
-#ifdef DXR_SPLIT_SECOND
+#if defined(DXR_SPLIT_SECOND) || defined(DXR_SPLIT_FIRST)
     HitPacket packet = splitHits[queuedJob];
     bool water = (packet.flags & PacketWater)!=0u;
     found = (packet.flags & PacketFound)!=0u;
@@ -2522,7 +2530,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         }
         [branch] if (found && !cached)
         {
-#ifdef DXR_SPLIT_SECOND
+#if defined(DXR_SPLIT_SECOND) || defined(DXR_SPLIT_FIRST)
             transform = InstanceTransform(endpoint.instanceId);
 #endif
             found = EvaluateSurface(ray,!glossy || k>0u,endpoint,transform,h,width);
@@ -2631,7 +2639,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     return k+1u < steps;
 }
 
-float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 p, bool reuse, uint steps, out float firstDistance)
+float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 p, bool reuse, uint steps, out float firstDistance, uint queuedJob)
 {
     firstDistance = 0.0;
     float3 sum = 0.0, throughput = 1.0;
@@ -2651,6 +2659,9 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         float3 n = h.worldNormal;
         bool glossy;
         float reach, spread;
+#ifdef DXR_SPLIT_FIRST
+        if (splitHits[queuedJob].flags & PacketSkip) break;
+#endif
         if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence)) break;
         previousGlossy = glossy;
         // A polished next surface preserves the angular extent of the
@@ -2658,7 +2669,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         spread = max(incomingSpread,spread);
         incomingSpread = spread;
         bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & 32768u),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
-            seed,throughput,sum,h,reach);
+            seed,throughput,sum,h,reach,queuedJob);
         if (!k) firstDistance = min(reach,65472.0);
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
         // Mirror the moving endpoint across the receiver plane. The current
@@ -2681,8 +2692,9 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
 #endif
         if (!more) break;
         ray.Origin += h.paneOffset;
-#ifdef DXR_WAVEFRONT
-        QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,spread,seed,confidence);
+#if defined(DXR_WAVEFRONT) || defined(DXR_SPLIT_FIRST)
+        if (giMode & RasterWavefront)
+            QueueSegment(pixelIndex,1u,steps,glossy,h,ray,throughput,width,spread,seed,confidence);
 #endif
     }
     return LimitRadiance(max(0.0,sum),BounceLimit());
@@ -3339,7 +3351,7 @@ void ClearBounceCell(uint2 p)
     lightingSurface[cell] = 0.0;
 }
 
-void FinishRasterBounce(uint2 p, uint steps)
+void FinishRasterBounce(uint2 p, uint steps, uint queuedJob = 0u)
 {
     RasterCount(15u);
     uint index = p.y*renderSize.x+p.x;
@@ -3358,7 +3370,7 @@ void FinishRasterBounce(uint2 p, uint steps)
         }
     }
     float firstDistance;
-    float3 bounce = RasterTransport(ray,hit,index,p,reuse,steps,firstDistance);
+    float3 bounce = RasterTransport(ray,hit,index,p,reuse,steps,firstDistance,queuedJob);
     float3 clean = all(isfinite(bounce)) ? bounce : 0.0;
 #if defined(DXR_COMPACT_KIND)
     float2 motion = resolvedMotion[p]*float2(renderSize);
@@ -3521,15 +3533,60 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
 }
 
 #ifdef DXR_COMPACT_KIND
+#ifdef DXR_SPLIT_FIRST
+// Recreate the same BSDF sample from the original pixel and frame in
+// both passes. Only the producer traverses the scene. The consumer owns
+// history, reservoir writes and all continuation and water queue slots.
+[numthreads(64,1,1)]
+void IntersectFirst(uint3 tid : SV_DispatchThreadID)
+{
+    uint count = rasterCounts[DXR_COMPACT_KIND ? 23u : 22u];
+    uint job = tid.x + tid.y*DispatchRow*64u;
+    if (job >= count) return;
+    uint record = rasterEndpoints[DXR_COMPACT_KIND ? renderSize.x*renderSize.y-1u-job : job];
+    uint index = record & 0x3fffffffu;
+    uint2 p = uint2(index%renderSize.x,index/renderSize.x);
+    HitInfo h = RasterMaterial(rasterSurfaces[index]);
+    RayDesc ray = CameraSegment(p);
+    uint seed = Hash(index ^ (frame*0x85ebca6bu));
+    float3 throughput = 1.0;
+    float spread, confidence = 1.0;
+    bool glossy;
+    HitPacket packet = (HitPacket)0;
+    packet.flags = PacketSkip;
+    packet.record = record;
+    if (SampleRasterRay(h,h.worldNormal,index,0u,false,seed,throughput,ray,glossy,spread,confidence))
+    {
+        float waterT;
+        bool water = IntersectWater(ray,waterT);
+        if (water) ray.TMax = waterT;
+        bool detailed = glossy && (rasterCounts[GeometryHeader]&2u);
+        SurfaceHit endpoint;
+        float3x4 transform;
+        bool found = IntersectMaterial(ray,RAY_FLAG_NONE,false,glossy,endpoint,transform,
+            detailed ? CameraMask : WorldMask);
+        packet = PackSurface(record,endpoint,found,water,ray.TMax);
+        if (found) SamplingEvent(DXR_COMPACT_KIND ? 43u : 40u);
+        else SamplingEvent(DXR_COMPACT_KIND ? 44u : 41u);
+    }
+    else SamplingEvent(DXR_COMPACT_KIND ? 45u : 42u);
+    PublishHit(DXR_COMPACT_KIND ? FirstGlossyBins : FirstDiffuseBins,count,packet);
+}
+#endif
+
 [numthreads(64,1,1)]
 void TraceCompactedBounce(uint3 tid : SV_DispatchThreadID)
 {
     uint count = rasterCounts[DXR_COMPACT_KIND ? 23u : 22u];
     uint job = tid.x + tid.y*DispatchRow*64u;
     if (job >= count) return;
+#ifdef DXR_SPLIT_FIRST
+    uint packed = splitHits[job].record;
+#else
     uint packed = rasterEndpoints[DXR_COMPACT_KIND ? renderSize.x*renderSize.y-1u-job : job];
+#endif
     uint index = packed & 0x3fffffffu;
-    FinishRasterBounce(uint2(index%renderSize.x,index/renderSize.x),packed>>30u);
+    FinishRasterBounce(uint2(index%renderSize.x,index/renderSize.x),packed>>30u,job);
 }
 #endif
 
@@ -3777,6 +3834,59 @@ void IntersectRasterFilm(uint3 tid : SV_DispatchThreadID)
     PublishHit(FilmBins,total,packet);
 }
 
+// A mirror often sees a surface outside the camera frustum. Cache its
+// local outgoing radiance separately from diffuse irradiance. Never store
+// foreground panes, fog, emission along the ray or the receiver Fresnel.
+float3 FilmLighting(HitInfo h, SurfaceHit surface, float3 at, float3 view)
+{
+#ifdef DXR_SPLIT_FILM
+    bool eligible = (giMode & 1024u) && (giMode & 512u) &&
+        !(hybridInfo.x & (ReferenceFrame|NoFilmLighting)) && BroadDielectric(h) &&
+        h.staticBuilding && !(h.family & 512u) && h.metallic<=0.01 && h.specular<=0.05 &&
+        !surface.moving && !any(surface.shift!=0.0) && dot(view,h.worldNormal)>0.45 && !areaCount;
+    [branch] if (eligible) eligible = !HasEmitterGuide(at+RayFace(h)*OriginBias(at,h.t));
+    uint key=0u, tag=0u;
+    [branch] if (eligible)
+    {
+        SamplingEvent(38u);
+        int3 cell = int3(floor(at*16.0));
+        uint2 dir = uint2(round(saturate(PackOctNormal(view)*0.5+0.5)*63.0));
+        uint identity = Hash(Hash(h.meshKey)^surface.primitiveId);
+        identity = Hash(identity^h.slot)^Hash(h.diffuseSlot^Hash(h.family));
+        uint3 tint = uint3(round(saturate(h.albedo)*127.0));
+        uint paint = tint.x|(tint.y<<7u)|(tint.z<<14u)|(uint(round(saturate(h.roughness)*31.0))<<21u)|
+            (uint(round(saturate(h.specular)*1023.0))<<26u);
+        uint material = Hash(identity^Hash(paint)^Hash(dir.x|(dir.y<<6u)));
+        key = RadianceKey(cell,DiffuseSlot(at,material),h.worldNormal,h.frontFace);
+        uint2 oct = uint2(round(saturate(PackOctNormal(h.worldNormal)*0.5+0.5)*127.0));
+        tag = Hash(CellTag(cell,0u)^Hash(oct.x|(oct.y<<7u))^identity)&65535u;
+        if (giMode & 4u)
+        {
+            uint4 old = worldBounce[2u*WorldSlots+((frame^1u)&1u)*FilmSlots+(key&(FilmSlots-1u))];
+            float3 value = float3(UnpackHalf2(old.y),f16tof32(old.z&65535u));
+            // No promotion. Every hit has to be shaded again next frame.
+            if (frame-old.w==1u && old.x==key && (old.z>>16u)==tag && all(isfinite(value)))
+            {
+                SamplingEvent(39u);
+                return value;
+            }
+        }
+    }
+#endif
+    float3 result = RebuiltLight(h,at,view,false,false,true);
+#ifdef DXR_SPLIT_FILM
+    if (eligible && all(isfinite(result)) && all(abs(result)<=65504.0))
+    {
+        uint slot = 2u*WorldSlots+(frame&1u)*FilmSlots+(key&(FilmSlots-1u));
+        uint prior;
+        InterlockedExchange(worldBounce[slot].w,frame,prior);
+        if (prior!=frame)
+            worldBounce[slot].xyz = uint3(key,RasterHalf(result.rg),(tag<<16u)|f32tof16(result.b));
+    }
+#endif
+    return result;
+}
+
 // One deterministic ray per polished primary pixel.
 float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, uint job)
 {
@@ -3817,7 +3927,7 @@ float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share, u
     {
         if (rasterCounts[GeometryHeader] && WaveIsFirstLane()) ReportGeometry(other.meshKey,1u);
         float3 at = ray.Origin+other.paneOffset+other.t*ray.Direction;
-        [branch] if (!cached) radiance = RebuiltLight(other,at,-ray.Direction,false,false,true);
+        [branch] if (!cached) radiance = FilmLighting(other,surface,at,-ray.Direction);
     }
     else if (water)
     {

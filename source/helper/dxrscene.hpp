@@ -31,6 +31,7 @@
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
 #include "dxrlightbudget.hpp"
+#include "dxrsuncache.hpp"
 #include "dxremissionhistory.hpp"
 #include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
@@ -549,29 +550,41 @@ namespace DxrScene
             }
         }
 
-        // The 24 m lighting grid cannot cover the far sun cascades. Include
-        // off-screen blockers out to the sun ray limit and a snapped-cell
-        // margin. Hash only when the static packet or the anchor changes.
-        void SunKeys(const float* eye,uint32_t (&keys)[5]) const
+        // The lighting grid cannot cover the far sun cascades. Reuse
+        // caster sets across small changes to the light and camera position.
+        // Only the legacy solar comparison needs the full material hash.
+        void SunKeys(const float* eye,const float* sun,bool legacy,uint32_t (&keys)[5]) const
         {
+            const float size=legacy?32.f:16.f;
             float anchor[3]{};
-            for (int k=0;k<3;++k) anchor[k]=std::floor(eye[k]/32.f)*32.f+16.f;
-            if (!sunKeysValid || sunRevision!=fullRevision || std::memcmp(anchor,sunAnchor,sizeof(anchor)))
+            for (int k=0;k<3;++k) anchor[k]=std::floor(eye[k]/size)*size+size*0.5f;
+            const bool rotate=!legacy && DxrReflections::SunCache::Dot(sun,sunAxis)<0.99999f;
+            if (!sunKeysValid || legacy!=legacySun || rotate || sunRevision!=fullRevision ||
+                std::memcmp(anchor,sunAnchor,sizeof(anchor)))
             {
                 std::memcpy(sunAnchor,anchor,sizeof(anchor));
+                if (!sunKeysValid || legacySun!=legacy || rotate) std::copy_n(sun,3,sunAxis);
+                legacySun=legacy;
                 sunRevision=fullRevision;
                 sunKeysValid=true;
                 std::fill_n(sunKeys,5,0u);
-                for (const auto& box:footprints)
+                if (!legacy)
                 {
-                    float d2=0;
-                    for (int k=0;k<3;++k)
+                    for (const auto& caster:sunCasters) caster.Accumulate(anchor,sunAxis,sunKeys);
+                }
+                else
+                {
+                    for (const auto& box:footprints)
                     {
-                        const float gap=(std::max)({0.f,box.lo[k]-anchor[k],anchor[k]-box.hi[k]});
-                        d2+=gap*gap;
+                        float d2=0;
+                        for (int k=0;k<3;++k)
+                        {
+                            const float gap=(std::max)({0.f,box.lo[k]-anchor[k],anchor[k]-box.hi[k]});
+                            d2+=gap*gap;
+                        }
+                        constexpr float bounds[]={168,200,270,440,820};
+                        for (unsigned i=0;i<5;++i) if (d2<=bounds[i]*bounds[i]) sunKeys[i]+=box.key;
                     }
-                    constexpr float bounds[]={168,200,270,440,820};
-                    for (unsigned i=0;i<5;++i) if (d2<=bounds[i]*bounds[i]) sunKeys[i]+=box.key;
                 }
             }
             std::copy_n(sunKeys,5,keys);
@@ -764,7 +777,9 @@ namespace DxrScene
         struct Footprint { float lo[3], hi[3]; uint32_t key; };
         mutable DxrReflections::ReceiverVolume fixedReceivers{};
         std::vector<Footprint> footprints;
-        mutable float sunAnchor[3]{};
+        std::vector<DxrReflections::SunCache::Caster> sunCasters;
+        mutable float sunAnchor[3]{},sunAxis[3]{};
+        mutable bool legacySun=false;
         mutable uint32_t sunKeys[5]{};
         mutable uint64_t sunRevision=0;
         mutable bool sunKeysValid=false;
@@ -3047,6 +3062,7 @@ namespace DxrScene
             media.fill(false);
             emissionControls.Begin(false);
             footprints.clear();
+            sunCasters.clear();
             fixedReceivers.valid=false;
             gridCached = false;
             residentMeta.clear();
@@ -3468,6 +3484,7 @@ namespace DxrScene
                 staticStorefronts = staticEmissives = 0;
                 staticDiffuse.reset();
                 footprints.clear();
+                sunCasters.clear();
                 fixedReceivers.valid=false;
                 gridCached = false;
             }
@@ -3873,6 +3890,9 @@ namespace DxrScene
                         }
                         std::memcpy(p.low,bottom.bounds[0],sizeof(p.low));
                         std::memcpy(p.high,bottom.bounds[1],sizeof(p.high));
+                        if (p.count && !(p.flags&2u))
+                            sunCasters.emplace_back(instance.Id,p.count,(p.flags&4u)!=0,
+                                desc.Transform,p.low,p.high);
                     }
                 }
                 if (shared->Frame.Flags & Protocol::ReflectionFlags::Profile)

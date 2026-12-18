@@ -122,6 +122,10 @@ QUEUES = (
      "second_intersect_ms", "second_ms"),
     (4, "IntersectRasterFilm", "ResolveRasterFilm", "film_threads", ("film_surface", "film_water", "film_sky"),
      "film_intersect_ms", "film_ms"),
+    (8, "IntersectFirstDiffuse", "ShadeFirstDiffuse", "first_diffuse_threads",
+     ("first_diffuse_hit", "first_diffuse_miss"), "first_diffuse_intersect_ms", "diffuse_or_unified_ms"),
+    (16, "IntersectFirstGlossy", "ShadeFirstGlossy", "first_glossy_threads",
+     ("first_glossy_hit", "first_glossy_miss"), "first_glossy_intersect_ms", "glossy_ms"),
 )
 
 
