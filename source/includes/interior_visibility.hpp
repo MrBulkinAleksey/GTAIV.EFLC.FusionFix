@@ -71,9 +71,31 @@ namespace GtaIV::InteriorVisibility
         return false;
     }
 
+    struct Plane { Point normal; float offset; };
+
+    // An indirect route to the street must cross both openings. Only drop
+    // it when one padded view plane excludes both entire quads. Retain the
+    // city for visible doors, direct exits and near edges.
+    inline bool Outside(const Quad& door, const Quad& exit, std::span<const Plane> view, float margin)
+    {
+        for (const auto& plane : view)
+        {
+            const float length2 = Dot(plane.normal,plane.normal);
+            if (!(length2 > 0.f) || !std::isfinite(length2) || !std::isfinite(plane.offset)) continue;
+            const float edge = -margin*std::sqrt(length2);
+            bool outside = true;
+            for (const auto& q : {&door,&exit})
+                for (Point p : *q)
+                    outside &= Dot(p,plane.normal)+plane.offset < edge;
+            if (outside) return true;
+        }
+        return false;
+    }
+
     // Room zero is the exterior connection. Test all exterior portals,
     // including ones in other rooms, without assuming that doors are shut.
-    inline bool Enclosed(Point eye, int room, int rooms, std::span<const Portal> portals)
+    inline bool Enclosed(Point eye, int room, int rooms, std::span<const Portal> portals,
+        std::span<const Plane> view = {}, bool previouslyEnclosed = false)
     {
         if (room <= 0 || room >= rooms || rooms > 63 || portals.empty()) return false;
         if (!std::isfinite(Dot(eye,eye))) return false;
@@ -93,7 +115,8 @@ namespace GtaIV::InteriorVisibility
         for (const auto& door : portals)
             if (door.Touches(room))
                 for (const auto& exit : portals)
-                    if (exit.Touches(0) && !Separated(eye,door.corners,exit.corners)) return false;
+                    if (exit.Touches(0) && !Separated(eye,door.corners,exit.corners) &&
+                        !Outside(door.corners,exit.corners,view,previouslyEnclosed ? 0.25f : 0.65f)) return false;
         return true;
     }
 }

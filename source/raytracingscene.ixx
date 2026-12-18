@@ -5797,7 +5797,14 @@ namespace
                 !Copy(&p.corners,world+i*0x60u,sizeof(p.corners))) return 0;
         }
         const IV::Point eye{camera.eye.x,camera.eye.y,camera.eye.z};
-        if (!IV::Enclosed(eye,room,rooms,{portals.data(),count})) return 0;
+        std::array<IV::Plane,5> view{};
+        for (size_t i = 0; i < camera.frustum.count; ++i)
+        {
+            const auto& plane = camera.frustum.planes[i];
+            view[i] = {{plane.normal.x,plane.normal.y,plane.normal.z},plane.offset};
+        }
+        if (!IV::Enclosed(eye,room,rooms,{portals.data(),count},{view.data(),camera.frustum.count},
+            staticCache.enclosedInterior == handle)) return 0;
         enclosedRoom = room;
         return handle;
     }

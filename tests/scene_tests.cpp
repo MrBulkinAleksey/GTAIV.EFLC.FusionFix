@@ -152,6 +152,18 @@ TEST(scene_closed_room_requires_all_exits_hidden_behind_the_first_door)
     IV::Portal portals[]={{2,1,door},{2,0,outside}};
     CHECK(IV::Enclosed(eye,1,3,portals));
     CHECK(IV::Enclosed({893.263f,-497.121f,20.388f},1,3,portals));
+    // The camera near the stairs sees the doorway chain in projection
+    // only when looking back. Restore exterior geometry before the edge.
+    const IV::Point nearStairs{890.036f,-500.406f,20.169f};
+    const IV::Plane away[] = {{{0,1,0},500.406f}};
+    const IV::Plane edge[] = {{{0,1,0},501.1f}};
+    const IV::Plane toward[] = {{{0,-1,0},-500.406f}};
+    CHECK(!IV::Enclosed(nearStairs,1,3,portals));
+    CHECK(IV::Enclosed(nearStairs,1,3,portals,away));
+    CHECK(!IV::Enclosed(nearStairs,1,3,portals,edge));
+    CHECK(IV::Enclosed(nearStairs,1,3,portals,edge,true));
+    CHECK(!IV::Enclosed(nearStairs,1,3,portals,toward,true));
+    CHECK(!IV::Enclosed(nearStairs,2,3,portals,away));
     CHECK(!IV::Enclosed(eye,2,3,portals));
     CHECK(!IV::Enclosed(eye,0,3,portals));
     CHECK(!IV::Enclosed(eye,1,3,{}));
