@@ -306,7 +306,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     }
     // Dynamic resolution may adjust the time allowance every few frames.
     // Normalize each sample against its own submitted target.
-    const bool adaptive = !sample.cameraRays && sample.budget > 0 && mode == 22u &&
+    const bool adaptive = sample.budget > 0 && (sample.cameraRays ? mode == 21u : mode == 22u) &&
         !(sample.options & Protocol::RasterDisable::Adaptive);
     if (adaptive)
     {
@@ -491,7 +491,7 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         log("DX12 film mode %u (per frame): %.0f rays, sky camera %.0f, hemisphere %.0f, fallback %.0f, hemisphere bound %u/60",
             mode,double(t.filmRays)/r.measurements,double(t.filmCamera)/r.measurements,
             double(t.filmEnvironment)/r.measurements,double(t.filmFallback)/r.measurements,UINT(t.hemisphereFrames));
-        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), clouds %u/60, NRD %u/60, compact %u/60, wavefront %u/60, second %.0f, third %.0f, DI %u/60, sky LUT %u/60",
+        log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, screen cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), clouds %u/60, NRD %u/60, compact %u/60, wavefront %u/60, second %.0f, third %.0f, DI %u/60, sky LUT %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,
             t.terminals ? 100.0*double(t.cached)/double(t.terminals) : 0.0,UINT(t.queued),

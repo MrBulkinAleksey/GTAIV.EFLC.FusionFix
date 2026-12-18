@@ -707,15 +707,17 @@ TEST(scene_hybrid_lamp_cache_requires_complete_faces_and_stable_casters)
     CHECK(prepare(6,2) == 3u);
     cache.Complete(0);
     cache.Complete(1);
-    CHECK(prepare(10,2) == 3u);
+    CHECK(prepare(10,2) == 1u); // Only the near light has a moving caster.
+    cache.Complete(0);
+    CHECK(prepare(22,2) == 3u);
     lights[0].HalfSpacing = 0.25f;
     lights[1].Flags |= RS::LightFlags::Fill;
-    CHECK(prepare(11,2) == 0u);
+    CHECK(prepare(23,2) == 0u);
     CHECK(!info.lights[0] && !info.lights[1]);
     lights[1].Flags=RS::LightFlags::Fill|RS::LightFlags::OccludeFill;
-    CHECK(prepare(12,2)==1u && info.lights[0]==2u);
+    CHECK(prepare(24,2)==1u && info.lights[0]==2u);
     lights[1].Flags|=RS::LightFlags::MovingSource;
-    CHECK(prepare(13,2)==0u && !info.lights[0]);
+    CHECK(prepare(25,2)==0u && !info.lights[0]);
 }
 
 TEST(scene_raster_visibility_keeps_geometry_for_both_independent_cameras)

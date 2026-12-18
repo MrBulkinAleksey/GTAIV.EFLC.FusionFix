@@ -1383,6 +1383,14 @@ namespace DxrReflections
                     else if (!(options & Protocol::RasterDisable::Repair)) cb.giMode |= 32u;
                 }
                 auto hybridInfo = PrepareHybrid(scene,cb,hybrid,log);
+                // Keep Hybrid feedback out of the global pressure that affects
+                // reflection detail, glass layers, headlights and volumetrics.
+                if (hybrid && requested > 0.f && (cb.giMode & 16u) && (hybridInfo.features & HybridInfo::GI) &&
+                    raster.windowMode == 21u && raster.window.cameraRays && raster.window.budget > 0.f &&
+                    raster.window.width == width && raster.window.height == height &&
+                    raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
+                    raster.window.epoch == frame->SceneEpoch)
+                    hybridInfo.features |= UINT(raster.pressure*8.f) << 4;
                 // Collect a complete census once per window in normal play.
                 // Profiling mode counts every frame, including independent PT.
                 const bool census = cameraRays && ((frame->Flags & F::Profile) || cb.frame%60u == 0u);
@@ -2012,7 +2020,10 @@ namespace DxrReflections
                         }
                         rasterStamp(19);
                         rememberGrid();
-                        const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
+                        // The legacy reflection allowance can be as low as 3 ms.
+                        // A full camera pass needs a whole-frame target.
+                        const float pathTarget = hybrid && requested > 0.f ? (std::max)(requested,1000.f/60.f) :
+                            frame->Fx.Debug == 22u ? (std::max)(requested,16.f) : requested;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode,
                             overlapped && measureCompute ? asyncFog->ticksPerMs : 0.0,cb.environment[3] > 0.f,
                             hybridInfo.features,UINT(hybridInfo.lights[0] != 0)+UINT(hybridInfo.lights[1] != 0),UINT(std::popcount(hybridInfo.refresh)),

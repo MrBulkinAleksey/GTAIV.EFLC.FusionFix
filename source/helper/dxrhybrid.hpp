@@ -84,16 +84,20 @@ namespace DxrReflections
                     lo[a] = std::clamp(int(std::floor((pos-radius)/24.f)),0,15);
                     hi[a] = std::clamp(int(std::floor((pos+radius)/24.f)),0,15);
                 }
+                bool movingCaster = false;
                 uint32_t key = std::bit_cast<uint32_t>(l.InverseRadius);
                 for (int y=lo[1];y<=hi[1];++y)
                     for (int x=lo[0];x<=hi[0];++x)
                     {
                         const int cell = y*16+x;
                         key = (key ^ geometry[cell])*16777619u;
+                        movingCaster |= moving[cell] != 0;
                         key = (key ^ moving[cell])*16777619u;
                     }
-                // Bound age even when animation leaves quantised transforms intact.
-                if (tile.Matches(l) && tile.epoch == epoch && frame-tile.frame < 4u && tile.key == key) continue;
+                // Keep the short limit around animated geometry. Empty
+                // moving-caster cells can retain the six faces longer.
+                const uint32_t lifetime = movingCaster ? 4u : 16u;
+                if (tile.Matches(l) && tile.epoch == epoch && frame-tile.frame < lifetime && tile.key == key) continue;
                 info.refresh |= 1u<<i;
                 std::memcpy(tile.position,l.Position,sizeof(tile.position));
                 tile.epoch = epoch;

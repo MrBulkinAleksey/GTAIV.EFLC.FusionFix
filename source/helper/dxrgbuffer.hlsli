@@ -1737,9 +1737,15 @@ bool BracketIrradiance(int3 cell, uint lightingKey, uint normalTag, float3 n, bo
     return true;
 }
 
+// Bits 4..7 carry eighths of the Hybrid diffuse budget pressure.
+float DiffusePressure()
+{
+    return float((hybridInfo.x >> 4u) & 15u) * 0.125;
+}
+
 // Trace one weighted local shadow for a matte endpoint. A bright occluded
 // light must not make all other sources implicitly visible.
-float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool directOnly)
+float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool directOnly, bool sampleGuide)
 {
     float3 n = h.worldNormal;
     float bias = OriginBias(at,h.t);
@@ -1837,7 +1843,17 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
         }
         irradiance += 0.22*(1.0-h.metallic)*bounce;
     }
-    return weight*irradiance+sky;
+    float3 result = weight*irradiance+sky;
+    // A guide in the same grid cell need not illuminate this receiver.
+    // Preserve the actual textured emitter and pane visibility without
+    // running the glossy material and primary light ranking a second time.
+    [branch] if (sampleGuide)
+    {
+        float unused, scale;
+        float4 guide;
+        result += h.albedo * SampleEmitter(origin,n,0.0,rng,unused,false,0.0,scale,guide,16.0);
+    }
+    return result;
 }
 
 float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
@@ -1879,6 +1895,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     float3 sky = 0.0, irr = 0.0;
     if (!more && (eligible || matte)) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
     bool valid = false;
+    // Only stable diffuse receivers may retain illumination two frames
+    // longer. Geometry, light and caster changes still invalidate the key.
+    bool relaxed = ordinary && DiffusePressure() >= 0.5;
+    uint ageLimit = relaxed ? 6u : 4u;
+    bool refresh = true;
     [branch] if (eligible)
     {
         cell = int3(floor(at/size));
@@ -1916,37 +1937,37 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
                 return interpolated*weight+sky;
             }
         }
+        refresh = age >= ageLimit || (relaxed ? (key+frame)%6u == 0u : ((key+frame)&3u) == 0u);
         if (valid)
         {
             FrameEvent(0u);
-            if (age >= 4u || ((key+frame)&3u) == 0u)
+            if (refresh)
             {
                 ProfileEvent(26u);
-                if (age >= 4u) ProfileEvent(86u);
+                if (age >= ageLimit) ProfileEvent(86u);
                 else ProfileEvent(85u);
             }
             else ProfileEvent(27u);
         }
         else if (giMode & 4u) ProfileEvent(28u);
     }
-    // Refresh a fixed quarter of the cells. Promotion alone would freeze the EMA.
-    [branch] if (!valid || age >= 4u || ((key+frame)&3u) == 0u)
+    // The rotating refresh prevents promotion from freezing the EMA.
+    [branch] if (!valid || refresh)
     {
-        // Reuse the full emitter sampler only where a terminal diffuse
-        // hit has a local guide. Cache hits need neither table lookup.
-        if (matte && !more && HasEmitterGuide(at+h.worldNormal*0.04))
+        bool sampleGuide = matte && !more && HasEmitterGuide(at+RayFace(h)*OriginBias(at,h.t));
+        if (sampleGuide && !(ordinary || HybridMatte(h)))
         {
             ProfileEvent(29u);
             matte = false;
         }
         if (matte) ProfileEvent(30u);
         else ProfileEvent(31u);
-        [branch] if (matte) light = MatteEndpoint(h,at,weight,sky,more);
+        [branch] if (matte) light = MatteEndpoint(h,at,weight,sky,more,sampleGuide);
         else light = RebuiltLight(h,at,view,false,false,glossy,false,more,1.0,fastDiffuse,more ? 0.0 : 1.0);
         if (!eligible) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
-        irr = valid ? lerp(irr,fresh,age >= 4u ? 0.5 : 0.25) : fresh;
+        irr = valid ? lerp(irr,fresh,age >= ageLimit ? 0.5 : 0.25) : fresh;
         age = 0u;
         if (giMode & 4u)
         {
@@ -2135,7 +2156,10 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     float bias = OriginBias(origin,h.t);
     ray.Origin = origin+face*bias;
     ray.TMin = 0.5*bias;
-    ray.TMax = min(maxRayDistance,glossy ? glossyRange : lerp(18.0, 13.0, saturate(budgetPressure)));
+    float diffuseBudget = budgetPressure;
+    if (!glossy && DiffusePressure() > 0.0 && (HybridMatte(h) || OrdinaryDiffuseReceiver(h)))
+        diffuseBudget = max(diffuseBudget,DiffusePressure()*smoothstep(8.0,32.0,h.t));
+    ray.TMax = min(maxRayDistance,glossy ? glossyRange : lerp(18.0, 13.0, saturate(diffuseBudget)));
     return true;
 }
 
