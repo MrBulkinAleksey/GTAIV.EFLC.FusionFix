@@ -94,6 +94,20 @@ DXR_SHARED bool ChooseAlternate(bool matchA, DXR_UINT ageA, bool matchB, DXR_UIN
     return a ? ageB<ageA : ageB>ageA;
 }
 
+// A diffuse segment reaches at most 18 metres. Scale by accumulated
+// footprint as well as local distance to keep nearby surfaces fine.
+DXR_SHARED DXR_UINT DistantLevel(float width, float distanceHit)
+{
+    if (width>=2.5f && distanceHit>=14.f) return 5u;
+    if (width>=1.25f && distanceHit>=12.f) return 4u;
+    return 3u;
+}
+
+DXR_SHARED bool ParentTrusted(DXR_UINT age, DXR_UINT score)
+{
+    return age<=2u && score>=3u;
+}
+
 // Primary RIS has no DI reservoir. M=0 (bits 8..11) keeps this
 // record out of spatial DI. Bits 12..13 remain the moving-shadow age.
 // The blocker itself lives in the low half of the second history word.

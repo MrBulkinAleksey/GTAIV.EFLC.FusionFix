@@ -278,6 +278,30 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
     return result;
 }
 
+// Retain the original key on fine levels. Larger cells additionally
+// separate geometric faces, planes and triangles, even inside one mesh.
+uint EndpointSlot(HitInfo h, float3 at, uint level)
+{
+    uint surface = h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family ^ Hash(h.meshKey);
+    if (level>=4u)
+    {
+        uint plane = asuint(int(round(dot(RayFace(h),at)*32.0)));
+        surface ^= Hash(h.triangleKey ^ Hash(h.faceOct) ^ Hash(plane));
+    }
+    return DiffuseSlot(at,Hash(surface ^ (level*0xc2b2ae35u)));
+}
+
+bool ParentIrradiance(HitInfo h, float3 at, float size, uint level, uint normalTag, bool more, out float3 value)
+{
+    SamplingEvent(WorldParentTest);
+    int3 cell = int3(floor(at/(2.0*size)));
+    uint lightingKey = EndpointSlot(h,at,level+1u) ^ (more ? 0x9e3779b9u : 0u);
+    uint key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
+    uint age, score, unusedSlot;
+    if (!ReadIrradiance(key,CellTag(cell,normalTag),value,age,score,unusedSlot)) return false;
+    return ParentTrusted(age,score);
+}
+
 float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
     float coneWidth, uint segment, bool allowTermination, out bool terminated, out float measuredLuma)
 {
@@ -296,7 +320,6 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Anchor each resolution in world space. A short ray crossing a
     // corner must not inherit illumination from the opposite wall.
     uint level = coneWidth < 0.25 ? 0u : (coneWidth < 0.5 ? 1u : (coneWidth < 1.0 ? 2u : 3u));
-    float size = float(1u << level)*0.125;
     // Broad diffuse continuations need only direct illumination. Their
     // next segment supplies the environment and indirect contribution.
     bool distantMatte = more && coneWidth >= 0.5 && h.t >= 12.0 && !h.vehicleOwner &&
@@ -312,9 +335,14 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Only cache direct illumination for a continuing diffuse path. This
     // expands reuse on dry masonry without caching view-dependent lobes.
     if (more && broad && CameraLoad() >= 4u && coneWidth >= 0.5) matte = true;
+    bool distant = CameraExperiment(CoarseIrradiance) && eligible && level == 3u && broad && matte &&
+        h.faceOct != 0u && h.t>=12.0 && dot(RayFace(h),h.worldNormal)>0.995;
+    if (distant) level = DistantLevel(coneWidth,h.t);
+    bool coarse = level>=4u;
+    float size = float(1u << level)*0.125;
     // A view-dependent full BRDF cannot be promoted as irradiance.
     // Keep the terminal lookup for early termination of a continuation.
-    bool canTerminate = more && allowTermination && (giMode & RasterHistoryValid) && coneWidth >= size;
+    bool canTerminate = !coarse && more && allowTermination && (giMode & RasterHistoryValid) && coneWidth >= size;
     eligible = eligible && (matte || canTerminate);
     bool footprintOk = coneWidth >= size*0.5 && h.t > size*1.733;
     if (!glossy && (giMode & RasterWorldCache))
@@ -328,7 +356,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
     uint age = 0u, score = 0u, writeSlot = 0u;
-    bool useAgreement = CameraExperiment(ConfidenceCache);
+    bool useAgreement = coarse || CameraExperiment(ConfidenceCache);
     uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
     float3 sky = 0.0, irr = 0.0;
     if (!more && (eligible || matte)) sky = SurfaceSkySpecular(h.worldNormal,view,h.roughness,f0);
@@ -347,8 +375,9 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         tag = CellTag(cell,normalTag);
         // Continuations have direct illumination only. Feeding a terminal
         // estimate into one would count the indirect contribution twice.
-        uint material = Hash(h.slot ^ (h.diffuseSlot*0x85ebca6bu) ^ h.family ^ (level*0xc2b2ae35u) ^ Hash(h.meshKey));
-        lightingKey = DiffuseSlot(at,material);
+        lightingKey = EndpointSlot(h,at,level);
+        if (level == 4u) SamplingEvent(WorldTwoMetres);
+        if (level == 5u) SamplingEvent(WorldFourMetres);
         // Only a recent full endpoint can replace a continuation. Keep
         // the scheduled refresh on the traced path and the two caches disjoint.
         if (canTerminate)
@@ -388,7 +417,18 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         [branch] if (!valid && !(hybridInfo.y & SkipWorldInterpolation) && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
         {
             float3 interpolated;
-            if (BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,frac(at/size)-0.5,interpolated))
+            // Read a naturally populated parent only near a scale transition.
+            // Never promote it, replace a continuation or suppress the refresh phase.
+            [branch] if (distant && level < 5u && (level == 3u || h.t>=14.0))
+            {
+                if (ParentIrradiance(h,at,size,level,normalTag,more,interpolated))
+                {
+                    FrameEvent(0u);
+                    SamplingEvent(WorldParentHit);
+                    return interpolated*weight+sky;
+                }
+            }
+            if (!coarse && BracketIrradiance(cell,lightingKey,normalTag,h.worldNormal,h.frontFace,frac(at/size)-0.5,interpolated))
             {
                 FrameEvent(0u);
                 ProfileEvent(25u);
@@ -398,6 +438,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (valid && useAgreement)
         {
             ageLimit = RefreshInterval(score,ageLimit);
+            if (coarse) ageLimit = score<2u ? 1u : min(3u,ageLimit);
             if (score >= 4u) SamplingEvent(WorldTrusted);
         }
         refresh = age >= ageLimit || (key+frame)%ageLimit == 0u;
@@ -460,7 +501,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         irr = valid ? lerp(irr,fresh,blend) : fresh;
         measured = irr;
         age = 0u;
-        if ((giMode & RasterHistoryValid) && !(hybridInfo.y & SkipWorldInterpolation))
+        if (!coarse && (giMode & RasterHistoryValid) && !(hybridInfo.y & SkipWorldInterpolation))
         {
             float3 delta = frac(at/size)-0.5;
             float3 acc = irr;

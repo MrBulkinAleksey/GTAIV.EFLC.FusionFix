@@ -79,6 +79,7 @@ DXR_FLAG GuideLamps = 16777216u;
 DXR_FLAG AdaptiveDi = 33554432u;
 DXR_FLAG VariableGiRate = 67108864u;
 DXR_FLAG PairedIrradiance = 134217728u;
+DXR_FLAG CoarseIrradiance = 268435456u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -185,7 +186,11 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(WorldSecondProbe,98,world_second_probe) \
     X(WorldSecondHit,99,world_second_hit) \
     X(WorldSecondWrite,100,world_second_write) \
-    X(WorldSparseHit,101,world_sparse_hit)
+    X(WorldSparseHit,101,world_sparse_hit) \
+    X(WorldTwoMetres,102,world_2m) \
+    X(WorldFourMetres,103,world_4m) \
+    X(WorldParentTest,104,world_parent_test) \
+    X(WorldParentHit,105,world_parent_hit)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

@@ -762,6 +762,16 @@ TEST(scene_irradiance_alternate_slot_and_sparse_age)
     CHECK(!ChooseAlternate(false,8,false,1));
 }
 
+TEST(scene_irradiance_parents_require_width_distance_and_agreement)
+{
+    using namespace DxrReflections;
+    CHECK(DistantLevel(3.f,11.99f)==3u && DistantLevel(1.24f,18.f)==3u);
+    CHECK(DistantLevel(1.25f,12.f)==4u && DistantLevel(2.5f,13.99f)==4u);
+    CHECK(DistantLevel(2.5f,14.f)==5u && DistantLevel(2.49f,17.f)==4u);
+    CHECK(!ParentTrusted(3u,7u) && !ParentTrusted(1u,2u));
+    CHECK(ParentTrusted(2u,3u));
+}
+
 TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
 {
     using namespace DxrReflections;
@@ -1079,7 +1089,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"268435456",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"536870912",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

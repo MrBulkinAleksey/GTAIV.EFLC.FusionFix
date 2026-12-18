@@ -92,6 +92,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **1b storage** adds an optional second address to each one-million-entry irradiance bank. Read only the completed bank. Prefer a valid, younger match and choose the older victim on misses. The existing atomic claim drops concurrent collisions. Compare 95 against 134217823 using `world_second_probe`, `world_second_hit`, `world_second_write`, `world_sparse_hit`, `lookup`, `occupied` and GPU time. A sparse hit measures a gap between visits, independent of sample age.
 
+**1b scale** adds 2 m and 4 m cells for static, dry, nearly planar matte hits at distances of at least 12 m and 14 m respectively. Key coarse entries by triangle, oriented face, plane, material, light revision and path type. Refresh until agreement and exclude coarse entries from early termination and neighbourhood blending. A miss can borrow a measured parent at most two frames old with score at least three. Keep the parent read-only. Compare 95, 268435551 and 402653279 (with two-choice placement). Check thin walls and shadow boundaries before adopting either policy.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -106,5 +108,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 2b | Static review and eight-frame coverage tests added | Pending | Check motion, cut edges, odd resolutions, PT glossy coverage and Hybrid holds |
 | 3c instrumentation | Static review and shadow aggregation tests added | Pending | Map refresh cost and matched scene comparisons outstanding |
 | 1b storage | Static review and placement tests added | Pending | Compare retention, contention and memory traffic at equal capacity |
+| 1b scale | Static review and parent eligibility tests added | Pending | Compare 2 m and 4 m use, parent hits and leaks on long walls |
 
-For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 28 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 29 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
