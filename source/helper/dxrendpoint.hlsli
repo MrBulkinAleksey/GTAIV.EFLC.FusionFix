@@ -277,7 +277,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
         float unused, scale;
         float4 guide;
         // Match RebuiltLight and the diffuse weight removed by the cache writer.
-        result += weight * SampleEmitter(origin,n,0.0,rng,unused,false,0.0,scale,guide,16.0);
+        result += weight * SampleEmitter(origin,n,0.0,rng,unused,false,0.0,scale,guide,EmitterReach);
     }
     return result;
 }

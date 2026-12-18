@@ -284,7 +284,11 @@ uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
     X(PtEndPacking,138,pt_end_packing) \
     X(PtEndSignal,139,pt_end_signal) \
     X(PtThirdEligible,140,pt_third_eligible) \
-    X(PtThirdSkipped,141,pt_third_skipped)
+    X(PtThirdSkipped,141,pt_third_skipped) \
+    X(GuideWaterClip,142,guide_water_clip) \
+    X(GuideThinBlock,143,guide_thin_block) \
+    X(GuideBeyond,144,guide_beyond) \
+    X(CosineBeyond,145,cosine_beyond)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

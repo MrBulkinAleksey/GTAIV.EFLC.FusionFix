@@ -1956,32 +1956,31 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     float distanceHit;
     uint animated;
     const uint glassMask = 8u | StorefrontMask;
-    float4 emission = ReflectionEmission(ray,reach,distanceHit,animated,glossy ? EmitterCoverOwner(h) : 0u,glassMask,false,false,!glossy);
+    float3 cosineOnly;
+    float4 emission = SurfaceEmission(ray,reach,distanceHit,animated,glossy ? EmitterCoverOwner(h) : 0u,
+        glassMask,false,false,!glossy,cosineOnly);
     float3 sourceTint, surfaceLight;
     float3 through = PanePair(ray,reach,distanceHit,emission.a,glassMask,sourceTint,surfaceLight);
-    float3 emitted = distanceHit >= 0.0 ? emission.rgb * sourceTint : 0.0;
+    float bsdfWeight = 1.0;
     // Pair one guided sample with this cosine sample, conditional on
     // choosing diffuse. Both share the lobe compensation in throughput.
     // The direct pass keeps the complementary analytic fraction.
     if (!glossy && (flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
-        float bsdfWeight;
-        bool overlap = distanceHit >= 0.035 && distanceHit <= 16.0;
+        bool overlap = EmitterOverlap(distanceHit,EmitterReach);
         uint guideSeed = Hash(seed ^ 0x681b443bu);
         float unused;
         float4 guide;
-        float3 guided = SampleEmitter(ray.Origin,n,ray.Direction,guideSeed,bsdfWeight,overlap,0.0,unused,guide,cosineReach);
+        float3 guided = SampleEmitter(ray.Origin,n,ray.Direction,guideSeed,bsdfWeight,overlap,0.0,unused,guide,cosineReach,ray.TMin);
         if (guide.w > 0.0)
         {
             RayDesc sourceRay = ray;
             sourceRay.Direction = guide.xyz;
             sourceRay.TMax = guide.w;
-            float waterT;
-            if (!IntersectWater(sourceRay,waterT))
-                sum += throughput*guided*SegmentAir(sourceRay,guide.w,fastDiffuse,true).a;
+            sum += throughput*guided*SegmentAir(sourceRay,guide.w,fastDiffuse,true).a;
         }
-        if (overlap) emitted *= bsdfWeight;
     }
+    float3 emitted = (emission.rgb*bsdfWeight + cosineOnly)*sourceTint;
     // Only the endpoint estimate was resampled. Emission, in-scattering
     // and later path vertices still belong to the original cosine ray.
     float3 attenuation = through*emission.a*air.a;

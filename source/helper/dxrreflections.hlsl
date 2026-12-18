@@ -1100,6 +1100,7 @@ struct EmissionHits
 {
     float depths[4];
     float4 layers[4]; // premultiplied colour, remaining transmission
+    uint controlled; // one bit per sorted layer for guided blocker tolerance
     uint count;
 };
 
@@ -1150,7 +1151,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             continue;
         // The emitter and world structures may share a coplanar surface.
         // The sign tolerance alone would leak light through thin occluders.
-        if (t > solidDistance + (controlledEmitter ? 0.001 : 0.03) &&
+        if (t > solidDistance + EmitterTolerance(controlledEmitter) &&
             (!controlledEmitter || !(materialFlags & 4u) || !coverOwner ||
              instanceMeta.Load(query.CandidateInstanceID() * MetaStride + MetaDamage) != coverOwner)) continue;
         if (inspect) InterlockedOr(workList[report + 1u], channelMask);
@@ -1242,6 +1243,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             --insert;
         }
         hits.depths[insert] = t;
+        hits.controlled = InsertControlBit(hits.controlled,insert,controlledEmitter);
         if (lighting)
         {
             // The projected solid angle already supplies distance falloff. Keep the
@@ -1261,40 +1263,76 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
 
 float3 PaneTransmission(RayDesc ray, float limit, uint mask);
 
-// Direct lighting uses mesh sources alone. Guided rays need one blocker
-// test for the sorted stack and no sprite or aperture state.
-float4 TraceLightingEmission(RayDesc ray, float solidDistance, out float firstDistance, bool guided)
+#ifdef DXR_RASTER
+bool IntersectWater(RayDesc ray, out float distanceHit);
+#endif
+static const float EmitterReach = 16.0;
+
+// Keep one visibility query for the entire stack. Only layers within
+// the cosine ray's range participate in the balance heuristic.
+float4 TraceMeshLighting(RayDesc ray, float solidDistance, out float firstDistance, bool guided,
+    float cosineReach, out float3 guideOnly)
 {
+    guideOnly = 0.0;
     uint unused;
     EmissionHits hits = GatherEmission(ray,solidDistance,unused,true,0u,false);
     firstDistance = -1.0;
     if (hits.count == 0u) return float4(0,0,0,1);
-    float visibleEnd = ray.TMax;
+    float blocker = ray.TMax;
     if (guided)
     {
         ray.TMax = hits.depths[hits.count-1u];
-        float blocker;
+#ifdef DXR_RASTER
+        // Clip the complete stack before tracing its blocker. A foreground
+        // additive layer must not expose a second source below the water.
+        float waterT;
+        if (IntersectWater(ray,waterT))
+        {
+            SamplingEvent(GuideWaterClip);
+            ray.TMax = waterT;
+        }
+#endif
+        if (hits.depths[0] > ray.TMax) return float4(0,0,0,1);
+        float solidT;
         CountEvent(32);
-        if (TraceDistance(ray,blocker)) visibleEnd = blocker + 0.03;
-        if (hits.depths[0] > visibleEnd) return float4(0,0,0,1);
+        if (TraceDistance(ray,solidT)) blocker = solidT;
     }
-    firstDistance = hits.depths[0];
     float4 result = float4(0,0,0,1);
     float3 transmission = 1.0;
     [loop]
     for (uint i=0u; i<hits.count && result.a > 0.0; ++i)
     {
         float t = hits.depths[i];
-        if (t > visibleEnd) break;
+        if (t > ray.TMax || t > blocker + 0.03) break;
+        // A controlled layer can fail the tighter test while a sign
+        // immediately behind it still falls within the overlay tolerance.
+        if (guided && t > blocker + EmitterTolerance((hits.controlled & (1u<<i)) != 0u))
+        {
+            SamplingEvent(GuideThinBlock);
+            continue;
+        }
+        if (firstDistance < 0.0) firstDistance = t;
         if (guided && t > ray.TMin)
         {
             transmission *= PaneTransmission(ray,t,8u | StorefrontMask);
             ray.TMin = asfloat(asuint(t)+1u);
         }
-        result.rgb += result.a * transmission * hits.layers[i].rgb;
+        float3 rgb = result.a * transmission * hits.layers[i].rgb;
+        if (EmitterOverlap(t,cosineReach)) result.rgb += rgb;
+        else
+        {
+            SamplingEvent(GuideBeyond);
+            guideOnly += rgb;
+        }
         result.a *= hits.layers[i].a;
     }
     return result;
+}
+
+float4 TraceLightingEmission(RayDesc ray, float solidDistance, out float firstDistance, bool guided)
+{
+    float3 unused;
+    return TraceMeshLighting(ray,solidDistance,firstDistance,guided,ray.TMax,unused);
 }
 
 // A deferred light illuminates surfaces but has no triangles of its own.
@@ -1543,10 +1581,11 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
     return stack;
 }
 
-float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint coverOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false,
-    bool diffuseOnly = false)
+float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
+    uint coverOwner, uint paneMask, bool mainReflection, bool skipLampSpheres,
+    bool diffuseOnly, out float3 cosineOnly)
 {
+    cosineOnly = 0.0;
     dynamicEmission = 0u;
     firstDistance = -1.0;
     float4 aperture = 0.0;
@@ -1584,6 +1623,12 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
         if (hits.layers[0].a == 0.0 || (hits.count == 1u && aperture.w <= 0.0))
         {
             firstDistance = hits.depths[0];
+            if (diffuseOnly && !EmitterOverlap(firstDistance,EmitterReach))
+            {
+                SamplingEvent(CosineBeyond);
+                cosineOnly = hits.layers[0].rgb;
+                return float4(0,0,0,hits.layers[0].a);
+            }
             return hits.layers[0];
         }
     }
@@ -1623,11 +1668,25 @@ float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDista
         }
         if (firstDistance < 0.0) firstDistance = t;
         else if (paneMask && t > lastT) tint *= BetweenEmitters(ray,lastT,t,paneMask);
-        result.rgb += result.a * tint * layer.rgb;
+        float3 rgb = result.a * tint * layer.rgb;
+        if (diffuseOnly && !EmitterOverlap(t,EmitterReach))
+        {
+            SamplingEvent(CosineBeyond);
+            cosineOnly += rgb;
+        }
+        else result.rgb += rgb;
         result.a *= layer.a;
         lastT = t;
     }
     return result;
+}
+
+float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
+    uint coverOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false)
+{
+    float3 unused;
+    return SurfaceEmission(ray,solidDistance,firstDistance,dynamicEmission,coverOwner,paneMask,
+        mainReflection,skipLampSpheres,false,unused);
 }
 
 float3 TransformSurfaceNormal(float3x4 transform, float3 local)
@@ -3517,10 +3576,15 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
     return attenDist * spot * nl;
 }
 
+float3 WeightGuide(float3 pairedLight, float3 guideOnly, float cosine, float density, bool companion)
+{
+    return pairedLight*GuideFactor(cosine,density,companion) + guideOnly*GuideFactor(cosine,density,false);
+}
+
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
 float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, out float4 guide, float cosineReach)
+    bool needWeight, out float4 guide, float cosineReach, float rayMin)
 {
     guide = 0.0;
     diffuseWeight = 1.0;
@@ -3567,18 +3631,19 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = normalize(axis + u * uv.x + v * uv.y);
-    ray.TMin = 0.035;
-    ray.TMax = 16.0;
+    ray.TMin = rayMin;
+    ray.TMax = EmitterReach;
     float nl = dot(n,ray.Direction);
     if (nl <= 0.0) return 0.0;
     CountEvent(22);
     float t;
-    float3 emitted = TraceLightingEmission(ray,ray.TMax,t,true).rgb;
-    if (t < 0.0) return 0.0;
-    if (any(emitted > 0.0)) CountEvent(23);
+    float3 guideOnly;
+    float3 emitted = TraceMeshLighting(ray,ray.TMax,t,true,cosineReach,guideOnly).rgb;
+    if (t < 0.0 || !any(emitted+guideOnly > 0.0)) return 0.0;
+    CountEvent(23);
     float c = saturate(dot(ray.Direction,axis));
     guide = float4(ray.Direction,t);
-    return emitted * GuideFactor(CosineDensity(saturate(nl)),SignDensity(area,c),any(diffuseDir != 0.0) && t <= cosineReach);
+    return WeightGuide(emitted,guideOnly,CosineDensity(saturate(nl)),SignDensity(area,c),any(diffuseDir != 0.0));
 }
 
 // Convert the area density to solid angle for every proposal covering this
@@ -3605,7 +3670,7 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
 }
 
 float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, float lampWeight, out float lampScale, out float4 guide, float cosineReach)
+    bool needWeight, float lampWeight, out float lampScale, out float4 guide, float cosineReach, float rayMin = 0.035)
 {
     guide = 0.0;
     lampScale = 1.0;
@@ -3628,7 +3693,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
-    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach);
+    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach,rayMin);
 
     // Combine the triangle proposals and the resampled local-light tail before
     // tracing visibility. Keep both reciprocal selection probabilities bounded.
@@ -3670,27 +3735,28 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = normalize(delta);
-    ray.TMin = 0.035;
-    ray.TMax = 16.0;
+    ray.TMin = rayMin;
+    ray.TMax = EmitterReach;
     CountEvent(20);
     float t;
     SamplingEvent(MeshNeeTrace);
-    float3 emitted = TraceLightingEmission(ray,ray.TMax,t,true).rgb;
-    if (t < 0.0 || !any(emitted > 0.0)) return 0.0;
+    float3 guideOnly;
+    float3 emitted = TraceMeshLighting(ray,ray.TMax,t,true,cosineReach,guideOnly).rgb;
+    if (t < 0.0 || !any(emitted+guideOnly > 0.0)) return 0.0;
     CountEvent(21);
     float density = NeePdf(ids, weights, origin, ray.Direction);
     if (density <= 0.0) return 0.0;
     float cosine = CosineDensity(saturate(dot(n,ray.Direction)));
     guide = float4(ray.Direction,t);
     SamplingEvent(MeshNeeLit);
-    return emitted * (emitterScale*GuideFactor(cosine,density,companion && t <= cosineReach));
+    return emitterScale*WeightGuide(emitted,guideOnly,cosine,density,companion);
 }
 
 float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight = true)
 {
     float unused;
     float4 guide;
-    return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,16.0);
+    return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,EmitterReach);
 }
 
 // Pick a point on each bounded editor light. Axis is the outward normal of

@@ -705,7 +705,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         float unused, scale;
         float4 guide;
         diffuse += emitterWeight * albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false,
-            reuseDirect && chosenScore > 0.002 ? reservoirTotal : 0.0,scale,guide,16.0);
+            reuseDirect && chosenScore > 0.002 ? reservoirTotal : 0.0,scale,guide,EmitterReach);
         reservoirTotal *= scale;
     }
     if (sampled && chosen != 0xffffffffu)

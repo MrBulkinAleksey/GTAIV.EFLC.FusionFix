@@ -1305,6 +1305,33 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     }
 }
 
+TEST(scene_emitter_layer_ranges_and_blocker_tolerance)
+{
+    using namespace DxrReflections;
+    CHECK(!EmitterOverlap(-1.f,16.f));
+    CHECK(EmitterOverlap(0.01f,16.f) && EmitterOverlap(16.f,16.f));
+    CHECK(!EmitterOverlap(16.01f,16.f) && !EmitterOverlap(14.f,13.f));
+    // The rear layer receives its own single-technique weight even when
+    // both layers are visible through the same partially transparent sign.
+    const float p=0.25f, q=0.5f;
+    const float front=GuideFactor(p,q,EmitterOverlap(12.f,13.f));
+    const float rear=GuideFactor(p,q,EmitterOverlap(14.f,13.f));
+    CHECK(std::abs(front-1.f/3.f)<1e-6f && rear==0.5f);
+    CHECK(EmitterTolerance(true)<0.01f && EmitterTolerance(false)>0.01f);
+    for (unsigned mask=0;mask<16;++mask)
+        for (unsigned slot=0;slot<4;++slot)
+            for (unsigned controlled=0;controlled<2;++controlled)
+            {
+                const unsigned updated=InsertControlBit(mask,slot,controlled!=0);
+                CHECK(updated<16);
+                for (unsigned i=0;i<4;++i)
+                {
+                    const unsigned expected=i==slot ? controlled : (mask>>(i>slot ? i-1 : i))&1u;
+                    CHECK(((updated>>i)&1u)==expected);
+                }
+            }
+}
+
 TEST(scene_emitter_balance_preserves_overlapping_proposals)
 {
     using namespace DxrReflections;
