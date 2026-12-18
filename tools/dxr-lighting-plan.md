@@ -32,7 +32,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 ### 4. QMC and spatiotemporal blue noise
 
-- [ ] 4a. Compare current per-vertex R2 rotations with scrambled Sobol and vector STBN. Keep camera jitter independent. Match split, inline and replay dimensions.
+- [x] 4a. Provide switchable per-vertex R2 rotations, scrambled Sobol and vector STBN for comparison. Keep camera jitter independent. Match split, inline and replay dimensions.
 - [ ] 4b. Evaluate diffuse directions, sun disks, area samples, ReSTIR neighbour offsets, roulette and checker phases independently. Check motion, static convergence and visible repetition after filtering.
 
 ### 5. Path length, Russian roulette and regularization
@@ -96,6 +96,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **4a Sobol** uses eight dimensions in `dxrsampling.hlsli`. The CPU uploads one 32-byte point per enabled frame. `CameraPair` uses a per-pixel digital scramble for the first three segments and solar disk. Both inline and split diffuse paths reuse the same pair. No camera jitter, probe or reference changes. Compare 95 against 536871007 on both cameras. Check dark interiors, wet reflections and periodic checker phases.
 
+**4a vector noise** uses a deterministic 32×32×64 RG8 table optimized for both spatial and temporal neighbours, including strides 2, 4 and 8. The offline generator is `tools/make_camera_noise.mjs`. Build from the checked-in table. A single 2 KiB slice occupies the remaining space in the camera constant buffer. Compare 95 (R2), 536871007 (Sobol), 1073741919 (blue noise) and 1610612831 (blue noise on the first segment and solar disk with Sobol on later segments). Inspect tile boundaries, transitions across the 64-frame wrap, motion and filtered energy.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -112,5 +114,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 1b storage | Static review and placement tests added | Pending | Compare retention, contention and memory traffic at equal capacity |
 | 1b scale | Static review and parent eligibility tests added | Pending | Compare 2 m and 4 m use, parent hits and leaks on long walls |
 | 4a Sobol | Static review and stratification tests added | Pending | Compare convergence and temporal noise against R2 at equal ray counts |
+| 4a vector noise | Static review and addressing tests added | Pending | Compare spectra, flicker, tile repetition and GPU time at equal resolution |
 
-For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 30 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 31 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

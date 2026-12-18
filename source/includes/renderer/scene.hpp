@@ -833,7 +833,9 @@ namespace RenderScene
         constexpr uint32_t PairedIrradiance=134217728u;
         constexpr uint32_t CoarseIrradiance=268435456u;
         constexpr uint32_t SobolCamera=536870912u;
-        constexpr uint32_t Experiments=ConfidenceCache|SobolCamera|CoarseIrradiance|PairedIrradiance|VariableGiRate|AdaptiveDi|GuideLamps|LampVisibility|AdaptiveGi|RegularizePaths;
+        constexpr uint32_t BlueCamera=1073741824u;
+        constexpr uint32_t Experiments=ConfidenceCache|AdaptiveGi|RegularizePaths|LampVisibility|GuideLamps|
+            AdaptiveDi|VariableGiRate|PairedIrradiance|CoarseIrradiance|SobolCamera|BlueCamera;
         constexpr uint32_t Allowed=Diagnostics|Experiments|Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades|
             LegacySunKeys|NoFilmLighting|InlineFirst|SmallFilmHistory;
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging

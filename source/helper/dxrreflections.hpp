@@ -22,6 +22,7 @@
 #include "dxrripples.hpp"
 
 // Compiled from dxrreflections.hlsl (cs_6_5) by premake5 prebuildcommands into build/
+#include "dxr_CameraNoise.h"
 #include "dxr_ResetTiles.h"
 #include "dxr_Classify.h"
 #include "dxr_TileArgs.h"
@@ -1645,6 +1646,8 @@ namespace DxrReflections
                     const auto point=CameraSobol(cb.frame);
                     std::memcpy(frameBytes+SobolOffset,point.data(),sizeof(point));
                 }
+                if (cameraSampling & BlueCamera)
+                    std::memcpy(frameBytes+BlueOffset,DxrCameraNoise+NoiseFrameOffset(cb.frame),NoiseSliceBytes);
                 if (cameraRays && sceneView)
                 {
                     const UINT filmList = UINT((hybridInfo.features & HybridInfo::Film) != 0u);
@@ -2671,7 +2674,10 @@ namespace DxrReflections
         static_assert(SunOffset - NeeOffset == 63088);
         static constexpr UINT64 SplitOffset = SunOffset + SunBytes;
         static constexpr UINT64 SobolOffset = SplitOffset + 16;
-        static constexpr UINT64 EffectsOffset = (SobolOffset + sizeof(CameraPoint) + 255) & ~UINT64(255);
+        static constexpr UINT64 BlueOffset = SobolOffset + sizeof(CameraPoint);
+        static_assert(BlueOffset-NeeOffset == 63456);
+        static_assert(sizeof(DxrCameraNoise)==64u*NoiseSliceBytes);
+        static constexpr UINT64 EffectsOffset = (BlueOffset + NoiseSliceBytes + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);
         static_assert(ReflectorOffset - NeeOffset == 38912);
 

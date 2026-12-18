@@ -65,6 +65,22 @@ namespace DxrReflections
         return point;
     }
 
+    inline constexpr unsigned NoiseSliceBytes=32u*32u*2u;
+    inline constexpr unsigned NoiseFrameOffset(unsigned serial)
+    {
+        return (serial&63u)*NoiseSliceBytes;
+    }
+
+    inline constexpr unsigned BluePairIndex(unsigned x, unsigned y, unsigned pair)
+#else
+uint BluePairIndex(uint x, uint y, uint pair)
+#endif
+{
+    // Fixed translations preserve the temporal neighbourhood at each pixel.
+    return ((x+13u*pair)&31u) | (((y+7u*pair)&31u)<<5u);
+}
+
+#ifdef __cplusplus
     inline constexpr unsigned CameraScramble(unsigned value, unsigned seed)
 #else
 uint CameraScramble(uint value, uint seed)

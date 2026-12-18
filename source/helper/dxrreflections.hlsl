@@ -153,6 +153,7 @@ cbuffer NeeGuides : register(b1)
     float4 sunTransforms[20];
     uint4 splitOptions; // dispatch mask, mirror and clearcoat slots per generation, jobs per batch
     uint4 cameraSobol[2];
+    uint4 cameraNoise[128]; // one 32x32 slice of RG8 pairs
 };
 
 cbuffer Constants : register(b0)
@@ -420,7 +421,25 @@ float2 CameraPair(uint pixelIndex, uint pair, bool report = true)
 {
     uint key = pixelIndex ^ (pair == 3u ? 0x431d25a9u : pair*0x51d7348du);
 #ifdef DXR_RASTER
-    [branch] if (CameraExperiment(SobolCamera))
+    bool sobol = CameraExperiment(SobolCamera);
+    [branch] if (CameraExperiment(BlueCamera) && (!sobol || pair == 0u || pair == 3u))
+    {
+        uint2 pixel = uint2(pixelIndex%renderSize.x,pixelIndex/renderSize.x);
+        uint address = BluePairIndex(pixel.x,pixel.y,pair);
+        uint packed = cameraNoise[address>>3u][(address>>1u)&3u] >> ((address&1u)*16u);
+        uint2 rank = uint2(packed,packed>>8u)&255u;
+        // Rotate the sample domain per tile and cycle. Randomize only
+        // the low bits per pixel to retain each pair's spatial pattern.
+        uint tile = (pixel.x>>5u) | ((pixel.y>>5u)<<16u);
+        uint offset = Hash(tile ^ Hash((frame>>6u)*4u+pair));
+        uint jitterBits = Hash(key ^ (frame*0x85ebca6bu));
+        uint2 bits = (rank<<15u)+uint2(offset,Hash(offset^0x8c21f49du))+
+            (uint2(jitterBits,jitterBits>>16u)&32767u);
+        if (pair == 3u) SamplingEvent(BlueSun);
+        else if (report) SamplingEvent(BluePath);
+        return (float2(bits&0x7fffffu)+0.5)*(1.0/8388608.0);
+    }
+    [branch] if (sobol)
     {
         uint4 row = cameraSobol[pair>>1u];
         uint2 value = (pair&1u) ? row.zw : row.xy;

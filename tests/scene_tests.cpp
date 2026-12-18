@@ -800,6 +800,26 @@ TEST(scene_camera_sobol_stratifies_each_dimension_across_aligned_blocks)
         }
 }
 
+TEST(scene_camera_blue_noise_slice_and_dimension_addressing)
+{
+    using namespace DxrReflections;
+    CHECK(NoiseFrameOffset(0u)==0u && NoiseFrameOffset(64u)==0u);
+    CHECK(NoiseFrameOffset(0xffffffffu)+NoiseSliceBytes==131072u);
+    for (unsigned pair=0;pair<4;++pair)
+    {
+        bool seen[1024]{};
+        for (unsigned y=0;y<32;++y)
+            for (unsigned x=0;x<32;++x)
+            {
+                const auto i=BluePairIndex(x,y,pair);
+                CHECK(i<1024 && !seen[i]);
+                seen[i]=true;
+                CHECK(i==BluePairIndex(x+32,y+32,pair));
+                CHECK((i>>3u)<128u);
+            }
+    }
+}
+
 TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
 {
     using namespace DxrReflections;
@@ -1117,7 +1137,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"1073741824",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"2147483648",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

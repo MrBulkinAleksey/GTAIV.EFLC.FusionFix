@@ -16,6 +16,23 @@ $helperDir = (Resolve-Path "..\source\helper").Path
 $buildDir = (Resolve-Path "..\build").Path
 $newestSrc = (Get-ChildItem -Path $helperDir -Include *.hlsl,*.hlsli,compile_shaders.ps1 -Recurse | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
 
+# Embed the offline vector noise table for both replay and live cameras.
+# Keep the helper independent of the current directory and loose assets.
+$noise = Get-Item (Join-Path $helperDir "camera_stbn.rg8")
+$noiseHeader = Join-Path $buildDir "dxr_CameraNoise.h"
+if ($noise.Length -ne 131072) { throw "Expected a 32x32x64 RG8 camera noise volume" }
+if (!(Test-Path $noiseHeader) -or (Get-Item $noiseHeader).LastWriteTime -lt $noise.LastWriteTime -or
+    (Get-Item $noiseHeader).LastWriteTime -lt (Get-Item $PSCommandPath).LastWriteTime) {
+    $data = [IO.File]::ReadAllBytes($noise.FullName)
+    $text = New-Object Text.StringBuilder
+    [void]$text.AppendLine("inline constexpr unsigned char DxrCameraNoise[] = {")
+    for ($i = 0; $i -lt $data.Length; $i += 32) {
+        [void]$text.AppendLine("0x" + [BitConverter]::ToString($data, $i, 32).Replace("-", ",0x") + ",")
+    }
+    [void]$text.AppendLine("};")
+    [IO.File]::WriteAllText($noiseHeader, $text.ToString(), [Text.Encoding]::ASCII)
+}
+
 $shaders = @(
     @("cs_6_5", "ReduceTexture",       "-O3",                          "DxrReduceTextureShader",      "dxr_ReduceTexture.h",       "dxrmips.hlsl"),
     @("cs_6_5", "Skin",                "-O3",                          "DxrSkinShader",               "dxr_Skin.h",                "dxrskin.hlsl"),
