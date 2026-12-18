@@ -852,11 +852,11 @@ TEST(scene_camera_sobol_stratifies_each_dimension_across_aligned_blocks)
     using namespace DxrReflections;
     for (uint32_t base : {0u,256u,0xffffff00u})
     {
-        bool seen[8][256]{};
+        bool seen[CameraPoint{}.size()][256]{};
         for (unsigned f=0;f<256;++f)
         {
             const auto point=CameraSobol(base+f);
-            for (unsigned d=0;d<8;++d)
+            for (unsigned d=0;d<point.size();++d)
             {
                 const auto bin=CameraScramble(point[d],d*0x9e3779b9u)>>24u;
                 CHECK(!seen[d][bin]);
@@ -874,12 +874,30 @@ TEST(scene_camera_sobol_stratifies_each_dimension_across_aligned_blocks)
         }
 }
 
+TEST(scene_camera_auxiliary_sobol_pairs_cover_all_four_quadrants)
+{
+    using namespace DxrReflections;
+    for (unsigned pair=4;pair<8;++pair)
+        for (unsigned base : {0u,4u,252u,0xfffffffcu})
+        {
+            unsigned quadrants=0;
+            for (unsigned i=0;i<4;++i)
+            {
+                const auto point=CameraSobol(base+i);
+                unsigned x=CameraScramble(point[2*pair],123u)>>31u;
+                unsigned y=CameraScramble(point[2*pair+1],0x8192f173u)>>31u;
+                quadrants|=1u<<(2*x+y);
+            }
+            CHECK(quadrants==15u);
+        }
+}
+
 TEST(scene_camera_blue_noise_slice_and_dimension_addressing)
 {
     using namespace DxrReflections;
     CHECK(NoiseFrameOffset(0u)==0u && NoiseFrameOffset(64u)==0u);
     CHECK(NoiseFrameOffset(0xffffffffu)+NoiseSliceBytes==131072u);
-    for (unsigned pair=0;pair<4;++pair)
+    for (unsigned pair=0;pair<16;++pair)
     {
         bool seen[1024]{};
         for (unsigned y=0;y<32;++y)
@@ -891,6 +909,26 @@ TEST(scene_camera_blue_noise_slice_and_dimension_addressing)
                 CHECK(i==BluePairIndex(x+32,y+32,pair));
                 CHECK((i>>3u)<128u);
             }
+    }
+}
+
+TEST(scene_camera_alternate_checker_keeps_edges_and_temporal_parity)
+{
+    using namespace DxrReflections;
+    CHECK(AllowedDomains==255u && DefaultDomains==7u);
+    for (unsigned edge=0;edge<4;++edge)
+    {
+        unsigned original=0, reversed=0;
+        for (unsigned f=0;f<4;++f)
+        {
+            const unsigned a=CameraPhase(f,edge&1u,edge&2u);
+            const unsigned b=CameraPhase(f,edge&1u,edge&2u,true);
+            CHECK(edge ? a==b : b==CameraPhase(4u-f,false,false));
+            CHECK(((a^(a>>1u))&1u)==((b^(b>>1u))&1u));
+            original|=1u<<a;
+            reversed|=1u<<b;
+        }
+        CHECK(original==reversed);
     }
 }
 

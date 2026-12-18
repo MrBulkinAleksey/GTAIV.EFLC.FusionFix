@@ -152,7 +152,7 @@ cbuffer NeeGuides : register(b1)
     uint4 proposalMasks[2];
     float4 sunTransforms[20];
     uint4 splitOptions; // dispatch mask, mirror and clearcoat slots per generation, jobs per batch
-    uint4 cameraSobol[2];
+    uint4 cameraSobol[4];
     uint4 cameraNoise[128]; // one 32x32 slice of RG8 pairs
 };
 
@@ -263,6 +263,11 @@ static const uint LightFlagDxrContact = 256u;
 bool CameraExperiment(uint bit)
 {
     return (giMode & RasterIndependent) && (hybridInfo.y & (bit | ReferenceFrame)) == bit;
+}
+
+bool SequenceEnabled(uint sampleDomain)
+{
+    return (hybridInfo.z & sampleDomain) && (CameraExperiment(SobolCamera) || CameraExperiment(BlueCamera));
 }
 
 bool TrackGiVariation()
@@ -417,27 +422,28 @@ float2 DiffuseSample(uint key, uint vertex = 0u)
 
 // Keep the pixel index intact until all sampling strategies have
 // selected a dimension. Split and inline paths must address the same pair.
-float2 CameraPair(uint pixelIndex, uint pair, uint sampleDomain, bool report = true)
+float2 CameraPair(uint pixelIndex, uint pair, uint sampleDomain, bool report = true, uint streamId = 0u)
 {
-    uint key = pixelIndex ^ (pair == 3u ? 0x431d25a9u : pair*0x51d7348du);
+    uint key = pixelIndex ^ (pair == 3u ? 0x431d25a9u : pair*0x51d7348du) ^ (streamId*0x7f4a7c15u);
 #ifdef DXR_RASTER
     bool enabled = (hybridInfo.z & sampleDomain) != 0u;
     bool sobol = enabled && CameraExperiment(SobolCamera);
     [branch] if (enabled && CameraExperiment(BlueCamera) && (!sobol || pair == 0u || pair == 3u))
     {
         uint2 pixel = uint2(pixelIndex%renderSize.x,pixelIndex/renderSize.x);
-        uint address = BluePairIndex(pixel.x,pixel.y,pair);
+        uint address = BluePairIndex(pixel.x,pixel.y,pair+streamId*8u);
         uint packed = cameraNoise[address>>3u][(address>>1u)&3u] >> ((address&1u)*16u);
         uint2 rank = uint2(packed,packed>>8u)&255u;
         // Rotate the sample domain per tile and cycle. Randomize only
         // the low bits per pixel to retain each pair's spatial pattern.
         uint tile = (pixel.x>>5u) | ((pixel.y>>5u)<<16u);
-        uint offset = Hash(tile ^ Hash((frame>>6u)*4u+pair));
+        uint cycle = (frame>>6u)*4u+(pair&3u);
+        uint offset = Hash(tile ^ Hash(cycle) ^ ((pair>>2u)*0x7f4a7c15u) ^ (streamId*0x85ebca6bu));
         uint jitterBits = Hash(key ^ (frame*0x85ebca6bu));
         uint2 bits = (rank<<15u)+uint2(offset,Hash(offset^0x8c21f49du))+
             (uint2(jitterBits,jitterBits>>16u)&32767u);
         if (pair == 3u) SamplingEvent(BlueSun);
-        else if (report) SamplingEvent(BluePath);
+        else if (report && pair<3u) SamplingEvent(BluePath);
         return (float2(bits&0x7fffffu)+0.5)*(1.0/8388608.0);
     }
     [branch] if (sobol)
@@ -446,7 +452,7 @@ float2 CameraPair(uint pixelIndex, uint pair, uint sampleDomain, bool report = t
         uint2 value = (pair&1u) ? row.zw : row.xy;
         uint2 bits = uint2(CameraScramble(value.x,Hash(key)),CameraScramble(value.y,Hash(key^0x2d61abcdu)));
         if (pair == 3u) SamplingEvent(SobolSun);
-        else if (report) SamplingEvent(SobolPath);
+        else if (report && pair<3u) SamplingEvent(SobolPath);
         return (float2(bits>>9u)+0.5)*(1.0/8388608.0);
     }
 #endif
@@ -6700,7 +6706,8 @@ float2 PreviousReceiver(uint2 pixel, float4 prev)
 #ifdef DXR_RASTER
 uint2 RasterPhaseOffset(uint serial, uint2 base)
 {
-    uint phase = CameraPhase(serial,base.x+1u >= renderSize.x,base.y+1u >= renderSize.y);
+    bool reverseOrder = (hybridInfo.z & DomainChecker) && (giMode & RasterIndependent) && !(hybridInfo.y & ReferenceFrame);
+    uint phase = CameraPhase(serial,base.x+1u >= renderSize.x,base.y+1u >= renderSize.y,reverseOrder);
     return uint2(phase&1u,phase>>1u);
 }
 
@@ -7966,7 +7973,15 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
 #ifdef DXR_RASTER
         // Always start with the temporal proposal before the three spatial taps.
         uint candidates = 4u;
-        float spAngle = Random(state) * 6.2831853;
+        // Preserve the replacement RNG regardless of the offset sampler.
+        float rotation = Random(state);
+        [branch] if (SequenceEnabled(DomainGi))
+        {
+            // The representative pixel rotates. Anchor the shift to its cell.
+            rotation = CameraPair(cell.y*renderSize.x+cell.x,5u,DomainGi).y;
+            SamplingEvent(SequenceGi);
+        }
+        float spAngle = rotation * 6.2831853;
 #else
         uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
         // Spend reconnection tests on noisy receivers. Uninitialised history,

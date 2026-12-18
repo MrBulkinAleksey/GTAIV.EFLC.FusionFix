@@ -210,7 +210,13 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
         float survive = max(0.5,4.0*RadiancePeak(throughput));
         // Independent of the BSDF and the random stream for the next vertex.
         uint roulette = pixelIndex ^ (frame*0x9e3779b9u) ^ 0x7f4a7c15u;
-        if (Random(roulette) >= survive)
+        float draw = Random(roulette);
+        [branch] if (SequenceEnabled(DomainRoulette))
+        {
+            draw = CameraPair(pixelIndex,6u,DomainRoulette).x;
+            SamplingEvent(SequenceShort);
+        }
+        if (draw >= survive)
         {
             SamplingEvent(9u);
             return false;

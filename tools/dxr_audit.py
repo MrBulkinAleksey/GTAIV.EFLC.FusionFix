@@ -227,6 +227,7 @@ def cache_report(rows):
                        "world_2m", "world_4m", "world_parent_test", "world_parent_hit",
                        "sobol_path", "sobol_sun",
                        "blue_path", "blue_sun",
+                       "sequence_area", "sequence_di", "sequence_gi", "sequence_short", "sequence_long",
                        "rough_parent_ray", "detailed_glossy_ray",
                        "screen_attempt", "screen_hits", "endpoint_probe", "endpoint_probe_hit",
                        "world_transient", "film_transient",

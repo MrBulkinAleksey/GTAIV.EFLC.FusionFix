@@ -572,8 +572,20 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 float3 lAxis = toLight / max(dist, 1e-4);
                 float3 tU = normalize(abs(lAxis.z) < 0.9 ? cross(lAxis, float3(0,0,1)) : cross(lAxis, float3(1,0,0)));
                 float3 tV = cross(lAxis, tU);
+                // Keep later reservoir draws fixed across sampler comparisons.
                 float u1 = Random(state);
-                float u2 = Random(state) * 6.2831853;
+                float u2 = Random(state);
+#ifdef DXR_RASTER
+                [branch] if (SequenceEnabled(DomainArea))
+                {
+                    uint pair = (rank&1u) ? 7u : 4u;
+                    float2 disk = CameraPair(options.pixelIndex,pair,DomainArea,false,rank>>1u);
+                    u1 = disk.x;
+                    u2 = disk.y;
+                    SamplingEvent(SequenceArea);
+                }
+#endif
+                u2 *= 6.2831853;
                 float r = sqrt(u1) * areaRadius;
                 samplePos += (tU * cos(u2) + tV * sin(u2) * ((light.flags & LightFlagWindow) ? 0.55 : 1.0)) * r;
             }

@@ -89,7 +89,12 @@ DXR_FLAG DomainDiffuse = 1u;
 DXR_FLAG DomainGlossy = 2u;
 DXR_FLAG DomainSun = 4u;
 DXR_FLAG DefaultDomains = DomainDiffuse | DomainGlossy | DomainSun;
-DXR_FLAG AllowedDomains = DefaultDomains;
+DXR_FLAG DomainArea = 8u;
+DXR_FLAG DomainDi = 16u;
+DXR_FLAG DomainGi = 32u;
+DXR_FLAG DomainRoulette = 64u;
+DXR_FLAG DomainChecker = 128u;
+DXR_FLAG AllowedDomains = DefaultDomains | DomainArea | DomainDi | DomainGi | DomainRoulette | DomainChecker;
 
 // Two generations of uint4 records in a single GPU buffer.
 DXR_FLAG WorldSlots = 1048576u;
@@ -147,15 +152,17 @@ float PathRoughness(float authored, uint segment, bool previousGlossy)
 
 // Shared between visibility, GI storage and reprojection. Low bit is X.
 #ifdef __cplusplus
-inline constexpr unsigned CameraPhase(unsigned serial, bool lastX, bool lastY)
+inline constexpr unsigned CameraPhase(unsigned serial, bool lastX, bool lastY, bool reverseOrder = false)
 #else
-uint CameraPhase(uint serial, bool lastX, bool lastY)
+uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
 #endif
 {
     if (lastX && lastY) return 0u;
     if (lastX) return (serial & 1u) << 1u;
     if (lastY) return serial & 1u;
-    return (serial ^ ((serial >> 1u) & 1u)) & 3u;
+    // Reverse the traversal without changing parity or the refresh period.
+    serial = (serial ^ ((serial >> 1u) & 1u)) & 3u;
+    return reverseOrder ? ((serial&1u)<<1u) | (serial>>1u) : serial;
 }
 
 // Appended to the existing sampling counters. The C++ CSV schema uses
@@ -228,7 +235,12 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(EndpointProbe,114,endpoint_probe) \
     X(EndpointProbeHit,115,endpoint_probe_hit) \
     X(WorldTransient,116,world_transient) \
-    X(FilmTransient,117,film_transient)
+    X(FilmTransient,117,film_transient) \
+    X(SequenceArea,118,sequence_area) \
+    X(SequenceDi,119,sequence_di) \
+    X(SequenceGi,120,sequence_gi) \
+    X(SequenceShort,121,sequence_short) \
+    X(SequenceLong,122,sequence_long)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

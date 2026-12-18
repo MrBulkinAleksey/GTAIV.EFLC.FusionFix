@@ -2691,7 +2691,8 @@ namespace DxrReflections
         static constexpr UINT64 SplitOffset = SunOffset + SunBytes;
         static constexpr UINT64 SobolOffset = SplitOffset + 16;
         static constexpr UINT64 BlueOffset = SobolOffset + sizeof(CameraPoint);
-        static_assert(BlueOffset-NeeOffset == 63456);
+        static_assert(BlueOffset-NeeOffset == 63488);
+        static_assert(BlueOffset+NoiseSliceBytes-NeeOffset == 65536);
         static_assert(sizeof(DxrCameraNoise)==64u*NoiseSliceBytes);
         static constexpr UINT64 EffectsOffset = (BlueOffset + NoiseSliceBytes + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 38720);

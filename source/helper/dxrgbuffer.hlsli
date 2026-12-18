@@ -2017,7 +2017,13 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     if (!(hybridInfo.y & ReferenceFrame) && k >= 1u && k + 1u < steps)
     {
         float survive = clamp(RadiancePeak(throughput), 0.12, 0.90);
-        if (Random(seed) >= survive) return false;
+        float draw = Random(seed);
+        [branch] if (SequenceEnabled(DomainRoulette))
+        {
+            draw = CameraPair(p.y*renderSize.x+p.x,6u,DomainRoulette).y;
+            SamplingEvent(SequenceLong);
+        }
+        if (draw >= survive) return false;
         throughput /= survive;
     }
     return k+1u < steps;
@@ -2250,8 +2256,14 @@ uint3 SpatialLamps()
     if (!gLampHistory.w) return 0u;
     RasterSurface s = rasterSurfaces[gLampHistory.w-1u];
     int2 prev = int2(gLampHistory.yz);
-    int d = (frame & 2u) ? -1 : 1;
-    int2 axis = (frame & 1u) ? int2(d,0) : int2(0,d);
+    uint quadrant = frame;
+    [branch] if (SequenceEnabled(DomainDi))
+    {
+        quadrant = uint(4.0*CameraPair(gLampHistory.w-1u,5u,DomainDi).x);
+        SamplingEvent(SequenceDi);
+    }
+    int d = (quadrant & 2u) ? -1 : 1;
+    int2 axis = (quadrant & 1u) ? int2(d,0) : int2(0,d);
     int2 side = int2(-axis.y,axis.x);
     return uint3(PreviousLamp(s,prev+axis).x,PreviousLamp(s,prev+side).x,
         PreviousLamp(s,prev-axis-side).x);
