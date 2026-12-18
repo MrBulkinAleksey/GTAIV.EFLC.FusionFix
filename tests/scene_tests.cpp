@@ -788,6 +788,28 @@ TEST(scene_sun_cache_scrolls_only_exposed_strips)
     CHECK(cache.mask==1023u);
 }
 
+TEST(scene_sun_cache_refreshes_moving_layers_after_one_missed_frame)
+{
+    using Cache=DxrReflections::SunCache;
+    Cache cache{};
+    float eye[3]{},sun[3]{0,0,1};
+    uint32_t keys[Cache::Count]{};
+    cache.Prepare(eye,sun,1,1,keys,false);
+    cache.Prepare(eye,sun,1,3,keys,false);
+    CHECK((cache.late&3u)==3u && !cache.rotated);
+    CHECK(!(cache.mask&3u) && (cache.mask&96u)==96u);
+    CHECK(!cache.updates[0].pixels && !cache.updates[1].pixels);
+    ++keys[0];
+    cache.Prepare(eye,sun,1,5,keys,false);
+    CHECK((cache.rebuilt&3u)==1u && cache.changedKeys==1u);
+    cache.Prepare(eye,sun,1,8,keys,false);
+    CHECK((cache.rebuilt&3u)==3u);
+    sun[0]=0.6f;
+    sun[2]=0.8f;
+    cache.Prepare(eye,sun,1,10,keys,false);
+    CHECK((cache.rotated&cache.rebuilt&3u)==3u);
+}
+
 TEST(scene_light_identity_wrap_keeps_a_matched_zero_tag)
 {
     DxrReflections::LightHistory history;
@@ -818,8 +840,19 @@ TEST(scene_camera_comparison_switches_preserve_interactive_and_reference_masks)
     CHECK(S::Interactive==95u);
     CHECK((S::Allowed & S::Reference)==0u);
     CHECK((S::Allowed & ~(S::InlineSecond|S::InlineFilm|S::InlineSun|S::AllCascades|
-        S::LegacySunKeys|S::NoFilmLighting|S::InlineFirst))==S::Interactive);
-    CHECK(S::Allowed==16351u);
+        S::LegacySunKeys|S::NoFilmLighting|S::InlineFirst|S::SmallFilmHistory))==S::Interactive);
+    CHECK(S::Allowed==32735u);
+}
+
+TEST(scene_clearcoat_history_is_bounded_and_disjoint_from_mirrors)
+{
+    using Layout=DxrReflections::LayerHistoryLayout;
+    CHECK(Layout::Film(800,600)==65536u);
+    CHECK(Layout::Film(1280,800)==131072u);
+    CHECK(Layout::Film(1920,1080)==262144u);
+    CHECK(Layout::Film(3840,2160)==262144u);
+    CHECK(Layout::Bytes(Layout::Small)==15u*1024u*1024u);
+    CHECK(Layout::Bytes(Layout::Film(3840,2160))==24u*1024u*1024u);
 }
 
 TEST(scene_sun_keys_track_only_depth_casters_in_light_space)

@@ -104,7 +104,7 @@ struct RasterState
         UINT lampNear, lampMedium, lampFar, overlays, staticFaces, movingFaces, fallbackFaces;
         UINT sunMask, sunPixels[SunCache::Count];
         double probeTicksPerMs;
-        UINT splitMask, dormant, changedKeys, rebuilt, deferred;
+        UINT splitMask, dormant, changedKeys, rebuilt, deferred, lateSun, rotatedSun, filmSlots;
         bool measureThreads;
     } samples[FrameSlots]{};
     struct SourceFrame
@@ -324,6 +324,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     lastTimings.changedKeys=sample.changedKeys;
     lastTimings.rebuilt=sample.rebuilt;
     lastTimings.deferred=sample.deferred;
+    lastTimings.lateSun=sample.lateSun;
+    lastTimings.rotatedSun=sample.rotatedSun;
+    lastTimings.filmSlots=sample.filmSlots;
     lastTimings.measuredMask=sample.measureThreads ? sample.splitMask : 0u;
     lastTimings.invocations={};
     for (UINT j=0;j<SplitTicks;++j) if (lastTimings.measuredMask&(1u<<j))
@@ -519,6 +522,8 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 " lamp_static_faces="+std::to_string(sample.staticFaces)+" lamp_moving_faces="+std::to_string(sample.movingFaces)+
                 " lamp_fallback_faces="+std::to_string(sample.fallbackFaces);
             line += " sun_mask="+std::to_string(sample.sunMask);
+            line += " sun_late="+std::to_string(sample.lateSun)+" sun_rotated="+std::to_string(sample.rotatedSun);
+            line += " film_slots="+std::to_string(sample.filmSlots);
             line += " sun_changed_keys="+std::to_string(sample.changedKeys)+" sun_rebuilt="+
                 std::to_string(sample.rebuilt)+" sun_deferred_mask="+std::to_string(sample.deferred);
             line += " sun_dormant="+std::to_string(sample.dormant)+" split_mask="+std::to_string(sample.splitMask);

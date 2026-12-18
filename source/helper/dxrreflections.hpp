@@ -325,7 +325,8 @@ namespace DxrReflections
             "film_bad_key","film_offscreen","film_face_miss","film_depth_miss","film_angle_miss",
             "film_unsafe","film_view_miss","film_invalid","film_world_candidates","film_world_hits",
             "first_diffuse_hit","first_diffuse_miss","first_diffuse_skip",
-            "first_glossy_hit","first_glossy_miss","first_glossy_skip"};
+            "first_glossy_hit","first_glossy_miss","first_glossy_skip",
+            "film_collisions","rain_queries"};
         static constexpr size_t SamplingCount = sizeof(SamplingNames)/sizeof(SamplingNames[0]);
         std::array<UINT,SamplingCount> samplingEvents{};
         static constexpr const char* DetailNames[]={
@@ -341,6 +342,7 @@ namespace DxrReflections
         static constexpr size_t InvocationCount=sizeof(InvocationNames)/sizeof(InvocationNames[0]);
         std::array<uint64_t,InvocationCount> invocations{};
         UINT splitMask=0, measuredMask=0, dormant=0, changedKeys=0, rebuilt=0, deferred=0;
+        UINT lateSun=0, rotatedSun=0, filmSlots=0;
     };
 
     template <UINT FrameSlots>
@@ -1501,8 +1503,6 @@ namespace DxrReflections
                     ((cb.giMode & 32768u) ? 24u : 0u) |
                     ((cb.giMode & RasterWavefront) ? 2u : 0u) |
                     ((hybridInfo.features & HybridInfo::Film) ? 4u : 0u)) : 0u;
-                const UINT splitOptions[4]{splitMask};
-                std::memcpy(frameBytes+SplitOffset,splitOptions,sizeof(splitOptions));
                 std::memcpy(frameBytes,&cb,sizeof(cb));
                 // Only the GPU copy uses the spare static lamp field. Preserve
                 // window dimensions, cinematic IDs and moving beam owners.
@@ -1573,19 +1573,37 @@ namespace DxrReflections
                     }
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
                 }
-                // Two generations of hashed reflection history, independent
-                // of render resolution. One slot per visible path, on demand.
+                // Size the two generations once per render target. Changing the
+                // sampling mask never replaces a buffer still in flight.
                 const bool layers = (rasterView && sceneView && frame->Fx.Debug >= 21u) ||
                     (lighting && std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t m){ return m != 0; }));
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
-                    try { layerHistory = MakeBuffer(2u*(262144u+65536u)*24u); }
-                    catch (const std::exception& e)
+                    filmCapacity = LayerHistoryLayout::Film(texWidth,texHeight);
+                    for (;;)
                     {
-                        layerHistoryFailed = true;
-                        log("DXR reflection layer history unavailable: %s",e.what());
+                        try
+                        {
+                            layerHistory = MakeBuffer(LayerHistoryLayout::Bytes(filmCapacity));
+                            break;
+                        }
+                        catch (const std::exception& e)
+                        {
+                            if (filmCapacity == LayerHistoryLayout::Small)
+                            {
+                                layerHistoryFailed = true;
+                                log("DXR reflection layer history unavailable: %s",e.what());
+                                break;
+                            }
+                            filmCapacity = LayerHistoryLayout::Small;
+                            log("DXR using compact clearcoat history: %s",e.what());
+                        }
                     }
                 }
+                const UINT filmSlots = layerHistory && (cameraSampling & Protocol::CameraSampling::MirrorLayer) ?
+                    ((cameraSampling & Protocol::CameraSampling::SmallFilmHistory) ? LayerHistoryLayout::Small : filmCapacity) : 0u;
+                const UINT splitOptions[4]{splitMask,LayerHistoryLayout::Mirrors,filmSlots};
+                std::memcpy(frameBytes+SplitOffset,splitOptions,sizeof(splitOptions));
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) | (hasMedia ? 4u : 0u) };
@@ -2249,7 +2267,8 @@ namespace DxrReflections
                             UINT(std::popcount(maps.jobs[1].faces)),maps.fallbackFaces,raster.shadows.sun.mask,{},
                             timeProbes ? (overlapped ? asyncFog->ticksPerMs : double(timestampFreq)/1000.) : 0.,
                             splitMask,raster.shadows.sun.dormant,raster.shadows.sun.changedKeys,
-                            raster.shadows.sun.rebuilt,raster.shadows.sun.deferred,measureThreads};
+                            raster.shadows.sun.rebuilt,raster.shadows.sun.deferred,
+                            raster.shadows.sun.late,raster.shadows.sun.rotated,filmSlots,measureThreads};
                         if (measureThreads)
                             for (UINT j=0;j<SplitTicks;++j) if (splitMask&(1u<<j))
                                 cmd->ResolveQueryData(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
@@ -2792,6 +2811,7 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> fogCells, oldFogCells;
         bool fogCacheFailed = false, layerHistoryFailed = false;
         ComPtr<ID3D12Resource> layerHistory;
+        UINT filmCapacity = 0;
         float lastFogSlices = 0.f;
         ComPtr<ID3D12PipelineState> psoProbes, psoFog, psoBuildGrid;
         ComPtr<ID3D12Resource> lightGrid;
@@ -3533,7 +3553,7 @@ namespace DxrReflections
             for (UINT i=0;i<3;++i) bufferView(69+i,raster.dispatchArgs[i].Get());
             bufferView(72, raster.waterJobs.Get());
             bufferView(73, raster.waterArgs.Get());
-            bufferView(74, layerHistory.Get(), 24);
+            bufferView(74, layerHistory.Get(), LayerHistoryLayout::Stride);
             bufferView(75, raster.split.hits.Get(), 48);
             bufferView(76, raster.split.solarArgs.Get());
             bufferView(65, raster.continuations.Get(), 4);

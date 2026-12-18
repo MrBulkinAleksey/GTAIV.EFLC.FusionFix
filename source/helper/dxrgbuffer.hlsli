@@ -1311,11 +1311,15 @@ float3 RainStreaks(RayDesc ray, float reach)
         float dropHash = SkyHash(float2(cid,rid+float(k)*97.0));
         if (dropHash > 0.84)
         {
-            if (TraceShadowAny(hitPos + float3(0, 0, 0.2), float3(0, 0, 1), 45.0)) continue;
             float width = smoothstep(0.42,0.08,abs(cf-0.5));
             float streak = smoothstep(0.0,0.2,rf)*smoothstep(1.0,0.45,rf);
             float fade = saturate((reach-t)*0.25)*(1.0-0.25*float(k));
-            sum += (width*streak*fade);
+            float alpha = width*streak*fade;
+            [branch] if (alpha > 0.0)
+            {
+                SamplingEvent(47u);
+                if (!TraceShadowAny(hitPos + float3(0, 0, 0.2), float3(0, 0, 1), 45.0)) sum += alpha;
+            }
         }
     }
     float3 rainTint = ambientColor*ambientScale + sunColor*sunIntensity*0.35 + float3(0.08,0.1,0.13);

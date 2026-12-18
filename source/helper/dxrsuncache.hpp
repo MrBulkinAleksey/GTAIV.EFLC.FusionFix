@@ -122,6 +122,7 @@ namespace DxrReflections
         State state[Count]{};
         Update updates[2*Count]{};
         uint32_t epoch=0, mask=0, changedKeys=0, rebuilt=0, deferred=0;
+        uint32_t late=0, rotated=0;
         // Lookups are counted before testing residency, including blend taps.
         // Dormant levels stay fully ray traced until demand returns.
         uint32_t dormant=0, demandMode=0;
@@ -163,7 +164,7 @@ namespace DxrReflections
                 std::fill_n(quiet,Count,0u);
             }
             demandMode=mode;
-            mask=changedKeys=rebuilt=deferred=0;
+            mask=changedKeys=rebuilt=deferred=late=rotated=0;
             bool rebuiltFar=false;
             for (auto& u:updates) u={};
             constexpr unsigned period[]={1,1,2,4,8},phase[]={0,0,0,1,3};
@@ -185,10 +186,15 @@ namespace DxrReflections
                 float motion=0;
                 for (unsigned k=0;k<3;++k) motion+=(p.axis[k]-sun[k])*(p.axis[k]-sun[k]);
                 if (s.valid && s.key!=keys[i]) changedKeys|=1u<<i;
+                const uint32_t age=frame-s.last;
+                if (s.valid && age>period[i]) late|=1u<<i;
+                if (s.valid && motion>angle*angle) rotated|=1u<<i;
+                // A single missed update needs a fresh moving layer, but
+                // the static projection and its caster key are still valid.
                 bool reset=cut || scene!=epoch || !s.valid || s.key!=keys[i] || motion>angle*angle ||
-                    std::abs(Dot(eye,p.axis)-p.axis[3])>256.f || frame-s.last>period[i];
+                    std::abs(Dot(eye,p.axis)-p.axis[3])>256.f || age>period[i]+1u;
                 const float x=Dot(eye,p.right)-p.right[3], y=Dot(eye,p.up)-p.up[3];
-                if (!reset && frame%period[i]!=phase[i] &&
+                if (!reset && age<=period[i] && frame%period[i]!=phase[i] &&
                     (std::max)(std::abs(x),std::abs(y))<Extent(i)*0.07f) continue;
                 // Step the window in blocks, not one texel at a time.
                 const int dx=reset?0:int(std::round(x/(step*32.f)))*32;

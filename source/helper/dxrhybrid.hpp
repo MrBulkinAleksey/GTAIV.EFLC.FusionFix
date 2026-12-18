@@ -12,6 +12,19 @@
 
 namespace DxrReflections
 {
+    // A generation occupies a power of two for masked addressing. Keep the
+    // old capacity as a fallback and bound the extra allocation to 9 MiB.
+    struct LayerHistoryLayout
+    {
+        static constexpr uint32_t Mirrors=262144u, Small=65536u, Stride=24u;
+        static constexpr uint32_t Film(uint32_t width,uint32_t height)
+        {
+            const uint64_t pixels=uint64_t(width)*height;
+            return pixels>16ull*Small ? 4u*Small : pixels>8ull*Small ? 2u*Small : Small;
+        }
+        static constexpr uint32_t Bytes(uint32_t film) { return 2u*(Mirrors+film)*Stride; }
+    };
+
     // One register before the irradiance grid. The two jobs are a static
     // cube and an optional moving overlay. Shading uses per-light bindings.
     struct HybridInfo

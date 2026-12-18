@@ -151,6 +151,31 @@ def read_registers(path):
     return result
 
 
+def cache_report(rows):
+    """Keep write contention separate from acceptance on the following frame."""
+    columns = ("mode", "width", "height", "disable", "perf", "sampling", "split_mask", "film_slots")
+    groups = defaultdict(list)
+    for row in rows:
+        if row.get("film_slots") in ("", None) or str(row.get("census", 1)) == "0":
+            continue
+        groups[tuple(row.get(k, "") for k in columns)].append(row)
+    for key, batch in groups.items():
+        result = dict(zip(columns, key))
+        result["frames"] = len(batch)
+        for metric in ("film_guides", "film_collisions", "film_reused", "rain_queries"):
+            if all(row.get(metric) not in ("", None) for row in batch):
+                result[metric] = sum(int(row[metric]) for row in batch)
+        if result.get("film_guides"):
+            for count in ("film_collisions", "film_reused"):
+                if count in result:
+                    result[count + "_pct"] = round(100 * result[count] / result["film_guides"], 2)
+        for metric in ("sun_rebuilt", "sun_changed_keys", "sun_rotated", "sun_late"):
+            if all(row.get(metric) not in ("", None) for row in batch):
+                for i in range(5):
+                    result[f"{metric}_c{i}"] = sum((int(r[metric]) >> i) & 1 for r in batch)
+        yield result
+
+
 def queue_report(rows, registers):
     groups = defaultdict(list)
     for row in rows:
@@ -203,6 +228,8 @@ def main():
                 rows = [r for r in csv.DictReader(stream) if r["stat"] == "sample"]
             if not rows:
                 parser.error(f"no samples in {path}")
+            for entry in cache_report(rows):
+                print(entry)
             for entry in queue_report(rows, registers):
                 print(entry)
             print(path, "mode", rows[0]["mode"], "mask", rows[0]["disable"])
@@ -234,6 +261,7 @@ def main():
     write(args.out / "frames.csv", rows)
     write(args.out / "lights.csv", lights)
     write(args.out / "queues.csv", list(queue_report(rows, registers)))
+    write(args.out / "caches.csv", list(cache_report(rows)))
     print("helper frames", len(rows), "matched game", sum("game_hz" in r for r in rows),
           "matched camera", sum("gpu_ms" in r for r in rows))
     for mode in sorted({r["mode"] for r in rows if "mode" in r}):

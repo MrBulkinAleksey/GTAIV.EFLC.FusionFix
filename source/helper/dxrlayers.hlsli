@@ -15,9 +15,6 @@ struct LayerRecord
     uint stamp, key, surface, normal, rg, bz;
 };
 RWStructuredBuffer<LayerRecord> layerHistory : register(u74);
-static const uint LayerSlots = 262144u;
-// Reserve a separate bank so clearcoat cannot evict glass or planar mirrors.
-static const uint FilmSlots = 65536u;
 
 uint LayerAddress(uint2 pixel, uint branchId)
 {
@@ -57,8 +54,10 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
 
     uint surface = Hash(h.historyOwner ^ Hash(h.meshKey) ^ h.diffuseSlot ^ cacheEpoch);
     uint key = LayerAddress(pixel,branchId);
-    uint slots = filmLayer ? FilmSlots : LayerSlots;
-    uint bank = filmLayer ? 2u*LayerSlots : 0u;
+    // Independent banks prevent clearcoat from evicting glass or mirrors.
+    uint slots = filmLayer ? splitOptions.z : splitOptions.y;
+    if (!slots) return radiance;
+    uint bank = filmLayer ? 2u*splitOptions.y : 0u;
     uint base = (frame&1u)*slots;
     if (filmLayer) SamplingEvent(6u);
     bool consecutive = (giMode & 64u) ? (giMode & 4u) != 0u : (flags & FlagHistoryValid) != 0u;
@@ -89,6 +88,7 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
     uint slot = bank+base+(key&(slots-1u));
     uint stamp;
     InterlockedExchange(layerHistory[slot].stamp,frame,stamp);
+    if (filmLayer && stamp == frame) SamplingEvent(46u);
     if (stamp != frame)
     {
         uint2 oct = uint2(round(saturate(PackOctNormal(virtualN)*0.5+0.5)*65535.0));

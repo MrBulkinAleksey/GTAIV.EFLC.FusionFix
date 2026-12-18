@@ -151,7 +151,7 @@ cbuffer NeeGuides : register(b1)
     float4 proposalNodes[16];
     uint4 proposalMasks[2];
     float4 sunTransforms[20];
-    uint4 splitOptions;
+    uint4 splitOptions; // dispatch mask, mirror and clearcoat slots per generation, reserved
 };
 
 cbuffer Constants : register(b0)
