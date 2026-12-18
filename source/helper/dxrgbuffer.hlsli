@@ -31,6 +31,11 @@ static const uint WaterJobCount = 34u;
 // Shared by visibility, composition and the existing asynchronous stats readback.
 static const uint CameraWaterState = 35u;
 static const uint CameraWaterLevel = 36u;
+// Draw arguments are dead after visibility. Keep these next to the water counts.
+static const uint FilmRays = 37u;
+static const uint FilmFallback = 38u;
+static const uint FilmCamera = 39u;
+static const uint FilmEnvironment = 40u;
 static const uint WaterOverhead = 1u;
 static const uint CameraSubmerged = 2u;
 static const uint PrimaryWaterJob = 1u << 30;
@@ -348,6 +353,10 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     if (parity >= 21u && p.x == 0u && p.y == 0u)
     {
         rasterCounts[WaterJobCount] = 0u;
+        rasterCounts[FilmRays] = 0u;
+        rasterCounts[FilmFallback] = 0u;
+        rasterCounts[FilmCamera] = 0u;
+        rasterCounts[FilmEnvironment] = 0u;
         float level;
         rasterCounts[CameraWaterState] = ClassifyCameraWater(EyePosition(),level);
         rasterCounts[CameraWaterLevel] = asuint(level);
@@ -1181,6 +1190,8 @@ float3 SampleCloudsHalfRes(uint2 p)
 float3 PrimarySkyRadiance(float3 dir, uint2 pixel)
 {
     if (HasCameraSky(pixel)) return clamp(sceneColor[pixel].rgb,0.0,65504.0);
+    float3 sky;
+    if ((giMode & 64u) && EnvironmentSky(dir,sky)) return sky;
     if (giMode & 2097152u)
         return SampleCloudsHalfRes(pixel);
     return EvaluateSkyAndClouds(dir, 0.5, 16u);
@@ -1851,7 +1862,24 @@ float3 FilmReflectionNormal(uint index, float3 n)
     return normalize(sum);
 }
 
-bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, inout uint seed, out float3 f0,
+// Resolve the smooth outer interface at native resolution after denoising.
+// Cross-fade to stochastic transport on rough finishes and distant surfaces.
+// Both estimators see the same packed primary hit, including dirt and decals.
+float SharpFilmShare(HitInfo h)
+{
+    if (!(giMode & 64u) || !(h.family & 2048u) || h.coatStrength <= 0.0 || h.ticker) return 0.0;
+    return (1.0-smoothstep(0.065,0.10,CoatRoughness(h))) * (1.0-smoothstep(30.0,45.0,h.t));
+}
+
+float FilteredRoughness(HitInfo h)
+{
+    // Only the base and the residual rough film enter the history.
+    return lerp(SpecularRoughness(h),h.roughness,SharpFilmShare(h));
+}
+
+static const float SharpReflectionRange = 192.0;
+
+bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, float filmShare, inout uint seed, out float3 f0,
     out float3 diffuse, out bool coated, out float film, out float specWeight, out float chance)
 {
     f0 = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
@@ -1859,7 +1887,7 @@ bool SelectRasterLobe(HitInfo h, float3 n, float3 incoming, inout uint seed, out
     diffuse = saturate(h.albedo)*(1.0-h.metallic)*(1.0-fresnel);
     coated = (h.family & 2048u) != 0u && h.coatStrength > 0.0;
     film = coated ? CoatFresnel(h,-dot(incoming,n)) : 0.0;
-    specWeight = film+(1.0-film)*RadiancePeak(fresnel);
+    specWeight = film*(1.0-filmShare)+(1.0-film)*RadiancePeak(fresnel);
     chance = clamp(specWeight/max(0.001,specWeight+RadiancePeak(diffuse)),0.12,0.9);
     if (h.roughness < 0.30)
         chance = max(chance, lerp(0.75, 0.35, saturate(h.roughness / 0.30)));
@@ -1873,18 +1901,22 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     float3 f0, diffuse;
     bool coated;
     float film, specWeight, chance;
-    glossy = SelectRasterLobe(h,n,ray.Direction,seed,f0,diffuse,coated,film,specWeight,chance);
+    float filmShare = k == 0u ? SharpFilmShare(h) : 0.0;
+    glossy = SelectRasterLobe(h,n,ray.Direction,filmShare,seed,f0,diffuse,coated,film,specWeight,chance);
     bool separate = k == 0u && (giMode & 32768u);
 #ifdef DXR_COMPACT_KIND
     if (!k) glossy = DXR_COMPACT_KIND != 0;
 #endif
     float2 xi = DiffuseSample(pixelIndex ^ (k*0x51d7348du),k);
     float3 origin = ray.Origin + ray.Direction*h.t;
+    float glossyRange = 64.0;
     if (glossy)
     {
-        float probability = coated ? clamp(film/max(1e-5,specWeight),0.05,0.95) : 0.0;
-        bool coat = coated && Random(seed) < probability;
+        float remainingFilm = film*(1.0-filmShare);
+        float probability = remainingFilm > 0.0 ? clamp(remainingFilm/max(1e-5,specWeight),0.05,0.95) : 0.0;
+        bool coat = probability > 0.0 && Random(seed) < probability;
         float roughness = coat ? CoatRoughness(h) : h.roughness;
+        if (k == 0u && roughness <= 0.10) glossyRange = SharpReflectionRange;
         // Resolve an optically smooth primary film as a mirror. The base
         // still samples its own GGX distribution, including on rough metals.
         bool mirror = k == 0u && coat && roughness <= 0.065;
@@ -1904,7 +1936,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
         float3 spec = lerp(f0,1.0,pow(1.0-vm,5.0));
         if (coated)
         {
-            if (coat) spec = CoatFresnel(h,vm)/probability;
+            if (coat) spec = CoatFresnel(h,vm)*(1.0-filmShare)/probability;
             else spec *= (1.0-film)*(1.0-CoatFresnel(h,nl))/(1.0-probability);
         }
         float coatF0 = 0.04*max(1.0,h.coatStrength);
@@ -1936,7 +1968,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, inout uint se
     float bias = OriginBias(origin,h.t);
     ray.Origin = origin+face*bias;
     ray.TMin = 0.5*bias;
-    ray.TMax = min(maxRayDistance,glossy ? 64.0 : lerp(18.0, 13.0, saturate(budgetPressure)));
+    ray.TMax = min(maxRayDistance,glossy ? glossyRange : lerp(18.0, 13.0, saturate(budgetPressure)));
     return true;
 }
 
@@ -2297,7 +2329,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
         // Mirror the moving endpoint across the receiver plane. The current
         // moment channels are scratch until AccumulateRaster replaces them.
-        if (!k && h.motion.w > 0.0 && SpecularRoughness(firstHit) < 0.35 && !firstHit.dynamic)
+        if (!k && h.motion.w > 0.0 && FilteredRoughness(firstHit) < 0.35 && !firstHit.dynamic)
         {
             float3 virtualPoint = camera.Direction*firstHit.t + reflect(ray.Direction*reach+h.paneOffset,n);
             float4 a = mul(relativeWorldToPreviousClip,float4(virtualPoint,1));
@@ -2681,6 +2713,16 @@ void StoreSpecSignal(uint2 p, float4 value)
     else rasterSpecHistoryA[p] = value;
 }
 
+float3 SecondaryWaterNormal(float3 pos, float3 incoming)
+{
+    float2 wake, ripple;
+    float side = incoming.z > 0.0 ? -1.0 : 1.0;
+    float3 normal = SurfaceWaveNormal(0.0,pos,wake,ripple)*side;
+    if (dot(normal,incoming) >= 0.0 || reflect(incoming,normal).z*side <= 0.0)
+        normal = float3(0,0,side);
+    return normal;
+}
+
 // Resolve after all continuations and before temporal accumulation. Primary
 // water already has alpha zero, excluding it from bounce classification.
 [numthreads(64,1,1)]
@@ -2710,11 +2752,7 @@ void ShadeRasterWater(uint3 tid : SV_DispatchThreadID)
         PathState state = pathStates[index];
         pos = state.origin;
         incoming = UnpackOctUint(state.direction);
-        float2 wake, ripple;
-        float side = incoming.z > 0.0 ? -1.0 : 1.0;
-        normal = SurfaceWaveNormal(0.0,pos,wake,ripple)*side;
-        if (dot(normal,incoming) >= 0.0 || reflect(incoming,normal).z*side <= 0.0)
-            normal = float3(0,0,side);
+        normal = SecondaryWaterNormal(pos,incoming);
         float4 factors = float4(UnpackHalf2(state.weightCone.x),UnpackHalf2(state.weightCone.y));
         float4 signal = specular ? CurrentSpecSignal(p) : CurrentSignal(p);
         weight = factors.xyz;
@@ -2988,7 +3026,7 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
                 float3 f0, diffuse;
                 bool coated;
                 float film, specWeight, chance;
-                glossy = SelectRasterLobe(h,h.worldNormal,ray.Direction,seed,f0,diffuse,coated,film,specWeight,chance);
+                glossy = SelectRasterLobe(h,h.worldNormal,ray.Direction,SharpFilmShare(h),seed,f0,diffuse,coated,film,specWeight,chance);
                 // Sort by the lobe axis. Only the consuming shader samples the actual direction.
                 float3 d = glossy ? reflect(ray.Direction,h.worldNormal) : h.worldNormal;
                 uint oct = (d.x >= 0.0 ? 1u : 0u) | (d.y >= 0.0 ? 2u : 0u) | (d.z >= 0.0 ? 4u : 0u);
@@ -3119,7 +3157,7 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     {
         // RELAX shares one vector. Only steer it for specular-dominated surfaces.
         float2 rm = RasterRoughMetal(s);
-        float influence = (1.0-smoothstep(0.10,0.35,SpecularRoughness(RasterMaterial(s))))*max(rm.y,
+        float influence = (1.0-smoothstep(0.10,0.35,FilteredRoughness(RasterMaterial(s))))*max(rm.y,
             smoothstep(0.5,2.0,RadiancePeak(specBounce)/max(0.01,RadiancePeak(bounce))));
         nrdInMv[p] = resolvedMotion[p]+endpointMotion*influence;
         // NRD RELAX handles its own temporal accumulation, antilag and disocclusion:
@@ -3145,6 +3183,70 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     }
     if (!(giMode & 8u) && stable)
         litComposite[p] = float4(min(litComposite[p].rgb+filtered+filteredSpec,65504.0),1.0);
+}
+
+// One deterministic ray per polished primary pixel. The rough substrate
+// has already passed through RELAX (or the built-in history filter). No
+// virtual-plane history is used for curved or moving films.
+float3 SharpFilmReflection(uint index, RayDesc camera, HitInfo h, float share)
+{
+    float3 n = FilmReflectionNormal(index,h.worldNormal);
+    float nv = saturate(-dot(camera.Direction,n));
+    float weight = share*CoatFresnel(h,nv);
+    if (nv <= 0.0 || weight <= 0.0) return 0.0;
+    float3 contact = camera.Origin+camera.Direction*h.t;
+    float3 face = RayFace(h);
+    float bias = OriginBias(contact,h.t);
+    RayDesc ray;
+    ray.Origin = contact+face*bias;
+    ray.Direction = reflect(camera.Direction,n);
+    if (dot(ray.Direction,face) <= 0.0) return 0.0;
+    ray.TMin = 0.5*bias;
+    ray.TMax = min(maxRayDistance,SharpReflectionRange);
+    RasterCount(FilmRays);
+    float waterT;
+    bool water = IntersectWater(ray,waterT);
+    if (water) ray.TMax = waterT;
+    HitInfo other;
+    bool detailed = (rasterCounts[GeometryHeader]&2u) != 0u;
+    bool found = TraceMaterial(ray,RAY_FLAG_NONE,false,other,true,detailed ? CameraMask : WorldMask);
+    float reach = found ? other.t : ray.TMax;
+    float3 radiance;
+    [branch] if (found)
+    {
+        if (rasterCounts[GeometryHeader] && WaveIsFirstLane()) ReportGeometry(other.meshKey,1u);
+        float3 at = ray.Origin+other.paneOffset+other.t*ray.Direction;
+        radiance = RebuiltLight(other,at,-ray.Direction,false,false,true);
+    }
+    else if (water)
+    {
+        // The rough path already owns this pixel's single water queue slot.
+        float3 at = ray.Origin+waterT*ray.Direction;
+        radiance = WaterInterface(at,ray.Direction,SecondaryWaterNormal(at,ray.Direction));
+    }
+    else if (ray.Direction.z > 0.0)
+    {
+        uint kind;
+        radiance = SkyRadiance(ray.Direction,kind);
+        if (kind == 1u) RasterCount(FilmCamera);
+        else if (kind == 2u) RasterCount(FilmEnvironment);
+        else RasterCount(FilmFallback);
+    }
+    else radiance = 0.0;
+
+    // A sky capture already includes the atmosphere. Only integrate the
+    // extra air to an actual reflected surface or a nearer foreground light.
+    float source;
+    uint tag;
+    uint mask = 8u | StorefrontMask;
+    float4 emission = ReflectionEmission(ray,reach,source,tag,EmitterCoverOwner(other),mask);
+    float4 air = float4(0,0,0,1);
+    if (found || water) air = ReflectedAir(ray,reach);
+    float sourceAir = air.a;
+    if (source > 0.0 && source < reach) sourceAir = ReflectedAir(ray,source,true).a;
+    emission.rgb *= sourceAir;
+    float3 reflected = CompositeThroughPanes(ray,reach,mask,radiance*air.a,emission,source,tag,0.0)+air.rgb;
+    return all(isfinite(reflected)) ? max(0.0,reflected)*weight : 0.0;
 }
 
 // Coverage already splits the camera path between pigment and background.
@@ -3254,6 +3356,10 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         if ((solid && !water) || (passOptions.w & 4u))
             optical = OpticalPrimary(p,ray.Direction,reach,mirrorLight,imageGuide);
         if (optical) colour = mirrorLight;
+        // Apply the camera's foreground glass, emission and fog to both layers.
+        float filmShare = solid && !water && !optical ? SharpFilmShare(hit) : 0.0;
+        [branch] if (filmShare > 0.0)
+            colour += SharpFilmReflection(p.y*renderSize.x+p.x,ray,hit,filmShare);
         bool mirror = optical && imageGuide.depth > 0.0;
         float4 emission = ReflectionEmission(ray,reach,t,tag,optical ? 0u : EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
@@ -3297,7 +3403,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             else
             {
                 glassRay.TMin = 0.5*paneBias;
-                glassRay.TMax = min(55.0,maxRayDistance);
+                glassRay.TMax = min(SharpReflectionRange,maxRayDistance);
                 HitInfo other;
                 bool found = TraceMaterial(glassRay,RAY_FLAG_NONE,false,other,true);
                 float glassReach = found ? other.t : glassRay.TMax;
@@ -3467,7 +3573,7 @@ void FilterRaster(uint3 tid : SV_DispatchThreadID)
     float3 centerDemod = demod ? center.rgb/baseSafe : center.rgb;
     float3 sum = centerDemod;
     float total = 1.0;
-    float specBlur = smoothstep(0.05,0.50,SpecularRoughness(RasterMaterial(s)));
+    float specBlur = smoothstep(0.05,0.50,FilteredRoughness(RasterMaterial(s)));
     float blur = splitSpec ? max(0.85, specBlur) : specBlur;
     float tolerance = max(0.035,0.006*center.w);
     float centerLuma = dot(centerDemod, float3(0.2126, 0.7152, 0.0722));
@@ -3968,7 +4074,7 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     bool demod = (giMode & 16384u) != 0u && (splitSpec || rm.x >= 0.15) && rm.y < 0.5 && RadiancePeak(base) >= 0.04;
     float3 baseSafe = max(base, 0.04);
     float3 diffRad = demod ? (diffSig.rgb / baseSafe) : diffSig.rgb;
-    float guideRoughness = SpecularRoughness(RasterMaterial(s));
+    float guideRoughness = FilteredRoughness(RasterMaterial(s));
     float3 specRad = specSig.w > 0.0 ? specSig.rgb : 0.0;
     // Fill only skipped samples. A traced black sample is valid.
     float2 lengths = CurrentMoments(p).xy;

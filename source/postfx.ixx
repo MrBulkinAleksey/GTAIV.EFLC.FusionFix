@@ -744,6 +744,7 @@ private:
         };
         DrawCapture::AddObserver(&CaptureDirectionalLight);
         RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;
+        RenderSkip::pKeepCameraEnvironment = []() -> bool { return PostFxResources.CameraEnvironment(); };
         RenderSkip::pSkipIndependentPasses = []() -> bool { return PostFxResources.SkipReflectionCaptures(); };
         {
             CIniReader hudIni("");
@@ -859,8 +860,8 @@ private:
                 out.MaterialId = reflections && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
                 const uint32_t age = FrameHistory::Frame() - R.environmentFrame;
-                if (reflections && R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= 2 &&
-                    R.RTEnvironmentTex && R.fGameReflectionScale > 0.f)
+                if (R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= 2 &&
+                    R.RTEnvironmentTex && (R.CameraEnvironment() || (reflections && R.fGameReflectionScale > 0.f)))
                 {
                     out.Environment = R.RTEnvironmentTex->mD3DTexture;
                     std::memcpy(out.EnvironmentView, R.environmentView, sizeof(out.EnvironmentView));

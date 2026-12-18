@@ -310,6 +310,11 @@ public:
     uint32_t environmentFrame = 0;
     float environmentView[8]{};
     bool bRTEnvironment = true;
+    bool CameraEnvironment() const
+    {
+        return bRTEnvironment && !bInteriorScene && RTEnvironmentTex && RTEnvironmentSurf && SSREffect &&
+            Upscaler::IndependentCameraActive && Upscaler::IndependentCameraActive();
+    }
     rage::grcRenderTargetPC* RTReflectionTex = nullptr;
     IDirect3DSurface9* RTReflectionSurf = nullptr;
     bool bRTReflectionValid = false;

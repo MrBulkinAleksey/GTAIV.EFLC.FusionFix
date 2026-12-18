@@ -2492,7 +2492,7 @@ namespace
                     ? device.Texture(T::RtDiffuse) : nullptr;
                 if (diffuse)
                     device.Transition(cmd, true, { T::RtDiffuse });
-                auto environment = !independent && shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
+                auto environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
                 if (environment) device.Transition(cmd, true, { T::RtEnvironment });
                 auto material = !independent && shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
                 if (material) device.Transition(cmd, true, { T::RtMaterial });
@@ -2519,6 +2519,11 @@ namespace
                 if (hudOverlay) device.Transition(cmd, true, { T::RtHudOverlay });
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,hudOverlay};
+                if (independent && environment)
+                {
+                    targets.environment = environment;
+                    targets.environmentView = shared.Environment;
+                }
                 if (independent && shared.CameraLayers)
                 {
                     targets.layerDepth = device.Texture(T::Depth);

@@ -2359,10 +2359,10 @@ export namespace Upscaler
         inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
         inputs[static_cast<size_t>(Protocol::Texture::Reactive)] = frame.Reactive;
         const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
+        if (rtActive && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
+            inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;
         if (rtActive && !frame.RtIndependentCamera)
         {
-            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
-                inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtMaterial)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] = frame.RtMaterial;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtWater)])

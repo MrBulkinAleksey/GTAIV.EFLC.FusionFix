@@ -30,6 +30,10 @@ namespace RenderScene::DX12
         ID3D12Resource *background{}, *layerDepth{}, *decalLayer{};
         // Optional resolved gloss (G), packed primary cutouts and UV motion.
         ID3D12Resource *decalGloss{}, *coverageLayer{}, *layerMotion{}, *effectLayer{};
+        // Optional square HDR hemisphere. Alpha -1 marks sky. The eight floats
+        // describe origin, age + 1 and the two horizontal projection axes.
+        ID3D12Resource* environment{};
+        const float* environmentView{};
     };
 
     struct Result
@@ -129,6 +133,19 @@ namespace RenderScene::DX12
                         d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize==1 && d.SampleDesc.Count==1 &&
                         !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && resource!=output && resource!=targets.hdr;
                 };
+                if (targets.environment)
+                {
+                    const auto d = targets.environment->GetDesc();
+                    if (!targets.environmentView || d.Width != d.Height || d.Width < 2 ||
+                        d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 ||
+                        d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.SampleDesc.Count != 1 ||
+                        (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+                        targets.environment == output || targets.environment == targets.hdr)
+                    {
+                        result.failed = true;
+                        return result;
+                    }
+                }
                 if ((targets.layerDepth && (!layer(targets.layerDepth,DXGI_FORMAT_R32_FLOAT) ||
                         !layer(targets.background,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
                         !layer(targets.decalLayer,DXGI_FORMAT_B8G8R8A8_UNORM) ||
@@ -158,7 +175,8 @@ namespace RenderScene::DX12
                 cameraOnly && targets.layerDepth ? targets.coverageLayer : s.normal,
                 cameraOnly && targets.layerDepth ? targets.decalGloss : s.specular,s.ssr,output,targets.glass,
                 cameraOnly && targets.layerDepth ? targets.effectLayer : s.glassColor,
-                cameraOnly && targets.layerDepth ? targets.decalLayer : s.diffuse,s.material,s.water,s.environment,s.environmentView,
+                cameraOnly && targets.layerDepth ? targets.decalLayer : s.diffuse,s.material,s.water,
+                cameraOnly ? targets.environment : s.environment,cameraOnly ? targets.environmentView : s.environmentView,
                 cameraOnly && targets.layerDepth ? targets.layerMotion : s.motion,s.reactive,
                 targets.width,targets.height,targets.hdr,result.color,log,independent);
             // Optional camera failures leave a live host's original colour intact.

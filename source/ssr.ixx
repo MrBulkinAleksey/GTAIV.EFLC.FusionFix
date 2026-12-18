@@ -57,9 +57,10 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
     auto& R = PostFxResources;
     auto* effect = R.SSREffect;
     const auto& h = R.SSREffectHandles;
-    if (!R.bRTEnvironment || !R.RTReflectionsEnabled() || R.bInteriorScene || !color ||
+    const bool cameraSky = R.CameraEnvironment();
+    if (!R.bRTEnvironment || (!cameraSky && !R.RTReflectionsEnabled()) || R.bInteriorScene || !color ||
         !R.RTEnvironmentSurf || !effect || !h.techEnvironment || !h.EnvironmentDepthTex2D || !h.EnvironmentColorTex2D) return;
-    if (R.SkipReflectionCaptures())
+    if (!cameraSky && R.SkipReflectionCaptures())
     {
         R.environmentFrame = 0;
         return;

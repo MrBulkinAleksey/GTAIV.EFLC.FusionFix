@@ -5,7 +5,7 @@ static constexpr UINT RasterCountsOffset = 64u + (RasterTicks+ComputeTicks) * si
 static constexpr UINT FeedbackOffset = 64 + 80*Protocol::MaxInstances;
 static_assert(FeedbackOffset/4==655376); // GeometryHeader in dxrreflections.hlsl
 static constexpr UINT FeedbackSize = sizeof(Protocol::Detail::Feedback);
-static constexpr UINT FeedbackReadback = RasterCountsOffset + 16u;
+static constexpr UINT FeedbackReadback = RasterCountsOffset + 32u;
 static constexpr UINT RasterReadbackStride = FeedbackReadback + FeedbackSize;
 struct RasterState
 {
@@ -60,11 +60,13 @@ struct RasterState
         bool cameraRays;
         UINT giMode;
         double computeTicksPerMs;
+        bool hemisphere;
     } samples[FrameSlots]{};
     struct SecondaryTotals
     {
         uint64_t held, traced, rays, terminals, cached, queued, worldHits, worldFrames, cloudFrames, nrdFrames, compactFrames;
         uint64_t waveFrames, second, third, directFrames, lutFrames, waterJobs, coveredFrames, submergedFrames;
+        uint64_t filmRays, filmFallback, filmCamera, filmEnvironment, hemisphereFrames;
     } secondary{};
     double elapsed[RasterTicks-1]{}, budgetSum = 0;
     std::array<double,ComputeTicks-1> computeMs{};
@@ -291,6 +293,11 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
         r.secondary.waterJobs += counts[2];
         r.secondary.coveredFrames += counts[3] == 1u;
         r.secondary.submergedFrames += counts[3] == 2u;
+        r.secondary.filmRays += counts[4];
+        r.secondary.filmFallback += counts[5];
+        r.secondary.filmCamera += counts[6];
+        r.secondary.filmEnvironment += counts[7];
+        r.secondary.hemisphereFrames += sample.hemisphere;
         if (sample.giMode & RasterWavefront)
         {
             ++r.secondary.waveFrames;
@@ -330,6 +337,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
     if (sample.cameraRays)
     {
         const auto& t = r.secondary;
+        log("DX12 film mode %u (per frame): %.0f rays, sky camera %.0f, hemisphere %.0f, fallback %.0f, hemisphere bound %u/60",
+            mode,double(t.filmRays)/r.measurements,double(t.filmCamera)/r.measurements,
+            double(t.filmEnvironment)/r.measurements,double(t.filmFallback)/r.measurements,UINT(t.hemisphereFrames));
         log("DX12 bounce mode %u disable %u (per frame): held %.0f, traced %.0f, rays %.0f, diffuse endpoints %.0f, cached %.0f (%.1f%%), queued %u/60, world hits %.0f (%u/60 enabled), clouds %u/60, NRD %u/60, compact %u/60, wavefront %u/60, second %.0f, third %.0f, DI %u/60, sky LUT %u/60",
             mode,sample.options,double(t.held)/r.measurements,double(t.traced)/r.measurements,
             double(t.rays)/r.measurements,double(t.terminals)/r.measurements,double(t.cached)/r.measurements,

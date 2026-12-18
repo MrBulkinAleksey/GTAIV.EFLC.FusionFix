@@ -117,10 +117,11 @@ export namespace RenderSkip
     void (*pBeforeWaterUnlock)(bool leftOut) = nullptr;
     void (*pBeforeEnvironmentUnlock)(IDirect3DTexture9*, const float (*)[4]) = nullptr;
     // Render thread: returns true when an independent DX12 camera owns the frame
-    // and RAGE's shadow cascades, lamp shadow maps and reflection maps are unused.
+    // and can skip the shadow and reflection passes except for an optional sky capture.
     // Armed only inside the main view's local light loop.
     thread_local bool (*pSkipLightVolume)() = nullptr;
     bool (*pSkipIndependentPasses)() = nullptr;
+    bool (*pKeepCameraEnvironment)() = nullptr;
 }
 
 namespace RenderSkip
@@ -795,7 +796,9 @@ namespace RenderSkip
                 return Drop::Everything;
             [[fallthrough]];
         case ReflectionMap:
-            if (pSkipIndependentPasses && pSkipIndependentPasses())
+            // The camera still needs the upper hemisphere outside its field of view.
+            if (pSkipIndependentPasses && pSkipIndependentPasses() &&
+                !(pKeepCameraEnvironment && pKeepCameraEnvironment()))
                 return Drop::Everything;
             return bReflectionsHalfRate && SkipThisFrame(kind) ? Drop::Everything : Drop::Nothing;
         case LampShadow:

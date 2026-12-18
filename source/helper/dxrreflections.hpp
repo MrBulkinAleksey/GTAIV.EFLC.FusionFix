@@ -715,7 +715,9 @@ namespace DxrReflections
                 cb.renderSize[0] = width;
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;
-                if (reflections && environment && material && environmentView[3] > 0.f && environmentView[3] <= 3.f)
+                const bool cameraEnvironment = cameraRays && !(scene.RasterDisabled() & Protocol::RasterExperiment::NoClouds);
+                if ((cameraEnvironment || (reflections && material)) && environment && environmentView &&
+                    environmentView[3] > 0.f && environmentView[3] <= 3.f)
                     std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 else cb.tickers.LensReplayMask = frame->Tickers.LensReplayMask;
@@ -1510,7 +1512,7 @@ namespace DxrReflections
                 else
                     previousLenses = {};
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HistoryOffset, &changes, sizeof(changes));
-                if (cb.environment[3] > 0.f)
+                if (!cameraRays && cb.environment[3] > 0.f)
                 {
                     TrafficHeights heights;
                     scene.MovingHeights(cb.eyePosition,heights);
@@ -1942,7 +1944,7 @@ namespace DxrReflections
                         rememberGrid();
                         const float pathTarget = frame->Fx.Debug == 22u ? (std::max)(requested, 16.0f) : requested;
                         raster.samples[slot] = {width,height,scene.RasterDisabled(),disabled,frame->FrameIndex,frame->SceneEpoch,pathTarget,cameraRays,cb.giMode,
-                            overlapped && measureCompute ? asyncFog->ticksPerMs : 0.0};
+                            overlapped && measureCompute ? asyncFog->ticksPerMs : 0.0,cb.environment[3] > 0.f};
                         if (queryHeap)
                             cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*RasterTicks,
                                 RasterTicks,raster.readback.Get(),RasterReadbackStride*slot+64u);
@@ -1955,7 +1957,10 @@ namespace DxrReflections
                             cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+4,raster.args.Get(),33*4,4);
                         }
                         if (cameraRays)
+                        {
                             cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+8,raster.args.Get(),34*4,8);
+                            cmd->CopyBufferRegion(raster.readback.Get(),countsOffset+16,raster.args.Get(),37*4,16);
+                        }
                         if (cameraRays && scene.DetailEnabled())
                             cmd->CopyBufferRegion(raster.readback.Get(),RasterReadbackStride*slot+FeedbackReadback,
                                 raster.args.Get(),FeedbackOffset+4,FeedbackSize);

@@ -506,8 +506,71 @@ float3 ReflectionNormal(int2 pixel, float3 centre)
     return lenSq > 1e-6 ? sum * rsqrt(lenSq) : centre;
 }
 
-float3 SkyRadiance(float3 dir)
+static const uint RasterBackground = 1u << 28;
+
+// The host hemisphere contains both depth-tested geometry and sky. Only use
+// sky here: the reflected ray has already resolved visibility at its origin.
+bool EnvironmentSky(float3 dir, out float3 sky)
 {
+    sky = 0.0;
+    if ((qualityFlags & 536870912u) || environmentOrigin.w <= 0.0 || dir.z <= 0.0) return false;
+    // Reject the whole footprint at a building edge or on an empty map.
+    uint width, height;
+    environmentMap.GetDimensions(width,height);
+    float2 uv = 0.5 + float2(dot(dir.xy,environmentBasis.xy),dot(dir.xy,environmentBasis.zw)) *
+        (0.5/(1.0+dir.z));
+    float2 p = uv * float2(width,height) - 0.5;
+    if (!all(p >= 0.0) || !all(p+1.0 < float2(width,height))) return false;
+    int2 at = int2(p);
+    float4 a = environmentMap[at], b = environmentMap[at+int2(1,0)];
+    float4 c = environmentMap[at+int2(0,1)], d = environmentMap[at+1];
+    if (any(float4(a.w,b.w,c.w,d.w) != -1.0)) return false;
+    float2 f = frac(p);
+    sky = lerp(lerp(a.rgb,b.rgb,f.x),lerp(c.rgb,d.rgb,f.x),f.y);
+    if (!all(isfinite(sky)) || RadiancePeak(sky) <= 0.0001) return false;
+    sky = max(sky,0.0);
+    return true;
+}
+
+// Reproject a direction at infinity, without the reflected ray's translation.
+// A foreground silhouette must never imprint itself onto a distant reflection.
+bool CameraSkyDirection(float3 dir, out float3 sky)
+{
+    sky = 0.0;
+    if (!(giMode & RasterBackground)) return false;
+    float4 clip = mul(worldToClip,float4(dir,0.0));
+    if (clip.w <= 0.0001) return false;
+    float2 texel = (clip.xy/clip.w*float2(0.5,-0.5)+0.5)*float2(renderSize)+jitter-0.5;
+    if (!all(texel >= 0.0) || !all(texel+1.0 < float2(renderSize))) return false;
+    uint2 at = uint2(texel);
+    uint2 dx = uint2(1,0), dy = uint2(0,1);
+    float4 z = float4(depthTex[at],depthTex[at+dx],depthTex[at+dy],depthTex[at+1u]);
+    if (!all(z >= 0.99999)) return false;
+    float2 f = frac(texel);
+    sky = lerp(lerp(sceneColor[at].rgb,sceneColor[at+dx].rgb,f.x),
+               lerp(sceneColor[at+dy].rgb,sceneColor[at+1u].rgb,f.x),f.y);
+    return all(isfinite(sky));
+}
+
+// Source 1 is the current camera, 2 the depth-tagged hemisphere, 0 a miss.
+// Probe updates can run concurrently with the procedural LUT writer.
+uint HostSky(float3 dir, out float3 sky)
+{
+    sky = 0.0;
+    if (!(giMode & 64u) || dir.z <= 0.0) return 0u;
+    if (CameraSkyDirection(dir,sky))
+    {
+        sky = clamp(sky,0.0,65504.0);
+        return 1u;
+    }
+    return EnvironmentSky(dir,sky) ? 2u : 0u;
+}
+
+float3 SkyRadiance(float3 dir, out uint sourceKind)
+{
+    float3 host;
+    sourceKind = HostSky(dir,host);
+    if (sourceKind) return host;
     if ((giMode & 2097152u) && dir.z > 0.005)
     {
         float u = atan2(dir.y, dir.x) * (1.0 / 6.28318530718) + 0.5;
@@ -527,6 +590,12 @@ float3 SkyRadiance(float3 dir)
         sky += sunColor * sunIntensity * (disc * 6.0 + halo);
     }
     return max(sky, 0.0);
+}
+
+float3 SkyRadiance(float3 dir)
+{
+    uint sourceKind;
+    return SkyRadiance(dir,sourceKind);
 }
 
 struct HitInfo
@@ -1552,7 +1621,6 @@ static const uint RasterWavefront = 1u << 24;
 static const uint RasterDirectHistory = 1u << 25;
 static const uint RasterParticleBins = 1u << 26;
 static const uint RasterResetSky = 1u << 27;
-static const uint RasterBackground = 1u << 28;
 static const uint RasterDecalLayer = 1u << 29;
 static const uint RasterCoverageLayer = 1u << 30;
 static const uint RasterLayerMotion = 1u << 11;
@@ -5366,23 +5434,9 @@ float GuideRoughness(float w)
 float3 PaneSky(float3 dir)
 {
     float3 fallback = SkyRadiance(dir);
-    if ((qualityFlags & 536870912u) || environmentOrigin.w <= 0.0 || dir.z < 0.12) return fallback;
-    // Keep sky lighting continuous through the second windscreen bounce.
-    // Reject the whole footprint at a building edge or on an empty map.
-    uint width, height;
-    environmentMap.GetDimensions(width,height);
-    float2 uv = 0.5 + float2(dot(dir.xy,environmentBasis.xy),dot(dir.xy,environmentBasis.zw)) *
-        (0.5/(1.0+dir.z));
-    float2 p = uv * float2(width,height) - 0.5;
-    int2 at = int2(floor(p));
-    if (any(at < 0) || any(at+1 >= int2(width,height))) return fallback;
-    float4 a = environmentMap[at], b = environmentMap[at+int2(1,0)];
-    float4 c = environmentMap[at+int2(0,1)], d = environmentMap[at+1];
-    if (any(float4(a.w,b.w,c.w,d.w) != -1.0)) return fallback;
-    float2 f = frac(p);
-    float3 sky = lerp(lerp(a.rgb,b.rgb,f.x),lerp(c.rgb,d.rgb,f.x),f.y);
-    if (!all(isfinite(sky)) || RadiancePeak(sky) <= 0.0001) return fallback;
-    return lerp(fallback,max(0.0,sky),smoothstep(0.12,0.28,dir.z));
+    float3 sky;
+    if (dir.z < 0.12 || !EnvironmentSky(dir,sky)) return fallback;
+    return lerp(fallback,sky,smoothstep(0.12,0.28,dir.z));
 }
 
 // One specular bounce at a nearby windscreen or side window. Stop at
@@ -7226,6 +7280,11 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             d = hit.t;
             incident = RebuiltLight(hit, origin + ray.Direction * d, -ray.Direction, false, false, false, true);
+        }
+        else
+        {
+            float3 sky;
+            if (HostSky(ray.Direction,sky)) incident = sky*saturate(ray.Direction.z);
         }
         const uint2 at = base + uint2(k + 1u, 0);
         float4 value = float4(LimitRadiance(max(incident, 0.0), 2.0), d);
