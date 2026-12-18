@@ -184,7 +184,7 @@ uint2 PackPane(float3 transmission, VehiclePane pane)
     // A translated or rotating sheet has no static virtual image. Keep the
     // mixed pane velocity until the previous plane is known.
     bool moving = pane.motion.w > 0.0 ? dot(pane.motion.xyz,pane.motion.xyz)>1e-8 :
-        instanceMeta.Load(pane.instanceId*MetaStride+160u) != 0u;
+        instanceMeta.Load(pane.instanceId*MetaStride+MetaHistoryOwner) != 0u;
     if (any(pane.diffuse > 0.0))
     {
         uint3 t = uint3(round(saturate(transmission)*63.0));
@@ -278,8 +278,8 @@ bool WaterColumnCovered(float3 origin, float depth)
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         uint id = q.CandidateInstanceID();
         uint address = id*MetaStride;
-        if (instanceMeta.Load(address+160u) || ((instanceMeta.Load(address+4u)>>24u)&12u)) continue;
-        if (instanceMeta.Load(address+92u) & (1024u | 16384u | 32768u | 65536u)) continue;
+        if (instanceMeta.Load(address+MetaHistoryOwner) || ((instanceMeta.Load(address+MetaAlbedoAndFlags)>>24u)&12u)) continue;
+        if (instanceMeta.Load(address+MetaExtraFlags) & (1024u | 16384u | 32768u | 65536u)) continue;
         if (AcceptCandidateAlpha(id,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
             ray.Direction,q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
     }
@@ -454,7 +454,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // raster primaries, including the actual surface behind a cutout.
     if (solid && (hybridInfo.x & 8u))
     {
-        uint kind=(instanceMeta.Load(resolvedId*MetaStride+4u)>>24u)&15u;
+        uint kind=(instanceMeta.Load(resolvedId*MetaStride+MetaAlbedoAndFlags)>>24u)&15u;
         uint groupId=kind ? firstbithigh(kind) : 4u;
         [unroll] for (uint g=0u;g<5u;++g)
             if (groupId==g) FrameEvent(112u+256u*8u+25u+g);

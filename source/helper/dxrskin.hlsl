@@ -1,3 +1,5 @@
+#include "dxrinstance.hlsli"
+
 // Bind buffer: indices, positions, weights and bone indices, optional oct32 normals and UVs.
 // Output: positions, face normals, optional corners, tangents, pose deltas, scratch.
 // Faces, corners, tangent pairs and vertex motion share one copy to the shading buffer.
@@ -199,9 +201,9 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint4 starts = bindMesh.Load4((poseFlags & ~31u)+(i >> 6u)*16u);
     // The metadata copy precedes this dispatch. Read the same row-major
     // transform that the hit shader sees, once for all output lists.
-    uint4 row0 = palette.Load4(i*168u+112u);
-    uint4 row1 = palette.Load4(i*168u+128u);
-    uint4 row2 = palette.Load4(i*168u+144u);
+    uint4 row0 = palette.Load4(i*MetaStride+MetaCurrent);
+    uint4 row1 = palette.Load4(i*MetaStride+MetaCurrent+16u);
+    uint4 row2 = palette.Load4(i*MetaStride+MetaCurrent+32u);
     uint4 header = bindMesh.Load4(tail);
     starts.yz += uint2(indices & 65535u, (indices & 65535u)+(indices >> 16u));
     [unroll] for (uint k=0u; k<4u; ++k)

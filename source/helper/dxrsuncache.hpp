@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include "dxrshadowlayout.hlsli"
 
 namespace DxrReflections
 {
@@ -19,22 +20,10 @@ namespace DxrReflections
 
     struct SunCache
     {
-        static constexpr unsigned Count=5, Width=4096, Height=7168;
-        struct Rect { unsigned x,y,size; };
-        static constexpr Rect Address(unsigned layer)
-        {
-            // Static 0..4, moving 5..9. Lamps occupy [0,3072) x [4096,7168).
-            constexpr Rect layout[]={
-                {0,0,2048},{2048,0,2048},{0,2048,1536},{3072,2048,1024},{0,3584,512},
-                {1536,2048,1536},{3072,3072,1024},{3072,4096,768},{3072,4864,512},{3072,5376,256}};
-            return layout[layer];
-        }
-        static constexpr float Extent(unsigned i)
-        {
-            // Leave room for filtering and blending at the 12/40/100/250/600 m boundaries.
-            constexpr float extent[]={14,44,110,275,660};
-            return extent[i];
-        }
+        static constexpr unsigned Count=ShadowLayout::SunLevels, Width=4096, Height=7168;
+        using Rect = ShadowLayout::ShadowRect;
+        static constexpr Rect Address(unsigned layer) { return ShadowLayout::SunAddress(layer); }
+        static constexpr float Extent(unsigned i) { return ShadowLayout::SunExtent(i); }
         // The depth pass consumes only positions, indices and a negative
         // depth tag for cutouts. A material or coverage upload cannot move
         // the silhouette. Match the raster packet, including detail pages.

@@ -14,7 +14,7 @@ uint MediumAddress(uint entry)
 float MediumIndex(uint entry)
 {
     if (!entry) return 1.0;
-    return float(instanceMeta.Load(MediumAddress(entry)+12u)&4095u)*0.001;
+    return float(instanceMeta.Load(MediumAddress(entry)+MetaMeshSlot)&4095u)*0.001;
 }
 
 bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out float3 throughput, out float3 reflected)
@@ -33,7 +33,7 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
         {
             if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
             uint id = q.CandidateInstanceID();
-            if (instanceMeta.Load(id*MetaStride+92u) & 8u)
+            if (instanceMeta.Load(id*MetaStride+MetaExtraFlags) & 8u)
                 q.CommitNonOpaqueTriangleHit();
             else if (AcceptCandidateAlpha(id,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
                 ray.Direction,q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
@@ -47,14 +47,14 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
         float t = q.CommittedRayT();
         if (before)
         {
-            float3 transmittance = UnpackRgba8(instanceMeta.Load(MediumAddress(before)+4u)).rgb;
+            float3 transmittance = UnpackRgba8(instanceMeta.Load(MediumAddress(before)+MetaAlbedoAndFlags)).rgb;
             throughput *= pow(max(transmittance,1e-6),t);
         }
         uint id = q.CommittedInstanceID();
         uint address = id*MetaStride;
-        if (!(instanceMeta.Load(address+92u)&8u)) break;
+        if (!(instanceMeta.Load(address+MetaExtraFlags)&8u)) break;
         if (!stepId) firstT = t;
-        uint code = instanceMeta.Load(address+12u);
+        uint code = instanceMeta.Load(address+MetaMeshSlot);
         uint entry = (((code>>16u)&255u)<<24u) | (id+1u);
         uint4 proposed = activeMedia;
         bool leaving = any(activeMedia == entry);

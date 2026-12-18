@@ -32,6 +32,7 @@
 #include "dxrbuildplan.hpp"
 #include "dxrlightbudget.hpp"
 #include "dxrsuncache.hpp"
+#include "dxrinstance.hlsli"
 #include "dxremissionhistory.hpp"
 #include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
@@ -62,8 +63,27 @@ namespace DxrScene
         float current[3][4]; // deferred hit material frame
         uint32_t historyOwner, poseDeltaOffset; // high bit tags a rigid detail page, never a pose address
     };
-    static_assert(offsetof(InstanceMeta,current) == 112);
-    static_assert(sizeof(InstanceMeta) == 168 && offsetof(InstanceMeta, historyOwner) == 160 && offsetof(InstanceMeta, surface) == 96);
+    static_assert(sizeof(InstanceMeta) == MetaStride);
+    static_assert(offsetof(InstanceMeta, triangleOffset) == MetaTriangleOffset);
+    static_assert(offsetof(InstanceMeta, albedoAndFlags) == MetaAlbedoAndFlags);
+    static_assert(offsetof(InstanceMeta, diffuseTexSlot) == MetaDiffuseTexSlot);
+    static_assert(offsetof(InstanceMeta, meshSlot) == MetaMeshSlot);
+    static_assert(offsetof(InstanceMeta, uvOffset) == MetaUvOffset);
+    static_assert(offsetof(InstanceMeta, colorOffset) == MetaColorOffset);
+    static_assert(offsetof(InstanceMeta, tangentOffset) == MetaTangentOffset);
+    static_assert(offsetof(InstanceMeta, materialSlots) == MetaMaterialSlots);
+    static_assert(offsetof(InstanceMeta, previous) == MetaPrevious);
+    static_assert(offsetof(InstanceMeta, motionFrame) == MetaMotionFrame);
+    static_assert(offsetof(InstanceMeta, motionAndNormals) == MetaMotionAndNormals);
+    static_assert(offsetof(InstanceMeta, blockerInfo) == MetaBlockerInfo);
+    static_assert(offsetof(InstanceMeta, extraFlags) == MetaExtraFlags);
+    static_assert(offsetof(InstanceMeta, surface) == MetaSurface);
+    static_assert(offsetof(InstanceMeta, layers) == MetaLayers);
+    static_assert(offsetof(InstanceMeta, tint) == MetaTint);
+    static_assert(offsetof(InstanceMeta, damage) == MetaDamage);
+    static_assert(offsetof(InstanceMeta, current) == MetaCurrent);
+    static_assert(offsetof(InstanceMeta, historyOwner) == MetaHistoryOwner);
+    static_assert(offsetof(InstanceMeta, poseDeltaOffset) == MetaPoseDeltaOffset);
 
 #if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT) && D3D12_SDK_VERSION >= 619
     inline bool SupportsOpacityMaps(ID3D12Device* device)

@@ -253,7 +253,7 @@ static const uint LightFlagAsymmetricBeam = 4096u;
 static const uint LightFlagWindow = 32u;
 static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
-static const uint MetaStride = 168u;
+#include "dxrinstance.hlsli"
 static const uint WorldMask = 0x01u;
 static const uint CameraMask = 0x20u; // DxrScene::CameraMask
 static const uint StorefrontMask = 0x02u;
@@ -872,24 +872,24 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
 {
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint diffuseSlot = meta.z;
-    uint surfaceBits = instanceMeta.Load(instanceId * MetaStride + 96u);
+    uint surfaceBits = instanceMeta.Load(instanceId * MetaStride + MetaSurface);
     if (!KeepLod(surfaceBits,direction)) return false;
     if (diffuseSlot == 0u || (surfaceBits & 2u))
         return true;
     // A solid fixture can also have an additive pass. Its glow mask must
     // not cut holes into the underlying housing for world and shadow rays.
-    if (((meta.y >> 24) & 96u) == 32u && (instanceMeta.Load(instanceId * MetaStride + 28u) & 0x8000u))
+    if (((meta.y >> 24) & 96u) == 32u && (instanceMeta.Load(instanceId * MetaStride + MetaMaterialSlots) & 0x8000u))
         return true;
-    const uint baseUV = instanceMeta.Load(instanceId * MetaStride + 16u);
+    const uint baseUV = instanceMeta.Load(instanceId * MetaStride + MetaUvOffset);
     float2 uv = SurfaceUV(baseUV,primitiveId,float3(1.0-bary.x-bary.y,bary));
     if ((meta.y >> 24) & 32u)
     {
         bool animated;
         float unused = 0.0;
         float unusedArea;
-        uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + 28u), uv, unused, animated, unusedArea);
+        uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + MetaMaterialSlots), uv, unused, animated, unusedArea);
     }
-    uint family = instanceMeta.Load(instanceId * MetaStride + 92u);
+    uint family = instanceMeta.Load(instanceId * MetaStride + MetaExtraFlags);
     // A base-level opacity cell cannot classify filtered strand coverage.
     if (!(family & 16384u) || !(giMode & 64u) || rayT <= 0.0)
     {
@@ -963,7 +963,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
     }
     distanceHit = -1.0;
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    if (staticOnly && !(instanceMeta.Load(q.CommittedInstanceID()*MetaStride + 88u) & 1u)) return false;
+    if (staticOnly && !(instanceMeta.Load(q.CommittedInstanceID()*MetaStride + MetaBlockerInfo) & 1u)) return false;
     distanceHit = q.CommittedRayT();
     return true;
 }
@@ -1067,7 +1067,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             if (t >= hits.depths[3]) continue;
         }
         const uint4 meta = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride);
-        const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 92u);
+        const uint family = instanceMeta.Load(query.CandidateInstanceID()*MetaStride + MetaExtraFlags);
         const bool controlledEmitter = (family & 8192u) != 0u;
         const uint lensRow = (family >> 24u) - 1u;
         const bool inspect = mainReflection && controlledEmitter && lensRow < 64u && debugView == 7u && (flags & FlagProfile);
@@ -1075,23 +1075,23 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         uint channelMask = 0u;
         if (inspect)
         {
-            const uint colors = instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 20u);
+            const uint colors = instanceMeta.Load(query.CandidateInstanceID() * MetaStride + MetaColorOffset);
             const uint3 channels = colors ? surfaceUvs.Load3(colors * 4u + query.CandidatePrimitiveIndex() * 12u) >> 24u : uint3(15,15,15);
             channelMask = (1u << min(channels.x,15u)) | (1u << min(channels.y,15u)) | (1u << min(channels.z,15u));
             InterlockedOr(workList[report], channelMask);
         }
-        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + 16u);
+        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + MetaUvOffset);
         const uint materialFlags = meta.y >> 24;
         const uint bandId = offsets.w & 0x1fffu;
         const bool banded = (materialFlags & 64u) && bandId && bandId <= emissionBandCount;
         const bool solidBand = banded && (offsets.w & 0x2000u);
-        if ((!solidBand && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + 96u),ray.Direction))
+        if ((!solidBand && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + MetaSurface),ray.Direction))
             continue;
         // The emitter and world structures may share a coplanar surface.
         // The sign tolerance alone would leak light through thin occluders.
         if (t > solidDistance + (controlledEmitter ? 0.001 : 0.03) &&
             (!controlledEmitter || !(materialFlags & 4u) || !coverOwner ||
-             instanceMeta.Load(query.CandidateInstanceID() * MetaStride + 108u) != coverOwner)) continue;
+             instanceMeta.Load(query.CandidateInstanceID() * MetaStride + MetaDamage) != coverOwner)) continue;
         if (inspect) InterlockedOr(workList[report + 1u], channelMask);
         float strength = asfloat(meta.w);
         const uint tri = query.CandidatePrimitiveIndex();
@@ -1634,10 +1634,10 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
     {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         uint address = q.CandidateInstanceID() * MetaStride;
-        uint slot = instanceMeta.Load(address + 8u);
+        uint slot = instanceMeta.Load(address + MetaDiffuseTexSlot);
         if (!slot) continue;
-        uint2 streams = instanceMeta.Load2(address + 16u);
-        uint2 flags = instanceMeta.Load2(address + 92u);
+        uint2 streams = instanceMeta.Load2(address + MetaUvOffset);
+        uint2 flags = instanceMeta.Load2(address + MetaExtraFlags);
         bool masked = (flags.x & 2u) != 0u;
         if ((masked && !streams.y) || !AcceptDecalDepth(masked,depth,q.CandidateTriangleRayT())) continue;
         float2 b = q.CandidateTriangleBarycentrics();
@@ -1651,7 +1651,7 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
             if (masked)
             {
                 float4 vertex = UnpackRgba8(rgba.x)*bary.x + UnpackRgba8(rgba.y)*bary.y + UnpackRgba8(rgba.z)*bary.z;
-                uint weights = instanceMeta.Load(address + 104u);
+                uint weights = instanceMeta.Load(address + MetaTint);
                 tint = float4(vertex.rgb,DecalMaskCoverage(weights,tint.r,tint.g,tint.b,vertex.a));
             }
             else
@@ -1760,9 +1760,9 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 {
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint address = instanceId * MetaStride;
-    const uint4 stamp = instanceMeta.Load4(address + 80u);
-    const uint4 surface = instanceMeta.Load4(address + 96u);
-    uint2 temporal = instanceMeta.Load2(address+160u);
+    const uint4 stamp = instanceMeta.Load4(address + MetaMotionFrame);
+    const uint4 surface = instanceMeta.Load4(address + MetaSurface);
+    uint2 temporal = instanceMeta.Load2(address+MetaHistoryOwner);
     info.detailCode = (temporal.y & 0x80000000u) ? temporal.y & 15u : 0u;
     info.historyOwner = temporal.x;
     info.dynamic = info.dynamic || temporal.x != 0u;
@@ -1783,7 +1783,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     // carry an independent normal stream alongside artist colors or UV1.
     const uint normalOffset = stamp.y >> 1u;
     uint baseNormal = normalOffset;
-    if (!baseNormal && pbrMaps) baseNormal = instanceMeta.Load(address + 20u);
+    if (!baseNormal && pbrMaps) baseNormal = instanceMeta.Load(address + MetaColorOffset);
     const uint family = stamp.w & 0x00ffffffu;
     const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !(stamp.y & 1u) &&
         !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
@@ -1812,7 +1812,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     info.coatStrength = 1.0;
     if (diffuseSlot != 0u)
     {
-        const uint4 material = instanceMeta.Load4(instanceId * MetaStride + 16u);
+        const uint4 material = instanceMeta.Load4(instanceId * MetaStride + MetaUvOffset);
         float2 uv = SurfaceUV(material.x,primitiveId,float3(1.0-bary.x-bary.y,bary));
         float footprint = 0.0;
         if (giMode & 64u)
@@ -2251,8 +2251,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         objectPosition = PreviousPose(objectPosition,temporal.y,primitiveId,bary);
         const float3 world = ray.Origin + ray.Direction * info.t;
         const float4 localPos = float4(objectPosition, 1.0);
-        const float3 previous = float3(dot(asfloat(instanceMeta.Load4(address + 32u)), localPos),
-            dot(asfloat(instanceMeta.Load4(address + 48u)), localPos), dot(asfloat(instanceMeta.Load4(address + 64u)), localPos));
+        const float3 previous = float3(dot(asfloat(instanceMeta.Load4(address + MetaPrevious)), localPos),
+            dot(asfloat(instanceMeta.Load4(address + MetaPrevious+16u)), localPos), dot(asfloat(instanceMeta.Load4(address + MetaPrevious+32u)), localPos));
         const float3 delta = previous - world;
         if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
     }
@@ -2267,9 +2267,9 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 float4 PaneOptics(uint address, bool rigid)
 {
     float reference = rigid ? 0.005 : 0.012;
-    uint code = instanceMeta.Load(address+12u);
-    if ((code>>29u) == 5u && (instanceMeta.Load(address+92u) & 131072u) &&
-        !(instanceMeta.Load(address+96u) & 16384u) && !(instanceMeta.Load(address+4u) & 0x60000000u))
+    uint code = instanceMeta.Load(address+MetaMeshSlot);
+    if ((code>>29u) == 5u && (instanceMeta.Load(address+MetaExtraFlags) & 131072u) &&
+        !(instanceMeta.Load(address+MetaSurface) & 16384u) && !(instanceMeta.Load(address+MetaAlbedoAndFlags) & 0x60000000u))
     {
         float thickness = float(code & 65535u)*1e-6;
         float ior = float((code>>16u)&4095u)*0.001;
@@ -2301,7 +2301,7 @@ struct SurfaceHit
 void PreferFacingSide(RayDesc ray, float3x4 transform, inout SurfaceHit hit)
 {
     uint address = hit.instanceId*MetaStride;
-    if (!(instanceMeta.Load(address+88u) & 1u)) return;
+    if (!(instanceMeta.Load(address+MetaBlockerInfo) & 1u)) return;
     uint tri = instanceMeta.Load(address)+hit.primitiveId;
     float3 localNormal = UnpackOctUint(surfaceNormals.Load(tri*4u));
     if (dot(TransformSurfaceNormal(transform,localNormal),ray.Direction) <= 0.0) return;
@@ -2316,7 +2316,7 @@ void PreferFacingSide(RayDesc ray, float3x4 transform, inout SurfaceHit hit)
     {
         if (pair.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         uint other = pair.CandidateInstanceID()*MetaStride;
-        if (!(instanceMeta.Load(other+88u) & 1u)) continue;
+        if (!(instanceMeta.Load(other+MetaBlockerInfo) & 1u)) continue;
         uint face = instanceMeta.Load(other)+pair.CandidatePrimitiveIndex();
         if (face == tri || dot(localNormal,UnpackOctUint(surfaceNormals.Load(face*4u))) > -0.99999) continue;
         float3x4 m = pair.CandidateObjectToWorld3x4();
@@ -2324,7 +2324,7 @@ void PreferFacingSide(RayDesc ray, float3x4 transform, inout SurfaceHit hit)
         // The same corners in reverse cyclic order must interpolate the same point.
         float2 b = pair.CandidateTriangleBarycentrics();
         if (!all(abs(b-weights.zy)<0.002) && !all(abs(b-weights.xz)<0.002) && !all(abs(b-weights.yx)<0.002)) continue;
-        if (!KeepLod(instanceMeta.Load(other+96u),ray.Direction)) continue;
+        if (!KeepLod(instanceMeta.Load(other+MetaSurface),ray.Direction)) continue;
         hit.instanceId = pair.CandidateInstanceID();
         hit.primitiveId = pair.CandidatePrimitiveIndex();
         hit.bary = b;
@@ -2360,20 +2360,20 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         const uint address = query.CandidateInstanceID()*MetaStride;
-        if (panes && (instanceMeta.Load(address + 92u) & 131072u))
+        if (panes && (instanceMeta.Load(address + MetaExtraFlags) & 131072u))
         {
             float paneT = query.CandidateTriangleRayT();
             if (paneT >= (layered ? secondPane : nearestPane)) continue;
-            bool rigid = (instanceMeta.Load(address+4u) & 0x04000000u) != 0u;
+            bool rigid = (instanceMeta.Load(address+MetaAlbedoAndFlags) & 0x04000000u) != 0u;
             float2 optics = PaneOptics(address,rigid).xy;
             // A diffuse sheet cannot bend the ray or consume a refraction slot.
             if (optics.y == 1.0) continue;
-            uint slot = instanceMeta.Load(address+8u);
+            uint slot = instanceMeta.Load(address+MetaDiffuseTexSlot);
             float coverage = 1.0;
             if (slot)
             {
                 float2 b = query.CandidateTriangleBarycentrics();
-                coverage = SampleTextureAlpha(slot, SurfaceUV(instanceMeta.Load(address+16u),query.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
+                coverage = SampleTextureAlpha(slot, SurfaceUV(instanceMeta.Load(address+MetaUvOffset),query.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
             }
             if (coverage < 0.02) continue;
             const uint tri = instanceMeta.Load(address) + query.CandidatePrimitiveIndex();
@@ -2441,7 +2441,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
 
 float3x4 InstanceTransform(uint instanceId)
 {
-    uint base = instanceId * MetaStride + 112u;
+    uint base = instanceId * MetaStride + MetaCurrent;
     return float3x4(asfloat(instanceMeta.Load4(base)),asfloat(instanceMeta.Load4(base+16u)),
         asfloat(instanceMeta.Load4(base+32u)));
 }
@@ -2484,15 +2484,15 @@ struct VehiclePane
 
 float3 PanePigment(uint address, uint primitiveId, float2 bary, float3 colour)
 {
-    uint colorBase = instanceMeta.Load(address+20u);
-    uint surfaceFlags = instanceMeta.Load(address+96u);
+    uint colorBase = instanceMeta.Load(address+MetaColorOffset);
+    uint surfaceFlags = instanceMeta.Load(address+MetaSurface);
     if (colorBase && !(surfaceFlags & (4u | 128u)))
     {
         uint3 c = surfaceUvs.Load3(colorBase*4u + primitiveId*12u);
         colour *= UnpackRgba8(c.x).rgb*(1.0-bary.x-bary.y) +
                   UnpackRgba8(c.y).rgb*bary.x + UnpackRgba8(c.z).rgb*bary.y;
     }
-    if (surfaceFlags & 64u) colour *= UnpackRgba8(instanceMeta.Load(address+104u)).rgb;
+    if (surfaceFlags & 64u) colour *= UnpackRgba8(instanceMeta.Load(address+MetaTint)).rgb;
     return saturate(colour);
 }
 
@@ -2525,11 +2525,11 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
         // still encounter a nearer reflective sheet.
         if (complete && !beforeSource && (!capture || (pane.t > 0.0 && q.CandidateTriangleRayT() >= pane.t))) continue;
         uint address = q.CandidateInstanceID() * MetaStride;
-        uint slot = instanceMeta.Load(address + 8u);
+        uint slot = instanceMeta.Load(address + MetaDiffuseTexSlot);
         float4 texel = float4(0.7,0.83,0.88,0.22);
         if (slot)
         {
-            uint uvBase = instanceMeta.Load(address + 16u);
+            uint uvBase = instanceMeta.Load(address + MetaUvOffset);
             float2 b = q.CandidateTriangleBarycentrics();
             texel = SampleTextureRGBA(slot, SurfaceUV(uvBase,q.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
         }
@@ -2539,16 +2539,16 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
         if (coverage <= 0.005) continue;
         uint tri = instanceMeta.Load(address) + q.CandidatePrimitiveIndex();
         float3 normal = TriangleNormal(tri,q.CandidateObjectToWorld3x4(),ray.Direction);
-        bool eligiblePane = captureAll || (captureVehicle && (instanceMeta.Load(address + 4u) & 0x04000000u));
+        bool eligiblePane = captureAll || (captureVehicle && (instanceMeta.Load(address + MetaAlbedoAndFlags) & 0x04000000u));
         if (eligiblePane)
         {
-            float3 smoothN = ShadingNormal(instanceMeta.Load(address+84u)>>1u,q.CandidatePrimitiveIndex(),
+            float3 smoothN = ShadingNormal(instanceMeta.Load(address+MetaMotionAndNormals)>>1u,q.CandidatePrimitiveIndex(),
                 q.CandidateTriangleBarycentrics(),q.CandidateObjectToWorld3x4(),ray.Direction,normal,0.5);
             // Keep the reflection above the actual sheet near silhouettes.
             if (dot(reflect(ray.Direction,smoothN),normal) > 0.0) normal = smoothN;
         }
         float cosine = saturate(-dot(ray.Direction,normal));
-        float4 optics = PaneOptics(address,(instanceMeta.Load(address+4u) & 0x04000000u) != 0u);
+        float4 optics = PaneOptics(address,(instanceMeta.Load(address+MetaAlbedoAndFlags) & 0x04000000u) != 0u);
         float cosInside = sqrt(max(0.01,1.0 - (1.0-cosine*cosine)/(optics.y*optics.y)));
         float r = (optics.y-1.0)/(optics.y+1.0);
         float fresnel = optics.y == 1.0 ? 0.0 : lerp(r*r,1.0,pow(1.0-cosine,5.0));
@@ -2573,15 +2573,15 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
             pane.t = q.CandidateTriangleRayT();
             pane.normal = normal;
             pane.motion = 0;
-            uint2 stamp = instanceMeta.Load2(address + 80u);
+            uint2 stamp = instanceMeta.Load2(address + MetaMotionFrame);
             if (eligiblePane && stamp.x == frame && (stamp.y & 1u))
             {
                 float3 world = ray.Origin + pane.t * ray.Direction;
                 float3 objectPoint = mul(q.CandidateWorldToObject3x4(), float4(world,1));
-                float4 local = float4(PreviousPose(objectPoint,instanceMeta.Load(address+164u),
+                float4 local = float4(PreviousPose(objectPoint,instanceMeta.Load(address+MetaPoseDeltaOffset),
                     q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics()),1);
-                float3 prev = float3(dot(asfloat(instanceMeta.Load4(address+32u)),local),
-                    dot(asfloat(instanceMeta.Load4(address+48u)),local), dot(asfloat(instanceMeta.Load4(address+64u)),local));
+                float3 prev = float3(dot(asfloat(instanceMeta.Load4(address+MetaPrevious)),local),
+                    dot(asfloat(instanceMeta.Load4(address+MetaPrevious+16u)),local), dot(asfloat(instanceMeta.Load4(address+MetaPrevious+32u)),local));
                 if (length(prev-world) < 8.0) pane.motion = float4(prev-world,1);
             }
             pane.weight = eligiblePane ? (pigmented ? lerp(sheetReflection,fresnel,coverage) : coverage*sheetReflection) : 0.0;
@@ -2695,11 +2695,11 @@ void TrackBlocker(uint id, uint primitiveId = 0u, float2 bary = float2(0,0), boo
 {
     if (!gTrackBlockers || gMovingBlocker) return;
     uint address = id*MetaStride;
-    uint2 stamp = instanceMeta.Load2(address+80u);
+    uint2 stamp = instanceMeta.Load2(address+MetaMotionFrame);
     if (stamp.x != frame || !(stamp.y & 1u)) return;
     if (queryHit)
     {
-        uint pose = instanceMeta.Load(address+164u);
+        uint pose = instanceMeta.Load(address+MetaPoseDeltaOffset);
         if (pose && !(pose & 0x80000000u))
         {
             float3 delta = PreviousPose(float3(0,0,0),pose,primitiveId,bary);
@@ -2708,8 +2708,8 @@ void TrackBlocker(uint id, uint primitiveId = 0u, float2 bary = float2(0,0), boo
     }
     [unroll] for (uint row=0u;row<3u;++row)
     {
-        float4 old = asfloat(instanceMeta.Load4(address+32u+16u*row));
-        float4 current = asfloat(instanceMeta.Load4(address+112u+16u*row));
+        float4 old = asfloat(instanceMeta.Load4(address+MetaPrevious+16u*row));
+        float4 current = asfloat(instanceMeta.Load4(address+MetaCurrent+16u*row));
         float4 delta = old-current;
         if (dot(delta,delta)>1e-8) gMovingBlocker = true;
     }
@@ -2745,7 +2745,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
 #ifdef DXR_RASTER
     if (WaveIsFirstLane() && rasterCounts[GeometryHeader]) ReportGeometry(instanceMeta.Load(instanceId*MetaStride),3u);
 #endif
-    uint info = instanceMeta.Load(instanceId * MetaStride + 88u);
+    uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);
     building = (info & 1u) != 0u;
     if (info >> 1u) key = 1u + 4u*instanceId + (masked.CommittedPrimitiveIndex() & 3u);
     return true;
@@ -3859,7 +3859,7 @@ float TraceSunOccluderDist(float3 origin, float3 dir, float maxDist, float minT)
 #ifdef DXR_RASTER
     uint id = query.CommittedInstanceID();
     TrackBlocker(id,query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics(),true);
-    if (instanceMeta.Load(id*MetaStride+88u)>>1u)
+    if (instanceMeta.Load(id*MetaStride+MetaBlockerInfo)>>1u)
         gSunBlocker = 1u+4u*id+(query.CommittedPrimitiveIndex()&3u);
 #endif
     return query.CommittedRayT();
@@ -5957,16 +5957,16 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
     if (dot(normal,direction) >= 0.0) return false;
     contact = probe.Origin + direction*q.CommittedRayT();
     uint address = q.CommittedInstanceID()*MetaStride;
-    uint2 stamp = instanceMeta.Load2(address+80u);
-    owner = instanceMeta.Load(address+160u);
+    uint2 stamp = instanceMeta.Load2(address+MetaMotionFrame);
+    owner = instanceMeta.Load(address+MetaHistoryOwner);
     tracked = stamp.x == frame && (stamp.y & 1u);
     oldCentre = contact;
     oldNormal = normal;
     if (tracked)
     {
-        float4 a = asfloat(instanceMeta.Load4(address+32u));
-        float4 b = asfloat(instanceMeta.Load4(address+48u));
-        float4 c = asfloat(instanceMeta.Load4(address+64u));
+        float4 a = asfloat(instanceMeta.Load4(address+MetaPrevious));
+        float4 b = asfloat(instanceMeta.Load4(address+MetaPrevious+16u));
+        float4 c = asfloat(instanceMeta.Load4(address+MetaPrevious+32u));
         // The optical axis can differ from the physical plane normal.
         // Reproject the same point on the moving outline in that case.
         float2 xy = mul(q.CommittedWorldToObject3x4(),float4(contact,1.0)).xy;
@@ -5984,7 +5984,7 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
     ray.Origin = contact + normal*bias;
     ray.Direction = reflect(direction,normal);
     ray.TMin = 0.5*bias;
-    uint optics = instanceMeta.Load(address+12u);
+    uint optics = instanceMeta.Load(address+MetaMeshSlot);
     if ((optics >> 24u) == 0xd1u)
     {
         // Expand the field about the inset centre without changing coverage.
@@ -6535,7 +6535,7 @@ void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint bin = 3u, rank = 0u;
     if (job.options & 32u)
     {
-        uint family = instanceMeta.Load(job.surfaceHit.instanceId*MetaStride+4u) >> 24u;
+        uint family = instanceMeta.Load(job.surfaceHit.instanceId*MetaStride+MetaAlbedoAndFlags) >> 24u;
         bin = (family & 4u) ? 1u : (family & (8u|32u)) ? 2u : 0u;
     }
     // Park the payload before the prefix sum. Only the lane index moves.
@@ -7494,14 +7494,14 @@ bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
     coversSpan = false;
     if (!key || (key-1u)/4u >= sceneInstanceCount) return false;
     uint address = ((key-1u)/4u) * MetaStride;
-    uint offset = instanceMeta.Load(address+88u) >> 1u;
+    uint offset = instanceMeta.Load(address+MetaBlockerInfo) >> 1u;
     if (!offset) return false;
     uint p = (offset + ((key-1u)&3u)*9u) * 4u;
     float3 a = asfloat(surfaceUvs.Load3(p));
     float3 b = asfloat(surfaceUvs.Load3(p+12u));
     float3 c = asfloat(surfaceUvs.Load3(p+24u));
-    float3x4 m = float3x4(asfloat(instanceMeta.Load4(address+112u)),
-        asfloat(instanceMeta.Load4(address+128u)),asfloat(instanceMeta.Load4(address+144u)));
+    float3x4 m = float3x4(asfloat(instanceMeta.Load4(address+MetaCurrent)),
+        asfloat(instanceMeta.Load4(address+MetaCurrent+16u)),asfloat(instanceMeta.Load4(address+MetaCurrent+32u)));
     float3 e1 = mul(m,float4(b-a,0)), e2 = mul(m,float4(c-a,0));
     float3 q = cross(dir,e2);
     float det = dot(e1,q);
@@ -7583,7 +7583,7 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
         if (OccludesSegment(hint, origin, dir, limit))
         {
             CountEvent(45);
-            building = (instanceMeta.Load(((hint - 1u) / 4u) * MetaStride + 88u) & 1u) != 0u;
+            building = (instanceMeta.Load(((hint - 1u) / 4u) * MetaStride + MetaBlockerInfo) & 1u) != 0u;
             return true;
         }
     }
@@ -7597,7 +7597,7 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
         if (sharedKey != hint && OccludesSegment(sharedKey,origin,dir,limit))
         {
             CountEvent(45);
-            building = (instanceMeta.Load(((sharedKey-1u)/4u)*MetaStride+88u) & 1u) != 0u;
+            building = (instanceMeta.Load(((sharedKey-1u)/4u)*MetaStride+MetaBlockerInfo) & 1u) != 0u;
             shadowBlockers[slot] = sharedKey;
             return true;
         }
@@ -7610,7 +7610,7 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
         InterlockedOr(sharedLightGrid[worldSlot], 0u, cached);
         if (cached != hint && OccludesSegment(cached, origin, dir, limit))
         {
-            building = (instanceMeta.Load(((cached-1u)/4u)*MetaStride+88u) & 1u) != 0u;
+            building = (instanceMeta.Load(((cached-1u)/4u)*MetaStride+MetaBlockerInfo) & 1u) != 0u;
             shadowBlockers[slot] = cached;
             CountEvent(45);
             CountEvent(61);

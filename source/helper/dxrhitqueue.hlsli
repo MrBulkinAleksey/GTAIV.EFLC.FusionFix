@@ -55,8 +55,8 @@ void PublishHit(uint bins, uint total, HitPacket packed)
     if (packed.flags & PacketFound)
     {
         uint address = (packed.flags&0xffffffu)*MetaStride;
-        uint family = instanceMeta.Load(address+92u);
-        bool moving = instanceMeta.Load(address+160u)!=0u;
+        uint family = instanceMeta.Load(address+MetaExtraFlags);
+        bool moving = instanceMeta.Load(address+MetaHistoryOwner)!=0u;
         kind = moving ? 3u : ((family & (1u|512u|2048u|4096u|16384u)) ? 2u : 1u);
     }
 

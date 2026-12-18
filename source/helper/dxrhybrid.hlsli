@@ -104,7 +104,7 @@ float SunLayerPair(uint level,float3 pos,float3 face,float limit,bool refine)
     float visibility = 1.0;
     [loop] for (uint layer=0u;layer<2u;++layer)
     {
-        uint3 rect = SunAddress(level+5u*layer);
+        uint3 rect = SunAddress(level+SunLevels*layer);
         float texel = 2.0*SunExtent(level)/float(rect.z);
         float4 c = SunProject(level,pos+face*texel,right,up,axis);
         visibility = min(visibility,ReadShadowTile(rect,offset,c,texel,limit,SunTangent(),0.0,true,gradient*(texel/2048.0),refine));

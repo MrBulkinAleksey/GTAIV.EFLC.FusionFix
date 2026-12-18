@@ -1,3 +1,5 @@
+#include "dxrinstance.hlsli"
+
 // Constants prefix shared with dxrreflections.hlsl.
 cbuffer Camera : register(b0)
 {
@@ -91,7 +93,7 @@ bool Hidden(float2 low, float2 high, float depth)
 
 float3x4 Transform(uint id)
 {
-    uint at = id * 168u + 112u;
+    uint at = id * MetaStride + MetaCurrent;
     return float3x4(asfloat(metadata.Load4(at)),asfloat(metadata.Load4(at+16u)),asfloat(metadata.Load4(at+32u)));
 }
 
@@ -146,7 +148,7 @@ void CullScene(uint tid : SV_DispatchThreadID)
     uint row = 0u;
     if (properties)
     {
-        uint kind = (metadata.Load(p.id*168u+4u)>>24u)&15u;
+        uint kind = (metadata.Load(p.id*MetaStride+MetaAlbedoAndFlags)>>24u)&15u;
         uint groupId = kind ? firstbithigh(kind) : 4u;
         row = properties+20u*groupId;
         if (phase != 2u) commands.InterlockedAdd(row,1u);
@@ -156,7 +158,7 @@ void CullScene(uint tid : SV_DispatchThreadID)
     {
         float3x4 transform = Transform(p.id);
         float3 boxMin = p.low, boxMax = p.high;
-        if (metadata.Load(p.id * 168u + 92u) & 65536u)
+        if (metadata.Load(p.id * MetaStride + MetaExtraFlags) & 65536u)
         {
             // RasterVS bends in world XY, even for rotated and scaled instances.
             float3 center = mul(transform,float4((p.low+p.high)*0.5,1.0));
@@ -221,7 +223,7 @@ Vertex RasterVS(uint id : SV_VertexID)
     Vertex result;
     float3 local = asfloat(vertices.Load3(indices.Load(4u*id)*12u));
     float3 world = mul(Transform(instance),float4(local,1));
-    uint extraFlags = metadata.Load(instance * 168u + 92u);
+    uint extraFlags = metadata.Load(instance * MetaStride + MetaExtraFlags);
     if (extraFlags & 65536u)
     {
         float t = float(frame) * 0.032;
@@ -311,7 +313,7 @@ float4 FarHorizonPS(FarOut i) : SV_Target
 
 float4 CasterClip(float3 world)
 {
-    if (phase>=512u) return SunProject((phase-512u)%5u,world,shadowRight,shadowUp,shadowAxis);
+    if (phase>=512u) return SunProject((phase-512u)%SunLevels,world,shadowRight,shadowUp,shadowAxis);
     return LampProject(phase,world,float4(shadowLamp,shadowInvRadius));
 }
 
@@ -323,7 +325,7 @@ void CullCasters(uint tid : SV_DispatchThreadID)
     if (tid >= instance) return;
     Packet p = packets[tid];
     bool solar = phase>=512u;
-    bool moving = solar ? phase>=517u : phase>=MovingFaceStart;
+    bool moving = solar ? phase>=512u+SunLevels : phase>=MovingFaceStart;
     if (moving != ((p.properties&2u)!=0u)) return;
     if (!(p.properties & 1u))
     {
