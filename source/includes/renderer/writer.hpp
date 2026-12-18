@@ -16,6 +16,22 @@ namespace RenderScene
         return std::as_bytes(std::span(data.data(),data.size()));
     }
 
+    inline bool InUnitUV(float u, float v)
+    {
+        return u >= 0.f && u <= 1.f && v >= 0.f && v <= 1.f;
+    }
+
+    inline uint32_t PackUnitUV(float u, float v)
+    {
+        auto channel = [](float x) { return uint32_t(std::clamp(x,0.f,1.f)*65535.f + 0.5f); };
+        return channel(u) | (channel(v)<<16);
+    }
+
+    inline float UnitUVChannel(uint32_t bits)
+    {
+        return float(bits & 65535u) * (1.f/65535.f);
+    }
+
     inline uint32_t PackOctNormal(float x, float y, float z)
     {
         const float len = std::sqrt(x * x + y * y + z * z);
@@ -56,6 +72,7 @@ namespace RenderScene
         const bool deform = (mesh.Flags & F::Deform) != 0;
         const uint64_t size = sizeof(mesh)+GeometryPayload(mesh);
         if (cursor > GeometryCapacity || size > GeometryCapacity-cursor || !mesh.Vertices ||
+            ((mesh.Flags & F::UnitUV) && (update || !(mesh.Flags & F::HasUvs))) ||
             !mesh.Indices || mesh.Indices%3 || (deform && mesh.Reserved != 8) ||
             (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (mesh.Reserved || update)) ||
             src.palette.size() != mesh.Reserved*48ull) return false;

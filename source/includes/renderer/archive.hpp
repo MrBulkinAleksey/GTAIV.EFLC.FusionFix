@@ -181,6 +181,7 @@ namespace RenderScene::Archive
             const auto payload = GeometryPayload(m);
             Require(payload <= p.GeometryBytes-offset && m.Vertices && m.Indices && m.Indices%3 == 0 &&
                 !((m.Flags & GeometryFlags::HasNormals) && (m.Flags & GeometryFlags::VertexUpdate)) &&
+                (!(m.Flags & GeometryFlags::UnitUV) || ((m.Flags & GeometryFlags::HasUvs) && !(m.Flags & GeometryFlags::VertexUpdate))) &&
                 m.Reserved <= 192,"invalid geometry record");
             if (!(m.Flags & GeometryFlags::VertexUpdate))
                 for (uint32_t j=0; j<m.Indices; ++j)
@@ -242,7 +243,7 @@ namespace RenderScene::Archive
                  (h.format == 4 && (h.protocol == 44 || h.protocol == 45)) ||
                  (h.format == 5 && h.protocol == 46) ||
                  (h.format == 6 && h.protocol == 47) ||
-                 (h.format == expected.format && (h.protocol == 48 || h.protocol == Version))) &&
+                 (h.format == expected.format && (h.protocol == 48 || h.protocol == 49 || h.protocol == Version))) &&
                 h.frameBytes == (h.format < 5 ? LegacyFrameBytes : h.format < 7 ? MaterialFrameBytes : sizeof(FrameData)) &&
                 h.instanceBytes == sizeof(Instance) &&
                 h.count && h.count <= MaxFrames,"incompatible or unfinished scene archive");

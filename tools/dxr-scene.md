@@ -1,6 +1,6 @@
 # DXR scene editing and validation
 
-Use the ASI and helper from the same package (scene protocol 49). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
+Use the ASI and helper from the same package (scene protocol 50). The editor works while the game is collecting a DXR scene. Live scene edits affect DXR. Startup PBR rules also affect supported deferred materials.
 
 See [RenderScene recording and offline replay](scene-replay.md) for recording a GTA IV sequence, opening it without the game and comparing material overrides.
 
@@ -64,6 +64,8 @@ Enable DXR reflections first. **Ctrl+Shift+Alt+F2** enters mode 21 or exits the 
 | 21 | `raster` | Hybrid lighting with one sampled diffuse or glossy continuation |
 | 22 | `path` | Experimental path tracing with up to three secondary segments, limited range and radiance clamping |
 | 23 | `raster-reduced` | Mode 21 with fewer game-side screen passes |
+
+For a narrow UV chart, compare view 18 with view 22 from the same camera. On the Habanero grille the horizontal slats should carry the same normal pattern through the centre behind the badge. In the source mesh three U coordinates near 0.535 fall in one truncated half-float interval. The adapter uses two 16-bit normalized channels for float UV0 on vehicle mesh and extended plate draws when every referenced UV lies in the unit square. Tiled UVs keep the half-float path. Check both geometry detail settings and compare the side panels as well as the centre.
 
 Changing the need for retained vertex buffers restarts scene streaming. Wait for mesh residency to settle. For raster visibility the helper culls indexed draw packets on the GPU and uses ExecuteIndirect to draw a visibility buffer. Posed meshes reuse skinning output. A compute pass resolves material textures and normals, water coverage and, in lit hybrid views, pane transmission and the nearest vehicle pane reflection. Near-field parallax uses profile contrast as a height approximation. Only stable opaque surfaces accumulate indirect light. Dynamic geometry and water may be noisy.
 

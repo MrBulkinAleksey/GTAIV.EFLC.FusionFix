@@ -27,6 +27,44 @@ namespace
     }
 }
 
+TEST(detail_preserves_narrow_uv_charts_across_levels)
+{
+    using RenderScene::PackUnitUV;
+    using RenderScene::UnitUVChannel;
+    CHECK(RenderScene::InUnitUV(0.f,1.f));
+    CHECK(!RenderScene::InUnitUV(-0.001f,0.f));
+    CHECK(!RenderScene::InUnitUV(0.f,1.001f));
+    CHECK(!RenderScene::InUnitUV(std::numeric_limits<float>::quiet_NaN(),0.f));
+
+    // The three columns of a grille all truncate to 0.53466796875 in half precision.
+    constexpr float u[]={0.534744f,0.534943f,0.535141f};
+    auto s=Corner();
+    const auto bytes=RenderScene::GeometryPayload(s.mesh);
+    s.mesh.Flags|=G::UnitUV;
+    CHECK(RenderScene::GeometryPayload(s.mesh)==bytes);
+    auto* uv=s.words.data()+3*s.mesh.Vertices+s.mesh.Indices;
+    for (unsigned i=0;i<6;++i) uv[i]=PackUnitUV(u[i%3],i%3==2 ? 0.52458f : 0.51077f);
+    CHECK(UnitUVChannel(uv[0])<UnitUVChannel(uv[1]) && UnitUVChannel(uv[1])<UnitUVChannel(uv[2]));
+    D::Topology t;
+    CHECK(t.Build(s));
+    if (t.groups.empty()) return;
+    for (unsigned level=0;level<3;++level)
+    {
+        const auto page=t.Bake(0,level,Flat);
+        CHECK(page.Valid() && (page.mesh.Flags&G::UnitUV));
+        if (!page.Valid()) return;
+        const auto* coords=page.words.data()+3*page.mesh.Vertices+page.mesh.Indices;
+        const auto* indices=page.words.data()+3*page.mesh.Vertices;
+        for (unsigned j=0;j<page.mesh.Indices;j+=3)
+        {
+            const auto a=coords[indices[j]],b=coords[indices[j+1]],c=coords[indices[j+2]];
+            const float du=UnitUVChannel(b)-UnitUVChannel(a),dv=UnitUVChannel(b>>16)-UnitUVChannel(a>>16);
+            const float eu=UnitUVChannel(c)-UnitUVChannel(a),ev=UnitUVChannel(c>>16)-UnitUVChannel(a>>16);
+            CHECK(std::abs(du*ev-dv*eu)>1.e-10f);
+        }
+    }
+}
+
 TEST(detail_welds_uv_seams_and_keeps_coplanar_preview)
 {
     D::Topology t;

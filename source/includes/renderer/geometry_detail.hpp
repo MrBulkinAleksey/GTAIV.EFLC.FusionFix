@@ -54,7 +54,7 @@ namespace RenderScene::Detail
         float deviation=0; // Peak distance from a source triangle plane, in object space.
         bool Valid() const
         {
-            constexpr auto attributes=GeometryFlags::HasNormals|GeometryFlags::HasUvs|GeometryFlags::Tangents|GeometryFlags::HasColors;
+            constexpr auto attributes=GeometryFlags::HasNormals|GeometryFlags::HasUvs|GeometryFlags::Tangents|GeometryFlags::HasColors|GeometryFlags::UnitUV;
             if (!(deviation>=0.f && deviation<1.e6f) || mesh.Reserved || (mesh.Flags&~attributes) || !(mesh.Flags&GeometryFlags::HasNormals) ||
                 !mesh.Vertices || !mesh.Indices || mesh.Indices%3 || words.size()>PageBytes/4 ||
                 GeometryPayload(mesh)!=words.size()*4ull) return false;
@@ -139,7 +139,7 @@ namespace RenderScene::Detail
         std::vector<Group> groups;
         std::vector<uint32_t> weld;
         std::vector<V> weighted;
-        bool textured=false,tangents=false,colored=false;
+        bool textured=false,tangents=false,colored=false,unitUV=false;
         float radius=0;
         Auxiliary auxiliary=Auxiliary::Color;
 
@@ -153,12 +153,14 @@ namespace RenderScene::Detail
             const auto& g=src.mesh;
             if (!g.Vertices || g.Vertices>65536 || !g.Indices || g.Indices%3 ||
                 g.Indices>3*MaxPages*FacesPerPage || g.Reserved ||
-                (g.Flags&~(GeometryFlags::HasUvs|GeometryFlags::HasNormals|GeometryFlags::Tangents|GeometryFlags::HasColors)) ||
+                (g.Flags&~(GeometryFlags::HasUvs|GeometryFlags::HasNormals|GeometryFlags::Tangents|GeometryFlags::HasColors|GeometryFlags::UnitUV)) ||
                 src.words.size()*4ull!=GeometryPayload(g)) return false;
             const auto* pos=src.words.data();
             const auto* idx=pos+g.Vertices*3;
             const auto* uv=idx+g.Indices;
             textured=(g.Flags&GeometryFlags::HasUvs)!=0;
+            unitUV=(g.Flags&GeometryFlags::UnitUV)!=0;
+            if (unitUV && !textured) return false;
             tangents=textured && (g.Flags&GeometryFlags::Tangents);
             colored=(g.Flags&GeometryFlags::HasColors)!=0;
             const auto* colors=uv+(textured?g.Vertices:0);
@@ -176,7 +178,8 @@ namespace RenderScene::Detail
                 v.p={std::bit_cast<float>(pos[3*i]),std::bit_cast<float>(pos[3*i+1]),std::bit_cast<float>(pos[3*i+2])};
                 if (!(Dot(v.p,v.p)<1.e11f)) return false;
                 weld[i]=unique.try_emplace({v.p.x,v.p.y,v.p.z},i).first->second;
-                if (textured)
+                if (unitUV) v.uv={UnitUVChannel(uv[i]),UnitUVChannel(uv[i]>>16),0};
+                else if (textured)
                 {
                     if ((uv[i]&0x7c00u)==0x7c00u || (uv[i]&0x7c000000u)==0x7c000000u) return false;
                     v.uv={Half(uv[i]),Half(uv[i]>>16),0};
@@ -451,13 +454,14 @@ namespace RenderScene::Detail
             Page out;
             out.deviation=peak;
             out.mesh={0,uint32_t(points.size()),uint32_t(indices.size()),GeometryFlags::HasNormals |
-                (colored?GeometryFlags::HasColors:0u) | (textured?GeometryFlags::HasUvs:0u) | (tangents?GeometryFlags::Tangents:0u),0};
+                (unitUV?GeometryFlags::UnitUV:0u) | (colored?GeometryFlags::HasColors:0u) | (textured?GeometryFlags::HasUvs:0u) | (tangents?GeometryFlags::Tangents:0u),0};
             auto& dst=out.words;
             dst.reserve(size_t(GeometryPayload(out.mesh)/4));
             for (auto v:points)
                 for (float x:{v.p.x,v.p.y,v.p.z}) dst.push_back(std::bit_cast<uint32_t>(x));
             dst.insert(dst.end(),indices.begin(),indices.end());
-            if (textured) for (auto v:points) dst.push_back(PackHalf(v.uv.x)|(PackHalf(v.uv.y)<<16));
+            if (unitUV) for (auto v:points) dst.push_back(PackUnitUV(v.uv.x,v.uv.y));
+            else if (textured) for (auto v:points) dst.push_back(PackHalf(v.uv.x)|(PackHalf(v.uv.y)<<16));
             if (colored) for (auto v:points) dst.push_back(v.color);
             for (auto v:points) dst.push_back(PackOctNormal(v.n.x,v.n.y,v.n.z));
             return out.Valid()?std::move(out):Page{};

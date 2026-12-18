@@ -673,6 +673,21 @@ float2 UnpackHalf2(uint packed)
     return float2(f16tof32(packed & 0xffffu), f16tof32(packed >> 16));
 }
 
+// Bit 31 of the UV0 word offset selects UNORM16x2. All remaining
+// streams, including auxiliary UVs, keep their own encodings.
+uint UVWords(uint base)
+{
+    return base & 0x7fffffffu;
+}
+
+float2 SurfaceUV(uint base, uint tri, float3 weights)
+{
+    uint3 uv = surfaceUvs.Load3(UVWords(base)*4u + tri*12u);
+    if (base & 0x80000000u)
+        return float2(dot(float3(uv & 65535u),weights),dot(float3(uv >> 16u),weights))*(1.0/65535.0);
+    return UnpackHalf2(uv.x)*weights.x + UnpackHalf2(uv.y)*weights.y + UnpackHalf2(uv.z)*weights.z;
+}
+
 float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
 {
     const uint4 info = texturePool.Load4((slot - 1u) * 16u);
@@ -826,9 +841,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     if (((meta.y >> 24) & 96u) == 32u && (instanceMeta.Load(instanceId * MetaStride + 28u) & 0x8000u))
         return true;
     const uint baseUV = instanceMeta.Load(instanceId * MetaStride + 16u);
-    const uint3 packedUv = surfaceUvs.Load3(baseUV * 4u + primitiveId * 12u);
-    float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
-        UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
+    float2 uv = SurfaceUV(baseUV,primitiveId,float3(1.0-bary.x-bary.y,bary));
     if ((meta.y >> 24) & 32u)
     {
         bool animated;
@@ -857,7 +870,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         float lod = 0.0;
         if ((giMode & 64u) && rayT > 0.0)
         {
-            float density = asfloat(surfaceUvs.Load((baseUV-1u-primitiveId)*4u));
+            float density = asfloat(surfaceUvs.Load((UVWords(baseUV)-1u-primitiveId)*4u));
             lod = MaterialLod(diffuseSlot,rayT*PixelCone()*density);
         }
         float coverage = SampleTextureRGBALod(diffuseSlot,uv,lod).a;
@@ -1075,8 +1088,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             if (additive && !any(vertex.rgb > 0.0)) continue;
             if (inspect) InterlockedOr(workList[report + 2u], channelMask);
         }
-        const uint3 uv = surfaceUvs.Load3(offsets.x * 4u + tri * 12u);
-        float2 coord = UnpackHalf2(uv.x) * weights.x + UnpackHalf2(uv.y) * weights.y + UnpackHalf2(uv.z) * weights.z;
+        float2 coord = SurfaceUV(offsets.x,tri,weights);
         float uvArea = 1.0;
         if (!controlledEmitter && !solidBand)
         {
@@ -1094,7 +1106,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         if (banded)
         {
             EmissionBand band = emissionBands[bandId-1u];
-            float2 centre = (UnpackHalf2(uv.x)+UnpackHalf2(uv.y)+UnpackHalf2(uv.z))/3.0;
+            float2 centre = SurfaceUV(offsets.x,tri,float3(1,1,1)/3.0);
             float at = dot(centre,band.axis);
             bool enabled = at >= band.lower && at < band.upper;
             uint tag = FirstBandTag + (bandId-1u)*32u + (band.revision & 15u)*2u + uint(enabled);
@@ -1111,7 +1123,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         {
             float lod = 0.0;
             if (!controlledEmitter && !banded)
-                lod = EmissionLod(meta.z,meta.x,offsets.x,tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
+                lod = EmissionLod(meta.z,meta.x,UVWords(offsets.x),tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
             texel = SampleTextureRGBALod(meta.z,coord,lod);
         }
         // Controlled emitters use texture coverage exclusively.
@@ -1583,9 +1595,8 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
         uint slot = instanceMeta.Load(address + 8u);
         if (!slot) continue;
         uint offset = instanceMeta.Load(address + 16u);
-        uint3 uv = surfaceUvs.Load3(offset*4u + q.CandidatePrimitiveIndex()*12u);
         float2 b = q.CandidateTriangleBarycentrics();
-        float4 tint = SampleTextureRGBA(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+        float4 tint = SampleTextureRGBA(slot, SurfaceUV(offset,q.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
         if (instanceMeta.Load(address + 96u) & 2u) tint.a = 1.0;
         uint colors = instanceMeta.Load(address + 20u);
         if (colors)
@@ -1750,13 +1761,11 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     if (diffuseSlot != 0u)
     {
         const uint4 material = instanceMeta.Load4(instanceId * MetaStride + 16u);
-        const uint3 packedUv = surfaceUvs.Load3(material.x * 4u + primitiveId * 12u);
-        float2 uv = UnpackHalf2(packedUv.x) * (1.0 - bary.x - bary.y) +
-            UnpackHalf2(packedUv.y) * bary.x + UnpackHalf2(packedUv.z) * bary.y;
+        float2 uv = SurfaceUV(material.x,primitiveId,float3(1.0-bary.x-bary.y,bary));
         float footprint = 0.0;
         if (giMode & 64u)
         {
-            float density = asfloat(surfaceUvs.Load((material.x-1u-primitiveId)*4u));
+            float density = asfloat(surfaceUvs.Load((UVWords(material.x)-1u-primitiveId)*4u));
             // Area stretch for mirrored and non-uniform transforms.
             float3x3 linearPart = (float3x3)objectToWorld;
             float areaScale = abs(determinant(linearPart))/max(1e-6,length(mul(geometricNormal,linearPart)));
@@ -2311,9 +2320,8 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
             float coverage = 1.0;
             if (slot)
             {
-                uint3 uv = surfaceUvs.Load3(instanceMeta.Load(address+16u)*4u + query.CandidatePrimitiveIndex()*12u);
                 float2 b = query.CandidateTriangleBarycentrics();
-                coverage = SampleTextureAlpha(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+                coverage = SampleTextureAlpha(slot, SurfaceUV(instanceMeta.Load(address+16u),query.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
             }
             if (coverage < 0.02) continue;
             const uint tri = instanceMeta.Load(address) + query.CandidatePrimitiveIndex();
@@ -2470,9 +2478,8 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
         if (slot)
         {
             uint uvBase = instanceMeta.Load(address + 16u);
-            uint3 uv = surfaceUvs.Load3(uvBase*4u + q.CandidatePrimitiveIndex()*12u);
             float2 b = q.CandidateTriangleBarycentrics();
-            texel = SampleTextureRGBA(slot, UnpackHalf2(uv.x)*(1.0-b.x-b.y) + UnpackHalf2(uv.y)*b.x + UnpackHalf2(uv.z)*b.y);
+            texel = SampleTextureRGBA(slot, SurfaceUV(uvBase,q.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
         }
         // Each candidate is a thin sheet. Incidence increases both the
         // optical thickness of the tint and reflection at the interface.

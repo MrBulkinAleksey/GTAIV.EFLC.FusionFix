@@ -107,7 +107,8 @@ namespace
         uint64_t id = 0;
         std::vector<std::array<float, 3>> positions;
         std::vector<uint32_t> indices;
-        std::vector<uint32_t> uvs; // packed half2 per vertex (empty if none)
+        std::vector<uint32_t> uvs; // half2 or UNORM16x2 per vertex
+        bool unitUV = false;
         std::vector<uint32_t> normals; // object-space oct32, independent of UV1 and RGBA
         uint8_t normalType = D3DDECLTYPE_UNUSED;
         std::vector<uint32_t> colors; // RGBA8, or secondary half2 for vehicle overlays
@@ -2456,6 +2457,11 @@ namespace
         };
         static MeshWorkerPool meshPool;
 
+        // Some trim charts span less than one half-float step across a
+        // whole panel. Choose the encoding before deriving tangent frames.
+        std::vector<std::array<float,2>> trimUV;
+        if (texturedTrim && source.uvType == 1) trimUV.resize(source.vertexCount);
+
         std::atomic<bool> vertexFailed{ false };
         std::atomic<bool> normalsFailed{ false };
         const bool hasNormals = !mesh->normals.empty();
@@ -2532,7 +2538,10 @@ namespace
                 {
                     float uv[2]{};
                     if (Copy(uv, vAddr + source.uvOffset, sizeof(uv)))
-                        mesh->uvs[i] = PackHalf2(uv[0], uv[1]);
+                    {
+                        if (!trimUV.empty()) trimUV[i] = {uv[0],uv[1]};
+                        else mesh->uvs[i] = PackHalf2(uv[0], uv[1]);
+                    }
                 }
                 else if (source.uvType == 2)
                 {
@@ -2570,6 +2579,19 @@ namespace
             processVertexRange(0, mesh->positions.size());
         if (vertexFailed.load(std::memory_order_relaxed))
             return {};
+        if (!trimUV.empty())
+        {
+            // Tiled charts need their original range. Ignore unused vertices
+            // in a shared buffer when deciding for this draw.
+            mesh->unitUV = std::ranges::all_of(indices,[&](uint16_t i) {
+                return RenderScene::InUnitUV(trimUV[i][0],trimUV[i][1]);
+            });
+            for (auto i : indices)
+            {
+                const auto [u,v] = trimUV[i];
+                mesh->uvs[i] = mesh->unitUV ? RenderScene::PackUnitUV(u,v) : PackHalf2(u,v);
+            }
+        }
         // Shared vertex buffers include vertices outside this draw. Validate
         // only referenced lanes, without mixing bind and posed coordinates.
         if (source.hasSkinning)
@@ -8211,6 +8233,7 @@ namespace
                     const bool tangents = hasUvs && allowNormals && !mesh.storefront && !mesh.emissive &&
                         (mesh.normalTexture || atlasDetail || (mesh.surface & Protocol::SurfaceFlags::FlakeFinish));
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
+                        (hasUvs && mesh.unitUV ? Protocol::GeometryFlags::UnitUV : 0u) |
                         (hasColors ? Protocol::GeometryFlags::HasColors : 0u) |
                         (hasNormals ? Protocol::GeometryFlags::HasNormals : 0u) |
                         (tangents ? Protocol::GeometryFlags::Tangents : 0u) |

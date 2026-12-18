@@ -7,7 +7,7 @@
 namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
-    constexpr uint32_t Version = 49;
+    constexpr uint32_t Version = 50;
     constexpr uint32_t SceneView = 8; // full-frame primary rays
     constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
     constexpr uint32_t ReducedRasterView = 23;
@@ -91,6 +91,7 @@ namespace RenderScene
     namespace GeometryFlags
     {
         constexpr uint32_t HasUvs = 1u << 0; // followed by Vertices * uint32_t packed half2 UVs after Indices
+        constexpr uint32_t UnitUV = 1u << 10; // HasUvs stores UNORM16x2 instead of half2
         constexpr uint32_t Cutout = 1u << 1; // alpha-tested foliage/fence (non-opaque BLAS geometry)
         constexpr uint32_t Dynamic = 1u << 2; // BLAS built with ALLOW_UPDATE and persistent VB/IB
         constexpr uint32_t Deform = 1u << 8; // eight matrices for bounds and a 3x3x3 displacement field
@@ -104,9 +105,9 @@ namespace RenderScene
 
     static_assert(!(GeometryFlags::Deform & (GeometryFlags::HasUvs | GeometryFlags::Cutout |
         GeometryFlags::Dynamic | GeometryFlags::VertexUpdate | GeometryFlags::Storefront |
-        GeometryFlags::HasColors | GeometryFlags::HasNormals | GeometryFlags::Tangents | GeometryFlags::Emissive)));
+        GeometryFlags::HasColors | GeometryFlags::HasNormals | GeometryFlags::UnitUV | GeometryFlags::Tangents | GeometryFlags::Emissive)));
 
-    // Model-space float3 positions, uint32 indices, optional half2 UVs,
+    // Model-space float3 positions, uint32 indices, optional packed UVs,
     // auxiliary colors and oct32 normals. Each attribute stream is per vertex.
     struct Geometry
     {

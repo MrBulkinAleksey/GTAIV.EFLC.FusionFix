@@ -572,7 +572,7 @@ namespace DxrScene
             bool colors = false, tangents = false;
             uint32_t smoothOffset = 0;
             // dxrskin.hlsl writes faces, optional corners and tangent pairs contiguously.
-            static constexpr uint32_t Corners = 1u, TangentPairs = 2u, PoseDelta = 4u, Refit = 8u;
+            static constexpr uint32_t Corners = 1u, TangentPairs = 2u, PoseDelta = 4u, Refit = 8u, UnitUV = 16u;
             uint32_t refitFrame = 0, poseIndices = 0;
             uint32_t poseFlags = 0;
             static uint32_t PoseWords(uint32_t flags, uint32_t count, uint32_t vertexCount)
@@ -2007,6 +2007,7 @@ namespace DxrScene
         {
             const auto* indices=reinterpret_cast<const uint32_t*>(data+mesh.Vertices*12);
             const auto* uv=indices+mesh.Indices;
+            const bool unitUV=(mesh.Flags & Protocol::GeometryFlags::UnitUV)!=0;
             const auto& map=coverage[slot-1];
             const unsigned count=mesh.Indices/3;
             std::vector<uint32_t> values(count,uint32_t(D3D12_RAYTRACING_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE));
@@ -2022,8 +2023,8 @@ namespace DxrScene
                     for (int axis=0;axis<2;++axis)
                     {
                         const auto bits=uv[ix]>>(axis*16);
-                        if ((bits&0x7c00)==0x7c00) valid=false;
-                        int v=int(std::floor(halfValue(bits)*8.f));
+                        if (!unitUV && (bits&0x7c00)==0x7c00) valid=false;
+                        int v=int(std::floor((unitUV ? Protocol::UnitUVChannel(bits) : halfValue(bits))*8.f));
                         lo[axis]=(std::min)(lo[axis],v);
                         hi[axis]=(std::max)(hi[axis],v);
                     }
@@ -2057,6 +2058,10 @@ namespace DxrScene
             const auto vertexBytes = uint64_t(mesh.Vertices) * PositionSize;
             const auto indexBytes = uint64_t(mesh.Indices) * sizeof(uint32_t);
             const bool hasUvs = (mesh.Flags & Protocol::GeometryFlags::HasUvs) != 0;
+            const bool unitUV = (mesh.Flags & Protocol::GeometryFlags::UnitUV) != 0;
+            const auto uvChannel = [unitUV](uint32_t bits) {
+                return unitUV ? Protocol::UnitUVChannel(bits) : halfValue(bits);
+            };
             const bool hasColors = (mesh.Flags & Protocol::GeometryFlags::HasColors) != 0;
             const bool cutout = (mesh.Flags & Protocol::GeometryFlags::Cutout) != 0;
             const bool emissive = (mesh.Flags & Protocol::GeometryFlags::Emissive) != 0;
@@ -2113,7 +2118,7 @@ namespace DxrScene
             const uint64_t vertexNormalBytes = posedNormals ? uint64_t(mesh.Vertices)*4 : 0;
             const bool posedTangents = dynamic && hasUvs && (mesh.Flags & Protocol::GeometryFlags::Tangents);
             const uint32_t poseFlags = (posedNormals ? Bottom::Corners : 0u) | (posedTangents ? Bottom::TangentPairs : 0u) |
-                (dynamic ? Bottom::PoseDelta : 0u);
+                (dynamic ? Bottom::PoseDelta : 0u) | (posedTangents && unitUV ? Bottom::UnitUV : 0u);
             const uint64_t bindAttributes = indexBytes + uint64_t(mesh.Vertices)*20;
             const auto bindBytes = bindAttributes + vertexNormalBytes + (posedTangents ? uint64_t(mesh.Vertices)*4 : 0);
             const auto posedBytes = vertexBytes + Bottom::PoseWords(poseFlags,mesh.Indices,mesh.Vertices)*4ull + vertexNormalBytes;
@@ -2219,10 +2224,10 @@ namespace DxrScene
                     }
                     if (vertUvs)
                     {
-                        const float du = halfValue(vertUvs[i1]) - halfValue(vertUvs[i0]);
-                        const float dv = halfValue(vertUvs[i1] >> 16) - halfValue(vertUvs[i0] >> 16);
-                        const float eu = halfValue(vertUvs[i2]) - halfValue(vertUvs[i0]);
-                        const float ev = halfValue(vertUvs[i2] >> 16) - halfValue(vertUvs[i0] >> 16);
+                        const float du = uvChannel(vertUvs[i1]) - uvChannel(vertUvs[i0]);
+                        const float dv = uvChannel(vertUvs[i1] >> 16) - uvChannel(vertUvs[i0] >> 16);
+                        const float eu = uvChannel(vertUvs[i2]) - uvChannel(vertUvs[i0]);
+                        const float ev = uvChannel(vertUvs[i2] >> 16) - uvChannel(vertUvs[i0] >> 16);
                         const float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
                         const float area = std::sqrt(nx*nx + ny*ny + nz*nz);
                         if (area > 1e-10f)
@@ -3473,6 +3478,9 @@ namespace DxrScene
                 if (bottom.blockerOffset && (desc.InstanceMask & 1u) &&
                     !(instance.Surface & Protocol::SurfaceFlags::LodTransition))
                     meta.blockerInfo |= (meta.uvOffset + bottom.blockerOffset) << 1;
+                // UV offsets are DWORD indices into a byte-address buffer.
+                // Tag the format after deriving the untagged stream offsets.
+                if (bottom.sourceFlags & Protocol::GeometryFlags::UnitUV) meta.uvOffset |= 0x80000000u;
                 meta.albedoAndFlags = (instance.AlbedoRgb8 & 0x00ffffffu) | ((instance.Flags & 0xffu) << 24);
                 meta.diffuseTexSlot = texSlot;
                 // Tag packed finishes explicitly so a legacy mesh hash

@@ -41,7 +41,8 @@ float2 BindUV(uint i)
 {
     uint base = indices*4u + vertices*((poseFlags & 1u) ? 24u : 20u);
     uint uv = bindMesh.Load(base+i*4u);
-    return f16tof32(uint2(uv & 65535u,uv >> 16u));
+    uint2 channels = uint2(uv & 65535u,uv >> 16u);
+    return (poseFlags & 16u) ? float2(channels)*(1.0/65535.0) : f16tof32(channels);
 }
 
 void PoseNormal(uint i, float3 x, float3 y, float3 z)
