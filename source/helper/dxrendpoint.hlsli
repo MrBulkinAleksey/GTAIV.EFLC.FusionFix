@@ -19,21 +19,45 @@ uint CellTag(int3 cell, uint normalTag)
         (uint(cell.z & 127) << 23u) | 0x80000000u;
 }
 
-bool ReadIrradiance(uint key, uint tag, out float3 value, out uint age, out uint score)
+bool ReadIrradiance(uint key, uint tag, out float3 value, out uint age, out uint score, out uint slot)
 {
-    uint4 old = worldBounce[((frame^1u)&1u)*WorldSlots + (key & (WorldSlots-1u))];
+    // All placement decisions read the completed bank. Never inspect a
+    // concurrent writer's payload after claiming a slot in the other bank.
+    uint bank = ((frame^1u)&1u)*WorldSlots;
+    slot = key & (WorldSlots-1u);
+    uint4 old = worldBounce[bank+slot];
+    uint check = Hash(tag)&0x1fff0000u;
+    bool matchTag = (old.z&0x1fff0000u)==check;
+    age = IrradianceAge(frame-old.w,old.z>>29u);
+    bool match = old.x==key && matchTag;
+    [branch] if (CameraExperiment(PairedIrradiance) && (!match || age>1u))
+    {
+        SamplingEvent(WorldSecondProbe);
+        uint other = AlternateSlot(key,WorldSlots-1u);
+        uint4 alt = worldBounce[bank+other];
+        uint altAge = IrradianceAge(frame-alt.w,alt.z>>29u);
+        bool altTag = (alt.z&0x1fff0000u)==check;
+        bool altMatch = alt.x==key && altTag;
+        if (ChooseAlternate(match,age,altMatch,altAge))
+        {
+            slot = other;
+            if (altMatch && altAge<8u)
+            {
+                old = alt;
+                age = altAge;
+                matchTag = true;
+                SamplingEvent(WorldSecondHit);
+            }
+        }
+    }
     score = IrradianceScore(old.y,old.z);
     value = float3(UnpackHalf2(old.y & 0x7fff7fffu),f16tof32(old.z & 0x7fffu));
-    // The write stamp arbitrates concurrent writers. Keep the actual age
-    // of the lighting sample separately across buffer promotions.
-    uint elapsed = frame-old.w;
-    age = elapsed + (old.z>>29u);
-    bool matchTag = ((old.z ^ Hash(tag)) & 0x1fff0000u) == 0u;
-    bool recent = elapsed > 0u && elapsed <= 7u && age <= 7u;
+    bool recent = age<8u;
     bool finiteValue = all(isfinite(value));
     if (hybridInfo.x & HybridCensus)
     {
         FrameEvent(80u);
+        if (recent && old.x==key && matchTag && finiteValue && frame-old.w>1u) SamplingEvent(WorldSparseHit);
         if (old.x != key)
         {
             FrameEvent(81u);
@@ -52,8 +76,8 @@ bool ReadIrradiance(uint key, uint tag, out float3 value, out uint age, out uint
 // neighbouring taps and PT termination on at least two observations.
 bool LoadIrradiance(uint key, uint tag, out float3 value, out uint age)
 {
-    uint score;
-    if (!ReadIrradiance(key,tag,value,age,score)) return false;
+    uint score, unusedSlot;
+    if (!ReadIrradiance(key,tag,value,age,score,unusedSlot)) return false;
     if (CameraExperiment(ConfidenceCache) && score < 2u)
     {
         SamplingEvent(WorldUncertain);
@@ -303,7 +327,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Cache misses and uncached hits share one copy of both lighting paths.
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
-    uint age = 0u, score = 0u;
+    uint age = 0u, score = 0u, writeSlot = 0u;
     bool useAgreement = CameraExperiment(ConfidenceCache);
     uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
     float3 sky = 0.0, irr = 0.0;
@@ -355,8 +379,12 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     {
         if (more) lightingKey ^= 0x9e3779b9u;
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
-        if (giMode & RasterHistoryValid) valid = ReadIrradiance(key,tag,irr,age,score);
-        else ProfileEvent(24u);
+        if (giMode & RasterHistoryValid) valid = ReadIrradiance(key,tag,irr,age,score,writeSlot);
+        else
+        {
+            writeSlot = key & (WorldSlots-1u);
+            ProfileEvent(24u);
+        }
         [branch] if (!valid && !(hybridInfo.y & SkipWorldInterpolation) && (giMode & RasterHistoryValid) && ((key+frame)&3u) != 0u && coneWidth >= size)
         {
             float3 interpolated;
@@ -455,13 +483,14 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
             irr = acc/total;
         }
     }
-    uint current = (frame&1u)*WorldSlots + (key & (WorldSlots-1u));
+    uint current = (frame&1u)*WorldSlots + writeSlot;
     uint prior;
     InterlockedExchange(worldBounce[current].w,frame,prior);
     if (prior == frame) ProfileEvent(57u);
     else ProfileEvent(87u);
     if (prior != frame)
     {
+        if (writeSlot != (key & (WorldSlots-1u))) SamplingEvent(WorldSecondWrite);
         // Keep spatial filtering out of the next agreement measurement.
         float3 saved = useAgreement ? measured : irr;
         worldBounce[current].xyz = uint3(key,IrradianceRG(RasterHalf(saved.rg),score),

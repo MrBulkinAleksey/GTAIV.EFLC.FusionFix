@@ -68,6 +68,32 @@ DXR_SHARED DXR_UINT GiSearchCount(DXR_UINT packed, DXR_UINT loadLevel, DXR_UINT 
     return loadLevel>=4u && !variation ? 1u : 2u;
 }
 
+// A second independent address in the same power-of-two bank. The
+// nonzero low bit prevents aliasing with this key's primary address.
+DXR_SHARED DXR_UINT AlternateSlot(DXR_UINT key, DXR_UINT mask)
+{
+    DXR_UINT mixed = (key^(key>>16u))*0x9e3779b9u;
+    return (key^((mixed>>8u)|1u))&mask;
+}
+
+// Age includes promotions. Eight is the invalid sentinel, also for
+// records from a future frame or the current write generation.
+DXR_SHARED DXR_UINT IrradianceAge(DXR_UINT elapsed, DXR_UINT stored)
+{
+    if (!elapsed || elapsed>7u || stored>7u-elapsed) return 8u;
+    return elapsed+stored;
+}
+
+// Prefer a valid match, then the younger copy. On a double miss
+// replace the older entry. Ties always keep the primary address.
+DXR_SHARED bool ChooseAlternate(bool matchA, DXR_UINT ageA, bool matchB, DXR_UINT ageB)
+{
+    bool a = matchA && ageA<8u;
+    bool b = matchB && ageB<8u;
+    if (a != b) return b;
+    return a ? ageB<ageA : ageB>ageA;
+}
+
 // Primary RIS has no DI reservoir. M=0 (bits 8..11) keeps this
 // record out of spatial DI. Bits 12..13 remain the moving-shadow age.
 // The blocker itself lives in the low half of the second history word.

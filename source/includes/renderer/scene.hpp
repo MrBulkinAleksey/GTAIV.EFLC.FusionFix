@@ -830,7 +830,8 @@ namespace RenderScene
         constexpr uint32_t GuideLamps=16777216u;
         constexpr uint32_t AdaptiveDi=33554432u;
         constexpr uint32_t VariableGiRate=67108864u;
-        constexpr uint32_t Experiments=ConfidenceCache|VariableGiRate|AdaptiveDi|GuideLamps|LampVisibility|AdaptiveGi|RegularizePaths;
+        constexpr uint32_t PairedIrradiance=134217728u;
+        constexpr uint32_t Experiments=ConfidenceCache|PairedIrradiance|VariableGiRate|AdaptiveDi|GuideLamps|LampVisibility|AdaptiveGi|RegularizePaths;
         constexpr uint32_t Allowed=Diagnostics|Experiments|Interactive|InlineSecond|InlineFilm|InlineSun|AllCascades|
             LegacySunKeys|NoFilmLighting|InlineFirst|SmallFilmHistory;
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging

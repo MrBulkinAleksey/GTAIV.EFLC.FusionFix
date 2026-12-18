@@ -90,6 +90,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **3c instrumentation** aggregates every fenced census in `dxrraster.inl` for static lamps, moving and emergency lights, windows and other sources. The camera log and replay CSV include map uses, queries, blocked and lit counts, refresh counts and GPU timestamps. `dxr_audit.py` relates refresh work to served map lookups and reports mesh NEE yield and hint acceptance. Collect matched captures before marking the measurement complete.
 
+**1b storage** adds an optional second address to each one-million-entry irradiance bank. Read only the completed bank. Prefer a valid, younger match and choose the older victim on misses. The existing atomic claim drops concurrent collisions. Compare 95 against 134217823 using `world_second_probe`, `world_second_hit`, `world_second_write`, `world_sparse_hit`, `lookup`, `occupied` and GPU time. A sparse hit measures a gap between visits, independent of sample age.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -103,5 +105,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 6b | Static review and DI confidence tests added | Pending | Compare motion, changing light support, correlation and ghosting |
 | 2b | Static review and eight-frame coverage tests added | Pending | Check motion, cut edges, odd resolutions, PT glossy coverage and Hybrid holds |
 | 3c instrumentation | Static review and shadow aggregation tests added | Pending | Map refresh cost and matched scene comparisons outstanding |
+| 1b storage | Static review and placement tests added | Pending | Compare retention, contention and memory traffic at equal capacity |
 
-For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 27 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
+For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 28 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

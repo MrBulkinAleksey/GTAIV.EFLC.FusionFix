@@ -741,6 +741,27 @@ TEST(scene_height_lists_and_receiver_bounds)
     CHECK(volume.Reaches(eye,1.f));
 }
 
+TEST(scene_irradiance_alternate_slot_and_sparse_age)
+{
+    using namespace DxrReflections;
+    constexpr unsigned mask=(1u<<20u)-1u;
+    for (unsigned key : {0u,1u,mask,mask+1u,0xdeadbeefu,0xffffffffu})
+    {
+        const auto other=AlternateSlot(key,mask);
+        CHECK(other<=mask && other!=(key&mask));
+    }
+    CHECK(AlternateSlot(0u,mask)!=AlternateSlot(mask+1u,mask));
+    CHECK(IrradianceAge(1,6)==7 && IrradianceAge(3,4)==7);
+    CHECK(IrradianceAge(0,0)==8 && IrradianceAge(0xffffffffu,3)==8);
+    CHECK(IrradianceAge(3,5)==8 && IrradianceAge(8,0)==8);
+    CHECK(ChooseAlternate(false,1,true,7));
+    CHECK(!ChooseAlternate(true,5,false,8));
+    CHECK(ChooseAlternate(true,6,true,4));
+    CHECK(!ChooseAlternate(true,4,true,4));
+    CHECK(ChooseAlternate(false,1,false,8));
+    CHECK(!ChooseAlternate(false,8,false,1));
+}
+
 TEST(scene_irradiance_agreement_keeps_hdr_age_and_tag_bits)
 {
     using namespace DxrReflections;
@@ -1058,7 +1079,7 @@ TEST(scene_replay_masks_use_bit_domains_independent_of_archive_frame_limit)
         CHECK(RS::Archive::ParseMask(std::to_wstring(mask).c_str(),RS::CameraSampling::Allowed,parsed));
         CHECK(parsed == mask);
     }
-    for (auto invalid : {L"",L"32",L"134217728",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
+    for (auto invalid : {L"",L"32",L"268435456",L"-1",L"+1",L" 1",L"95x",L"4294967296",L"4294967391"})
         CHECK(!RS::Archive::ParseMask(invalid,RS::CameraSampling::Allowed,parsed));
     CHECK(RS::Archive::ParseMask(L"1073741824",RS::RasterDisable::UserMask,parsed));
     CHECK(parsed == RS::RasterDisable::FilmRate);

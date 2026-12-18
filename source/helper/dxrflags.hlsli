@@ -78,6 +78,7 @@ DXR_FLAG LampVisibility = 8388608u;
 DXR_FLAG GuideLamps = 16777216u;
 DXR_FLAG AdaptiveDi = 33554432u;
 DXR_FLAG VariableGiRate = 67108864u;
+DXR_FLAG PairedIrradiance = 134217728u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -180,7 +181,11 @@ uint CameraPhase(uint serial, bool lastX, bool lastY)
     X(RateDeferred,94,rate_deferred) \
     X(MeshNeeTrace,95,mesh_nee_trace) \
     X(MeshNeeLit,96,mesh_nee_lit) \
-    X(SunServed,97,sun_served)
+    X(SunServed,97,sun_served) \
+    X(WorldSecondProbe,98,world_second_probe) \
+    X(WorldSecondHit,99,world_second_hit) \
+    X(WorldSecondWrite,100,world_second_write) \
+    X(WorldSparseHit,101,world_sparse_hit)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID
