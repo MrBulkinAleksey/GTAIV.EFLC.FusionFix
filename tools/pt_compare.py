@@ -11,9 +11,9 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .dxr_audit import cache_report, write
+    from .dxr_audit import cache_report, queue_report, write
 else:
-    from dxr_audit import cache_report, write
+    from dxr_audit import cache_report, queue_report, write
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,8 @@ def parse_sampling(text):
         raise argparse.ArgumentTypeError("expected MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]")
     selection = Sampling(*map(int, parts), study=int(suffix or 0))
     flags = selection.study
-    if flags & ~15 or (flags & 2 and not selection.mask & 4) or (flags & 6 and not selection.mask & 3):
+    if (flags & ~255 or (flags & 16 and not selection.mask & (1 << 26)) or
+             (flags & 2 and not selection.mask & 4) or (flags & 6 and not selection.mask & 3)):
         raise argparse.ArgumentTypeError("invalid study flags or missing sampling prerequisite")
     if selection.mask >= (1 << 32) or selection.mask & 32 or selection.domains > 255:
         raise argparse.ArgumentTypeError("invalid interactive sampling mask or domain bits")
@@ -292,7 +293,7 @@ def main():
         budget = [] if args.budget is None else [args.budget]
         return run(command, name, args.mode, args.frame, 0, profile, args.resubmit, selection, *budget)
 
-    paths, timings, census = [], [], []
+    paths, timings, census, queues = [], [], [], []
     writer = None
     with (output / "summary.csv").open("x", encoding="utf-8", newline="") as stream:
         for variant in args.variants:
@@ -308,7 +309,9 @@ def main():
         for mask in masks:
             path = capture("benchmark", f"census-{mask.tag}.csv", mask, 1)
             writer.writerow(measure(path, mask, args.frame, 1, args.mode, args.budget))
-            for group in cache_report(read_samples(path)):
+            samples = read_samples(path)
+            queues.extend({"file": path.name, **q} for q in queue_report(samples, {}))
+            for group in cache_report(samples):
                 census.append({"file": path.name, **group})
                 if args.mode == 22 and "pt_trace_one" in group:
                     keys = ("sampling", "sampling_domains", "path_depth", "rr_second", "rr_third", "study", "camera_level",
@@ -317,6 +320,7 @@ def main():
                                                        if k.startswith("pt_") or k in keys}})
     write(output / "paths.csv", paths)
     write(output / "census.csv", census)
+    write(output / "queues.csv", queues)
 
     if args.stability:
         with (output / "stability.csv").open("x", encoding="utf-8", newline="") as stream:

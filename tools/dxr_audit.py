@@ -266,7 +266,7 @@ def cache_report(rows):
                        "lamp_hint_test", "lamp_hint_hit", "lamp_hint_store", "lamp_hint_expired",
                        "lamp_pair", "lamp_retry", "lamp_discount",
                        "di_taps", "di_accepted", "di_reduced", "di_remapped",
-                       "rate_full", "rate_half", "rate_quarter", "rate_deferred",
+                       "rate_full", "rate_half", "rate_quarter", "rate_deferred", "rate_reassigned",
                        "sun_served", "sun_queries", "primary_queries", "diffuse_queries", "glossy_queries",
                        "fill_queries", "mesh_nee_trace", "mesh_nee_lit",
                        "area_samples", "area_trace", "area_lit",

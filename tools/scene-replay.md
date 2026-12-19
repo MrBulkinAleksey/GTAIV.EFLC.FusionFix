@@ -121,6 +121,8 @@ Each traced path should have one exit. `pt_exit_delta` subtracts all `pt_end_*` 
 
 Append a decimal study word to a sampling selection with a plus sign. For example, compare `95`, `95+1`, `95+2` and `95+4` separately. Bit 1 uses the power heuristic for paired diffuse emitter samples. Bit 2 importance-samples adjacent tree slots with a 1/8 floor per member. Bit 4 adjusts the reservoir target with the receiver material. Bit 8 removes DI history candidates, so compare `94` with `94+8` with direct history available. Study flags are replay-only and combine by addition of distinct bits.
 
+Study bit 16 spends deferred Hybrid owners on held half-rate pixels of the same wave. Compare `67108959` and `67108959+16` with NRD, adaptive GI reuse and a budget that reaches level 6. Check that `rate_reassigned` never exceeds `rate_deferred`. Bits 32, 64 and 128 disable sorting by direction, material and continuation lobe respectively. With 224, continuation waves append in lane order. Separate first-hit lobe queues remain mandatory. Inspect `queues.csv` by split mask and camera level. Attach per-variant hardware counters through `dxr_audit.py --registers`.
+
 With `--stability` the final running sample variance is averaged over fixed pixel locations in log2(1 + luminance). Count positive excursions above both two stops and six prior standard deviations after 16 observations. These are output spikes, including any temporal filter artefacts. Compare variance at equal time and inspect the variance × milliseconds product alongside the requested ratio. Time comes from separate uncensused runs at the same fixed camera level. Mixed levels leave time-normalized fields blank. See `census.csv` for aggregate work by level.
 
 ### Compare camera budgets

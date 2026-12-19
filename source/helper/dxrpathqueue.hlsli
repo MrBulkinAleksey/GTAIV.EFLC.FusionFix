@@ -129,6 +129,17 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, bool previousGl
     float lateral = abs(ray.Direction.x) > abs(ray.Direction.y) ? ray.Direction.x : ray.Direction.y;
     uint bucket = (lateral >= 0.0 ? 2u : 0u) | (ray.Direction.z >= 0.0 ? 1u : 0u);
     uint category = (glossy ? 2u : 0u) | (smoothMaterial ? 1u : 0u);
+    if (CameraStudyEnabled(StudySkipDirection)) bucket = 0u;
+    if (CameraStudyEnabled(StudySkipMaterial)) category &= 2u;
+    if (CameraStudyEnabled(StudySkipLobe)) category &= 1u;
+    if (CameraStudyEnabled(StudySkipDirection) && CameraStudyEnabled(StudySkipMaterial) &&
+        CameraStudyEnabled(StudySkipLobe))
+    {
+        offset = WaveReadLaneFirst(offset)+WavePrefixCountBits(true);
+        if (k == 1u) continuations[offset] = job;
+        else rasterEndpoints[offset] = job;
+        return;
+    }
     uint unit = 1u << (8u*bucket);
     uint4 bins = 0u;
     bins[category] = unit;

@@ -2688,7 +2688,7 @@ uint DiffusePeriod(uint2 p, RasterSurface s, HitInfo h, bool samePixel)
     return guide.w>0.0 ? GiUpdatePeriod(uint(guide.w),CameraLoad(),distant) : 4u;
 }
 
-uint PrepareBounce(uint2 p, out HitInfo hit, out uint period)
+uint PlanBounce(uint2 p, out HitInfo hit, out uint period)
 {
     period = 0u;
     hit = (HitInfo)0;
@@ -2771,7 +2771,7 @@ uint PrepareBounce(uint2 p, out HitInfo hit, out uint period)
                 ProfileEvent(104u);
                 if (period == 8u) SamplingEvent(RateDeferred);
             }
-            RasterCount(14u);
+            if (!period) RasterCount(14u);
             StoreSignal(p,HeldSignal(old));
             if (giMode & RasterCompact)
             {
@@ -2823,6 +2823,31 @@ uint PrepareBounce(uint2 p, out HitInfo hit, out uint period)
     }
     return steps;
 #endif
+}
+
+uint PrepareBounce(uint2 p, out HitInfo hit, out uint period)
+{
+    uint steps = PlanBounce(p,hit,period);
+    // A nonzero period with zero steps means a validated hold. Only an
+    // eighth-rate owner saved a job relative to the quarter-rate schedule.
+    // Spend at most one such job per skipped owner in this wave.
+    [branch] if (parity == 21u && CameraStudyEnabled(StudyRedistribute))
+    {
+        bool saved = !steps && period == 8u && RasterRepresentative(p);
+        bool candidate = !steps && period == 2u;
+        uint spare = WaveActiveCountBits(saved);
+        uint rank = WavePrefixCountBits(candidate);
+        uint requests = WaveActiveCountBits(candidate);
+        uint start = Hash(frame ^ WaveReadLaneFirst(p.y*renderSize.x+p.x)) % max(requests,1u);
+        if (candidate && (rank+requests-start)%max(requests,1u) < spare)
+        {
+            steps = 1u;
+            period = 1u;
+            SamplingEvent(RateReassigned);
+        }
+    }
+    if (!steps && period) RasterCount(14u);
+    return steps;
 }
 
 // Only the final owner writes a reservoir. A lane can hand its work to
@@ -3041,7 +3066,10 @@ void ClassifyRasterBounce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
                 // Sort by the lobe axis. Only the consuming shader samples the actual direction.
                 float3 d = glossy ? reflect(ray.Direction,h.worldNormal) : h.worldNormal;
                 uint oct = (d.x >= 0.0 ? 1u : 0u) | (d.y >= 0.0 ? 2u : 0u) | (d.z >= 0.0 ? 4u : 0u);
-                bin = (glossy ? 16u : 0u) | ((h.metallic > 0.5 || h.roughness < 0.3) ? 8u : 0u) | oct;
+                // Lobe separation is mandatory for the two specialized consumers.
+                uint materialBin = (h.metallic > 0.5 || h.roughness < 0.3) ? 8u : 0u;
+                bin = (glossy ? 16u : 0u) | (CameraStudyEnabled(StudySkipMaterial) ? 0u : materialBin)
+                    | (CameraStudyEnabled(StudySkipDirection) ? 0u : oct);
             }
         }
     }

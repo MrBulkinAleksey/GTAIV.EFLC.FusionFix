@@ -1339,7 +1339,7 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     CHECK(mask==2147483743u && domains==DomainDiffuse);
     CHECK(RS::Archive::ParseSampling(L"2147483743:1+7",AllowedDomains,mask,domains,policy));
     CHECK(policy.study==7 && policy.Domains(domains)==1793 && !policy.Pack());
-    for (auto bad : {L"95+",L"95++1",L"1+2",L"0+4",L"95+4294967296",L"95:",L":1",L"1:2:4",L"32:1",L"95:256",L"95:-1",L"95:4294967296"})
+    for (auto bad : {L"95+16",L"95+",L"95++1",L"1+2",L"0+4",L"95+4294967296",L"95:",L":1",L"1:2:4",L"32:1",L"95:256",L"95:-1",L"95:4294967296"})
     {
         CHECK(!RS::Archive::ParseSampling(bad,AllowedDomains,mask,domains,policy));
         CHECK(mask==2147483743u && domains==DomainDiffuse);

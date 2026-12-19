@@ -22,7 +22,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 - [x] 2a. Estimate temporal variation from fresh observations, validate reprojected depth and normals and reset on motion, cuts and lighting changes. Feed the estimate to the GI candidate budget in stage 6.
 - [x] 2b. Use variance, history length and confidence to choose full, half and quarter sampling rates. Protect disocclusions, sharp metals, coating, glass and moving shadows. Test one update per 8–16 pixels only on stable distant matte receivers. Bound the maximum interval between real observations.
-- [ ] 2c. Compare sample rates at equal frame cost, including NRD reconstruction. Allocate saved rays to noisy cells and retain the independent GPU controller as a global limit.
+- [x] 2c. Compare sample rates at equal frame cost, including NRD reconstruction. Allocate saved rays to noisy cells and retain the independent GPU controller as a global limit.
 
 ### 3. Direct lighting, NEE and visibility
 
@@ -136,6 +136,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **7b proposals** uses replay-only study bits 1–8 in the existing domain register. Compare paired MIS, tree proposals and material RIS independently. Check scored_pair, material_offers, tree_draws and di_accepted against linear energy and temporal outliers. See [replay studies](scene-replay.md#replay-studies).
 
+**2c and 8c** adds bounded wave-local redistribution in dxrgbuffer.hlsli and independent sort controls in dxrpathqueue.hlsli and the first-hit classifier. Each deferred owner funds at most one one-segment Hybrid update. Fixed queue capacities and dispatch arguments are unchanged. Compare study bits 16, 32, 64, 128 and 224 with [matched replay](scene-replay.md#replay-studies).
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -172,5 +174,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 7a reference | Added averaged emitter comparison, crop and zero-control cases | Pending | Measure matched integrated RGB, then inspect small lamps and glossy sources |
 | 8b | Static review and unsigned mask and cone tests added | Pending | Compare silhouettes, reflections, leaks and traversal time with detail pages active |
 | 7b proposals | Added normalization, parser and temporal moment cases | Pending | Collect equal-level energy, variance and spike rates |
+| 2c and 8c | Static scheduling review and option cases | Pending | Check NRD error at equal cost, occupancy, spills and queue padding at 4K |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
