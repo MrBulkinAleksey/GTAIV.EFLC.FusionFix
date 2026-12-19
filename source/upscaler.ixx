@@ -2623,6 +2623,18 @@ export namespace Upscaler
     // The queued copy and the forward draw are ordered on the GPU. The shader checks the copied frame stamp.
     bool HasReflectionCopy() { return rtCopySubmitted; }
 
+    // The D3D9 passes can start before the previous GPU-synchronised
+    // evaluation has finished recording. Never wait here.
+    bool RecordingRayTracing()
+    {
+        if (state != State::Ready || configureFailed || suppressRt || !helper.pending ||
+            pendingCommand != Protocol::Command::Evaluate || !helper.shared) return false;
+        using Stage = Protocol::EvaluateStage;
+        const auto stage = helper.shared->Progress;
+        return stage == Stage::Pending || stage == Stage::Scene ||
+            stage == Stage::BeginFrame || stage == Stage::Lighting;
+    }
+
     bool HasGlassReflectionCopy()
     {
         return state == State::Ready && !configureFailed && rtGlassCopySubmitted;

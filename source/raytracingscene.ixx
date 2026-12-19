@@ -567,6 +567,8 @@ namespace
     struct Connection
     {
         static constexpr uint32_t StartupMeshBatchStep = 32;
+        Protocol::ScreenHandoff completedScreen{};
+        uint32_t screenDecisionFrame = 0, screenDecision = 0;
 
         float lastEyePos[3]{};
         bool hasLastEyePos = false;
@@ -644,6 +646,8 @@ namespace
 
         void ResetTransfers()
         {
+            completedScreen = {};
+            screenDecisionFrame = screenDecision = 0;
             auditSubmitted = 0;
             nextAudit = 0;
             newMeshLimit = StartupMeshBatchStep;
@@ -5732,8 +5736,9 @@ namespace
             staticCache.swaps.Update(swaps,[](uint32_t entity) { return Read<uint32_t>(entity+0x4c); });
         if (debugSceneLog && swapsChanged)
             FusionLog::Write("RayTracing","Buildings","Model swap table changed, revision %u\n",staticCache.swaps.revision);
-        const bool refreshStatic = rulesChanged || !staticCache.valid || swapsChanged ||
-            staticCache.includeBuildings != includeBuildings ||
+        const bool invalidateBatches = rulesChanged || !staticCache.valid || swapsChanged ||
+            staticCache.includeBuildings != includeBuildings;
+        const bool refreshStatic = invalidateBatches ||
             (now - staticCache.lastRefresh >= 500) ||
             (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
             (std::abs(radius - staticCache.radius) > 0.5f);
@@ -6053,9 +6058,20 @@ namespace
             ModelIdentity identity;
             uint64_t expires;
             MeshList meshes;
+            bool additive;
         };
         static std::unordered_map<uint32_t, ModelBatch> batches;
-        if (refreshStatic) batches.clear();
+        if (invalidateBatches) batches.clear();
+        else if (refreshStatic)
+        {
+            // Avoid synchronising all 48-95 ms inspections on the 500 ms
+            // static refresh. Blend observations can appear or disappear.
+            std::erase_if(batches, [&](const auto& entry)
+            {
+                return now >= entry.second.expires || entry.second.additive ||
+                    additiveModels.contains(static_cast<uint16_t>(entry.first));
+            });
+        }
         std::unordered_map<uint32_t, MeshList> byModel;
         auto hasWorldGeometry = [](const auto& meshes)
         {
@@ -6161,7 +6177,8 @@ namespace
                 if (cacheable && !entry->second.empty() && !stats.incompleteModels.test(modelIndex) &&
                     before[size_t(MeshStatus::Buffers)] == stats.meshes[size_t(MeshStatus::Buffers)] &&
                     before[size_t(MeshStatus::Invalid)] == stats.meshes[size_t(MeshStatus::Invalid)])
-                    batches.emplace(key,ModelBatch{identity,now + 48u + (modelIndex*17u % 48u),entry->second});
+                    batches.emplace(key,ModelBatch{identity,now + 48u + (modelIndex*17u % 48u),
+                        entry->second,additiveModels.contains(modelIndex)});
             }
             return entry->second;
         };
@@ -7830,6 +7847,12 @@ namespace
             link.sceneEpoch = epoch;
         }
 
+        // Publish runs after CollectPending. Save the completed result before
+        // replacing its frame data, even when the new snapshot reuses geometry.
+        link.completedScreen = {};
+        if (!sceneChanged && shared.FrameSerial && shared.ScreenSerial == shared.FrameSerial && !shared.Frame.Fx.Debug)
+            link.completedScreen = {shared.Frame.FrameIndex, shared.FrameSerial, shared.Frame.Flags};
+
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         // Keep captured managed textures alive through all uploads and early exits.
         struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); } } releaseSprites;
@@ -8737,10 +8760,18 @@ namespace
                 {
                     const auto* packet = link.shared;
                     if (!packet || !helperReady.load() || packet->Result != Protocol::Status::Ready ||
-                        !packet->FrameSerial || packet->ScreenSerial != packet->FrameSerial ||
                         packet->Frame.FrameIndex + 1u != frame || packet->Frame.Fx.Debug)
                         return 0;
-                    return packet->Frame.Flags;
+                    // AO and SSGI run at different points in the host frame.
+                    // A late acknowledgement must not split their decision.
+                    if (link.screenDecisionFrame != frame)
+                    {
+                        const bool recording = Upscaler::RecordingRayTracing();
+                        link.screenDecision = link.completedScreen.Select(packet->Frame.FrameIndex,
+                            packet->FrameSerial, packet->ScreenSerial, packet->Frame.Flags, recording);
+                        link.screenDecisionFrame = frame;
+                    }
+                    return link.screenDecision;
                 };
                 Upscaler::IsRayTracingReady = []() -> bool
                 {

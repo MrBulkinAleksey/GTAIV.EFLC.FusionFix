@@ -533,6 +533,24 @@ namespace RenderScene
         constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive | Probes | Fog;
     }
 
+    // A previous packet may still be recording while the next host scene
+    // begins. Bridge only one pending acknowledgement, for unchanged effects
+    // that the last completed submission actually recorded.
+    struct ScreenHandoff
+    {
+        uint32_t frame = 0, serial = 0, flags = 0;
+
+        constexpr uint32_t Select(uint32_t current, uint32_t submitted, uint32_t confirmed,
+            uint32_t requested, bool recording) const
+        {
+            if (!submitted) return 0;
+            if (confirmed == submitted) return requested;
+            if (!recording || !serial || confirmed != serial || serial + 1u != submitted ||
+                frame + 1u != current || !(requested & ReflectionFlags::HistoryValid)) return 0;
+            return requested & flags;
+        }
+    };
+
     namespace WaterFlags
     {
         constexpr uint32_t Reflection = 1u;

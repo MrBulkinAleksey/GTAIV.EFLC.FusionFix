@@ -118,6 +118,8 @@ cbuffer NeeGuides : register(b1)
     uint4 foamRows[72];
     uint4 sprayTiles[64];
     float interiorFactor;
+    uint changedCoverage;
+    uint guideFeedback; // 0 off, 1 initialise, 2 consume previous frame
     uint4 probeGeometry[64];
     EmissionBand emissionBands[16];
     NormalLayout normalLayouts[4];
@@ -296,7 +298,10 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
 #define LENS_START EventCount
 #define LENS_WORDS 19
-#define WORK_LIST_HEADER (LENS_START + 64 * LENS_WORDS)
+// GPU-only banks, separate from the CPU counter and lens readback.
+#define GUIDE_AGES (LENS_START + 64 * LENS_WORDS)
+#define GUIDE_OBSERVATIONS (GUIDE_AGES + GuideTiles)
+#define WORK_LIST_HEADER (GUIDE_OBSERVATIONS + GuideTiles)
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
@@ -3134,9 +3139,17 @@ float3 WeightGuide(float3 pairedLight, float3 guideOnly, float cosine, float den
     return pairedLight*GuideFactor(cosine,density,companion,false) + guideOnly*GuideFactor(cosine,density,false);
 }
 
-bool KeepGuide(float importance, inout uint state, out float survival)
+bool KeepGuide(float importance, inout uint state, out float survival, uint tile = GuideTiles)
 {
-    survival = GuideSurvival(importance,budgetPressure);
+    float pressure = budgetPressure;
+    if (tile < GuideTiles && importance < 0.08)
+    {
+        // Sample attempts sparsely to bound atomic traffic. A useful guide
+        // restores full rate next frame, even when its attempt was not counted.
+        if ((state & 31u) == 0u) InterlockedOr(workList[GUIDE_OBSERVATIONS + tile],1u);
+        pressure = max(pressure, float(workList[GUIDE_AGES + tile]) * 0.125);
+    }
+    survival = GuideSurvival(importance,pressure);
     if (survival >= 1.0) return true;
     if (Random(state) < survival) return true;
     CountEvent(69);
@@ -3146,7 +3159,7 @@ bool KeepGuide(float importance, inout uint state, out float survival)
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
 float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, out float4 guide, float cosineReach, float rayMin, float guideReach)
+    bool needWeight, out float4 guide, float cosineReach, float rayMin, float guideReach, uint tile)
 {
     guide = 0.0;
     diffuseWeight = 1.0;
@@ -3198,7 +3211,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     float nl = dot(n,ray.Direction);
     if (nl <= 0.0) return 0.0;
     float survival;
-    if (!KeepGuide(best,state,survival)) return 0.0;
+    if (!KeepGuide(best,state,survival,tile)) return 0.0;
     CountEvent(22);
     float t;
     float3 guideOnly;
@@ -3235,7 +3248,7 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
 
 float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
     bool needWeight, float lampWeight, out float lampScale, out float4 guide, float cosineReach, float rayMin = 0.035,
-    float guideReach = EmitterReach)
+    float guideReach = EmitterReach, uint tile = GuideTiles)
 {
     guide = 0.0;
     lampScale = 1.0;
@@ -3258,7 +3271,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
-    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach,rayMin,guideReach);
+    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach,rayMin,guideReach,tile);
 
     // Combine the triangle proposals and the resampled local-light tail before
     // tracing visibility. Keep both reciprocal selection probabilities bounded.
@@ -3298,7 +3311,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
 
     if (dot(n,delta) <= 0.0) return 0.0;
     float survival;
-    if (!KeepGuide(total,state,survival)) return 0.0;
+    if (!KeepGuide(total,state,survival,tile)) return 0.0;
     emitterScale /= survival;
     RayDesc ray;
     ray.Origin = origin;
@@ -3318,11 +3331,16 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     return emitterScale*WeightGuide(emitted,guideOnly,cosine,density,companion);
 }
 
-float3 SampleSign(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight = true)
+float3 SampleSign(uint2 pixel, float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight)
 {
     float unused;
     float4 guide;
-    return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,EmitterReach);
+    uint2 at = pixel * 16u / renderSize;
+    uint tile = guideFeedback ? at.y * 16u + at.x : GuideTiles;
+    float3 result = SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,
+        EmitterReach,0.035,EmitterReach,tile);
+    if (guideFeedback && guide.w > 0.0) InterlockedOr(workList[GUIDE_OBSERVATIONS + tile],2u);
+    return result;
 }
 
 float ShadowReach(float distanceToSource, float gap);
@@ -4527,7 +4545,26 @@ bool IsSsrSkipped(uint2 coord)
 [numthreads(64, 1, 1)]
 void ResetTiles(uint index : SV_GroupIndex)
 {
-    for (uint j = index; j < LENS_START; j += 64u) workList[j] = 0;
+    // The last four counters hold per-frame states, written once.
+    for (uint j = index; j < LENS_START - 4u; j += 64u) workList[j] = 0;
+    if (index == 0u && (flags & FlagProfile))
+    {
+        workList[72] = (flags & FlagHistoryValid) ? 0u : 1u;
+        workList[73] = (changedCoverage & FlagScreenAO) ? 1u : 0u;
+        workList[74] = (changedCoverage & FlagScreenGI) ? 1u : 0u;
+        workList[75] = guideFeedback == 2u ? 1u : 0u;
+    }
+    if (guideFeedback)
+    {
+        for (uint i = index; i < GuideTiles; i += 64u)
+        {
+            uint age = 0u;
+            if (guideFeedback == 2u)
+                age = GuideMissAge(workList[GUIDE_AGES + i],workList[GUIDE_OBSERVATIONS + i]);
+            workList[GUIDE_AGES + i] = age;
+            workList[GUIDE_OBSERVATIONS + i] = 0u;
+        }
+    }
     if (debugView == 7u && (flags & FlagProfile))
         for (uint j = 0u; j < LENS_WORDS; ++j)
             workList[LENS_START + index + j * 64u] = 0u;
@@ -4566,7 +4603,7 @@ bool SharedSsrSkip(uint2 p)
 #include "dxrgbuffer.hlsli"
 
 [numthreads(8, 8, 1)]
-void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     // Keep the frame stamp tile even with zero receivers.
     if (lane == 0) occupied = all(group.xy == 0u) ? 1u : 0u;
@@ -4583,7 +4620,8 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    const uint2 p = id.xy;
+    const uint local = ClassifyPixel(lane,frame);
+    const uint2 p = group.xy * 8u + uint2(local & 7u, local >> 3u);
     const bool inside = all(p < renderSize);
     uint receiver = ResolveVisibility(p,inside,sharedMask);
     if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
@@ -6112,7 +6150,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float4 guide = previousSurface[tap];
     const float4 history = previousLighting[tap];
     float4 result = sampleValue;
-    // Keep the original short response and nearest sample for shadows and AO.
+    // Keep the nearest fallback when indirect lighting has no reliable footprint.
     if (guide.z > 0.0 && abs(guide.z - prev.w) <= depthLimit && all(isfinite(history)))
     {
         const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
@@ -6120,7 +6158,8 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float keep = alignment * trust * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
         // Visibility can change even on a stationary, uniformly lit receiver.
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
-        if (isfinite(keep)) result.w = lerp(sampleValue.w, history.w, keep * (1.0 - 0.55 * edge));
+        if (isfinite(keep)) result.w = lerp(sampleValue.w, history.w,
+            min(keep, (changedCoverage & FlagScreenAO) ? 0.35 : 1.0) * (1.0 - 0.55 * edge));
     }
     if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) || trust <= 0.0) return result;
 
@@ -6132,7 +6171,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     float secondMoment = 0.0;
     const int2 base = int2(floor(coord));
     const float2 f = frac(coord);
-    float3 sum = 0.0;
+    float4 sum = 0.0;
     float4 shortSum = 0.0;
     float shortWeight = 0.0;
     float3 positiveSum = 0.0;
@@ -6155,10 +6194,10 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float2 w = lerp(1.0 - f, f, float2(corner));
         const float k = w.x * w.y * alignment * (1.0 - smoothstep(0.12, 0.55, reactive));
         [branch] if (reuseTaps && k == 0.0) continue;
-        float3 rgb = history.rgb;
-        [branch] if (!sameTap) rgb = previousLighting[at].rgb;
-        if (!all(isfinite(rgb))) continue;
-        sum += rgb * k;
+        float4 priorTap = history;
+        [branch] if (!sameTap) priorTap = previousLighting[at];
+        if (!all(isfinite(priorTap))) continue;
+        sum += priorTap * k;
         if (passOptions.y)
         {
             float4 recent = oldFastLighting[at];
@@ -6170,16 +6209,24 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         }
         // A fill subtraction in one channel must not raise the outlier
         // threshold for unrelated positive light in the other channels.
-        const float3 positive = max(rgb, 0.0);
+        const float3 positive = max(priorTap.rgb, 0.0);
         positiveSum += positive * k;
         secondMoment += dot(positive, positive) * k;
         weight += k;
     }
     const float confidence = trust * smoothstep(0.25, 0.85, weight);
-    const float keepGI = confidence * lerp(0.94, 0.46, smoothstep(1.5, 14.0, velocity));
+    const float keepGI = min(confidence * lerp(0.94, 0.46, smoothstep(1.5, 14.0, velocity)),
+        (changedCoverage & FlagScreenGI) ? 0.25 : 1.0);
     if (weight > 0.25 && isfinite(keepGI))
     {
-        const float3 prior = sum / weight;
+        // Jitter can flip the nearest shadow tap every frame. Reuse the
+        // validated GI footprint, with a short response at moving edges.
+        const float priorShadow = sum.w / weight;
+        const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - priorShadow));
+        const float keep = min(trust * lerp(0.84, 0.46, saturate(velocity / 16.0)),
+            (changedCoverage & FlagScreenAO) ? 0.35 : 1.0);
+        result.w = lerp(result.w, lerp(sampleValue.w, priorShadow, keep * (1.0 - 0.55 * edge)), confidence);
+        const float3 prior = sum.rgb / weight;
         // A signed direct-light correction can follow a moving shadow on
         // otherwise stationary pavement. Do not retain it for the full GI history.
         const float3 persistence = min(keepGI, 0.72 + 0.28 * step(0.0, min(prior, sampleValue.rgb)));
@@ -6194,7 +6241,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             lerp(incoming, bounded, smoothstep(0.25, 0.85, confidence));
         float3 retained = prior;
         float response = 0.0;
-        if (passOptions.y && shortWeight > 0.25)
+        if (passOptions.y && shortWeight > 0.25 && !(changedCoverage & FlagScreenGI))
         {
             // Short mean and noise use the same validated subpixel taps as
             // the slow estimate. Bound the innovation so a moving edge cannot
@@ -7393,7 +7440,7 @@ static const uint ReusedDiffuseTag = 1u << 17; // outside instance and face bits
 bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
 {
     const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
-    if ((flags & required) != required || !passOptions.y || (qualityFlags & 1048576u) ||
+    if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & 1048576u) ||
         debugView || areaCount || dist < 12.0 || dist > 35.0) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
     const bool adaptive = !(qualityFlags & 2097152u) && (flags & FlagAdaptive);
@@ -7839,7 +7886,7 @@ bool WriteLightingSample(uint3 id)
             float t, diffuseWeight;
             const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
             const bool needWeight = (disabledOptimizations & 33554432u) || t >= 0.0;
-            float3 guided = SampleSign(origin, n, ray.Direction, state, diffuseWeight, needWeight);
+            float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
             if (t >= 0.0)
             {
                 indirect *= emission.a;
@@ -8743,7 +8790,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Early exits for missing receivers have an invalid lightingSurface.
     if (historyOwner) previousLighting[home] = centre;
     // A thin receiver can miss every half-resolution tap and still cast or receive a flash shadow.
-    const float4 correction = total >= 0.05 ? sum / max(total, 0.05) : 0.0;
+    // Thin trim can alternate between one marginal tap and no support
+    // as the 2x2 lattice rotates. Fade weak support continuously.
+    const float4 correction = sum * (smoothstep(0.01,0.12,total) / max(total,0.05));
     // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
     const float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
         saturate((max(source.rgb, 0.0) + 0.04) / (max(RadiancePeak(source.rgb), 0.0) + 0.16));

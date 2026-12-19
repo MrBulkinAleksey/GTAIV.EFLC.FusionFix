@@ -1046,6 +1046,41 @@ TEST(scene_glass_clips_crossing_boxes_without_disabling_offscreen_culling)
     CHECK(!pane.Project(matrix,81.f,depth));
 }
 
+TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
+{
+    namespace F = RS::ReflectionFlags;
+    const auto flags = F::AmbientOcclusion | F::HistoryValid;
+    const auto requested = flags | F::DiffuseGI;
+    const RS::ScreenHandoff last{100,50,flags};
+    CHECK(last.Select(101,51,51,requested,false) == requested);
+    CHECK(last.Select(101,51,50,requested,true) == flags);
+    CHECK(last.Select(101,51,50,requested,false) == 0);
+    CHECK(last.Select(101,51,50,F::AmbientOcclusion,true) == 0);
+    CHECK(last.Select(102,51,50,requested,true) == 0);
+    CHECK(last.Select(101,52,50,requested,true) == 0);
+    CHECK(last.Select(101,51,49,requested,true) == 0);
+    CHECK(RS::ScreenHandoff{}.Select(101,1,0,requested,true) == 0);
+}
+
+TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)
+{
+    for (unsigned phase = 0; phase < 4; ++phase)
+    {
+        bool seen[64]{};
+        for (unsigned lane = 0; lane < 64; ++lane)
+        {
+            const auto pixel = DxrReflections::ClassifyPixel(lane,phase);
+            CHECK(pixel < 64);
+            if (pixel >= 64) continue;
+            CHECK(!seen[pixel]);
+            seen[pixel] = true;
+            const unsigned x = pixel % 8, y = pixel / 8;
+            CHECK((x % 2 + 2 * (y % 2) == phase) == (lane < 16));
+            CHECK((x % 4 == phase % 2 && y % 4 == phase / 2) == (lane < 4));
+        }
+    }
+}
+
 TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
 {
     using namespace DxrReflections;
@@ -1061,4 +1096,10 @@ TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
     CHECK(GuideSurvival(0.1f,1.f) == 1.f);
     CHECK(GuideSurvival(0.f,1.f) == 0.25f);
     CHECK(GuideSurvival(0.02f,0.5f) > GuideSurvival(0.02f,1.f));
+    CHECK(GuideMissAge(0u,0u) == 0u);
+    CHECK(GuideMissAge(7u,1u) == 8u);
+    CHECK(GuideMissAge(8u,1u) == 8u);
+    CHECK(GuideMissAge(8u,3u) == 0u);
+    CHECK(GuideMissAge(7u,2u) == 0u);
+    CHECK(GuideMissAge(5u,0u) == 4u);
 }

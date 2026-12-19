@@ -16,7 +16,18 @@ static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 static DXR_SHARED const DXR_UINT ReflectSurface = 1u << 30;
 static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
-static DXR_SHARED const DXR_UINT EventCount = 72u;
+static DXR_SHARED const DXR_UINT EventCount = 76u;
+static DXR_SHARED const DXR_UINT GuideTiles = 256u;
+
+// Return the row-major pixel inside an 8x8 group. Pack all sixteen
+// lighting owners together, starting with the four plane witnesses.
+DXR_SHARED DXR_UINT ClassifyPixel(DXR_UINT lane, DXR_UINT phase)
+{
+    DXR_UINT corner = (lane >> 4u) ^ (phase & 3u);
+    DXR_UINT x = ((lane & 1u) << 2u) | ((lane & 4u) >> 1u) | (corner & 1u);
+    DXR_UINT y = ((lane & 2u) << 1u) | ((lane & 8u) >> 2u) | (corner >> 1u);
+    return x + y * 8u;
+}
 
 // Distances are in metres. Clamp both the depth search and its growth
 // with distance so neighbouring sheets cannot share a broad interval.
@@ -44,6 +55,15 @@ DXR_SHARED DXR_UINT ReceiverRequest(DXR_UINT consumers, DXR_UINT roughnessByte)
 DXR_SHARED bool SameReceiverPlane(float alignment, float separation, float radiusSquared)
 {
     return alignment > 0.992f && separation < 0.012f && radiusSquared < 0.0625f;
+}
+
+// One sampled attempt marks bit 0, any visible guide marks bit 1. Age
+// only on observed misses. Idle tiles recover instead of going stale.
+DXR_SHARED DXR_UINT GuideMissAge(DXR_UINT age, DXR_UINT observations)
+{
+    if (observations & 2u) return 0u;
+    if (observations & 1u) return age < 8u ? age + 1u : 8u;
+    return age ? age - 1u : 0u;
 }
 
 // Thin only low-energy proposals. The surviving estimate is divided by

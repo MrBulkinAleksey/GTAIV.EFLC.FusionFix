@@ -113,7 +113,8 @@ namespace DxrReflections
 
     struct alignas(16) SceneExtras
     {
-        float interiorFactor, padding[3];
+        float interiorFactor;
+        uint32_t changedCoverage, guideFeedback, padding;
     };
     static_assert(sizeof(SceneExtras) == 16);
 
@@ -267,7 +268,7 @@ namespace DxrReflections
             timingSamples = profiles = budgetSamples = 0;
             budgetSum = pressure = target = 0;
             activeWidth = activeHeight = 0;
-            previousGlass = lastPressure = false;
+            previousGlass = lastPressure = lastFeedback = false;
             psoTrace.Reset();
             psoSorted.Reset();
             sortedFailed = gridFailed = false;
@@ -734,7 +735,9 @@ namespace DxrReflections
                     cb.fogLightDensity = std::clamp(frame->FogLightDensity, 0.f, 0.02f);
                 if (frame->FogDensity <= 0.0f && cb.fogLightDensity <= 0.0f) cb.flags &= ~F::Fog;
                 if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
-                if (resetCache) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                // Texture refreshes invalidate cached radiance. Only a new
+                // scene or an explicit history cut also invalidates reprojection.
+                if (sceneChanged) cb.flags &= ~F::HistoryValid;
                 const bool captureLenses = reflections && frame->Fx.Debug == 7u && workList && counters;
                 if (captureLenses) cb.flags |= F::Profile;
                 if (!workList) cb.flags &= ~(Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Profile);
@@ -751,8 +754,9 @@ namespace DxrReflections
                 }
                 const float sharedPressure = frame->EffectPressure;
                 cb.budgetPressure = (std::max)(pressure, sharedPressure);
-                if (tiled && cb.budgetPressure > 0 && !lastPressure) cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
-                lastPressure = cb.budgetPressure > 0;
+                // Adaptive tiles already have a valid age when pressure first rises.
+                if (tiled && !(cb.flags & F::Adaptive) && cb.budgetPressure > 0 && !lastPressure)
+                    cb.flags &= ~F::HistoryValid;
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
@@ -793,8 +797,16 @@ namespace DxrReflections
                     Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget |
                     Protocol::ReflectionFlags::Reflections | Protocol::ReflectionFlags::Lighting |
                     Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI | F::Reservoirs | F::Probes | F::Fog);
-                if (!hasHistory || lastFrame + 1u != frame->FrameIndex || sampling != lastSampling)
+                // A host fallback only changes the residual AO / GI contribution.
+                // Preserve unrelated reflection, fog and shadow histories.
+                constexpr uint32_t coverage = F::ScreenAO | F::ScreenGI;
+                extras.changedCoverage = (sampling ^ lastSampling) & coverage;
+                if (!hasHistory || lastFrame + 1u != frame->FrameIndex || ((sampling ^ lastSampling) & ~coverage))
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                if (tiled && surfaceLighting && (cb.flags & F::Adaptive) && (cb.flags & F::Emissive) &&
+                    (cb.flags & F::HasEmissive) && !frame->Fx.Debug)
+                    extras.guideFeedback = lastFeedback && (cb.flags & F::HistoryValid) &&
+                        travel < 1.f && alignment > 0.995f ? 2u : 1u;
                 // Only the same shared glass output from the immediately preceding scene frame.
                 if (previousGlass && traceGlass && reuse && (cb.flags & Protocol::ReflectionFlags::HistoryValid) && !resetCache)
                     cb.flags |= ReuseGlass;
@@ -1498,6 +1510,8 @@ namespace DxrReflections
                 lastWater = cb.waterFlags;
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
+                lastPressure = cb.budgetPressure > 0;
+                lastFeedback = extras.guideFeedback != 0;
                 lastLightingEpoch = cb.cacheEpoch;
                 haveCellKeys = trackCells;
                 lastQualityFlags = cb.qualityFlags;
@@ -1668,7 +1682,7 @@ namespace DxrReflections
         double gpuMs[300]{}, budgetSum = 0;
         unsigned budgetSamples = 0;
         float pressure = 0, target = 0;
-        bool lastPressure = false;
+        bool lastPressure = false, lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting;
         ComPtr<ID3D12PipelineState> psoSorted;
@@ -1951,6 +1965,8 @@ namespace DxrReflections
             const D3D12_RANGE none{};
             counters->Unmap(0, &none);
             if (!profile || ++profiles < 300) return;
+            log("DXR continuity over %u frames: %llu history resets, %llu host AO changes, %llu host GI changes, %llu guide feedback frames",
+                profiles, events[72], events[73], events[74], events[75]);
             log("DXR per frame: %llu compacted tiles, %llu receivers, %.1f%% covered by SSR, rays %llu primary, "
                 "%llu glass visibility, %llu glass reflection, %llu diffuse/AO, %llu shadows, %llu emissive, %.1f%% cache hits (%llu probes)",
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,
@@ -2333,7 +2349,7 @@ namespace DxrReflections
                 try
                 {
                     const UINT waterTiles = ((w + 15) / 16) * ((h + 15) / 16);
-                    workList = MakeBuffer(4 * (HeaderWords + 2 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
+                    workList = MakeBuffer(4 * (HeaderWords + 2 * GuideTiles + 2 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
                     dispatchArgs = MakeBuffer(2 * sizeof(D3D12_DISPATCH_ARGUMENTS));
                 }
                 catch (const std::exception&)
