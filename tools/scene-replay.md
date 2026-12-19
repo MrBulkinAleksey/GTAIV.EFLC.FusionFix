@@ -6,7 +6,7 @@ Format 8 saves the independent camera sampling mask on each frame. Older archive
 
 ## Start without game assets
 
-Run `python3 tools/scene_viewer.py`, select the matching helper and choose **Materials**, **Effects** or **Transmission** from **Demo**. The viewer generates a temporary archive, reads its report and opens the last frame. To keep the archive, use fresh filenames in PowerShell.
+Run `python3 tools/scene_viewer.py`, select the matching helper and choose **Materials**, **Effects**, **Lighting** or **Transmission** from **Demo**. The viewer generates a temporary archive, reads its report and opens the last frame. To keep the archive, use fresh filenames in PowerShell.
 
 ```powershell
 $helper = ".\GTAIV.EFLC.FusionFix.exe"
@@ -25,6 +25,22 @@ Generation and inspection are CPU-only. For **Materials**, expect 25 frames at 1
 | 4 | Tiled floor | 0.32 | 0 |
 
 Compare modes 21 and 22 with **Pin A**. To isolate the cool light on the right, set **Local ×** to 0 and render again. To compare the two outer spheres with the same roughness, load a material list containing `surface 1 0.76 1 0.04`. The demo covers smooth vertex normals on the spheres, opaque PBR materials and rigid motion. Use a street recording for vehicle glass, paint and other game-specific features.
+
+**Lighting** produces 192 frames at 1280×720. Use the same archive for both modes. The camera resets history on frames 1, 65 and 129. Each shot starts with 16 still frames, moves over 16 frames and holds the resulting view for another 32. The 36 static placements upload once. Camera movement and lighting changes require no mesh uploads.
+
+| Frames | View | What to check |
+| --- | --- | --- |
+| 1–64 | Garage with a narrow daylight opening | Light leaks, colour bleed between opposite walls, convergence on matte surfaces |
+| 65–128 | Tunnel to underpass | Cut recovery, disocclusion around pillars, changes in the dominant sky direction |
+| 129–192 | Shop fronts at night | Glass, emissive signs, window fill, overlapping local lights and glossy floor |
+| 161–184 | A moving paired spot crosses the shops | Compare the still camera before the beam, during motion and after switch-off at 185 |
+
+```powershell
+Start-Process -FilePath $helper -ArgumentList "--scene-demo lighting lighting.ffscene" -Wait
+Start-Process -FilePath $helper -ArgumentList "--scene-replay lighting.ffscene garage.bmp 22 64 32" -Wait
+```
+
+For the [lighting suite](#run-the-lighting-plan), use frames 64, 128 and 176 for frozen comparisons and frame 192 with `--trajectory` for the whole path. Check which counters actually fire. The moving spot models a headlight pair without vehicle geometry or a verified owner. Use game captures for owner rejection, contact shadows, traffic, streaming and performance decisions.
 
 **Effects** produces 17 frames with a fixed camera and one static floor. Only the first frame supplies geometry and instance bytes. A vertical white stripe moves right across a panel made of two textured triangles. The floor changes from cool to warm tiles on frame 9. In front of the panel, 96 additive sprites form three overlapping red, green and blue fans. The blue fan starts at the 65th sorted sprite. Missing blue or a missing panel can indicate a truncated tile list. Compare frames 1, 9 and 17 in view 21.
 

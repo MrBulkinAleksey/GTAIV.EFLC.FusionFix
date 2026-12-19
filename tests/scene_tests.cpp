@@ -7,6 +7,7 @@
 #include "renderer/residency.hpp"
 #include "renderer/irradiance_grid.hpp"
 #include "helper/effectstudy.hpp"
+#include "helper/lightingstudy.hpp"
 #include "helper/camera_stability.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
@@ -548,6 +549,53 @@ TEST(scene_fog_and_sampling_round_trip_with_older_frames)
         CHECK(frame.SecondaryDistant[3] == (format==6 ? 0u : (1u << 31)));
         CHECK(frame.Materials.CutoutReference[3] == 0.25f);
         CHECK(packet->Billboards[0].Rotation == 0.75f);
+    }
+}
+
+TEST(scene_lighting_retains_static_geometry_and_separates_light_motion_from_cuts)
+{
+    auto file = SceneFile();
+    CHECK(file);
+    if (!file) return;
+    {
+        auto source = std::make_unique<RS::Packet>();
+        LightingStudy::Write(file.get(),*source);
+    }
+    std::rewind(file.get());
+    RS::Archive::Reader reader(file.get());
+    CHECK(reader.Count()==192);
+    auto packet = std::make_unique<RS::Packet>();
+    float previousX=0, previousY=0, previousBeam=0;
+    for (uint32_t i=0; i<reader.Count(); ++i)
+    {
+        const auto r = reader.Next(*packet);
+        const auto& f = packet->Frame;
+        CHECK(r.changed==(i==0) && (r.geometry!=0)==(i==0) && (r.textures!=0)==(i==0));
+        CHECK(r.width==1280 && r.height==720 && f.FrameIndex==i+1);
+        CHECK(RS::IndependentCamera(f.Fx.Debug,packet->RasterDisabled));
+        CHECK(packet->RasterDisabled & RS::RasterExperiment::RasterPrimary);
+        CHECK(f.Sampling==RS::CameraSampling::Interactive);
+        CHECK(packet->InstanceCount==36 && !packet->DynamicCount);
+        CHECK(packet->Instances[0].MaterialSlots==(LightingStudy::Matte<<16));
+        CHECK(packet->Instances[35].Flags & RS::InstanceFlags::Emissive);
+        const bool cut = i==0 || i==64 || i==128;
+        CHECK(bool(f.Flags & RS::ReflectionFlags::HistoryValid)==!cut);
+        CHECK(bool(f.Flags & RS::ReflectionFlags::ResetCache)==cut);
+        const bool moved = f.EyePosition[0]!=previousX || f.EyePosition[1]!=previousY;
+        CHECK(moved==(cut || (i%64>=16 && i%64<32)));
+        previousX=f.EyePosition[0];
+        previousY=f.EyePosition[1];
+        const bool beam = i>=160 && i<184;
+        CHECK(f.LightCount==(beam ? 18u : 17u));
+        CHECK(f.Lights[16].Flags & RS::LightFlags::Window);
+        if (beam)
+        {
+            const auto& light = f.Lights[17];
+            CHECK(light.Flags & RS::LightFlags::MovingSource);
+            CHECK(light.Flags & RS::LightFlags::Spot);
+            CHECK(light.HalfSpacing>0 && light.Position[0]>previousBeam);
+            previousBeam=light.Position[0];
+        }
     }
 }
 

@@ -154,6 +154,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **10b comparison** prepares rough glossy prefixes in dxrtail.hlsli with independent keys and retained VNDF sampling. The suite requires a measured diffuse acceptance before scheduling this case and otherwise records a skip. The shifted segment is diffuse only. No glossy measurement has run here.
 
+**9b lighting archive** Added a deterministic three-shot route in `lightingstudy.hpp` and the scene viewer. Generate it with `--scene-demo lighting` and follow the [frame guide](scene-replay.md#start-without-game-assets). Camera cuts, motion and a moving light are separated for replay. Use recorded game paths for the remaining vehicle and traffic checks.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -199,5 +201,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 11c | Added option, capacity and refresh checks | Pending | Measure startup, resets, compute time and reference error at equal memory and frame cost |
 | Matched comparisons | Added series, option and baseline-drift cases | Pending | No matched DXR archive or hardware results available here |
 | 10b comparison | Reviewed motion scratch bounds and added a diffuse evidence test | Pending | Await diffuse data before running the glossy case |
+| 9b lighting archive | Added archive round-trip, cut, upload and light transition checks | Pending | Measure both modes and compare against game archives |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
