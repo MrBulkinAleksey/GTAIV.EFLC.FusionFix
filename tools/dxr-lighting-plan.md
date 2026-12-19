@@ -168,6 +168,29 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **Startup mitigation** Separate optical surfaces from the composite shader in `dxrgbuffer.hlsli`, `dxrraster.inl` and `dxrreflections.hpp`. Reuse the finished primary owner word for exact optical reach and tag the intermediate HDR pixel in alpha. The split adds an FP16 store for optical colour and a foreground visibility check on eligible mirror guides. See [startup checks](dxr-scene.md#clearcoat-and-sky-checks). Compare the new driver timings and shared fence samples before attributing the stall to pipeline creation.
 
+### Live measurements on e11e7822
+
+The plugin reported `e11e782` on RX 7900 XT (RADV NAVI31), Wine, FSR 4.1.1 at 1920×1080 input and output. ResolveRasterOptics completed in 4.972 s and CompositeRaster in 14.746 s. During first activation the shared fences advanced through frames 4026–7294 for Hybrid and 7592–9037 for PT. Both modes became active with zero failed passes after about 55 s and 24 s respectively. The previous stall did not recur in this session. Its cause remains uncertain.
+
+At 17:28 in weather 0 the camera stayed at (-959.847, 896.430, 14.458), rotation (-1.883, 0, 68.463). Traffic moved. Hardware primary was on, experiments 114, user disable 0, effective disable 495744, sampling 95 and perf 0. Camera pressure reached 1.00 in each measured independent window. Game times cover 60 frames. Camera times use the last complete 60-frame helper window per capture with one periodic census frame. All times are in ms.
+
+| View | Game mean | Game p95 | Camera mean | Camera p95 | Direct | Bounce | Composite |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hybrid, target 20 | 33.260 | 35.063 | 27.759 | 29.206 | 4.655 | 9.003 | 8.038 |
+| PT, target 24 | 36.198 | 38.318 | 31.435 | 32.869 | 3.436 | 14.133 | 8.376 |
+| Hybrid repeat | 32.644 | 34.310 | 27.185 | 28.137 | 4.582 | 8.804 | 7.593 |
+| Regular with DXR effects | 15.584 | 17.577 | — | — | — | — | — |
+
+The parked car casts a stronger contact shadow in PT. Check the lower contrast on its wheels and headlights and the reduced haze on distant facades in both independent modes. Clearcoat alone took 3.765–4.258 ms inside composite. The second and third PT segments took 5.505 and 0.831 ms.
+
+Separate full census at 17:37 covered 84 Hybrid frames (65 at level 8) and 89 PT frames (all at level 8).
+
+- **3c** At level 8, amortized refresh costs were 0.279 ns per served sun lookup in Hybrid and 4.631/4.128 ns per static lamp lookup in Hybrid/PT. PT served no sun map lookups. Moving lights and windows need other scenes. Mesh NEE lit 0.41% and 0.57% of traced proposals respectively. Check linear contribution before changing the proposal distribution.
+- **5b and 8c** Of 70,686,520 starting PT paths, 52.36% reached segment two and 2.10% reached segment three. Mean length was 1.5446 with zero exit discrepancy. The second queue had 97.70% useful invocations. Its median intersection cost was 1.026 ms and the remaining shading and synchronization cost 4.640 ms. Prioritize the latter in matched replay.
+- **Screen reuse** Hybrid averaged 10.64 hits per 292,947 attempts and PT 4.48 per 127,196 across all levels. A separate 95 → 131167 → 95 run at 17:48 gave camera means of 27.874 → 29.232 → 28.787 ms in Hybrid and 32.586 → 32.323 → 33.223 ms in PT. Leave defaults unchanged given traffic variation and different responses by mode.
+
+See `log/gta-test/e11e7822-live-1797667115971/report.md` in the main checkout for screenshots, windows and counters. The exact driver version, scene hash, identical traffic replay and temporal comparisons remain outstanding.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -220,5 +243,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 7a guided emitter channels | Added sector and emitter weight identities and PT channel selection checks | Pending | Compare integrated energy with and without sector training on matched views |
 | ac88e761 live | Confirmed plugin revision and matching request and response serials | Unchecked | Regular view measured. Hybrid stalled before first timing. PT unavailable |
 | Optical split | Reviewed resource lifetime, dispatch order and guide conditions | Pending | Repeat cold startup on RADV, then compare panes, mirrors, fog and GPU cost |
+| e11e7822 live | Confirmed plugin revision, fence progress and PT exit totals | Unchecked | Both modes ran on RADV. One fixed view measured. Optical comparisons and matched replay remain open |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
