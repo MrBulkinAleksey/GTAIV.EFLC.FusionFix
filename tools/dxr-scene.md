@@ -4,7 +4,7 @@ Use the ASI and DX12 helper from the same package. The game supplies colour, dep
 
 ## How a surface is selected
 
-1. The helper classifies 8×8 tiles. It considers specular or wet pixels within 45 m where the host SSR mask leaves a gap. Surface lighting uses one rotating pixel per 2×2 block within 100 m. Budget pressure narrows that range to 60 m. Water with its own guide uses a separate pass.
+1. The helper classifies 8×8 tiles. It rejects reflection-only pixels with negligible specular weight or insufficient gloss before reconstructing position. Wet candidates still need a normal test. Lighting owners remain eligible on matte surfaces. It considers specular or wet pixels within 45 m where the host SSR mask leaves a gap. Surface lighting uses one rotating pixel per 2×2 block within 100 m. Budget pressure narrows that range to 60 m. Water with its own guide uses a separate pass.
 2. For a candidate requiring independent confirmation, the helper casts a camera ray through a narrow interval around the host depth. The half-width is 0.3% of eye distance clamped to 2.5–15 cm. The query checks alpha coverage and rejects disagreeing normals. Both effects share one result. For lighting alone a flat, opaque building can also confirm nearby pixels in the same 4×4 patch. They must agree on material and normal, lie within 25 cm of the sample and stay within 1.2 cm of its plane. This is approximate at coplanar seams. Reflection candidates always need their own confirmation.
 3. The compact G-buffer uses four bytes per allocated pixel. It holds a normal from the scene, host roughness and two eligibility bits. The host supplies fine normal detail and depth. The scene must still include off-screen objects to provide shadow casters and reflection hits.
 4. Sharp reflections use eight full-resolution depth steps and up to three refinements. With host SSR coverage the search reaches 2 m for receivers within 20 m. Without a mask it reaches 3–6 m within 35 m. Ambient occlusion and diffuse GI share a short screen segment within 18 m. A screen hit skips diffuse traversal and stays out of the GI reservoirs. Near sun shadows try the same depth crossing within 1.25 m for receivers closer than 18 m. Invalid crossings, disocclusions and screen edges leave the regular environment and DXR paths available. These searches run in the helper.
@@ -28,6 +28,12 @@ Each handoff requires the same effect on the preceding evaluated frame, usable c
 A change in host AO or SSGI coverage disables whole-sample reuse for that frame and reduces the corresponding history weight. Reflections, fog and unrelated lighting retain their history. Texture uploads can clear cached radiance independently of a camera cut. When indirect lighting is active, visibility uses the same validated subpixel history taps. Weak support fades at thin silhouettes.
 
 For a night-time regression check, face a shop sign and watch the shadow under the sign and the window over the awning. Compare mask 15 with 9 (host AO and SSGI), 11 (host SSGI) and 13 (host AO). Restore 15. With ray counters enabled, check `DXR continuity` over 300 frames for history resets and changes in host coverage. A steady view should keep the same owner across consecutive evaluations even under variable GPU load.
+
+## Profiling selective work
+
+- Compare `DXR early exits per frame` with `DXR selective per frame` and the classify GPU duration. A material rejection skips unprojection for a pixel that previously could fail later. It does not imply a saved DXR traversal.
+- Compare first blockers against single emitter queries. Check dimmer-controlled lenses and layered signs in front of opaque walls. Keep exposure, budget and camera position consistent.
+- For periodic CPU spikes compare `DXR.Collect.Static` with `DXR.Static.Scan`, `DXR.Static.Rank`, `DXR.Static.LodMeshes` and `DXR.Static.Instances`. The latter four measure pool traversal, visibility and sorting, parent selection and model resolution, and placement assembly. These are nested timings. Use a capture long enough for several refreshes and compare p95 and p99 frame times.
 
 ## Controls and verification
 
@@ -88,6 +94,8 @@ Vehicle paint uses foreground queries for environment fallback. Stable paint can
 Opaque edges, steep depth changes, interiors, invalid capture matrices, missing INTZ and maps older than two frames keep ordinary tracing. The colour and depth copy is 256 × 256.
 
 Adaptive tiled lighting tracks emitter visibility in a 16 × 16 screen grid. It records a subset of weak guide attempts and all successful samples. Eight observed misses can reduce weak proposals to one quarter of their original rate. Surviving samples carry reciprocal probability. Successful guides restore full local sampling on the next frame, subject to the global budget. Fast camera changes reset the grid. Compare signs coming into view and watch for increased noise in dim areas.
+
+A single guided layer only needs a blocker before the light. The query ends at the first qualifying hit and respects alpha and surface placement tolerance (1 mm for controlled emitters, 3 cm for ordinary layers). A black single layer needs no visibility query. Multiple layers keep nearest-hit ordering, including black occluding layers. The cosine path still resolves transmission.
 
 The sign sampling counters report how many world visibility queries followed guided emission rays and how many were avoided. Compare the surface GPU time with counters disabled after collecting these counts. A ray that reaches a light can still contribute zero if a wall blocks it. The game retains its original full-size map.
 

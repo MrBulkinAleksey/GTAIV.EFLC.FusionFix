@@ -6186,7 +6186,10 @@ namespace
         if (refreshStatic)
         {
             static const CpuScopes::Id staticId("DXR.Collect.Static");
+            static const CpuScopes::Id scanId("DXR.Static.Scan"), rankId("DXR.Static.Rank"),
+                lodId("DXR.Static.LodMeshes"), emitId("DXR.Static.Instances");
             const CpuScopes::Scope staticScope(staticId);
+            std::optional<CpuScopes::Scope> phase(std::in_place,scanId);
             staticCache.movingRoots.clear();
             buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, Collection::Static); });
             // Include both HD and LOD entries before grouping parents. The
@@ -6198,6 +6201,7 @@ namespace
                             Collection::Static, animatedPool->GetIndex(slot));
             const uint32_t objBeforeDummy = stats.objects;
             dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, Collection::Static); });
+            phase.emplace(rankId);
             constexpr float nearDistanceSquared = 45.0f * 45.0f;
             constexpr uint64_t visibilityGraceMs = 2000;
             std::erase_if(staticCache.visibleUntil, [now](const auto& entry) { return entry.second <= now; });
@@ -6255,6 +6259,7 @@ namespace
                 if (a.priority != b.priority) return a.priority < b.priority;
                 return a.distance != b.distance ? a.distance < b.distance : a.candidate->entity < b.candidate->entity;
             });
+            phase.emplace(lodId);
             struct BuildingLodGroup
             {
                 const Candidate* parent = nullptr;
@@ -6262,31 +6267,48 @@ namespace
                 bool useParent = false;
                 bool protectedDetail = false;
                 bool hasEmissionDetail = false;
+                bool hasWorldDetail = false;
                 uint32_t transition = 0;
                 uint8_t nativeAlpha = 0;
                 float nearest = 1.e9f;
             };
+            // Resolve links once, after sorting the compact keys. References
+            // into lodGroups and byModel survive rehash and neither map erases
+            // entries during these passes.
+            struct Selection
+            {
+                const Candidate* candidate;
+                BuildingLodGroup* group = nullptr;
+                BuildingLodGroup* root = nullptr;
+                const MeshList* meshes = nullptr;
+            };
+            std::vector<Selection> selections;
+            selections.reserve(ranked.size());
             std::unordered_map<uintptr_t, BuildingLodGroup> lodGroups;
+            lodGroups.reserve(ranked.size() / 4);
             for (const auto& item : ranked)
             {
                 const auto& candidate = *item.candidate;
+                auto& selected = selections.emplace_back(Selection{&candidate});
                 if (candidate.parent)
                 {
                     auto& g = lodGroups[candidate.parent];
+                    selected.group = &g;
                     g.keepDetail |= !(candidate.flags & Protocol::InstanceFlags::Building);
                     g.nearest = (std::min)(g.nearest, candidate.distanceSquared);
                     g.protectedDetail |= staticCache.visibleUntil.contains(candidate.entity);
-                    const auto alpha = SceneCEBase() ? Read<uint8_t>(candidate.entity + 0x63) : uint8_t(255);
+                    const auto alpha = game ? Read<uint8_t>(candidate.entity + 0x63) : uint8_t(255);
                     g.nativeAlpha = (std::max)(g.nativeAlpha, alpha);
                 }
             }
-            for (const auto& item : ranked)
+            for (auto& item : selections)
             {
                 const auto& candidate = *item.candidate;
-                const auto group = lodGroups.find(candidate.entity);
-                if (group == lodGroups.end())
+                const auto root = lodGroups.find(candidate.entity);
+                if (root == lodGroups.end())
                     continue;
-                auto& g = group->second;
+                auto& g = root->second;
+                item.root = &g;
                 if (candidate.flags & Protocol::InstanceFlags::Building)
                 {
                     const float distance = std::sqrt((std::min)(candidate.distanceSquared,g.nearest));
@@ -6307,55 +6329,57 @@ namespace
                     }
                 }
                 // A higher LOD may cover several groups. Only replace groups of leaf buildings.
-                if (candidate.parent)
-                    lodGroups.at(candidate.parent).keepDetail = true;
+                if (item.group) item.group->keepDetail = true;
             }
 
-            std::unordered_set<uintptr_t> staticLodParents;
-            for (const auto& item : ranked)
+            for (auto& item : selections)
             {
                 const auto& candidate = *item.candidate;
-                const auto group = lodGroups.find(candidate.parent);
-                if (group != lodGroups.end() && group->second.parent && !group->second.keepDetail)
+                auto* group = item.group;
+                if (group && group->parent && !group->keepDetail)
                 {
-                    if (!group->second.useParent)
+                    if (!group->useParent)
                     {
-                        const auto& parent = *group->second.parent;
+                        const auto& parent = *group->parent;
                         const auto& meshes = resolveModelMeshes(parent);
-                        group->second.useParent = std::ranges::any_of(meshes,
+                        group->useParent = std::ranges::any_of(meshes,
                             [](const auto& mesh) { return !mesh->decal && !mesh->storefront; });
-                        group->second.keepDetail = !group->second.useParent;
+                        group->keepDetail = !group->useParent;
                     }
-                    if (group->second.useParent && !group->second.transition)
+                    if (group->useParent && !group->transition)
                         continue;
                 }
                 const auto& meshes = resolveModelMeshes(candidate);
-                if (group == lodGroups.end()) continue;
+                item.meshes = &meshes;
+                if (!group) continue;
                 if (hasWorldGeometry(meshes))
-                    staticLodParents.insert(candidate.parent);
+                    group->hasWorldDetail = true;
                 else if (std::ranges::any_of(meshes, [](const auto& mesh) { return mesh->emissiveOnly; }))
-                    group->second.hasEmissionDetail = true;
-                else if (group->second.useParent)
-                    group->second.transition = 0; // keep the parent solid if a child failed to stream
+                    group->hasEmissionDetail = true;
+                else if (group->useParent)
+                    group->transition = 0; // keep the parent solid if a child failed to stream
             }
+            phase.emplace(emitId);
             staticCache.instances.clear();
             staticCache.movingParts.clear();
             staticCache.signTracks.clear();
             staticCache.storefronts.clear();
             staticCache.instances.reserve(staticCandidates.size() * 2);
             uint32_t omittedLod = 0;
-            for (const auto& item : ranked)
+            for (const auto& item : selections)
             {
                 const auto& candidate = *item.candidate;
-                const auto group = lodGroups.find(candidate.parent);
-                if (group != lodGroups.end() && group->second.useParent && !group->second.transition)
+                const auto* group = item.group;
+                // A later child can cancel a fade after an earlier child
+                // already resolved its meshes. Recheck the final group state.
+                if (!item.meshes || (group && group->useParent && !group->transition))
                 {
                     ++stats.buildingsReplacedByLod;
                     continue;
                 }
-                const auto root = lodGroups.find(candidate.entity);
-                const bool blending = root != lodGroups.end() && root->second.useParent && root->second.transition;
-                if ((root==lodGroups.end() || !root->second.useParent) && staticLodParents.contains(candidate.entity))
+                const auto* root = item.root;
+                const bool blending = root && root->useParent && root->transition;
+                if (root && !root->useParent && root->hasWorldDetail)
                 {
                     ++omittedLod;
                     continue;
@@ -6363,9 +6387,9 @@ namespace
                 // Separate window/sign drawables can consist entirely of emission.
                 // Their LOD quads sit in front of the simplified facade. Retire
                 // only that layer, preserving any solid parent geometry.
-                const bool omitEmission = root != lodGroups.end() && !root->second.useParent && root->second.hasEmissionDetail;
+                const bool omitEmission = root && !root->useParent && root->hasEmissionDetail;
                 const bool isDummy = (candidate.flags & Protocol::InstanceFlags::Object) != 0;
-                for (const auto& mesh : resolveModelMeshes(candidate))
+                for (const auto& mesh : *item.meshes)
                 {
                     if (omitEmission && mesh->emissiveOnly) continue;
                     if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
@@ -6379,7 +6403,7 @@ namespace
                     instance.mesh = mesh;
                     // Parent and children form one visibility transaction, including
                     // both halves of a native cross-fade.
-                    if (!mesh->storefront && !mesh->buildingBone && (candidate.parent || root != lodGroups.end()))
+                    if (!mesh->storefront && !mesh->buildingBone && (candidate.parent || root))
                     {
                         const auto family = candidate.parent ? candidate.parent : candidate.entity;
                         instance.placementSet = staticCache.swaps.Placement(uint32_t(family));
@@ -6387,10 +6411,10 @@ namespace
                     }
                     if (!mesh->storefront && !mesh->decal)
                     {
-                        if (blending && (mesh->emissiveOnly || staticLodParents.contains(candidate.entity)))
-                            instance.surfaceOverride = root->second.transition | Protocol::SurfaceFlags::LodParent;
-                        else if (group != lodGroups.end() && group->second.useParent)
-                            instance.surfaceOverride = group->second.transition;
+                        if (blending && (mesh->emissiveOnly || root->hasWorldDetail))
+                            instance.surfaceOverride = root->transition | Protocol::SurfaceFlags::LodParent;
+                        else if (group && group->useParent)
+                            instance.surfaceOverride = group->transition;
                     }
                     instance.surfaceOverride |= candidate.surface;
                     if (!isDummy && mesh->emissive && mesh->signMaterial.Bound() && !mesh->IsSignal())

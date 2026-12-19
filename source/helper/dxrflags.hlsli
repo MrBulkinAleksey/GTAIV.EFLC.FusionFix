@@ -16,7 +16,7 @@ static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 static DXR_SHARED const DXR_UINT ReflectSurface = 1u << 30;
 static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
-static DXR_SHARED const DXR_UINT EventCount = 76u;
+static DXR_SHARED const DXR_UINT EventCount = 80u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
 // Return the row-major pixel inside an 8x8 group. Pack all sixteen
@@ -42,6 +42,13 @@ DXR_SHARED DXR_UINT ReceiverMask(float distanceToEye, float pressure, bool refle
     if (!(distanceToEye > 0.01f)) return 0u;
     return (reflection && distanceToEye < 45.0f ? ReflectSurface : 0u) |
            (lighting && distanceToEye < 100.0f - 40.0f * pressure ? LightSurface : 0u);
+}
+
+// Wet surfaces still need a normal test after this cheap upper bound.
+DXR_SHARED bool MayReflect(float specular, float visibility, float gloss, float cutoff, float wetness)
+{
+    return specular >= (0.5f / 255.0f) && visibility >= (0.5f / 255.0f) &&
+        (gloss > cutoff || (wetness > 0.0f && gloss > 0.20f));
 }
 
 // Keep lighting-only requests independent of host gloss. In particular

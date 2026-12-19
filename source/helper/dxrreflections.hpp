@@ -1967,6 +1967,8 @@ namespace DxrReflections
             if (!profile || ++profiles < 300) return;
             log("DXR continuity over %u frames: %llu history resets, %llu host AO changes, %llu host GI changes, %llu guide feedback frames",
                 profiles, events[72], events[73], events[74], events[75]);
+            log("DXR early exits per frame: %llu pixels before unprojection, %llu single emitter queries, %llu black guides, %llu first blockers",
+                events[76]/profiles, events[77]/profiles, events[78]/profiles, events[79]/profiles);
             log("DXR per frame: %llu compacted tiles, %llu receivers, %.1f%% covered by SSR, rays %llu primary, "
                 "%llu glass visibility, %llu glass reflection, %llu diffuse/AO, %llu shadows, %llu emissive, %.1f%% cache hits (%llu probes)",
                 events[0]/profiles, events[9]/profiles, events[9] ? events[1]*100.0/events[9] : 0.0,

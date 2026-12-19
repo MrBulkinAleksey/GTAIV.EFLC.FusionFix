@@ -438,11 +438,7 @@ float ReceiverRoughness(float4 spec, float3 worldNormal, out bool reflective)
     // Match SSR.fx::SSRSurfaceWeight exactly: SSR_PS multiplies the final reflection (SSR + DXR) by surfaceWeight,
     // which is 0 when min(spec.r, spec.b) == 0, when dry and gloss <= glossCutoff (0.50), or when wet and
     // (worldNormal.z <= 0.75 || gloss <= 0.20). Skipping those pixels avoids tracing rays that are discarded anyway.
-    if (min(spec.r, spec.b) < (0.5 / 255.0))
-    {
-        reflective = false;
-        return 0.95;
-    }
+    // MayReflect has already rejected negligible specular or visibility.
     float gloss = spec.g;
     const bool dryReflective = gloss > glossCutoff;
     const bool wetReflective = wetness > 0.0 && worldNormal.z > 0.75 && gloss > 0.20;
@@ -833,10 +829,10 @@ float3 ControlledVertex(uint rgba, uint base)
 
 // Distance-only queries retain alpha testing. Neither AO nor emissive occlusion
 // needs material maps, geometric normals or previous transforms after the hit.
-bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false)
+bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false, uint rayFlags = RAY_FLAG_NONE)
 {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+    q.TraceRayInline(scene, rayFlags, WorldMask, ray);
     while (q.Proceed())
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
@@ -1102,9 +1098,34 @@ float4 TraceMeshLighting(RayDesc ray, float solidDistance, out float firstDistan
     {
         ray.TMax = hits.depths[hits.count-1u];
         if (hits.depths[0] > ray.TMax) return float4(0,0,0,1);
-        float solidT;
-        CountEvent(32);
-        if (TraceDistance(ray,solidT)) blocker = solidT;
+        // A single guide needs only a yes/no visibility test up to the
+        // overlay tolerance. Keep nearest-hit ordering for layered signs.
+        const bool single = hits.count == 1u;
+        RayDesc visibility = ray;
+        if (single)
+        {
+            if (!any(hits.layers[0].rgb > 0.0))
+            {
+                CountEvent(78);
+                return float4(0,0,0,1);
+            }
+            visibility.TMax = SingleEmitterLimit(ray.TMax,(hits.controlled & 1u) != 0u);
+        }
+        if (visibility.TMax >= visibility.TMin)
+        {
+            float solidT;
+            CountEvent(32);
+            if (single) CountEvent(77);
+            if (TraceDistance(visibility,solidT,false,single ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE))
+            {
+                if (single)
+                {
+                    CountEvent(79);
+                    return float4(0,0,0,1);
+                }
+                blocker = solidT;
+            }
+        }
     }
     float4 result = float4(0,0,0,1);
     float3 transmission = 1.0;
@@ -4545,14 +4566,15 @@ bool IsSsrSkipped(uint2 coord)
 [numthreads(64, 1, 1)]
 void ResetTiles(uint index : SV_GroupIndex)
 {
-    // The last four counters hold per-frame states, written once.
-    for (uint j = index; j < LENS_START - 4u; j += 64u) workList[j] = 0;
-    if (index == 0u && (flags & FlagProfile))
+    // Slots 72..75 are per-frame states. All other counters start at zero.
+    for (uint j = index; j < LENS_START; j += 64u)
     {
-        workList[72] = (flags & FlagHistoryValid) ? 0u : 1u;
-        workList[73] = (changedCoverage & FlagScreenAO) ? 1u : 0u;
-        workList[74] = (changedCoverage & FlagScreenGI) ? 1u : 0u;
-        workList[75] = guideFeedback == 2u ? 1u : 0u;
+        uint value = 0u;
+        if (j == 72u) value = (flags & FlagHistoryValid) ? 0u : 1u;
+        if (j == 73u) value = (changedCoverage & FlagScreenAO) ? 1u : 0u;
+        if (j == 74u) value = (changedCoverage & FlagScreenGI) ? 1u : 0u;
+        if (j == 75u) value = guideFeedback == 2u ? 1u : 0u;
+        workList[j] = value;
     }
     if (guideFeedback)
     {

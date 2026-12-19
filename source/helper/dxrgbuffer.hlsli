@@ -31,14 +31,21 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     relative = host = 0.0;
     const bool lighting = (flags & (FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion |
         FlagDiffuseGI | FlagEmissive | FlagProbes)) && all(p == LightingPixel(p >> 1u));
-    if (!lighting && !(flags & FlagReflections)) return 0u;
+    float4 spec = 0.0;
+    if (flags & FlagReflections) spec = gbufferSpecular[p];
+    bool candidate = (flags & FlagReflections) && MayReflect(spec.r,spec.b,spec.g,glossCutoff,wetness);
+    if (!lighting && !candidate)
+    {
+        CountEvent(76);
+        return 0u;
+    }
     if (waterFlags && waterGuide[p].z > 0.0) return 0u;
     bool valid;
     relative = RelativeWorldAt(int2(p),valid);
     float d2 = dot(relative, relative);
     if (!valid || !(d2 > 0.0001 && d2 < 10000.0)) return 0u;
     float distanceToEye = sqrt(d2);
-    const uint possible = ReceiverMask(distanceToEye,budgetPressure,(flags & FlagReflections) != 0u,lighting);
+    const uint possible = ReceiverMask(distanceToEye,budgetPressure,candidate,lighting);
     if (!possible) return 0u;
     host = DecodeGBufferNormal(gbufferNormal[p]);
     if (dot(host, relative) > 0.0) host = -host;
@@ -48,7 +55,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     if (possible & ReflectSurface)
     {
         bool reflective;
-        rough = ReceiverRoughness(gbufferSpecular[p],host,reflective);
+        rough = ReceiverRoughness(spec,host,reflective);
         if (reflective)
         {
             CountEvent(9);

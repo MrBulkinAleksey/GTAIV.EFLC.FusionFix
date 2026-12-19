@@ -913,6 +913,17 @@ TEST(scene_emitter_layer_ranges_and_blocker_tolerance)
     const float rear=GuideFactor(p,q,EmitterOverlap(14.f,13.f));
     CHECK(std::abs(front-1.f/3.f)<1e-6f && rear==0.5f);
     CHECK(EmitterTolerance(true)<0.01f && EmitterTolerance(false)>0.01f);
+    for (float distance : {0.035f,0.07f,0.25f,1.f,4.f,16.f})
+    {
+        for (bool controlled : {false,true})
+        {
+            const float limit = SingleEmitterLimit(distance,controlled);
+            CHECK(limit + EmitterTolerance(controlled) < distance);
+            CHECK(distance - limit < EmitterTolerance(controlled) + 0.000005f);
+        }
+    }
+    CHECK(SingleEmitterLimit(0.055f,false) < 0.035f);
+    CHECK(SingleEmitterLimit(0.055f,true) > 0.035f);
     for (unsigned mask=0;mask<16;++mask)
         for (unsigned slot=0;slot<4;++slot)
             for (unsigned controlled=0;controlled<2;++controlled)
@@ -1084,6 +1095,13 @@ TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)
 TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
 {
     using namespace DxrReflections;
+    CHECK(!MayReflect(0.f,1.f,1.f,0.5f,1.f));
+    CHECK(!MayReflect(1.f,0.f,1.f,0.5f,1.f));
+    CHECK(!MayReflect(1.f,1.f,0.5f,0.5f,0.f));
+    CHECK(!MayReflect(1.f,1.f,0.20f,0.5f,1.f));
+    CHECK(MayReflect(1.f,1.f,0.21f,0.5f,1.f));
+    CHECK(MayReflect(1.f,1.f,0.19f,0.1f,0.f));
+    CHECK(MayReflect(1.f/255.f,1.f/255.f,0.51f,0.5f,0.f));
     CHECK(ReceiverRequest(0u,242u) == 0u);
     CHECK(ReceiverRequest(LightSurface,242u) == LightSurface);
     CHECK(ReceiverRequest(ReflectSurface | LightSurface,17u) ==

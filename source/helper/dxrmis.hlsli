@@ -78,6 +78,13 @@ DXR_MIS float EmitterTolerance(bool controlled)
     return controlled ? 0.001f : 0.03f;
 }
 
+// Stay just inside the strict blocker boundary even when TMax is inclusive.
+// The extra margin is below four micrometres at the 16 m guide range.
+DXR_MIS float SingleEmitterLimit(float distanceToLayer, bool controlled)
+{
+    return distanceToLayer - EmitterTolerance(controlled) - distanceToLayer * 2.0e-7f;
+}
+
 DXR_MIS DXR_MIS_UINT InsertControlBit(DXR_MIS_UINT mask, DXR_MIS_UINT slot, bool controlled)
 {
     // Match insertion into the four depth-sorted layers, evicting the last.
