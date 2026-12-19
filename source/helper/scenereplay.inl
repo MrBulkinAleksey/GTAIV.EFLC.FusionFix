@@ -287,7 +287,8 @@ namespace SceneReplay
     };
 
     void ReadTarget(Device& device, ID3D12Resource* target, ComPtr<ID3D12Resource>& buffer,
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT& layout)
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT& layout,
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     {
         const auto d = target->GetDesc();
         UINT64 bytes = 0;
@@ -309,7 +310,7 @@ namespace SceneReplay
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition.pResource = target;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barrier.Transition.StateBefore = state;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         cmd->ResourceBarrier(1,&barrier);
         D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
@@ -585,6 +586,51 @@ namespace SceneReplay
         std::memcpy(frame.PreviousJitter,frame.Jitter,sizeof(frame.Jitter));
         frame.Flags &= ~RS::ReflectionFlags::ResetCache;
         frame.Flags |= RS::ReflectionFlags::HistoryValid;
+    }
+
+    void SaveGuides(Player& player, const Path& root, unsigned source, const RS::Archive::Record& record)
+    {
+        const auto dir = root/std::to_string(source);
+        Require(std::filesystem::create_directory(dir),"cannot create guide frame");
+        auto manifest = Open(dir/"guides.csv",L"wbx");
+        auto* csv = manifest.get();
+        const auto& f = *player.camera.Frame();
+        std::fprintf(csv,"source,frame,width,height,gi_mode,jitter_x,jitter_y,near,far,fov_y,channel,format,bytes\n");
+        ComPtr<ID3D12Resource> buffer;
+        bool available = player.camera.VisitReconstruction([&](const char* name, ID3D12Resource* image,
+            D3D12_RESOURCE_STATES state, UINT giMode) {
+            Require(image!=nullptr,"missing guide");
+            const auto d = image->GetDesc();
+            Require(d.Width>=record.width && d.Height>=record.height,"guide rectangle exceeds texture");
+            unsigned stride = 0;
+            switch (d.Format)
+            {
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: stride=8; break;
+            case DXGI_FORMAT_R16G16_FLOAT:
+            case DXGI_FORMAT_R32_FLOAT: stride=4; break;
+            case DXGI_FORMAT_R16_FLOAT: stride=2; break;
+            case DXGI_FORMAT_R8_UNORM: stride=1; break;
+            default: throw std::runtime_error("unsupported guide format");
+            }
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+            ReadTarget(player.device,image,buffer,layout,state);
+            auto file=Open(dir/(std::string(name)+".bin"),L"wbx");
+            void* mapped=nullptr;
+            Require(SUCCEEDED(buffer->Map(0,nullptr,&mapped)),"guide readback failed");
+            const size_t bytes = size_t(stride)*record.width;
+            const auto* data = static_cast<const uint8_t*>(mapped)+layout.Offset;
+            bool ok = true;
+            for (unsigned y=0;y<record.height && ok;++y)
+                ok = std::fwrite(data+size_t(y)*layout.Footprint.RowPitch,1,bytes,file.get())==bytes;
+            D3D12_RANGE none{};
+            buffer->Unmap(0,&none);
+            Require(ok && std::fclose(file.release())==0,"cannot write guide");
+            std::fprintf(csv,"%u,%u,%u,%u,%u,%.9g,%.9g,%.9g,%.9g,%.9g,%s,%u,%zu\n",
+                source,f.FrameIndex,record.width,record.height,giMode,f.Jitter[0],f.Jitter[1],f.NearClip,f.FarClip,
+                RS::Archive::VerticalFov(f.WorldToClip),name,unsigned(d.Format),bytes*record.height);
+        });
+        Require(available,"guide export requires an active NRD camera");
+        Require(!std::ferror(csv) && std::fclose(manifest.release())==0,"cannot write guide manifest");
     }
 
     void GeometryStudy(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
@@ -918,7 +964,15 @@ namespace SceneReplay
         player->camera.SetSamplingDomains(domains);
         player->camera.SetPathPolicy(policy);
         const wchar_t* channel = replay && argc>=11 ? argv[10] : reference && argc==7 ? argv[6] : nullptr;
-        if (channel && std::wstring_view(channel)!=L"beauty")
+        const bool guides = replay && channel && std::wstring_view(channel)==L"guides";
+        if (guides)
+        {
+            Require((mode==21u || mode==22u) && settings.upscale==RS::DX12::UpscalerBackend::None,
+                "guide export needs native Hybrid or PT");
+            Require(std::filesystem::create_directory(output),"guide export needs a new directory");
+            player->camera.SetExportGuides(true);
+        }
+        else if (channel && std::wstring_view(channel)!=L"beauty")
         {
             Require(mode==22u && settings.upscale==RS::DX12::UpscalerBackend::None,
                 "diagnostic output needs native PT");
@@ -995,7 +1049,15 @@ namespace SceneReplay
                 continue;
             }
             // Always consume preceding uploads, even for single-frame exports.
-            if (i+history>=last) drawn = player->Draw(r,settings,!drawn);
+            if (i+history>=last)
+            {
+                drawn = player->Draw(r,settings,!drawn);
+                if (guides)
+                {
+                    Require(drawn,"no camera for guide frame");
+                    SaveGuides(*player,output,i,r);
+                }
+            }
         }
         if (blas)
         {
@@ -1003,6 +1065,7 @@ namespace SceneReplay
             return 0;
         }
         Require(drawn,"no drawable geometry at selected frame");
+        if (guides) return 0;
         if (study)
         {
             GeometryStudy(*player,*packet,selected,settings,output,sweep,parameter);

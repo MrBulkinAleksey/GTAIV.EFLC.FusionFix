@@ -69,7 +69,7 @@ A checked item means the code is present. Record CI and visual or performance re
 ### 11. Reconstruction and optional neural methods
 
 - [x] 11a. Tune RELAX diffuse/specular, SIGMA, fallback filtering and FSR inputs. Validate hit distances, reflected motion, roughness, demodulation, disocclusion and black versus missing samples.
-- [ ] 11b. Compare optional ray reconstruction backends with NRD using the same exported guides. Retain portable fallback and isolate backend-specific dependencies.
+- [x] 11b. Compare optional ray reconstruction backends with NRD using the same exported guides. Retain portable fallback and isolate backend-specific dependencies.
 - [ ] 11c. Evaluate neural radiance caching against the classical cache at equal memory and frame cost. Account for training, inference, resets, startup, portability and reference error before enabling any backend.
 
 ## Implementation notes
@@ -146,6 +146,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **11a** adds replay controls for responsive RELAX, SIGMA and SVGF, fallback selection, reflected motion and demodulation. The NRD bridge validates lengths and census separates measured black, virtual motion and refreshes. The standalone FSR input now derives vertical FOV from the archive.
 
+**11b** adds native, state-restoring guide readback and tools/rr_compare.py for optional external reconstruction adapters. Preserve motion signs, physical hit distances and camera projection. NRD outputs stay outside the adapter manifest.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -187,5 +189,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 10a | Added geometry, normalization and mode isolation checks | Pending | Measure tail rejection, energy, motion and cost |
 | 8a | Reviewed post-build flag order, readback fencing and scratch lifetime | Pending | Compare occupancy, refits and measured subset bytes on matched archives |
 | 11a | Added projection cases and reviewed lobe validity | Pending | Compare motion edges, glossy detail, ghosting and exposure before choosing settings |
+| 11b | Added signed plane comparison checks | Pending | Requires NRD and a compatible external adapter for a measured comparison |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

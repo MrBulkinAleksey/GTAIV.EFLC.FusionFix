@@ -75,6 +75,8 @@ namespace RenderScene::DX12
             pass.SetAdapter(vendor,id,radv,cacheFolder);
         }
         void SetExportGuides(bool enable) { pass.SetExportGuides(enable); }
+        template<class Visit>
+        bool VisitReconstruction(Visit visit) const { return pass.VisitReconstruction(visit); }
         void SetPathPolicy(CameraPathPolicy policy) { pass.SetPathPolicy(policy); }
         void SetSamplingDomains(UINT domains) { pass.SetSamplingDomains(domains); }
         void SetCameraDiagnostic(UINT channel) { pass.SetCameraDiagnostic(channel); }

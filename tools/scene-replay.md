@@ -117,6 +117,19 @@ Each traced path should have one exit. `pt_exit_delta` subtracts all `pt_end_*` 
 
 `pt_trace_*_ns` divides summed wavefront pass time by the matching number of traces, including launch, shading, rejection and queue overhead. Inline runs lack separate intervals. Use regular-frame times in `summary.csv` for performance decisions.
 
+### Reconstruction adapters
+
+Export native frames and compare externally installed adapters on one sequence.
+
+```powershell
+& $helper --scene-replay street.ffscene guides 22 9 8 - - 95 guides 0
+python tools/rr_compare.py guides comparison --backend C:\adapters\reconstruct.exe
+```
+
+A new numbered subdirectory per source contains unpadded top-down DirectX planes. See `guides.csv` for DXGI format, dimensions, content jitter in pixels, projection, near/far and GI flags. Motion is previous UV minus current UV. Diffuse and specular input alpha carry hit lengths. View Z is linear, normals are world space and roughness is linear. Guide capture uses synchronous downloads and is unsuitable for benchmarking. Budget disk space for 75 bytes per pixel per frame.
+
+Omit `--backend` to validate and fingerprint inputs only. Each explicitly supplied adapter receives an absolute input JSON path and a new output directory. Process frames in order, resetting history when GI bit 2 is clear. Return `<source>/diffuse.bin` and `specular.bin` as RGBA16F in RELAX input space, plus `shadow.bin` as R8 UNORM in SIGMA output space. The report compares RGB and shadow differences to the captured NRD outputs. Use a high-sample reference separately to evaluate accuracy. No vendor reconstruction implementation ships with this tool.
+
 ### Offline BLAS study
 
 Run `$helper --scene-blas-study street.ffscene blas.csv 22 0 0` to count builds, refits, resident mesh classes and TLAS decisions across the recording. The last argument enables an isolated size query when set to 1. Use a separate run. Up to 64 new static opaque BLAS per packet request compacted sizes. The helper waits for the build fence and records the sums for that subset only. No acceleration structure is copied or replaced. Build flags and stalls change, so exclude size probes from timings. The camera census counts software alpha candidates and texture lookups independently of resident geometry classification.

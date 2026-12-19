@@ -395,6 +395,30 @@ namespace DxrReflections
         ID3D12Resource* RasterDiffuseAlbedo() const { return raster.diffuseAlbedo.Get(); }
         ID3D12Resource* RasterSpecularAlbedo() const { return raster.specularAlbedo.Get(); }
         ID3D12Resource* RasterNormalRoughness() const { return raster.normalRoughness.Get(); }
+        // The offline reader runs after submission and restores each tracked state.
+        template<class Visit>
+        bool VisitReconstruction(Visit visit) const
+        {
+            constexpr UINT required = RasterNrd | RasterExportGuides;
+            if ((raster.lastGiMode & required)!=required || raster.nrdPipeFailed) return false;
+            auto texture = [&](const char* name, const DxrNrd::TrackedTexture& t) {
+                visit(name,t.resource.Get(),t.state,raster.lastGiMode);
+            };
+            texture("motion",nrd.inMv);
+            texture("normal_roughness",nrd.inNormalRoughness);
+            texture("view_z",nrd.inViewZ);
+            texture("diffuse_hit",nrd.inDiffRadHit);
+            texture("specular_hit",nrd.inSpecRadHit);
+            texture("penumbra",nrd.inPenumbra);
+            visit("diffuse_albedo",RasterDiffuseAlbedo(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,raster.lastGiMode);
+            visit("specular_albedo",RasterSpecularAlbedo(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,raster.lastGiMode);
+            visit("surface_motion",RasterMotion(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,raster.lastGiMode);
+            visit("device_depth",RasterDepth(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,raster.lastGiMode);
+            texture("relax_diffuse",nrd.outDiffRadHit);
+            texture("relax_specular",nrd.outSpecRadHit);
+            texture("sigma_shadow",nrd.outShadow);
+            return true;
+        }
         bool Failed() const { return failed; }
         bool PipelinesPending() const { return pipelinesPending && !failed; }
 

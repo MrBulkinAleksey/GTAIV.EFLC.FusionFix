@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from tools.dxr_audit import PT_ENDS, cache_report
+from tools.rr_compare import compare_plane
 from tools.pt_compare import Sampling, emitter_comparison, energy_report, parse_sampling, stability_report
 
 
@@ -116,6 +117,19 @@ class PathReport(unittest.TestCase):
 
 
 class SamplingComparison(unittest.TestCase):
+    def test_reconstruction_uses_rgb_only_and_preserves_signed_differences(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = Path(folder)/"a.bin", Path(folder)/"b.bin"
+            a.write_bytes(struct.pack("<4e", 1, 0, 0, 21))
+            b.write_bytes(struct.pack("<4e", 0, 0, 0, 2))
+            self.assertAlmostEqual(compare_plane(a, b, False)["mean_delta"], -1/3)
+            b.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                compare_plane(a, b, False)
+            a.write_bytes(bytes([0]))
+            b.write_bytes(bytes([255]))
+            self.assertEqual(compare_plane(a, b, True)["rmse"], 1)
+
     def test_domain_mask_validation_and_filenames(self):
         self.assertEqual(parse_sampling("95:7"), parse_sampling("95"))
         self.assertEqual(parse_sampling("536871007:64").tag, "536871007-d64")
