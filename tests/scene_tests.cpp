@@ -577,6 +577,7 @@ TEST(scene_lighting_retains_static_geometry_and_separates_light_motion_from_cuts
         CHECK(f.Sampling==RS::CameraSampling::Interactive);
         CHECK(packet->InstanceCount==36 && !packet->DynamicCount);
         CHECK(packet->Instances[0].MaterialSlots==(LightingStudy::Matte<<16));
+        CHECK(packet->Instances[0].Flags & RS::InstanceFlags::Masonry);
         CHECK(packet->Instances[35].Flags & RS::InstanceFlags::Emissive);
         const bool cut = i==0 || i==64 || i==128;
         CHECK(bool(f.Flags & RS::ReflectionFlags::HistoryValid)==!cut);
@@ -1438,6 +1439,9 @@ TEST(scene_tail_reservoir_rejects_mismatched_paths_and_bounds_jacobians)
     CHECK(p.Valid(1048671));
     p.study|=StudyPathGuide;
     CHECK(!p.Valid(1048671));
+    CHECK(TailMinimumRoughness(RS::InstanceFlags::Masonry)==0.67f);
+    CHECK(TailMinimumRoughness(RS::InstanceFlags::Pavement)==0.72f);
+    CHECK(TailMinimumRoughness(0)==0.72f);
     CHECK(TailJacobian(0,0)==0 && TailJacobian(1,0.49f)==0 && TailJacobian(1,2.01f)==0);
     CHECK(TailJacobian(1,0.5f)==0.5f && TailJacobian(1,2)==2);
     for (float j : {0.5f,1.f,2.f})

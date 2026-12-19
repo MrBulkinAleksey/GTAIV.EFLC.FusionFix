@@ -50,7 +50,7 @@ namespace LightingStudy
         // Legacy specular maps use green for gloss. Leave the walls eligible
         // for the broad dielectric path and the shop floor for glossy paths.
         uint32_t slot = 0;
-        for (auto color : {0xffabababu,0xff4848c0u,0xffbc7840u,0xff000030u,0xff00ac55u,0xffeeeeeeu,0xff3090ffu})
+        for (auto color : {0xffabababu,0xff4848c0u,0xffbc7840u,0xff000030u,0xff006555u,0xffeeeeeeu,0xff3090ffu})
         {
             std::array<uint32_t,16> pixels;
             pixels.fill(color);
@@ -73,7 +73,7 @@ namespace LightingStudy
             item.AlbedoRgb8 = 0xffffffu;
             if (mesh==Cube)
             {
-                item.Flags = I::StaticArchitecture;
+                item.Flags = I::StaticArchitecture | (finish==Matte ? I::Masonry : 0u);
                 item.MaterialSlots = finish << 16;
             }
             else if (mesh==Pane)

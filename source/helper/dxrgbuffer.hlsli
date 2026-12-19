@@ -789,11 +789,11 @@ bool OrdinaryDiffuseReceiver(HitInfo h)
 
 // Only rough, uncoated dielectrics have a sufficiently broad reflection
 // to use the environment lobe. Keep wet roads and authored PBR on DXR.
-bool BroadDielectric(HitInfo h)
+bool BroadDielectric(HitInfo h, float minimumRoughness = 0.72)
 {
     return SurfaceIsStaticMatte(h) && !h.customPbr &&
         !h.vehicleOwner && !h.coatCode && !h.flakes && !(h.family & (1u|2048u|4096u|16384u)) &&
-        h.roughness >= 0.72 && h.specular <= 0.08 && (h.dry || wetness <= 0.05);
+        h.roughness >= minimumRoughness && h.specular <= 0.08 && (h.dry || wetness <= 0.05);
 }
 
 bool HybridMatte(HitInfo h)
@@ -1868,6 +1868,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
 {
     float3 priorSum = sum;
     float cosineReach = ray.TMax;
+    uint tailInstance = 0u;
     bool found, cached = false;
     float3 light = 0.0;
     h = (HitInfo)0;
@@ -1917,6 +1918,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
 #if defined(DXR_SPLIT_SECOND) || defined(DXR_SPLIT_FIRST)
             transform = InstanceTransform(endpoint.instanceId);
 #endif
+            tailInstance = endpoint.instanceId;
             found = EvaluateSurface(ray,!glossy || k>0u,endpoint,transform,h,width);
         }
         if (found && (hybridInfo.x & HybridCensus))
@@ -1953,7 +1955,7 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         if (fraction > 0.0) RasterCount(12u);
     }
     [branch] if (tailReceiver && !glossy && found && !cached && k == 1u && steps == 2u)
-        light = ReconnectTail(tailReceiver,p,n,ray,h,light,seed,connection);
+        light = ReconnectTail(tailReceiver,tailInstance,p,n,ray,h,light,seed,connection);
     // Keep analytic fog on the fast path. Attenuate the endpoint and any
     // continuation by all intervening panes and emissive surface coverage.
     float4 air = SegmentAir(ray,reach,fastDiffuse);

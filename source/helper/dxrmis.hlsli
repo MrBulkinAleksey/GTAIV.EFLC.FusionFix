@@ -104,6 +104,13 @@ DXR_MIS float SectorRatio(float mass, float total)
     return total > 0.0f ? 0.5f+4.0f*mass/total : 1.0f;
 }
 
+// Coarse diffuse hits skip the finish map. Their dry masonry model
+// bottoms out at 0.67, below the general broad dielectric threshold.
+DXR_MIS float TailMinimumRoughness(DXR_MIS_UINT family)
+{
+    return (family & 524288u) ? 0.67f : 0.72f;
+}
+
 DXR_MIS float TailJacobian(float previous, float current)
 {
     if (previous < 0.00001f || current < 0.00001f) return 0.0f;

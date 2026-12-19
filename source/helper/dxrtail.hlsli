@@ -3,7 +3,7 @@
 uint TailReceiver(HitInfo h, uint k, bool previousGlossy, uint index)
 {
     if (!CameraStudyEnabled(StudyDiffuseTail) || k != 1u ||
-        !h.staticBuilding || !BroadDielectric(h) || !h.faceOct ||
+        !h.staticBuilding || !BroadDielectric(h,TailMinimumRoughness(h.family)) || !h.faceOct ||
         dot(h.worldNormal,RayFace(h)) < 0.995) return 0u;
     // A rough glossy prefix keeps this frame's GGX direction, PDF and
     // throughput. Only the following cosine link can change. Its primary
@@ -21,11 +21,11 @@ uint TailReceiver(HitInfo h, uint k, bool previousGlossy, uint index)
     return 1u+(Hash(h.triangleKey ^ Hash(h.meshKey))&0x7ffffu)+(previousGlossy ? 0x80000u : 0u);
 }
 
-float3 ReconnectTail(uint receiver, uint2 pixel, float3 n, RayDesc ray, HitInfo h,
+float3 ReconnectTail(uint receiver, uint targetInstance, uint2 pixel, float3 n, RayDesc ray, HitInfo h,
     float3 fresh, uint seed, out float4 connection)
 {
     connection = 0.0;
-    if (!receiver || !(giMode & RasterWorldCache) || !BroadDielectric(h) ||
+    if (!receiver || !(giMode & RasterWorldCache) || !BroadDielectric(h,TailMinimumRoughness(h.family)) ||
         !h.staticBuilding || !h.faceOct || h.t < 0.25 || any(h.paneOffset != 0.0) ||
         !all(isfinite(fresh)) || any(fresh < 0.0) || any(abs(resolvedMotion[pixel]*float2(renderSize))>0.25))
         return fresh;
@@ -48,12 +48,13 @@ float3 ReconnectTail(uint receiver, uint2 pixel, float3 n, RayDesc ray, HitInfo 
         worldBounce[address].xyz = uint3(key,asuint(geometry),h.faceOct);
         worldBounce[address+1u] = uint4(asuint(vertex),stamp);
         worldBounce[address+2u] = uint4(asuint(fresh),h.triangleKey);
-        worldBounce[address+3u] = uint4(asuint(ray.Origin),0u);
+        worldBounce[address+3u] = uint4(asuint(ray.Origin),targetInstance);
         SamplingEvent(TailStored);
     }
     uint4 header = worldBounce[old];
     if (header.w != frame-1u || header.x != key) return fresh;
-    float3 shift = asfloat(worldBounce[old+3u].xyz)-ray.Origin;
+    uint4 origin = worldBounce[old+3u];
+    float3 shift = asfloat(origin.xyz)-ray.Origin;
     if (dot(shift,shift)>0.01 || abs(dot(n,shift))>0.005) return fresh;
     uint4 target = worldBounce[old+1u];
     float3 at = asfloat(target.xyz);
@@ -80,6 +81,9 @@ float3 ReconnectTail(uint receiver, uint2 pixel, float3 n, RayDesc ray, HitInfo 
     float3x4 transform;
     if (!IntersectMaterial(link,RAY_FLAG_NONE,true,false,surface,transform,WorldMask) ||
         surface.moving || abs(surface.t-distanceHit)>tolerance) return fresh;
+    // Triangle offsets are shared by all placements of a BLAS. Reject a
+    // different instance even when its primitive and distance coincide.
+    if (surface.instanceId != origin.w) return fresh;
     uint4 previous = worldBounce[old+2u];
     if (instanceMeta.Load(surface.instanceId*MetaStride)+surface.primitiveId != previous.w) return fresh;
     SamplingEvent(TailVisible);
