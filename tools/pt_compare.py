@@ -50,7 +50,7 @@ def parse_sampling(text):
         raise argparse.ArgumentTypeError("expected MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]")
     selection = Sampling(*map(int, parts), study=int(suffix or 0))
     flags = selection.study
-    if (flags & ~65535 or (flags & (768 | 16384) and not selection.mask & (1 << 20)) or
+    if (flags & ~524287 or (flags & (768 | 16384) and not selection.mask & (1 << 20)) or
             (flags & 32768 and not flags & 16384) or
             (flags & 16384 and (flags & 768 or selection.mask & ((1 << 16) | (3 << 27)))) or
             (flags & 512 and (selection.path_depth != 2 or flags & 256)) or
@@ -166,6 +166,50 @@ def stability_report(path, selection, frame, mode, budget, timings=()):
     return result
 
 
+def bracket_report(results, variant):
+    """Use adjacent baselines to expose drift. Never normalize across quality changes."""
+    for i in range(1, len(results)-1, 2):
+        before, sample, after = results[i-1:i+2]
+        same = all(before[k] == sample[k] == after[k] for k in
+                   ("source", "mode", "width", "height", "camera_budget_ms", "camera_levels"))
+        fixed = same and len(sample["camera_levels"].split()) == 1
+        row = dict(variant=str(variant), file=sample["file"], before=before["file"], after=after["file"],
+                   fixed_level=int(fixed), levels=sample["camera_levels"])
+        for metric in ("p50_ms", "p95_ms"):
+            base = (before[metric] + after[metric]) / 2
+            row["base_" + metric] = base
+            row["drift_" + metric] = after[metric] - before[metric]
+            row["delta_" + metric] = sample[metric] - base if fixed else None
+        yield row
+
+
+def series_report(path, selection, frame, mode, budget, profile, trajectory):
+    """Keep cold and moving samples separate from the steady benchmark."""
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = [r for r in csv.DictReader(stream) if r["stat"] == "sample"]
+    if not rows or (not trajectory and len(rows) != 60):
+        raise ValueError(f"{path}: incomplete series")
+    if trajectory and frame and len(rows) != frame:
+        raise ValueError(f"{path}: incomplete trajectory")
+    results = []
+    for i, row in enumerate(rows):
+        metadata = camera_metadata([row], path, selection, i+1 if trajectory else frame, mode, budget,
+                                   ("camera_level", "camera_budget_ms", "world_cache_bytes"))
+        if profile and int(row["census"]) != 1:
+            raise ValueError(f"{path}: missing census")
+        if not trajectory and (int(row["frame"]) - int(rows[0]["frame"])) % (1 << 32) != i:
+            raise ValueError(f"{path}: incorrect startup order")
+        ms = float(row["total_ms"])
+        if not math.isfinite(ms) or ms <= 0:
+            raise ValueError(f"{path}: invalid timing")
+        results.append(dict(file=path.name, selection=str(selection), **metadata, index=i, frame=row["frame"],
+                            series="trajectory" if trajectory else "startup", profiling=profile,
+                            census=row["census"], history=int(bool(int(row["gi_mode"]) & 4)), total_ms=ms,
+                            **{k: row[k] for k in ("network_train", "network_reuse", "network_reset", "guide_trained",
+                                                   "guide_sampled", "tail_accepted", "tail_tested") if k in row}))
+    return results
+
+
 def helper_pfm(stream):
     # Read the helper's exact RGB float format. Check length before allocating a row.
     if stream.readline(16) != b"PF\n":
@@ -247,6 +291,9 @@ def main():
     parser.add_argument("--frame", type=int, default=0, help="one-based frame number, zero selects the last")
     parser.add_argument("--mode", type=int, choices=(21, 22), default=22)
     parser.add_argument("--budget", type=int, help="override timing, stability and replay GPU target in ms, zero disables")
+    parser.add_argument("--startup", action="store_true", help="capture the first 60 frozen frames separately")
+    parser.add_argument("--trajectory", action="store_true", help="capture every recorded camera through --frame")
+    parser.add_argument("--converged", action="store_true", help="use warmed frozen images for linear comparisons")
     parser.add_argument("--stability", action="store_true", help="add an untimed 128-frame luminance study")
     parser.add_argument("--base", type=parse_sampling, default=Sampling(95))
     parser.add_argument("--variants", type=parse_sampling, nargs="+", metavar="MASK[:DOMAINS[:DEPTH[:RR2:RR3]]][+STUDY]",
@@ -264,6 +311,8 @@ def main():
     masks = [args.base, *args.variants]
     if args.budget is not None and not 0 <= args.budget <= 100:
         parser.error("camera budget must be 0..100")
+    if args.converged and not args.resubmit:
+        parser.error("--converged requires the same resubmission policy as the benchmark")
     if args.mode == 21 and any(m.path_depth or m.rr_second or m.rr_third for m in masks):
         parser.error("depth and roulette settings require PT")
     if args.mode == 21 and any(c != "beauty" for c in args.channels):
@@ -281,7 +330,8 @@ def main():
                     channels=args.channels, samples=args.samples, region=args.region,
                     scene=str(scene), frame=args.frame, label=args.label, resubmit=args.resubmit,
                     masks=[m.mask if m == Sampling(m.mask) else str(m) for m in masks], mode=args.mode,
-                    budget=args.budget, stability=args.stability)
+                    budget=args.budget, stability=args.stability, startup=args.startup,
+                    trajectory=args.trajectory, converged=args.converged)
     (output / "run.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     def run(command, name, *options):
@@ -297,11 +347,11 @@ def main():
         budget = [] if args.budget is None else [args.budget]
         return run(command, name, args.mode, args.frame, 0, profile, args.resubmit, selection, *budget)
 
-    paths, timings, census, queues = [], [], [], []
+    paths, timings, census, queues, pairs = [], [], [], [], []
     writer = None
     with (output / "summary.csv").open("x", encoding="utf-8", newline="") as stream:
         for variant in args.variants:
-            for index, mask in enumerate((args.base, variant, args.base, variant, args.base, variant)):
+            for index, mask in enumerate((args.base, variant, args.base, variant, args.base, variant, args.base)):
                 path = capture("benchmark", f"v{variant.tag}-{index}-{mask.tag}.csv", mask, 0)
                 result = measure(path, mask, args.frame, 0, args.mode, args.budget)
                 timings.append(result)
@@ -310,6 +360,7 @@ def main():
                     writer.writeheader()
                 writer.writerow(result)
                 stream.flush()
+            pairs.extend(bracket_report(timings[-7:], variant))
         for mask in masks:
             path = capture("benchmark", f"census-{mask.tag}.csv", mask, 1)
             writer.writerow(measure(path, mask, args.frame, 1, args.mode, args.budget))
@@ -325,6 +376,7 @@ def main():
     write(output / "paths.csv", paths)
     write(output / "census.csv", census)
     write(output / "queues.csv", queues)
+    write(output / "pairs.csv", pairs)
 
     if args.stability:
         with (output / "stability.csv").open("x", encoding="utf-8", newline="") as stream:
@@ -337,6 +389,16 @@ def main():
                 writer.writerow(result)
                 stream.flush()
 
+    series = []
+    for command, enabled in (("startup", args.startup), ("trajectory", args.trajectory)):
+        if enabled:
+            for mask in masks:
+                for profile in (0, 1):
+                    path = capture(command, f"{command}-{mask.tag}-{profile}.csv", mask, profile)
+                    series.extend(series_report(path, mask, args.frame, args.mode, args.budget, profile,
+                                                command == "trajectory"))
+    write(output / "series.csv", series)
+
     energy = []
     references = {}
     for channel in args.channels:
@@ -346,7 +408,8 @@ def main():
         if args.budget is not None:
             suffix = [channel, args.budget]
         for mask in masks:
-            image = run("replay", f"{mask.tag}-{channel}.pfm", args.mode, args.frame, 8, "-", "-", mask, *suffix)
+            image = run("converged" if args.converged else "replay", f"{mask.tag}-{channel}.pfm",
+                        args.mode, args.frame, 0 if args.converged else 8, "-", "-", mask, *suffix)
             energy.append(dict(channel=channel, selection=str(mask), **energy_report(reference, image, args.region)))
     write(output / "energy.csv", energy)
     write(output / "emitter-reference.csv", emitter_comparison(references, args.region))

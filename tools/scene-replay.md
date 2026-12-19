@@ -150,6 +150,21 @@ Study 16384 replaces classical irradiance records with a small per-cell network 
 
 With `--stability` the final running sample variance is averaged over fixed pixel locations in log2(1 + luminance). Count positive excursions above both two stops and six prior standard deviations after 16 observations. These are output spikes, including any temporal filter artefacts. Compare variance at equal time and inspect the variance × milliseconds product alongside the requested ratio. Time comes from separate uncensused runs at the same fixed camera level. Mixed levels leave time-normalized fields blank. See `census.csv` for aggregate work by level.
 
+### Run the lighting plan
+
+Use `pt_suite.py` with an archive containing independent cameras. Each invocation targets one mode, frame and budget. Run the same archive with mode 21 and 22 in separate directories. Short targeted runs are possible.
+
+```powershell
+python tools/pt_suite.py $helper street.ffscene pt-night --mode 22 --budget 0 --frame 180 --adapter $adapter --driver $driver --revision $commit --cases tail tail-fresh --trajectory
+python tools/pt_suite.py $helper street.ffscene hybrid-night --mode 21 --budget 20 --frame 180 --adapter $adapter --driver $driver --revision $commit --cases adaptive redistribute
+```
+
+Omit `--cases` for the full mode-specific matrix. Use `--geometry` for residency and detail sweeps. The isolated `--size-queries` run is opt-in. Repeat on scenes covering the light transitions and interiors listed in [the plan](dxr-lighting-plan.md). A positive budget is required to exercise pressure-dependent paths. Check the actual census for nonzero work. A requested flag can be dormant on an unsupported camera or a scene without suitable surfaces.
+
+The unified study disables compacted bounces with bit 65536. Compare with the fallback filter on both sides because unified tracing lacks separate NRD lobes. Bit 131072 selects general diffuse shading and 262144 disables hybrid shadow maps. Check the resulting GI and split masks.
+
+`pt_compare.py --startup` retains the first frozen draw and the next 59 observations. `--trajectory` records each source through the specified frame. These use separate instrumented and ordinary runs. Read the actual census column and inspect history resets. The trajectory needs fixed dimensions and camera options so that every fenced slot is readable. `--converged` exports the first frozen sample after warmup. This keeps the image at the same phase as the benchmark. `pairs.csv` measures drift between adjacent baselines and reports a timing delta only for a common fixed level. The second-pass time per accepted tail includes all work in the pass.
+
 ### Compare camera budgets
 
 For an independent camera, append a GPU target in milliseconds after the sampling mask on `--scene-benchmark`. Omitting the argument retains the recorded target. Zero disables the controller. Use the same recording and frame to compare [camera load levels](dxr-scene.md#independent-camera-gpu-targets).
@@ -178,7 +193,7 @@ The optional stability run produces one raw CSV per configuration and a separate
 
 For each requested channel, `energy.csv` compares linear RGB with the matching averaged PT reference. By default it covers the full image. Use `--region X Y WIDTH HEIGHT` to isolate a wall near a coloured surface, with coordinates starting at the top left. `delta_*` subtracts the reference mean from the replay mean. `share_delta_*` compares the fraction of total RGB in each channel to help identify tint changes. This fraction is undefined for black images. Check RGB RMSE and the peak absolute error alongside these averages. The image is one replay frame. History, sparse sampling, filtering and the terminal lighting model can all affect the difference. A single comparison cannot establish estimator bias. The run manifest records both file hashes, the rectangle, channel list and reference sample count.
 
-Use a new directory per run. Each variant gets A/B/A then B/A/B against the base (95 by default). The script checks the actual mask, dimensions and queue configuration across 60 samples per run. It excludes periodic census frames from the timing percentiles and collects one fully profiled run per mask separately. Compare the spread of repeated base measurements before interpreting changes in `summary.csv`. Keep `--resubmit 0` and `--resubmit 1` runs separate. Use `tools/dxr_audit.py --benchmarks` on the raw census CSVs for individual queues. Optional image exports use the selected frame with eight preceding frames, and a frozen reference with 128 samples by default.
+Use a new directory per run. Each variant gets A/B/A/B/A/B/A against the base (95 by default). The script checks the actual mask, dimensions and queue configuration across 60 samples per run. It excludes periodic census frames from the timing percentiles and collects one fully profiled run per mask separately. Compare the spread of repeated base measurements before interpreting changes in `summary.csv`. Keep `--resubmit 0` and `--resubmit 1` runs separate. Use `tools/dxr_audit.py --benchmarks` on the raw census CSVs for individual queues. Optional image exports use the selected frame with eight preceding frames, and a frozen reference with 128 samples by default.
 
 ## Import a static glTF scene
 

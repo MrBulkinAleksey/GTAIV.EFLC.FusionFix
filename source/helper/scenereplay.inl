@@ -759,29 +759,15 @@ namespace SceneReplay
         Require(!std::ferror(csv) && std::fclose(file.release())==0,"cannot write temporal CSV");
     }
 
-    void Benchmark(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
-                   const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit)
+    struct TimedFrame
+    {
+        RS::DX12::RasterTimings timing;
+        unsigned source, width, height;
+    };
+
+    void WriteTimings(Player& player, const Path& output, const std::vector<TimedFrame>& samples, bool summarize)
     {
         using Timing = RS::DX12::RasterTimings;
-        // Cover both 60-frame demand samples and the readback lag before
-        // measuring. Use identical frame indices with scheduling disabled.
-        constexpr unsigned Warmup = 128, Samples = 60;
-        std::array<Timing,Samples> samples{};
-        auto& frame = packet.Frame;
-        FreezeView(frame);
-        // Renderer<1> reads the preceding frame at the next slot reuse.
-        // Discard the first draw and the warmup, then drain the last sample.
-        for (unsigned i=0; i<=Warmup+Samples; ++i)
-        {
-            const auto sequence = player.camera.LastRasterTimings().sequence;
-            AdvanceFrozen(player,packet,record,settings,resubmit);
-            if (i <= Warmup) continue;
-            const auto& timing = player.camera.LastRasterTimings();
-            Require(timing.sequence != sequence && timing.frame+1u == frame.FrameIndex && timing.mode == mode,
-                "missing or stale GPU timestamps for benchmark frame");
-            samples[i-Warmup-1] = timing;
-        }
-
         auto file = Open(output,L"wbx");
         player.device.ReportVideoMemory();
         auto* csv = file.get();
@@ -799,14 +785,16 @@ namespace SceneReplay
             for (auto field : Work::Fields)
                 std::fprintf(csv,",%s_%s",group,field);
         std::fputc('\n',csv);
-        std::array<std::array<double,Samples>,1+Timing::Count> columns{};
-        auto prefix = [&](const char* stat, const Timing& t) {
-            std::fprintf(csv,"%s,%u,%u,%u,%u,%u,%u,%u,%u,",stat,source,mode,record.width,record.height,t.options,t.perf,t.giMode,t.sampling);
+        std::array<std::vector<double>,1+Timing::Count> columns{};
+        for (auto& values : columns) values.resize(samples.size());
+        auto prefix = [&](const char* stat, const TimedFrame& row) {
+            const auto& t = row.timing;
+            std::fprintf(csv,"%s,%u,%u,%u,%u,%u,%u,%u,%u,",stat,row.source,t.mode,row.width,row.height,t.options,t.perf,t.giMode,t.sampling);
         };
-        for (unsigned i=0; i<Samples; ++i)
+        for (size_t i=0; i<samples.size(); ++i)
         {
-            const auto& t = samples[i];
-            prefix("sample",t);
+            const auto& t = samples[i].timing;
+            prefix("sample",samples[i]);
             std::fprintf(csv,"%u",t.frame);
             for (size_t j=0; j<t.ms.size(); ++j)
             {
@@ -849,6 +837,13 @@ namespace SceneReplay
                 }
             std::fputc('\n',csv);
         }
+        if (!summarize)
+        {
+            Require(!std::ferror(csv) && std::fclose(file.release())==0,"cannot write trajectory CSV");
+            return;
+        }
+        constexpr unsigned Samples=60;
+        Require(samples.size()==Samples,"missing benchmark observations");
         for (auto& values : columns) std::sort(values.begin(),values.end());
         auto summary = [&](const char* stat, auto reduce) {
             prefix(stat,samples.front());
@@ -866,14 +861,43 @@ namespace SceneReplay
         Require(!std::ferror(csv) && std::fclose(file.release())==0,"cannot write benchmark CSV");
     }
 
+    void Benchmark(Player& player, RS::Packet& packet, const RS::Archive::Record& record,
+                   const Settings& settings, uint32_t mode, uint32_t source, const Path& output, bool resubmit, bool startup)
+    {
+        // Cover both 60-frame demand samples and the readback lag before
+        // measuring. Use identical frame indices with scheduling disabled.
+        const unsigned warmup = startup ? 0u : 129u;
+        std::vector<TimedFrame> samples;
+        samples.reserve(60);
+        auto& frame = packet.Frame;
+        FreezeView(frame);
+        // Renderer<1> reads the preceding frame at the next slot reuse.
+        // Cold runs retain the initial draw. Steady runs exclude it and 128 warmup frames.
+        for (unsigned i=0; i<warmup+60u; ++i)
+        {
+            const auto sequence = player.camera.LastRasterTimings().sequence;
+            AdvanceFrozen(player,packet,record,settings,resubmit);
+            if (i < warmup) continue;
+            const auto& timing = player.camera.LastRasterTimings();
+            Require(timing.sequence != sequence && timing.frame+1u == frame.FrameIndex && timing.mode == mode,
+                "missing or stale GPU timestamps for benchmark frame");
+            samples.push_back({timing,source,record.width,record.height});
+        }
+
+        WriteTimings(player,output,samples,true);
+    }
+
     int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade, uint32_t legacyDisplay)
     {
         const bool blas = argc>=2 && std::wstring_view(argv[1])==L"--scene-blas-study";
         const bool sweep = argc>=2 && std::wstring_view(argv[1])==L"--scene-lod-sweep";
         const bool study = sweep || (argc>=2 && std::wstring_view(argv[1])==L"--scene-geometry");
-        const bool replay = argc>=2 && std::wstring_view(argv[1])==L"--scene-replay";
+        const bool converged = argc>=2 && std::wstring_view(argv[1])==L"--scene-converged";
+        const bool replay = converged || (argc>=2 && std::wstring_view(argv[1])==L"--scene-replay");
         const bool stability = argc>=2 && std::wstring_view(argv[1])==L"--scene-stability";
-        const bool benchmark = stability || (argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark");
+        const bool trajectory = argc>=2 && std::wstring_view(argv[1])==L"--scene-trajectory";
+        const bool startup = argc>=2 && std::wstring_view(argv[1])==L"--scene-startup";
+        const bool benchmark = trajectory || startup || stability || (argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark");
         const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
         Require(argc>=4 && argc<=(replay ? 12 : benchmark ? 11 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
@@ -964,7 +988,7 @@ namespace SceneReplay
         player->camera.SetSamplingDomains(domains);
         player->camera.SetPathPolicy(policy);
         const wchar_t* channel = replay && argc>=11 ? argv[10] : reference && argc==7 ? argv[6] : nullptr;
-        const bool guides = replay && channel && std::wstring_view(channel)==L"guides";
+        const bool guides = !converged && replay && channel && std::wstring_view(channel)==L"guides";
         if (guides)
         {
             Require((mode==21u || mode==22u) && settings.upscale==RS::DX12::UpscalerBackend::None,
@@ -983,7 +1007,15 @@ namespace SceneReplay
         // controls to already adjusted values would accumulate rotations and gain.
         auto original = std::make_unique<RS::FrameData>();
         auto preceding = std::make_unique<RS::FrameData>();
-        RS::Archive::Record selected{};
+        RS::Archive::Record selected{}, previousRecord{};
+        std::vector<TimedFrame> pathTimings;
+        unsigned previousFrame = 0;
+        auto collectPrevious = [&](unsigned source, uint64_t before) {
+            const auto& t = player->camera.LastRasterTimings();
+            Require(t.sequence!=before && t.frame==previousFrame && t.mode==mode,
+                "missing or stale trajectory timestamps");
+            pathTimings.push_back({t,source,previousRecord.width,previousRecord.height});
+        };
         bool drawn = false;
         for (uint32_t i=1; i<=last; ++i)
         {
@@ -992,7 +1024,7 @@ namespace SceneReplay
             if (f.Tickers.Count && !(f.Tickers.LensReplayMask & 128u))
                 f.Tickers.LensReplayMask |= legacyDisplay;
             if (preview && i+1==last) *preceding = f;
-            if ((benchmark || reference || study) && i==last) selected = r;
+            if ((benchmark || reference || study || converged) && i==last) selected = r;
             if (study)
             {
                 f.SceneEpoch|=RS::DetailEpoch;
@@ -1006,12 +1038,18 @@ namespace SceneReplay
                 f.Sampling = sampling;
                 if (overrideBudget) f.CameraBudgetMs = cameraBudget;
             }
-            if (overrideMask)
+            if (overrideMask || converged)
             {
                 packet->RasterDisabled=(packet->RasterDisabled & ~RS::RasterDisable::UserMask) | mask;
                 if (census) f.Flags |= RS::ReflectionFlags::Profile;
                 else f.Flags &= ~RS::ReflectionFlags::Profile;
             }
+            if (policy.study & RS::CameraStudy::Unified)
+                packet->RasterDisabled &= ~RS::RasterExperiment::CompactedBounce;
+            if (policy.study & RS::CameraStudy::General)
+                packet->RasterDisabled &= ~RS::RasterExperiment::FastDiffuse;
+            if (policy.study & RS::CameraStudy::NoShadowMaps)
+                packet->RasterDisabled |= RS::RasterDisable::HybridMaps;
             if (preview && i==last)
             {
                 *original = f;
@@ -1049,9 +1087,17 @@ namespace SceneReplay
                 continue;
             }
             // Always consume preceding uploads, even for single-frame exports.
-            if (i+history>=last)
+            if (trajectory || i+history>=last)
             {
+                const auto before = player->camera.LastRasterTimings().sequence;
                 drawn = player->Draw(r,settings,!drawn);
+                if (trajectory)
+                {
+                    Require(drawn,"no camera for trajectory frame");
+                    if (i>1u) collectPrevious(i-1u,before);
+                    previousRecord=r;
+                    previousFrame=f.FrameIndex;
+                }
                 if (guides)
                 {
                     Require(drawn,"no camera for guide frame");
@@ -1066,6 +1112,16 @@ namespace SceneReplay
         }
         Require(drawn,"no drawable geometry at selected frame");
         if (guides) return 0;
+        if (converged)
+        {
+            Require((mode==21u || mode==22u) && !history && settings.upscale==RS::DX12::UpscalerBackend::None,
+                "converged export requires a native camera and zero preceding frames");
+            FreezeView(packet->Frame);
+            for (unsigned i=0;i<129u;++i) AdvanceFrozen(*player,*packet,selected,settings,true);
+            const auto& t=player->camera.LastRasterTimings();
+            Require(t.frame+1u==packet->Frame.FrameIndex && t.mode==mode && t.pathPolicy==policy,
+                "missing or stale converged camera state");
+        }
         if (study)
         {
             GeometryStudy(*player,*packet,selected,settings,output,sweep,parameter);
@@ -1074,7 +1130,14 @@ namespace SceneReplay
         if (benchmark)
         {
             if (stability) StabilityStudy(*player,*packet,selected,settings,mode,last,output,resubmit!=0);
-            else Benchmark(*player,*packet,selected,settings,mode,last,output,resubmit!=0);
+            else if (trajectory)
+            {
+                const auto before=player->camera.LastRasterTimings().sequence;
+                AdvanceFrozen(*player,*packet,selected,settings,false);
+                collectPrevious(last,before);
+                WriteTimings(*player,output,pathTimings,false);
+            }
+            else Benchmark(*player,*packet,selected,settings,mode,last,output,resubmit!=0,startup);
             return 0;
         }
         if (reference)

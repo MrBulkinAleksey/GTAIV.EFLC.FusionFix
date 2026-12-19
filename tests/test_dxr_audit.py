@@ -8,7 +8,8 @@ from pathlib import Path
 
 from tools.dxr_audit import PT_ENDS, cache_report
 from tools.rr_compare import compare_plane
-from tools.pt_compare import Sampling, emitter_comparison, energy_report, parse_sampling, stability_report
+from tools.pt_suite import studies
+from tools.pt_compare import Sampling, bracket_report, emitter_comparison, energy_report, parse_sampling, series_report, stability_report
 
 
 class EndpointReport(unittest.TestCase):
@@ -148,6 +149,42 @@ class SamplingComparison(unittest.TestCase):
         rows = [dict(film_slots=0, path_depth=d, rr_second=s, rr_third=t)
                 for d, s, t in ((1, 0, 0), (3, 0, 0), (3, 50, 0), (3, 50, 25))]
         self.assertEqual(len(list(cache_report(rows))), 4)
+
+    def test_lighting_suite_uses_distinct_reachable_policies(self):
+        for mode in (21, 22):
+            for name, options in studies(mode).items():
+                masks = {parse_sampling(item) for item in options}
+                self.assertEqual(len(masks), len(options), name)
+                if mode == 21:
+                    self.assertTrue(all(not s.path_depth for s in masks))
+
+    def test_bracket_requires_the_same_camera_level(self):
+        rows = [dict(source=2, mode=22, width=8, height=8, camera_budget_ms=20, camera_levels="2",
+                     file=str(i), p50_ms=ms, p95_ms=ms+1) for i, ms in enumerate((20, 19, 22))]
+        pair = next(bracket_report(rows, "95+1"))
+        self.assertEqual(pair["drift_p50_ms"], 2)
+        self.assertEqual(pair["delta_p95_ms"], -2)
+        rows[1]["camera_levels"] = "2 3"
+        self.assertIsNone(next(bracket_report(rows, "95+1"))["delta_p50_ms"])
+
+    def test_trajectory_rejects_source_gaps_and_keeps_cuts(self):
+        rows = [dict(stat="sample", source=i, frame=100+i, mode=22, width=64, height=32, sampling=95,
+                     gi_mode=4 if i == 2 else 0, camera_budget_ms=0, camera_level=0, world_cache_bytes=0,
+                     census=1, total_ms=2) for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"trajectory.csv"
+
+            def report():
+                with path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+                    writer.writeheader()
+                    writer.writerows(rows)
+                return series_report(path, Sampling(95), 3, 22, 0, 1, True)
+
+            self.assertEqual([r["history"] for r in report()], [0, 1, 0])
+            rows[1]["source"] = 3
+            with self.assertRaises(ValueError):
+                report()
 
     def test_validate_stability_and_keep_lag_windows_separate(self):
         rows = []

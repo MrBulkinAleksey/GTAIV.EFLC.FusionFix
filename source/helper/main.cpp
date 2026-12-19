@@ -3137,6 +3137,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     if (argc >= 2 && (std::wstring_view(argv[1]) == L"--scene-replay" ||
                       std::wstring_view(argv[1]) == L"--scene-benchmark" ||
                       std::wstring_view(argv[1]) == L"--scene-stability" ||
+                      std::wstring_view(argv[1]) == L"--scene-trajectory" ||
+                      std::wstring_view(argv[1]) == L"--scene-startup" ||
+                      std::wstring_view(argv[1]) == L"--scene-converged" ||
                       std::wstring_view(argv[1]) == L"--scene-reference" ||
                       std::wstring_view(argv[1]) == L"--scene-blas-study" ||
                       std::wstring_view(argv[1]) == L"--scene-lod-sweep" ||

@@ -171,7 +171,9 @@ def shadow_work(batch, result):
         result["sun_ns_per_map"] = round(ms * 1e6 / result["sun_served"], 3)
     for count, total in (("lamp_hint_hit", "lamp_hint_test"), ("lamp_retry", "lamp_pair"),
                          ("mesh_nee_lit", "mesh_nee_trace"), ("area_lit", "area_trace"), ("di_accepted", "di_taps"),
-                         ("gi_failed", "gi_trace")):
+                         ("gi_failed", "gi_trace"), ("tail_visible", "tail_tested"),
+                         ("tail_accepted", "tail_tested"), ("guide_sampled", "guide_observed"),
+                         ("network_reuse", "network_probe")):
         if result.get(total) and count in result:
             result[count + "_pct"] = round(100 * result[count] / result[total], 2)
 
@@ -270,6 +272,7 @@ def cache_report(rows):
                        "guide_observed", "guide_trained", "guide_sampled",
                        "tail_stored", "tail_tested", "tail_visible", "tail_accepted", "alpha_candidate", "alpha_texture",
                        "network_probe", "network_reuse", "network_train", "network_reset", "network_collision",
+                       "nrd_missing", "nrd_spec_fill", "nrd_diff_repaired", "nrd_spec_repaired",
                        "black_diffuse", "black_specular", "invalid_lengths", "virtual_motion", "forced_disocclusion",
                        "sun_served", "sun_queries", "primary_queries", "diffuse_queries", "glossy_queries",
                        "fill_queries", "mesh_nee_trace", "mesh_nee_lit",
@@ -287,6 +290,10 @@ def cache_report(rows):
                        "world_stale", "tag_mismatch", "expired", "refresh_due", "refresh_age", "occupied", "written"):
             if all(row.get(metric) not in ("", None) for row in batch):
                 result[metric] = sum(int(row[metric]) for row in batch)
+        if result.get("tail_accepted") and all(r.get("second_ms") for r in batch):
+            ms = math.fsum(float(r["second_ms"]) for r in batch)
+            if ms:
+                result["second_ns_per_accepted"] = round(ms * 1e6 / result["tail_accepted"], 3)
         path_work(batch, result)
         endpoint_work(batch, result)
         shadow_work(batch, result)
