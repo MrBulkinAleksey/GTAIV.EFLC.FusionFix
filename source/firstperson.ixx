@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <algorithm>
 #include <chrono>
 #include "FusionLog.hpp"
 
@@ -57,6 +58,8 @@ namespace FirstPerson
     // the world only by the final camera.
     static float seat[3]{};
     static uint32_t seatFrame = 0;
+    static float renderedSeatEye[3]{};
+    static uint32_t renderedSeatFrame = UINT32_MAX;
     static constexpr uint32_t HeadBone = 0x4B5; // the bone the game itself asks for most, the head
     static constexpr float HeadAbovePed = 0.6f;   // fallback without the bone, above the ped's origin
     static constexpr uintptr_t ZoomOffset = 0x360, TargetOffset = 0x384;
@@ -637,6 +640,11 @@ namespace FirstPerson
             return;
         std::copy(std::begin(position), std::end(position), matrix + 12);
         std::copy(std::begin(position), std::end(position), cam + 12);
+        if (seated)
+        {
+            std::copy_n(position,3,renderedSeatEye);
+            renderedSeatFrame = *CTimer::m_frameCount;
+        }
         auto& nearClip = cam[21];
         if (nearClip > 0.0f && nearClip < NearClip)
             nearClip = seated ? NearClip : nearClipOnFoot;
@@ -719,6 +727,15 @@ export bool FirstPersonHeadComponent(int32_t component) noexcept
 export bool FirstPersonInVehicle() noexcept
 {
     return FirstPerson::SeatCurrent();
+}
+
+// The native mirror pass can run before or after the final camera hook.
+// Never combine a previous frame's world position with the current car.
+export bool FirstPersonVehicleEye(float (&out)[3]) noexcept
+{
+    if (!FirstPerson::SeatCurrent() || FirstPerson::renderedSeatFrame != *CTimer::m_frameCount) return false;
+    std::copy_n(FirstPerson::renderedSeatEye,3,out);
+    return true;
 }
 
 class FirstPersonCamera

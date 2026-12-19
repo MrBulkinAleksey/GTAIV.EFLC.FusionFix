@@ -91,6 +91,13 @@ namespace RayTracingSceneProtocol
             light.Color[0] > 3.f * light.Color[1] && light.Color[0] > 3.f * light.Color[2];
     }
 
+    // GTA supplies light volumes, not visible spheres. Preserve direct
+    // lighting and shadows. Meshes and captured sprites provide emission.
+    constexpr void FinalizeLight(Light& light)
+    {
+        light.Flags &= ~LightFlags::Lamp;
+    }
+
     inline void SetLightProperties(Light& light)
     {
         if (!(light.Flags & LightFlags::Vehicle)) return;

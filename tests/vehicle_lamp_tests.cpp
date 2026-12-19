@@ -30,6 +30,20 @@ namespace
     }
 }
 
+TEST(map_light_volumes_never_create_a_reflected_sphere)
+{
+    for (unsigned flags : {0u,Flags::Spot,Flags::Spot | Flags::DxrContact,Flags::FixedSource})
+    {
+        Adapter::Light light{};
+        light.Flags = Flags::Lamp | flags;
+        light.Color[1] = 4.f;
+        light.InverseRadius = 0.125f;
+        Adapter::FinalizeLight(light);
+        CHECK(light.Flags == flags);
+        CHECK(light.Color[1] == 4.f && light.InverseRadius == 0.125f);
+    }
+}
+
 TEST(rear_pair_stays_centred_across_motion_and_preserves_power)
 {
     const Adapter::VehicleLamps cars[]{RearAnchors()};

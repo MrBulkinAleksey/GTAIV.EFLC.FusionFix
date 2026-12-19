@@ -223,17 +223,13 @@ static const uint FlagAdaptive = 8192u;
 static const uint FlagRoughRays = 16384u;
 static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagSpot = 1u;
-static const uint LightFlagFill = 2u;
 static const uint LightFlagVehicle = 4u;
 // Geometry history W stores distance, -1 for sky, -2 for mixed emission or -(tag+1).
 static const float TransientEmission = -2.0;
-static const uint LightFlagEmergency = 16u;
 static const uint LightFlagFixedSource = 512u;
 static const uint LightFlagOccludeFill = 1024u;
 static const uint LightFlagWrappedFill = 2048u;
 static const uint LightFlagAsymmetricBeam = 4096u;
-static const uint LightFlagWindow = 32u;
-static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"
@@ -2802,8 +2798,9 @@ float3 ClusterExtent(uint3 cell)
     return cell.z < 8u ? float3(6.02,6.02,4.02) : float3(0.77,0.77,1.02);
 }
 
-uint ClusterLightMask(uint3 cell, uint word)
+uint ClusterLightMask(uint3 cell, uint word, out uint wordFlags)
 {
+    wordFlags = 0u;
     uint mask = 0u;
     if (word*32u < lightCount)
     {
@@ -2817,7 +2814,9 @@ uint ClusterLightMask(uint3 cell, uint word)
             bits &= bits-1u;
             uint i = word*32u + bit;
             if (i >= lightCount) break;
-            if (ReachesCluster(i,center,ClusterExtent(cell))) mask |= 1u << bit;
+            if (!ReachesCluster(i,center,ClusterExtent(cell))) continue;
+            mask |= 1u << bit;
+            wordFlags |= ClusterWordFlags(word,lights[i].flags);
         }
     }
     return mask;
@@ -2873,7 +2872,8 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
         uint3 cell = uint3(id.xy, id.z >> 3u);
         uint base = ClusterBase(cell);
         if (gridState != 2u && word < 2u) sharedLightGrid[base+8u+word] = 0u;
-        sharedLightGrid[base+word] = ClusterLightMask(cell,word);
+        uint unused;
+        sharedLightGrid[base+word] = ClusterLightMask(cell,word,unused);
         return;
     }
 
@@ -2908,7 +2908,7 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
                         word = j >> 5u;
                         mask = 0u;
                     }
-                    header |= 1u << word;
+                    header |= ClusterWordFlags(word,lights[i].flags);
                     mask |= 1u << (j & 31u);
                 }
             }
@@ -2921,9 +2921,10 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
     [loop]
     for (uint w = 0u; w*32u < lightCount; ++w)
     {
-        uint mask = ClusterLightMask(id,w);
+        uint wordFlags;
+        uint mask = ClusterLightMask(id,w,wordFlags);
         if (!mask) continue;
-        words |= 1u << w;
+        words |= wordFlags;
         sharedLightGrid[base+w] = mask;
     }
     sharedLightGrid[ClusterHeaders+base/10u] = words;
@@ -3021,7 +3022,7 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
         // Fall back to the original iterator if the two grid resolutions
         // rounded to different cell types at a boundary.
         if (iter.tree != ((header & DenseCluster) != 0u)) return iter;
-        iter.pendingWords = header & 255u;
+        iter.pendingWords = ClusterWords(header,primary);
     }
     iter.cluster = offset;
     return iter;
@@ -4932,8 +4933,11 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
     {
         // Expand the field about the inset centre without changing coverage.
         float scale = clamp(float(optics & 65535u) / 1024.0,1.0,4.0);
+        // Subtract the eye before adding the short ray. Subtracting two
+        // world-space points quantizes the inset as the vehicle moves.
         float3 centre = mul(q.CommittedObjectToWorld3x4(),float4(0,0,0,1));
-        float3 widened = direction*q.CommittedRayT() + (scale-1.0)*(contact-centre);
+        float3 segment = direction*q.CommittedRayT();
+        float3 widened = segment + (scale-1.0)*(segment-(centre-probe.Origin));
         if (scale > 1.0 && dot(widened,normal) < -1e-5)
         {
             ray.Direction = reflect(normalize(widened),normal);
@@ -7006,7 +7010,9 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
 {
     shop = (StorefrontLighting)0;
     const float3 position = EyePosition() + relativePos;
+    if (!lightCount) return 0.0;
     LightIterator iter = BeginSurfaceLights(position,true);
+    if (iter.cluster && !iter.pendingWords) return 0.0;
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
     float2 powerPair = 0.0;
     float total = 0.0, chosenPower = 0.0;

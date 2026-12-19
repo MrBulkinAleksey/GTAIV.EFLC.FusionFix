@@ -6,6 +6,7 @@
 #include "interior_visibility.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/residency.hpp"
+#include "renderer/reflector.hpp"
 #include "renderer/irradiance_grid.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/lightingstudy.hpp"
@@ -375,6 +376,40 @@ TEST(scene_closed_room_requires_all_exits_hidden_behind_the_first_door)
     CHECK(!IV::Enclosed(eye,1,3,portals));
     IV::Portal multiple[]={{1,2,door},{0,2,outside},portals[1]};
     CHECK(!IV::Enclosed(eye,1,3,multiple));
+}
+
+TEST(scene_driver_mirror_aims_from_the_rendered_eye_without_moving_the_outline)
+{
+    const float target[3]{0.f,-1.f,0.f};
+    for (float translation : {0.f, 1000.f, -1500.f})
+        for (float lateral : {-0.75f,0.f,0.5f})
+        {
+            float m[3][4]{{0.1f,0.f,0.f,translation},{0.f,0.f,-1.f,80.f},{0.f,0.04f,0.f,10.f}};
+            const float eye[3]{translation+lateral,79.f,10.25f};
+            RS::AimInset(eye,target,m);
+            CHECK(m[0][0] == 0.1f && m[2][1] == 0.04f);
+            CHECK(m[0][3] == translation && m[1][3] == 80.f && m[2][3] == 10.f);
+            const float length = std::sqrt(lateral*lateral+1.f+0.25f*0.25f);
+            float dot = 0.f;
+            for (int j = 0; j < 3; ++j) dot += (m[j][3]-eye[j])*m[j][2]/length;
+            for (int j = 0; j < 3; ++j)
+            {
+                const float reflected = (m[j][3]-eye[j])/length - 2.f*dot*m[j][2];
+                CHECK(std::abs(reflected-target[j]) < 1e-5f);
+            }
+        }
+}
+
+TEST(scene_driver_mirror_keeps_physical_normal_for_invalid_aim)
+{
+    const float centre[3]{}, target[3]{0.f,-1.f,0.f}, opposite[3]{0.f,1.f,0.f};
+    const float invalid[3]{std::numeric_limits<float>::quiet_NaN(),0.f,0.f};
+    float normal[3]{0.f,-1.f,0.f};
+    for (const auto* eye : {centre,opposite,invalid})
+    {
+        RS::AimReflector(eye,centre,target,normal);
+        CHECK(normal[0] == 0.f && normal[1] == -1.f && normal[2] == 0.f);
+    }
 }
 
 TEST(scene_reflector_optics_keep_flat_defaults_and_pack_clearance)
@@ -1179,6 +1214,25 @@ TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
     CHECK(last.Select(101,52,50,requested,true) == 0);
     CHECK(last.Select(101,51,49,requested,true) == 0);
     CHECK(RS::ScreenHandoff{}.Select(101,1,0,requested,true) == 0);
+}
+
+TEST(scene_cluster_keeps_fills_for_secondary_hits_and_windows_for_primary_shadows)
+{
+    namespace F = RS::LightFlags;
+    using DxrReflections::ClusterWordFlags;
+    using DxrReflections::ClusterWords;
+    for (unsigned word = 0; word < 8; ++word)
+    {
+        const auto mask = 1u << word;
+        unsigned header = 0x80000000u | ClusterWordFlags(word,F::Fill) |
+            ClusterWordFlags(word,F::Emergency);
+        CHECK(ClusterWords(header,false) == mask);
+        CHECK(ClusterWords(header,true) == 0u);
+        CHECK(ClusterWords(header | ClusterWordFlags(word,F::Fill | F::Window),true) == mask);
+        CHECK(ClusterWords(header | ClusterWordFlags(word,F::Fill | F::OutdoorFill),true) == mask);
+        header |= ClusterWordFlags(word,F::Spot);
+        CHECK(ClusterWords(header,true) == mask && ClusterWords(header,false) == mask);
+    }
 }
 
 TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)

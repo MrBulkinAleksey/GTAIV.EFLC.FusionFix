@@ -32,6 +32,7 @@ module;
 #include <skin_binding.hpp>
 #include <renderer/writer.hpp>
 #include <renderer/residency.hpp>
+#include <renderer/reflector.hpp>
 #include <renderer/acceleration.hpp>
 #include <renderer/emission.hpp>
 #include <renderer/sprites.hpp>
@@ -254,6 +255,9 @@ namespace
         std::vector<VehicleDimmers> dimmers;
         std::vector<VehicleLamps> lamps;
         std::vector<SignUV> signUV;
+        // Only the driver has aimed insets. Keep targets independent of the
+        // dynamic slot order and out of the per-instance storage.
+        std::vector<std::pair<uint64_t,std::array<float,3>>> mirrorTargets;
         uint64_t geometrySerial = 0;
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
@@ -642,6 +646,7 @@ namespace
         uint64_t nextCacheSweep = 0, nextAudit = 0;
         uint32_t auditSerial = 0, auditSubmitted = 0;
         uint32_t paintFinish = 0;
+        float mirrorEye[3]{};
         bool hidePlayerHead = false;
         RenderScene::PlacementSets placements;
         std::array<uint64_t,Protocol::MaxTextureSlots+1> recycled{};
@@ -4455,8 +4460,9 @@ namespace
         constexpr auto exclude = rage::LF_VEHICLE | rage::LF_TRAFFIC | rage::LF_STATIC_SHADOW | rage::LF_DYNAMIC_SHADOW;
         if (light->mType == rage::LT_POINT && (light->mFlags & (required | exclude)) == required)
             entry.Flags |= Protocol::LightFlags::Window;
-        // A vehicle beam lights the scene. Its visible aperture comes from
-        // the lens mesh, as do the phased lenses on traffic signals.
+        // Tag native fixtures for selection and off-screen shadow casters.
+        // Strip this hint before transport. The light origin can be metres
+        // away from the luminous surface, especially in tunnels.
         if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC | rage::LF_VEHICLE)) &&
             (light->mFlags & rage::LF_MAP) && (light->mType == rage::LT_SPOT || light->mCoronaTexHash))
             entry.Flags |= Protocol::LightFlags::Lamp;
@@ -5685,19 +5691,7 @@ namespace
             }
         }
         if (layout.insets.empty()) return;
-        float eye[3]{};
-        Cam camera = 0;
-        if (driver) Natives::GetRootCam(&camera);
-        if (camera)
-        {
-            float world[3]{};
-            Natives::GetCamPos(camera, &world[0], &world[1], &world[2]);
-            for (int r = 0; r < 3; ++r)
-            {
-                const auto& row = car.placement.rows[r];
-                for (int j = 0; j < 3; ++j) eye[j] += (world[r] - row[3]) * row[j];
-            }
-        }
+        if (driver) scene.mirrorTargets.reserve(layout.insets.size());
         for (const auto& inset : layout.insets)
         {
             if (scene.instances.size() >= Protocol::MaxInstances) break;
@@ -5708,16 +5702,19 @@ namespace
             item.modelIndex = car.model;
             item.flags = car.flags;
             item.owner = car.entity;
-            // The inset vertices lie at z=0. Keep coverage and lift on the
-            // physical glass while column 2 steers the outgoing ray.
-            float aimed[3], centre[3];
-            CarMirrors::Aim(glass, camera ? eye : nullptr, aimed);
-            if (camera)
+            // Pose the target direction with the glass. Its centre includes
+            // the same lift used for coverage in the acceleration structure.
+            float target[3]{}, centre[3];
+            std::array<float,3> worldTarget{};
+            if (driver)
+            {
+                CarMirrors::Target(glass,target);
                 item.reflectorOptics = RenderScene::PackReflectorOptics(CarMirrors::ViewScale(), CarMirrors::RimClearance());
+            }
             const float lift = glass.kind == 2 ? CarMirrors::GlassClearance() : 0.002f;
             for (int j = 0; j < 3; ++j) centre[j] = glass.centre[j] + lift * glass.normal[j];
-            const float* axes[] = {glass.right,glass.up,aimed,centre};
-            for (int c=0; c<4; ++c)
+            const float* axes[] = {glass.right,glass.up,glass.normal,centre,target};
+            for (int c=0; c<(driver ? 5 : 4); ++c)
             {
                 float v[3]{};
                 for (int k=0; k<3; ++k)
@@ -5730,13 +5727,16 @@ namespace
                 for (int r=0; r<3; ++r)
                 {
                     const auto& a = car.placement.rows[r];
-                    item.objectToWorld[r][c] = a[0]*v[0]+a[1]*v[1]+a[2]*v[2]+(c == 3 ? a[3] : 0.f);
+                    const float value = a[0]*v[0]+a[1]*v[1]+a[2]*v[2]+(c == 3 ? a[3] : 0.f);
+                    if (c == 4) worldTarget[r] = value;
+                    else item.objectToWorld[r][c] = value;
                 }
             }
             float length2 = 0.f;
             for (auto& row : item.objectToWorld)
                 length2 += row[2]*row[2];
             if (!(length2 > 0.5f)) continue;
+            if (item.reflectorOptics) scene.mirrorTargets.emplace_back(item.mesh->id,worldTarget);
             stats.triangles += item.mesh->indices.size()/3;
             scene.instances.push_back(std::move(item));
         }
@@ -6951,7 +6951,7 @@ namespace
             previous->swapRevision != snapshot->swapRevision ||
             previous->world != snapshot->world ||
             previous->worldCount != snapshot->worldCount || previous->missingOwners != snapshot->missingOwners ||
-            previous->instances != snapshot->instances;
+            previous->mirrorTargets != snapshot->mirrorTargets || previous->instances != snapshot->instances;
         if (geometryChanged || previous->hidePlayerHead != snapshot->hidePlayerHead ||
             previous->dimmers != snapshot->dimmers || previous->signUV != snapshot->signUV)
         {
@@ -7768,6 +7768,8 @@ namespace
                     priorityCasters.push_back({{l.Position[0], l.Position[1], l.Position[2]}, r*r});
             }
         }
+        for (uint32_t i = 0; i < out.LightCount; ++i)
+            Protocol::FinalizeLight(out.Lights[i]);
     }
 
     // Off-camera meshes can still cast shadows or appear in glass.
@@ -7777,6 +7779,21 @@ namespace
     {
         return (inst.flags & Protocol::InstanceFlags::Ped) ?
             SceneSkin::PosePhase(uint32_t(inst.owner), inst.dynamicMeshId) : inst.dynamicMeshId;
+    }
+
+    // Aim at publication, using the exact eye that launches the DXR rays.
+    // The root camera sampled during collection can precede the final seat
+    // adjustment by a frame. Only the optical column changes (local Z is 0).
+    void PublishTransform(Protocol::Instance& out, const Instance& inst, const Snapshot& scene, const float* eye)
+    {
+        std::memcpy(out.Transform,inst.objectToWorld,sizeof(out.Transform));
+        if (!inst.reflectorOptics) return;
+        for (const auto& [id,target] : scene.mirrorTargets)
+            if (id == inst.mesh->id)
+            {
+                RenderScene::AimInset(eye,target.data(),out.Transform);
+                break;
+            }
     }
 
     // Retain the acknowledged instance table and texture assignments while only transforms
@@ -7895,8 +7912,8 @@ namespace
             const auto& inst = next.instances[i];
             auto& out = shared.Instances[slot];
             if (out.ResidencyOnly()) continue;
-            if (std::memcmp(out.Transform, inst.objectToWorld, sizeof(out.Transform)))
-                std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
+            if (inst.reflectorOptics || std::memcmp(out.Transform,inst.objectToWorld,sizeof(out.Transform)))
+                PublishTransform(out,inst,next,shared.Frame.EyePosition);
             out.Contact = inst.part ? 0u : inst.contact;
             out.WaterZ = inst.waterZ;
             if (!inst.dynamicMeshId) continue;
@@ -8112,7 +8129,12 @@ namespace
         const bool hidePlayerHead = matched ? renderedScene.hidePlayerHead : (snapshot && snapshot->hidePlayerHead);
         const uint32_t paintFinish = VehiclePaintFinish();
         const bool sameProperties = paintFinish == link.paintFinish && hidePlayerHead == link.hidePlayerHead;
-        if (sameProperties && !sceneChanged && sameGeometry &&
+        // A stationary car can still have a moving eye. Compare against
+        // the last published transform only after the serial guard above.
+        const bool sameEye = !snapshot || snapshot->mirrorTargets.empty() ||
+            !std::memcmp(link.mirrorEye,shared.Frame.EyePosition,sizeof(link.mirrorEye));
+        if (!sameEye) std::memcpy(link.mirrorEye,shared.Frame.EyePosition,sizeof(link.mirrorEye));
+        if (sameProperties && !sceneChanged && sameGeometry && sameEye &&
             !link.moreToSend && !costsChanged && !retryTexture)
         {
             // Give the helper a chance to publish completed page batches
@@ -8583,7 +8605,7 @@ namespace
                 else if (out.Flags & Protocol::InstanceFlags::ThinGlass)
                     Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f,
                         instance.lensGlass && diffuseSlot);
-                std::memcpy(out.Transform, instance.objectToWorld, sizeof(out.Transform));
+                PublishTransform(out,instance,*snapshot,shared.Frame.EyePosition);
                 // Membership can change for a single actor while most of the
                 // acknowledged world remains byte-identical.
                 if (std::memcmp(&destination,&out,sizeof(out))) destination = out;

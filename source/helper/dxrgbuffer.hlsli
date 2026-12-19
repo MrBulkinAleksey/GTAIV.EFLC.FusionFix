@@ -39,6 +39,13 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
         CountEvent(76);
         return 0u;
     }
+    // A solid SSR footprint owns this pixel regardless of depth, angle or
+    // roughness. Keep profiling on the original path for comparable counts.
+    bool earlySsr = !lighting && sharedMask && !(flags & FlagProfile);
+    [branch] if (earlySsr)
+    {
+        if (SharedSsrSkip(p)) return 0u;
+    }
     if (waterFlags && waterGuide[p].z > 0.0) return 0u;
     bool valid;
     relative = RelativeWorldAt(int2(p),valid);
@@ -59,9 +66,12 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
         if (reflective)
         {
             CountEvent(9);
-            bool covered;
-            if (sharedMask) covered = SharedSsrSkip(p);
-            else covered = IsSsrSkipped(p);
+            bool covered = false;
+            if (!earlySsr)
+            {
+                if (sharedMask) covered = SharedSsrSkip(p);
+                else covered = IsSsrSkipped(p);
+            }
             if (covered) CountEvent(1);
             else consumers |= ReflectSurface;
         }
@@ -128,16 +138,21 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
     uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
     uint2 offset = uint2(frame & 1u,(frame >> 1u) & 1u);
     bool anchor = all((p & 3u) == offset);
+    // Reflections always need an exact hit. Run them alongside the
+    // witnesses before the barrier so only lighting-only lanes wait for
+    // a neighbour before deciding whether to issue their own query.
     uint result = 0u;
+    planar = false;
+    bool exact = anchor || (request & ReflectSurface);
+    if (exact && request) result = ConfirmReceiver(request,relative,host,planar);
     if (anchor)
     {
         patchNormal[patchIndex] = 0u;
         patchPosition[patchIndex] = relative;
         patchMaterial[patchIndex] = 0u;
-        if (request)
+        if (planar && (request & LightSurface))
         {
-            result = ConfirmReceiver(request,relative,host,planar);
-            if (planar && (request & LightSurface) && receiverReactive[p] < 0.02)
+            if (receiverReactive[p] < 0.02)
             {
                 patchNormal[patchIndex] = result;
                 patchMaterial[patchIndex] = uint(materialId[p]*255.0+0.5);
@@ -145,7 +160,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (anchor || !request) return result;
+    if (exact || !request) return result;
     uint witness = patchNormal[patchIndex];
     if (request == LightSurface && witness && receiverReactive[p] < 0.02)
     {

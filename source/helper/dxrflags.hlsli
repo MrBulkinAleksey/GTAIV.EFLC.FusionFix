@@ -19,6 +19,26 @@ static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT EventCount = 80u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
+static DXR_SHARED const DXR_UINT LightFlagFill = 2u;
+static DXR_SHARED const DXR_UINT LightFlagEmergency = 16u;
+static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;
+static DXR_SHARED const DXR_UINT LightFlagOutdoorFill = 128u;
+
+// Low eight bits describe all lights for reflected and diffuse hits.
+// The next eight select words that can affect primary shadow receivers.
+// Window fills have a separate visibility test even when tagged as fills.
+DXR_SHARED DXR_UINT ClusterWordFlags(DXR_UINT word, DXR_UINT lightFlags)
+{
+    bool shadow = !(lightFlags & LightFlagEmergency) && (!(lightFlags & LightFlagFill) ||
+        (lightFlags & (LightFlagWindow | LightFlagOutdoorFill)));
+    return (shadow ? 0x101u : 1u) << word;
+}
+
+DXR_SHARED DXR_UINT ClusterWords(DXR_UINT header, bool primary)
+{
+    return (header >> (primary ? 8u : 0u)) & 255u;
+}
+
 // Return the row-major pixel inside an 8x8 group. Pack all sixteen
 // lighting owners together, starting with the four plane witnesses.
 DXR_SHARED DXR_UINT ClassifyPixel(DXR_UINT lane, DXR_UINT phase)

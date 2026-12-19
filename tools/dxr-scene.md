@@ -12,6 +12,12 @@ Use the ASI and DX12 helper from the same package. The game supplies colour, dep
 
 The visibility check adds work even on pixels that later reuse history. Scene collection, acceleration structure updates, screen classification and composition also have a cost. Compare GPU time on the same route before drawing conclusions about performance.
 
+## Reflected lamps and driver mirrors
+
+GTA IV map lights describe illumination volumes. The adapter keeps the source hint for light selection and shadow casters, then clears the visible aperture flag. Reflections use the emissive mesh or captured sprite. In a tunnel, follow a row of strip lights in a car roof. There should be no extra round emitter suspended below the strip. A fixture with no captured visual representation can still light the road.
+
+For first-person mirrors, drive past vertical posts at constant speed and then turn the camera with the car stopped. Check both door mirrors and the interior mirror. The adapter poses the glass and its target together. Full and motion packets aim the centre ray from the rendered eye, keeping the outline fixed. Native mirror passes use the final seat position when available in that frame.
+
 ## Screen effects and fallback
 
 `[REFLECTIONS] RayTracedScreenEffects` controls which overlapping FusionFix passes yield to DX12. The default 15 enables all four handoffs. Add the desired bits or set 0 to keep all enabled D3D9 passes.
@@ -30,6 +36,8 @@ A change in host AO or SSGI coverage disables whole-sample reuse for that frame 
 For a night-time regression check, face a shop sign and watch the shadow under the sign and the window over the awning. Compare mask 15 with 9 (host AO and SSGI), 11 (host SSGI) and 13 (host AO). Restore 15. With ray counters enabled, check `DXR continuity` over 300 frames for history resets and changes in host coverage. A steady view should keep the same owner across consecutive evaluations even under variable GPU load.
 
 ## Profiling selective work
+
+With counters off, reflection-only pixels covered by the shared SSR mask can skip depth reconstruction. Profiling keeps the original eligibility counts. The light grid header stores separate word masks for secondary hits and primary shadows. Emergency lights and ordinary fills alone cannot trigger a primary shadow query. Window and outdoor fills retain their dedicated visibility path.
 
 - Compare `DXR early exits per frame` with `DXR selective per frame` and the classify GPU duration. A material rejection skips unprojection for a pixel that previously could fail later. It does not imply a saved DXR traversal.
 - Compare first blockers against single emitter queries. Check dimmer-controlled lenses and layered signs in front of opaque walls. Keep exposure, budget and camera position consistent.

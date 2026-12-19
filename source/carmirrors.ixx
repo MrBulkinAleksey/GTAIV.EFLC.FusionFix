@@ -3,6 +3,7 @@ module;
 #include <common.hxx>
 #include "FusionLog.hpp"
 #include "carmirrorstable.hxx"
+#include <renderer/reflector.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -336,29 +337,28 @@ namespace CarMirrors
     export float GlassClearance() { return InFrontOfGlass; }
     export float RimClearance() { return ClipAhead; }
 
-    // The plane's normal in the car's space: halfway between the way to the eye and the way to what the mirror shows.
-    export void Aim(const CarMirrorGlass& glass, const float* eye, float (&out)[3])
+    // Aim in car space. The DXR adapter transforms the target with the
+    // glass and solves for its normal once the rendered eye is available.
+    export void Target(const CarMirrorGlass& glass, float (&out)[3])
     {
-        std::copy_n(glass.normal, 3, out);
-        if (!eye)
-            return;
         const float* c = glass.centre;
         const bool side = glass.kind != 2;
         // across: towards the car for side mirrors (+x for the left one), to the car's right (+x) for the interior one
         const float across = side ? (c[0] < 0.0f ? 1.0f : -1.0f) * std::tan(sideAimX * 0.01745329f)
                                   : std::tan(interiorAimX * 0.01745329f);
         const float rise = std::tan((side ? sideAimY : interiorAimY) * 0.01745329f);
-        const float toTarget[3] = { 10.0f * across, -10.0f, 10.0f * rise };
-        float toEye[3] = { eye[0] - c[0], eye[1] - c[1], eye[2] - c[2] };
-        const float eyeLength = std::sqrt(Dot(toEye, toEye)), targetLength = std::sqrt(Dot(toTarget, toTarget));
-        if (!std::isfinite(eyeLength) || eyeLength < 0.05f)
-            return;
-        float n[3];
-        for (int i = 0; i < 3; ++i) n[i] = toEye[i] / eyeLength + toTarget[i] / targetLength;
-        const float length = std::sqrt(Dot(n, n));
-        if (length < 1e-3f || Dot(n, glass.normal) <= 0.2f * length)
-            return; // a turn this far would show the glass from its edge: keep the model's
-        for (int i = 0; i < 3; ++i) out[i] = n[i] / length;
+        out[0] = across;
+        out[1] = -1.f;
+        out[2] = rise;
+    }
+
+    static void Aim(const CarMirrorGlass& glass, const float* eye, float (&out)[3])
+    {
+        std::copy_n(glass.normal,3,out);
+        if (!eye) return;
+        float target[3];
+        Target(glass,target);
+        RenderScene::AimReflector(eye,glass.centre,target,out);
     }
 
     // The mirror's plane in the world by the car's matrix m, as set (Aim), ClipAhead in front of the glass's corner
@@ -367,7 +367,17 @@ namespace CarMirrors
     static void PlacePlane(const float* m, const CarMirrorGlass& glass)
     {
         float aimed[3], centre[3], normal[3], right[3], up[3];
-        Aim(glass, eyeKnown ? eyeInCar : nullptr, aimed);
+        // Match the native reflection plane to the final camera whenever
+        // it has already been placed. Earlier passes retain the seat offset.
+        float eye[3], local[3];
+        const float* view = eyeKnown ? eyeInCar : nullptr;
+        if (FirstPersonVehicleEye(eye))
+        {
+            for (int j = 0; j < 3; ++j)
+                local[j] = (eye[0]-m[12])*m[4*j] + (eye[1]-m[13])*m[4*j+1] + (eye[2]-m[14])*m[4*j+2];
+            view = local;
+        }
+        Aim(glass,view,aimed);
         Transform(m, glass.centre, centre, true);
         Transform(m, aimed, normal, false);
         Transform(m, glass.right, right, false);
