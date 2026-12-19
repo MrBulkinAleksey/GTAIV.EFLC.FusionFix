@@ -189,6 +189,18 @@ def energy_report(reference, image, region=None):
         return result
 
 
+def emitter_comparison(references, region=None):
+    """Compare two averages with the same lobe sequence and camera."""
+    if "emitter-mis" not in references or "emitter-cosine" not in references:
+        return []
+    report = energy_report(references["emitter-cosine"], references["emitter-mis"], region)
+    # A rare source may have no cosine hits. Do not report a ratio then.
+    baseline = sum(report["reference_" + c] for c in "rgb")
+    if baseline > 0:
+        report["rgb_sum_ratio"] = sum(report["mean_" + c] for c in "rgb") / baseline
+    return [report]
+
+
 def file_hash(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -291,15 +303,18 @@ def main():
                 stream.flush()
 
     energy = []
+    references = {}
     for channel in args.channels:
         suffix = [] if channel == "beauty" else [channel]
         reference = run("reference", f"reference-{channel}.pfm", args.samples, args.frame, *suffix)
+        references[channel] = reference
         if args.budget is not None:
             suffix = [channel, args.budget]
         for mask in masks:
             image = run("replay", f"{mask.tag}-{channel}.pfm", args.mode, args.frame, 8, "-", "-", mask, *suffix)
             energy.append(dict(channel=channel, selection=str(mask), **energy_report(reference, image, args.region)))
     write(output / "energy.csv", energy)
+    write(output / "emitter-reference.csv", emitter_comparison(references, args.region))
 
 
 if __name__ == "__main__":

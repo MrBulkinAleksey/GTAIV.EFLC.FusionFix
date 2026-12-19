@@ -125,6 +125,9 @@ DXR_FLAG CameraMedium = 9u;
 DXR_FLAG CameraFill = 10u;
 DXR_FLAG CameraMaterial = 11u;
 DXR_FLAG CameraValidity = 12u;
+DXR_FLAG CameraEmitterMis = 13u;
+DXR_FLAG CameraEmitterCosine = 14u;
+DXR_FLAG CameraEmitterGlossy = 15u;
 
 // The sampled glossy cone adds 0.06 * roughness squared to the
 // camera cone. Restrict parent meshes to roughness of at least 0.5.

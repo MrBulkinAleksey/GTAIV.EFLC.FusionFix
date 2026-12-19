@@ -446,6 +446,9 @@ namespace SceneReplay
         if (name == L"fill") return CameraFill;
         if (name == L"material") return CameraMaterial;
         if (name == L"validity") return CameraValidity;
+        if (name == L"emitter-mis") return CameraEmitterMis;
+        if (name == L"emitter-cosine") return CameraEmitterCosine;
+        if (name == L"emitter-glossy") return CameraEmitterGlossy;
         throw std::runtime_error("unknown PT diagnostic channel");
     }
 

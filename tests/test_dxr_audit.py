@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from tools.dxr_audit import PT_ENDS, cache_report
-from tools.pt_compare import Sampling, energy_report, parse_sampling, stability_report
+from tools.pt_compare import Sampling, emitter_comparison, energy_report, parse_sampling, stability_report
 
 
 class EndpointReport(unittest.TestCase):
@@ -56,6 +56,21 @@ class LinearReference(unittest.TestCase):
             self.assertNotIn("share_delta_b", energy_report(ref, src, (0, 1, 2, 1)))
             with self.assertRaises(ValueError):
                 energy_report(ref, src, (1, 1, 2, 1))
+
+    def test_emitter_reference_uses_cosine_as_control_and_handles_no_hits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            control, mis = Path(folder) / "control.pfm", Path(folder) / "mis.pfm"
+            header = b"PF\n2 1\n-1.0\n"
+            control.write_bytes(header + struct.pack("<6f", 0, 0, 0, 1, 2, 1))
+            mis.write_bytes(header + struct.pack("<6f", 1, 1, 1, 2, 2, 2))
+            references = {"emitter-mis": mis}
+            self.assertEqual(emitter_comparison(references), [])
+            references["emitter-cosine"] = control
+            report, = emitter_comparison(references, (1, 0, 1, 1))
+            self.assertEqual(report["rgb_sum_ratio"], 1.5)
+            self.assertEqual(report["reference"], control.name)
+            dark, = emitter_comparison(references, (0, 0, 1, 1))
+            self.assertNotIn("rgb_sum_ratio", dark)
 
     def test_reject_incomplete_nonfinite_and_mismatched_images(self):
         with tempfile.TemporaryDirectory() as folder:

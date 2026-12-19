@@ -3582,7 +3582,7 @@ float3 WeightGuide(float3 pairedLight, float3 guideOnly, float cosine, float den
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
 float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, out float4 guide, float cosineReach, float rayMin)
+    bool needWeight, out float4 guide, float cosineReach, float rayMin, float guideReach)
 {
     guide = 0.0;
     diffuseWeight = 1.0;
@@ -3630,7 +3630,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     ray.Origin = origin;
     ray.Direction = normalize(axis + u * uv.x + v * uv.y);
     ray.TMin = rayMin;
-    ray.TMax = EmitterReach;
+    ray.TMax = guideReach;
     float nl = dot(n,ray.Direction);
     if (nl <= 0.0) return 0.0;
     CountEvent(22);
@@ -3668,7 +3668,8 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
 }
 
 float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, float lampWeight, out float lampScale, out float4 guide, float cosineReach, float rayMin = 0.035)
+    bool needWeight, float lampWeight, out float lampScale, out float4 guide, float cosineReach, float rayMin = 0.035,
+    float guideReach = EmitterReach)
 {
     guide = 0.0;
     lampScale = 1.0;
@@ -3691,7 +3692,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
-    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach,rayMin);
+    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach,rayMin,guideReach);
 
     // Combine the triangle proposals and the resampled local-light tail before
     // tracing visibility. Keep both reciprocal selection probabilities bounded.
@@ -3734,7 +3735,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     ray.Origin = origin;
     ray.Direction = normalize(delta);
     ray.TMin = rayMin;
-    ray.TMax = EmitterReach;
+    ray.TMax = guideReach;
     CountEvent(20);
     float t;
     SamplingEvent(MeshNeeTrace);

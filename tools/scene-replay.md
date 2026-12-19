@@ -294,17 +294,27 @@ Start-Process -FilePath $helper -ArgumentList "--scene-replay street.ffscene hig
 Start-Process -FilePath $helper -ArgumentList "--scene-reference street.ffscene ref-highlight.pfm 256 180 sun-specular" -Wait
 ```
 
-An optional final channel selects one diagnostic at native resolution in mode 22. The channel occupies the offline diffuse guide slot. The images represent different stages and cannot be summed to reconstruct beauty.
+An optional channel after the sampling mask in replay or after the frame number in reference mode selects one diagnostic at native resolution in mode 22. The channel occupies the offline diffuse guide slot. The images represent different stages and cannot be summed to reconstruct beauty.
 
 | Channel | Value |
 | --- | --- |
 | `sun-diffuse`, `sun-specular` | Front-lit primary solar lobes with inline, mapped or resolved SIGMA visibility |
 | `local` | Primary lamp and emitter contribution before denoising |
+| `emitter-mis`, `emitter-cosine` | First diffuse segment emission with both proposals or just the unweighted cosine draw. Both include path throughput, pane tint and air before the segment clamp |
+| `emitter-glossy` | First glossy segment emission including visible apertures and sprites, excluding separately resolved film |
 | `segment1`, `segment2`, `segment3` | Weighted contribution of each traced segment after its local radiance limit, before separate water shading and temporal filtering |
 | `film`, `glass` | Sharp clearcoat and front glass contributions before final composition |
 | `medium`, `fill` | Camera air in-scattering and PT ambient floor with any probe contribution |
 | `material` | Roughness, metallic, scalar specular in RGB after wet material evaluation |
 | `validity` | Usable diffuse, usable glossy, moving-shadow refresh in RGB. A measured zero counts as usable. Unified shading uses the first channel for both lobes. |
+
+### Compare emitter estimators
+
+```powershell
+python tools/pt_compare.py $helper street.ffscene signs --frame 180 --budget 0 --samples 512 --variants 8287 --channels emitter-mis emitter-cosine emitter-glossy
+```
+
+The two diffuse channels produce `emitter-reference.csv` comparing the averaged MIS image against the averaged cosine control. Use a matte receiver with a large, visible emitter first. Both averages include zero when the path chose a glossy lobe. The compact replay reconstructs lobes separately, so use the paired reference averages for the energy check. `rgb_sum_ratio` divides summed linear RGB by the cosine sum. A zero denominator leaves the ratio undefined. Check individual channels and increase samples before interpreting a discrepancy, especially near tiny lamps. The MIS diagnostic limits the first guide to the cosine range. Ordinary rendering also admits guide-only layers up to 16 m if the cosine ray is shorter. The glossy output is a separate visual check.
 
 ## Adapter boundary
 
