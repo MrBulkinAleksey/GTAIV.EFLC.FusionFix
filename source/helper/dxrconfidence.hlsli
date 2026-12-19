@@ -10,6 +10,12 @@ namespace DxrReflections
 #define DXR_SHARED
 #endif
 
+// Only independent fresh measurements advance the network's confidence.
+DXR_SHARED bool NetworkDue(DXR_UINT confidence, DXR_UINT key, DXR_UINT serial)
+{
+    return confidence < 4u || ((key+serial)&3u)==0u;
+}
+
 DXR_SHARED DXR_UINT IrradianceRG(DXR_UINT rg, DXR_UINT score)
 {
     return (rg & 0x7fff7fffu) | ((score&1u)<<15u) | ((score&2u)<<30u);

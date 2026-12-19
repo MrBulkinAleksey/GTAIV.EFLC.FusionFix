@@ -1126,8 +1126,9 @@ namespace DxrReflections
                 const float cameraTarget = cameraRays && !(cameraSampling & Protocol::CameraSampling::Reference) &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) && frame->CameraBudgetMs <= 100u ?
                     float(frame->CameraBudgetMs) : 0.f;
-                const bool storageReady = !(pathPolicy.study & StudyStorage) ||
-                    (raster.worldCache && raster.worldBytes >= WorldCacheBytes+StudyBytes &&
+                const UINT requiredBytes = WorldCacheBytes + ((pathPolicy.study & StudyStorage) ? StudyBytes : 0u);
+                const bool storageReady = !(pathPolicy.study & (StudyStorage|StudyNeural)) ||
+                    (raster.worldCache && raster.worldBytes >= requiredBytes &&
                         (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache));
                 const auto policy = storageReady && cameraRays && (frame->Fx.Debug == 22u || !pathPolicy.Pack()) &&
                     !(cameraSampling & Protocol::CameraSampling::Reference) && pathPolicy.Valid(cameraSampling) ?

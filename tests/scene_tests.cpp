@@ -1346,6 +1346,25 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     }
 }
 
+TEST(scene_network_isolates_banks_and_requires_fresh_observations)
+{
+    using namespace DxrReflections;
+    static_assert(StudyNeural==RS::CameraStudy::Neural && StudyTrainOnly==RS::CameraStudy::TrainOnly);
+    static_assert(WorldSlots%8==0 && (WorldSlots&(WorldSlots-1u))==0);
+    RS::CameraPathPolicy p{};
+    p.study=StudyTrainOnly;
+    CHECK(!p.Valid(1048671));
+    p.study|=StudyNeural;
+    CHECK(p.Valid(1048671) && !p.Valid(1048671|RS::CameraSampling::NoWorldDiffuse));
+    unsigned updates=0;
+    for (unsigned i=0;i<8;++i)
+    {
+        CHECK(NetworkDue(3u,1u,i));
+        updates+=NetworkDue(4u,1u,i);
+    }
+    CHECK(updates==2u);
+}
+
 TEST(scene_replay_vertical_fov_ignores_lens_shift_and_scale)
 {
     float clip[4][4]{};

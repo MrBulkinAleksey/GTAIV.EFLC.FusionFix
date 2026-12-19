@@ -50,7 +50,9 @@ def parse_sampling(text):
         raise argparse.ArgumentTypeError("expected MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]")
     selection = Sampling(*map(int, parts), study=int(suffix or 0))
     flags = selection.study
-    if (flags & ~16383 or (flags & 768 and not selection.mask & (1 << 20)) or
+    if (flags & ~65535 or (flags & (768 | 16384) and not selection.mask & (1 << 20)) or
+            (flags & 32768 and not flags & 16384) or
+            (flags & 16384 and (flags & 768 or selection.mask & ((1 << 16) | (3 << 27)))) or
             (flags & 512 and (selection.path_depth != 2 or flags & 256)) or
             (flags & 16 and not selection.mask & (1 << 26)) or
             (flags & 2 and not selection.mask & 4) or (flags & 6 and not selection.mask & 3)):

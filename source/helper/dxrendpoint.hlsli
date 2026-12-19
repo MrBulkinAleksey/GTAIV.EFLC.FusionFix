@@ -306,6 +306,8 @@ bool ParentIrradiance(HitInfo h, float3 at, float size, uint level, uint revisio
     return ParentTrusted(age,score);
 }
 
+#include "dxrnetwork.hlsli"
+
 float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool more, bool fastDiffuse,
     float coneWidth, uint segment, bool allowTermination, out bool terminated, out float measuredLuma)
 {
@@ -373,6 +375,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
     // Keep the lookup and all writes restricted to eligible receivers.
     int3 cell = 0;
     uint age = 0u, score = 0u, writeSlot = 0u;
+    bool neural = CameraStudyEnabled(StudyNeural);
     bool useAgreement = coarse || CameraExperiment(ConfidenceCache);
     uint normalTag = 0u, tag = 0u, lightingKey = 0u, key = 0u;
     float3 sky = 0.0, irr = 0.0;
@@ -397,7 +400,7 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (level == 5u) SamplingEvent(WorldFourMetres);
         // Only a recent full endpoint can replace a continuation. Keep
         // the scheduled refresh on the traced path and the two caches disjoint.
-        if (canTerminate)
+        if (canTerminate && !neural)
         {
             uint fullKey = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
             bool reuseFull = false;
@@ -421,7 +424,12 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         }
         eligible = matte;
     }
-    [branch] if (eligible)
+    [branch] if (eligible && neural)
+    {
+        key = RadianceKey(cell,lightingKey ^ (more ? 0x9e3779b9u : 0u),h.worldNormal,h.frontFace);
+        if (NetworkPredict(key,tag,frac(at/size),irr)) return irr*weight+sky;
+    }
+    [branch] if (eligible && !neural)
     {
         if (more) lightingKey ^= 0x9e3779b9u;
         key = RadianceKey(cell,lightingKey,h.worldNormal,h.frontFace);
@@ -503,6 +511,11 @@ float3 RasterEndpointLight(HitInfo h, float3 at, float3 view, bool glossy, bool 
         if (!eligible || !matte) return light;
         if (!all(isfinite(light))) return 0.0;
         float3 fresh = clamp((light-sky)/weight,0.0,65504.0);
+        [branch] if (neural)
+        {
+            NetworkLearn(key,tag,frac(at/size),fresh);
+            return light;
+        }
         float blend = age >= ageLimit ? 0.5 : 0.25;
         if (useAgreement)
         {
